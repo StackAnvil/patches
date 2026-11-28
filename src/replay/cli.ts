@@ -389,11 +389,12 @@ async function launchJava(
   for (const file of ["config", "options.txt"])
     if (existsSync(join(source, "minecraft", file)))
       await cp(join(source, "minecraft", file), join(game, file), { recursive: true });
-  if (guiScale !== undefined) {
+  {
+    // Every recording client gets these, including live recordings without --gui-scale.
     const optionsFile = join(game, "options.txt");
     let options = existsSync(optionsFile) ? await readFile(optionsFile, "utf8") : "";
     for (const [key, value] of [
-      ["guiScale", String(guiScale)],
+      ...(guiScale === undefined ? [] : [["guiScale", String(guiScale)]]),
       ["soundCategory_master", "0"],
       ["fullscreen", "false"],
       // Java's movement tutorial toast covers the top-right HUD that native comparisons inspect.
