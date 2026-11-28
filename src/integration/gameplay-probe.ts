@@ -118,7 +118,7 @@ const isGameplayEventHeader = Schema.is(
 export function gameplayEvents(log: string): GameplayEvent[] {
   return log.split("\n").flatMap((line) => {
     const marker = line.indexOf(prefix);
-    if (marker < 0) return [];
+    if (marker === -1) return [];
     try {
       const value: unknown = JSON.parse(line.slice(marker + prefix.length));
       return isGameplayEventHeader(value)

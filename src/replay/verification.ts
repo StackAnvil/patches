@@ -100,7 +100,7 @@ export function verifyRendering(
   controller?: ControllerObservation,
 ): string[] {
   const failures: string[] = [];
-  const unregistered = new Set(expected.unregisteredActorIdentifiers ?? []);
+  const unregistered = new Set(expected.unregisteredActorIdentifiers);
   let proxyActors: string[] = [];
   if (controller?.required) {
     const audit = controller.audit;

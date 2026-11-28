@@ -46,20 +46,20 @@ export class OwnedProcesses {
   private readonly excluded = new Set<number>();
   private readonly system: ProcessSystem;
 
-  constructor(system: ProcessSystem = procfsSystem) {
+  public constructor(system: ProcessSystem = procfsSystem) {
     this.system = system;
   }
 
-  exclude(pid: number): void {
+  public exclude(pid: number): void {
     this.excluded.add(pid);
     this.identities.delete(pid);
   }
 
-  owns(pid: number): boolean {
+  public owns(pid: number): boolean {
     return this.identities.has(pid) && this.alive(pid);
   }
 
-  capture(pid: number): ProcessIdentity {
+  public capture(pid: number): ProcessIdentity {
     const current = this.system.read(pid);
     if (!current) throw new Error("Owned process exited before its identity was captured.");
     const saved = this.identities.get(pid);
@@ -69,7 +69,7 @@ export class OwnedProcesses {
     return identity;
   }
 
-  captureDescendants(): void {
+  public captureDescendants(): void {
     const entries = this.system.ids().flatMap((pid) => {
       const value = this.system.read(pid);
       return value ? [value] : [];
@@ -106,7 +106,7 @@ export class OwnedProcesses {
     }
   }
 
-  alive(pid: number): boolean {
+  public alive(pid: number): boolean {
     const saved = this.identities.get(pid);
     if (!saved) throw new Error("Unrecorded process identity.");
     const current = this.system.read(pid);
@@ -116,11 +116,11 @@ export class OwnedProcesses {
     return true;
   }
 
-  signal(pid: number, signal: NodeJS.Signals): void {
+  public signal(pid: number, signal: NodeJS.Signals): void {
     if (this.alive(pid)) this.system.signal(pid, signal);
   }
 
-  all(): ProcessIdentity[] {
+  public all(): ProcessIdentity[] {
     return [...this.identities.values()];
   }
 }

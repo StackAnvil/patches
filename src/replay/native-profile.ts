@@ -319,26 +319,23 @@ export async function prepareNativeProfile(options: NativeProfileOptions): Promi
       input_backend: "wayland",
       gamescope: "0",
     };
+    const copiedGameDirectory = async (gameDir: string) => {
+      try {
+        await lstat(join(runtime, ".stackanvil-game"));
+      } catch (error: unknown) {
+        if (errorCode(error) !== "ENOENT") throw error;
+        return join(runtime, ".stackanvil-games", relative(sourceGames, gameDir));
+      }
+      await plainFile(join(runtime, gameSourceFile));
+      if ((await readFile(join(runtime, gameSourceFile), "utf8")) !== sourcePaths.game_dir) {
+        throw new Error("The native profile selects a different copied game installation.");
+      }
+      return join(runtime, ".stackanvil-game");
+    };
     for (const key of ["game_dir", "proton"] as const) {
       const mapped =
         key === "game_dir" && inside(sourceGames, sourcePaths[key])
-          ? await lstat(join(runtime, ".stackanvil-game")).then(
-              async () => {
-                await plainFile(join(runtime, gameSourceFile));
-                if (
-                  (await readFile(join(runtime, gameSourceFile), "utf8")) !== sourcePaths.game_dir
-                ) {
-                  throw new Error(
-                    "The native profile selects a different copied game installation.",
-                  );
-                }
-                return join(runtime, ".stackanvil-game");
-              },
-              (error: unknown) => {
-                if (errorCode(error) !== "ENOENT") throw error;
-                return join(runtime, ".stackanvil-games", relative(sourceGames, sourcePaths[key]));
-              },
-            )
+          ? await copiedGameDirectory(sourcePaths[key])
           : join(runtime, relative(source, sourcePaths[key]));
       const actual = await realpath(mapped);
       if (!inside(runtime, actual) || !(await lstat(actual)).isDirectory())

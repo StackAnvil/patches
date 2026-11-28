@@ -21,8 +21,8 @@ const installationEntries = [
 ];
 
 interface InstallationCopyIo {
-  availableBytes(path: string): Promise<number>;
-  copy(source: string, destination: string): Promise<void>;
+  availableBytes: (path: string) => Promise<number>;
+  copy: (source: string, destination: string) => Promise<void>;
 }
 
 const filesystemIo: InstallationCopyIo = {

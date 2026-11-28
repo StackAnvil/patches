@@ -67,7 +67,8 @@ if (import.meta.main) {
   const failures = protocolLoadFailures(await startViaProxyUntilLoaded(jar));
   if (failures.length > 0) {
     printError(`ViaProxy failed to load ${failures.length} protocols: ${failures.join(", ")}`);
-    process.exit(1);
+    process.exitCode = 1;
+  } else {
+    print(`ViaProxy loaded every protocol: ${jar}`);
   }
-  print(`ViaProxy loaded every protocol: ${jar}`);
 }

@@ -745,7 +745,7 @@ async function main(): Promise<void> {
           input[0],
           client,
           windowId,
-          fpsIndex < 0 ? undefined : Number(input[fpsIndex + 1]),
+          fpsIndex === -1 ? undefined : Number(input[fpsIndex + 1]),
         );
       }
       if (action === "stop") return stopVideo(client);

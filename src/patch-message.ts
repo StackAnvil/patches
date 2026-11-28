@@ -21,7 +21,7 @@ function decodeHeader(value: string): string {
   return value
     .replaceAll(/(\?=)\s+(?==\?)/gu, "$1")
     .replaceAll(
-      /=\?([^?\s]+)\?([BbQq])\?([^?\s]*)\?=/gu,
+      /[=]\?([^?\s]+)\?([BbQq])\?([^?\s]*)\?=/gu,
       (_, charset: string, encoding: string, text: string) =>
         new TextDecoder(charset).decode(
           encoding.toUpperCase() === "B" ? Buffer.from(text, "base64") : decodeQuoted(text),
@@ -34,7 +34,7 @@ export function parsePatchMessage(patch: string): PatchMessage {
   const [headers, message] = normalized.split("\n\n", 2);
   if (!headers || message === undefined) throw new Error("Patch has no commit message");
 
-  const subject = headers.match(/^Subject: (.*(?:\n[ \t].*)*)$/mu)?.[1];
+  const subject = /^Subject: (.*(?:\n[ \t].*)*)$/mu.exec(headers)?.[1];
   const title =
     subject &&
     decodeHeader(subject.replaceAll(/\n[ \t]+/gu, " "))
@@ -46,7 +46,7 @@ export function parsePatchMessage(patch: string): PatchMessage {
   const separator = normalized.indexOf("\n---\n", bodyStart);
   const diffStart = normalized.search(/^diff --git /mu);
   const bodyEnd =
-    separator >= 0 && (diffStart < 0 || separator < diffStart) ? separator : diffStart;
+    separator !== -1 && (diffStart < 0 || separator < diffStart) ? separator : diffStart;
   if (bodyEnd < bodyStart) throw new Error(`Patch ${title} has no file changes`);
   return { title, description: normalized.slice(bodyStart, bodyEnd).trim() };
 }

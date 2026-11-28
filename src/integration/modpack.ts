@@ -170,8 +170,8 @@ export async function verifiedDownload(
       await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
       await writeFile(destination, bytes, { mode: 0o600 });
       return;
-    } catch (cause) {
-      error = cause;
+    } catch (downloadError) {
+      error = downloadError;
     }
   }
   throw new Error(`Could not download ${basename(destination)}: ${String(error)}`);

@@ -221,10 +221,12 @@ async function locked<T>(path: string, operation: () => Promise<T>): Promise<T> 
 }
 
 async function kvmAvailable(): Promise<boolean> {
-  return access("/dev/kvm", constants.R_OK | constants.W_OK).then(
-    () => true,
-    () => false,
-  );
+  try {
+    await access("/dev/kvm", constants.R_OK | constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function requireHost(): Promise<void> {

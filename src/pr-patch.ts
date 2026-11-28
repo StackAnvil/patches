@@ -281,7 +281,7 @@ export function projectPrPatch(patch: string, project?: string): PrPatch {
   if (project === "cubeconverter") return { patch: normalized, omittedTests: false };
   const separator = normalized.lastIndexOf("\n---\n", start);
   const prefix =
-    separator < 0
+    separator === -1
       ? normalized.slice(0, start)
       : `${normalized.slice(0, separator + "\n---\n".length)}\n`;
   const sections = normalized

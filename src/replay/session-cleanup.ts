@@ -41,10 +41,10 @@ export async function stopReplayJavaProcesses(
 }
 
 export interface ReplaySessionCleanup {
-  recordOwnership(): Promise<void>;
-  stopProcesses(): Promise<void>;
-  releaseDependencies(): Promise<void>;
-  stopDisplay(): Promise<void>;
+  recordOwnership: () => Promise<void>;
+  stopProcesses: () => Promise<void>;
+  releaseDependencies: () => Promise<void>;
+  stopDisplay: () => Promise<void>;
 }
 
 /** Evidence writes must not prevent teardown; live processes must retain their dependencies. */

@@ -8,8 +8,8 @@ export interface OwnedProcess {
   readonly pid?: number | undefined;
 }
 export interface ProcessControl {
-  alive(child: OwnedProcess): boolean;
-  interrupt(child: OwnedProcess): void;
+  alive: (child: OwnedProcess) => boolean;
+  interrupt: (child: OwnedProcess) => void;
 }
 const processControl: ProcessControl = {
   alive: ({ pid }) => {
@@ -17,17 +17,17 @@ const processControl: ProcessControl = {
     try {
       process.kill(-pid, 0);
       return true;
-    } catch (cause) {
-      if (errorCode(cause) === "ESRCH") return false;
-      throw cause;
+    } catch (error) {
+      if (errorCode(error) === "ESRCH") return false;
+      throw error;
     }
   },
   interrupt: ({ pid }) => {
     if (!pid) return;
     try {
       process.kill(-pid, "SIGINT");
-    } catch (cause) {
-      if (errorCode(cause) !== "ESRCH") throw cause;
+    } catch (error) {
+      if (errorCode(error) !== "ESRCH") throw error;
     }
   },
 };

@@ -486,7 +486,7 @@ export function createCaptureUi(
         return record(
           input[0],
           Number(input[1]),
-          fpsIndex >= 0 ? Number(input[fpsIndex + 1]) : 30,
+          fpsIndex !== -1 ? Number(input[fpsIndex + 1]) : 30,
           windowId,
           client,
           outputDir,
@@ -544,7 +544,7 @@ export function createCaptureUi(
       }
       case "drag": {
         const flag = input.findIndex((value) => value.startsWith("--"));
-        const values = flag < 0 ? input : input.slice(0, flag);
+        const values = flag === -1 ? input : input.slice(0, flag);
         const [button, dwell, ...coordinates] = values;
         if (button !== "left" && button !== "right")
           throw new Error("Use left or right mouse button.");

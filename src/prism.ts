@@ -5,11 +5,11 @@ import { basename, join } from "node:path";
 import { Schema } from "effect";
 import { parseJson } from "./guards.ts";
 import { root } from "./model.ts";
-
-const InstalledModsSchema = Schema.Struct({ files: Schema.Array(Schema.String) });
 import { clientArtifacts, javaTarget } from "./client-artifacts.ts";
 import { execFileAsync as execute } from "./process.ts";
 import { installProfiler } from "./integration/profiler.ts";
+
+const InstalledModsSchema = Schema.Struct({ files: Schema.Array(Schema.String) });
 
 const bundleRoot = join(root, ".stackanvil", "prism-bundle");
 const prismHome = join(
