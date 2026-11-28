@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 23:35:13 +0100
+Subject: [PATCH] fix(resource-packs): join without encrypted packs that cannot
+ be opened
+
+ViaBedrock kept an encrypted pack in the stack when the server sent no
+content key, so the converter read encrypted files. A key that failed
+to decrypt threw from stack preparation and disconnected the player.
+
+Native 1.26.60.5 treats both cases as pack load errors
+(DlcMissingContentKey and ContentDecryptionFailure). It shows "There
+was a problem loading pack %s" (resourcePack.warnings.contentKeyErrorBody)
+and continues without that pack. Log a warning and leave the pack out
+of the stack in both cases. Decrypted packs are still cached as before.
+
+Comparing against ViaFabricPlusPeaks surfaced the disconnect.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
+index e88c1fab45b2d85bb73e1d366e6fd83b981e4800..e74802ee09704f7fb6cb98c6beeeceb368d51743 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
+@@ -352,9 +352,11 @@ public final class ResourcePackPackets {
+             final ResourcePack resourcePack = loadStateTracker.getResourcePack(key);
+             if (resourcePack != null) {
+                 final ResourcePackLoadStateTracker.Info info = loadStateTracker.getRequest(key);
+-                final boolean decrypt = info != null && info.contentKey().length > 0 && resourcePack.isContentEncrypted();
+-                if (decrypt) {
+-                    resourcePack.decryptContent(info.contentKey(), info.contentId());
++                final boolean encrypted = resourcePack.isContentEncrypted();
++                if (!openForStack(resourcePack, info)) {
++                    continue;
++                }
++                if (encrypted) {
+                     try {
+                         Via.getManager().getProviders().get(ResourcePackProvider.class).save(resourcePack, info != null ? info.cacheIdentity() : null);
+                     } catch (final Throwable e) {
+@@ -373,6 +375,27 @@ public final class ResourcePackPackets {
+         return new ResourcePackStorage(resourcePacks, loadStateTracker.loadBuiltinResourcePacks(baseGameVersion), baseGameVersion);
+     }
+ 
++    /**
++     * Decrypts an encrypted pack in place. Native Bedrock reports a pack it cannot decrypt
++     * ("There was a problem loading pack") and joins without it, so a missing or wrong key skips the pack.
++     */
++    static boolean openForStack(final ResourcePack resourcePack, final ResourcePackLoadStateTracker.Info info) {
++        if (!resourcePack.isContentEncrypted()) {
++            return true;
++        }
++        if (info == null || info.contentKey().length == 0) {
++            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Skipping encrypted resource pack without a content key: " + resourcePack.key());
++            return false;
++        }
++        try {
++            resourcePack.decryptContent(info.contentKey(), info.contentId());
++            return true;
++        } catch (final RuntimeException e) {
++            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Skipping resource pack that could not be decrypted: " + resourcePack.key(), e);
++            return false;
++        }
++    }
++
+     private static void sendStackFinished(final UserConnection user) {
+         final PacketWrapper response = PacketWrapper.create(ServerboundBedrockPackets.RESOURCE_PACK_CLIENT_RESPONSE, user);
+         ResourcePackClientResponse.write(response, ResourcePackResponse.ResourcePackStackFinished);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/EncryptedResourcePackStackTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/EncryptedResourcePackStackTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c86c8c26d5211f32da323c1db1b1dfe69c1183f
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/EncryptedResourcePackStackTest.java
+@@ -0,0 +1,70 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackLoadStateTracker;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++
++import java.nio.ByteBuffer;
++import java.nio.charset.StandardCharsets;
++import java.util.UUID;
++import java.util.logging.Logger;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++class EncryptedResourcePackStackTest {
++
++    @Test
++    void skipsEncryptedPacksWithoutKeysOrWithTheWrongContentId() {
++        try (MockedStatic<ViaBedrock> platform = mockStatic(ViaBedrock.class)) {
++            final ViaBedrockPlatform api = mock(ViaBedrockPlatform.class);
++            when(api.getLogger()).thenReturn(Logger.getAnonymousLogger());
++            platform.when(ViaBedrock::getPlatform).thenReturn(api);
++
++            final ResourcePack noKey = encryptedPack("server-pack");
++            assertFalse(ResourcePackPackets.openForStack(noKey, null));
++            assertFalse(ResourcePackPackets.openForStack(noKey, new ResourcePackLoadStateTracker.Info(noKey.key(), new byte[0], "server-pack", null)));
++
++            // A key for different content fails decryption. The join continues without the pack instead of disconnecting.
++            final ResourcePack wrongContent = encryptedPack("server-pack");
++            assertFalse(ResourcePackPackets.openForStack(wrongContent,
++                    new ResourcePackLoadStateTracker.Info(wrongContent.key(), new byte[32], "other-pack", null)));
++        }
++    }
++
++    @Test
++    void keepsUnencryptedPacks() {
++        final InMemoryContent content = manifest();
++        final ResourcePack pack = new ResourcePack(content);
++        assertTrue(ResourcePackPackets.openForStack(pack, null));
++    }
++
++    private static ResourcePack encryptedPack(final String contentId) {
++        final InMemoryContent content = manifest();
++        final byte[] id = contentId.getBytes(StandardCharsets.UTF_8);
++        final ByteBuffer header = ByteBuffer.allocate(256);
++        header.put(new byte[]{0, 0, 0, 0}); // version
++        header.put(new byte[]{(byte) 0xFC, (byte) 0xB9, (byte) 0xCF, (byte) 0x9B}); // magic
++        header.put(new byte[8]);
++        header.put((byte) id.length).put(id);
++        content.put("contents.json", header.array());
++        return new ResourcePack(content);
++    }
++
++    private static InMemoryContent manifest() {
++        final InMemoryContent content = new InMemoryContent();
++        content.putString("manifest.json", "{\"format_version\":3,\"header\":{\"uuid\":\"" + UUID.randomUUID()
++                + "\",\"version\":\"1.0.0\",\"name\":\"test\"}}");
++        return content;
++    }
++
++}
