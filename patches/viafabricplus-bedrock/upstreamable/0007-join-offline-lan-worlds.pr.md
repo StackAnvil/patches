@@ -15,6 +15,11 @@ LAN and account-free HTTP connections use core's `AuthData.createSelfSigned`.
 The HTTP offer and game login share the same token and key, including connections without LAN discovery metadata.
 Online account connections retain their authenticated identity.
 
+## Credit
+
+The complete datagram receive and the iOS `CONNECTRESPONSE` length repair are adapted from [Peaks2000's ViaFabricPlusPeaks](https://github.com/Peaks2000/ViaFabricPlusPeaks) under GPL-3.0-or-later.
+The adapted files name the source commits and keep their copyright notices.
+
 ## Validation and remaining limits
 
 The full stack replays and builds. The add-on suite passes after the transport changes.
