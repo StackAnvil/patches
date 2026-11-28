@@ -1233,6 +1233,8 @@ keeps only declaration paths that still lead to a declared descendant. The
 player inventory with a 300-cell recipe book fell from about 160 ms to about
 93 ms per resolve in a local benchmark against the bundled UI.
 
+A sibling-scoped binding source follows native tree order: an earlier sibling or its descendant, then the binding control itself, then the control's own children. Vanilla server_form.dynamic_button's icon panel reads the texture of its child "image", which is not expanded when the panel binds, so the child's non-view bindings are evaluated for that lookup. Without this, Hive's Messenger form hid its URL button icons.
+
 diff --git a/build.gradle b/build.gradle
 index bef6f0274a0133eeb688266cc27ffa9a43b94b99..21ff138a5a7a0f21ab55f75c7e634b6154461351 100644
 --- a/build.gradle
@@ -6280,10 +6282,10 @@ index 0000000000000000000000000000000000000000..5dfbb3f8cb6cc74a7e05d034abf56dec
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f460b782b1c109ff651c6b54a263cb52bec8a70d
+index 0000000000000000000000000000000000000000..4160dc2b07f1098b44d4ae07faf16e553efad693
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
-@@ -0,0 +1,2565 @@
+@@ -0,0 +1,2634 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -7599,6 +7601,7 @@ index 0000000000000000000000000000000000000000..f460b782b1c109ff651c6b54a263cb52
 +        private final Map<UiBindings.Scope, Map<EngineKey, Map<String, JsonElement>>> engines = new IdentityHashMap<>();
 +        // Named controls under each expanding parent, in pre-order, for bindings that resolve their sibling scope.
 +        private final Deque<Map<String, Map<String, JsonElement>>> siblingScopes = new ArrayDeque<>();
++        private final Deque<BindingControl> bindingControls = new ArrayDeque<>();
 +        private int nodes;
 +
 +        private Session(final UiBindings bindings) {
@@ -8578,19 +8581,84 @@ index 0000000000000000000000000000000000000000..f460b782b1c109ff651c6b54a263cb52
 +        }
 +
 +        /**
-+         * A sibling-scoped source is the first control with that name under the same parent: an earlier sibling or
-+         * its descendant, otherwise the binding control itself. Galaxite's form image panel shares the name "image"
-+         * with its child and reads its own bound texture; a stale control from another button must not answer.
++         * A sibling-scoped source is the first control with that name under the same parent, in tree order: an earlier
++         * sibling or its descendant, then the binding control itself, then its own children. Galaxite's form image
++         * panel shares the name "image" with its child and reads its own bound texture. Vanilla
++         * server_form.dynamic_button's icon panel reads the texture of its child "image", which this pass has not
++         * expanded yet. A stale control from another button must not answer.
 +         */
 +        private Map<String, JsonElement> siblingSource(final String sourceControl, final String name, final Map<String, JsonElement> values) {
 +            final Map<String, Map<String, JsonElement>> siblings = this.siblingScopes.peek();
 +            if (siblings != null && siblings.containsKey(sourceControl)) {
 +                return siblings.get(sourceControl);
 +            }
-+            return sourceControl.equals(name) ? values : this.controls.getOrDefault(sourceControl, values);
++            if (sourceControl.equals(name)) {
++                return values;
++            }
++            final Map<String, JsonElement> child = this.childSource(sourceControl, values);
++            return child != null ? child : this.controls.getOrDefault(sourceControl, values);
++        }
++
++        /**
++         * Evaluates the non-view bindings of the binding control's direct child with this name. View bindings are left
++         * out, so a child that reads its parent cannot recurse; native icon sources bind collection or global values.
++         */
++        private Map<String, JsonElement> childSource(final String sourceControl, final Map<String, JsonElement> values) {
++            final BindingControl owner = this.bindingControls.peek();
++            if (owner == null) {
++                return null;
++            }
++            final JsonElement declared = resolveValue(owner.control().get("controls"), values, 0);
++            if (!declared.isJsonArray()) {
++                return null;
++            }
++            for (final JsonElement element : declared.getAsJsonArray()) {
++                if (!element.isJsonObject()) {
++                    continue;
++                }
++                for (final Map.Entry<String, JsonElement> entry : element.getAsJsonObject().entrySet()) {
++                    final String[] parts = substitute(entry.getKey(), values).split("@", 2);
++                    if (!parts[0].equals(sourceControl) || !entry.getValue().isJsonObject()) {
++                        continue;
++                    }
++                    final JsonObject child;
++                    if (parts.length == 2) {
++                        final String base = parts[1].contains(".") ? parts[1] : UiExpression.text(values.get("$__namespace")) + "." + parts[1];
++                        final JsonObject template = JsonUiProgram.this.template(base, this.requiredDefinitions);
++                        if (template == null) {
++                            return null;
++                        }
++                        child = template;
++                        merge(child, entry.getValue().getAsJsonObject());
++                    } else {
++                        child = entry.getValue().getAsJsonObject();
++                    }
++                    final UiBindingValues childValues = new UiBindingValues(values);
++                    declarations(child, childValues);
++                    final JsonElement bindings = resolveValue(child.get("bindings"), childValues, 0);
++                    if (bindings.isJsonArray()) {
++                        for (final JsonElement binding : bindings.getAsJsonArray()) {
++                            if (binding.isJsonObject() && !"view".equals(bindingName(binding.getAsJsonObject(), "binding_type", childValues))) {
++                                this.applyBinding(binding.getAsJsonObject(), sourceControl, childValues, owner.scope(), JsonNull.INSTANCE, new HashSet<>());
++                            }
++                        }
++                    }
++                    return childValues;
++                }
++            }
++            return null;
 +        }
 +
 +        private Set<String> bind(final JsonObject control, final String name, final Map<String, JsonElement> values, final UiBindings.Scope scope) {
++            this.bindingControls.push(new BindingControl(control, scope));
++            try {
++                return this.bindControl(control, name, values, scope);
++            } finally {
++                this.bindingControls.pop();
++            }
++        }
++
++        private Set<String> bindControl(final JsonObject control, final String name, final Map<String, JsonElement> values, final UiBindings.Scope scope) {
 +            final Set<String> bound = new HashSet<>();
 +            final JsonElement propertyBag = resolveValue(control.get("property_bag"), values, 0, true);
 +            if (propertyBag.isJsonObject()) {
@@ -8785,6 +8853,9 @@ index 0000000000000000000000000000000000000000..f460b782b1c109ff651c6b54a263cb52
 +            final String expression = bindingSource(binding, values);
 +            return binding.has("target_property_name") ? bindingName(binding, "target_property_name", values)
 +                    : binding.has("binding_name_override") ? bindingName(binding, "binding_name_override", values) : expression;
++        }
++
++        private record BindingControl(JsonObject control, UiBindings.Scope scope) {
 +        }
 +    }
 +
@@ -22192,10 +22263,10 @@ index 0000000000000000000000000000000000000000..c1222f3063d8b673fdcbd369b55000e3
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/ServerFormUiTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/ServerFormUiTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3d611152cb9ec4566cf0c4ec97a8eccab7c7ef8e
+index 0000000000000000000000000000000000000000..f7b847ab2d64e8207d5236e3b1afefa61d52f9cb
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/ServerFormUiTest.java
-@@ -0,0 +1,799 @@
+@@ -0,0 +1,828 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -22411,6 +22482,35 @@ index 0000000000000000000000000000000000000000..3d611152cb9ec4566cf0c4ec97a8ecca
 +            .get(1).getAsJsonObject().getAsJsonArray("children").get(0).getAsJsonObject();
 +        assertFalse(pending.getAsJsonArray("children").get(0).getAsJsonObject().has("texture"));
 +        assertTrue(pending.getAsJsonArray("children").get(1).getAsJsonObject().get("visible").getAsBoolean());
++    }
++
++    @Test
++    void iconPanelsShowTheirChildImageLikeVanillaDynamicButtons() {
++        // Vanilla server_form.dynamic_button binds no texture on its icon panel; the panel reads its child "image".
++        // Hive's Messenger form uses this button, so its URL icons were hidden.
++        final var ui = new ServerFormUi(List.of(definitions("""
++                {"namespace":"server_form","third_party_server_screen":{"$screen_content":"server_form.main_screen_content"},
++                 "main_screen_content":{"type":"grid","collection_name":"form_buttons","grid_item_template":"server_form.row"},
++                 "row":{"type":"stack_panel","controls":[
++                   {"panel_name":{"type":"panel","bindings":[{"binding_type":"view","source_control_name":"image",
++                     "resolve_sibling_scope":true,"source_property_name":"(not (#texture = ''))","target_property_name":"#visible"}],
++                     "controls":[{"image":{"type":"image","bindings":[
++                       {"binding_name":"#form_button_texture","binding_name_override":"#texture","binding_type":"collection","binding_collection_name":"form_buttons"},
++                       {"binding_name":"#form_button_texture_file_system","binding_name_override":"#texture_file_system","binding_type":"collection","binding_collection_name":"form_buttons"}]}}]}},
++                   {"form_button":{"type":"button","$pressed_button_name":"button.form_button_click"}}]}}
++                """)));
++        final var form = form("Pictured", "Plain");
++        final var image = new JsonObject();
++        image.addProperty("type", "url");
++        image.addProperty("data", "https://example.invalid/announcement.png");
++        form.getAsJsonArray("elements").get(0).getAsJsonObject().add("image", image);
++        final var rows = ui.resolve(form).getAsJsonObject("root").getAsJsonArray("children");
++        final var pictured = rows.get(0).getAsJsonObject().getAsJsonArray("children").get(0).getAsJsonObject();
++        final var plain = rows.get(1).getAsJsonObject().getAsJsonArray("children").get(0).getAsJsonObject();
++        assertTrue(pictured.get("visible").getAsBoolean());
++        assertEquals("https://example.invalid/announcement.png",
++                pictured.getAsJsonArray("children").get(0).getAsJsonObject().get("texture").getAsString());
++        assertFalse(plain.get("visible").getAsBoolean());
 +    }
 +
 +    @Test
