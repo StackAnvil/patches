@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 23:07:07 +0100
+Subject: [PATCH] fix(inventory): keep pending container closes through
+ dimension changes
+
+When Java closes a container, ViaBedrock forwards the close and moves
+the container to pendingCloseContainer until Bedrock answers. A
+ChangeDimension packet in that window still counts the container as
+open, so it called setCurrentContainerClosed(true). That method then
+read the cleared currentContainer to send a server-initiated close and
+threw a NullPointerException, which disconnected the player. Closing a
+chest just as a portal, respawn or teleport moved the player was
+enough.
+
+Send the server-initiated close only for a container that is still
+open. A pending close has already reached Bedrock, and its late reply
+finds no container and is cancelled.
+
+Peaks2000's ViaBedrock fork found and fixed the same crash:
+https://github.com/Peaks2000/ViaBedrock/commit/481a1b66e7f6f87a03cd8924148d22ae8cd6979d
+
+Co-authored-by: Peaks2000 <117590961+Peaks2000@users.noreply.github.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
+index d80c9d8a8184c525eb70bc375dfb051c7d9619cb..3770dc9737d1414eb5b3369291de5687f2e6bdb0 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
+@@ -128,7 +128,8 @@ public class InventoryTracker extends StoredObject {
+     }
+ 
+     public void setCurrentContainerClosed(final boolean serverInitiated) {
+-        if (serverInitiated) {
++        // A dimension change can close a container whose Java close is still pending. That close already reached Bedrock.
++        if (serverInitiated && this.currentContainer != null) {
+             PacketFactory.sendBedrockContainerClose(this.user(), this.currentContainer.containerId(), ContainerType.NONE);
+         }
+         this.currentContainer = null;
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/PendingContainerCloseTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/PendingContainerCloseTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..205c4f6db11fc30bf8a69260fca9a52bd692ebf1
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/PendingContainerCloseTest.java
+@@ -0,0 +1,57 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import net.raphimc.viabedrock.api.model.container.ChestContainer;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++
++import java.util.HashMap;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.ArgumentMatchers.*;
++import static org.mockito.Mockito.*;
++
++class PendingContainerCloseTest {
++
++    @Test
++    void dimensionChangeDuringPendingCloseClearsTheContainerWithoutAnotherClose() {
++        final Map<Class<?>, Object> storage = new HashMap<>();
++        final UserConnection user = mock(UserConnection.class);
++        when(user.get(any())).thenAnswer(call -> storage.computeIfAbsent(call.getArgument(0), key -> mock(key)));
++        try (MockedStatic<PacketFactory> packets = mockStatic(PacketFactory.class)) {
++            final InventoryTracker inventory = new InventoryTracker(user);
++            final ChestContainer chest = new ChestContainer(user, (byte) 3, null, new BlockPosition(0, 64, 0), 27);
++            inventory.setCurrentContainer(chest);
++
++            // Java closed the chest and the close went to Bedrock. A dimension change arrives before the reply.
++            inventory.markPendingClose(chest);
++            assertTrue(inventory.isContainerOpen());
++            assertDoesNotThrow(() -> inventory.setCurrentContainerClosed(true));
++
++            assertFalse(inventory.isContainerOpen());
++            assertNull(inventory.getPendingCloseContainer());
++            packets.verify(() -> PacketFactory.sendBedrockContainerClose(any(), anyByte(), any()), never());
++        }
++    }
++
++}
