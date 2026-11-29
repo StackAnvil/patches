@@ -1,0 +1,498 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 20:26:22 +0100
+Subject: [PATCH] feat(hud): present Bedrock toast requests natively
+
+ToastRequest packets were dropped. Java has no packet for a custom toast,
+so a native UI frontend now presents them with the bundled toast screen.
+
+The 1.26.60.5 client handler (REA: 0x146bb9120) creates toast type 8 with
+the raw title and content, without localization or trimming, and pushes
+it to the ToastManager (0x140fa39a0):
+- Type 8 uses the generic "popup" control of toast_screen. The controller
+  sets $popup_size to ["100% - 50px", 32] and slides the popup 32 px down
+  from the top edge over 0.5 s, then back up over 0.4 s (0x1452403c0).
+- The content line is visible only for non-empty content. The toast has
+  no icon, no button, and no achievement marker (0x14523dce0).
+- Toasts queue first in, first out with no limit, and one shows at a
+  time. A toast slides out once its 3 s default duration has passed since
+  it started showing, and the next toast starts after the slide-out
+  (0x140f9fe80, option 0x22c).
+- Showing a toast plays random.toast at volume 1 and pitch 1 (0x140fa1710).
+
+Core keeps the queue and its tick-based timing, resolves the IN and OUT
+popup scenes through the HUD factory path, and sends each phase on the
+native HUD channel with a new TOAST kind. The sound goes through the
+normal PlaySound translation at the player's position with the listener
+range bypassed, which stands in for the native UI sound. The queue is
+bounded at 1024 toasts to protect the proxy. Without a native UI frontend
+the toast is still dropped.
+
+Not established: the client checks that defer a toast while other
+screens or settings block it, the toast duration setting's default
+value, and a 12 px offset applied under an unidentified condition.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
+index b4d7eb007a3f04fa672b3d2ce544c4f1d0566962..d47126081089418f13e00827242f9ee884198cfa 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
+@@ -16,6 +16,7 @@ import net.raphimc.viabedrock.api.resourcepack.ui.HudActionbarUi;
+ import net.raphimc.viabedrock.api.resourcepack.ui.HudChatUi;
+ import net.raphimc.viabedrock.api.resourcepack.ui.HudRootUi;
+ import net.raphimc.viabedrock.api.resourcepack.ui.HudTitleUi;
++import net.raphimc.viabedrock.api.resourcepack.ui.HudToastUi;
+ import net.raphimc.viabedrock.api.resourcepack.ui.JsonUiProgram;
+ import net.raphimc.viabedrock.api.resourcepack.ui.ScoreboardUi;
+ import net.raphimc.viabedrock.api.resourcepack.ui.ServerFormUi;
+@@ -105,6 +106,14 @@ public record NativeHudInputs(int context, Kind kind, String inputs, boolean res
+         return inputs;
+     }
+ 
++    public static JsonObject toast(final String title, final String content, final HudToastUi.Phase phase) {
++        final JsonObject inputs = new JsonObject();
++        inputs.addProperty("title", title);
++        inputs.addProperty("content", content);
++        inputs.addProperty("phase", phase.name());
++        return inputs;
++    }
++
+     public static JsonObject actionbar(final String text) {
+         final JsonObject inputs = new JsonObject();
+         inputs.addProperty("text", text);
+@@ -185,6 +194,8 @@ public record NativeHudInputs(int context, Kind kind, String inputs, boolean res
+                 yield new HudChatUi(string(inputs, "text"), instances).resolve(program);
+             }
+             case SCOREBOARD -> new ScoreboardUi(string(inputs, "title"), rows(inputs)).resolve(program);
++            case TOAST -> new HudToastUi(string(inputs, "title"), string(inputs, "content"),
++                    HudToastUi.Phase.valueOf(string(inputs, "phase"))).resolve(program);
+             case ROOT -> {
+                 final List<String> names = new ArrayList<>();
+                 array(inputs, "boss_names", 256).forEach(name -> names.add(name.getAsString()));
+@@ -224,7 +235,7 @@ public record NativeHudInputs(int context, Kind kind, String inputs, boolean res
+     }
+ 
+     public enum Kind {
+-        ROOT, SCOREBOARD, CHAT, TITLE, ACTIONBAR
++        ROOT, SCOREBOARD, CHAT, TITLE, ACTIONBAR, TOAST
+     }
+ 
+ }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudFactoryUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudFactoryUi.java
+index 3be3b49b1d534eefd5139378ba6d4b232aed1db3..963ba940b19acfa683120f295c551260312c457b 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudFactoryUi.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudFactoryUi.java
+@@ -44,7 +44,7 @@ public abstract class HudFactoryUi implements UiBindings {
+     }
+ 
+     private JsonObject resolveScene(final JsonUiProgram program) {
+-        final JsonUiProgram.Resolution resolution = program.resolveHudFactory(this.factoryName, this);
++        final JsonUiProgram.Resolution resolution = this.resolution(program, this.factoryName);
+         final JsonObject root = this.factoryBranches(resolution.root());
+         if (root == null || !resolution.missingTemplates().isEmpty()) {
+             return null;
+@@ -58,6 +58,11 @@ public abstract class HudFactoryUi implements UiBindings {
+         return scene;
+     }
+ 
++    /** HUD factories live in the HUD screen. Other overlay screens override where their factory is hosted. */
++    protected JsonUiProgram.Resolution resolution(final JsonUiProgram program, final String factoryName) {
++        return program.resolveHudFactory(factoryName, this);
++    }
++
+     private JsonObject factoryBranches(final JsonObject node) {
+         if (node == null || node.has("ignored") && UiExpression.truth(node.get("ignored"))
+                 || node.has("visible") && !UiExpression.truth(node.get("visible"))) {
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudToastUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudToastUi.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f1c197dd01b4e9d7535a9fa246f7ea8ae9cf492
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudToastUi.java
+@@ -0,0 +1,69 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.ui;
++
++import com.viaversion.viaversion.libs.gson.JsonArray;
++import com.viaversion.viaversion.libs.gson.JsonElement;
++import com.viaversion.viaversion.libs.gson.JsonPrimitive;
++
++import java.util.Map;
++
++/**
++ * Resolves the generic toast popup that the 1.26.60.5 client creates for a ToastRequest packet (toast type 8).
++ * The toast screen controller supplies these values when it creates the popup factory instance: a 32 px popup
++ * that slides down from the top edge over 0.5 s and back up over 0.4 s, with raw title and content text.
++ */
++public final class HudToastUi extends HudFactoryUi {
++
++    public enum Phase {
++        IN, OUT
++    }
++
++    public HudToastUi(final String title, final String content, final Phase phase) {
++        super("toast_factory", "popup", values(title, content, phase));
++    }
++
++    @Override
++    protected JsonUiProgram.Resolution resolution(final JsonUiProgram program, final String factoryName) {
++        return program.resolveFactory("toast_screen.toast_screen_content", factoryName, this);
++    }
++
++    private static Map<String, JsonElement> values(final String title, final String content, final Phase phase) {
++        final boolean in = phase == Phase.IN;
++        return Map.ofEntries(
++                Map.entry("$popup_size", vector(new JsonPrimitive("100% - 50px"), new JsonPrimitive(32))),
++                Map.entry("$toast_offset", vector(0, 32)),
++                Map.entry("$transition_time", new JsonPrimitive(in ? 0.5 : 0.4)),
++                Map.entry("$anim_event_name", new JsonPrimitive(in ? "toast_animation_in_finished" : "toast_animation_out_finished")),
++                Map.entry("$popup_distance_from", in ? vector(0, 0) : vector(0, 32)),
++                Map.entry("$popup_distance_to", in ? vector(0, 32) : vector(0, 0)),
++                Map.entry("$popup_alpha_from", new JsonPrimitive(in ? 0 : 1)),
++                Map.entry("$popup_alpha_to", new JsonPrimitive(in ? 1 : 0)),
++                Map.entry("$popup_background_alpha_from", new JsonPrimitive(0)),
++                Map.entry("$popup_background_alpha_to", new JsonPrimitive(0)),
++                Map.entry("#toast_title", new JsonPrimitive(title)),
++                Map.entry("#toast_subtitle", new JsonPrimitive(content)),
++                Map.entry("#toast_subtitle_visible", new JsonPrimitive(!content.isEmpty())),
++                Map.entry("#toast_font_type", new JsonPrimitive("default")),
++                Map.entry("#is_achievement", new JsonPrimitive(false)),
++                Map.entry("#button_visible", new JsonPrimitive(false)),
++                Map.entry("#button_text", new JsonPrimitive("")),
++                Map.entry("#text_padding_visible", new JsonPrimitive(false)),
++                Map.entry("#toast_icon_section_content", new JsonArray()));
++    }
++
++    private static JsonArray vector(final int x, final int y) {
++        return vector(new JsonPrimitive(x), new JsonPrimitive(y));
++    }
++
++    private static JsonArray vector(final JsonElement x, final JsonElement y) {
++        final JsonArray vector = new JsonArray();
++        vector.add(x);
++        vector.add(y);
++        return vector;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index 121aa1bc3c121f049d677ef7221c91acc1bd7c26..b2916a7ee7fb4d5dd29506315d384e38287f3acd 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -157,6 +157,7 @@ public class BedrockProtocol
+         Via.getPlatform().runRepeatingSync(new BlobCacheTickTask(), 2L);
+         Via.getPlatform().runRepeatingSync(new EntityTrackerTickTask(), 1L);
+         Via.getPlatform().runRepeatingSync(new InventoryTrackerTickTask(), 1L);
++        Via.getPlatform().runRepeatingSync(new NativeToastTickTask(), 1L);
+ 
+     }
+ 
+@@ -175,6 +176,7 @@ public class BedrockProtocol
+         user.put(new NativeContainerUiState());
+         user.put(new NativeHudTitleState());
+         user.put(new NativeHudActionbarState());
++        user.put(new NativeToastQueue());
+         user.put(new NativeHudChatState());
+         user.put(new NativeHudBossBars());
+         user.put(new NativeSkinStorage(user));
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
+index 666755bf8be5f31d484ce3a1346c24b7edeb9d1a..ce541b4a394feca01f9a09c93943547ff2b9316a 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
+@@ -38,6 +38,11 @@ import net.lenni0451.mcstructs_bedrock.text.serializer.BedrockComponentSerialize
+ import net.lenni0451.mcstructs_bedrock.text.utils.BedrockTranslator;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.NativeHudInputs;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.model.PlaySound;
++import net.raphimc.viabedrock.api.resourcepack.ui.HudToastUi;
+ import net.raphimc.viabedrock.api.util.TextUtil;
+ import net.raphimc.viabedrock.api.model.NativeHudMessage;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+@@ -236,7 +241,46 @@ public final class HudPackets {
+         return TextUtil.stringToNbt(user.get(ResourcePackStorage.class).getTexts().translate(bar.name()));
+     }
+ 
++    /**
++     * Shows a toast phase through the native HUD frontend. Showing a toast plays random.toast at full volume and pitch,
++     * like the native toast manager's UI sound. A toast whose popup does not resolve is skipped.
++     */
++    public static void presentToast(final UserConnection user, final NativeToastQueue.Step step) {
++        if (step == null) {
++            return;
++        }
++        final int context = ResourcePackStorage.nativeUiContext(user, NativeHudInputs.CHANNEL);
++        final var resources = user.get(ResourcePackStorage.class);
++        if (context == 0 || new HudToastUi(step.toast().title(), step.toast().content(), step.phase())
++                .resolve(resources.getJsonUiProgram()) == null) {
++            return;
++        }
++        final PacketWrapper payload = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, user);
++        payload.write(Types.STRING, NativeHudInputs.CHANNEL);
++        payload.write(NativeHudInputs.TYPE, new NativeHudInputs(context, NativeHudInputs.Kind.TOAST,
++                NativeHudInputs.toast(step.toast().title(), step.toast().content(), step.phase()).toString(), true, step.ticks()));
++        payload.send(BedrockProtocol.class);
++        final ClientPlayerEntity player = user.get(EntityTracker.class).getClientPlayer();
++        if (step.phase() == HudToastUi.Phase.IN && player != null) {
++            final Position3f position = player.position();
++            final PacketWrapper sound = PacketWrapper.create(ClientboundBedrockPackets.PLAY_SOUND, user);
++            sound.write(PlaySound.TYPE, new PlaySound("random.toast", new BlockPosition((int) (position.x() * 8),
++                    (int) (position.y() * 8), (int) (position.z() * 8)), 1F, 1F, 0, true, null, null));
++            sound.send(BedrockProtocol.class, false);
++        }
++    }
++
+     public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.TOAST_REQUEST, null, wrapper -> {
++            wrapper.cancel();
++            final String title = wrapper.read(BedrockTypes.STRING); // title
++            final String content = wrapper.read(BedrockTypes.STRING); // content
++            // Java has no packet for a custom toast, so only a native UI frontend can present one.
++            if (ResourcePackStorage.nativeUiContext(wrapper.user(), NativeHudInputs.CHANNEL) == 0) {
++                return;
++            }
++            presentToast(wrapper.user(), wrapper.user().get(NativeToastQueue.class).add(new NativeToastQueue.Toast(title, content)));
++        });
+         protocol.registerClientbound(ClientboundBedrockPackets.PLAYER_LIST, null, wrapper -> {
+             final PlayerListStorage playerListStorage = wrapper.user().get(PlayerListStorage.class);
+             final ScoreboardTracker scoreboardTracker = wrapper.user().get(ScoreboardTracker.class);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueue.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueue.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..609bf8b3e54da054953005fa0da6cbb1d70be5cd
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueue.java
+@@ -0,0 +1,80 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++import net.raphimc.viabedrock.api.resourcepack.ui.HudToastUi;
++
++import java.util.ArrayDeque;
++import java.util.Deque;
++
++/**
++ * Orders ToastRequest toasts like the 1.26.60.5 ToastManager: first in, first out, one popup at a time. A toast
++ * slides out once 3 s have passed since it started showing, the default toast duration including the slide-in,
++ * and the next toast starts after the 0.4 s slide-out ends.
++ */
++public final class NativeToastQueue implements StorableObject {
++
++    public static final int DISPLAY_TICKS = 60;
++    public static final int SLIDE_OUT_TICKS = 8;
++    // The native queue has no limit. This bound only protects the proxy from a server that floods toasts.
++    private static final int MAX_QUEUED = 1024;
++
++    private final Deque<Toast> queued = new ArrayDeque<>();
++    private Toast current;
++    private HudToastUi.Phase phase;
++    private int elapsed;
++
++    /** Queues a toast. Returns the toast to show now when no toast is on screen. */
++    public Step add(final Toast toast) {
++        if (this.queued.size() >= MAX_QUEUED) {
++            return null;
++        }
++        this.queued.addLast(toast);
++        return this.current == null ? this.next() : null;
++    }
++
++    /** Advances one tick. Returns the phase change to present, or null when the screen keeps its toast. */
++    public Step tick() {
++        if (this.current == null) {
++            return this.next();
++        }
++        this.elapsed++;
++        if (this.phase == HudToastUi.Phase.IN && this.elapsed >= DISPLAY_TICKS) {
++            this.phase = HudToastUi.Phase.OUT;
++            this.elapsed = 0;
++            return new Step(this.current, HudToastUi.Phase.OUT);
++        }
++        if (this.phase == HudToastUi.Phase.OUT && this.elapsed >= SLIDE_OUT_TICKS) {
++            // The native manager takes the next toast on its following update.
++            this.current = null;
++        }
++        return null;
++    }
++
++    private Step next() {
++        this.current = this.queued.pollFirst();
++        if (this.current == null) {
++            return null;
++        }
++        this.phase = HudToastUi.Phase.IN;
++        this.elapsed = 0;
++        return new Step(this.current, HudToastUi.Phase.IN);
++    }
++
++    public record Toast(String title, String content) {
++    }
++
++    public record Step(Toast toast, HudToastUi.Phase phase) {
++
++        /** The frontend keeps a scene until core replaces it, so the slide-in scene outlives the deadline. */
++        public int ticks() {
++            return this.phase == HudToastUi.Phase.IN ? DISPLAY_TICKS + SLIDE_OUT_TICKS : SLIDE_OUT_TICKS;
++        }
++
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/task/NativeToastTickTask.java b/src/main/java/net/raphimc/viabedrock/protocol/task/NativeToastTickTask.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ddbeaf0dcf262e7ad2a04cf8b913d0712ee8cdb
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/task/NativeToastTickTask.java
+@@ -0,0 +1,37 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.task;
++
++import com.viaversion.viaversion.api.Via;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.packet.HudPackets;
++import net.raphimc.viabedrock.protocol.storage.NativeToastQueue;
++
++/** Advances queued ToastRequest toasts once per tick on each connection's event loop. */
++public class NativeToastTickTask implements Runnable {
++
++    @Override
++    public void run() {
++        for (UserConnection info : Via.getManager().getConnectionManager().getConnections()) {
++            final NativeToastQueue toasts = info.get(NativeToastQueue.class);
++            if (toasts != null) {
++                info.getChannel().eventLoop().submit(() -> {
++                    if (!info.getChannel().isActive()) {
++                        return;
++                    }
++
++                    try {
++                        HudPackets.presentToast(info, toasts.tick());
++                    } catch (final Throwable e) {
++                        BedrockProtocol.kickForIllegalState(info, "Error ticking toasts. See console for details.", e);
++                    }
++                });
++            }
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudToastUiTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudToastUiTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..46850cd4b81576d248d54bf9349caae7a5317e88
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudToastUiTest.java
+@@ -0,0 +1,59 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.ui;
++
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import org.junit.jupiter.api.Assumptions;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class HudToastUiTest {
++
++    @Test
++    void requestToastSlidesTheBundledPopupInAndOutWithRawText() {
++        Assumptions.assumeTrue(HudToastUi.class.getResource("/assets/viabedrock/builtin_ui.zip") != null);
++        final var program = new ResourcePackStorage(List.of()).getJsonUiProgram();
++
++        final var shown = nodes(new HudToastUi("menu.title", "Body", HudToastUi.Phase.IN).resolve(program));
++        final JsonObject popup = named(shown, "popup");
++        assertEquals("[\"100% - 50px\",32]", popup.get("size").toString());
++        assertEquals("[{\"anim_type\":\"offset\",\"easing\":\"linear\",\"from\":[0,0],\"to\":[0,32],\"duration\":0.5,"
++                + "\"end_event\":\"toast_animation_in_finished\"}]", popup.getAsJsonObject("animation_program").get("tracks").toString());
++        assertEquals("menu.title", named(shown, "title").get("text").getAsString());
++        assertEquals("Body", named(shown, "subtext").get("text").getAsString());
++
++        final var hidden = nodes(new HudToastUi("menu.title", "", HudToastUi.Phase.OUT).resolve(program));
++        assertEquals("[{\"anim_type\":\"offset\",\"easing\":\"linear\",\"from\":[0,32],\"to\":[0,0],\"duration\":0.4,"
++                + "\"end_event\":\"toast_animation_out_finished\"}]",
++                named(hidden, "popup").getAsJsonObject("animation_program").get("tracks").toString());
++        assertTrue(named(shown, "subtext_offset").get("visible").getAsBoolean());
++        assertFalse(named(hidden, "subtext_offset").get("visible").getAsBoolean(), "empty content hides the content line");
++    }
++
++    private static List<JsonObject> nodes(final JsonObject scene) {
++        assertNotNull(scene);
++        final var nodes = new ArrayList<JsonObject>();
++        collect(scene.getAsJsonObject("root"), nodes);
++        return nodes;
++    }
++
++    private static void collect(final JsonObject node, final List<JsonObject> nodes) {
++        nodes.add(node);
++        if (node.has("children")) {
++            node.getAsJsonArray("children").forEach(child -> collect(child.getAsJsonObject(), nodes));
++        }
++    }
++
++    private static JsonObject named(final List<JsonObject> nodes, final String name) {
++        return nodes.stream().filter(node -> node.get("name").getAsString().equals(name)).findFirst().orElseThrow();
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueueTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueueTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bbd82083dbf91338a2a607df222a9c9bd8d307f
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueueTest.java
+@@ -0,0 +1,34 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import net.raphimc.viabedrock.api.resourcepack.ui.HudToastUi;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++class NativeToastQueueTest {
++
++    @Test
++    void toastsShowInOrderForThreeSecondsEachAndThenSlideOut() {
++        final NativeToastQueue queue = new NativeToastQueue();
++        final var first = new NativeToastQueue.Toast("first", "");
++        final var second = new NativeToastQueue.Toast("second", "body");
++
++        assertEquals(new NativeToastQueue.Step(first, HudToastUi.Phase.IN), queue.add(first));
++        assertNull(queue.add(second), "a second toast waits for the first");
++        for (int tick = 1; tick < 60; tick++) {
++            assertNull(queue.tick());
++        }
++        assertEquals(new NativeToastQueue.Step(first, HudToastUi.Phase.OUT), queue.tick());
++        for (int tick = 1; tick <= 8; tick++) {
++            assertNull(queue.tick(), "the slide-out finishes before the next toast");
++        }
++        assertEquals(new NativeToastQueue.Step(second, HudToastUi.Phase.IN), queue.tick());
++    }
++
++}
