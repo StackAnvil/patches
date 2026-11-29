@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 20:14:30 +0100
+Subject: [PATCH] feat(sound): send the native mining hit sound to the server
+
+The Bedrock client sends exactly one sound to the server: the Hit sound
+of a block it keeps mining while block breaking is not server
+authoritative. The server relays it to nearby players, so without it
+other players did not hear a Java player mine. Every other client sound,
+including placing, swinging, eating, and doors, plays only locally.
+
+Evidence from the 1.26.60.5 client (REA, single-function analyses):
+- The block-breaking progress function 0x14376a630 is the only caller of
+  the client send path 0x141ec8a20, which queues the packet for the
+  server (tag 0 in the drain at 0x141ecabc0). The generic client sound
+  paths only play locally.
+- It sends on a continued tick for the same block, never on the start
+  tick, and only when `now` is past a deadline. The deadline then moves
+  to now + 200 ms. The GameMode constructor 0x1437682b0 sets this
+  constant interval, and no abort, target change, or completion resets
+  the deadline. Creative breaking sends nothing.
+- The packet uses the Hit event at the block centre, the mined block's
+  runtime ID as data, actor unique ID -1, and no baby, global, or
+  fire-at values.
+- The branch depends on the StartGame server-authoritative block breaking
+  flag. With it on, the client only plays the sound locally.
+- The server handler 0x1422b80b0 kicks the sender with KickedForExploit
+  when server-authoritative sounds are on. Store that StartGame flag and
+  never send then, even though the client-side flag that matches it was
+  not traced.
+
+The server relays the sound to every nearby player, including the
+sender. The existing local mining-sound filter already drops that echo.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 3d4eb2e1f85c3864a008b853d5ece0227450fce3..655b56f84ee10ba7416d180fa4878ab2f1b159e8 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -965,6 +965,7 @@ public final class ClientPlayerPackets {
+                 if (!gameSession.isBlockBreakingServerAuthoritative()) {
+                     final ClientPlayerEntity.BlockBreakingInfo blockBreakingInfo = clientPlayer.blockBreakingInfo();
+                     clientPlayer.addAuthInputBlockAction(new ClientPlayerEntity.AuthInputBlockAction(PlayerActionType.CrackBlock, blockBreakingInfo.position(), blockBreakingInfo.direction().ordinal()));
++                    sendMiningHitSound(wrapper.user(), gameSession, clientPlayer, blockBreakingInfo.position());
+                 }
+             } else {
+                 clientPlayer.addAuthInputData(PlayerAuthInputData.MissedSwing);
+@@ -972,6 +973,29 @@ public final class ClientPlayerPackets {
+         });
+     }
+ 
++    /**
++     * Without server-authoritative block breaking, the native client sends the Hit sound of the block it keeps mining,
++     * and the server relays it to nearby players. It is the only sound the native client sends. A server with
++     * server-authoritative sounds disconnects a client that sends one, so the sound stays local there.
++     */
++    static void sendMiningHitSound(final UserConnection user, final GameSessionStorage gameSession,
++                                   final ClientPlayerEntity clientPlayer, final BlockPosition position) {
++        if (gameSession.isSoundServerAuthoritative() || clientPlayer.javaGameMode() == GameMode.CREATIVE
++                || !user.get(BlockInteractionSoundTracker.class).takeMiningHit()) {
++            return;
++        }
++        final PacketWrapper sound = PacketWrapper.create(ServerboundBedrockPackets.LEVEL_SOUND_EVENT, user);
++        sound.write(BedrockTypes.STRING, "hit"); // sound event
++        sound.write(BedrockTypes.POSITION_3F, new Position3f(position.x() + 0.5F, position.y() + 0.5F, position.z() + 0.5F)); // position
++        sound.write(BedrockTypes.VAR_INT, user.get(ChunkTracker.class).getBlockState(position)); // data: mined block runtime id
++        sound.write(BedrockTypes.STRING, ""); // entity identifier
++        sound.write(Types.BOOLEAN, false); // is baby mob
++        sound.write(Types.BOOLEAN, false); // is global sound
++        sound.write(BedrockTypes.LONG_LE, -1L); // entity unique id
++        sound.write(BedrockTypes.OPTIONAL_POSITION_3F, null); // fire at position
++        sound.sendToServer(BedrockProtocol.class);
++    }
++
+     static CompletedPredictions completedPredictions(final PlayerPredictionStorage players, final VehiclePredictionStorage vehicles,
+                                                     final Entity vehicle, final Position3f playerPosition) {
+         final PlayerPrediction frame = players.take();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index f2c324e8e65d5831afd2ee96bf8c81018b19b26a..89292174240d3fc5c3d4d3728c68e11ccc08911c 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -307,7 +307,7 @@ public final class JoinPackets {
+                 wrapper.read(BedrockTypes.UUID); // world template id
+                 wrapper.read(Types.BOOLEAN); // client side generation
+                 final boolean hashedRuntimeBlockIds = wrapper.read(Types.BOOLEAN); // use hashed block runtime ids
+-                wrapper.read(Types.BOOLEAN); // server authoritative sounds
++                final boolean soundServerAuthoritative = wrapper.read(Types.BOOLEAN); // server authoritative sounds
+                 readServerConfiguration(wrapper);
+                 wrapper.read(BedrockTypes.STRING); // server id
+                 wrapper.read(BedrockTypes.STRING); // scenario id
+@@ -363,6 +363,7 @@ public final class JoinPackets {
+                 gameSession.setCommandsEnabled(commandsEnabled);
+                 gameSession.setInventoryServerAuthoritative(inventoryServerAuthoritative);
+                 gameSession.setBlockBreakingServerAuthoritative(blockBreakingServerAuthoritative);
++                gameSession.setSoundServerAuthoritative(soundServerAuthoritative);
+ 
+                 final PlayerAbilities playerAbilities = new PlayerAbilities(entityUniqueId, (byte) playerPermission, (byte) CommandPermissionLevel.Any.getValue());
+                 final ClientPlayerEntity clientPlayer = new ClientPlayerEntity(wrapper.user(), entityRuntimeId, wrapper.user().getProtocolInfo().getUuid(), playerAbilities);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/BlockInteractionSoundTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/BlockInteractionSoundTracker.java
+index 6a00163aaaee42e5b2b392e6cd4ed7c5f444fe92..8ab9bdf1873e2bab3ab01b7b898341a30197c6c4 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/BlockInteractionSoundTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/BlockInteractionSoundTracker.java
+@@ -25,11 +25,14 @@ public final class BlockInteractionSoundTracker implements StorableObject {
+     private static final long MAX_AGE_NANOS = 2_000_000_000L;
+     private static final long BREAK_EVENT_AGE_NANOS = 500_000_000L;
+     private static final int MAX_PENDING = 8;
++    private static final long MINING_HIT_INTERVAL_NANOS = 200_000_000L;
+ 
+     private final ArrayDeque<PendingSound> pending = new ArrayDeque<>();
+     private final ArrayDeque<PendingBreakSound> pendingBreakSounds = new ArrayDeque<>();
+     private final LongSupplier clock;
+     private BlockPosition miningPosition;
++    private boolean miningHitScheduled;
++    private long nextMiningHit;
+ 
+     public BlockInteractionSoundTracker() {
+         this(System::nanoTime);
+@@ -72,6 +75,21 @@ public final class BlockInteractionSoundTracker implements StorableObject {
+         this.miningPosition = position;
+     }
+ 
++    /**
++     * Whether a continued mining tick sends the native Hit sound now. The native game mode keeps one 200 ms deadline
++     * for the player and sends only after it has passed. Aborting, changing the target, or finishing a block does not
++     * reset it, so the first continued tick of the next block can send at once.
++     */
++    public boolean takeMiningHit() {
++        final long now = this.clock.getAsLong();
++        if (this.miningHitScheduled && now - this.nextMiningHit <= 0) {
++            return false;
++        }
++        this.miningHitScheduled = true;
++        this.nextMiningHit = now + MINING_HIT_INTERVAL_NANOS;
++        return true;
++    }
++
+     public void stopMining(final BlockPosition position) {
+         if (position.equals(this.miningPosition)) {
+             this.miningPosition = null;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+index 4fdf150878e15aba26acf1fac0bf5adde2e0d1b7..55e3f6accd2526e09ef75a45bd10d6d2863eeb6f 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+@@ -58,6 +58,7 @@ public class GameSessionStorage extends StoredObject {
+     private boolean inventoryServerAuthoritative;
+     private boolean itemRegistryReceived;
+     private boolean blockBreakingServerAuthoritative;
++    private boolean soundServerAuthoritative;
+ 
+     private boolean immutableWorld;
+     private TextComponent deathMessage;
+@@ -230,6 +231,14 @@ public class GameSessionStorage extends StoredObject {
+         this.blockBreakingServerAuthoritative = blockBreakingServerAuthoritative;
+     }
+ 
++    public boolean isSoundServerAuthoritative() {
++        return this.soundServerAuthoritative;
++    }
++
++    public void setSoundServerAuthoritative(final boolean soundServerAuthoritative) {
++        this.soundServerAuthoritative = soundServerAuthoritative;
++    }
++
+     public boolean isImmutableWorld() {
+         return this.immutableWorld;
+     }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/BlockInteractionSoundTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/BlockInteractionSoundTrackerTest.java
+index 653af93e4e960c52ee5b0594563a21e0ce6c4902..e828d9a2c3fc243f75c158e0f7aaf69d5762a353 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/BlockInteractionSoundTrackerTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/BlockInteractionSoundTrackerTest.java
+@@ -179,4 +179,20 @@ class BlockInteractionSoundTrackerTest {
+         assertFalse(tracker.consumeLocallyPlayedDoorEvent(position));
+     }
+ 
++    @Test
++    void miningHitSoundSendsOncePer200MillisecondsAcrossTargets() {
++        final AtomicLong clock = new AtomicLong(-5_000_000_000L);
++        final BlockInteractionSoundTracker tracker = new BlockInteractionSoundTracker(clock::get);
++
++        assertTrue(tracker.takeMiningHit());
++        clock.addAndGet(150_000_000L);
++        assertFalse(tracker.takeMiningHit());
++        tracker.stopMining(new BlockPosition(0, 64, 0));
++        tracker.startMining(new BlockPosition(1, 64, 0));
++        clock.addAndGet(50_000_000L);
++        assertFalse(tracker.takeMiningHit(), "a new target keeps the deadline, which needs time strictly past it");
++        clock.addAndGet(1L);
++        assertTrue(tracker.takeMiningHit());
++    }
++
+ }
