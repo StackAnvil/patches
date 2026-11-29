@@ -87,7 +87,7 @@ public final class NativeCaptureProxy {
             } finally { loops.shutdownGracefully().sync(); }
         } catch (Throwable error) {
             // SDK exceptions can contain signed tokens or CDN URLs. Never print their messages.
-            System.err.println("Native capture failed: " + error.getClass().getSimpleName());
+            System.err.println("Native capture failed: " + describe(error));
             System.exit(1);
         }
     }
@@ -157,6 +157,21 @@ public final class NativeCaptureProxy {
         return new Identity(keys, fresh.getMinecraftMultiplayerToken().getUpToDate().getToken(), true);
     }
 
+    /** The cause chain without tokens: verifier and transport messages name the failed check, not credentials. */
+    static String describe(Throwable error) {
+        StringBuilder text = new StringBuilder();
+        int depth = 0;
+        for (Throwable cause = error; cause != null && depth < 8; cause = cause.getCause(), depth++) {
+            if (depth > 0) text.append(" <- ");
+            text.append(cause.getClass().getSimpleName());
+            String message = cause.getMessage();
+            if (message != null && !message.isBlank() && !message.contains("eyJ")) {
+                text.append(": ").append(message.length() > 200 ? message.substring(0, 200) : message);
+            }
+            if (cause.getCause() == cause) break;
+        }
+        return text.toString();
+    }
     private final class Session extends SimpleChannelInboundHandler<ByteBuf> {
         private Channel upstream;
         private volatile Channel downstream;
@@ -288,7 +303,7 @@ public final class NativeCaptureProxy {
             System.err.println("Native pack observation failed: " + error.getClass().getSimpleName());
         }
         private void fail(Throwable error) {
-            System.err.println("Native connection failed: " + error.getClass().getSimpleName());
+            System.err.println("Native connection failed: " + describe(error));
             upstream.close();
             if (downstream != null) downstream.close();
         }

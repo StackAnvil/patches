@@ -52,6 +52,12 @@ public final class NativeCaptureSelfTest {
         properties.put("ServerAddress", "target.example:19132");
         if (!new Gson().toJsonTree(properties).equals(new Gson().toJsonTree(claims))) throw new AssertionError("Native claims changed");
         authenticatedIdentity(original, relay, source);
+        String mismatch = NativeCaptureProxy.describe(new java.util.concurrent.CompletionException(
+                new IllegalArgumentException("Native client and saved account differ")));
+        if (!mismatch.contains("Native client and saved account differ")) throw new AssertionError("Native failure lost its reason");
+        if (NativeCaptureProxy.describe(new IllegalStateException("token " + source)).contains("eyJ")) {
+            throw new AssertionError("Native failure exposed a token");
+        }
         offlineSignalingIdentity(source, original);
         if (!NativeCaptureIdentity.offlineClientKey(source).equals(original.getPublic())) throw new AssertionError("Offline client key changed");
         for (boolean bareInfo : List.of(false, true)) {

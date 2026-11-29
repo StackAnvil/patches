@@ -1076,15 +1076,16 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
         if (existsSync(join(proxyHome, name))) await chmod(join(proxyHome, name), 0o600);
     }
   }
-  if (
-    client === "native" &&
-    /Native connection failed:|Native capture failed:/u.test(
+  if (client === "native") {
+    // The relay reports the failed check, such as an account mismatch, without credentials.
+    const failure = /(?:Native connection failed|Native capture failed): ([^\n]*)/u.exec(
       await logText(join(directory, "proxy.log")),
-    )
-  )
-    throw new Error(
-      "The native recorder failed. Read its private proxy log; this capture is incomplete.",
     );
+    if (failure)
+      throw new Error(
+        `The native recorder failed: ${failure[1]}. This capture is incomplete; read its private proxy log.`,
+      );
+  }
   if (
     client === "native" &&
     /Native pack observation failed:/u.test(await logText(join(directory, "proxy.log")))
