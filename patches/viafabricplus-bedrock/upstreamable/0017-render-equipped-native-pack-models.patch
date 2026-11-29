@@ -429,15 +429,25 @@ carry the holder's queries, so parsing rewrites an owner query to
 `context.owning_entity ? query : 0`, and attachable contexts set
 owning_entity. Galaxite's blasters choose their team texture, tier
 crystals, recoil and reload slot this way. Vanilla 1.26.60 armor and
-spear attachables read owner variables through the same arrow. Those
-still read 0, because the holder's script variables live in its own
-animation runtime.
+spear attachables read owner variables through the same arrow, for
+example c.owning_entity->v.use_dedicated_baby_armor. After the holder
+samples its graph in each perspective, a copy of its variables goes to
+the attachable context, and parsing moves owner variable reads onto
+that copy. The copy keeps the attachable's own variables separate.
+Parent setup runs inside the holder's runtime, so there the owner
+variables are that runtime's own.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
-index e20615944b57ed1026269910b9f1a0ecf951ced4..bfd98caf7d065ebeffd69562d2e88f49b7fb4656 100644
+index e20615944b57ed1026269910b9f1a0ecf951ced4..9639590060e96842afc6dc7cf98f28dfec49d8d9 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
-@@ -30,6 +30,7 @@ import net.raphimc.viabedrock.api.model.NativeAnimationControllers;
+@@ -25,11 +25,13 @@ import java.util.WeakHashMap;
+ import java.util.function.Consumer;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ import net.raphimc.viabedrock.api.model.NativeAnimationControllers;
++import org.redlance.mocha.runtime.value.Value;
+ 
+ /** A resource-defined actor graph with shared variables and independent playback clocks. */
  public final class BedrockActorAnimation {
      // Values contain parsed resources only. They must not retain their weak storage keys.
      private static final Map<ResourcePackStorage, ServerResources> SERVER_RESOURCES = new WeakHashMap<>();
@@ -445,7 +455,7 @@ index e20615944b57ed1026269910b9f1a0ecf951ced4..bfd98caf7d065ebeffd69562d2e88f49
  
      private record ServerResources(Map<String, JsonObject> animations,
                                     Map<String, ControllerResource> controllers,
-@@ -94,31 +95,55 @@ public final class BedrockActorAnimation {
+@@ -94,31 +96,55 @@ public final class BedrockActorAnimation {
                  resources.animations(), resources.controllers(), resources.effects());
      }
  
@@ -516,7 +526,7 @@ index e20615944b57ed1026269910b9f1a0ecf951ced4..bfd98caf7d065ebeffd69562d2e88f49
          }
      }
  
-@@ -629,6 +654,12 @@ public final class BedrockActorAnimation {
+@@ -629,6 +655,12 @@ public final class BedrockActorAnimation {
              return this.pose;
          }
  
@@ -529,7 +539,17 @@ index e20615944b57ed1026269910b9f1a0ecf951ced4..bfd98caf7d065ebeffd69562d2e88f49
          private void sound(final BedrockAnimationSound sound) {
              if (this.soundOutput == null) return;
              final SoundCue cue = this.soundCue(sound);
-@@ -664,6 +695,11 @@ public final class BedrockActorAnimation {
+@@ -654,6 +686,9 @@ public final class BedrockActorAnimation {
+ 
+         public boolean hasCompleteQueries() { return this.molang.hasCompleteQueries(); }
+ 
++        /** The variables this actor's scripts hold after its latest sample, as attachables read them. */
++        public Value variables() { return this.molang.variablesSnapshot(); }
++
+         /** Uses the variables left by the sampled graph, without rerunning actor scripts. */
+         public Visibility visibility() {
+             return BedrockActorAnimation.this.visibility.sample(this.molang);
+@@ -664,6 +699,11 @@ public final class BedrockActorAnimation {
              return controllers.select(this.molang, true);
          }
  
@@ -806,40 +826,70 @@ index 0000000000000000000000000000000000000000..1bb23b4accbc33b61387f60468b0d473
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java
-index 6e3fe9c64f0472779dba43a7f022564e821a5446..419745e160cfd1ffc61fa55259b0cdaaeece3334 100644
+index 6e3fe9c64f0472779dba43a7f022564e821a5446..23054d451be78eecb5d1fde708b005e96cad6057 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java
-@@ -43,6 +43,8 @@ import java.util.function.Supplier;
+@@ -43,6 +43,10 @@ import java.util.function.Supplier;
  
  /** Actor-local variables and frame queries for parsed Molang expressions. */
  final class BedrockMolang {
 +    /** The context entry attachables set while an owner draws them. */
 +    private static final String OWNING_ENTITY = "owning_entity";
++    /** The holder's variables, which owner variable reads use in place of the attachable's own. */
++    static final String OWNING_ENTITY_VARIABLES = "owning_entity_variables";
      private final MolangInterpreter<?> engine = MolangInterpreter.standard();
      private Map<String, ?> queries = Map.of();
      private final BedrockMolangVariables variables = new BedrockMolangVariables();
-@@ -102,6 +104,9 @@ final class BedrockMolang {
+@@ -102,6 +106,16 @@ final class BedrockMolang {
  
      boolean hasCompleteQueries() { return this.missingQueries.isEmpty(); }
  
 +    /** The queries this frame read without a supplied value, sorted for diagnostics. */
 +    java.util.List<String> missingQueries() { return this.missingQueries.stream().sorted().toList(); }
 +
++    /** A detached copy of this runtime's variables for scripts that read them as their owner's. */
++    Value variablesSnapshot() {
++        final BedrockMolangVariables snapshot = new BedrockMolangVariables();
++        snapshot.setAllFrom(this.variables);
++        return snapshot;
++    }
++
      BedrockMolang copy() {
          final BedrockMolang copy = new BedrockMolang();
          copy.variables.setAllFrom(this.variables);
-@@ -301,6 +306,10 @@ final class BedrockMolang {
+@@ -169,7 +183,14 @@ final class BedrockMolang {
+     }
+ 
+     void context(final Map<String, ?> values) {
+-        this.binding("context", values);
++        if (values.containsKey(OWNING_ENTITY) && !values.containsKey(OWNING_ENTITY_VARIABLES)) {
++            // Parent setup runs in the holder's own runtime, so its owner variables are this runtime's variables.
++            final Map<String, Object> owned = new HashMap<>(values);
++            owned.put(OWNING_ENTITY_VARIABLES, this.variables);
++            this.binding("context", owned);
++        } else {
++            this.binding("context", values);
++        }
+         this.engine.scope().set("c", this.engine.scope().get("context"));
+     }
+ 
+@@ -301,6 +322,15 @@ final class BedrockMolang {
                  case BinaryExpression value -> {
                      final Expression left = this.normalize(value.left(), depth + 1),
                              right = this.normalize(value.right(), depth + 1);
 +                    // Attachable frames already carry their owner's queries, so the owner's query is the frame's query.
 +                    // Without an owner the native arrow yields 0.
-+                    if (value.op() == BinaryExpression.Op.ARROW && owningEntity(value.left()) && ownerQuery(value.right()))
-+                        yield new TernaryConditionalExpression(left, right, FloatExpression.ZERO);
++                    if (value.op() == BinaryExpression.Op.ARROW && owningEntity(value.left())) {
++                        if (ownerQuery(value.right()))
++                            yield new TernaryConditionalExpression(left, right, FloatExpression.ZERO);
++                        final Expression variable = ownerVariable(right);
++                        if (variable != null)
++                            yield new TernaryConditionalExpression(left, variable, FloatExpression.ZERO);
++                    }
                      yield new BinaryExpression(value.op(), left, right);
                  }
                  case UnaryExpression value ->
-@@ -333,6 +342,18 @@ final class BedrockMolang {
+@@ -333,6 +363,29 @@ final class BedrockMolang {
              };
          }
  
@@ -848,6 +898,17 @@ index 6e3fe9c64f0472779dba43a7f022564e821a5446..419745e160cfd1ffc61fa55259b0cdaa
 +                    && access.property().equalsIgnoreCase(OWNING_ENTITY)
 +                    && access.object() instanceof IdentifierExpression object
 +                    && (object.name().equalsIgnoreCase("context") || object.name().equalsIgnoreCase("c"));
++        }
++
++        /** Moves a variable read such as v.name or v.group.name onto the holder's variables in the context. */
++        private static Expression ownerVariable(final Expression expression) {
++            if (!(expression instanceof AccessExpression access)) return null;
++            if (access.object() instanceof IdentifierExpression root
++                    && (root.name().equalsIgnoreCase("variable") || root.name().equalsIgnoreCase("v")))
++                return new AccessExpression(new AccessExpression(new IdentifierExpression("context"), OWNING_ENTITY_VARIABLES),
++                        access.property());
++            final Expression object = ownerVariable(access.object());
++            return object == null ? null : new AccessExpression(object, access.property());
 +        }
 +
 +        private static boolean ownerQuery(final Expression expression) {
@@ -1328,10 +1389,10 @@ index 0000000000000000000000000000000000000000..1ea81dc9c9eb6dbec10fa16d47e6e492
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerAttachables.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerAttachables.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0dcd5f3b6a779099071c921304dfc8d53d20c3a1
+index 0000000000000000000000000000000000000000..16562caaf1233bd6460dc60d9f2575972afe5de2
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerAttachables.java
-@@ -0,0 +1,566 @@
+@@ -0,0 +1,578 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1378,6 +1439,8 @@ index 0000000000000000000000000000000000000000..0dcd5f3b6a779099071c921304dfc8d5
 +import net.raphimc.viabedrock.api.util.StringUtil;
 +import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +import org.joml.Matrix4f;
++import org.redlance.mocha.runtime.value.MutableObjectBinding;
++import org.redlance.mocha.runtime.value.Value;
 +
 +/** Native equipped pack models, with independent equipment lifetimes and connection-owned resources. */
 +public final class BedrockPlayerAttachables {
@@ -1393,6 +1456,7 @@ index 0000000000000000000000000000000000000000..0dcd5f3b6a779099071c921304dfc8d5
 +    private static final Map<String, BedrockAttachableBindings> BINDINGS = new HashMap<>();
 +    private static final Map<String, com.viaversion.viaversion.libs.gson.JsonObject> TEXTURE_MESHES = new HashMap<>();
 +    private static final Map<Avatar, BedrockEquipmentCache<Equipped>> FIRST_PERSON = new WeakHashMap<>();
++    private static final Map<Avatar, Value> OWNER_VARIABLES = new WeakHashMap<>();
 +    private static final Map<MaterialKey, RenderType> RENDER_TYPES = new LinkedHashMap<>(16, 0.75F, true) {
 +        @Override
 +        protected boolean removeEldestEntry(final Map.Entry<MaterialKey, RenderType> eldest) { return this.size() > 256; }
@@ -1406,12 +1470,13 @@ index 0000000000000000000000000000000000000000..0dcd5f3b6a779099071c921304dfc8d5
 +    }
 +
 +    public static List<Surface> extract(final Avatar entity, final AvatarRenderState state, final float partialTick) {
-+        return extract(entity, state, partialTick, false, null, null, null);
++        return extract(entity, state, partialTick, false, null, null, null, OWNER_VARIABLES.get(entity));
 +    }
 +
 +    static List<Surface> firstPerson(final Avatar entity, final AvatarRenderState state, final float partialTick,
-+                                      final ItemStack main, final ItemStack off, final BedrockActorAnimation.Frame input) {
-+        return extract(entity, state, partialTick, true, main, off, input);
++                                      final ItemStack main, final ItemStack off, final BedrockActorAnimation.Frame input,
++                                      final Value ownerVariables) {
++        return extract(entity, state, partialTick, true, main, off, input, ownerVariables);
 +    }
 +
 +    private static ResourcePackStorage resources(final Avatar entity) {
@@ -1477,7 +1542,7 @@ index 0000000000000000000000000000000000000000..0dcd5f3b6a779099071c921304dfc8d5
 +
 +    private static List<Surface> extract(final Avatar entity, final AvatarRenderState state, final float partialTick,
 +                                          final boolean firstPerson, final ItemStack main, final ItemStack off,
-+                                          final BedrockActorAnimation.Frame input) {
++                                          final BedrockActorAnimation.Frame input, final Value ownerVariables) {
 +        final ResourcePackStorage packs = resources(entity);
 +        if (packs == null) return List.of();
 +        final var glintFrame = BedrockActorGlintFrames.current();
@@ -1498,7 +1563,9 @@ index 0000000000000000000000000000000000000000..0dcd5f3b6a779099071c921304dfc8d5
 +            final boolean hand = slot == EquipmentSlot.MAINHAND || slot == EquipmentSlot.OFFHAND;
 +            final var appearance = BedrockShieldPatterns.get(stack);
 +            if (hand && requiresBannerAtlas(stack) && !appearance.patterned()) continue;
-+            final Map<String, Object> context = context(firstPerson, slot);
++            final Map<String, Object> context = new HashMap<>(context(firstPerson, slot));
++            // Without a sampled holder, owner variable reads find nothing, as for an unset native variable.
++            context.put("owning_entity_variables", ownerVariables == null ? new MutableObjectBinding() : ownerVariables);
 +            final Map<String, Object> itemQueries = new HashMap<>(queries);
 +            final boolean usingBow = hand && stack.is(Items.BOW) && entity.isUsingItem()
 +                    && slot == (entity.getUsedItemHand() == InteractionHand.MAIN_HAND ? EquipmentSlot.MAINHAND : EquipmentSlot.OFFHAND)
@@ -1707,6 +1774,11 @@ index 0000000000000000000000000000000000000000..0dcd5f3b6a779099071c921304dfc8d5
 +        return Set.copyOf(items);
 +    }
 +
++    /** Records the world-perspective variables an owner's scripts hold after it samples its animation graph. */
++    static void ownerVariables(final Avatar entity, final Value variables) {
++        OWNER_VARIABLES.put(entity, variables);
++    }
++
 +    /** Attachable scripts read their holder through context.owning_entity, for example c.owning_entity->q.variant. */
 +    private static Map<String, Object> context(final boolean firstPerson, final EquipmentSlot slot) {
 +        return Map.of("is_first_person", firstPerson ? 1F : 0F, "item_slot", slotName(slot), "owning_entity", 1F);
@@ -1846,6 +1918,7 @@ index 0000000000000000000000000000000000000000..0dcd5f3b6a779099071c921304dfc8d5
 +        BINDINGS.clear();
 +        TEXTURE_MESHES.clear();
 +        FIRST_PERSON.clear();
++        OWNER_VARIABLES.clear();
 +        FAILED_SELECTIONS.clear();
 +        TEXTURES.clear();
 +        currentPacks = null;
@@ -1962,7 +2035,7 @@ index 4bedd7fe89f45fc7ad3cc2c8b16ef0ccaf6471a3..c69a29c0d3e75dd09cb254be6bbdc42a
 +
  }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
-index 2cfb2ff6be400f2f13ff2589b70f378b48726d5a..b459b9b7b50c94538573d647b61295f6afb5b616 100644
+index 2cfb2ff6be400f2f13ff2589b70f378b48726d5a..fbb9f766a51d168ee4b858e636fe220ea146dec9 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
 @@ -476,6 +476,17 @@ public final class BedrockPlayerSkins {
@@ -1983,7 +2056,7 @@ index 2cfb2ff6be400f2f13ff2589b70f378b48726d5a..b459b9b7b50c94538573d647b61295f6
      private static void unresolvedCostume(final Appearance appearance, final String kind, final String name) {
          if (appearance.unresolvedCostumes.add(kind + ':' + name)) LOGGER.warn("Unresolved server player costume {}: {}", kind, name);
      }
-@@ -616,7 +627,8 @@ public final class BedrockPlayerSkins {
+@@ -616,8 +627,10 @@ public final class BedrockPlayerSkins {
          final Map<String, Float> variables = actorVariables(entity, state, false);
          final var pose = actor.sample(
                  (System.nanoTime() - appearance.started) / 1_000_000_000F,
@@ -1991,9 +2064,11 @@ index 2cfb2ff6be400f2f13ff2589b70f378b48726d5a..b459b9b7b50c94538573d647b61295f6
 +                new BedrockActorAnimation.Frame(queries, variables).withParentSetup(BedrockPlayerAttachables.parentSetup(
 +                        entity, state, new BedrockActorAnimation.Frame(queries, variables), false, null, null)),
                  eventsEnabled, sounds::add, particles::add);
++        BedrockPlayerAttachables.ownerVariables(entity, actor.variables());
          playEffects(appearance, entity, state, pose, sounds, particles);
          return pose;
-@@ -693,7 +705,7 @@ public final class BedrockPlayerSkins {
+     }
+@@ -693,7 +706,7 @@ public final class BedrockPlayerSkins {
                  items.mainHandHeight, items.oldOffHandHeight, items.offHandHeight, partialTick);
          appearance.firstPersonActor.commands(BedrockActorState.animations(player.getUUID()));
          final var pose = appearance.firstPersonActor.sample((System.nanoTime() - appearance.started) / 1_000_000_000F,
@@ -2002,7 +2077,7 @@ index 2cfb2ff6be400f2f13ff2589b70f378b48726d5a..b459b9b7b50c94538573d647b61295f6
          final var camera = viewBobbing
                  ? appearance.firstPersonCamera.sample(player.xRotO, player.getXRot(), player.yRotO, player.getYRot(),
                      partialTick, System.nanoTime() / 1_000_000_000D)
-@@ -710,13 +722,16 @@ public final class BedrockPlayerSkins {
+@@ -710,13 +723,17 @@ public final class BedrockPlayerSkins {
              appearance.firstPersonModels = List.copyOf(surfaces);
          }
          final List<FirstPersonSurface> draws = selection == null ? appearance.firstPersonModels : selection.surfaces();
@@ -2013,14 +2088,15 @@ index 2cfb2ff6be400f2f13ff2589b70f378b48726d5a..b459b9b7b50c94538573d647b61295f6
              surface.model.visibility(visibility);
          }
 +        final List<BedrockPlayerAttachables.Surface> attachables = nativeDrawing
-+                ? BedrockPlayerAttachables.firstPerson(player, state, partialTick, items.mainHandItem, items.offHandItem, frame) : List.of();
++                ? BedrockPlayerAttachables.firstPerson(player, state, partialTick, items.mainHandItem, items.offHandItem, frame,
++                        appearance.firstPersonActor.variables()) : List.of();
          return new FirstPersonFrame(appearance.bodyId, visibility, camera,
                  nativeDrawing ? draws : List.of(),
 +                attachables,
                  nativeDrawing ? BedrockFirstPersonActor.root(BedrockFirstPersonActor.PLAYER_RENDER_HEIGHT, player.getScale() / 16F,
                          new org.joml.Vector3f(scale.x(), scale.y(), scale.z()), false,
                          BedrockFirstPersonActor.global(player.deathTime, partialTick,
-@@ -803,11 +818,23 @@ public final class BedrockPlayerSkins {
+@@ -803,11 +820,23 @@ public final class BedrockPlayerSkins {
                          BedrockActorRenderTypes.lightCoords(packedLight, surface.material.ignoreLighting()),
                          net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY, null);
              }
@@ -2044,7 +2120,7 @@ index 2cfb2ff6be400f2f13ff2589b70f378b48726d5a..b459b9b7b50c94538573d647b61295f6
      public static boolean firstPersonActorSubmitted() {
          return firstPersonFrame != null && !firstPersonFrame.surfaces.isEmpty();
      }
-@@ -896,7 +923,7 @@ public final class BedrockPlayerSkins {
+@@ -896,7 +925,7 @@ public final class BedrockPlayerSkins {
  
      private record FirstPersonFrame(Identifier texture, BedrockActorAnimation.Visibility visibility,
                                      BedrockFirstPersonCamera.Rotation camera, List<FirstPersonSurface> surfaces,
@@ -2053,7 +2129,7 @@ index 2cfb2ff6be400f2f13ff2589b70f378b48726d5a..b459b9b7b50c94538573d647b61295f6
  
      /**
       * Without a Bedrock skin geometry the owner keeps its default humanoid model, which declares no armor_offset
-@@ -1184,10 +1211,12 @@ public final class BedrockPlayerSkins {
+@@ -1184,10 +1213,12 @@ public final class BedrockPlayerSkins {
          final var client = Minecraft.getInstance();
          rendererContext = BedrockPlayerLayerModels.context(context, client.getAtlasManager(), client.getPalettedTextureManager());
          rendererEpoch++;
@@ -2890,10 +2966,10 @@ index 0000000000000000000000000000000000000000..226d011865cc62b2599616fb9b9434f2
 +
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangTest.java
-index 15de66b4c1d0b04fc5e2ec9d04c51988e5095d69..17fbedf304b7ba7436d6c897bdebdbce6ee77d06 100644
+index 15de66b4c1d0b04fc5e2ec9d04c51988e5095d69..58e3ec07f27c7e74fb11c2b1413e1d53eb90e76e 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangTest.java
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangTest.java
-@@ -21,6 +21,21 @@ final class BedrockMolangTest {
+@@ -21,6 +21,40 @@ final class BedrockMolangTest {
          return context.evaluate(BedrockMolang.Program.parse(new JsonPrimitive(expression), 0), 0);
      }
  
@@ -2910,6 +2986,25 @@ index 15de66b4c1d0b04fc5e2ec9d04c51988e5095d69..17fbedf304b7ba7436d6c897bdebdbce
 +
 +        context.context(Map.of());
 +        assertEquals(0F, evaluate(context, "c.owning_entity->q.variant"));
++    }
++
++    @Test
++    void readsTheHoldersVariablesInsteadOfTheAttachablesOwn() throws IOException {
++        // Vanilla 1.26.60 armor reads c.owning_entity->v.use_dedicated_baby_armor and spears read nested owner state.
++        final var holder = new BedrockMolang();
++        holder.variables(Map.of("use_dedicated_baby_armor", 1F, "spear.rotation_z", 30F));
++        final var attachable = new BedrockMolang();
++        attachable.variables(Map.of("use_dedicated_baby_armor", 5F));
++        attachable.context(Map.of("owning_entity", 1F, "owning_entity_variables", holder.variablesSnapshot()));
++        assertEquals(1F, evaluate(attachable, "c.owning_entity->v.use_dedicated_baby_armor"));
++        assertEquals(30F, evaluate(attachable, "context.owning_entity->variable.spear.rotation_z"));
++        assertEquals(5F, evaluate(attachable, "v.use_dedicated_baby_armor"));
++
++        // Parent setup runs in the holder's runtime, so its own variables are the owner's.
++        holder.context(Map.of("owning_entity", 1F));
++        assertEquals(1F, evaluate(holder, "c.owning_entity->v.use_dedicated_baby_armor"));
++        holder.context(Map.of());
++        assertEquals(0F, evaluate(holder, "c.owning_entity->v.use_dedicated_baby_armor"));
 +    }
 +
      @Test
