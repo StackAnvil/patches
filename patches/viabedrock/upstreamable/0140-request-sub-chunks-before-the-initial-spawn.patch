@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 09:05:19 +0100
+Subject: [PATCH] fix(chunks): request sub chunks before the initial spawn
+
+ChunkTracker held every SubChunkRequest until PlayStatus PlayerSpawn.
+A server that confirms the spawn only after the client has asked for its
+spawn terrain never sends PlayerSpawn, and the join stays on the loading
+screen. Realm joins have been reported to stop there.
+
+The 1.26.60.5 client (artifact 988f6a61) requests sub chunks once it has
+a local player and a connection. Its main update calls the request
+dispatcher on every update. The dispatcher needs only the local player
+and the packet sender. The SubChunkRequestPacket builder exits only when
+its queue is empty or its lock fails. No step checks the spawn state.
+REA Evidence: ev_32414f83 (update, 0x140b82190), ev_3d771799
+(dispatcher, 0x146b8d380) and ev_381afdf4 (builder, 0x145cfef00).
+
+Requests now start once the session has its client player. The spawn
+handshake is unchanged: SetLocalPlayerAsInitialized still waits for
+PlayStatus PlayerSpawn, as on the native client.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+index 8fedfd077d778fd32bcb5ca597b84493b9004ebf..aaeffd1f164880eb7af65dfa84e3143c212f7374 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+@@ -1286,6 +1286,14 @@ public class ChunkTracker extends StoredObject {
+         return empty;
+     }
+ 
++    /**
++     * The native client requests sub chunks once it has a local player, before PlayStatus PlayerSpawn.
++     * Some servers wait for those requests before they confirm the spawn.
++     */
++    static boolean canRequestSubChunks(final EntityTracker entityTracker) {
++        return entityTracker != null && entityTracker.getClientPlayer() != null;
++    }
++
+     public void tick() {
+         final int acknowledgedSequence = this.blockPredictions.pollAcknowledgement(System.nanoTime());
+         if (acknowledgedSequence > 0) {
+@@ -1293,7 +1301,7 @@ public class ChunkTracker extends StoredObject {
+         }
+         // Keep request preparation and Java chunk sends within the same per-tick time budget.
+         final long deadline = System.nanoTime() + 30_000_000L;
+-        if (this.user().get(EntityTracker.class) != null && this.user().get(EntityTracker.class).getClientPlayer().isInitiallySpawned()) {
++        if (canRequestSubChunks(this.user().get(EntityTracker.class))) {
+             this.subChunkRequests.removeIf(s -> !this.isInLoadDistance(s.chunkX, s.chunkZ));
+             this.queuedSubChunkRequests.removeIf(s -> !this.isInLoadDistance(s.chunkX, s.chunkZ));
+             final long requestDeadline = Math.min(deadline, System.nanoTime() + SUB_CHUNK_REQUEST_BUDGET_NANOS);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
+index 3919e63707d2e41c22071e4b341d0f2212634d55..7d3006edd19f0e12f4585ee40db31c767e40650b 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
+@@ -24,6 +24,7 @@ import net.raphimc.viabedrock.api.model.BedrockBlockState;
+ import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.api.model.CustomBlockOffset;
+ import net.raphimc.viabedrock.api.model.CustomBlockVisual;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
+ import net.raphimc.viabedrock.protocol.data.generated.bedrock.CustomBlockTags;
+@@ -130,6 +131,18 @@ class ChunkTrackerTest {
+         return region;
+     }
+ 
++    @Test
++    void requestsSubChunksForTheLocalPlayerBeforeTheInitialSpawn() {
++        final var entityTracker = mock(EntityTracker.class);
++        final var clientPlayer = mock(ClientPlayerEntity.class);
++        when(clientPlayer.isInitiallySpawned()).thenReturn(false);
++        when(entityTracker.getClientPlayer()).thenReturn(clientPlayer);
++
++        // Realms can hold PlayStatus PlayerSpawn until the client has requested its spawn terrain.
++        assertTrue(ChunkTracker.canRequestSubChunks(entityTracker));
++        assertFalse(ChunkTracker.canRequestSubChunks(null));
++    }
++
+     @Test
+     void nativeBarrierRoofsTransmitLightWithoutChangingTheirSharedOpaqueCarrier() {
+         final ChunkTracker tracker = nativeLightTracker();
