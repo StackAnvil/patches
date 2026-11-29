@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 19:55:33 +0100
+Subject: [PATCH] feat(items): translate Bedrock adventure mode block lists
+
+Bedrock items carry CanPlaceOn and CanDestroy block names. ViaBedrock kept
+them only for native stack identity, so Java items had no CAN_PLACE_ON or
+CAN_BREAK component. ViaBedrock maps Bedrock Adventure to Java Adventure,
+where the Java client refuses to start breaking or placing a block unless
+the held item allows it. Players on Bedrock adventure maps therefore could
+not use the tools the server gave them.
+
+Convert both lists into Java adventure mode predicates. The 1.26.60.5
+client resolves each name the same way BlockRegistryNames does: it adds
+the minecraft namespace to an unqualified name, expands legacy restriction
+groups such as minecraft:log, looks names up without case, and drops
+unknown names (REA: item NBT loader 0x141ad6260 and its list helper
+0x141adb670). The lists name Block types, so each predicate allows every
+Java block that any state of a named Bedrock block maps to. Custom blocks
+contribute their carrier blocks. The Java client can then predict a break
+the server rejects, but it no longer blocks one that the server allows.
+
+The native hover text builder (0x141ad21a0) adds "Can break:" and "Can
+be placed on:" sections with localized block names only for a non-empty
+list. Java prints the same sections from these components, so an item
+whose names all fail to resolve gets no component.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
+index dd5907dce36d3c6dfbeea0afd8003ef884380294..cf761407a2de7f167bcdc59eaf17401bddb2da74 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
+@@ -315,6 +315,23 @@ public class BlockStateRewriter implements StorableObject {
+         return this.registryNames.restrictionBlocks(identifiers);
+     }
+ 
++    /** Java Block registry IDs of every state of a registered Bedrock block, including custom block carriers. */
++    public IntSet javaBlockIds(final String bedrockBlockIdentifier) {
++        final IntSortedSet states = this.validBlockStates.get(bedrockBlockIdentifier);
++        if (states == null) {
++            return IntSets.EMPTY_SET;
++        }
++        final IntSet blocks = new IntOpenHashSet();
++        for (final int state : states) {
++            final BlockState javaState = BedrockProtocol.MAPPINGS.getJavaBlockStates().inverse().get(this.javaId(state));
++            final Integer javaBlock = javaState != null ? BedrockProtocol.MAPPINGS.getJavaBlocks().get(javaState.namespacedIdentifier()) : null;
++            if (javaBlock != null) {
++                blocks.add(javaBlock.intValue());
++            }
++        }
++        return blocks;
++    }
++
+     public int bedrockId(final CompoundTag bedrockBlockStateTag) {
+         final CompoundTag bedrockBlockStateTagClone = bedrockBlockStateTag.copy();
+         try {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+index 724b9410946782b1abe7ed1582f521c62361f8c1..b012d3a38e236c7862aea8a114d00dcb2d465fbc 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+@@ -29,6 +29,7 @@ import com.viaversion.viaversion.api.minecraft.data.StructuredDataContainer;
+ import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
+ import com.viaversion.viaversion.api.minecraft.item.Item;
+ import com.viaversion.viaversion.api.minecraft.item.StructuredItem;
++import com.viaversion.viaversion.api.minecraft.item.data.AdventureModePredicate;
+ import com.viaversion.viaversion.api.type.OptionalType;
+ import com.viaversion.viaversion.api.type.Type;
+ import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectMap;
+@@ -66,6 +67,7 @@ import net.raphimc.viabedrock.protocol.model.ItemCooldown;
+ import net.raphimc.viabedrock.protocol.model.ItemAnimationData;
+ import net.raphimc.viabedrock.protocol.model.ItemArmorData;
+ import net.raphimc.viabedrock.protocol.model.ItemUseModifiers;
++import net.raphimc.viabedrock.protocol.rewriter.item.AdventureModeBlocks;
+ import net.raphimc.viabedrock.protocol.rewriter.item.BundleItemRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.resourcepack.CustomAttachableResourceRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.resourcepack.CustomItemTextureResourceRewriter;
+@@ -319,6 +321,16 @@ public class ItemRewriter extends StoredObject {
+             }
+         }
+ 
++        final BlockStateRewriter blocks = this.user().get(BlockStateRewriter.class);
++        final AdventureModePredicate canPlaceOn = AdventureModeBlocks.predicate(bedrockItem.canPlace(), blocks::restrictionBlocks, blocks::javaBlockIds);
++        if (canPlaceOn != null) {
++            javaItem.dataContainer().set(StructuredDataKey.CAN_PLACE_ON1_20_5, canPlaceOn);
++        }
++        final AdventureModePredicate canBreak = AdventureModeBlocks.predicate(bedrockItem.canBreak(), blocks::restrictionBlocks, blocks::javaBlockIds);
++        if (canBreak != null) {
++            javaItem.dataContainer().set(StructuredDataKey.CAN_BREAK1_20_5, canBreak);
++        }
++
+         ItemDataRewriter.handleItem(this.user(), identifier, bedrockItem, bedrockTag, javaItem);
+ 
+         final String tag = BedrockProtocol.MAPPINGS.getBedrockCustomItemTags().get(identifier);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocks.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocks.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..622c996f8fc7f8fd220b5dd6a6284ce1c5263144
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocks.java
+@@ -0,0 +1,61 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.rewriter.item;
++
++import com.viaversion.viaversion.api.minecraft.HolderSet;
++import com.viaversion.viaversion.api.minecraft.data.StructuredData;
++import com.viaversion.viaversion.api.minecraft.data.predicate.DataComponentMatchers;
++import com.viaversion.viaversion.api.minecraft.data.predicate.DataComponentPredicate;
++import com.viaversion.viaversion.api.minecraft.item.data.AdventureModePredicate;
++import com.viaversion.viaversion.api.minecraft.item.data.BlockPredicate;
++import com.viaversion.viaversion.libs.fastutil.ints.IntCollection;
++import com.viaversion.viaversion.libs.fastutil.ints.IntOpenHashSet;
++import com.viaversion.viaversion.libs.fastutil.ints.IntSet;
++
++import java.util.Arrays;
++import java.util.Set;
++import java.util.function.Function;
++
++/**
++ * Converts the CanPlaceOn and CanDestroy lists of a Bedrock item into Java adventure mode predicates.
++ * The native lists name Block types, so a predicate matches every Java state of the blocks they map to.
++ */
++public final class AdventureModeBlocks {
++
++    private AdventureModeBlocks() {
++    }
++
++    /**
++     * Returns null when no listed name resolves to a Java block. The native hover text omits the section for
++     * an empty list, and Java adventure mode restricts an item without the component in the same way.
++     *
++     * @param names         the item's CanPlaceOn or CanDestroy names
++     * @param resolve       native Block lookup, including legacy groups and name normalization
++     * @param javaBlocksOf  Java Block registry IDs of every state of one registered Bedrock block
++     */
++    public static AdventureModePredicate predicate(final String[] names, final Function<String[], Set<String>> resolve,
++                                                   final Function<String, IntCollection> javaBlocksOf) {
++        if (names.length == 0) {
++            return null;
++        }
++        final IntSet javaBlocks = new IntOpenHashSet();
++        for (final String block : resolve.apply(names)) {
++            final IntCollection ids = javaBlocksOf.apply(block);
++            if (ids != null) {
++                javaBlocks.addAll(ids);
++            }
++        }
++        if (javaBlocks.isEmpty()) {
++            return null;
++        }
++        // Sorted IDs keep converted items equal when the same lists arrive in another order.
++        final int[] ids = javaBlocks.toIntArray();
++        Arrays.sort(ids);
++        return new AdventureModePredicate(new BlockPredicate[]{new BlockPredicate(HolderSet.of(ids), null, null,
++                new DataComponentMatchers(new StructuredData[0], new DataComponentPredicate[0]))});
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocksTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocksTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b77c9108d1cb7acdfeb9f6682a5648ce6075b9d
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocksTest.java
+@@ -0,0 +1,47 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.rewriter.item;
++
++import com.viaversion.viaversion.api.minecraft.item.data.AdventureModePredicate;
++import com.viaversion.viaversion.libs.fastutil.ints.IntCollection;
++import com.viaversion.viaversion.libs.fastutil.ints.IntList;
++import net.raphimc.viabedrock.api.chunk.blockstate.BlockRegistryNames;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.Map;
++import java.util.function.Function;
++
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++class AdventureModeBlocksTest {
++
++    private static final BlockRegistryNames NAMES = new BlockRegistryNames(List.of("minecraft:oak_log", "minecraft:spruce_log", "minecraft:stone"));
++    // Bedrock stone maps to two Java blocks here to show that every state of a named block is allowed.
++    private static final Map<String, IntCollection> JAVA_BLOCKS = Map.of(
++            "minecraft:oak_log", IntList.of(40),
++            "minecraft:spruce_log", IntList.of(41),
++            "minecraft:stone", IntList.of(1, 2));
++    private static final Function<String, IntCollection> JAVA_BLOCKS_OF = JAVA_BLOCKS::get;
++
++    @Test
++    void legacyGroupsAndPlainNamesAllowEveryMappedJavaBlock() {
++        final AdventureModePredicate predicate = AdventureModeBlocks.predicate(new String[]{"log", "STONE"},
++                NAMES::restrictionBlocks, JAVA_BLOCKS_OF);
++
++        assertEquals(1, predicate.predicates().length);
++        assertArrayEquals(new int[]{1, 2, 40, 41}, predicate.predicates()[0].holderSet().ids());
++    }
++
++    @Test
++    void listsWithoutRegisteredBlocksAddNoComponent() {
++        assertNull(AdventureModeBlocks.predicate(new String[0], NAMES::restrictionBlocks, JAVA_BLOCKS_OF));
++        assertNull(AdventureModeBlocks.predicate(new String[]{"missing", "pack:missing"}, NAMES::restrictionBlocks, JAVA_BLOCKS_OF));
++    }
++
++}
