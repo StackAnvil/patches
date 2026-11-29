@@ -25,6 +25,8 @@ export function verifyBuiltinUiContents(bytes: Buffer): void {
     "ui/settings_sections/settings_common.json",
     "ui/_global_variables.json",
     "ui/_ui_defs.json",
+    "ddui/root/custom_form.json",
+    "ddui/root/message_box.json",
   ]) {
     const contents = entries.get(path)?.();
     if (!contents?.length) throw new Error(`Bundled Bedrock UI is missing ${path}`);

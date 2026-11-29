@@ -50,6 +50,9 @@ async function fixture() {
     await mkdir(join(root, "ui"));
     await writeFile(join(root, "ui", "settings_sections.brarchive"), archive({ "settings_common.json": '{}' }));
   }
+  const scriptUi = join(packs, "script_ui", "__brarchive", "ddui");
+  await mkdir(scriptUi, { recursive: true });
+  await writeFile(join(scriptUi, "root.brarchive"), archive({ "custom_form.json": '{}', "message_box.json": '{}' }));
   return { directory, packs, output: join(directory, "output", "builtin_ui.zip") };
 }
 
@@ -59,7 +62,7 @@ test("previews deterministic native bytes, keeps sidecars and validates the publ
   const second = await planBedrockUi(directory, "1.26.51.1", output);
   expect(first.bytes).toEqual(second.bytes);
   expect(await Bun.file(output).exists()).toBeFalse();
-  expect(first.preview.files).toBe(11);
+  expect(first.preview.files).toBe(13);
   expect(await applyBedrockUi(first)).toEqual(first.preview);
   expect(await verifyBuiltinUi(output, "1.26.51.1")).toBe(output);
   await expect(verifyBuiltinUi(output, "1.26.51.2")).rejects.toThrow();
@@ -112,7 +115,7 @@ test("rejects incomplete assets even when their checksum and version are valid",
   const { directory, output } = await fixture();
   const plan = await planBedrockUi(directory, "1.26.51.1", output);
   const complete = new Map([...zipEntries(plan.bytes)].map(([path, read]) => [path, read()]));
-  for (const missing of ["ui/chest_screen.json", "ui/ui_common.json", "ui/settings_sections/settings_common.json", "font/font_metadata.json", "textures/ui/button.png"]) {
+  for (const missing of ["ddui/root/custom_form.json", "ui/chest_screen.json", "ui/ui_common.json", "ui/settings_sections/settings_common.json", "font/font_metadata.json", "textures/ui/button.png"]) {
     const files = new Map(complete);
     files.delete(missing);
     const bytes = assetZip(files);

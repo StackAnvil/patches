@@ -36,7 +36,7 @@ The add-on JAR contains these resources once, as described in [the shared image 
 Runtime loading uses these resources without Store sign-in or a downloaded asset cache.
 
 The core also embeds `assets/viabedrock/builtin_ui.zip` from the same versioned resource directory.
-This tracked bundle contains native UI templates, textures, image metadata, font metadata, font faces, and bitmap font pages.
+This tracked bundle contains native UI templates, data-driven UI screen definitions from the `script_ui` pack, textures, image metadata, font metadata, font faces, and bitmap font pages.
 ViaProxy includes it through its core dependency. The Fabric add-on reads it from its embedded core JAR and does not repeat it.
 The stack build verifies its version, checksum, required templates, textures, and referenced font faces.
 Missing or incomplete assets stop the build. Each finished JAR must contain the exact verified bundle before publication.

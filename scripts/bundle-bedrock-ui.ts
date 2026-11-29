@@ -26,7 +26,7 @@ export async function planBedrockUi(game: string, version: string, output: strin
     throw new Error("Bedrock resource version mismatch");
   const files = new Map<string, Uint8Array>();
   const sources: { path: string; sha256: string; entries: number }[] = [];
-  const categories = [
+  const uiCategories = [
     { path: "ui", formats: /\.json$/u, limit: 1024 * 1024, required: true },
     {
       path: "textures/ui",
@@ -36,7 +36,16 @@ export async function planBedrockUi(game: string, version: string, output: strin
     },
     { path: "font", formats: /\.(ttf|png|json)$/u, limit: 16 * 1024 * 1024, required: false },
   ];
-  for (const pack of ["vanilla_base", "vanilla"]) {
+  const packs = [
+    { pack: "vanilla_base", categories: uiCategories },
+    { pack: "vanilla", categories: uiCategories },
+    // Data-driven UI screens resolve their root definitions from this built-in pack.
+    {
+      pack: "script_ui",
+      categories: [{ path: "ddui", formats: /\.json$/u, limit: 1024 * 1024, required: false }],
+    },
+  ];
+  for (const { pack, categories } of packs) {
     const root = join(game, "data", "resource_packs", pack);
     for (const category of categories) {
       const add = (path: string, contents: Uint8Array): void => {
@@ -46,7 +55,7 @@ export async function planBedrockUi(game: string, version: string, output: strin
           return;
         if (contents.length > category.limit)
           throw new Error(`UI asset exceeds the file limit: ${path}`);
-        if (category.path === "ui") {
+        if (category.path === "ui" || category.path === "ddui") {
           const document: unknown = JSON.parse(
             new TextDecoder("utf-8", { fatal: true }).decode(contents),
           );
