@@ -525,10 +525,10 @@ index 0000000000000000000000000000000000000000..2909f2da23c5cdb1186b2394f0679bba
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8300e9350527424e589b94f5c4cf220fc1763059
+index 0000000000000000000000000000000000000000..0cea3a4db8206b37dc62bd80a8255b56821a7535
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,162 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -569,8 +569,25 @@ index 0000000000000000000000000000000000000000..8300e9350527424e589b94f5c4cf220f
 +
 +    public static @Nullable Visual current(final BlockState state) {
 +        final Snapshot current = currentSnapshot();
-+        return current == null ? null : current.visuals().get(Block.getId(state));
++        if (current == null) return null;
++        // Chunk meshing asks every state for its shapes and light, so each state remembers its lookup per snapshot.
++        // One immutable holder keeps the snapshot and its result together across meshing threads.
++        final var holder = (CachedState) state;
++        final CachedVisual cached = holder.viaFabricPlusBedrock$customVisual();
++        if (cached != null && cached.snapshot() == current) return cached.visual();
++        final Visual visual = current.visuals().isEmpty() ? null : current.visuals().get(Block.getId(state));
++        holder.viaFabricPlusBedrock$customVisual(new CachedVisual(current, visual));
++        return visual;
 +    }
++
++    /** Block state storage for its custom visual, implemented on BlockStateBase. */
++    public interface CachedState {
++        @Nullable CachedVisual viaFabricPlusBedrock$customVisual();
++
++        void viaFabricPlusBedrock$customVisual(CachedVisual visual);
++    }
++
++    public record CachedVisual(Object snapshot, @Nullable Visual visual) {}
 +
 +    public static boolean hasExtendedCollision() {
 +        final Snapshot current = currentSnapshot();
@@ -1508,10 +1525,10 @@ index 0000000000000000000000000000000000000000..8b7cd8b8aeaf32d4a341f7e63781c8f9
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCustomBlockState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCustomBlockState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..db46e6f0dffc1b1ebd9ccc57a28d9114b9c58fe3
+index 0000000000000000000000000000000000000000..20c691c5ca75a7967b70bc406d5e454757945bbd
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCustomBlockState.java
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,201 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1531,153 +1548,186 @@ index 0000000000000000000000000000000000000000..db46e6f0dffc1b1ebd9ccc57a28d9114
 +import net.minecraft.world.phys.shapes.CollisionContext;
 +import net.minecraft.world.phys.shapes.VoxelShape;
 +import net.minecraft.world.phys.shapes.Shapes;
++import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 +import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Unique;
 +import org.spongepowered.asm.mixin.injection.At;
-+import org.spongepowered.asm.mixin.injection.Inject;
-+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 +
++/**
++ * Chunk meshing calls these accessors for every block face, so they replace the return value instead of using
++ * cancellable injections, which allocate a callback for each call. The vanilla bodies are cached field reads.
++ */
 +@Mixin(BlockBehaviour.BlockStateBase.class)
-+public abstract class MixinCustomBlockState {
++public abstract class MixinCustomBlockState implements BedrockCustomBlocks.CachedState {
 +
-+    @Inject(method = "getOffset", at = @At("HEAD"), cancellable = true)
-+    private void customOffset(final BlockPos pos, final CallbackInfoReturnable<Vec3> cir) {
-+        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
-+        if (visual != null) cir.setReturnValue(visual.offset(pos));
++    @Unique
++    private volatile BedrockCustomBlocks.CachedVisual viaFabricPlusBedrock$customVisual;
++
++    @Override
++    public BedrockCustomBlocks.CachedVisual viaFabricPlusBedrock$customVisual() {
++        return this.viaFabricPlusBedrock$customVisual;
 +    }
 +
-+    @Inject(method = "getVisualShape", at = @At("HEAD"), cancellable = true)
-+    private void customCamera(final BlockGetter level, final BlockPos pos, final CollisionContext context, final CallbackInfoReturnable<VoxelShape> cir) {
++    @Override
++    public void viaFabricPlusBedrock$customVisual(final BedrockCustomBlocks.CachedVisual visual) {
++        this.viaFabricPlusBedrock$customVisual = visual;
++    }
++
++    @ModifyReturnValue(method = "getOffset", at = @At("RETURN"))
++    private Vec3 customOffset(final Vec3 original, final BlockPos pos) {
++        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
++        if (visual != null) return visual.offset(pos);
++        return original;
++    }
++
++    @ModifyReturnValue(method = "getVisualShape", at = @At("RETURN"))
++    private VoxelShape customCamera(final VoxelShape original, final BlockGetter level, final BlockPos pos, final CollisionContext context) {
 +        final var geometry = BedrockNativeBlocks.geometry(level, pos);
 +        if (geometry != null) {
-+            cir.setReturnValue(BedrockCustomBlocks.cameraShape(geometry, pos));
-+            return;
++            return BedrockCustomBlocks.cameraShape(geometry, pos);
 +        }
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
-+        if (visual != null) cir.setReturnValue(visual.camera(pos));
++        if (visual != null) return visual.camera(pos);
++        return original;
 +    }
 +
-+    @Inject(method = {"getShape(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
-+        "getInteractionShape"}, at = @At("HEAD"), cancellable = true)
-+    private void customSelection(final BlockGetter level, final BlockPos pos, final CallbackInfoReturnable<VoxelShape> cir) {
-+        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
-+        if (visual != null) {
-+            cir.setReturnValue(visual.selection(pos));
-+        }
-+    }
-+
-+    @Inject(method = "getShape(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/shapes/CollisionContext;)Lnet/minecraft/world/phys/shapes/VoxelShape;", at = @At("HEAD"), cancellable = true)
-+    private void customSelectionWithContext(final BlockGetter level, final BlockPos pos, final CollisionContext context, final CallbackInfoReturnable<VoxelShape> cir) {
++    @ModifyReturnValue(method = {"getShape(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
++        "getInteractionShape"}, at = @At("RETURN"))
++    private VoxelShape customSelection(final VoxelShape original, final BlockGetter level, final BlockPos pos) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(visual.selection(pos));
++            return visual.selection(pos);
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = {"getCollisionShape(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
-+        "getBlockSupportShape"}, at = @At("HEAD"), cancellable = true)
-+    private void customCollision(final BlockGetter level, final BlockPos pos, final CallbackInfoReturnable<VoxelShape> cir) {
++    @ModifyReturnValue(method = "getShape(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/shapes/CollisionContext;)Lnet/minecraft/world/phys/shapes/VoxelShape;", at = @At("RETURN"))
++    private VoxelShape customSelectionWithContext(final VoxelShape original, final BlockGetter level, final BlockPos pos, final CollisionContext context) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(visual.collision(pos));
++            return visual.selection(pos);
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = "getCollisionShape(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/shapes/CollisionContext;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
-+        at = @At("HEAD"), cancellable = true)
-+    private void customCollisionWithContext(final BlockGetter level, final BlockPos pos, final CollisionContext context, final CallbackInfoReturnable<VoxelShape> cir) {
++    @ModifyReturnValue(method = {"getCollisionShape(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
++        "getBlockSupportShape"}, at = @At("RETURN"))
++    private VoxelShape customCollision(final VoxelShape original, final BlockGetter level, final BlockPos pos) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(visual.collision(pos));
++            return visual.collision(pos);
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = "getOcclusionShape", at = @At("HEAD"), cancellable = true)
-+    private void customOcclusion(final CallbackInfoReturnable<VoxelShape> cir) {
++    @ModifyReturnValue(method = "getCollisionShape(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/phys/shapes/CollisionContext;)Lnet/minecraft/world/phys/shapes/VoxelShape;",
++        at = @At("RETURN"))
++    private VoxelShape customCollisionWithContext(final VoxelShape original, final BlockGetter level, final BlockPos pos, final CollisionContext context) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(visual.occlusion());
++            return visual.collision(pos);
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = "getFaceOcclusionShape", at = @At("HEAD"), cancellable = true)
-+    private void customFaceOcclusion(final Direction direction, final CallbackInfoReturnable<VoxelShape> cir) {
++    @ModifyReturnValue(method = "getOcclusionShape", at = @At("RETURN"))
++    private VoxelShape customOcclusion(final VoxelShape original) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(visual.occlusion().getFaceShape(direction));
++            return visual.occlusion();
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = {"canOcclude", "isSolidRender"}, at = @At("HEAD"), cancellable = true)
-+    private void customOccluding(final CallbackInfoReturnable<Boolean> cir) {
++    @ModifyReturnValue(method = "getFaceOcclusionShape", at = @At("RETURN"))
++    private VoxelShape customFaceOcclusion(final VoxelShape original, final Direction direction) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(visual.definition().occluding());
++            return visual.occlusion().getFaceShape(direction);
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = "isCollisionShapeFullBlock", at = @At("HEAD"), cancellable = true)
-+    private void customFullCollision(final BlockGetter level, final BlockPos pos, final CallbackInfoReturnable<Boolean> cir) {
++    @ModifyReturnValue(method = {"canOcclude", "isSolidRender"}, at = @At("RETURN"))
++    private boolean customOccluding(final boolean original) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(Shapes.equal(visual.collision(pos), Shapes.block()));
++            return visual.definition().occluding();
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = "hasLargeCollisionShape", at = @At("HEAD"), cancellable = true)
-+    private void customLargeCollision(final CallbackInfoReturnable<Boolean> cir) {
++    @ModifyReturnValue(method = "isCollisionShapeFullBlock", at = @At("RETURN"))
++    private boolean customFullCollision(final boolean original, final BlockGetter level, final BlockPos pos) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(visual.largeCollision());
++            return Shapes.equal(visual.collision(pos), Shapes.block());
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = "isFaceSturdy(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;Lnet/minecraft/world/level/block/SupportType;)Z",
-+        at = @At("HEAD"), cancellable = true)
-+    private void customSupport(final BlockGetter level, final BlockPos pos, final Direction direction, final SupportType support, final CallbackInfoReturnable<Boolean> cir) {
++    @ModifyReturnValue(method = "hasLargeCollisionShape", at = @At("RETURN"))
++    private boolean customLargeCollision(final boolean original) {
++        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
++        if (visual != null) {
++            return visual.largeCollision();
++        }
++        return original;
++    }
++
++    @ModifyReturnValue(method = "isFaceSturdy(Lnet/minecraft/world/level/BlockGetter;Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;Lnet/minecraft/world/level/block/SupportType;)Z",
++        at = @At("RETURN"))
++    private boolean customSupport(final boolean original, final BlockGetter level, final BlockPos pos, final Direction direction, final SupportType support) {
 +        final BlockState state = (BlockState) (Object) this;
 +        if (BedrockCustomBlocks.current(state) != null) {
-+            cir.setReturnValue(support.isSupporting(state, level, pos, direction));
++            return support.isSupporting(state, level, pos, direction);
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = "isSuffocating", at = @At("HEAD"), cancellable = true)
-+    private void customSuffocation(final BlockGetter level, final BlockPos pos, final CallbackInfoReturnable<Boolean> cir) {
++    @ModifyReturnValue(method = "isSuffocating", at = @At("RETURN"))
++    private boolean customSuffocation(final boolean original, final BlockGetter level, final BlockPos pos) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(visual.definition().occluding() && Shapes.equal(visual.collision(pos), Shapes.block()));
++            return visual.definition().occluding() && Shapes.equal(visual.collision(pos), Shapes.block());
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = "getShadeBrightness", at = @At("HEAD"), cancellable = true)
-+    private void customShade(final BlockGetter level, final BlockPos pos, final CallbackInfoReturnable<Float> cir) {
++    @ModifyReturnValue(method = "getShadeBrightness", at = @At("RETURN"))
++    private float customShade(final float original, final BlockGetter level, final BlockPos pos) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(visual.definition().occluding() ? 0.2F : 1F);
++            return visual.definition().occluding() ? 0.2F : 1F;
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = "getLightEmission", at = @At("HEAD"), cancellable = true)
-+    private void customEmission(final CallbackInfoReturnable<Integer> cir) {
++    @ModifyReturnValue(method = "getLightEmission", at = @At("RETURN"))
++    private int customEmission(final int original) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(visual.definition().lightEmission());
++            return visual.definition().lightEmission();
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = "getLightDampening", at = @At("HEAD"), cancellable = true)
-+    private void customDampening(final CallbackInfoReturnable<Integer> cir) {
++    @ModifyReturnValue(method = "getLightDampening", at = @At("RETURN"))
++    private int customDampening(final int original) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(visual.definition().lightDampening());
++            return visual.definition().lightDampening();
 +        }
++        return original;
 +    }
 +
-+    @Inject(method = "propagatesSkylightDown", at = @At("HEAD"), cancellable = true)
-+    private void customSkylight(final CallbackInfoReturnable<Boolean> cir) {
++    @ModifyReturnValue(method = "propagatesSkylightDown", at = @At("RETURN"))
++    private boolean customSkylight(final boolean original) {
 +        final var visual = BedrockCustomBlocks.current((BlockState) (Object) this);
 +        if (visual != null) {
-+            cir.setReturnValue(visual.definition().lightDampening() == 0);
++            return visual.definition().lightDampening() == 0;
 +        }
++        return original;
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinRedstoneWireBlock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinRedstoneWireBlock.java

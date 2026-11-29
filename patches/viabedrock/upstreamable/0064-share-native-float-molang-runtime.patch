@@ -229,10 +229,10 @@ index 0000000000000000000000000000000000000000..cafca05f88d60fdd5b562cbd9da6db32
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ae5cf1d61d811a9c7e46e688905494d18db81521
+index 0000000000000000000000000000000000000000..15b6bc1f01c958127897401879b61b095138144e
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,427 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -619,14 +619,21 @@ index 0000000000000000000000000000000000000000..ae5cf1d61d811a9c7e46e688905494d1
 +    /** Keep the selected variable slot live while expression operands receive value snapshots. */
 +    static final class Result {
 +
-+        private Supplier<Value> reference = NumberValue::zero;
++        private Value value = NumberValue.zero();
++        // A property read keeps its reference, so a later store sees the property's current value.
++        private Supplier<Value> reference;
 +
 +        private void set(final Value value) {
-+            this.reference = () -> value;
++            this.value = value;
++            this.reference = null;
 +        }
 +
 +        private Value value() {
-+            return this.reference.get();
++            return this.reference != null ? this.reference.get() : this.value;
++        }
++
++        void reset() {
++            this.set(NumberValue.zero());
 +        }
 +
 +    }
@@ -654,10 +661,10 @@ index 0000000000000000000000000000000000000000..ae5cf1d61d811a9c7e46e688905494d1
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
-index 8f4c4f89453ce16346661d3977b179c9784fcad4..38b77ae7badcf2f637397aeca01477276d05d869 100644
+index 8f4c4f89453ce16346661d3977b179c9784fcad4..b74ec1a2593e3cff28cba2e483ae19d8e4028fdd 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
-@@ -17,60 +17,226 @@
+@@ -17,60 +17,248 @@
   */
  package net.raphimc.viabedrock.api.util;
  
@@ -722,13 +729,21 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..38b77ae7badcf2f637397aeca0147727
 -            }
 -        }
 +        // A single evaluation cannot observe later scope changes, so it reads the caller scope directly.
-+        return new Evaluation(scope).eval(expressions);
++        return new Evaluation(scope, false).eval(expressions);
 +    }
  
 -        return lastResult;
 +    /** Creates a caller-owned group sharing temporary variables and the VM result slot over a scope snapshot. */
 +    public static Evaluation createEvaluation(final Scope scope) {
-+        return new Evaluation(scope.copy());
++        return new Evaluation(scope.copy(), false);
++    }
++
++    /**
++     * Creates a caller-owned evaluator over the live scope. Each call behaves like {@link #eval(Scope, List)},
++     * with fresh temporary variables and result slot, but reuses the bindings that eval would build per call.
++     */
++    public static Evaluation createReusableEvaluation(final Scope scope) {
++        return new Evaluation(scope, true);
      }
  
      public static List<Expression> parse(final String expression) throws IOException {
@@ -809,8 +824,10 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..38b77ae7badcf2f637397aeca0147727
 +        private final Layer scope;
 +        private final MoLangControlFlow runtime = new MoLangControlFlow();
 +        private final MoLangControlFlow.Result result = new MoLangControlFlow.Result();
++        private final boolean isolated;
 +
-+        private Evaluation(final Scope scope) {
++        private Evaluation(final Scope scope, final boolean isolated) {
++            this.isolated = isolated;
 +            final Map<String, ObjectProperty> functions = this.runtime.functions(this.result);
 +            functions.put(MoLangControlFlow.EQUAL, ObjectProperty.property((Function<Object>) (context, arguments) -> {
 +                final Value left = arguments.next().eval();
@@ -828,6 +845,10 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..38b77ae7badcf2f637397aeca0147727
 +        }
 +
 +        public Value eval(final List<Expression> expressions) {
++            if (this.isolated) {
++                this.scope.temp = null;
++                this.result.reset();
++            }
 +            return this.runtime.evaluate(this.scope, expressions, this.result);
 +        }
 +
@@ -846,7 +867,8 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..38b77ae7badcf2f637397aeca0147727
 +
 +        private final Scope base;
 +        private final Map<String, ObjectProperty> functions;
-+        private final ObjectProperty temp = ObjectProperty.property(new MutableObjectBinding(), false);
++        // Most expressions never touch temporary variables, so the binding is created on first use.
++        private ObjectProperty temp;
 +        private final ObjectProperty math;
 +        private ObjectProperty current;
 +
@@ -854,6 +876,13 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..38b77ae7badcf2f637397aeca0147727
 +            this.base = base;
 +            this.functions = functions;
 +            this.math = base.get("math") instanceof ObjectValue standard ? ObjectProperty.property(MoLangMath.extend(standard), false) : null;
++        }
++
++        private ObjectProperty temp() {
++            if (this.temp == null) {
++                this.temp = ObjectProperty.property(new MutableObjectBinding(), false);
++            }
++            return this.temp;
 +        }
 +
 +        @Override
@@ -866,7 +895,7 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..38b77ae7badcf2f637397aeca0147727
 +            if (!name.isEmpty() && name.charAt(0) == '\0') {
 +                return this.functions.get(name);
 +            } else if (name.equalsIgnoreCase("t") || name.equalsIgnoreCase("temp")) {
-+                return this.temp;
++                return this.temp();
 +            } else if (name.equalsIgnoreCase("math")) {
 +                return this.math;
 +            } else if (name.equalsIgnoreCase("this")) {
@@ -884,8 +913,8 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..38b77ae7badcf2f637397aeca0147727
 +        public Map<String, ObjectProperty> entries() {
 +            final Map<String, ObjectProperty> entries = new HashMap<>(this.base.entries());
 +            entries.putAll(this.functions);
-+            entries.put("temp", this.temp);
-+            entries.put("t", this.temp);
++            entries.put("temp", this.temp());
++            entries.put("t", this.temp());
 +            if (this.math != null) {
 +                entries.put("math", this.math);
 +            }
@@ -1822,10 +1851,10 @@ index 0000000000000000000000000000000000000000..a1378a626168d17011ff745e906b46d6
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/util/MoLangEngineTest.java b/src/test/java/net/raphimc/viabedrock/api/util/MoLangEngineTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..de10bb5b217c6bbf78cceaacc827f1d2e12a8e70
+index 0000000000000000000000000000000000000000..a5b405853226e76c0e5344ffda34aef455f9943d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/util/MoLangEngineTest.java
-@@ -0,0 +1,465 @@
+@@ -0,0 +1,477 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1864,6 +1893,18 @@ index 0000000000000000000000000000000000000000..de10bb5b217c6bbf78cceaacc827f1d2
 +        assertEquals(3, group.eval("t.x").getAsNumber());
 +        assertEquals(4, group.eval("return (t.x=4);").getAsNumber());
 +        assertEquals(1, group.eval("return (t.x='a'=='a');").getAsNumber());
++    }
++
++    @Test
++    void reusableEvaluationIsolatesTemporariesAndReadsTheLiveScope() throws Exception {
++        final Scope scope = scope();
++        final var evaluation = MoLangEngine.createReusableEvaluation(scope);
++        assertEquals(3, evaluation.eval(MoLangEngine.parse("t.x=3;return t.x;")).getAsNumber());
++        assertEquals(0, evaluation.eval(MoLangEngine.parse("t.x")).getAsNumber());
++        assertEquals(0, evaluation.eval(MoLangEngine.parse("return (t.x=3);")).getAsNumber());
++        evaluation.eval(MoLangEngine.parse("v.seed=5;"));
++        assertEquals(5, MoLangEngine.eval(scope, "v.seed").getAsNumber());
++        assertEquals(6, evaluation.eval(MoLangEngine.parse("this+1"), 5).getAsNumber());
 +    }
 +
 +    @Test

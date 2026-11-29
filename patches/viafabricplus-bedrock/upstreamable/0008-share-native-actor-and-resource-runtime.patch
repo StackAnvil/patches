@@ -3003,10 +3003,10 @@ index 0000000000000000000000000000000000000000..2ed6652f1f59d4cb3e3c2ea84f87493a
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBonePattern.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBonePattern.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fddf32555e3ea33d3198d7d072f0605780373892
+index 0000000000000000000000000000000000000000..31b19acfd2252d1f3d4fcb4a912b0136d2ce2e36
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBonePattern.java
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,41 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -3014,12 +3014,17 @@ index 0000000000000000000000000000000000000000..fddf32555e3ea33d3198d7d072f06057
 + */
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
 +import java.util.regex.Pattern;
 +
 +/** Compiles visibility rules once, with a separate match for normalized humanoid bone names. */
 +public final class BedrockBonePattern {
 +    private final Pattern exact;
 +    private final Pattern humanoid;
++    // Models have a fixed set of bone names, and visibility is checked for every bone on every frame.
++    private final Map<String, Boolean> exactMatches = new ConcurrentHashMap<>();
++    private final Map<String, Boolean> humanoidMatches = new ConcurrentHashMap<>();
 +
 +    public BedrockBonePattern(final Pattern exact) {
 +        this.exact = exact;
@@ -3035,7 +3040,12 @@ index 0000000000000000000000000000000000000000..fddf32555e3ea33d3198d7d072f06057
 +    }
 +
 +    public boolean matches(final String bone, final boolean humanoidNames) {
-+        return (humanoidNames ? this.humanoid : this.exact).matcher(bone).matches();
++        final Map<String, Boolean> matches = humanoidNames ? this.humanoidMatches : this.exactMatches;
++        final Boolean cached = matches.get(bone);
++        if (cached != null) return cached;
++        final boolean matched = (humanoidNames ? this.humanoid : this.exact).matcher(bone).matches();
++        matches.put(bone, matched);
++        return matched;
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBuiltinAssets.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBuiltinAssets.java
@@ -4456,10 +4466,10 @@ index 0000000000000000000000000000000000000000..b8872508fc4b4303ce75e25379956ba5
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6e3fe9c64f0472779dba43a7f022564e821a5446
+index 0000000000000000000000000000000000000000..8dd61568ebb603ab186c367bd5d75623d38fc32e
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,358 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -4505,11 +4515,18 @@ index 0000000000000000000000000000000000000000..6e3fe9c64f0472779dba43a7f022564e
 +
 +/** Actor-local variables and frame queries for parsed Molang expressions. */
 +final class BedrockMolang {
++    /** Queries that read this runtime's clocks when a frame does not supply them. */
++    private static final Set<String> CLOCK_QUERIES = Set.of("anim_time", "life_time", "delta_time", "spellcolor");
 +    private final MolangInterpreter<?> engine = MolangInterpreter.standard();
 +    private Map<String, ?> queries = Map.of();
 +    private final BedrockMolangVariables variables = new BedrockMolangVariables();
 +    private float time, elapsed, delta;
 +    private MoLangEngine.Evaluation evaluation;
++    // A fresh evaluator per expression rebuilt its function table, math binding and temporaries every time,
++    // which made per-frame actor animation the client's largest allocation source.
++    private final MoLangEngine.Evaluation single;
++    private final Map<Map<String, ?>, MutableObjectBinding> bindings = new HashMap<>();
++    private MutableObjectBinding context;
 +    private Set<String> missingQueries = new java.util.HashSet<>();
 +
 +    BedrockMolang() {
@@ -4518,48 +4535,41 @@ index 0000000000000000000000000000000000000000..6e3fe9c64f0472779dba43a7f022564e
 +                .set(
 +                        "math",
 +                        MoLangMath.extend((ObjectValue) this.engine.scope().get("math")));
-+        final ObjectValue query =
-+                name ->
-+                        ObjectProperty.property(
-+                                (Function<Object>)
-+                                        (_, arguments) -> {
-+                                            final List<Object> values = new ArrayList<>();
-+                                            for (int index = 0;
-+                                                    index < arguments.length();
-+                                                    index++) {
-+                                                final Value value = arguments.next().eval();
-+                                                values.add(
-+                                                        value != null && value.isString()
-+                                                                ? value.getAsString()
-+                                                                : value == null
-+                                                                        ? 0D
-+                                                                        : value.getAsNumber());
-+                                            }
-+                                            final Object supplied = this.queries.get(name);
-+                                            if (supplied == null && !Set.of("anim_time", "life_time", "delta_time", "spellcolor").contains(name))
-+                                                this.missingQueries.add(name);
-+                                            if (supplied
-+                                                    instanceof BedrockActorAnimation.Query function)
-+                                                return Value.of(
-+                                                        function.evaluate(List.copyOf(values)));
-+                                            return Value.of(
-+                                                    switch (name) {
-+                                                        case "anim_time" -> this.time;
-+                                                        case "life_time" ->
-+                                                                supplied == null
-+                                                                        ? this.elapsed
-+                                                                        : supplied;
-+                                                        case "delta_time" -> this.delta;
-+                                                        case "spellcolor" -> supplied == null ? BedrockMolangColor.ZERO : supplied;
-+                                                        default -> supplied == null ? 0F : supplied;
-+                                                    });
-+                                        },
-+                                true);
++        // Mocha resolves a property on every read, so each query name keeps one bound function.
++        final Map<String, ObjectProperty> bound = new HashMap<>();
++        final ObjectValue query = name -> bound.computeIfAbsent(name, this::queryProperty);
 +        this.engine.scope().set("query", query);
 +        this.engine.scope().set("q", query);
 +        this.engine.scope().set("variable", this.variables);
 +        this.engine.scope().set("v", this.variables);
++        this.single = MoLangEngine.createReusableEvaluation(this.engine.scope());
++    }
 +
++    private ObjectProperty queryProperty(final String name) {
++        return ObjectProperty.property((Function<Object>) (_, arguments) -> {
++            final List<Object> values;
++            if (arguments.length() == 0) {
++                values = List.of();
++            } else {
++                final Object[] evaluated = new Object[arguments.length()];
++                for (int index = 0; index < evaluated.length; index++) {
++                    final Value value = arguments.next().eval();
++                    evaluated[index] = value != null && value.isString() ? value.getAsString()
++                            : value == null ? 0D : value.getAsNumber();
++                }
++                values = List.of(evaluated);
++            }
++            final Object supplied = this.queries.get(name);
++            if (supplied == null && !CLOCK_QUERIES.contains(name)) this.missingQueries.add(name);
++            if (supplied instanceof BedrockActorAnimation.Query function) return Value.of(function.evaluate(values));
++            return Value.of(switch (name) {
++                case "anim_time" -> this.time;
++                case "life_time" -> supplied == null ? this.elapsed : supplied;
++                case "delta_time" -> this.delta;
++                case "spellcolor" -> supplied == null ? BedrockMolangColor.ZERO : supplied;
++                default -> supplied == null ? 0F : supplied;
++            });
++        }, true);
 +    }
 +
 +    boolean hasCompleteQueries() { return this.missingQueries.isEmpty(); }
@@ -4625,14 +4635,33 @@ index 0000000000000000000000000000000000000000..6e3fe9c64f0472779dba43a7f022564e
 +    }
 +
 +    void binding(final String name, final Map<String, ?> values) {
-+        final MutableObjectBinding binding = new MutableObjectBinding();
-+        values.forEach((key, value) -> binding.set(key.toLowerCase(java.util.Locale.ROOT), Value.of(value)));
-+        this.engine.scope().set(name, binding);
++        this.engine.scope().set(name, this.cachedBinding(values, values));
++    }
++
++    /**
++     * Frames rebind the same geometry, texture, material, array and context maps on every sample. Building a binding
++     * lowercases and wraps every entry, so equal maps share one binding. Native Molang cannot write these
++     * structs, so a blocked binding behaves like a fresh one.
++     */
++    private MutableObjectBinding cachedBinding(final Map<String, ?> key, final Map<String, ?> values) {
++        MutableObjectBinding binding = this.bindings.get(key);
++        if (binding == null) {
++            binding = new MutableObjectBinding();
++            final MutableObjectBinding target = binding;
++            values.forEach((name, value) -> target.set(name.toLowerCase(java.util.Locale.ROOT), Value.of(value)));
++            binding.block();
++            if (this.bindings.size() >= 64) this.bindings.clear();
++            this.bindings.put(new HashMap<>(key), binding);
++        }
++        return binding;
 +    }
 +
 +    void context(final Map<String, ?> values) {
-+        this.binding("context", values);
-+        this.engine.scope().set("c", this.engine.scope().get("context"));
++        final MutableObjectBinding binding = this.cachedBinding(values, values);
++        if (binding == this.context) return;
++        this.context = binding;
++        this.engine.scope().set("context", binding);
++        this.engine.scope().set("c", binding);
 +    }
 +
 +    <T> T evaluateGroup(final Supplier<T> expressions) {
@@ -4648,8 +4677,7 @@ index 0000000000000000000000000000000000000000..6e3fe9c64f0472779dba43a7f022564e
 +    Value value(final Program program) {
 +        return program.expressions() == null
 +                ? NumberValue.of(program.constant())
-+                : this.evaluation == null ? MoLangEngine.eval(this.engine.scope(), program.expressions())
-+                : this.evaluation.eval(program.expressions());
++                : (this.evaluation == null ? this.single : this.evaluation).eval(program.expressions());
 +    }
 +
 +    Map<String, Value> saveVariables(final Set<String> names) {
@@ -4668,10 +4696,8 @@ index 0000000000000000000000000000000000000000..6e3fe9c64f0472779dba43a7f022564e
 +    float evaluate(final Program program, final float current) {
 +        if (program == null) return current;
 +        if (program.expressions() == null) return program.constant();
-+        this.engine.scope().set("this", NumberValue.of(current));
-+        final float value = (this.evaluation == null
-+                ? MoLangEngine.eval(this.engine.scope(), program.expressions())
-+                : this.evaluation.eval(program.expressions(), current)).getAsNumber();
++        final float value = (this.evaluation == null ? this.single : this.evaluation)
++                .eval(program.expressions(), current).getAsNumber();
 +        // Native Molang converts bad arithmetic results to zero.
 +        return Float.isFinite(value) ? value : 0;
 +    }
@@ -4850,10 +4876,10 @@ index 0000000000000000000000000000000000000000..8fcf8d14fbffb97538295f20a97c708a
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangVariables.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangVariables.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5ba86c726528599ce06e232ff53714547e90ab6e
+index 0000000000000000000000000000000000000000..791b6e88e854bfb47b0885456ed1dfc8276fcc53
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangVariables.java
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,124 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -4871,21 +4897,37 @@ index 0000000000000000000000000000000000000000..5ba86c726528599ce06e232ff5371454
 +import java.util.HashMap;
 +import java.util.Map;
 +import java.util.Locale;
++import java.util.concurrent.ConcurrentHashMap;
 +
 +/** Native hashed variables copy struct values and retain case-sensitive members. */
 +// Mocha assignments dispatch only to MutableObjectBinding, including nested member writes.
 +final class BedrockMolangVariables extends MutableObjectBinding {
++    // Expressions use a fixed set of names, and every variable read otherwise built and hashed a new string.
++    private static final Map<String, Long> ROOT_HASHES = new ConcurrentHashMap<>();
++    private static final Map<String, Long> MEMBER_HASHES = new ConcurrentHashMap<>();
 +    private final Map<Long, ObjectProperty> properties = new HashMap<>();
++
++    private static final int MAX_CACHED_NAMES = 8192;
++
++    private static Long rootHash(final String name) {
++        if (ROOT_HASHES.size() > MAX_CACHED_NAMES) ROOT_HASHES.clear();
++        return ROOT_HASHES.computeIfAbsent(name, key -> MolangVariables.hash("variable." + key.toLowerCase(Locale.ROOT)));
++    }
++
++    private static Long memberHash(final String name) {
++        if (MEMBER_HASHES.size() > MAX_CACHED_NAMES) MEMBER_HASHES.clear();
++        return MEMBER_HASHES.computeIfAbsent(name, key -> MolangVariables.hash(key.toLowerCase(Locale.ROOT)));
++    }
 +
 +    @Override
 +    public ObjectProperty getProperty(final String name) {
-+        return this.properties.get(MolangVariables.hash("variable." + name.toLowerCase(Locale.ROOT)));
++        return this.properties.get(rootHash(name));
 +    }
 +
 +    @Override
 +    public boolean set(final String name, final Value value) {
 +        if (this.blocked()) return false;
-+        this.set(MolangVariables.hash("variable." + name.toLowerCase(Locale.ROOT)), value);
++        this.set(rootHash(name), value);
 +        return true;
 +    }
 +
@@ -4949,13 +4991,13 @@ index 0000000000000000000000000000000000000000..5ba86c726528599ce06e232ff5371454
 +
 +        @Override
 +        public ObjectProperty getProperty(final String name) {
-+            return this.properties.get(MolangVariables.hash(name.toLowerCase(Locale.ROOT)));
++            return this.properties.get(memberHash(name));
 +        }
 +
 +        @Override
 +        public boolean set(final String name, final Value value) {
 +            if (this.blocked()) return false;
-+            final long hash = MolangVariables.hash(name.toLowerCase(Locale.ROOT));
++            final Long hash = memberHash(name);
 +            if (value == null) this.properties.remove(hash);
 +            else this.properties.put(hash, ObjectProperty.property(copy(value), false));
 +            return true;
@@ -9784,10 +9826,10 @@ index 0000000000000000000000000000000000000000..71b1e4c1e852b532e4752eec40588bf8
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a4080c8b20ee161383ae900680e5d0fc05c19542
+index 0000000000000000000000000000000000000000..fdfd6d624b41fa1441205456a3db80298864253e
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,462 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -9832,6 +9874,7 @@ index 0000000000000000000000000000000000000000..a4080c8b20ee161383ae900680e5d0fc
 +    private static final Pattern MODEL_IDENTIFIER =
 +            Pattern.compile("(?:[a-z0-9_.-]{1,64}:)?geometry\\.[a-zA-Z0-9_.'-]{1,128}");
 +    private final List<Pack> packs;
++    private final Map<String, JsonObject> entities = new java.util.concurrent.ConcurrentHashMap<>();
 +    private final Map<String, List<JsonObject>> models;
 +    private final Map<String, BedrockSoundEvent> sounds;
 +    private final net.raphimc.viabedrock.api.resourcepack.SoundTranslations translations;
@@ -10117,6 +10160,16 @@ index 0000000000000000000000000000000000000000..a4080c8b20ee161383ae900680e5d0fc
 +    }
 +
 +    JsonObject entity(final String identifier) throws IOException {
++        // Resolution parses every entity file in every pack. Renderer rebuilds ask again on the render thread,
++        // so each identifier is resolved once and callers get their own copy.
++        final JsonObject cached = this.entities.get(identifier);
++        if (cached != null) return cached.deepCopy();
++        final JsonObject resolved = this.resolveEntity(identifier);
++        this.entities.put(identifier, resolved);
++        return resolved.deepCopy();
++    }
++
++    private JsonObject resolveEntity(final String identifier) throws IOException {
 +        try {
 +            JsonObject resolved = null;
 +            final int[] engineVersion = this.entityEngineVersion();
@@ -13418,10 +13471,10 @@ index 0000000000000000000000000000000000000000..de0702000edbe83c3a660858e0be9e0e
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAnimatedModel.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAnimatedModel.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2bd1166900103ffd2c45f7a9aaed7fcc32fcdca0
+index 0000000000000000000000000000000000000000..a8f0bbe1dbbebaa84266aa6ed0e6f70f2c4e2967
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAnimatedModel.java
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,208 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -13445,6 +13498,7 @@ index 0000000000000000000000000000000000000000..2bd1166900103ffd2c45f7a9aaed7fcc
 +import org.joml.Quaternionf;
 +import org.joml.Vector3f;
 +
++import java.util.ArrayList;
 +import java.util.HashMap;
 +import java.util.HashSet;
 +import java.util.Locale;
@@ -13457,6 +13511,8 @@ index 0000000000000000000000000000000000000000..2bd1166900103ffd2c45f7a9aaed7fcc
 +    private final boolean humanoidNames;
 +    private final Map<String, ModelPart> parts;
 +    private final Map<ModelPart, String> names = new HashMap<>();
++    private List<ModelPart> allParts;
++    private Map<ModelPart, List<ModelPart>> surfaces;
 +    private final Map<ModelPart, ModelPart> parents = new HashMap<>();
 +    private final Set<ModelPart> entityRelative = new HashSet<>();
 +
@@ -13513,7 +13569,9 @@ index 0000000000000000000000000000000000000000..2bd1166900103ffd2c45f7a9aaed7fcc
 +    }
 +
 +    public void pose(final Map<String, BedrockBoneAnimation.Transform> transforms) {
-+        this.model.root().getAllParts().forEach(ModelPart::resetPose);
++        // The part tree is fixed after construction; collecting it walks and copies the tree every frame.
++        if (this.allParts == null) this.allParts = List.copyOf(this.model.root().getAllParts());
++        for (final ModelPart part : this.allParts) part.resetPose();
 +        this.entityRelative.clear();
 +        transforms.forEach(
 +                (name, transform) -> {
@@ -13533,11 +13591,20 @@ index 0000000000000000000000000000000000000000..2bd1166900103ffd2c45f7a9aaed7fcc
 +    }
 +
 +    void visibility(final com.viaversion.viafabricplus.bedrock.appearance.BedrockActorAnimation.Visibility visibility) {
++        if (this.surfaces == null) {
++            final Map<ModelPart, List<ModelPart>> surfaces = new HashMap<>();
++            this.names.forEach((part, _) -> {
++                final List<ModelPart> children = new ArrayList<>();
++                for (int cube = 0; part.hasChild("cube_" + cube); cube++) children.add(part.getChild("cube_" + cube));
++                if (part.hasChild("mesh")) children.add(part.getChild("mesh"));
++                surfaces.put(part, List.copyOf(children));
++            });
++            this.surfaces = surfaces;
++        }
 +        this.names.forEach((part, name) -> {
 +            final boolean visible = visibility.visible(name, this.humanoidNames);
 +            // A hidden surface does not hide separately controlled child bones.
-+            for (int cube = 0; part.hasChild("cube_" + cube); cube++) part.getChild("cube_" + cube).visible = visible;
-+            if (part.hasChild("mesh")) part.getChild("mesh").visible = visible;
++            for (final ModelPart surface : this.surfaces.get(part)) surface.visible = visible;
 +        });
 +    }
 +
