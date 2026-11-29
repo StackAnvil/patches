@@ -599,6 +599,31 @@ the same 1.0 and 0.0 constants as the trade tier queries. Galaxite
 blasters start their reload on is_angry and pick the team texture from
 is_powered.
 
+Molang query parity with target 1.26.60.5. A REA index of the query
+registration function (0x142c898c0) gives 302 names on 277 callbacks.
+88 callbacks share one body: they test a single actor status flag and
+return 1.0 or 0.0. NativeActorFlagQueries lists those 91 names with
+their flags, including the three names on TIMER_FLAG_2.
+- query.property needs exactly one string argument and returns 0 for
+  anything else, including an unknown name.
+- query.model_scale (0x142cbfaa0) follows the actor's SCALE data.
+- actorMotion holds the queries an actor reads from itself:
+  - has_rider (0x142cb80d0)
+  - time_of_day (0x142cc8b80), which is fmod(time + 6000, 24000) / 24000
+  - vertical_speed (0x142cb3b80)
+  - head_x_rotation (0x142cb53a0), with wither side heads 1 and 2
+  - head_y_rotation (0x142cb55a0). ActorType.EquineAnimal (0x205300)
+    returns the head-to-body yaw clamped to the argument. Other actors
+    take a head index like head_x_rotation.
+- Attached samples take sleeping, swimming, gliding, sneaking and item
+  use from Java state only for the local player, whose flags Java
+  predicts, or when there is no snapshot.
+- query.is_item_equipped (0x142cc2820) selects a hand like
+  item_is_charged.
+- query.get_root_locator_offset (0x142cc4520) subtracts the owning
+  bone's default pivot, the same bone record field that
+  get_default_bone_pivot returns.
+
 diff --git a/.gitignore b/.gitignore
 index d845caa57c02a0321c45fd6ffd10c2e7f1ded60e..e1f9fb539aa782676017e3d5b8ed9fd089281a76 100644
 --- a/.gitignore
@@ -1817,10 +1842,10 @@ index 0000000000000000000000000000000000000000..cf502242212991719571d308a9374dad
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4368eabb50a578a2f8c1ac487c05a54e6f17d0ce
+index 0000000000000000000000000000000000000000..40da41b23beecfcb7130523ca98f5719b317be9e
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,148 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1830,11 +1855,19 @@ index 0000000000000000000000000000000000000000..4368eabb50a578a2f8c1ac487c05a54e
 +
 +import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
 +import java.util.HashMap;
++import java.util.List;
 +import java.util.Map;
 +import java.util.Set;
++import net.minecraft.util.Mth;
 +import net.minecraft.world.entity.Entity;
++import net.minecraft.world.entity.animal.equine.Donkey;
++import net.minecraft.world.entity.animal.equine.Horse;
++import net.minecraft.world.entity.animal.equine.Mule;
++import net.minecraft.world.entity.animal.equine.SkeletonHorse;
++import net.minecraft.world.entity.animal.equine.ZombieHorse;
 +import net.minecraft.world.entity.EquipmentSlot;
 +import net.minecraft.world.entity.LivingEntity;
++import net.minecraft.world.entity.boss.wither.WitherBoss;
 +import net.minecraft.world.phys.Vec3;
 +import net.raphimc.viabedrock.api.model.NativeActorMessage;
 +import net.raphimc.viabedrock.api.model.NativeActorIntegerQueries;
@@ -1858,8 +1891,9 @@ index 0000000000000000000000000000000000000000..4368eabb50a578a2f8c1ac487c05a54e
 +        queries.put("ground_speed", groundSpeed(actor.getDeltaMovement()));
 +        queries.put("is_riding", actor.isPassenger());
 +        queries.putAll(equipmentAndVehicle(actor));
-+        // A native custom actor can use a non-living Java carrier. Retain its native status flags.
-+        if (actor instanceof LivingEntity living) {
++        // Native queries read the actor's status flags. Java state only stands in where no native snapshot exists and for
++        // the local player, whose flags Java predicts. A native custom actor can use a non-living Java carrier.
++        if (actor instanceof LivingEntity living && (state == null || state.localPlayer())) {
 +            queries.put("is_sneaking", living.isShiftKeyDown());
 +            queries.put("is_swimming", living.isSwimming());
 +            queries.put("is_gliding", living.isFallFlying());
@@ -1870,6 +1904,51 @@ index 0000000000000000000000000000000000000000..4368eabb50a578a2f8c1ac487c05a54e
 +            queries.put("is_swimming", actor.isSwimming());
 +        }
 +        return Map.copyOf(queries);
++    }
++
++    /**
++     * Entity state that target 1.26.60.5 queries read from the actor itself. Values are captured now, so query closures
++     * do not retain the entity.
++     */
++    public static Map<String, Object> actorMotion(final Entity actor, final float partial) {
++        final Map<String, Object> queries = new HashMap<>();
++        // query.has_rider (0x142cb80d0) tests whether the actor carries passengers.
++        queries.put("has_rider", actor.isVehicle());
++        // query.time_of_day (0x142cc8b80) is fmod(time + 6000, 24000) / 24000, so midnight is 0 and noon 0.5.
++        if (actor.level() != null) queries.put("time_of_day", (actor.level().getOverworldClockTime() + 6000L) % 24000L / 24000F);
++        // query.vertical_speed (0x142cb3b80) is the actor's vertical motion in blocks per second.
++        queries.put("vertical_speed", (float) actor.getDeltaMovement().y * 20F);
++        final float pitch = Mth.rotLerp(partial, actor.xRotO, actor.getXRot());
++        final float yaw = Mth.rotLerp(partial, actor.yRotO, actor.getYRot());
++        final boolean wither = actor instanceof WitherBoss;
++        final float[] witherPitch = wither ? ((WitherBoss) actor).getHeadXRots().clone() : new float[2];
++        final float[] witherYaw = wither ? ((WitherBoss) actor).getHeadYRots().clone() : new float[2];
++        // query.head_x_rotation (0x142cb53a0): index 0 is the interpolated pitch, 1 and 2 are the wither's side heads.
++        queries.put("head_x_rotation", (BedrockActorAnimation.Query) args -> headIndex(args) == 0 ? pitch
++                : wither && (headIndex(args) == 1 || headIndex(args) == 2) ? witherPitch[headIndex(args) - 1] : 0F);
++        if (equine(actor) && actor instanceof LivingEntity living) {
++            // Equine actors return the head yaw relative to the body, clamped to the argument.
++            final float relative = Mth.wrapDegrees(Mth.rotLerp(partial, living.yHeadRotO, living.yHeadRot)
++                    - Mth.rotLerp(partial, living.yBodyRotO, living.yBodyRot));
++            queries.put("head_y_rotation", (BedrockActorAnimation.Query) args -> args.size() == 1
++                    && args.getFirst() instanceof Number limit ? Math.clamp(relative, -Math.abs(limit.floatValue()), Math.abs(limit.floatValue())) : 0F);
++        } else {
++            // Other actors read a head index like query.head_x_rotation.
++            queries.put("head_y_rotation", (BedrockActorAnimation.Query) args -> headIndex(args) == 0 ? yaw
++                    : wither && (headIndex(args) == 1 || headIndex(args) == 2) ? witherYaw[headIndex(args) - 1] : 0F);
++        }
++        return Map.copyOf(queries);
++    }
++
++    /** The truncated head index of a single numeric argument, or -1 for any other argument list. */
++    private static int headIndex(final List<Object> args) {
++        return args.size() == 1 && args.getFirst() instanceof Number index ? (int) index.floatValue() : -1;
++    }
++
++    /** Target 1.26.60.5 ActorType.EquineAnimal (0x205300) covers horses, donkeys and mules, not llamas or camels. */
++    private static boolean equine(final Entity actor) {
++        return actor instanceof Horse || actor instanceof Donkey || actor instanceof Mule
++                || actor instanceof SkeletonHorse || actor instanceof ZombieHorse;
 +    }
 +
 +    /** Capture equipment and native vehicle identity without retaining entities in query closures. */
@@ -1893,26 +1972,16 @@ index 0000000000000000000000000000000000000000..4368eabb50a578a2f8c1ac487c05a54e
 +        queries.putAll(NativeActorIntegerQueries.values(state == null ? null : state.integerMetadata()));
 +        final Set<ActorFlags> flags = state == null ? Set.of() : state.flags();
 +        if (state != null && state.targetId() != null) queries.put("has_target", state.targetId() != 0);
-+        queries.put("is_charging", flags.contains(ActorFlags.CHARGING));
-+        queries.put("is_sneaking", flags.contains(ActorFlags.SNEAKING));
++        NativeActorFlagQueries.put(queries, flags);
 +        queries.put("is_riding", flags.contains(ActorFlags.RIDING));
-+        queries.put("is_baby", flags.contains(ActorFlags.BABY));
-+        queries.put("is_sitting", flags.contains(ActorFlags.SITTING));
-+        queries.put("is_tamed", flags.contains(ActorFlags.TAMED));
-+        queries.put("is_saddled", flags.contains(ActorFlags.SADDLED));
-+        queries.put("has_dash_cooldown", flags.contains(ActorFlags.HAS_DASH_COOLDOWN));
-+        queries.put("is_swimming", flags.contains(ActorFlags.SWIMMING));
-+        queries.put("is_gliding", flags.contains(ActorFlags.GLIDING));
-+        queries.put("is_sleeping", flags.contains(ActorFlags.SLEEPING));
-+        queries.put("is_using_item", flags.contains(ActorFlags.USINGITEM));
-+        queries.put("is_crawling", flags.contains(ActorFlags.CRAWLING));
-+        queries.put("is_angry", flags.contains(ActorFlags.ANGRY));
-+        queries.put("is_powered", flags.contains(ActorFlags.POWERED));
++        // Target 1.26.60.5 query.model_scale (0x142cbfaa0) returns the render scale, which follows the actor's SCALE data.
++        queries.put("model_scale", state == null ? 1F : state.scale());
 +        final Map<String, Object> properties = state == null ? Map.of() : state.properties();
 +        queries.put("variant", state == null ? 0 : state.variant());
 +        queries.put("mark_variant", state == null ? 0 : state.markVariant());
-+        queries.put("property", (BedrockActorAnimation.Query) args -> args.isEmpty() ? 0F
-+                : properties.getOrDefault(String.valueOf(args.getFirst()), 0F));
++        // Target 1.26.60.5 query.property logs and returns 0 for a non-string or unknown name instead of failing.
++        queries.put("property", (BedrockActorAnimation.Query) args -> args.size() != 1 || !(args.getFirst() instanceof String name)
++                ? 0F : properties.getOrDefault(name, 0F));
 +        queries.put("has_property", (BedrockActorAnimation.Query) args -> !args.isEmpty()
 +                && properties.containsKey(String.valueOf(args.getFirst())));
 +        queries.put("spellcolor", state == null || state.spellColor() == null ? BedrockMolangColor.ZERO
@@ -3450,10 +3519,10 @@ index 0000000000000000000000000000000000000000..1e1b478bb60d6b0a4873bfad21f3fb29
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemAnimation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a6c75712668341790a2bac9d29f9e2fc4fdeac68
+index 0000000000000000000000000000000000000000..27b0157993d1d628eba5ec120f764da76ce273b1
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemAnimation.java
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,200 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -3461,6 +3530,7 @@ index 0000000000000000000000000000000000000000..a6c75712668341790a2bac9d29f9e2fc
 + */
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
++import java.util.HashMap;
 +import java.util.List;
 +import java.util.Map;
 +import net.raphimc.viabedrock.protocol.model.ItemAnimationData;
@@ -3546,7 +3616,7 @@ index 0000000000000000000000000000000000000000..a6c75712668341790a2bac9d29f9e2fc
 +    public Map<String, Object> queries() {
 +        final var kinetic = this.mainHand.animation().kineticWeapon();
 +        final Integer swingTicks = this.mainHand.animation().swingDurationTicks();
-+        return Map.of(
++        final Map<String, Object> queries = new HashMap<>(Map.of(
 +                "kinetic_weapon_delay", kinetic == null ? 0 : kinetic.delay(),
 +                "kinetic_weapon_damage_duration", kinetic == null ? 0 : kinetic.damageDuration(),
 +                "kinetic_weapon_knockback_duration", kinetic == null ? 0 : kinetic.knockbackDuration(),
@@ -3572,7 +3642,13 @@ index 0000000000000000000000000000000000000000..a6c75712668341790a2bac9d29f9e2fc
 +                                                    && number.floatValue() != 0;
 +                                    final Item item = this.hand(arguments, rendered);
 +                                    return item == null ? "" : item.name();
-+                                });
++                                }));
++        // Target 1.26.60.5 query.is_item_equipped (0x142cc2820) selects a hand like item_is_charged and tests for an item.
++        queries.put("is_item_equipped", (BedrockActorAnimation.Query) arguments -> {
++            final Item item = arguments.size() > 1 ? null : this.hand(arguments, false);
++            return item != null && !item.name().isEmpty();
++        });
++        return Map.copyOf(queries);
 +    }
 +
 +    public static Map<String, Object> equipmentQueries(final Map<String, Item> equipment) {
@@ -11370,6 +11446,130 @@ index 0000000000000000000000000000000000000000..5ed3a869f5f4ba8d31f481189b879505
 +        @Override public void close() { this.pcm = null; }
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/NativeActorFlagQueries.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/NativeActorFlagQueries.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..330baa527d9abd5e64766cca08d32723c0083d0f
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/NativeActorFlagQueries.java
+@@ -0,0 +1,118 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import java.util.Map;
++import java.util.Set;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
++
++/**
++ * Molang queries that only test one actor status flag. Target 1.26.60.5 registers each of these with a callback that
++ * returns 1.0 when the flag is set and 0.0 otherwise, including when there is no actor. Several names share a flag.
++ */
++final class NativeActorFlagQueries {
++
++    static final Map<String, ActorFlags> FLAGS = Map.ofEntries(
++            Map.entry("is_onfire", ActorFlags.ONFIRE),
++            Map.entry("is_sneaking", ActorFlags.SNEAKING),
++            Map.entry("is_sprinting", ActorFlags.SPRINTING),
++            Map.entry("is_using_item", ActorFlags.USINGITEM),
++            Map.entry("is_invisible", ActorFlags.INVISIBLE),
++            Map.entry("is_in_love", ActorFlags.INLOVE),
++            Map.entry("is_saddled", ActorFlags.SADDLED),
++            Map.entry("is_powered", ActorFlags.POWERED),
++            Map.entry("is_ignited", ActorFlags.IGNITED),
++            Map.entry("is_baby", ActorFlags.BABY),
++            Map.entry("is_critical", ActorFlags.CRITICAL),
++            Map.entry("is_silent", ActorFlags.SILENT),
++            Map.entry("is_wall_climbing", ActorFlags.WALLCLIMBING),
++            Map.entry("can_climb", ActorFlags.CANCLIMB),
++            Map.entry("can_swim", ActorFlags.CANSWIM),
++            Map.entry("can_fly", ActorFlags.CANFLY),
++            Map.entry("can_walk", ActorFlags.CANWALK),
++            Map.entry("is_resting", ActorFlags.RESTING),
++            Map.entry("is_sitting", ActorFlags.SITTING),
++            Map.entry("is_angry", ActorFlags.ANGRY),
++            Map.entry("is_interested", ActorFlags.INTERESTED),
++            Map.entry("is_charged", ActorFlags.CHARGED),
++            Map.entry("is_tamed", ActorFlags.TAMED),
++            Map.entry("is_orphaned", ActorFlags.ORPHANED),
++            Map.entry("is_leashed", ActorFlags.LEASHED),
++            Map.entry("is_sheared", ActorFlags.SHEARED),
++            Map.entry("is_gliding", ActorFlags.GLIDING),
++            Map.entry("is_elder", ActorFlags.ELDER),
++            Map.entry("is_moving", ActorFlags.MOVING),
++            Map.entry("is_breathing", ActorFlags.BREATHING),
++            Map.entry("is_chested", ActorFlags.CHESTED),
++            Map.entry("is_stackable", ActorFlags.STACKABLE),
++            Map.entry("show_bottom", ActorFlags.SHOW_BOTTOM),
++            Map.entry("is_standing", ActorFlags.STANDING),
++            Map.entry("is_shaking", ActorFlags.SHAKING),
++            Map.entry("is_idling", ActorFlags.IDLING),
++            Map.entry("is_casting", ActorFlags.CASTING),
++            Map.entry("is_charging", ActorFlags.CHARGING),
++            Map.entry("can_power_jump", ActorFlags.CAN_POWER_JUMP),
++            Map.entry("can_dash", ActorFlags.CAN_DASH),
++            Map.entry("is_lingering", ActorFlags.LINGERING),
++            Map.entry("has_collision", ActorFlags.HAS_COLLISION),
++            Map.entry("has_gravity", ActorFlags.HAS_GRAVITY),
++            Map.entry("is_fire_immune", ActorFlags.FIRE_IMMUNE),
++            Map.entry("is_dancing", ActorFlags.DANCING),
++            Map.entry("is_enchanted", ActorFlags.ENCHANTED),
++            Map.entry("is_transforming", ActorFlags.IS_TRANSFORMING),
++            Map.entry("can_damage_nearby_mobs", ActorFlags.DAMAGENEARBYMOBS),
++            Map.entry("is_swimming", ActorFlags.SWIMMING),
++            Map.entry("is_bribed", ActorFlags.BRIBED),
++            Map.entry("is_pregnant", ActorFlags.IS_PREGNANT),
++            Map.entry("is_laying_egg", ActorFlags.LAYING_EGG),
++            Map.entry("is_eating", ActorFlags.EATING),
++            Map.entry("is_laying_down", ActorFlags.LAYING_DOWN),
++            Map.entry("is_sneezing", ActorFlags.SNEEZING),
++            Map.entry("is_rolling", ActorFlags.ROLLING),
++            Map.entry("is_scared", ActorFlags.SCARED),
++            Map.entry("blocking", ActorFlags.BLOCKING),
++            Map.entry("is_sleeping", ActorFlags.SLEEPING),
++            Map.entry("is_illager_captain", ActorFlags.IS_ILLAGER_CAPTAIN),
++            Map.entry("is_stunned", ActorFlags.STUNNED),
++            Map.entry("is_roaring", ActorFlags.ROARING),
++            Map.entry("is_delayed_attacking", ActorFlags.DELAYED_ATTACK),
++            Map.entry("is_avoiding_mobs", ActorFlags.IS_AVOIDING_MOBS),
++            Map.entry("is_avoiding_block", ActorFlags.IS_AVOIDING_BLOCK),
++            Map.entry("facing_target_to_range_attack", ActorFlags.FACING_TARGET_TO_RANGE_ATTACK),
++            Map.entry("is_in_ui", ActorFlags.IS_IN_UI),
++            Map.entry("is_stalking", ActorFlags.STALKING),
++            Map.entry("is_emoting", ActorFlags.EMOTING),
++            Map.entry("is_celebrating", ActorFlags.CELEBRATING),
++            Map.entry("is_admiring", ActorFlags.ADMIRING),
++            Map.entry("is_celebrating_special", ActorFlags.CELEBRATING_SPECIAL),
++            Map.entry("out_of_control", ActorFlags.OUT_OF_CONTROL),
++            Map.entry("is_ram_attacking", ActorFlags.RAM_ATTACK),
++            Map.entry("is_playing_dead", ActorFlags.PLAYING_DEAD),
++            Map.entry("is_croaking", ActorFlags.CROAKING),
++            Map.entry("is_eating_mob", ActorFlags.EAT_MOB),
++            Map.entry("is_jump_goal_jumping", ActorFlags.JUMP_GOAL_JUMP),
++            Map.entry("is_emerging", ActorFlags.EMERGING),
++            Map.entry("is_sniffing", ActorFlags.SNIFFING),
++            Map.entry("is_digging", ActorFlags.DIGGING),
++            Map.entry("is_sonic_boom", ActorFlags.SONIC_BOOM),
++            Map.entry("has_dash_cooldown", ActorFlags.HAS_DASH_COOLDOWN),
++            Map.entry("is_searching", ActorFlags.SEARCHING),
++            Map.entry("is_crawling", ActorFlags.CRAWLING),
++            Map.entry("is_scenting", ActorFlags.TIMER_FLAG_1),
++            Map.entry("timer_flag_1", ActorFlags.TIMER_FLAG_1),
++            Map.entry("is_feeling_happy", ActorFlags.TIMER_FLAG_2),
++            Map.entry("is_rising", ActorFlags.TIMER_FLAG_2),
++            Map.entry("timer_flag_2", ActorFlags.TIMER_FLAG_2),
++            Map.entry("timer_flag_3", ActorFlags.TIMER_FLAG_3));
++
++    private NativeActorFlagQueries() {
++    }
++
++    static void put(final Map<String, Object> queries, final Set<ActorFlags> flags) {
++        FLAGS.forEach((name, flag) -> queries.put(name, flags.contains(flag)));
++    }
++
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/NativeBlockIdentifiersPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/NativeBlockIdentifiersPayload.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..65da0f6acbd2aa00f911c75111d63701c00e0540
@@ -13786,10 +13986,10 @@ index 0000000000000000000000000000000000000000..3443a7a8e0ea43f48942b86d464064a1
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockModelLocators.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockModelLocators.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..73a882789035a71091c880f295c0b9108cfe1917
+index 0000000000000000000000000000000000000000..b535639526d1dd012c661509fb8ed3344bc9b501
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockModelLocators.java
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,125 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -13839,9 +14039,12 @@ index 0000000000000000000000000000000000000000..73a882789035a71091c880f295c0b910
 +        for (final var element : model.getAsJsonArray("bones")) {
 +            final JsonObject bone = element.getAsJsonObject();
 +            if (!bone.has("locators")) continue;
++            // Target 1.26.60.5 query.get_root_locator_offset (0x142cc4520) returns the locator position minus its owning
++            // bone's default pivot, the field query.get_default_bone_pivot reads.
++            final Vector3f pivot = vector(bone.get("pivot"));
 +            for (final var locator : bone.getAsJsonObject("locators").entrySet()) {
 +                final JsonElement value = locator.getValue();
-+                final Vector3f offset = vector(value.isJsonObject() ? value.getAsJsonObject().get("offset") : value);
++                final Vector3f offset = vector(value.isJsonObject() ? value.getAsJsonObject().get("offset") : value).sub(pivot);
 +                if (locator.getKey().length() > 512 || offsets.size() >= 4096
 +                        || offsets.putIfAbsent(locator.getKey(), new BedrockBoneAnimation.Vector(offset.x, offset.y, offset.z)) != null)
 +                    throw new IllegalArgumentException("Invalid or ambiguous model locator");
@@ -15618,10 +15821,10 @@ index 0000000000000000000000000000000000000000..a376327332bc9e46d3490ca11be92f85
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b581a76e1b3ade6355402998032ed79eda32fb4e
+index 0000000000000000000000000000000000000000..09651c275b51660459dab344b8aafe6b1da1cd0c
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,300 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -15631,6 +15834,7 @@ index 0000000000000000000000000000000000000000..b581a76e1b3ade6355402998032ed79e
 +
 +import com.google.gson.JsonParser;
 +import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
++import java.util.List;
 +import java.util.Map;
 +import java.util.Set;
 +import java.util.UUID;
@@ -15639,6 +15843,7 @@ index 0000000000000000000000000000000000000000..b581a76e1b3ade6355402998032ed79e
 +import net.minecraft.core.component.DataComponentMap;
 +import net.minecraft.world.entity.Entity;
 +import net.minecraft.world.entity.LivingEntity;
++import net.minecraft.world.entity.animal.equine.Horse;
 +import net.minecraft.world.entity.EquipmentSlot;
 +import net.minecraft.world.item.ItemStack;
 +import net.minecraft.world.item.Items;
@@ -15785,11 +15990,12 @@ index 0000000000000000000000000000000000000000..b581a76e1b3ade6355402998032ed79e
 +    }
 +
 +    @Test
-+    void refreshesLivingStatusWithoutAnotherAnimationFrameOrSharedMutableQueries() throws Exception {
++    void refreshesLocalPlayerStatusWithoutAnotherAnimationFrameOrSharedMutableQueries() throws Exception {
 +        final var actor = mock(LivingEntity.class);
 +        when(actor.getDeltaMovement()).thenReturn(Vec3.ZERO);
 +        when(actor.getItemBySlot(EquipmentSlot.HEAD)).thenReturn(ItemStack.EMPTY);
-+        final var nativeState = state(Set.of(ActorFlags.SNEAKING, ActorFlags.RIDING, ActorFlags.SWIMMING,
++        // Java predicts the local player's status, so its state replaces the snapshot flags.
++        final var nativeState = localState(Set.of(ActorFlags.SNEAKING, ActorFlags.RIDING, ActorFlags.SWIMMING,
 +                ActorFlags.GLIDING, ActorFlags.SLEEPING, ActorFlags.USINGITEM));
 +        final Map<String, Object> stale = Map.of("is_sneaking", false, "is_riding", false, "is_swimming", false,
 +                "is_gliding", false, "is_sleeping", false, "is_using_item", false, "geometry_scale", 2F);
@@ -15840,6 +16046,65 @@ index 0000000000000000000000000000000000000000..b581a76e1b3ade6355402998032ed79e
 +    }
 +
 +    @Test
++    void remoteActorsKeepTheirNativeStatusFlagsOverJavaState() {
++        final var actor = mock(LivingEntity.class);
++        when(actor.getDeltaMovement()).thenReturn(Vec3.ZERO);
++        when(actor.getItemBySlot(EquipmentSlot.HEAD)).thenReturn(ItemStack.EMPTY);
++        when(actor.isSleeping()).thenReturn(false);
++        when(actor.isSwimming()).thenReturn(true);
++        final var queries = BedrockActorQueries.sample(actor, state(Set.of(ActorFlags.SLEEPING, ActorFlags.SHEARED)), Map.of());
++        assertEquals(true, queries.get("is_sleeping"));
++        assertEquals(false, queries.get("is_swimming"));
++        assertEquals(true, queries.get("is_sheared"));
++        // Target 1.26.60.5 registers these three names on one TIMER_FLAG_2 callback.
++        final var timer = BedrockActorQueries.nativeState(state(Set.of(ActorFlags.TIMER_FLAG_2)));
++        assertEquals(true, timer.get("is_feeling_happy"));
++        assertEquals(true, timer.get("is_rising"));
++        assertEquals(true, timer.get("timer_flag_2"));
++    }
++
++    @Test
++    void answersUnknownOrNonStringPropertiesWithZeroAndPublishesTheModelScale() {
++        final var snapshot = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 1,
++                "test:carrier", "", 2F, Set.of(), 0, 0, null, Map.of("test:mode", 3));
++        final var queries = BedrockActorQueries.nativeState(snapshot);
++        final var property = (BedrockActorAnimation.Query) queries.get("property");
++        assertEquals(3, property.evaluate(List.of("test:mode")));
++        assertEquals(0F, property.evaluate(List.of("test:missing")));
++        assertEquals(0F, property.evaluate(List.of(5F)));
++        assertEquals(0F, property.evaluate(List.of()));
++        assertEquals(2F, queries.get("model_scale"));
++    }
++
++    @Test
++    void clampsEquineHeadYawAndReadsOtherActorsByHeadIndex() {
++        final var horse = mock(Horse.class);
++        when(horse.getDeltaMovement()).thenReturn(new Vec3(0, .5, 0));
++        horse.yHeadRotO = horse.yHeadRot = 50F;
++        horse.yBodyRotO = horse.yBodyRot = 10F;
++        final var equine = BedrockActorQueries.actorMotion(horse, 1F);
++        final var equineYaw = (BedrockActorAnimation.Query) equine.get("head_y_rotation");
++        assertEquals(30F, equineYaw.evaluate(List.of(30F)));
++        assertEquals(40F, equineYaw.evaluate(List.of(60F)));
++        assertEquals(0F, equineYaw.evaluate(List.of()));
++        assertEquals(10F, equine.get("vertical_speed"));
++
++        final var actor = mock(LivingEntity.class);
++        when(actor.getDeltaMovement()).thenReturn(Vec3.ZERO);
++        when(actor.getYRot()).thenReturn(120F);
++        when(actor.getXRot()).thenReturn(-20F);
++        actor.yRotO = 120F;
++        actor.xRotO = -20F;
++        final var other = BedrockActorQueries.actorMotion(actor, 1F);
++        final var yaw = (BedrockActorAnimation.Query) other.get("head_y_rotation");
++        final var pitch = (BedrockActorAnimation.Query) other.get("head_x_rotation");
++        assertEquals(120F, yaw.evaluate(List.of(0F)));
++        assertEquals(0F, yaw.evaluate(List.of(1F)));
++        assertEquals(-20F, pitch.evaluate(List.of(0.9F)));
++        assertEquals(0F, pitch.evaluate(List.of()));
++    }
++
++    @Test
 +    void readsAngryAndPoweredFromTheirNativeStatusFlags() {
 +        // Galaxite blasters start reloading on is_angry and choose the team texture from is_powered.
 +        final var both = BedrockActorQueries.nativeState(state(Set.of(ActorFlags.ANGRY, ActorFlags.POWERED)));
@@ -15848,6 +16113,11 @@ index 0000000000000000000000000000000000000000..b581a76e1b3ade6355402998032ed79e
 +        final var neither = BedrockActorQueries.nativeState(state(Set.of(ActorFlags.CHARGED, ActorFlags.IGNITED)));
 +        assertEquals(false, neither.get("is_angry"));
 +        assertEquals(false, neither.get("is_powered"));
++    }
++
++    private static NativeActorMessage.Snapshot localState(final Set<ActorFlags> flags) {
++        return new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), true, 1,
++                "test:carrier", "", 1, flags, 0, 0, null, Map.of());
 +    }
 +
 +    private static NativeActorMessage.Snapshot state(final Set<ActorFlags> flags) {
@@ -27101,7 +27371,7 @@ index 0000000000000000000000000000000000000000..0f0d87e336a11ef179171473def81894
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockGeometryQueriesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockGeometryQueriesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..43e497e269d07426c82ff0764d06c3af70657cff
+index 0000000000000000000000000000000000000000..a4b3b9c8472d318d312de6342cbc3baddac8a645
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockGeometryQueriesTest.java
 @@ -0,0 +1,129 @@
@@ -27170,7 +27440,7 @@ index 0000000000000000000000000000000000000000..43e497e269d07426c82ff0764d06c3af
 +    }
 +
 +    @Test
-+    void retainsAuthoredArmorOffsetsInTheOwnerModelSpace() throws Exception {
++    void measuresArmorOffsetsFromTheOwningBonePivot() throws Exception {
 +        final var document = com.viaversion.viaversion.libs.gson.JsonParser.parseString("""
 +                {"minecraft:geometry":[{"description":{"identifier":"geometry.owner","texture_width":64,"texture_height":64},
 +                  "bones":[{"name":"head","pivot":[0,31,0],"rotation":[0,30,0],
@@ -27184,9 +27454,9 @@ index 0000000000000000000000000000000000000000..43e497e269d07426c82ff0764d06c3af
 +                  "q.get_root_locator_offset('armor_offset.helmet',1)","q.get_root_locator_offset('armor_offset.helmet',2)"]}}}
 +                """).getAsJsonObject());
 +        final var pose = animation.playback().sample(0, queries);
-+        assertEquals(new BedrockBoneAnimation.Vector(2, 7, -3), pose.get("head").position());
++        assertEquals(new BedrockBoneAnimation.Vector(2, -24, -3), pose.get("head").position());
 +        BedrockGeometry.animatedModel(model, Map.of()).pose(pose);
-+        assertEquals(7F, ((Number) offset.evaluate(List.of("armor_offset.helmet", "y"))).floatValue());
++        assertEquals(-24F, ((Number) offset.evaluate(List.of("armor_offset.helmet", "y"))).floatValue());
 +        assertEquals(0F, ((Number) offset.evaluate(List.of("missing", 0))).floatValue());
 +        assertEquals(0F, ((Number) offset.evaluate(List.of("armor_offset.helmet", 3))).floatValue());
 +    }
