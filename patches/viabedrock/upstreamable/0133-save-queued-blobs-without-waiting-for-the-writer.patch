@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 23:06:17 +0100
+Subject: [PATCH] fix(blob-cache): save queued blobs without waiting for the
+ writer
+
+BlobDb.save() held the database lock while waitForWrites() slept until
+the background writer emptied the queue. The writer needs that same
+lock in putNow(), so a save that started with queued blobs never
+finished. The disk cache provider saves from a JVM shutdown hook, so
+the client hung on exit after a session that cached new chunk blobs.
+
+Save now writes the queued blobs itself before it checks the index.
+This also keeps blobs that were only queued: the old early return on a
+clean index skipped them, and close() then dropped them. The writer
+thread uses the same helper and takes the lock per blob, so cache
+lookups from the network thread do not wait for a whole batch.
+
+This adapts the fix from Peaks2000's ViaBedrock fork (GPL-3.0-or-later). BlobDb.java carries their copyright and a modification notice:
+https://github.com/Peaks2000/ViaBedrock/commit/668295ca8d17ce7b5af91ef7e9607d7e270ba9a7
+
+Co-authored-by: Peaks2000 <117590961+Peaks2000@users.noreply.github.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/io/BlobDb.java b/src/main/java/net/raphimc/viabedrock/api/io/BlobDb.java
+index 6c366796fc5d5e43fa5ebb532a18d8711e232087..3a7c8e27933758ce1254c523d8ada36d85cd17ae 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/io/BlobDb.java
++++ b/src/main/java/net/raphimc/viabedrock/api/io/BlobDb.java
+@@ -1,6 +1,12 @@
+ /*
+  * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
+  * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ * Portions Copyright (C) 2026 Peaks2000 - https://github.com/Peaks2000/ViaBedrock
++ *
++ * writePendingBlobs and the save flush are adapted from Peaks2000's ViaBedrock fork:
++ * https://github.com/Peaks2000/ViaBedrock/commit/668295ca8d17ce7b5af91ef7e9607d7e270ba9a7
++ * Modified by StackAnvil in 2026: renamed the helper and limited the writer thread's
++ * catch to I/O and runtime failures.
+  *
+  * This program is free software: you can redistribute it and/or modify
+  * it under the terms of the GNU General Public License as published by
+@@ -52,17 +58,9 @@ public class BlobDb implements Closeable {
+             while (!Thread.interrupted()) {
+                 try {
+                     Thread.sleep(1000);
+-                    final Set<Long> writtenKeys = new HashSet<>();
+-                    for (Map.Entry<Long, byte[]> entry : this.pendingWrites.entrySet()) {
+-                        try {
+-                            this.putNow(entry.getKey(), entry.getValue());
+-                            writtenKeys.add(entry.getKey());
+-                        } catch (final Throwable e) {
+-                            Via.getPlatform().getLogger().log(Level.SEVERE, "Failed to write pending blob", e);
+-                            break;
+-                        }
+-                    }
+-                    writtenKeys.forEach(this.pendingWrites::remove);
++                    this.writePendingBlobs();
++                } catch (final IOException | RuntimeException e) {
++                    Via.getPlatform().getLogger().log(Level.SEVERE, "Failed to write pending blob", e);
+                 } catch (final InterruptedException e) {
+                     break;
+                 }
+@@ -72,11 +70,12 @@ public class BlobDb implements Closeable {
+     }
+ 
+     public synchronized void save() throws IOException {
++        // Write queued blobs here: the background writer needs this lock, so waiting for it would never finish.
++        this.writePendingBlobs();
+         if (!this.indexDirty) {
+             return;
+         }
+ 
+-        this.waitForWrites();
+         try (DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(new FileOutputStream(this.indexFile)))) {
+             dos.write(MAGIC);
+             dos.writeInt(VERSION);
+@@ -132,6 +131,20 @@ public class BlobDb implements Closeable {
+         this.indexDirty = true;
+     }
+ 
++    /** Moves each queued blob into the data file. Other callers can use the lock between blobs. */
++    private void writePendingBlobs() throws IOException {
++        for (final Map.Entry<Long, byte[]> entry : this.pendingWrites.entrySet()) {
++            synchronized (this) {
++                final long key = entry.getKey();
++                final byte[] value = this.pendingWrites.get(key);
++                if (value != null) {
++                    this.putNow(key, value);
++                    this.pendingWrites.remove(key);
++                }
++            }
++        }
++    }
++
+     public void waitForWrites() {
+         while (!this.pendingWrites.isEmpty()) {
+             try {
+diff --git a/src/test/java/net/raphimc/viabedrock/api/io/BlobDbTest.java b/src/test/java/net/raphimc/viabedrock/api/io/BlobDbTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c3ee4f8b3dbedb62bc040af1675545db58fcb3c
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/io/BlobDbTest.java
+@@ -0,0 +1,70 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.io;
++
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import java.io.File;
++import java.time.Duration;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class BlobDbTest {
++
++    @Test
++    void saveWritesQueuedBlobsWithoutWaitingForTheBackgroundWriter(@TempDir final File directory) throws Exception {
++        final BlobDb db = new BlobDb(directory);
++        try {
++            db.putNow(1L, new byte[]{1, 2, 3});
++            db.queuePut(2L, new byte[]{4, 5, 6});
++            // The shutdown hook saves while blobs are still queued. Saving used to wait for the writer thread,
++            // which was blocked on the lock that save held.
++            assertTimeoutPreemptively(Duration.ofSeconds(5), db::save);
++        } finally {
++            db.close();
++        }
++
++        final BlobDb reopened = new BlobDb(directory);
++        try {
++            assertArrayEquals(new byte[]{1, 2, 3}, reopened.get(1L));
++            assertArrayEquals(new byte[]{4, 5, 6}, reopened.get(2L));
++        } finally {
++            reopened.close();
++        }
++    }
++
++    @Test
++    void saveKeepsBlobsThatWereOnlyQueued(@TempDir final File directory) throws Exception {
++        final BlobDb db = new BlobDb(directory);
++        try {
++            db.queuePut(7L, new byte[]{7});
++            db.save();
++        } finally {
++            db.close();
++        }
++
++        final BlobDb reopened = new BlobDb(directory);
++        try {
++            assertArrayEquals(new byte[]{7}, reopened.get(7L));
++        } finally {
++            reopened.close();
++        }
++    }
++
++}
