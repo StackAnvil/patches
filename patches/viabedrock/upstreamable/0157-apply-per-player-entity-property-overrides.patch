@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:32:04 +0100
+Subject: [PATCH] feat(entities): apply per-player entity property overrides
+
+Scripts call Player.setPropertyOverrideForEntity to change how an actor
+looks to one player. The server sends PlayerUpdateEntityOverridesPacket
+for that, and ViaBedrock dropped it through the unhandled-packet
+fallback, so the Java player always saw the synced value.
+
+Store each override per actor unique ID and property index, and
+substitute it into the synced property values before they reach the
+entity property state, the Java metadata translation and the actor
+render queries.
+
+Evidence from the 1.26.60.5 client (REA, single-function analyses):
+- The cereal schema 0x144347ce0 orders the fields "Target ID",
+  "Property Index" and the "Update" variant of UpdateType with
+  ClearOverride, RemoveOverride, IntOverride and FloatOverride. A
+  FiniteFloatConstraint rejects a non-finite float. The wire uses the
+  UpdateType byte 0 to 3, then an int32 or float32 for the two set
+  kinds.
+- The ClientNetworkHandler handler 0x146bdff00 switches on that index:
+  0 erases every override of the actor (0x142be0c40), 1 erases one
+  property and drops an empty actor entry (0x142be0860), 2 and 3 store
+  an int or float variant (0x142be0780). It does nothing else, so the
+  store outlives the actor and only these requests change it.
+- The synced property apply 0x142bdf6c0, which the SetActorData handler
+  0x146bd5fa0 calls, looks up the actor in that store. For each synced
+  int, bool, enum or float property, an override of the same property
+  replaces the synced value before clamping. An override of the other
+  kind fails the native variant access (0x1400da490); keep the synced
+  value then.
+
+A new or removed override therefore shows when the server next syncs
+that property for the actor, as on the native client.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 9882ad1f4394b69ba8af070eab2090c6d883e766..d47e9f87576fbdfb1ee84b1d9947372de32edc33 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -831,6 +831,44 @@ public final class EntityPackets {
+             State.CONFIGURATION, SYNC_ENTITY_PROPERTY_HANDLER,
+             State.PLAY, SYNC_ENTITY_PROPERTY_HANDLER
+         );
++        protocol.registerClientbound(ClientboundBedrockPackets.PLAYER_UPDATE_ENTITY_OVERRIDES, null, wrapper -> {
++            wrapper.cancel();
++            final long entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // target id
++            final int propertyIndex = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT); // property index
++            final UpdateType updateType = UpdateType.getByValue(wrapper.read(Types.UNSIGNED_BYTE)); // update type
++            if (updateType == null) {
++                ViaBedrock.getPlatform().getLogger().warning("Received invalid entity property override update type");
++                return;
++            }
++            final Number value = switch (updateType) {
++                case SetIntOverride -> wrapper.read(BedrockTypes.INT_LE); // int value
++                case SetFloatOverride -> wrapper.read(BedrockTypes.FLOAT_LE); // float value
++                default -> null;
++            };
++            if (!applyPropertyOverride(wrapper.user().get(EntityPropertyTracker.class), entityUniqueId, propertyIndex, updateType, value)) {
++                ViaBedrock.getPlatform().getLogger().warning("Received non-finite entity property override");
++            }
++        });
++    }
++
++    /**
++     * Stores a per-player property override like the native client does. The native handler only updates its store;
++     * the next property sync for the actor applies the value. The native packet schema rejects a non-finite float,
++     * so this returns false and keeps the store unchanged for one.
++     */
++    static boolean applyPropertyOverride(final EntityPropertyTracker tracker, final long entityUniqueId, final int propertyIndex,
++                                         final UpdateType updateType, final Number value) {
++        switch (updateType) {
++            case ClearOverrides -> tracker.clearOverrides(entityUniqueId);
++            case RemoveOverride -> tracker.removeOverride(entityUniqueId, propertyIndex);
++            case SetIntOverride, SetFloatOverride -> {
++                if (value instanceof Float floatValue && !Float.isFinite(floatValue)) {
++                    return false;
++                }
++                tracker.setOverride(entityUniqueId, propertyIndex, value);
++            }
++        }
++        return true;
+     }
+ 
+     private static void writeTickedEntityMotion(final PacketWrapper wrapper, final long runtimeId, final Position3f motion, final long tick) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+index 009ccdb712a5fa4667acacd6ee661b111dd3c3db..bb28b807c7846176aee84011c9043402f8f91d99 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+@@ -790,8 +790,9 @@ public final class EntityMetadataRewriter {
+         return true;
+     }
+ 
+-    public static void rewriteProperties(final UserConnection user, final Entity entity, final EntityProperties properties, final List<EntityData> javaEntityData) {
++    public static void rewriteProperties(final UserConnection user, final Entity entity, final EntityProperties syncedProperties, final List<EntityData> javaEntityData) {
+         final EntityPropertyTracker epTracker = user.get(EntityPropertyTracker.class);
++        final EntityProperties properties = epTracker.applyOverrides(entity.uniqueId(), syncedProperties);
+         final CompoundTag registries = BedrockProtocol.MAPPINGS.getJavaRegistries();
+         final EntityPropertyList expectedProperties = epTracker.getEntityProperties(entity.type());
+         if (expectedProperties == null) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityPropertyTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityPropertyTracker.java
+index 0256c11fbb90d429607b22795c03894da8fb8776..1f642f385f8880c9b304e7f4d4397ede261e4ea7 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityPropertyTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityPropertyTracker.java
+@@ -21,13 +21,25 @@ import com.viaversion.nbt.tag.CompoundTag;
+ import com.viaversion.nbt.tag.Tag;
+ import com.viaversion.viaversion.api.connection.StoredObject;
+ import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.libs.fastutil.ints.Int2IntMap;
++import com.viaversion.viaversion.libs.fastutil.ints.Int2IntOpenHashMap;
++import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectMap;
++import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectOpenHashMap;
++import com.viaversion.viaversion.libs.fastutil.longs.Long2ObjectMap;
++import com.viaversion.viaversion.libs.fastutil.longs.Long2ObjectOpenHashMap;
+ import com.viaversion.viaversion.libs.fastutil.objects.Object2ObjectOpenHashMap;
+ import com.viaversion.viaversion.util.Key;
+ import net.raphimc.viabedrock.api.model.entity.properties.EntityPropertyList;
++import net.raphimc.viabedrock.protocol.model.EntityProperties;
+ 
+ public class EntityPropertyTracker extends StoredObject {
+ 
+     private final Object2ObjectOpenHashMap<String, EntityPropertyList> entities = new Object2ObjectOpenHashMap<>();
++    /**
++     * Per-player property overrides by actor unique ID and property index. Each value is an Integer or a Float.
++     * Like the native store, an entry outlives the actor and only a clear or remove request deletes it.
++     */
++    private final Long2ObjectMap<Int2ObjectMap<Number>> overrides = new Long2ObjectOpenHashMap<>();
+ 
+     public EntityPropertyTracker(final UserConnection user) {
+         super(user);
+@@ -58,4 +70,50 @@ public class EntityPropertyTracker extends StoredObject {
+         return this.entities.get(entityId);
+     }
+ 
++    public void setOverride(final long uniqueId, final int propertyIndex, final Number value) {
++        if (!(value instanceof Integer) && !(value instanceof Float)) {
++            throw new IllegalArgumentException("Property overrides hold an int or a float");
++        }
++        this.overrides.computeIfAbsent(uniqueId, id -> new Int2ObjectOpenHashMap<>()).put(propertyIndex, value);
++    }
++
++    public void removeOverride(final long uniqueId, final int propertyIndex) {
++        final Int2ObjectMap<Number> actorOverrides = this.overrides.get(uniqueId);
++        if (actorOverrides != null) {
++            actorOverrides.remove(propertyIndex);
++            if (actorOverrides.isEmpty()) {
++                this.overrides.remove(uniqueId);
++            }
++        }
++    }
++
++    public void clearOverrides(final long uniqueId) {
++        this.overrides.remove(uniqueId);
++    }
++
++    /**
++     * Substitutes this player's overrides into synced property values. Only properties present in the sync change,
++     * so a new or removed override shows when the server next syncs that property. An override of the other value
++     * kind does not apply; the native client fails its variant access in that case.
++     */
++    public EntityProperties applyOverrides(final long uniqueId, final EntityProperties synced) {
++        final Int2ObjectMap<Number> actorOverrides = this.overrides.get(uniqueId);
++        if (actorOverrides == null) {
++            return synced;
++        }
++        final Int2IntMap ints = new Int2IntOpenHashMap(synced.intProperties());
++        for (Int2IntMap.Entry entry : ints.int2IntEntrySet()) {
++            if (actorOverrides.get(entry.getIntKey()) instanceof Integer value) {
++                entry.setValue(value.intValue());
++            }
++        }
++        final Int2ObjectMap<Float> floats = new Int2ObjectOpenHashMap<>(synced.floatProperties());
++        for (Int2ObjectMap.Entry<Float> entry : floats.int2ObjectEntrySet()) {
++            if (actorOverrides.get(entry.getIntKey()) instanceof Float value) {
++                entry.setValue(value);
++            }
++        }
++        return new EntityProperties(ints, floats);
++    }
++
+ }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/EntityPropertyOverridePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/EntityPropertyOverridePacketTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..780741f898f447df817cea4b566ab8ebeb106109
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/EntityPropertyOverridePacketTest.java
+@@ -0,0 +1,90 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.libs.fastutil.ints.Int2IntOpenHashMap;
++import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectOpenHashMap;
++import net.raphimc.viabedrock.api.model.entity.properties.EntityProperty;
++import net.raphimc.viabedrock.api.model.entity.properties.EntityPropertyList;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.UpdateType;
++import net.raphimc.viabedrock.protocol.model.EntityProperties;
++import net.raphimc.viabedrock.protocol.storage.EntityPropertyTracker;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++
++class EntityPropertyOverridePacketTest {
++
++    private static final long ACTOR = -7L;
++    private static final EntityPropertyList DEFINITIONS = new EntityPropertyList(List.of(
++            new EntityProperty.EnumProperty("example:color", List.of("red", "blue", "green")),
++            new EntityProperty.FloatProperty("example:size", 0, 4),
++            new EntityProperty.IntProperty("example:level", 0, 10)
++    ));
++    private static final EntityProperties SYNCED = values(Map.of(0, 0, 2, 3), Map.of(1, 1F));
++
++    @Test
++    void overridesReplaceSyncedValuesOnlyForThatActor() {
++        final EntityPropertyTracker tracker = new EntityPropertyTracker(null);
++        EntityPackets.applyPropertyOverride(tracker, ACTOR, 0, UpdateType.SetIntOverride, 2);
++        EntityPackets.applyPropertyOverride(tracker, ACTOR, 1, UpdateType.SetFloatOverride, 2.5F);
++
++        assertEquals(Map.of("example:color", "green", "example:size", 2.5F, "example:level", 3), resolve(tracker, ACTOR, SYNCED));
++        assertEquals(Map.of("example:color", "red", "example:size", 1F, "example:level", 3), resolve(tracker, ACTOR + 1, SYNCED));
++    }
++
++    @Test
++    void overridesApplyOnlyToPropertiesInTheSync() {
++        final EntityPropertyTracker tracker = new EntityPropertyTracker(null);
++        EntityPackets.applyPropertyOverride(tracker, ACTOR, 2, UpdateType.SetIntOverride, 9);
++
++        assertEquals(Map.of("example:color", "red"), resolve(tracker, ACTOR, values(Map.of(0, 0), Map.of())));
++        assertEquals(Map.of("example:level", 9), resolve(tracker, ACTOR, values(Map.of(2, 1), Map.of())));
++    }
++
++    @Test
++    void overrideOfTheOtherValueKindKeepsTheSyncedValue() {
++        final EntityPropertyTracker tracker = new EntityPropertyTracker(null);
++        EntityPackets.applyPropertyOverride(tracker, ACTOR, 0, UpdateType.SetFloatOverride, 1F);
++        EntityPackets.applyPropertyOverride(tracker, ACTOR, 1, UpdateType.SetIntOverride, 3);
++
++        assertEquals(Map.of("example:color", "red", "example:size", 1F, "example:level", 3), resolve(tracker, ACTOR, SYNCED));
++    }
++
++    @Test
++    void removeAndClearRestoreSyncedValues() {
++        final EntityPropertyTracker tracker = new EntityPropertyTracker(null);
++        EntityPackets.applyPropertyOverride(tracker, ACTOR, 0, UpdateType.SetIntOverride, 1);
++        EntityPackets.applyPropertyOverride(tracker, ACTOR, 2, UpdateType.SetIntOverride, 7);
++
++        EntityPackets.applyPropertyOverride(tracker, ACTOR, 0, UpdateType.RemoveOverride, null);
++        assertEquals(Map.of("example:color", "red", "example:size", 1F, "example:level", 7), resolve(tracker, ACTOR, SYNCED));
++
++        EntityPackets.applyPropertyOverride(tracker, ACTOR, 0, UpdateType.ClearOverrides, null);
++        assertEquals(Map.of("example:color", "red", "example:size", 1F, "example:level", 3), resolve(tracker, ACTOR, SYNCED));
++    }
++
++    @Test
++    void nonFiniteFloatOverrideIsRejected() {
++        final EntityPropertyTracker tracker = new EntityPropertyTracker(null);
++        assertFalse(EntityPackets.applyPropertyOverride(tracker, ACTOR, 1, UpdateType.SetFloatOverride, Float.NaN));
++
++        assertEquals(1F, resolve(tracker, ACTOR, SYNCED).get("example:size"));
++    }
++
++    private static Map<String, Object> resolve(final EntityPropertyTracker tracker, final long actor, final EntityProperties synced) {
++        return DEFINITIONS.resolveValues(tracker.applyOverrides(actor, synced));
++    }
++
++    private static EntityProperties values(final Map<Integer, Integer> integers, final Map<Integer, Float> floats) {
++        return new EntityProperties(new Int2IntOpenHashMap(integers), new Int2ObjectOpenHashMap<>(floats));
++    }
++
++}

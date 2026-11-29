@@ -1,0 +1,340 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:18:41 +0100
+Subject: [PATCH] feat(items): add adventure block lists to native hover text
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Bedrock items carry CanDestroy and CanPlaceOn block lists. Java tooltips
+already show them from the CAN_BREAK and CAN_PLACE_ON components, but the
+retained native hover text that authored containers draw had no such
+sections. Add them with the native order, colors and gates.
+
+The 1.26.60.5 hover-text builder (REA: 0x141ad21a0) writes lore first.
+It then reads game rule 31, which the rule registration (0x14070a550)
+names showTags with a default of true. If the level has fewer rules or
+showTags is false, the builder stops. Otherwise it may add the DynamicProperties
+"item.customProperties" line, and then two sections, Can break first:
+
+  "\n" + "\n§7" + I18n(item.canBreak), then "\n§8" + block name per
+  Block, then "§r"; the same for item.canPlace.
+
+Color prefixes come from 0x14f090408 (§7), 0x14f090428 (§8) and
+0x14f090728 (§r). Each section is skipped when its list is empty. Each
+section calls the string-compare gate 0x141ad3c40 with the key that the
+gate itself compares against: 0x15293afc8 for canBreak and 0x15293afa8
+for canPlace. So the gate always passes for these calls. It only checks
+the stack's user data for other keys.
+
+Each block line is the localized description name of a resolved Block
+(0x1435ac2e0: description ID, then I18n). The list loader helper
+(0x141adb670 with 0x141adc270) expands legacy restriction groups,
+resolves each name, and appends a Block only when the list does not
+already hold it. BlockRegistryNames.restrictionBlocks now keeps that
+first-occurrence order, so the lines follow the native order.
+
+The retained text keeps its existing limits. A block without a built-in
+name key, such as a custom block, makes the retained text unsupported,
+so the add-on falls back to the Java tooltip. The native builder also
+appends "§r" for an empty list while showTags is true. The retained text
+omits that reset, because it draws nothing. The text is computed when the
+item is translated, so a later showTags change applies to items the
+server sends after it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNames.java b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNames.java
+index f9ca3790704f25695214db30ac42adc4d436d3b5..488b990c4f406870c625cf8cf66ce4123f8da69f 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNames.java
++++ b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNames.java
+@@ -12,8 +12,9 @@ import java.io.InputStreamReader;
+ import java.nio.charset.StandardCharsets;
+ import java.util.Arrays;
+ import java.util.Collection;
++import java.util.Collections;
+ import java.util.HashMap;
+-import java.util.HashSet;
++import java.util.LinkedHashSet;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+@@ -83,13 +84,16 @@ public final class BlockRegistryNames {
+         return null;
+     }
+ 
+-    /** Exact legacy groups precede normal registered Block lookup, including its name normalization. */
++    /**
++     * Exact legacy groups precede normal registered Block lookup, including its name normalization. Iteration keeps the
++     * native list order: each Block is added once, where the list first names it.
++     */
+     public Set<String> restrictionBlocks(final String[] identifiers) {
+         return this.restrictionBlocks(identifiers, this::resolve);
+     }
+ 
+     Set<String> restrictionBlocks(final String[] identifiers, final Function<String, String> lookup) {
+-        final Set<String> result = new HashSet<>();
++        final Set<String> result = new LinkedHashSet<>();
+         for (final String identifier : identifiers) {
+             final String qualified = identifier.indexOf(':') >= 0 ? identifier : "minecraft:" + identifier;
+             final List<String> group = RESTRICTION_GROUPS.get(qualified);
+@@ -108,7 +112,7 @@ public final class BlockRegistryNames {
+                 }
+             }
+         }
+-        return Set.copyOf(result);
++        return Collections.unmodifiableSet(result);
+     }
+ 
+     private static Map<String, List<String>> loadRestrictionGroups() {
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeItemHoverText.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeItemHoverText.java
+index 6aa149c2782e03e5de12c60afe8ca992ba71d4cc..dff3c81a40652666a25afe6a85b09dfdc22a03db 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/NativeItemHoverText.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeItemHoverText.java
+@@ -10,6 +10,9 @@ import com.viaversion.nbt.tag.ListTag;
+ import com.viaversion.nbt.tag.StringTag;
+ import com.viaversion.viaversion.libs.gson.JsonParser;
+ 
++import java.util.List;
++import java.util.function.Function;
++
+ /** The executed native custom-name/lore branch, without guessed default item localization. */
+ public final class NativeItemHoverText {
+ 
+@@ -79,6 +82,36 @@ public final class NativeItemHoverText {
+         return text.toString();
+     }
+ 
++    /**
++     * Appends the native adventure-mode sections that follow lore. Each list holds the compiled name keys of its
++     * resolved Blocks in native order. Null text stays unsupported and empty text stays empty.
++     */
++    public static String withBlockLists(final String text, final List<String> canBreak, final List<String> canPlace,
++                                        final Function<String, String> translate) {
++        if (text == null || text.isEmpty()) {
++            return text;
++        }
++        final StringBuilder result = new StringBuilder(text);
++        appendBlockList(result, "item.canBreak", canBreak, translate);
++        appendBlockList(result, "item.canPlace", canPlace, translate);
++        return result.length() > MAX_TEXT ? null : result.toString();
++    }
++
++    private static void appendBlockList(final StringBuilder text, final String header, final List<String> blocks,
++                                        final Function<String, String> translate) {
++        if (blocks.isEmpty()) {
++            return;
++        }
++        text.append("\n\n§7").append(translate.apply(header));
++        for (final String block : blocks) {
++            text.append("\n§8").append(translate.apply(block));
++            if (text.length() > MAX_TEXT) {
++                return;
++            }
++        }
++        text.append("§r");
++    }
++
+     private static String literalRawText(final String value) {
+         if (value.length() > MAX_TEXT) {
+             return null;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+index b012d3a38e236c7862aea8a114d00dcb2d465fbc..af8566e45c19c36fd2b3d8ef2555a88dd8ff91ad 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+@@ -37,6 +37,7 @@ import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectOpenHashMap;
+ import com.viaversion.viaversion.libs.fastutil.ints.IntSortedSet;
+ import com.viaversion.viaversion.util.Key;
+ import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.api.chunk.blockstate.BuiltinBlockNames;
+ import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.api.model.NativeItemNames;
+ import net.raphimc.viabedrock.api.model.NativeItemHoverText;
+@@ -71,6 +72,7 @@ import net.raphimc.viabedrock.protocol.rewriter.item.AdventureModeBlocks;
+ import net.raphimc.viabedrock.protocol.rewriter.item.BundleItemRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.resourcepack.CustomAttachableResourceRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.resourcepack.CustomItemTextureResourceRewriter;
++import net.raphimc.viabedrock.protocol.storage.GameRulesStorage;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
+ import net.raphimc.viabedrock.protocol.storage.MapTracker;
+@@ -80,8 +82,10 @@ import net.raphimc.viabedrock.protocol.types.array.ArrayType;
+ import net.raphimc.viabedrock.protocol.types.item.BedrockItemType;
+ import net.raphimc.viabedrock.protocol.types.item.NetworkItemStackDescriptorType;
+ 
++import java.util.ArrayList;
+ import java.util.HashMap;
+ import java.util.HashSet;
++import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+ import java.util.logging.Level;
+@@ -460,16 +464,49 @@ public class ItemRewriter extends StoredObject {
+             return "";
+         }
+         final String identifier = this.itemIdentifier(item);
++        final String text;
+         if (identifier == null) {
+-            return NativeItemHoverText.custom(false, item.tag());
++            text = NativeItemHoverText.custom(false, item.tag());
++        } else if (this.componentItems.contains(identifier)) {
++            text = NativeItemHoverText.custom(item.isEmpty(), item.tag());
++        } else {
++            text = NativeEquipmentHoverText.describe(item.isEmpty(), identifier, item.tag(),
++                    key -> this.user().get(ResourcePackStorage.class).getTexts().translate(key));
++        }
++        // The native builder adds these sections only while the showTags game rule is a true Bool.
++        if (text == null || text.isEmpty() || isEmpty(item.canBreak()) && isEmpty(item.canPlace())
++                || !Boolean.TRUE.equals(this.user().get(GameRulesStorage.class).getGameRule("showTags"))) {
++            return text;
+         }
+-        if (this.componentItems.contains(identifier)) {
+-            return NativeItemHoverText.custom(item.isEmpty(), item.tag());
++        final List<String> canBreak = this.blockNameKeys(item.canBreak());
++        final List<String> canPlace = this.blockNameKeys(item.canPlace());
++        if (canBreak == null || canPlace == null) {
++            return null;
+         }
+-        return NativeEquipmentHoverText.describe(item.isEmpty(), identifier, item.tag(),
++        return NativeItemHoverText.withBlockLists(text, canBreak, canPlace,
+                 key -> this.user().get(ResourcePackStorage.class).getTexts().translate(key));
+     }
+ 
++    private static boolean isEmpty(final String[] values) {
++        return values == null || values.length == 0;
++    }
++
++    /** Compiled name keys of the Blocks a stack's adventure list resolves to; null when a Block has no built-in name. */
++    private List<String> blockNameKeys(final String[] identifiers) {
++        if (isEmpty(identifiers)) {
++            return List.of();
++        }
++        final List<String> keys = new ArrayList<>();
++        for (final String block : this.user().get(BlockStateRewriter.class).restrictionBlocks(identifiers)) {
++            final String key = BuiltinBlockNames.get(block);
++            if (key == null) {
++                return null;
++            }
++            keys.add(key);
++        }
++        return keys;
++    }
++
+     private ItemNameContext itemNameContext() {
+         return new ItemNameContext((block, metadata) -> this.user().get(BlockStateRewriter.class).blockItemNameKey(block, metadata),
+                 key -> this.user().get(ResourcePackStorage.class).getTexts().translate(key),
+diff --git a/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNamesTest.java b/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNamesTest.java
+index 5718411d7a2c23871781ee7bd04fae0fcdcdfdea..7af467d19a74328494281094faf87fd676a33a38 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNamesTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNamesTest.java
+@@ -33,6 +33,14 @@ class BlockRegistryNamesTest {
+                 names.restrictionBlocks(new String[]{"LOG", "other", "MINECRAFT:oak_log", "missing"}));
+     }
+ 
++    @Test
++    void restrictionsKeepTheFirstListPositionOfEachBlock() {
++        final var names = new BlockRegistryNames(List.of("minecraft:oak_log", "minecraft:spruce_log",
++                "minecraft:stone", "minecraft:dirt"), Map.of());
++        assertEquals(List.of("minecraft:stone", "minecraft:oak_log", "minecraft:spruce_log", "minecraft:dirt"),
++                List.copyOf(names.restrictionBlocks(new String[]{"stone", "minecraft:log", "spruce_log", "dirt", "STONE"})));
++    }
++
+     @Test
+     @EnabledIfEnvironmentVariable(named = "STACKANVIL_NATIVE_RESTRICTION_GROUPS", matches = ".+")
+     void restrictionGroupsMatchNativeInstallationAndResolution() throws Exception {
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeItemHoverTextTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeItemHoverTextTest.java
+index 9f81e3ef9cea1059843dadd1bd5dff61ef618505..f108e4797af5553354df80aa85806f58ec0c3579 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/model/NativeItemHoverTextTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeItemHoverTextTest.java
+@@ -14,6 +14,9 @@ import com.viaversion.nbt.tag.StringTag;
+ 
+ import org.junit.jupiter.api.Test;
+ 
++import java.util.List;
++import java.util.Map;
++
+ final class NativeItemHoverTextTest {
+ 
+     @Test
+@@ -72,4 +75,25 @@ final class NativeItemHoverTextTest {
+         assertNull(NativeItemHoverText.custom(false, tag, description));
+     }
+ 
++    @Test
++    void appendsBreakThenPlaceSectionsAfterLoreOnlyForNonEmptyLists() {
++        final var display = new CompoundTag();
++        display.putString("Name", "Pick");
++        final var lore = new ListTag<>(StringTag.class);
++        lore.add(new StringTag("Details"));
++        display.put("Lore", lore);
++        final var tag = new CompoundTag();
++        tag.put("display", display);
++        final var texts = Map.of("item.canBreak", "Can break:", "item.canPlace", "Can be placed on:",
++                "tile.stone.stone.name", "Stone", "tile.dirt.default.name", "Dirt");
++        final String text = NativeItemHoverText.custom(false, tag);
++        assertEquals("§o§fPick§r\n§5§oDetails\n\n§7Can break:\n§8Stone\n§8Dirt§r\n\n§7Can be placed on:\n§8Dirt§r",
++                NativeItemHoverText.withBlockLists(text, List.of("tile.stone.stone.name", "tile.dirt.default.name"),
++                        List.of("tile.dirt.default.name"), texts::get));
++        assertEquals("§o§fPick§r\n§5§oDetails\n\n§7Can be placed on:\n§8Stone§r",
++                NativeItemHoverText.withBlockLists(text, List.of(), List.of("tile.stone.stone.name"), texts::get));
++        assertEquals(text, NativeItemHoverText.withBlockLists(text, List.of(), List.of(), texts::get));
++        assertNull(NativeItemHoverText.withBlockLists(null, List.of("tile.stone.stone.name"), List.of(), texts::get));
++    }
++
+ }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverTextTest.java b/src/test/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverTextTest.java
+index ffdac3ba5f6fad69d01fbda4581c76eb3f408641..62434779df6881bb14d3cd254489662d8e7d47e5 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverTextTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverTextTest.java
+@@ -8,10 +8,15 @@ package net.raphimc.viabedrock.protocol.model;
+ import com.viaversion.nbt.tag.CompoundTag;
+ import com.viaversion.nbt.tag.ListTag;
+ import com.viaversion.nbt.tag.StringTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
+ import org.junit.jupiter.api.Test;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.storage.GameRulesStorage;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ 
+ import java.util.Map;
++import java.util.Set;
+ import java.util.function.Function;
+ 
+ import static org.junit.jupiter.api.Assertions.*;
+@@ -41,6 +46,35 @@ final class NativeEquipmentHoverTextTest {
+         assertEquals("§o§fTitle§r\n§5§oDetails", rewriter.itemHoverText(unknown));
+     }
+ 
++    @Test
++    void blockListSectionsFollowTheShowTagsRuleAndRequireBuiltinBlockNames() {
++        final var user = mock(UserConnection.class);
++        final var rules = mock(GameRulesStorage.class);
++        final var blocks = mock(BlockStateRewriter.class);
++        final var resources = mock(ResourcePackStorage.class, RETURNS_DEEP_STUBS);
++        when(user.get(GameRulesStorage.class)).thenReturn(rules);
++        when(user.get(BlockStateRewriter.class)).thenReturn(blocks);
++        when(user.get(ResourcePackStorage.class)).thenReturn(resources);
++        when(resources.getTexts().translate(anyString())).thenAnswer(call -> Map.of("item.canBreak", "Can break:",
++                "tile.stone.stone.name", "Stone").getOrDefault(call.getArgument(0), call.getArgument(0)));
++        final var rewriter = mock(ItemRewriter.class, CALLS_REAL_METHODS);
++        doReturn(user).when(rewriter).user();
++        final var item = mock(BedrockItem.class);
++        final var data = stack(9, 2);
++        data.remove("ench");
++        when(item.tag()).thenReturn(data);
++        when(item.canBreak()).thenReturn(new String[]{"stone"});
++        doReturn(null).when(rewriter).itemIdentifier(item);
++        when(blocks.restrictionBlocks(any())).thenReturn(Set.of("minecraft:stone"));
++        when(rules.getGameRule("showTags")).thenReturn(true);
++        assertEquals("§o§fTitle§r\n§5§oDetails\n\n§7Can break:\n§8Stone§r", rewriter.itemHoverText(item));
++        when(rules.getGameRule("showTags")).thenReturn(false);
++        assertEquals("§o§fTitle§r\n§5§oDetails", rewriter.itemHoverText(item));
++        when(rules.getGameRule("showTags")).thenReturn(true);
++        when(blocks.restrictionBlocks(any())).thenReturn(Set.of("pack:custom_block"));
++        assertNull(rewriter.itemHoverText(item));
++    }
++
+     @Test
+     void keepsEnchantmentAndDamageBeforeTheAuthoredLore() {
+         final var data = stack(9, 2);

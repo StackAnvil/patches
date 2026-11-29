@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:30:32 +0100
+Subject: [PATCH] feat(entity-events): reproduce native actor event particles
+ and sounds
+
+The Bedrock client reacts to several actor events with particles,
+sounds or local state that Java receives no packet for. Reproduce the
+1.26.60.5 (protocol 2225) behavior.
+
+handleEntityEvent is vtable offset 0x220: the Squid and GlowSquid ink
+squirt getters (LevelSoundEvent 357 and 358) sit at the same relative
+slot in both vtables. Across 119 actor vtables, Actor (REA: 0x140bb2150)
+handles 6, 7, 21, 38, 39, 57, 60-63, 68, 71, 72 and 77, Mob (0x142c2ed30)
+handles 2-4, 18, 29, 64, 65, 78, 80 and 81, and 21 classes override it.
+- SQUID_FLEEING (15) is handled only by Squid (0x14616c9b0) and GlowSquid
+  (0x149a81d30). Both call 0x14616b9f0, which plays the class's ink
+  squirt sound, spawns minecraft:ink_emitter with particlecount 15
+  (8 when baby) a quarter block behind the view vector, and five
+  minecraft:squid_ink_bubble effects.
+- FEED (57) spawns five Food (52) item particles of the item in the data
+  (id << 16 | aux) at an actor attach point.
+- BABY_AGE (60) spawns seven VillagerHappy (41) particles at random
+  points of the actor's box (0x142d949f0).
+- DRINK_MILK (78) plays level sound event 432 (drink.milk) at the actor.
+- DRAGON_START_DEATH_ANIM (37) is handled by the dragon override
+  (0x14accf9e0), which sets the attribute 0x1529714c8 to its clamped
+  minimum. The wolf tail angle helper (0x142cb9480) reads that attribute
+  as current/max health, so the dragon's health becomes 0, which starts
+  its death animation.
+
+Java's own ink, item, happy villager particles and the existing level
+sound translation stand in for these effects. Java already spawns item
+crumbs for an entity whose use flag is set, so FEED adds particles only
+when that flag is clear. On the dragon, Java plays the death animation
+from zero health.
+
+The client ignores START_SWIMMING (70): no actor or player override
+handles it. KINETIC_DAMAGE_DEALT (80) only records the hit in the
+kinetic weapon component and queues an item callback (0x1437d9d60).
+ACTOR_GROW_UP (76) only updates an internal state bit in one class
+override (0x149a82360). None of them produces a particle or sound, so
+they stay untranslated.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index f71ba3501430af301f9decfbf2440ddab663d535..9882ad1f4394b69ba8af070eab2090c6d883e766 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -22,6 +22,7 @@ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.nbt.tag.CompoundTag;
+ import com.viaversion.viaversion.api.minecraft.Holder;
+ import com.viaversion.viaversion.api.minecraft.PaintingVariant;
++import com.viaversion.viaversion.api.minecraft.Particle;
+ import com.viaversion.viaversion.api.minecraft.Vector3d;
+ import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_3;
+ import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
+@@ -52,6 +53,7 @@ import net.raphimc.viabedrock.api.util.PacketFactory;
+ import net.raphimc.viabedrock.api.util.RegistryUtil;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.data.enums.Direction;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
+@@ -84,6 +86,8 @@ public final class EntityPackets {
+ 
+     private static final int INTERPOLATION_STEP_TICKS = 3;
+     private static final float PAINTING_POS_OFFSET = -0.46875F;
++    // Vanilla Bedrock squid collision box, used when the server omits the box metadata.
++    private static final float SQUID_SIZE = 0.95F;
+     private static final SwingAnimation DEFAULT_SWING_ANIMATION = new SwingAnimation(EnumTypes.SWING_ANIMATION1_21_11.idFromName("whack"), 6);
+     private static final PacketHandler SYNC_ENTITY_PROPERTY_HANDLER = wrapper -> {
+         wrapper.cancel();
+@@ -558,6 +562,55 @@ public final class EntityPackets {
+                         entity.playSound("death");
+                     }
+                 }
++                case SQUID_FLEEING -> {
++                    wrapper.cancel();
++                    final SquidInk ink = squidInk(entity.javaType(), entity.entityFlags().contains(ActorFlags.BABY));
++                    if (ink != null) {
++                        entity.playSound(ink.soundEvent());
++                        final Position3f position = entity.position().subtract(0F, entity.eyeOffset(), 0F);
++                        final float width = actorBoxDimension(entity, ActorDataIds.RESERVED_053, SQUID_SIZE);
++                        final float height = actorBoxDimension(entity, ActorDataIds.RESERVED_054, SQUID_SIZE);
++                        // The native emitter starts a quarter block behind the squid's view vector and fills its box above y + 0.5.
++                        final Position3f behind = viewVector(entity.rotation(), -0.25F);
++                        PacketFactory.sendJavaLevelParticles(wrapper.user(), new Position3f(position.x() + behind.x(), position.y() + behind.y() + 0.5F + height / 2F, position.z() + behind.z()),
++                                new BedrockMappingData.JavaParticle(new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get(ink.particle())), width / 2F, height / 4F, width / 2F, 0.1F, ink.count())); // Java squids spread ink at speed 0.1
++                    }
++                }
++                case FEED -> {
++                    wrapper.cancel();
++                    // Java already spawns item crumbs while a living entity uses a food item.
++                    if (!entity.entityFlags().contains(ActorFlags.USINGITEM)) {
++                        final BedrockItem bedrockItem = new BedrockItem(data >> 16, (short) data, (byte) 1);
++                        final Particle particle = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:item"));
++                        particle.add(VersionedTypes.V26_3.item, wrapper.user().get(ItemRewriter.class).javaItem(bedrockItem)); // item
++                        final Position3f position = entity.position().subtract(0F, entity.eyeOffset(), 0F);
++                        final float height = actorBoxDimension(entity, ActorDataIds.RESERVED_054, 0F);
++                        PacketFactory.sendJavaLevelParticles(wrapper.user(), new Position3f(position.x(), position.y() + height * 0.85F, position.z()),
++                                new BedrockMappingData.JavaParticle(particle, 0.1F, 0.1F, 0.1F, 0.05F, 5));
++                    }
++                }
++                case BABY_AGE -> {
++                    wrapper.cancel();
++                    // The native client spawns seven VillagerHappy particles at random points of the actor's box.
++                    final Position3f position = entity.position().subtract(0F, entity.eyeOffset(), 0F);
++                    final float width = actorBoxDimension(entity, ActorDataIds.RESERVED_053, 0F);
++                    final float height = actorBoxDimension(entity, ActorDataIds.RESERVED_054, 0F);
++                    PacketFactory.sendJavaLevelParticles(wrapper.user(), new Position3f(position.x(), position.y() + 0.5F + height / 2F, position.z()),
++                            new BedrockMappingData.JavaParticle(new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:happy_villager")),
++                                    width / 2F, height / 4F, width / 2F, 0F, 7));
++                }
++                case DRINK_MILK -> {
++                    wrapper.cancel();
++                    entity.playSound("drink.milk");
++                }
++                case DRAGON_START_DEATH_ANIM -> {
++                    wrapper.cancel();
++                    // The native dragon sets its health to the minimum, which starts its death animation; Java plays it from zero health.
++                    if (entity.javaType() == EntityTypes26_3.ENDER_DRAGON && entity instanceof LivingEntity livingEntity && !livingEntity.isDead()) {
++                        livingEntity.setHealth(0F);
++                        livingEntity.sendAttribute("minecraft:health");
++                    }
++                }
+                 default -> {
+                     wrapper.cancel();
+                     // TODO: Handle remaining events
+@@ -823,6 +876,36 @@ public final class EntityPackets {
+         wrapper.write(Types.LOW_PRECISION_VECTOR, new Vector3d(motion.x(), motion.y(), motion.z())); // velocity
+     }
+ 
++    /**
++     * Native Squid and GlowSquid handle only the fleeing event: an ink emitter of 15 particles, or 8 for a baby, five
++     * ink bubbles, and the class's ink squirt sound. Java ink particles stand in for both emitters.
++     */
++    static SquidInk squidInk(final EntityTypes26_3 javaEntityType, final boolean baby) {
++        final int count = (baby ? 8 : 15) + 5;
++        if (javaEntityType == EntityTypes26_3.GLOW_SQUID) {
++            return new SquidInk("minecraft:glow_squid_ink", "glow_squid.ink_squirt", count);
++        } else if (javaEntityType == EntityTypes26_3.SQUID) {
++            return new SquidInk("minecraft:squid_ink", "squid.ink_squirt", count);
++        }
++        return null;
++    }
++
++    private static Position3f viewVector(final Position3f rotation, final float scale) {
++        final double pitch = Math.toRadians(rotation.x());
++        final double yaw = Math.toRadians(rotation.y());
++        return new Position3f((float) (-Math.sin(yaw) * Math.cos(pitch) * scale), (float) (-Math.sin(pitch) * scale), (float) (Math.cos(yaw) * Math.cos(pitch) * scale));
++    }
++
++    /** Box metadata holds the unscaled collision size; the native AABB multiplies it by the actor scale. */
++    private static float actorBoxDimension(final Entity entity, final ActorDataIds id, final float fallback) {
++        final EntityData dimension = entity.entityData().get(id);
++        final EntityData scale = entity.entityData().get(ActorDataIds.RESERVED_038);
++        final float size = dimension != null && dimension.value() instanceof Number number ? number.floatValue() : fallback;
++        final float factor = scale != null && scale.value() instanceof Number number ? number.floatValue() : 1F;
++        final float scaled = size * factor;
++        return Float.isFinite(scaled) && scaled > 0F ? scaled : 0F;
++    }
++
+     private EntityPackets() {
+     }
+ 
+@@ -839,4 +922,7 @@ public final class EntityPackets {
+         return 0;
+     }
+ 
++    record SquidInk(String particle, String soundEvent, int count) {
++    }
++
+ }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorEventEffectsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorEventEffectsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..068977b62e7c4814a84b8b2663c78f3794bdb5a6
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorEventEffectsTest.java
+@@ -0,0 +1,30 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_3;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++class ActorEventEffectsTest {
++
++    @Test
++    void fleeingSquidsUseTheirOwnInkAndSquirtSound() {
++        assertEquals(new EntityPackets.SquidInk("minecraft:squid_ink", "squid.ink_squirt", 20),
++                EntityPackets.squidInk(EntityTypes26_3.SQUID, false));
++        assertEquals(new EntityPackets.SquidInk("minecraft:glow_squid_ink", "glow_squid.ink_squirt", 13),
++                EntityPackets.squidInk(EntityTypes26_3.GLOW_SQUID, true));
++    }
++
++    @Test
++    void fleeingEventIsIgnoredForOtherActors() {
++        // Only the native Squid and GlowSquid classes override the fleeing event.
++        assertNull(EntityPackets.squidInk(EntityTypes26_3.COD, false));
++    }
++
++}

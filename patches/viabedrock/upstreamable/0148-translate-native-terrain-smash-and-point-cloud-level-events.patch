@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:30:32 +0100
+Subject: [PATCH] feat(world-effects): translate native terrain, smash and
+ point cloud level events
+
+Several Bedrock level events had no translation and logged missing
+mapping warnings. Reproduce what the 1.26.60.5 client (protocol 2225)
+does with them.
+
+The client's level event dispatcher (REA: 0x1453a2290) jump-tables over
+1000-1067, 2000-2034, 3500-3616 and 9810-9815:
+- ParticlesCropEaten (2011) resolves the data as a block runtime id and
+  calls the terrain particle listener (vtable offset 0x60) at the block
+  center with intensity 18, velocity scale 1 and radius 0.5. The same
+  call serves ParticlesDestroyBlock. Its helper (0x1453b40d0 ->
+  0x1453b4270) plays minecraft:block_destruct, textured from the block,
+  with emitter_intensity = powf(intensity, 1/3), so the particle count
+  equals the intensity, and skips air.
+- JumpPrevented (9810) floors the position, steps one block down when
+  the position lies exactly on a block boundary, and calls the same
+  terrain listener at the event position with intensity 1. It also
+  plays level sound event 287 (jump.prevent) for that block, which has
+  no vanilla resource pack definition and stays silent.
+- ParticleSmashAttackGroundDust (9815) needs the local player, uses the
+  block at the position for three render shape values (5, 6 and 14) and
+  otherwise the block below, skips air, and plays the block-textured
+  minecraft:smash_ground_particle and _center effects. The event data
+  is unused.
+- SoundPlayRecording (1006), ParticleDeathSmoke (2007) and
+  ParticlesPointCloud (2024) reach the dispatcher's no-op default.
+
+The generic level event dispatcher (0x1453af860) handles 2023-2040 and
+9816. ParticlesPointCloud (2024) there reads particalType, size and
+per-point p<i>x/y/z positions and d<i>x/y/z directions, and adds one
+legacy particle of that type per point, with data 0 (case 0x1453afbb8,
+loop 0x1453b1e10).
+
+Java block particles stand in for the block_destruct effect, because
+the native effect needs the block's texture, which the native particle
+playback path does not provide. Java's mace smash level event 2013 is
+the direct equivalent of the smash dust and uses the block below; it
+receives Java's own mace power of 750 because the Bedrock event has no
+count. The three at-position render shapes are not mapped yet. Point
+cloud points use the existing legacy particle mappings with their
+directions as Java velocities.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index 3ee0e9ea0d048d37d751dfe6fe0231b43896029b..08deebac932f553ac13ccda5d789f15fa3b5c6db 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -70,6 +70,8 @@ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
++import java.util.ArrayList;
++import java.util.List;
+ import java.util.Map;
+ import java.util.concurrent.ThreadLocalRandom;
+ import java.util.function.IntUnaryOperator;
+@@ -80,6 +82,8 @@ public final class WorldEffectPackets {
+     // Only log warnings about missing mappings if explicitly enabled for debugging
+     // The Bedrock Dedicated Server sends a lot of unknown sound events which are expected to be ignored in most cases (Resource packs could add custom sounds for certain events)
+     private static final boolean LEVEL_SOUND_DEBUG_LOG = false;
++    // Java's mace sends this power with its smash attack level event; Bedrock's event carries no count.
++    private static final int SMASH_ATTACK_PARTICLE_POWER = 750;
+ 
+     public static void register(final BedrockProtocol protocol) {
+         protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_SOUND_DATA, null, wrapper -> {
+@@ -392,6 +396,31 @@ public final class WorldEffectPackets {
+                     wrapper.cancel();
+                     wrapper.user().get(BreakingTracker.class).stopCracking(new Position3f(MathUtil.floor(position.x()), MathUtil.floor(position.y()), MathUtil.floor(position.z())));
+                 }
++                case ParticlesCropEaten -> {
++                    // The native client spawns block_destruct terrain particles of the eaten block: 18 at the block center.
++                    wrapper.cancel();
++                    final BlockPosition blockPosition = new BlockPosition(MathUtil.floor(position.x()), MathUtil.floor(position.y()), MathUtil.floor(position.z()));
++                    sendTerrainParticles(wrapper.user(), data, new Position3f(blockPosition.x() + 0.5F, blockPosition.y() + 0.5F, blockPosition.z() + 0.5F), 18);
++                }
++                case JumpPrevented -> {
++                    // One terrain particle of the supporting block at the event position. Its jump.prevent sound has no vanilla definition.
++                    wrapper.cancel();
++                    final int block = wrapper.user().get(ChunkTracker.class).getBlockState(jumpPreventedBlock(position));
++                    sendTerrainParticles(wrapper.user(), block, position, 1);
++                }
++                case ParticleSmashAttackGroundDust -> {
++                    final BlockPosition ground = new BlockPosition(MathUtil.floor(position.x()), MathUtil.floor(position.y()) - 1, MathUtil.floor(position.z()));
++                    final ChunkTracker chunkTracker = wrapper.user().get(ChunkTracker.class);
++                    if (chunkTracker.getBlockState(ground) == chunkTracker.bedrockAirId()) {
++                        wrapper.cancel();
++                        return;
++                    }
++                    wrapper.write(Types.INT, net.raphimc.viabedrock.protocol.data.enums.java.LevelEvent.PARTICLES_SMASH_ATTACK.getValue()); // event id
++                    wrapper.write(Types.BLOCK_POSITION1_14, ground); // position
++                    wrapper.write(Types.INT, SMASH_ATTACK_PARTICLE_POWER); // data
++                    wrapper.write(Types.BOOLEAN, false); // global
++                }
++                case SoundPlayRecording, ParticleDeathSmoke, ParticlesPointCloud -> wrapper.cancel(); // The native client ignores these legacy events.
+                 default -> {
+                     BedrockMappingData.LevelEventMapping levelEventMapping = BedrockProtocol.MAPPINGS.getBedrockToJavaLevelEvents().get(levelEvent);
+                     if (levelEventMapping instanceof BedrockMappingData.JavaSoundLevelEvent javaSoundLevelEvent) {
+@@ -603,6 +632,20 @@ public final class WorldEffectPackets {
+                     final Particle particle = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:sonic_boom"));
+                     PacketFactory.writeJavaLevelParticles(wrapper, position, new BedrockMappingData.JavaParticle(particle, 0F, 0F, 0F, 0F, 0));
+                 }
++                case ParticlesPointCloud -> {
++                    wrapper.cancel();
++                    final ParticleType particleType = ParticleType.getByValue(data.getInt("particalType"));
++                    final BedrockMappingData.JavaParticle javaParticle = particleType == null ? null : BedrockProtocol.MAPPINGS.getBedrockToJavaLevelEventParticles().get(particleType);
++                    if (javaParticle == null) {
++                        ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Missing point cloud particle mapping for " + data.getInt("particalType"));
++                        return;
++                    }
++                    for (final PointCloudParticle point : pointCloudParticles(data)) {
++                        // A zero count makes Java use the offsets as the particle's initial velocity.
++                        PacketFactory.sendJavaLevelParticles(wrapper.user(), point.position(), new BedrockMappingData.JavaParticle(
++                                javaParticle.particle(), point.direction().x(), point.direction().y(), point.direction().z(), 1F, 0));
++                    }
++                }
+                 case DustPlume -> {
+                     final Position3f position = new Position3f(data.getFloat("x"), data.getFloat("y"), data.getFloat("z"));
+                     final Particle particle = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:dust_plume"));
+@@ -845,4 +888,50 @@ public final class WorldEffectPackets {
+         return javaBlockState != -1 ? javaBlockState : javaId.applyAsInt(data & 0xFFFFFF);
+     }
+ 
++    /**
++     * The native client floors the event position and steps one block down when the position lies exactly on a block
++     * boundary, so a player standing on a block uses that block.
++     */
++    static BlockPosition jumpPreventedBlock(final Position3f position) {
++        final int y = MathUtil.floor(position.y());
++        return new BlockPosition(MathUtil.floor(position.x()), y >= position.y() ? y - 1 : y, MathUtil.floor(position.z()));
++    }
++
++    /**
++     * Reads the generic point cloud event like the native client: {@code p<i>x/y/z} positions and {@code d<i>x/y/z}
++     * directions for {@code size} points. Missing values are zero.
++     */
++    static List<PointCloudParticle> pointCloudParticles(final CompoundTag data) {
++        final int size = Math.max(0, data.getInt("size"));
++        final List<PointCloudParticle> points = new ArrayList<>(Math.min(size, 1024));
++        for (int i = 0; i < size; i++) {
++            points.add(new PointCloudParticle(
++                    new Position3f(data.getFloat("p" + i + "x"), data.getFloat("p" + i + "y"), data.getFloat("p" + i + "z")),
++                    new Position3f(data.getFloat("d" + i + "x"), data.getFloat("d" + i + "y"), data.getFloat("d" + i + "z"))));
++        }
++        return points;
++    }
++
++    /**
++     * Java block particles stand in for the native block_destruct terrain effect, which textures its particles from the
++     * block. Air spawns nothing, like the native helper.
++     */
++    private static void sendTerrainParticles(final UserConnection user, final int bedrockBlockState, final Position3f position, final int count) {
++        if (bedrockBlockState == user.get(ChunkTracker.class).bedrockAirId()) {
++            return;
++        }
++        final int javaBlockState = user.get(BlockStateRewriter.class).javaId(bedrockBlockState);
++        if (javaBlockState == -1) {
++            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Missing block state: " + bedrockBlockState);
++            return;
++        }
++        final Particle particle = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:block"));
++        particle.add(Types.VAR_INT, javaBlockState); // block state
++        // The native emitter spreads particles within a 0.5 block radius; Java samples Gaussian offsets instead.
++        PacketFactory.sendJavaLevelParticles(user, position, new BedrockMappingData.JavaParticle(particle, 0.25F, 0.25F, 0.25F, 0F, count));
++    }
++
++    record PointCloudParticle(Position3f position, Position3f direction) {
++    }
++
+ }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/LevelEventParticlesTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/LevelEventParticlesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b06326911ba763ec49d167be6d5aee6a71f376a
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/LevelEventParticlesTest.java
+@@ -0,0 +1,47 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class LevelEventParticlesTest {
++
++    @Test
++    void jumpPreventedUsesTheSupportingBlockOnlyAtBlockBoundaries() {
++        // Standing on a block puts the feet exactly on its top face.
++        assertEquals(new BlockPosition(3, 63, -5), WorldEffectPackets.jumpPreventedBlock(new Position3f(3.7F, 64F, -4.2F)));
++        // Inside a partial block, such as a slab, the native client keeps the floored block.
++        assertEquals(new BlockPosition(3, 64, -5), WorldEffectPackets.jumpPreventedBlock(new Position3f(3.7F, 64.5F, -4.2F)));
++    }
++
++    @Test
++    void pointCloudReadsIndexedPositionsAndDirectionsWithZeroDefaults() {
++        final CompoundTag data = new CompoundTag();
++        data.putInt("particalType", 41);
++        data.putInt("size", 2);
++        data.putFloat("p0x", 1F);
++        data.putFloat("p0y", 2F);
++        data.putFloat("p0z", 3F);
++        data.putFloat("d0x", 0.1F);
++        data.putFloat("d0y", 0.2F);
++        data.putFloat("d0z", 0.3F);
++        data.putFloat("p1x", -4F);
++        data.putFloat("d1z", 0.5F);
++
++        assertEquals(List.of(
++                new WorldEffectPackets.PointCloudParticle(new Position3f(1F, 2F, 3F), new Position3f(0.1F, 0.2F, 0.3F)),
++                new WorldEffectPackets.PointCloudParticle(new Position3f(-4F, 0F, 0F), new Position3f(0F, 0F, 0.5F))
++        ), WorldEffectPackets.pointCloudParticles(data));
++    }
++
++}

@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:15:07 +0100
+Subject: [PATCH] feat(audio): play Bedrock custom music
+
+Play the server's /music and script music commands on the music channel.
+ViaBedrock sends them as SoundPlaybackMessage.Music and its
+CustomMusic.Queue decides what plays. BedrockCustomMusic applies the
+queue's effects and reports when a track ends, so queued tracks follow
+the current one.
+
+Each track is a native sound request without a position, in the music
+category, with an infinite loop count for repeatMode loop. It resolves
+from server packs and the bundled vanilla definitions first, then from
+the mapped Java sound that core sends with the command. The vanilla
+music samples are not bundled, so vanilla tracks such as music.game use
+that Java fallback.
+
+The native 1.26.60.5 client keeps one music channel for ambient and
+custom music (handler 0x146ba10e0, music manager wrappers at
+0x1408cd4a0 to 0x1408cd660). While the custom queue has an entry, Java's
+ambient MusicManager does not tick, and a custom start stops its track.
+Java's MusicManager cannot fade an outside request, so ambient music
+stops at once instead of fading.
+
+Fade out uses the request envelope and stops the request when the fade
+ends. A delayed start waits on the sound engine tick. A failed looping
+track stays current, as the native queue keeps a looping entry, and is
+not retried. Java stops all sounds when the level changes. The native
+music manager belongs to the client object (offset 0x1550 in those
+wrappers), not to the level, so the current track starts again from the
+beginning.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockCustomMusic.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockCustomMusic.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5386e000ce021335235b2c5a436c7577375c917f
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockCustomMusic.java
+@@ -0,0 +1,115 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import net.minecraft.client.Minecraft;
++import net.raphimc.viabedrock.api.model.CustomMusic;
++import net.raphimc.viabedrock.api.model.SoundPlaybackMessage;
++
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * Plays the server's custom music queue on the music channel. Core's {@link CustomMusic.Queue} decides what plays;
++ * this class turns its effects into native sound requests and reports when a track ends.
++ */
++public final class BedrockCustomMusic {
++    private static final CustomMusic.Queue QUEUE = new CustomMusic.Queue();
++    private static final Map<String, String> FALLBACKS = new HashMap<>();
++    private static Playback playing;
++    private static CustomMusic.Track pending;
++    private static long pendingAt;
++
++    private BedrockCustomMusic() {}
++
++    static synchronized void accept(final SoundPlaybackMessage.Music music) {
++        final CustomMusic.Track track = music.command().track();
++        if (track != null) FALLBACKS.put(track.name(), music.fallback());
++        apply(QUEUE.accept(music.command(), playing != null || ambientMusicPlaying()));
++    }
++
++    /** Whether custom music owns the music channel, so ambient Java music must stay silent. */
++    public static synchronized boolean active() {
++        return QUEUE.active();
++    }
++
++    static synchronized void tick() {
++        if (pending == null || System.nanoTime() - pendingAt < 0) return;
++        final CustomMusic.Track track = pending;
++        pending = null;
++        start(track);
++    }
++
++    /**
++     * Java stops every sound when the level changes. Keep the queue and start its current track again from the
++     * beginning; the native client keeps one music manager across levels.
++     */
++    static synchronized void restart() {
++        playing = null;
++        if (pending == null && QUEUE.current() != null) {
++            pending = QUEUE.current();
++            pendingAt = System.nanoTime();
++        }
++    }
++
++    static synchronized void clear() {
++        QUEUE.clear();
++        FALLBACKS.clear();
++        playing = null;
++        pending = null;
++    }
++
++    private static synchronized void ended(final Playback playback) {
++        if (playback != playing) return;
++        playing = null;
++        final CustomMusic.Track current = QUEUE.current();
++        // A looping request has no natural end. If it failed or another command stopped it, the native queue keeps
++        // the looping entry current instead of advancing, so retrying would only repeat the failure.
++        if (current == null || current.loop()) return;
++        apply(QUEUE.finished());
++    }
++
++    private static void apply(final List<CustomMusic.Effect> effects) {
++        for (final CustomMusic.Effect effect : effects) {
++            if (effect instanceof CustomMusic.FadeOut fadeOut) {
++                playing = null;
++                pending = null;
++                BedrockSoundPlayback.fadeOutMusic(fadeOut.seconds());
++                // Java's ambient music manager has no fade for an outside request; stop it at once.
++                Minecraft.getInstance().getMusicManager().stopPlaying();
++            } else if (effect instanceof CustomMusic.Start start) {
++                if (start.delaySeconds() > 0) {
++                    pending = start.track();
++                    pendingAt = System.nanoTime() + (long) (start.delaySeconds() * 1_000_000_000D);
++                } else {
++                    pending = null;
++                    start(start.track());
++                }
++            } else if (effect instanceof CustomMusic.SetVolume volume && playing != null) {
++                BedrockSoundPlayback.setMusicVolume(playing.request, volume.volume());
++            }
++        }
++    }
++
++    private static void start(final CustomMusic.Track track) {
++        final Minecraft minecraft = Minecraft.getInstance();
++        minecraft.getMusicManager().stopPlaying();
++        // Set the token first: a failed load can end the request before playMusic returns.
++        final Playback playback = new Playback();
++        playing = playback;
++        playback.request = BedrockSoundPlayback.playMusic(track, FALLBACKS.getOrDefault(track.name(), ""),
++                () -> minecraft.execute(() -> ended(playback)));
++    }
++
++    private static final class Playback {
++        private Object request;
++    }
++
++    private static boolean ambientMusicPlaying() {
++        return Minecraft.getInstance().getMusicManager().getCurrentMusicTranslationKey() != null;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
+index 5ed3a869f5f4ba8d31f481189b879505a7685b32..fcf0dbe67b624ac61b0e4694b66e4b0cba599ac8 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
+@@ -18,8 +18,11 @@ import net.minecraft.client.sounds.AudioStream;
+ import net.minecraft.client.sounds.ChannelAccess;
+ import net.minecraft.client.sounds.SoundEngine;
+ import net.minecraft.sounds.SoundSource;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import net.raphimc.viabedrock.api.model.CustomMusic;
+ import net.raphimc.viabedrock.api.model.SoundPlaybackMessage;
+ import net.raphimc.viabedrock.api.model.SoundListenerRange;
++import net.raphimc.viabedrock.protocol.model.PlaySound;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.model.SoundUpdate;
+ import net.minecraft.world.phys.Vec3;
+@@ -170,6 +173,8 @@ public final class BedrockSoundPlayback {
+                     });
+                 }
+             });
++        } else if (message instanceof SoundPlaybackMessage.Music music) {
++            BedrockCustomMusic.accept(music);
+         } else if (message instanceof SoundPlaybackMessage.Stop stop) {
+             STATES.values().forEach(state -> {
+                 if (stop.music()) state.musicStops.incrementAndGet();
+@@ -182,7 +187,44 @@ public final class BedrockSoundPlayback {
+         }
+     }
+ 
++    /**
++     * Plays a custom music track on the music channel. {@code ended} runs once when the request ends for any reason,
++     * including a failed load.
++     */
++    static Object playMusic(final CustomMusic.Track track, final String fallback, final Runnable ended) {
++        // No server handle: server sound updates must not reach custom music.
++        final PlaySound sound = new PlaySound(track.name(), new BlockPosition(0, 0, 0), track.volume(), 1,
++                track.loop() ? -1 : 0, true, null, null);
++        final ServerRequest request = new ServerRequest(new SoundPlaybackMessage.Play(sound, fallback, SoundSource.MUSIC.ordinal()));
++        request.music = true;
++        request.ended = ended;
++        play(track.name(), Vec3.ZERO, () -> BedrockServerSounds.resolve(request.play), request);
++        return request;
++    }
++
++    /** Fades custom music to silence, then stops it. */
++    static void fadeOutMusic(final float seconds) {
++        final long now = System.nanoTime();
++        STATES.values().forEach(state -> state.requests.forEach(request -> {
++            if (!request.music) return;
++            request.ended = null;
++            if (seconds <= 0) { cancel(state, request); return; }
++            synchronized (request) {
++                request.envelope.fade(seconds, 0, now);
++                request.stopAt = now + (long) (seconds * 1_000_000_000D);
++            }
++        }));
++    }
++
++    static void setMusicVolume(final Object music, final float volume) {
++        if (!Float.isFinite(volume) || volume < 0) return;
++        STATES.values().forEach(state -> state.requests.forEach(request -> {
++            if (request == music && request.stopAt == 0) synchronized (request) { request.envelope.set(volume); }
++        }));
++    }
++
+     public static void stopServer() {
++        BedrockCustomMusic.clear();
+         BedrockSoundCaptions.clear();
+         STATES.values().forEach(state -> state.requests.forEach(request -> cancel(state, request)));
+         BedrockServerResources.clear();
+@@ -196,6 +238,9 @@ public final class BedrockSoundPlayback {
+     private static void cancel(final State state, final ServerRequest request) {
+         if (request == null) return;
+         request.cancelled = true;
++        final Runnable ended = request.ended;
++        request.ended = null;
++        if (ended != null) ended.run();
+         state.requests.remove(request);
+         if (request.play.sound().serverHandle() != null) state.handles.remove(request.play.sound().serverHandle(), request);
+         if (request.handle != null) request.handle.execute(Channel::stop);
+@@ -236,7 +281,9 @@ public final class BedrockSoundPlayback {
+         private final SoundPlaybackMessage.Play play;
+         private final BedrockSoundEnvelope envelope;
+         private final java.util.ArrayDeque<SoundUpdate.Event> commands = new java.util.ArrayDeque<>();
+-        private volatile boolean cancelled, paused;
++        private volatile boolean cancelled, paused, music;
++        private volatile Runnable ended;
++        private volatile long stopAt;
+         private long musicGeneration;
+         private volatile ChannelAccess.ChannelHandle handle;
+         private volatile BedrockBuiltinAssets.Contents.ResolvedSound sound;
+@@ -260,7 +307,10 @@ public final class BedrockSoundPlayback {
+             final IBedrockSoundEngine engine, final ServerRequest request) {
+         final var audio = sound.audio();
+         final var selection = sound.selection();
+-        final SoundSource category = sound.event().group(CATEGORIES, SoundSource.MASTER);
++        final boolean music = request != null && request.music;
++        final SoundSource category = music ? SoundSource.MUSIC : sound.event().group(CATEGORIES, SoundSource.MASTER);
++        // The native client plays custom music on its music channel, not at a position.
++        final boolean positional = selection.positional() && !music;
+         final AudioFormat format = new AudioFormat(audio.sampleRate(), 16, audio.channels(), true, false);
+         SoundBuffer buffer = null;
+         try {
+@@ -278,10 +328,10 @@ public final class BedrockSoundPlayback {
+             }
+             channel.setPitch(selection.pitch());
+             channel.setLooping(false);
+-            channel.setRelative(!selection.positional());
+-            channel.setSelfPosition(selection.positional() ? position : Vec3.ZERO);
++            channel.setRelative(!positional);
++            channel.setSelfPosition(positional ? position : Vec3.ZERO);
+             final int source = ((MixinBedrockChannel) channel).viaFabricPlusBedrock$source();
+-            if (selection.positional()) {
++            if (positional) {
+                 final var attenuation = sound.event().attenuation(BedrockSoundEvent.Rolloff.INVERSE);
+                 AL10.alSourcei(source, AL10.AL_DISTANCE_MODEL,
+                         attenuation.rolloff() == BedrockSoundEvent.Rolloff.INVERSE
+@@ -326,8 +376,13 @@ public final class BedrockSoundPlayback {
+     }
+ 
+     public static void tick(final SoundEngine engine) {
++        BedrockCustomMusic.tick();
+         final State state = STATES.get(engine);
+         if (state == null) return;
++        final long now = System.nanoTime();
++        state.requests.forEach(request -> {
++            if (request.stopAt != 0 && now - request.stopAt >= 0) cancel(state, request);
++        });
+         final var access = (IBedrockSoundEngine) engine;
+         state.voices.forEach((handle, voice) -> {
+             if (handle.isStopped()) {
+@@ -352,6 +407,7 @@ public final class BedrockSoundPlayback {
+ 
+     /** Called after vanilla releases every channel, while its OpenAL context still exists. */
+     public static void cleared(final SoundEngine engine) {
++        BedrockCustomMusic.restart();
+         final State state = STATES.remove(engine);
+         if (state == null) return;
+         state.generation.incrementAndGet();
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/sound/MixinBedrockCustomMusic.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/sound/MixinBedrockCustomMusic.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..12f990809ebfaf6db8bc664df5f83a7932e0acb4
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/sound/MixinBedrockCustomMusic.java
+@@ -0,0 +1,22 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.sound;
++
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockCustomMusic;
++import net.minecraft.client.sounds.MusicManager;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++/** Bedrock plays custom and ambient music on one channel, so ambient music waits while custom music is queued. */
++@Mixin(MusicManager.class)
++public abstract class MixinBedrockCustomMusic {
++    @Inject(method = "tick", at = @At("HEAD"), cancellable = true)
++    private void waitForCustomMusic(final CallbackInfo ci) {
++        if (BedrockCustomMusic.active()) ci.cancel();
++    }
++}
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index 814534c65965b0c126746f2cb69230768955684f..6d28546db3e0db6f22a04968cfb53759d4ed228e 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -257,6 +257,7 @@
+     "features.sound.JOrbisStaticCodeBookAccess",
+     "features.sound.MixinJOrbisCodeBook",
+     "features.sound.MixinBedrockCameraListener",
++    "features.sound.MixinBedrockCustomMusic",
+     "features.particle.MixinBedrockParticleEngine",
+     "features.particle.MixinBedrockParticlePipelines",
+     "features.particle.MixinBedrockParticleRenderType",

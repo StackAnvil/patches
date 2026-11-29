@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:10:59 +0100
+Subject: [PATCH] feat(items): translate Bedrock armor trims
+
+ViaBedrock cancelled the TrimData packet and ignored the item's Trim
+compound, so trimmed armor arrived on Java untrimmed. Items now carry
+the Java trim component, and the connection keeps the server's TrimData
+registry for clients that render worn armor natively.
+
+Native evidence, Minecraft.Windows.exe 1.26.60.5 (protocol 2225,
+SHA-256 988f6a61403b4381aa41e6c66d64cce441b14e561a9b10f647c2758ef3f2672a),
+decompiled with REA one function at a time:
+
+- 0x1418b4ef0 reads the stack's trim. It uses the static std::string
+  table at 0x14f0fbe90 ("Trim"), 0x14f0fbeb0 ("Material") and
+  0x14f0fbed0 ("Pattern"), so the user data holds
+  Trim: {Material: string, Pattern: string}.
+- The TrimDataPacket vtable is at 0x14f133e70 (getId 0x143d80250
+  returns 302). Its writer 0x143d80280 serializes "TrimPattern List"
+  and then "TrimMaterial List". Mojang's 1.26.60 protocol metadata
+  gives the element fields: pattern {Item Name, Pattern Id} and
+  material {Material Id, Color, Item Name}, all strings.
+- The armor trim texture builder 0x1458ba730 returns no trim when the
+  level has no TrimData registry, and it looks up the material by id in
+  the material list to read its item name. The storage keeps the list in
+  packet order and resolves the first matching id for that lookup.
+
+Vanilla Bedrock pattern and material ids equal the Java registry keys,
+so the Java component refers to the registry entries by index. A trim
+whose id has no Java entry keeps only the retained native data.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index f9abcd6299af22d5156c21c05b7a7d631c626e33..ca152410bf2158d46171fd51328fc3a6d27e8253 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -125,6 +125,7 @@ public class BedrockProtocol
+ 
+         InteractionPackets.register(this);
+         JigsawPackets.register(this);
++        TrimDataPackets.register(this);
+ 
+         // Fallback for unhandled packets (Temporary)
+         for (ClientboundBedrockPackets packet : this.unmappedClientboundPacketType.getEnumConstants()) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/TrimDataPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/TrimDataPackets.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bc0d75e556d64c835c6622e05ae99898c56f711
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/TrimDataPackets.java
+@@ -0,0 +1,49 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.TrimDataStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++import java.util.ArrayList;
++import java.util.List;
++
++public final class TrimDataPackets {
++
++    public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.TRIM_DATA, null, wrapper -> {
++            wrapper.cancel();
++            wrapper.user().put(read(Unpooled.wrappedBuffer(wrapper.read(Types.REMAINING_BYTES))));
++        });
++    }
++
++    /** Protocol 2225 sends the pattern list before the material list; every field is a hashed or plain string. */
++    static TrimDataStorage read(final ByteBuf buffer) {
++        final int patternCount = BedrockTypes.UNSIGNED_VAR_INT.read(buffer);
++        final List<TrimDataStorage.Pattern> patterns = new ArrayList<>();
++        for (int i = 0; i < patternCount; i++) {
++            final String itemName = BedrockTypes.STRING.read(buffer);
++            patterns.add(new TrimDataStorage.Pattern(itemName, BedrockTypes.STRING.read(buffer)));
++        }
++        final int materialCount = BedrockTypes.UNSIGNED_VAR_INT.read(buffer);
++        final List<TrimDataStorage.Material> materials = new ArrayList<>();
++        for (int i = 0; i < materialCount; i++) {
++            final String materialId = BedrockTypes.STRING.read(buffer);
++            final String color = BedrockTypes.STRING.read(buffer);
++            materials.add(new TrimDataStorage.Material(materialId, color, BedrockTypes.STRING.read(buffer)));
++        }
++        return new TrimDataStorage(patterns, materials);
++    }
++
++    private TrimDataPackets() {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java
+index 60c691398aae93e8d3096edcb539c4f0e1970034..c2809f93e91aea061a72ce7852e132523de57375 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java
+@@ -37,6 +37,7 @@ import com.viaversion.viaversion.api.minecraft.item.data.PotionEffect;
+ import com.viaversion.viaversion.api.minecraft.item.data.PotionEffectData;
+ import com.viaversion.viaversion.api.minecraft.item.data.WritableBook;
+ import com.viaversion.viaversion.api.minecraft.item.data.WrittenBook;
++import com.viaversion.viaversion.api.minecraft.item.data.trim.ArmorTrim26_3;
+ import com.viaversion.viaversion.util.Key;
+ import com.viaversion.viaversion.libs.mcstructs.text.utils.TextUtils;
+ import net.raphimc.viabedrock.ViaBedrock;
+@@ -44,6 +45,7 @@ import net.raphimc.viabedrock.api.util.RegistryUtil;
+ import net.raphimc.viabedrock.api.util.TextUtil;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Enchant_Type;
++import net.raphimc.viabedrock.protocol.data.generated.java.RegistryKeys;
+ import net.raphimc.viabedrock.protocol.model.BedrockItem;
+ import net.raphimc.viabedrock.protocol.model.FireworkData;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+@@ -241,6 +243,21 @@ public final class ItemDataRewriter {
+         };
+     }
+ 
++    /**
++     * Native ArmorTrim reads the string Pattern and Material ids from the stack's Trim compound. Vanilla Bedrock
++     * ids match the Java registry keys; an id without a Java entry stays native-only.
++     */
++    static ArmorTrim26_3 armorTrim(final CompoundTag tag, final CompoundTag registries) {
++        if (!(tag.get("Trim") instanceof CompoundTag trim)
++                || !(trim.get("Material") instanceof StringTag material)
++                || !(trim.get("Pattern") instanceof StringTag pattern)) {
++            return null;
++        }
++        final int materialId = registryIndex(registries.getCompoundTag(RegistryKeys.TRIM_MATERIAL), material.getValue());
++        final int patternId = registryIndex(registries.getCompoundTag(RegistryKeys.TRIM_PATTERN), pattern.getValue());
++        return materialId < 0 || patternId < 0 ? null : new ArmorTrim26_3(Holder.of(materialId), Holder.of(patternId));
++    }
++
+     // BedrockTag can be null
+     public static void handleItem(final UserConnection user, final String identifier, final BedrockItem bedrockItem, final CompoundTag bedrockTag, final Item javaItem) {
+ 
+@@ -270,6 +287,11 @@ public final class ItemDataRewriter {
+                 }
+             }
+ 
++            final ArmorTrim26_3 trim = armorTrim(bedrockTag, BedrockProtocol.MAPPINGS.getJavaRegistries());
++            if (trim != null) {
++                javaItem.dataContainer().set(StructuredDataKey.TRIM26_3, trim);
++            }
++
+             if (DYED_LEATHER_ARMOR_ITEMS.contains(identifier)
+                     && bedrockTag.get("customColor") instanceof IntTag color) {
+                 javaItem.dataContainer().set(StructuredDataKey.DYED_COLOR1_21_5,
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/TrimDataStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/TrimDataStorage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4f0849cc1920fc3cd434f05c94152bcf743366e
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/TrimDataStorage.java
+@@ -0,0 +1,43 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++
++import java.util.List;
++import java.util.Optional;
++
++/** The server's latest TrimData registry, which native armor rendering consults for every trim. */
++public final class TrimDataStorage implements StorableObject {
++
++    private final List<Pattern> patterns;
++    private final List<Material> materials;
++
++    public TrimDataStorage(final List<Pattern> patterns, final List<Material> materials) {
++        this.patterns = List.copyOf(patterns);
++        this.materials = List.copyOf(materials);
++    }
++
++    public List<Pattern> patterns() {
++        return this.patterns;
++    }
++
++    public List<Material> materials() {
++        return this.materials;
++    }
++
++    /** Native lookup walks the material list in packet order and stops at the first matching id. */
++    public Optional<Material> material(final String materialId) {
++        return this.materials.stream().filter(material -> material.materialId().equals(materialId)).findFirst();
++    }
++
++    public record Pattern(String itemName, String patternId) {
++    }
++
++    public record Material(String materialId, String color, String itemName) {
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/TrimDataPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/TrimDataPacketsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ef882eb87c4be3b948d41aac0d48145e21804a5
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/TrimDataPacketsTest.java
+@@ -0,0 +1,47 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.storage.TrimDataStorage;
++import org.junit.jupiter.api.Test;
++
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class TrimDataPacketsTest {
++
++    @Test
++    void readsPatternsBeforeMaterialsAndResolvesTheFirstMaterialEntry() {
++        final var buffer = Unpooled.buffer();
++        buffer.writeByte(1);
++        string(buffer, "minecraft:coast_armor_trim_smithing_template");
++        string(buffer, "coast");
++        buffer.writeByte(2);
++        string(buffer, "iron");
++        string(buffer, "§i");
++        string(buffer, "minecraft:iron_ingot");
++        string(buffer, "iron");
++        string(buffer, "§f");
++        string(buffer, "minecraft:iron_block");
++
++        final TrimDataStorage data = TrimDataPackets.read(buffer);
++        assertEquals(List.of(new TrimDataStorage.Pattern("minecraft:coast_armor_trim_smithing_template", "coast")), data.patterns());
++        assertEquals(2, data.materials().size());
++        assertEquals("minecraft:iron_ingot", data.material("iron").orElseThrow().itemName());
++        assertEquals(0, buffer.readableBytes());
++    }
++
++    private static void string(final ByteBuf buffer, final String value) {
++        final byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
++        buffer.writeByte(bytes.length);
++        buffer.writeBytes(bytes);
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ArmorTrimItemDataTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ArmorTrimItemDataTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..86670a2806a5c161b53953f21fc447ad54ab5fb4
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ArmorTrimItemDataTest.java
+@@ -0,0 +1,59 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.rewriter;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.IntTag;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++class ArmorTrimItemDataTest {
++
++    @Test
++    void nativeTrimIdsSelectTheJavaRegistryEntriesInRegistryOrder() {
++        final var trim = ItemDataRewriter.armorTrim(trimmed("quartz", "coast"), registries());
++        assertEquals(1, trim.material().id());
++        assertEquals(2, trim.pattern().id());
++    }
++
++    @Test
++    void incompleteOrUnregisteredTrimsLeaveTheJavaItemUntrimmed() {
++        final CompoundTag missingPattern = trimmed("quartz", "coast");
++        missingPattern.getCompoundTag("Trim").remove("Pattern");
++        assertNull(ItemDataRewriter.armorTrim(missingPattern, registries()));
++        final CompoundTag numericMaterial = trimmed("quartz", "coast");
++        numericMaterial.getCompoundTag("Trim").put("Material", new IntTag(1));
++        assertNull(ItemDataRewriter.armorTrim(numericMaterial, registries()));
++        assertNull(ItemDataRewriter.armorTrim(trimmed("ruby", "coast"), registries()));
++        assertNull(ItemDataRewriter.armorTrim(new CompoundTag(), registries()));
++    }
++
++    private static CompoundTag trimmed(final String material, final String pattern) {
++        final CompoundTag trim = new CompoundTag();
++        trim.putString("Material", material);
++        trim.putString("Pattern", pattern);
++        final CompoundTag tag = new CompoundTag();
++        tag.put("Trim", trim);
++        return tag;
++    }
++
++    private static CompoundTag registries() {
++        final CompoundTag materials = new CompoundTag();
++        materials.put("minecraft:amethyst", new CompoundTag());
++        materials.put("minecraft:quartz", new CompoundTag());
++        final CompoundTag patterns = new CompoundTag();
++        patterns.put("minecraft:sentry", new CompoundTag());
++        patterns.put("minecraft:dune", new CompoundTag());
++        patterns.put("minecraft:coast", new CompoundTag());
++        final CompoundTag registries = new CompoundTag();
++        registries.put("minecraft:trim_material", materials);
++        registries.put("minecraft:trim_pattern", patterns);
++        return registries;
++    }
++
++}

@@ -25,8 +25,68 @@ be placed on:" sections with localized block names only for a non-empty
 list. Java prints the same sections from these components, so an item
 whose names all fail to resolve gets no component.
 
+ViaBedrock also refused every mining action from a player without the
+Mine ability, which Bedrock Adventure removes, so an allowed break never
+reached the server. The native startDestroyBlock (0x143769980) passes the
+held item to the block source's destroy permission check, so a CanDestroy
+entry for the block still admits the break. Admit a mining action without
+Mine when the selected item's list resolves to the block.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 3d4eb2e1f85c3864a008b853d5ece0227450fce3..1e5d06045b89d076c0c498dc8566608dea461eb3 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -31,6 +31,8 @@ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets
+ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
+ import com.viaversion.viaversion.util.Pair;
+ import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.api.model.BedrockBlockState;
++import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
+ import net.raphimc.viabedrock.api.model.NativeActorAttack;
+ import net.raphimc.viabedrock.api.model.entity.AbstractHorseEntity;
+@@ -66,8 +68,10 @@ import net.raphimc.viabedrock.protocol.model.ItemUseModifiers;
+ import net.raphimc.viabedrock.protocol.model.Position2f;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.provider.EmoteProvider;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.GameTypeRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.rewriter.item.AdventureModeBlocks;
+ import net.raphimc.viabedrock.protocol.storage.*;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+@@ -103,6 +107,18 @@ public final class ClientPlayerPackets {
+         }
+     }
+ 
++    /** A held item's CanDestroy list admits mining without the Mine ability, like the native destroy permission check. */
++    static boolean heldItemMayBreak(final UserConnection user, final BlockPosition position) {
++        final BedrockItem held = user.get(InventoryTracker.class).getInventoryContainer().getSelectedHotbarItem();
++        if (held == null || held.isEmpty()) {
++            return false;
++        }
++        final BlockStateRewriter blocks = user.get(BlockStateRewriter.class);
++        final BlockState state = blocks.blockState(user.get(ChunkTracker.class).getBlockState(position));
++        return AdventureModeBlocks.allows(held.canBreak(), state instanceof BedrockBlockState bedrock ? bedrock.namespacedIdentifier() : null,
++                blocks::restrictionBlocks);
++    }
++
+     static void updateDestroyDirection(final ClientPlayerEntity clientPlayer, final BlockPosition position,
+                                        final Direction direction, final boolean serverAuthoritative) {
+         final ClientPlayerEntity.BlockBreakingInfo breakingInfo = clientPlayer.blockBreakingInfo();
+@@ -541,7 +557,8 @@ public final class ClientPlayerPackets {
+             final int sequence = wrapper.read(Types.VAR_INT); // sequence number
+ 
+             final boolean isMining = action == PlayerActionAction.START_DESTROY_BLOCK || action == PlayerActionAction.ABORT_DESTROY_BLOCK || action == PlayerActionAction.STOP_DESTROY_BLOCK || action == PlayerActionAction.CHANGE_DESTROY_DIRECTION;
+-            if (isMining && (gameSession.isImmutableWorld() || !clientPlayer.abilities().getBooleanValue(AbilitiesIndex.Mine))) {
++            if (isMining && (gameSession.isImmutableWorld() || !clientPlayer.abilities().getBooleanValue(AbilitiesIndex.Mine)
++                    && !heldItemMayBreak(wrapper.user(), position))) {
+                 // TODO: Prevent breaking and cancel any packets that would be sent (swing, player action)
+                 PacketFactory.sendJavaBlockUpdate(wrapper.user(), position, chunkTracker.getJavaBlockState(position));
+                 PacketFactory.sendJavaBlockChangedAck(wrapper.user(), sequence);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
 index dd5907dce36d3c6dfbeea0afd8003ef884380294..cf761407a2de7f167bcdc59eaf17401bddb2da74 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
@@ -94,10 +154,10 @@ index 724b9410946782b1abe7ed1582f521c62361f8c1..b012d3a38e236c7862aea8a114d00dcb
          final String tag = BedrockProtocol.MAPPINGS.getBedrockCustomItemTags().get(identifier);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocks.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocks.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..622c996f8fc7f8fd220b5dd6a6284ce1c5263144
+index 0000000000000000000000000000000000000000..bd4179615829d944b0e41caa7cb33cfe7e09f921
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocks.java
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,69 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -126,6 +186,14 @@ index 0000000000000000000000000000000000000000..622c996f8fc7f8fd220b5dd6a6284ce1
 +public final class AdventureModeBlocks {
 +
 +    private AdventureModeBlocks() {
++    }
++
++    /**
++     * Whether a Bedrock list names the block. The native destroy permission check receives the held item, so a
++     * CanDestroy entry admits mining when the player lacks the Mine ability, as in Bedrock adventure mode.
++     */
++    public static boolean allows(final String[] names, final String blockIdentifier, final Function<String[], Set<String>> resolve) {
++        return names.length != 0 && blockIdentifier != null && resolve.apply(names).contains(blockIdentifier);
 +    }
 +
 +    /**
@@ -161,10 +229,10 @@ index 0000000000000000000000000000000000000000..622c996f8fc7f8fd220b5dd6a6284ce1
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocksTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocksTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2b77c9108d1cb7acdfeb9f6682a5648ce6075b9d
+index 0000000000000000000000000000000000000000..ba41eea50c18ade433706a47e5cabb3aa885906a
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocksTest.java
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,57 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -184,7 +252,9 @@ index 0000000000000000000000000000000000000000..2b77c9108d1cb7acdfeb9f6682a5648c
 +
 +import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 +import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
 +import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
 +
 +class AdventureModeBlocksTest {
 +
@@ -209,6 +279,14 @@ index 0000000000000000000000000000000000000000..2b77c9108d1cb7acdfeb9f6682a5648c
 +    void listsWithoutRegisteredBlocksAddNoComponent() {
 +        assertNull(AdventureModeBlocks.predicate(new String[0], NAMES::restrictionBlocks, JAVA_BLOCKS_OF));
 +        assertNull(AdventureModeBlocks.predicate(new String[]{"missing", "pack:missing"}, NAMES::restrictionBlocks, JAVA_BLOCKS_OF));
++    }
++
++    @Test
++    void canDestroyNamesAdmitMiningOnlyForTheBlocksTheyResolveTo() {
++        assertTrue(AdventureModeBlocks.allows(new String[]{"log"}, "minecraft:spruce_log", NAMES::restrictionBlocks));
++        assertFalse(AdventureModeBlocks.allows(new String[]{"log"}, "minecraft:stone", NAMES::restrictionBlocks));
++        assertFalse(AdventureModeBlocks.allows(new String[0], "minecraft:stone", NAMES::restrictionBlocks));
++        assertFalse(AdventureModeBlocks.allows(new String[]{"stone"}, null, NAMES::restrictionBlocks));
 +    }
 +
 +}

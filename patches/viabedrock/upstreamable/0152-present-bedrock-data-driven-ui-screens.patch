@@ -1,0 +1,1832 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:30:54 +0100
+Subject: [PATCH] feat(ui): present Bedrock data-driven UI screens
+
+Decode the protocol 2225 data store and data-driven UI (DDUI) packets
+that ViaBedrock dropped as unknown: ClientboundDataStore (330),
+ServerboundDataStore (332), DataDrivenUIShowScreen (333),
+DataDrivenUICloseScreen (334), DataDrivenUIReload (335) and
+ServerboundDataDrivenScreenClosed (343). Keep the client's copy of
+every data store, resolve each shown screen to its native ddui/root
+definition, and present it through the Java dialog path that server
+forms already use.
+
+Wire layout. Mojang's 1.26.60 schemas, gophertunnel and Cloudburst
+Protocol agree on the field order. An action list has an unsigned
+VarInt count. Each action starts with a VarInt variant: 0 update,
+1 change, 2 removal. An update carries store, property and path
+strings, a VarInt value variant (0 double LE, 1 bool, 2 string), then
+the property and path counts as uint32 LE. A change carries store,
+property, a uint32 LE count and a dynamic value with an int32 LE tag:
+null, bool, int64, double, string, list or map. Show screen sends the
+screen id, a uint32 LE form id and an optional uint32 LE data instance
+id. Close screen sends an optional form id; none closes every screen.
+The closed packet sends a uint32 LE form id, then the close reason as a
+string. The schema gives CloseReason no Enum-as-Value option, so cereal
+writes it by name.
+
+Native evidence (Minecraft.Windows.exe 1.26.60.5, SHA-256
+988f6a61403b4381aa41e6c66d64cce441b14e561a9b10f647c2758ef3f2672a, REA
+with Ghidra):
+- Packet vtables: 330 0x14f1d5de0, 332 0x14f0b28e0, 333 0x14f1b2fc0,
+  334 0x14f360150, 335 0x14f3601e0, 343 0x14f0b2850 (getId stubs
+  B8 <id> C3). Their bodies use the generic cereal schema engine.
+- The cereal enum registrar 0x147e9a200 -> 0x147e9a370 -> 0x147ee71c0
+  passes each enum name through tolower (import 0x14f9a8050) before its
+  FNV-1a hash, so the reason travels as "clientcanceled", not
+  "ClientCanceled" and not a byte.
+- The show-screen handler 0x146ba4560 answers an unusable screen with
+  ScreenClosed reason 3 (UserBusy) or an undefined one with reason 4
+  (InvalidForm). It stores formId | reason << 32 in one qword, so the
+  form id is a plain uint32, not an optional.
+- The screen manager 0x14743ffc0 refuses a second show while a screen is
+  open and reports the new form id as UserBusy.
+- The OreUI command group 0x1474b2900 registers dataStoreButtonPress
+  (0x1474565c0) and dataStoreCloseButtonPress (0x1474569f0). A press
+  reads the action path's number and stores it plus 1.0 (constant
+  0x14eec7068) as a double. A close press then flushes the pending
+  updates (0x146901880) and closes the screen (0x147440c70).
+- The path setter 0x1468f7010 increments the path's update count, then
+  queues an update with both counts; 0x1468fb4d0 and 0x146901880 send
+  one ServerboundDataStore packet per queued update.
+
+Definitions. The OreUI route /gameplay/data-driven
+(gameplay-6de8e340eddced55490b.js) resolves vanilla.ddui.screenId
+through vanilla.CoreDataDrivenUIDefinitionQuery. The built-in script_ui
+pack ships ddui/root/custom_form.json and message_box.json. Context
+selects $.<store>.<property>, Context.List repeats children as
+[index], and controls bind getString/getNumber/getBoolean/
+getObjectArray, setString/setNumber/setBoolean, action and closeAction.
+OreUI joins path keys with dots and list positions in brackets, for
+example layout[3].value. Definitions load from the built-in UI bundle
+first and accepted packs replace them by identifier.
+
+Presentation. Java has no OreUI, so a Java dialog reuses the server
+form layout. Text, toggles, sliders, dropdowns and text fields become
+dialog body and inputs; action buttons become dialog actions. Unlike a
+modal form, an action keeps the screen open, so the dialog waits for a
+response and is shown again. A response first reports each changed
+input as a path update, then presses the button. A data store change
+that alters the open screen replaces its dialog. Escape and a close
+action report ClientCanceled. A server close reports ProgrammaticClose,
+or ProgrammaticCloseAll without a form id. These close reasons follow
+the enum names; the close callback target is not recoverable from the
+static code. Form.Image and per-keystroke updates have no dialog
+equivalent: inputs report when an action or close is sent.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUi.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab99c2bb25
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUi.java
+@@ -0,0 +1,323 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.ui;
++
++import com.viaversion.viaversion.libs.gson.JsonArray;
++import com.viaversion.viaversion.libs.gson.JsonElement;
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import com.viaversion.viaversion.libs.gson.JsonPrimitive;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.function.UnaryOperator;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++
++/**
++ * Evaluates native data-driven UI root definitions ({@code ddui/root/*.json}) against the client data stores.
++ * Bedrock 1.26.60 renders them on the OreUI {@code /gameplay/data-driven} route: {@code Context} selects
++ * {@code $.<store>.<property>}, {@code Context.List} repeats its children for each list entry as {@code [index]},
++ * {@code Visibility} hides its children, and {@code Form.*} components bind getters, setters and actions by path.
++ */
++public final class DataDrivenScreenUi {
++
++    public static final String ROOT = "ddui/root/";
++    private static final int MAX_DEPTH = 64;
++    private static final int MAX_ELEMENTS = 512;
++    private static final Set<String> CONTAINERS = Set.of("Form.Panel", "Form.ScrollView", "Form.HorizontalStack", "Panel");
++    private static final Set<String> OPERATIONS = Set.of("getString", "getBoolean", "getNumber", "getObjectArray", "getObject",
++            "setString", "setBoolean", "setNumber", "action", "closeAction");
++
++    private final Map<String, JsonArray> definitions = new HashMap<>();
++
++    /** Later layers replace earlier definitions with the same identifier, like a resource-pack stack. */
++    public DataDrivenScreenUi(final List<Map<String, byte[]>> bottomToTop) {
++        for (final Map<String, byte[]> files : bottomToTop) {
++            files.forEach((path, bytes) -> {
++                if (!path.startsWith(ROOT) || !path.endsWith(".json") || bytes.length > 1024 * 1024) {
++                    return;
++                }
++                try {
++                    final JsonObject root = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8))
++                            .getAsJsonObject().getAsJsonObject("minecraft:ui-root");
++                    final String identifier = root.getAsJsonObject("description").get("identifier").getAsString();
++                    this.definitions.put(identifier, root.getAsJsonObject("layout").getAsJsonArray("markup"));
++                } catch (final RuntimeException malformed) {
++                    // Native clients skip a definition that fails to parse.
++                }
++            });
++        }
++    }
++
++    /** The built-in DDUI pack below the accepted resource packs. */
++    public static DataDrivenScreenUi of(final Collection<ResourcePack> bottomToTop) {
++        final List<Map<String, byte[]>> layers = new ArrayList<>();
++        layers.add(JsonUiProgram.builtinFiles());
++        for (final ResourcePack pack : bottomToTop) {
++            final Map<String, byte[]> files = new LinkedHashMap<>();
++            for (final String path : pack.content().getFilesDeep(ROOT, ".json")) {
++                final byte[] bytes = pack.content().get(path);
++                if (bytes != null) {
++                    files.put(path, bytes);
++                }
++            }
++            layers.add(files);
++        }
++        return new DataDrivenScreenUi(layers);
++    }
++
++    public boolean defines(final String screenId) {
++        return this.definitions.containsKey(screenId);
++    }
++
++    /** Returns null when no pack defines the screen. */
++    public Form resolve(final String screenId, final Long instanceId, final Values values, final UnaryOperator<String> text) {
++        final JsonArray markup = this.definitions.get(screenId);
++        if (markup == null) {
++            return null;
++        }
++        final Evaluation evaluation = new Evaluation(instanceId, values, text);
++        for (final JsonElement node : markup) {
++            evaluation.node(node, "$", 0);
++        }
++        return new Form(evaluation.title, List.copyOf(evaluation.elements), evaluation.close);
++    }
++
++    public interface Values {
++        Object get(String dataStore, String property, String path);
++    }
++
++    /** A setter or action path inside one data store property. */
++    public record Binding(String dataStore, String property, String path) {
++    }
++
++    public record Form(String title, List<Element> elements, Binding close) {
++    }
++
++    public sealed interface Element permits Text, Divider, Spacing, Button, Toggle, Slider, Dropdown, TextField {
++    }
++
++    public record Text(String text, boolean header) implements Element {
++    }
++
++    public record Divider() implements Element {
++    }
++
++    public record Spacing() implements Element {
++    }
++
++    public record Button(String label, String tooltip, Binding action, boolean closes, boolean disabled) implements Element {
++    }
++
++    public record Toggle(String label, String description, Binding binding, boolean value, boolean disabled) implements Element {
++    }
++
++    public record Slider(String label, String description, Binding binding, double value, double min, double max, double step,
++                         boolean disabled) implements Element {
++    }
++
++    public record Dropdown(String label, String description, Binding binding, double value, List<Option> options,
++                           boolean disabled) implements Element {
++    }
++
++    public record Option(String label, double value) {
++    }
++
++    public record TextField(String label, String description, Binding binding, String value, boolean disabled) implements Element {
++    }
++
++    private record Reference(String dataStore, String property, String path, String operation) {
++    }
++
++    private static final class Evaluation {
++
++        private final Long instanceId;
++        private final Values values;
++        private final UnaryOperator<String> text;
++        private final List<Element> elements = new ArrayList<>();
++        private String title = "";
++        private Binding close;
++
++        private Evaluation(final Long instanceId, final Values values, final UnaryOperator<String> text) {
++            this.instanceId = instanceId;
++            this.values = values;
++            this.text = text;
++        }
++
++        private void node(final JsonElement element, final String context, final int depth) {
++            if (depth > MAX_DEPTH || this.elements.size() >= MAX_ELEMENTS || !element.isJsonObject()) {
++                return;
++            }
++            final JsonObject node = element.getAsJsonObject();
++            final String component = node.has("component") ? node.get("component").getAsString() : "";
++            final JsonObject attribs = node.has("attribs") && node.get("attribs").isJsonObject()
++                    ? node.getAsJsonObject("attribs") : new JsonObject();
++            final JsonArray children = node.has("children") && node.get("children").isJsonArray()
++                    ? node.getAsJsonArray("children") : new JsonArray();
++            switch (component) {
++                case "Context" -> this.children(children, this.path(attribs.get("data"), context), depth);
++                case "Context.List" -> {
++                    final String list = this.path(attribs.get("data"), context);
++                    final Reference reference = reference(list);
++                    if (reference != null && this.values.get(reference.dataStore(), reference.property(),
++                            reference.path()) instanceof List<?> entries) {
++                        for (int index = 0; index < entries.size(); index++) {
++                            this.children(children, list + "[" + index + "]", depth);
++                        }
++                    }
++                }
++                case "Visibility" -> {
++                    if (truth(this.value(attribs, "visible", context))) {
++                        this.children(children, context, depth);
++                    }
++                }
++                case "Form.Text" -> {
++                    final String value = this.string(attribs, "text", context);
++                    final boolean header = "header".equals(this.value(attribs, "type", context));
++                    if (header && this.title.isEmpty() && this.elements.isEmpty()) {
++                        this.title = value;
++                    } else {
++                        this.elements.add(new Text(value, header));
++                    }
++                }
++                case "Form.CloseButton" -> this.close = this.binding(attribs, "onClick", context);
++                case "Form.Spacing", "Panel.Spacing" -> this.elements.add(new Spacing());
++                case "Form.Divider" -> this.elements.add(new Divider());
++                case "Form.Button" -> {
++                    final Reference action = this.reference(attribs, "onClick", context);
++                    this.elements.add(new Button(this.string(attribs, "label", context), this.string(attribs, "tooltip", context),
++                            action == null ? null : new Binding(action.dataStore(), action.property(), action.path()),
++                            action != null && action.operation().equals("closeAction"), truth(this.value(attribs, "disabled", context))));
++                }
++                case "Form.Switch" -> this.elements.add(new Toggle(this.string(attribs, "title", context),
++                        this.string(attribs, "description", context), this.binding(attribs, "onChange", context),
++                        truth(this.value(attribs, "value", context)), truth(this.value(attribs, "disabled", context))));
++                case "Form.Slider" -> {
++                    // OreUI defaults a missing range to 0..100 and a missing or zero step to 1.
++                    final double step = number(this.value(attribs, "step", context), 1);
++                    this.elements.add(new Slider(this.string(attribs, "title", context), this.string(attribs, "description", context),
++                            this.binding(attribs, "onChange", context), number(this.value(attribs, "value", context), 0),
++                            number(this.value(attribs, "minValue", context), 0), number(this.value(attribs, "maxValue", context), 100),
++                            step == 0 ? 1 : step, truth(this.value(attribs, "disabled", context))));
++                }
++                case "Form.Dropdown" -> {
++                    final List<Option> options = new ArrayList<>();
++                    if (this.value(attribs, "options", context) instanceof List<?> entries) {
++                        for (int index = 0; index < entries.size(); index++) {
++                            if (entries.get(index) instanceof Map<?, ?> option) {
++                                options.add(new Option(this.text.apply(option.get("label") instanceof String label ? label : ""),
++                                        number(option.get("value"), index)));
++                            }
++                        }
++                    }
++                    this.elements.add(new Dropdown(this.string(attribs, "label", context), this.string(attribs, "description", context),
++                            this.binding(attribs, "onChange", context), number(this.value(attribs, "value", context), 0),
++                            List.copyOf(options), truth(this.value(attribs, "disabled", context))));
++                }
++                case "Form.TextField" -> this.elements.add(new TextField(this.string(attribs, "label", context),
++                        this.string(attribs, "description", context), this.binding(attribs, "onChange", context),
++                        this.string(attribs, "value", context), truth(this.value(attribs, "disabled", context))));
++                default -> {
++                    if (CONTAINERS.contains(component)) {
++                        this.children(children, context, depth);
++                    }
++                }
++            }
++        }
++
++        private void children(final JsonArray children, final String context, final int depth) {
++            if (context == null) {
++                return;
++            }
++            for (final JsonElement child : children) {
++                this.node(child, context, depth + 1);
++            }
++        }
++
++        private String path(final JsonElement data, final String context) {
++            if (data == null || !data.isJsonObject()) {
++                return null;
++            }
++            final JsonObject object = data.getAsJsonObject();
++            if (object.has("$path")) {
++                final String path = object.get("$path").getAsString();
++                return this.instanceId == null ? path : path.replace("{instanceId}", Long.toString(this.instanceId));
++            }
++            if (object.has("$relativePath") && context != null) {
++                return context + object.get("$relativePath").getAsString().substring(1);
++            }
++            return null;
++        }
++
++        private Object value(final JsonObject attribs, final String name, final String context) {
++            return this.evaluate(attribs.get(name), context);
++        }
++
++        private Object evaluate(final JsonElement value, final String context) {
++            if (value == null || value.isJsonNull()) {
++                return null;
++            }
++            if (value.isJsonPrimitive()) {
++                final JsonPrimitive primitive = value.getAsJsonPrimitive();
++                return primitive.isBoolean() ? primitive.getAsBoolean()
++                        : primitive.isNumber() ? primitive.getAsDouble() : primitive.getAsString();
++            }
++            if (value.isJsonObject() && value.getAsJsonObject().has("$not")) {
++                return !truth(this.evaluate(value.getAsJsonObject().get("$not"), context));
++            }
++            final Reference reference = reference(this.path(value, context));
++            if (reference == null || !reference.operation().startsWith("get")) {
++                return null;
++            }
++            return this.values.get(reference.dataStore(), reference.property(), reference.path());
++        }
++
++        private String string(final JsonObject attribs, final String name, final String context) {
++            return this.value(attribs, name, context) instanceof String value ? this.text.apply(value) : "";
++        }
++
++        private Reference reference(final JsonObject attribs, final String name, final String context) {
++            final Reference reference = reference(this.path(attribs.get(name), context));
++            return reference == null || reference.operation().startsWith("get") ? null : reference;
++        }
++
++        private Binding binding(final JsonObject attribs, final String name, final String context) {
++            final Reference reference = this.reference(attribs, name, context);
++            return reference == null ? null : new Binding(reference.dataStore(), reference.property(), reference.path());
++        }
++
++        private static Reference reference(final String path) {
++            if (path == null || !path.startsWith("$.")) {
++                return null;
++            }
++            final String[] parts = path.substring(2).split("\\.", -1);
++            if (parts.length < 2) {
++                return null;
++            }
++            int end = parts.length;
++            String operation = "";
++            if (end > 2 && OPERATIONS.contains(parts[end - 1])) {
++                operation = parts[--end];
++            }
++            return new Reference(parts[0], parts[1], String.join(".", List.of(parts).subList(2, end)), operation);
++        }
++
++        private static boolean truth(final Object value) {
++            return value instanceof Boolean bool ? bool : value instanceof Number number && number.doubleValue() != 0;
++        }
++
++        private static double number(final Object value, final double fallback) {
++            return value instanceof Number number ? number.doubleValue() : fallback;
++        }
++
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index b2916a7ee7fb4d5dd29506315d384e38287f3acd..f9abcd6299af22d5156c21c05b7a7d631c626e33 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -119,6 +119,7 @@ public class BedrockProtocol
+         CameraPackets.register(this);
+         InventoryPackets.register(this);
+         NpcDialoguePackets.register(this);
++        DataDrivenUiPackets.register(this);
+         WorldEffectPackets.register(this);
+         UnhandledPackets.register(this);
+ 
+@@ -193,6 +194,7 @@ public class BedrockProtocol
+         user.put(new ScoreboardTracker());
+         user.put(new InventoryTracker(user));
+         user.put(new NpcDialogueStorage());
++        user.put(new DataDrivenUiStorage());
+         user.put(new BreakingTracker(user));
+ 
+         user.put(new InventoryTransactionRewriter(user));
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
+index 76ca08857d9153f406fe67fc531921f008bb9d37..10ce1814737c73500eeb76eb591f8b9ef36662f5 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
+@@ -196,13 +196,13 @@ public enum ClientboundBedrockPackets implements ClientboundPacketType {
+     PLAY_AUDIO_CONTENT(MinecraftPacketIds.ClientboundPlayAudioContent.getValue()),
+     UPDATE_SOUND_DATA(MinecraftPacketIds.ClientboundUpdateSoundDataPacket.getValue()),
+     CAMERA_AIM_ASSIST_ACTOR_PRIORITY(MinecraftPacketIds.CameraAimAssistActorPriority.getValue()),
+-    CONTROL_SCHEME_SET(MinecraftPacketIds.ClientboundControlSchemeSetPacket.getValue());
++    CONTROL_SCHEME_SET(MinecraftPacketIds.ClientboundControlSchemeSetPacket.getValue()),
++    DATA_STORE(MinecraftPacketIds.ClientboundDataStorePacket.getValue()),
++    DATA_DRIVEN_UI_SHOW_SCREEN(MinecraftPacketIds.ClientboundDataDrivenUIShowScreenPacket.getValue()),
++    DATA_DRIVEN_UI_CLOSE_SCREEN(MinecraftPacketIds.ClientboundDataDrivenUICloseScreenPacket.getValue()),
++    DATA_DRIVEN_UI_RELOAD(MinecraftPacketIds.ClientboundDataDrivenUIReloadPacket.getValue());
+     // PRIMITIVE_SHAPES(MinecraftPacketIds.PrimitiveShapesPacket.getValue()),
+-    // DATA_STORE(MinecraftPacketIds.ClientboundDataStore.getValue()),
+     // GRAPHICS_OVERRIDE_PARAMETER(MinecraftPacketIds.GraphicsParameterOverridePacket.getValue()),
+-    // DATA_DRIVEN_UI_SHOW_SCREEN(MinecraftPacketIds.ClientboundDataDrivenUIShowScreen.getValue()),
+-    // DATA_DRIVEN_UI_CLOSE_SCREEN(MinecraftPacketIds.ClientboundDataDrivenUICloseScreen.getValue()),
+-    // DATA_DRIVEN_UI_RELOAD(MinecraftPacketIds.ClientboundDataDrivenUIReload.getValue()),
+     // TEXTURE_SHIFT(MinecraftPacketIds.ClientboundTextureShiftPacket.getValue()),
+     // CAMERA_SPLINE(MinecraftPacketIds.CameraSpline.getValue()),
+     // ATTRIBUTE_LAYER_SYNC(MinecraftPacketIds.ClientboundAttributeLayerSyncPacket.getValue()),
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
+index 543823ae8914cd9944212eed8c6dfe58d5701d04..b403824ba8d5f57935ec06c44ab58c360b61ea7d 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
+@@ -101,13 +101,13 @@ public enum ServerboundBedrockPackets implements ServerboundPacketType {
+     CLIENT_CAMERA_AIM_ASSIST(MinecraftPacketIds.ClientCameraAimAssist.getValue()),
+     MOVEMENT_PREDICTION_SYNC(MinecraftPacketIds.ClientMovementPredictionSyncPacket.getValue()),
+     UPDATE_CLIENT_OPTIONS(MinecraftPacketIds.UpdateClientOptions.getValue()),
+-    PLAYER_LOCATION(MinecraftPacketIds.PlayerLocation.getValue());
++    PLAYER_LOCATION(MinecraftPacketIds.PlayerLocation.getValue()),
++    DATA_STORE(MinecraftPacketIds.ServerboundDataStorePacket.getValue()),
++    DATA_DRIVEN_SCREEN_CLOSED(MinecraftPacketIds.ServerboundDataDrivenScreenClosedPacket.getValue());
+     //STONECUTTER_SET_RECIPE(MinecraftPacketIds.ServerboundStonecutterSetRecipePacket.getValue());
+     //PACK_SETTING_CHANGE(MinecraftPacketIds.ServerboundPackSettingChange.getValue()),
+-    //DATA_STORE(MinecraftPacketIds.ServerboundDataStore.getValue()),
+     //RESOURCE_PACKS_READY_FOR_VALIDATION(MinecraftPacketIds.ResourcePacksReadyForValidation.getValue()),
+-    //PARTY_CHANGED(MinecraftPacketIds.PartyChanged.getValue()),
+-    //DATA_DRIVEN_SCREEN_CLOSED(MinecraftPacketIds.ServerboundDataDrivenScreenClosed.getValue());
++    //PARTY_CHANGED(MinecraftPacketIds.PartyChanged.getValue());
+ 
+     private static final ServerboundBedrockPackets[] REGISTRY = new ServerboundBedrockPackets[512];
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/DataStoreAction.java b/src/main/java/net/raphimc/viabedrock/protocol/model/DataStoreAction.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2512f2e00ba0e8b4e181da24dfd3887aac9c179f
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/model/DataStoreAction.java
+@@ -0,0 +1,37 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.model;
++
++/**
++ * One entry of a data-driven UI data store packet. Property values are {@code null}, {@link Boolean}, {@link Long},
++ * {@link Double}, {@link String}, {@link java.util.List} or {@link java.util.Map} with string keys. Path updates carry
++ * only a double, boolean or string.
++ */
++public sealed interface DataStoreAction permits DataStoreAction.Update, DataStoreAction.Change, DataStoreAction.Removal {
++
++    String dataStore();
++
++    /** Sets one value inside a property. Both counts are unsigned 32-bit integers. */
++    record Update(String dataStore, String property, String path, Object value, long propertyUpdateCount,
++                  long pathUpdateCount) implements DataStoreAction {
++
++        public Update {
++            if (!(value instanceof Double || value instanceof Boolean || value instanceof String)) {
++                throw new IllegalArgumentException("Data store path values are doubles, booleans or strings");
++            }
++        }
++
++    }
++
++    /** Replaces a whole property. */
++    record Change(String dataStore, String property, long updateCount, Object value) implements DataStoreAction {
++    }
++
++    /** Removes a whole data store. */
++    record Removal(String dataStore) implements DataStoreAction {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPackets.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dfe6e5397b9324e570a318b4b51272db643abbc9
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPackets.java
+@@ -0,0 +1,332 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.NumberTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.Holder;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.libs.mcstructs.converter.impl.v1_21_5.NbtConverter_v1_21_5;
++import com.viaversion.viaversion.libs.mcstructs.core.Identifier;
++import com.viaversion.viaversion.libs.mcstructs.dialog.ActionButton;
++import com.viaversion.viaversion.libs.mcstructs.dialog.AfterAction;
++import com.viaversion.viaversion.libs.mcstructs.dialog.Dialog;
++import com.viaversion.viaversion.libs.mcstructs.dialog.Input;
++import com.viaversion.viaversion.libs.mcstructs.dialog.action.CustomAllAction;
++import com.viaversion.viaversion.libs.mcstructs.dialog.impl.MultiActionDialog;
++import com.viaversion.viaversion.libs.mcstructs.dialog.impl.NoticeDialog;
++import com.viaversion.viaversion.libs.mcstructs.dialog.input.BooleanInput;
++import com.viaversion.viaversion.libs.mcstructs.dialog.input.NumberRangeInput;
++import com.viaversion.viaversion.libs.mcstructs.dialog.input.SingleOptionInput;
++import com.viaversion.viaversion.libs.mcstructs.dialog.input.TextInput;
++import com.viaversion.viaversion.libs.mcstructs.dialog.serializer.DialogSerializer;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
++import java.util.ArrayList;
++import java.util.Locale;
++import net.raphimc.viabedrock.api.resourcepack.ui.DataDrivenScreenUi;
++import net.raphimc.viabedrock.api.util.TextUtil;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.DataDrivenScreenClosedReason;
++import net.raphimc.viabedrock.protocol.model.DataStoreAction;
++import net.raphimc.viabedrock.protocol.storage.DataDrivenUiStorage;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++/**
++ * Data-driven UI (DDUI) screens and their data stores. A server shows a screen by identifier, and the client resolves
++ * that identifier to a {@code ddui/root} definition from its packs. The definition binds controls to data store paths.
++ * The Java presentation reuses the dialog path of server forms; the screen stays open after an action button.
++ */
++public final class DataDrivenUiPackets {
++
++    public static final String RESPONSE_PREFIX = "viabedrock:ddui/";
++
++    private DataDrivenUiPackets() {
++    }
++
++    public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.DATA_STORE, null, DataDrivenUiPackets::handleDataStore);
++        protocol.registerClientbound(ClientboundBedrockPackets.DATA_DRIVEN_UI_SHOW_SCREEN, null, DataDrivenUiPackets::handleShowScreen);
++        protocol.registerClientbound(ClientboundBedrockPackets.DATA_DRIVEN_UI_CLOSE_SCREEN, null, DataDrivenUiPackets::handleCloseScreen);
++        protocol.registerClientbound(ClientboundBedrockPackets.DATA_DRIVEN_UI_RELOAD, null, wrapper -> {
++            wrapper.cancel();
++            wrapper.user().get(ResourcePackStorage.class).reloadDataDrivenScreenUi();
++            present(wrapper.user(), true);
++        });
++    }
++
++    static void handleDataStore(final PacketWrapper wrapper) {
++        wrapper.cancel();
++        final DataDrivenUiStorage storage = wrapper.user().get(DataDrivenUiStorage.class);
++        for (final DataStoreAction action : wrapper.read(BedrockTypes.DATA_STORE_ACTION_ARRAY)) {
++            storage.apply(action);
++        }
++        present(wrapper.user(), false);
++    }
++
++    static void handleShowScreen(final PacketWrapper wrapper) {
++        wrapper.cancel();
++        final String screenId = wrapper.read(BedrockTypes.STRING);
++        final long formId = wrapper.read(BedrockTypes.UNSIGNED_INT_LE);
++        final Long instanceId = wrapper.read(Types.BOOLEAN) ? wrapper.read(BedrockTypes.UNSIGNED_INT_LE) : null;
++        final UserConnection user = wrapper.user();
++        final InventoryTracker inventory = user.get(InventoryTracker.class);
++        // A native client refuses a second screen while one is open and reports the new form as busy.
++        if (inventory.isNonInventoryScreenOpen()) {
++            sendClosed(user, formId, DataDrivenScreenClosedReason.UserBusy);
++            return;
++        }
++        if (!user.get(ResourcePackStorage.class).getDataDrivenScreenUi().defines(screenId)) {
++            sendClosed(user, formId, DataDrivenScreenClosedReason.InvalidForm);
++            return;
++        }
++        inventory.closeContainerForForm();
++        user.get(DataDrivenUiStorage.class).open(screenId, formId, instanceId);
++        present(user, true);
++    }
++
++    static void handleCloseScreen(final PacketWrapper wrapper) {
++        wrapper.cancel();
++        final Long formId = wrapper.read(Types.BOOLEAN) ? wrapper.read(BedrockTypes.UNSIGNED_INT_LE) : null;
++        final DataDrivenUiStorage storage = wrapper.user().get(DataDrivenUiStorage.class);
++        final DataDrivenUiStorage.Screen screen = storage.screen();
++        if (screen == null || formId != null && formId != screen.formId()) {
++            return;
++        }
++        close(wrapper.user(), formId == null ? DataDrivenScreenClosedReason.ProgrammaticCloseAll
++                : DataDrivenScreenClosedReason.ProgrammaticClose);
++    }
++
++    /** Handles a Java dialog action for the open screen. Returns false for other dialogs. */
++    public static boolean handleResponse(final PacketWrapper wrapper, final String id, final CompoundTag payload) {
++        if (!id.startsWith(RESPONSE_PREFIX)) {
++            return false;
++        }
++        wrapper.cancel();
++        final UserConnection user = wrapper.user();
++        final DataDrivenUiStorage storage = user.get(DataDrivenUiStorage.class);
++        final DataDrivenUiStorage.Screen screen = storage.screen();
++        if (payload == null || screen == null || screen.presented() == null || !id.equals(screen.responseIdentifier())) {
++            return true;
++        }
++        final var elements = screen.presented().elements();
++        for (int index = 0; index < elements.size(); index++) {
++            final String key = "e" + index;
++            if (!payload.contains(key)) {
++                continue;
++            }
++            switch (elements.get(index)) {
++                case DataDrivenScreenUi.Toggle toggle when toggle.binding() != null -> {
++                    final boolean value = payload.getBoolean(key);
++                    if (value != toggle.value()) {
++                        set(user, toggle.binding(), value);
++                    }
++                }
++                case DataDrivenScreenUi.Slider slider when slider.binding() != null
++                        && payload.get(key) instanceof NumberTag number -> {
++                    final double value = number.asDouble();
++                    if (value != slider.value()) {
++                        set(user, slider.binding(), value);
++                    }
++                }
++                case DataDrivenScreenUi.Dropdown dropdown when dropdown.binding() != null -> {
++                    final int option = parseIndex(payload.getString(key, ""));
++                    if (option >= 0 && option < dropdown.options().size()
++                            && dropdown.options().get(option).value() != dropdown.value()) {
++                        set(user, dropdown.binding(), dropdown.options().get(option).value());
++                    }
++                }
++                case DataDrivenScreenUi.TextField field when field.binding() != null -> {
++                    final String value = payload.getString(key, field.value());
++                    if (!value.equals(field.value())) {
++                        set(user, field.binding(), value);
++                    }
++                }
++                default -> {
++                }
++            }
++        }
++        if (payload.getBoolean("exit", false)) {
++            close(user, DataDrivenScreenClosedReason.ClientCanceled);
++            return true;
++        }
++        final int pressed = payload.getInt("element", -1);
++        if (pressed >= 0 && pressed < elements.size() && elements.get(pressed) instanceof DataDrivenScreenUi.Button button
++                && button.action() != null && !button.disabled()) {
++            // Native dataStoreButtonPress adds 1.0 to the action's number. A close action then sends its pending
++            // updates and closes the screen.
++            final Object current = storage.get(button.action().dataStore(), button.action().property(), button.action().path());
++            set(user, button.action(), (current instanceof Number number ? number.doubleValue() : 0D) + 1D);
++            if (button.closes()) {
++                close(user, DataDrivenScreenClosedReason.ClientCanceled);
++                return true;
++            }
++        }
++        present(user, true);
++        return true;
++    }
++
++    private static int parseIndex(final String value) {
++        try {
++            return Integer.parseInt(value);
++        } catch (final NumberFormatException invalid) {
++            return -1;
++        }
++    }
++
++    private static void set(final UserConnection user, final DataDrivenScreenUi.Binding binding, final Object value) {
++        final DataStoreAction.Update update = user.get(DataDrivenUiStorage.class)
++                .set(binding.dataStore(), binding.property(), binding.path(), value);
++        if (update != null) {
++            final PacketWrapper packet = PacketWrapper.create(ServerboundBedrockPackets.DATA_STORE, user);
++            packet.write(BedrockTypes.DATA_STORE_UPDATE, update);
++            packet.sendToServer(BedrockProtocol.class);
++        }
++    }
++
++    private static void close(final UserConnection user, final DataDrivenScreenClosedReason reason) {
++        final DataDrivenUiStorage.Screen screen = user.get(DataDrivenUiStorage.class).close();
++        if (screen == null) {
++            return;
++        }
++        PacketWrapper.create(ClientboundPackets26_3.CLEAR_DIALOG, user).send(BedrockProtocol.class);
++        sendClosed(user, screen.formId(), reason);
++    }
++
++    /** Cereal writes this enum by its lower-case name, not its numeric value. */
++    static void sendClosed(final UserConnection user, final long formId, final DataDrivenScreenClosedReason reason) {
++        final PacketWrapper packet = PacketWrapper.create(ServerboundBedrockPackets.DATA_DRIVEN_SCREEN_CLOSED, user);
++        packet.write(BedrockTypes.UNSIGNED_INT_LE, formId);
++        packet.write(BedrockTypes.STRING, reason.name().toLowerCase(Locale.ROOT));
++        packet.sendToServer(BedrockProtocol.class);
++    }
++
++    /** Shows the open screen again. Without force, only a changed presentation replaces the dialog. */
++    static void present(final UserConnection user, final boolean force) {
++        final DataDrivenUiStorage storage = user.get(DataDrivenUiStorage.class);
++        final DataDrivenUiStorage.Screen screen = storage.screen();
++        if (screen == null || !force && screen.presented() == null) {
++            return;
++        }
++        final ResourcePackStorage resources = user.get(ResourcePackStorage.class);
++        final DataDrivenScreenUi.Form form = resources.getDataDrivenScreenUi().resolve(screen.screenId(), screen.dataInstanceId(),
++                storage::get, text -> text.startsWith("{") && text.contains("\"rawtext\"")
++                        ? TextUtil.resolveRawText(text, resources.getTexts()::translate) : text);
++        if (form == null) {
++            close(user, DataDrivenScreenClosedReason.InvalidForm);
++            return;
++        }
++        if (!force && form.equals(screen.presented())) {
++            return;
++        }
++        screen.present(form);
++        final Dialog dialog = dialog(user, screen.responseIdentifier(), form, resources.getTexts().get("gui.close"));
++        final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_3.SHOW_DIALOG, user);
++        packet.write(Types.TRUSTED_COMPOUND_TAG_HOLDER, Holder.of((CompoundTag) DialogSerializer.V1_21_6.getDirectCodec()
++                .serialize(NbtConverter_v1_21_5.INSTANCE, dialog).get()));
++        packet.send(BedrockProtocol.class);
++    }
++
++    static Dialog dialog(final UserConnection user, final String responseIdentifier,
++                                    final DataDrivenScreenUi.Form form, final String closeLabel) {
++        final Identifier response = Identifier.of(responseIdentifier);
++        final CompoundTag exit = new CompoundTag();
++        exit.putBoolean("exit", true);
++        final MultiActionDialog dialog = new MultiActionDialog(TextUtil.stringToTextComponent(form.title()), true, false,
++                AfterAction.WAIT_FOR_RESPONSE, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(),
++                new ActionButton(TextUtil.stringToTextComponent(closeLabel), InventoryPackets.DIALOG_BUTTON_WIDTH,
++                        new CustomAllAction(response, exit)), 1);
++        final var elements = form.elements();
++        for (int index = 0; index < elements.size(); index++) {
++            final String key = "e" + index;
++            switch (elements.get(index)) {
++                case DataDrivenScreenUi.Text text when !text.text().isEmpty() -> InventoryPackets.addTextToDialog(user, dialog, text.text());
++                case DataDrivenScreenUi.Button button -> {
++                    if (button.action() == null || button.disabled()) {
++                        continue;
++                    }
++                    final CompoundTag additions = new CompoundTag();
++                    additions.putInt("element", index);
++                    dialog.getActions().add(new ActionButton(InventoryPackets.buttonLabel(button.label()),
++                            button.tooltip().isEmpty() ? null : TextUtil.stringToTextComponent(button.tooltip()),
++                            InventoryPackets.DIALOG_BUTTON_WIDTH, new CustomAllAction(response, additions)));
++                }
++                case DataDrivenScreenUi.Toggle toggle -> {
++                    if (toggle.binding() == null || toggle.disabled()) {
++                        InventoryPackets.addTextToDialog(user, dialog, toggle.label());
++                    } else {
++                        final BooleanInput input = new BooleanInput(TextUtil.stringToTextComponent(toggle.label()));
++                        input.setInitial(toggle.value());
++                        dialog.getInputs().add(new Input(key, input));
++                    }
++                    description(user, dialog, toggle.description());
++                }
++                case DataDrivenScreenUi.Slider slider -> {
++                    if (slider.binding() == null || slider.disabled() || !(slider.max() > slider.min())) {
++                        InventoryPackets.addTextToDialog(user, dialog, slider.label());
++                    } else {
++                        final float value = (float) Math.clamp(slider.value(), slider.min(), slider.max());
++                        dialog.getInputs().add(new Input(key, new NumberRangeInput(TextUtil.stringToTextComponent(slider.label()),
++                                new NumberRangeInput.Range((float) slider.min(), (float) slider.max(), value, (float) slider.step()))));
++                    }
++                    description(user, dialog, slider.description());
++                }
++                case DataDrivenScreenUi.Dropdown dropdown -> {
++                    if (dropdown.binding() == null || dropdown.disabled() || dropdown.options().isEmpty()) {
++                        InventoryPackets.addTextToDialog(user, dialog, dropdown.label());
++                    } else {
++                        final SingleOptionInput input = new SingleOptionInput(new ArrayList<>(),
++                                TextUtil.stringToTextComponent(dropdown.label()));
++                        for (int option = 0; option < dropdown.options().size(); option++) {
++                            final DataDrivenScreenUi.Option entry = dropdown.options().get(option);
++                            input.getOptions().add(new SingleOptionInput.Entry(String.valueOf(option),
++                                    TextUtil.stringToTextComponent(entry.label()), entry.value() == dropdown.value()));
++                        }
++                        dialog.getInputs().add(new Input(key, input));
++                    }
++                    description(user, dialog, dropdown.description());
++                }
++                case DataDrivenScreenUi.TextField field -> {
++                    if (field.binding() == null || field.disabled()) {
++                        InventoryPackets.addTextToDialog(user, dialog, field.label());
++                    } else {
++                        final TextInput input = new TextInput(TextUtil.stringToTextComponent(field.label()));
++                        input.setMaxLength(Math.max(5000, field.value().length()));
++                        input.setInitial(field.value());
++                        dialog.getInputs().add(new Input(key, input));
++                    }
++                    description(user, dialog, field.description());
++                }
++                case DataDrivenScreenUi.Divider _ when !dialog.getInputs().isEmpty() -> {
++                    // Server forms draw a divider between inputs as an empty, unlabeled line.
++                    final TextInput line = new TextInput(TextUtil.stringToTextComponent(""));
++                    line.setLabelVisible(false);
++                    line.setMaxLength(Integer.MAX_VALUE);
++                    line.setMultiline(new TextInput.MultilineOptions(null, 1));
++                    dialog.getInputs().add(new Input("dummy", line));
++                }
++                default -> {
++                    // Empty text, a divider before any input and spacing have no Java dialog element.
++                }
++            }
++        }
++        // Java requires an action in a multi-action dialog. A form with only inputs submits them when it closes.
++        return dialog.getActions().isEmpty() ? new NoticeDialog(dialog.getTitle(), true, false, AfterAction.WAIT_FOR_RESPONSE,
++                dialog.getBody(), dialog.getInputs(), dialog.getExitAction()) : dialog;
++    }
++
++    private static void description(final UserConnection user, final MultiActionDialog dialog, final String description) {
++        if (!description.isEmpty()) {
++            InventoryPackets.addTextToDialog(user, dialog, description);
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
+index e434dca1e0375788da5e59a7418e203e63fa8f09..34a7dd4e12ddab4f9c49b1db4079ee6efb342577 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
+@@ -106,7 +106,7 @@ import java.util.logging.Level;
+ 
+ public final class InventoryPackets {
+ 
+-    private static final int DIALOG_BUTTON_WIDTH = 200;
++    static final int DIALOG_BUTTON_WIDTH = 200;
+     private static final int DIALOG_FAKE_BUTTON_WIDTH = 300;
+     private static final String DIALOG_FAKE_BUTTON_TEXT = "This is not actually a button, but has to be one because dialogs don't support adding text only elements. Clicking it has the same effect as closing the dialog.";
+ 
+@@ -506,6 +506,9 @@ public final class InventoryPackets {
+             if (NpcDialoguePackets.handleResponse(wrapper, id, payload)) {
+                 return;
+             }
++            if (DataDrivenUiPackets.handleResponse(wrapper, id, payload)) {
++                return;
++            }
+             final InventoryTracker inventoryTracker = wrapper.user().get(InventoryTracker.class);
+             if (inventoryTracker.getCurrentForm() == null) {
+                 wrapper.cancel();
+@@ -771,7 +774,7 @@ public final class InventoryPackets {
+      * Java dialog buttons draw one line, and a raw line break renders as a glyph. Bedrock form buttons show each line,
+      * so servers often put a subtitle such as a player count on a second line. Join the lines with a space instead.
+      */
+-    private static TextComponent buttonLabel(final String text) {
++    static TextComponent buttonLabel(final String text) {
+         return TextUtil.stringToTextComponent(text.replaceAll("[ \\t]*(?:\\R[ \\t]*)+", " "));
+     }
+ 
+@@ -1060,7 +1063,7 @@ public final class InventoryPackets {
+         }
+     }
+ 
+-    private static void addTextToDialog(final UserConnection userConnection, final Dialog dialog, final String text) {
++    static void addTextToDialog(final UserConnection userConnection, final Dialog dialog, final String text) {
+         if (dialog.getInputs().isEmpty()) {
+             // Java pads each body message like a paragraph, but Bedrock spaces a line break like wrapped text.
+             // One message keeps that spacing, and Java breaks its lines at each newline.
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee1f59a4cbc595289ee65d76cc4230e5a91f5fa5
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorage.java
+@@ -0,0 +1,200 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import net.raphimc.viabedrock.api.resourcepack.ui.DataDrivenScreenUi;
++import net.raphimc.viabedrock.protocol.model.DataStoreAction;
++
++/**
++ * The client's copy of the server data stores and the open data-driven screen. Native 1.26.60 clients keep one
++ * update count per property and one per changed path. A client edit increments its path count and reports both counts.
++ */
++public final class DataDrivenUiStorage implements StorableObject {
++
++    private final Map<String, Map<String, Property>> stores = new HashMap<>();
++    private Screen screen;
++    private long sequence;
++
++    public void apply(final DataStoreAction action) {
++        switch (action) {
++            case DataStoreAction.Removal removal -> this.stores.remove(removal.dataStore());
++            case DataStoreAction.Change change -> {
++                final Property property = new Property();
++                property.value = change.value();
++                property.updateCount = change.updateCount();
++                this.stores.computeIfAbsent(change.dataStore(), name -> new HashMap<>()).put(change.property(), property);
++            }
++            case DataStoreAction.Update update -> {
++                final Property property = this.property(update.dataStore(), update.property());
++                // Native clients log and ignore an update for a property they never received.
++                if (property != null && this.write(property, update.path(), update.value())) {
++                    property.pathCounts.put(update.path(), update.pathUpdateCount());
++                }
++            }
++        }
++    }
++
++    /** Returns the value at a dotted path such as {@code layout[3].value}, or null when it does not exist. */
++    public Object get(final String dataStore, final String property, final String path) {
++        final Property entry = this.property(dataStore, property);
++        if (entry == null) {
++            return null;
++        }
++        Object value = entry.value;
++        for (final Object segment : parsePath(path)) {
++            value = child(value, segment);
++            if (value == null) {
++                return null;
++            }
++        }
++        return value;
++    }
++
++    /** Applies a client edit and returns the update to send, or null when the property is unknown. */
++    public DataStoreAction.Update set(final String dataStore, final String property, final String path, final Object value) {
++        final Property entry = this.property(dataStore, property);
++        if (entry == null || !this.write(entry, path, value)) {
++            return null;
++        }
++        final long count = (entry.pathCounts.getOrDefault(path, 0L) + 1) & 0xFFFFFFFFL;
++        entry.pathCounts.put(path, count);
++        return new DataStoreAction.Update(dataStore, property, path, value, entry.updateCount, count);
++    }
++
++    public Screen open(final String screenId, final long formId, final Long dataInstanceId) {
++        return this.screen = new Screen(screenId, formId, dataInstanceId, "viabedrock:ddui/" + ++this.sequence);
++    }
++
++    public Screen screen() {
++        return this.screen;
++    }
++
++    public Screen close() {
++        final Screen closed = this.screen;
++        this.screen = null;
++        return closed;
++    }
++
++    private Property property(final String dataStore, final String property) {
++        final Map<String, Property> store = this.stores.get(dataStore);
++        return store == null ? null : store.get(property);
++    }
++
++    @SuppressWarnings("unchecked")
++    private boolean write(final Property property, final String path, final Object value) {
++        final List<Object> segments = parsePath(path);
++        if (segments.isEmpty()) {
++            property.value = value;
++            return true;
++        }
++        Object parent = property.value;
++        for (int index = 0; index < segments.size() - 1 && parent != null; index++) {
++            parent = child(parent, segments.get(index));
++        }
++        final Object leaf = segments.getLast();
++        if (parent instanceof Map<?, ?> map) {
++            ((Map<String, Object>) map).put(leaf.toString(), value);
++            return true;
++        }
++        if (parent instanceof List<?> list && leaf instanceof Integer position && position >= 0 && position < list.size()) {
++            ((List<Object>) list).set(position, value);
++            return true;
++        }
++        return false;
++    }
++
++    private static Object child(final Object value, final Object segment) {
++        if (value instanceof Map<?, ?> map) {
++            return map.get(segment.toString());
++        }
++        if (value instanceof List<?> list && segment instanceof Integer position && position >= 0 && position < list.size()) {
++            return list.get(position);
++        }
++        return null;
++    }
++
++    /** OreUI joins object keys with dots and appends list positions in brackets. */
++    static List<Object> parsePath(final String path) {
++        final List<Object> segments = new ArrayList<>();
++        if (path == null || path.isEmpty()) {
++            return segments;
++        }
++        for (final String part : path.split("\\.", -1)) {
++            int bracket = part.indexOf('[');
++            final String key = bracket < 0 ? part : part.substring(0, bracket);
++            if (!key.isEmpty()) {
++                segments.add(key.chars().allMatch(Character::isDigit) && key.length() < 10 ? (Object) Integer.parseInt(key) : key);
++            }
++            while (bracket >= 0) {
++                final int end = part.indexOf(']', bracket);
++                if (end < 0) {
++                    break;
++                }
++                try {
++                    segments.add(Integer.parseInt(part.substring(bracket + 1, end)));
++                } catch (final NumberFormatException invalid) {
++                    segments.add(part.substring(bracket + 1, end));
++                }
++                bracket = part.indexOf('[', end);
++            }
++        }
++        return segments;
++    }
++
++    /** The open screen and the presentation last shown for it. */
++    public static final class Screen {
++
++        private final String screenId;
++        private final long formId;
++        private final Long dataInstanceId;
++        private final String responseIdentifier;
++        private DataDrivenScreenUi.Form presented;
++
++        private Screen(final String screenId, final long formId, final Long dataInstanceId, final String responseIdentifier) {
++            this.screenId = screenId;
++            this.formId = formId;
++            this.dataInstanceId = dataInstanceId;
++            this.responseIdentifier = responseIdentifier;
++        }
++
++        public String screenId() {
++            return this.screenId;
++        }
++
++        public long formId() {
++            return this.formId;
++        }
++
++        public Long dataInstanceId() {
++            return this.dataInstanceId;
++        }
++
++        public String responseIdentifier() {
++            return this.responseIdentifier;
++        }
++
++        public DataDrivenScreenUi.Form presented() {
++            return this.presented;
++        }
++
++        public void present(final DataDrivenScreenUi.Form form) {
++            this.presented = form;
++        }
++
++    }
++
++    private static final class Property {
++        private Object value;
++        private long updateCount;
++        private final Map<String, Long> pathCounts = new HashMap<>();
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
+index 8d7869139563fed6dedd4605ce84819d7aa11cba..bfdd93188b16705ac77301b49175409387a51153 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
+@@ -194,7 +194,9 @@ public class InventoryTracker extends StoredObject {
+ 
+     public boolean isNonInventoryScreenOpen() {
+         final NpcDialogueStorage npcDialogue = this.user().get(NpcDialogueStorage.class);
+-        return this.currentForm != null || npcDialogue != null && npcDialogue.current() != null;
++        final DataDrivenUiStorage dataDrivenUi = this.user().get(DataDrivenUiStorage.class);
++        return this.currentForm != null || npcDialogue != null && npcDialogue.current() != null
++                || dataDrivenUi != null && dataDrivenUi.screen() != null;
+     }
+ 
+     public boolean isAnyScreenOpen() {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java
+index cd85bbd45a450b4620ec89b2d0e68e7e40fd66d8..38910790cfc46e13e7ba3d3059d0b5418185542a 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java
+@@ -20,6 +20,7 @@ package net.raphimc.viabedrock.protocol.storage;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import net.raphimc.viabedrock.api.resourcepack.ui.ContainerUi;
+ import net.raphimc.viabedrock.api.resourcepack.ui.CookingUi;
++import net.raphimc.viabedrock.api.resourcepack.ui.DataDrivenScreenUi;
+ import net.raphimc.viabedrock.api.resourcepack.ui.JsonUiProgram;
+ import net.raphimc.viabedrock.api.resourcepack.ui.NativeUiContext;
+ import net.raphimc.viabedrock.api.resourcepack.ui.ServerFormUi;
+@@ -56,6 +57,7 @@ public class ResourcePackStorage implements StorableObject {
+     private final ScoreboardUiDefinitions scoreboardUi;
+     private JsonUiProgram jsonUiProgram;
+     private ServerFormUi serverFormUi;
++    private DataDrivenScreenUi dataDrivenScreenUi;
+     private ContainerUi containerUi;
+     private CookingUi cookingUi;
+     private final BlockDefinitions blocks;
+@@ -274,6 +276,18 @@ public class ResourcePackStorage implements StorableObject {
+         return this.serverFormUi;
+     }
+ 
++    public synchronized DataDrivenScreenUi getDataDrivenScreenUi() {
++        if (this.dataDrivenScreenUi == null) {
++            this.dataDrivenScreenUi = DataDrivenScreenUi.of(this.getPackStackBottomToTop());
++        }
++        return this.dataDrivenScreenUi;
++    }
++
++    /** A data-driven UI reload reads the definitions again on the next screen. */
++    public synchronized void reloadDataDrivenScreenUi() {
++        this.dataDrivenScreenUi = null;
++    }
++
+     public ScoreboardUiDefinitions getScoreboardUi() {
+         return this.scoreboardUi;
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/types/BedrockTypes.java b/src/main/java/net/raphimc/viabedrock/protocol/types/BedrockTypes.java
+index d83e920a7f4a3e64738d605630811ee57717ee87..59a464867eb2a232d5ac6b058acfa1f9c52c8dc2 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/types/BedrockTypes.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/types/BedrockTypes.java
+@@ -80,6 +80,9 @@ public final class BedrockTypes {
+     public static final Type<Position2f> POSITION_2F = new Position2fType();
+     public static final Type<GameRule> GAME_RULE = new GameRuleType();
+     public static final Type<GameRule[]> GAME_RULE_ARRAY = new ArrayType<>(GAME_RULE, UNSIGNED_VAR_INT);
++    public static final Type<DataStoreAction> DATA_STORE_ACTION = new DataStoreActionType();
++    public static final Type<DataStoreAction[]> DATA_STORE_ACTION_ARRAY = new ArrayType<>(DATA_STORE_ACTION, UNSIGNED_VAR_INT);
++    public static final Type<DataStoreAction.Update> DATA_STORE_UPDATE = new DataStoreActionType.UpdateType();
+     public static final Type<Experiment> EXPERIMENT = new ExperimentType();
+     public static final Type<Experiment[]> EXPERIMENT_ARRAY = new ArrayType<>(EXPERIMENT, UNSIGNED_INT_LE);
+     public static final Type<EducationUriResource> EDUCATION_URI_RESOURCE = new EducationUriResourceType();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/types/model/DataStoreActionType.java b/src/main/java/net/raphimc/viabedrock/protocol/types/model/DataStoreActionType.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad9de0cc9ae8dfca8fd14014a39cd32a66fa2894
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/types/model/DataStoreActionType.java
+@@ -0,0 +1,204 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.types.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import io.netty.buffer.ByteBuf;
++import io.netty.handler.codec.DecoderException;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import net.raphimc.viabedrock.protocol.model.DataStoreAction;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++/**
++ * Protocol 2225 cereal layout. Each action starts with its unsigned VarInt variant index: 0 update, 1 change and
++ * 2 removal. An update writes name, property and path strings, a VarInt value variant (0 double, 1 boolean,
++ * 2 string), then the property and path update counts as little-endian uint32. A change writes name and property,
++ * its little-endian uint32 update count, then a dynamic value whose little-endian int32 tag selects null, boolean,
++ * int64, double, string, list or map.
++ */
++public final class DataStoreActionType extends Type<DataStoreAction> {
++
++    private static final int MAX_DEPTH = 32;
++    private static final int MAX_ENTRIES = 4096;
++
++    public DataStoreActionType() {
++        super(DataStoreAction.class);
++    }
++
++    @Override
++    public DataStoreAction read(final ByteBuf buffer) {
++        final int variant = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(buffer);
++        return switch (variant) {
++            case 0 -> readUpdate(buffer);
++            case 1 -> new DataStoreAction.Change(BedrockTypes.STRING.read(buffer), BedrockTypes.STRING.read(buffer),
++                    buffer.readUnsignedIntLE(), readDynamic(buffer, 0, new int[1]));
++            case 2 -> new DataStoreAction.Removal(BedrockTypes.STRING.read(buffer));
++            default -> throw new DecoderException("Unknown data store action " + variant);
++        };
++    }
++
++    @Override
++    public void write(final ByteBuf buffer, final DataStoreAction value) {
++        switch (value) {
++            case DataStoreAction.Update update -> {
++                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(buffer, 0);
++                writeUpdate(buffer, update);
++            }
++            case DataStoreAction.Change change -> {
++                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(buffer, 1);
++                BedrockTypes.STRING.write(buffer, change.dataStore());
++                BedrockTypes.STRING.write(buffer, change.property());
++                buffer.writeIntLE((int) change.updateCount());
++                writeDynamic(buffer, change.value(), 0);
++            }
++            case DataStoreAction.Removal removal -> {
++                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(buffer, 2);
++                BedrockTypes.STRING.write(buffer, removal.dataStore());
++            }
++        }
++    }
++
++    static DataStoreAction.Update readUpdate(final ByteBuf buffer) {
++        final String dataStore = BedrockTypes.STRING.read(buffer);
++        final String property = BedrockTypes.STRING.read(buffer);
++        final String path = BedrockTypes.STRING.read(buffer);
++        final int variant = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(buffer);
++        final Object value = switch (variant) {
++            case 0 -> buffer.readDoubleLE();
++            case 1 -> buffer.readBoolean();
++            case 2 -> BedrockTypes.STRING.read(buffer);
++            default -> throw new DecoderException("Unknown data store value " + variant);
++        };
++        return new DataStoreAction.Update(dataStore, property, path, value, buffer.readUnsignedIntLE(),
++                buffer.readUnsignedIntLE());
++    }
++
++    static void writeUpdate(final ByteBuf buffer, final DataStoreAction.Update update) {
++        BedrockTypes.STRING.write(buffer, update.dataStore());
++        BedrockTypes.STRING.write(buffer, update.property());
++        BedrockTypes.STRING.write(buffer, update.path());
++        switch (update.value()) {
++            case Double number -> {
++                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(buffer, 0);
++                buffer.writeDoubleLE(number);
++            }
++            case Boolean bool -> {
++                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(buffer, 1);
++                buffer.writeBoolean(bool);
++            }
++            case String text -> {
++                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(buffer, 2);
++                BedrockTypes.STRING.write(buffer, text);
++            }
++            default -> throw new IllegalStateException("Unsupported data store value");
++        }
++        buffer.writeIntLE((int) update.propertyUpdateCount());
++        buffer.writeIntLE((int) update.pathUpdateCount());
++    }
++
++    private static Object readDynamic(final ByteBuf buffer, final int depth, final int[] entries) {
++        if (depth > MAX_DEPTH || ++entries[0] > MAX_ENTRIES) {
++            throw new DecoderException("Data store value is too large");
++        }
++        final int type = buffer.readIntLE();
++        return switch (type) {
++            case 0 -> null;
++            case 1 -> buffer.readBoolean();
++            case 2 -> buffer.readLongLE();
++            case 3 -> buffer.readDoubleLE();
++            case 4 -> BedrockTypes.STRING.read(buffer);
++            case 5 -> {
++                final int size = count(buffer);
++                final List<Object> list = new ArrayList<>(Math.min(size, 64));
++                for (int index = 0; index < size; index++) {
++                    list.add(readDynamic(buffer, depth + 1, entries));
++                }
++                yield list;
++            }
++            case 6 -> {
++                final int size = count(buffer);
++                final Map<String, Object> map = new LinkedHashMap<>();
++                for (int index = 0; index < size; index++) {
++                    map.put(BedrockTypes.STRING.read(buffer), readDynamic(buffer, depth + 1, entries));
++                }
++                yield map;
++            }
++            default -> throw new DecoderException("Unknown data store value type " + type);
++        };
++    }
++
++    private static int count(final ByteBuf buffer) {
++        final int size = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(buffer);
++        if (size < 0 || size > MAX_ENTRIES) {
++            throw new DecoderException("Data store collection is too large");
++        }
++        return size;
++    }
++
++    private static void writeDynamic(final ByteBuf buffer, final Object value, final int depth) {
++        if (depth > MAX_DEPTH) {
++            throw new IllegalArgumentException("Data store value is too deep");
++        }
++        switch (value) {
++            case null -> buffer.writeIntLE(0);
++            case Boolean bool -> {
++                buffer.writeIntLE(1);
++                buffer.writeBoolean(bool);
++            }
++            case Long number -> {
++                buffer.writeIntLE(2);
++                buffer.writeLongLE(number);
++            }
++            case Double number -> {
++                buffer.writeIntLE(3);
++                buffer.writeDoubleLE(number);
++            }
++            case String text -> {
++                buffer.writeIntLE(4);
++                BedrockTypes.STRING.write(buffer, text);
++            }
++            case List<?> list -> {
++                buffer.writeIntLE(5);
++                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(buffer, list.size());
++                for (final Object entry : list) {
++                    writeDynamic(buffer, entry, depth + 1);
++                }
++            }
++            case Map<?, ?> map -> {
++                buffer.writeIntLE(6);
++                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(buffer, map.size());
++                for (final var entry : map.entrySet()) {
++                    BedrockTypes.STRING.write(buffer, (String) entry.getKey());
++                    writeDynamic(buffer, entry.getValue(), depth + 1);
++                }
++            }
++            default -> throw new IllegalArgumentException("Unsupported data store value " + value.getClass());
++        }
++    }
++
++    /** The serverbound packet carries one update without the action variant index. */
++    public static final class UpdateType extends Type<DataStoreAction.Update> {
++
++        public UpdateType() {
++            super(DataStoreAction.Update.class);
++        }
++
++        @Override
++        public DataStoreAction.Update read(final ByteBuf buffer) {
++            return readUpdate(buffer);
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final DataStoreAction.Update value) {
++            writeUpdate(buffer, value);
++        }
++
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUiTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUiTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f0e3c87a00c832f908ab867e8d1f7b5d6f8ef2b
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUiTest.java
+@@ -0,0 +1,67 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.ui;
++
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.Map;
++import java.util.function.UnaryOperator;
++import net.raphimc.viabedrock.protocol.model.DataStoreAction;
++import net.raphimc.viabedrock.protocol.storage.DataDrivenUiStorage;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class DataDrivenScreenUiTest {
++
++    @Test
++    void resolvesTheNativeCustomFormThroughItsInstanceProperty() {
++        final DataDrivenUiStorage values = new DataDrivenUiStorage();
++        values.apply(new DataStoreAction.Change("minecraft", "custom_form_data_7", 1, Map.of(
++                "title", "Settings",
++                "closeButton", Map.of("visible", false, "onClick", 0D),
++                "layout", List.of(
++                        Map.of("visible", true, "slider_visible", true, "label", "Volume", "value", 3D,
++                                "minValue", 0D, "maxValue", 10D, "step", 1D),
++                        Map.of("visible", false, "button_visible", true, "label", "Hidden"),
++                        Map.of("visible", true, "button_visible", true, "label", "Apply", "onClick", 0D),
++                        Map.of("visible", true, "row_visible", true, "layout", List.of(
++                                Map.of("visible", true, "label", "Left", "onClick", 0D)))))));
++        final var form = DataDrivenScreenUi.of(List.of())
++                .resolve("minecraft:custom_form", 7L, values::get, UnaryOperator.identity());
++
++        assertEquals("Settings", form.title());
++        assertEquals(new DataDrivenScreenUi.Binding("minecraft", "custom_form_data_7", "closeButton.onClick"), form.close());
++        final var controls = form.elements().stream()
++                .filter(element -> !(element instanceof DataDrivenScreenUi.Spacing)).toList();
++        assertEquals(List.of(
++                new DataDrivenScreenUi.Slider("Volume", "", new DataDrivenScreenUi.Binding("minecraft", "custom_form_data_7",
++                        "layout[0].value"), 3, 0, 10, 1, false),
++                new DataDrivenScreenUi.Button("Apply", "", new DataDrivenScreenUi.Binding("minecraft", "custom_form_data_7",
++                        "layout[2].onClick"), false, false),
++                new DataDrivenScreenUi.Button("Left", "", new DataDrivenScreenUi.Binding("minecraft", "custom_form_data_7",
++                        "layout[3].layout[0].onClick"), false, false)), controls);
++    }
++
++    @Test
++    void aPackDefinitionReplacesTheBuiltinScreenAndUnknownScreensResolveToNothing() {
++        final String definition = """
++                {"format_version":"1.21.130","minecraft:ui-root":{"description":{"identifier":"minecraft:message_box"},
++                "layout":{"markup":[{"component":"Context","attribs":{"data":{"$path":"$.minecraft.box_{instanceId}"}},
++                "children":[{"component":"Form.Button","attribs":{"label":{"$relativePath":"$.ok.getString"},
++                "onClick":{"$relativePath":"$.ok_click.closeAction"}}}]}]}}}""";
++        final var ui = new DataDrivenScreenUi(List.of(JsonUiProgram.builtinFiles(),
++                Map.of("ddui/root/box.json", definition.getBytes(StandardCharsets.UTF_8))));
++        final DataDrivenUiStorage values = new DataDrivenUiStorage();
++        values.apply(new DataStoreAction.Change("minecraft", "box_3", 1, Map.of("ok", "OK")));
++
++        assertEquals(List.of(new DataDrivenScreenUi.Button("OK", "", new DataDrivenScreenUi.Binding("minecraft", "box_3", "ok_click"),
++                true, false)), ui.resolve("minecraft:message_box", 3L, values::get, UnaryOperator.identity()).elements());
++        assertTrue(ui.defines("minecraft:custom_form"));
++        assertNull(ui.resolve("example:missing", 3L, values::get, UnaryOperator.identity()));
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPacketsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb7cb40f82743d3ef5b462265e74eee4f8420dd5
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPacketsTest.java
+@@ -0,0 +1,216 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.PacketType;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
++import io.netty.buffer.Unpooled;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HexFormat;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import net.raphimc.viabedrock.api.resourcepack.ui.DataDrivenScreenUi;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.model.DataStoreAction;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.DataDrivenUiStorage;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.*;
++
++class DataDrivenUiPacketsTest {
++
++    @Test
++    void refusesSecondAndUndefinedScreensWithTheNativeReasons() {
++        final Fixture fixture = new Fixture();
++        fixture.show("minecraft:custom_form", 4, 7L);
++        assertEquals(List.of("SHOW_DIALOG"), fixture.clientbound);
++        fixture.show("minecraft:custom_form", 5, 8L);
++        fixture.show("example:missing", 5, null);
++        fixture.storage.close();
++        fixture.show("example:missing", 5, null);
++        // A little-endian form id, then the cereal enum name as a string.
++        assertEquals(List.of("343:05000000" + name("userbusy"), "343:05000000" + name("userbusy"),
++                "343:05000000" + name("invalidform")), fixture.serverbound);
++    }
++
++    @Test
++    void anActionReportsChangedInputsThenIncrementsItsButtonAndKeepsTheScreenOpen() {
++        final Fixture fixture = new Fixture();
++        fixture.show("minecraft:custom_form", 4, 7L);
++        final var elements = fixture.storage.screen().presented().elements();
++        final int slider = index(elements, DataDrivenScreenUi.Slider.class);
++        final int button = index(elements, DataDrivenScreenUi.Button.class);
++        final CompoundTag payload = new CompoundTag();
++        payload.putFloat("e" + slider, 6F);
++        payload.putInt("element", button);
++        fixture.respond(payload);
++
++        assertEquals(List.of(
++                "332:" + update("layout[0].value", "00" + HexFormat.of().formatHex(doubleLe(6)), 1),
++                "332:" + update("layout[1].onClick", "00" + HexFormat.of().formatHex(doubleLe(1)), 1)), fixture.serverbound);
++        assertEquals(List.of("SHOW_DIALOG", "SHOW_DIALOG"), fixture.clientbound);
++        assertNotNull(fixture.storage.screen());
++    }
++
++    @Test
++    void userCloseReportsClientCancelAndServerCloseReportsProgrammaticClose() {
++        final Fixture fixture = new Fixture();
++        fixture.show("minecraft:custom_form", 4, 7L);
++        final CompoundTag exit = new CompoundTag();
++        exit.putBoolean("exit", true);
++        fixture.respond(exit);
++        assertNull(fixture.storage.screen());
++        fixture.show("minecraft:custom_form", 6, 7L);
++        fixture.closeScreen(9L);
++        assertNotNull(fixture.storage.screen());
++        fixture.closeScreen(null);
++        assertNull(fixture.storage.screen());
++
++        assertEquals(List.of("343:04000000" + name("clientcanceled"), "343:06000000" + name("programmaticcloseall")),
++                fixture.serverbound);
++        assertEquals(List.of("SHOW_DIALOG", "CLEAR_DIALOG", "SHOW_DIALOG", "CLEAR_DIALOG"), fixture.clientbound);
++    }
++
++    private static int index(final List<DataDrivenScreenUi.Element> elements, final Class<?> type) {
++        for (int index = 0; index < elements.size(); index++) {
++            if (type.isInstance(elements.get(index))) {
++                return index;
++            }
++        }
++        throw new AssertionError(type.getSimpleName());
++    }
++
++    private static String update(final String path, final String value, final int pathCount) {
++        return name("minecraft") + name("custom_form_data_7") + name(path) + value + "01000000"
++                + HexFormat.of().formatHex(new byte[]{(byte) pathCount, 0, 0, 0});
++    }
++
++    private static String name(final String value) {
++        return String.format("%02x", value.length()) + HexFormat.of().formatHex(value.getBytes());
++    }
++
++    private static byte[] doubleLe(final double value) {
++        final var buffer = Unpooled.buffer(8);
++        try {
++            buffer.writeDoubleLE(value);
++            final byte[] bytes = new byte[8];
++            buffer.readBytes(bytes);
++            return bytes;
++        } finally {
++            buffer.release();
++        }
++    }
++
++    private static final class Fixture {
++
++        private final DataDrivenUiStorage storage = new DataDrivenUiStorage();
++        private final List<String> serverbound = new ArrayList<>();
++        private final List<String> clientbound = new ArrayList<>();
++        private final UserConnection user = mock(UserConnection.class);
++
++        private Fixture() {
++            final InventoryTracker inventory = mock(InventoryTracker.class);
++            when(inventory.isNonInventoryScreenOpen()).thenAnswer(call -> this.storage.screen() != null);
++            final Map<Class<?>, Object> storages = new HashMap<>(Map.of(
++                    DataDrivenUiStorage.class, this.storage,
++                    InventoryTracker.class, inventory,
++                    ResourcePackStorage.class, new ResourcePackStorage(List.of()),
++                    ChannelStorage.class, new ChannelStorage()));
++            when(this.user.get(any())).thenAnswer(call -> storages.get(call.getArgument(0)));
++            when(this.user.has(any())).thenAnswer(call -> storages.containsKey(call.getArgument(0)));
++            final var info = mock(ProtocolInfo.class);
++            when(info.getClientState()).thenReturn(State.PLAY);
++            when(this.user.getProtocolInfo()).thenReturn(info);
++            final Map<String, Object> form = new LinkedHashMap<>();
++            form.put("title", "Settings");
++            form.put("closeButton", new LinkedHashMap<>(Map.of("visible", false, "onClick", 0D)));
++            final List<Object> layout = new ArrayList<>();
++            layout.add(new LinkedHashMap<>(Map.of("visible", true, "slider_visible", true, "label", "Volume", "value", 3D,
++                    "minValue", 0D, "maxValue", 10D, "step", 1D)));
++            layout.add(new LinkedHashMap<>(Map.of("visible", true, "button_visible", true, "label", "Apply", "onClick", 0D)));
++            form.put("layout", layout);
++            this.storage.apply(new DataStoreAction.Change("minecraft", "custom_form_data_7", 1, form));
++        }
++
++        private void show(final String screenId, final long formId, final Long instanceId) {
++            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.DATA_DRIVEN_UI_SHOW_SCREEN, null, this.user);
++            packet.write(BedrockTypes.STRING, screenId);
++            packet.write(BedrockTypes.UNSIGNED_INT_LE, formId);
++            packet.write(Types.BOOLEAN, instanceId != null);
++            if (instanceId != null) {
++                packet.write(BedrockTypes.UNSIGNED_INT_LE, instanceId);
++            }
++            packet.resetReader();
++            this.capture(() -> DataDrivenUiPackets.handleShowScreen(packet));
++            assertTrue(packet.isCancelled());
++        }
++
++        private void closeScreen(final Long formId) {
++            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.DATA_DRIVEN_UI_CLOSE_SCREEN, null, this.user);
++            packet.write(Types.BOOLEAN, formId != null);
++            if (formId != null) {
++                packet.write(BedrockTypes.UNSIGNED_INT_LE, formId);
++            }
++            packet.resetReader();
++            this.capture(() -> DataDrivenUiPackets.handleCloseScreen(packet));
++        }
++
++        private void respond(final CompoundTag payload) {
++            final var packet = new PacketWrapperImpl(ServerboundPackets26_3.CUSTOM_CLICK_ACTION, null, this.user);
++            this.capture(() -> assertTrue(DataDrivenUiPackets.handleResponse(packet,
++                    this.storage.screen().responseIdentifier(), payload)));
++            assertTrue(packet.isCancelled());
++        }
++
++        private void capture(final Runnable action) {
++            try (MockedStatic<PacketWrapper> wrappers = mockStatic(PacketWrapper.class)) {
++                wrappers.when(() -> PacketWrapper.create(any(PacketType.class), any(UserConnection.class))).thenAnswer(call -> {
++                    final PacketType type = call.getArgument(0);
++                    final var packet = spy(new PacketWrapperImpl(type, null, this.user));
++                    doAnswer(send -> {
++                        final var buffer = Unpooled.buffer();
++                        try {
++                            packet.writeToBuffer(buffer);
++                            final int id = Types.VAR_INT.readPrimitive(buffer);
++                            final byte[] bytes = new byte[buffer.readableBytes()];
++                            buffer.readBytes(bytes);
++                            this.serverbound.add(id + ":" + HexFormat.of().formatHex(bytes));
++                        } finally {
++                            buffer.release();
++                        }
++                        return null;
++                    }).when(packet).sendToServer(BedrockProtocol.class);
++                    doAnswer(send -> {
++                        this.clientbound.add(((ClientboundPackets26_3) type).name());
++                        return null;
++                    }).when(packet).send(BedrockProtocol.class);
++                    return packet;
++                });
++                action.run();
++            }
++        }
++
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorageTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ea16fc9a61ce061aef316eb52334ed9d8b06822
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorageTest.java
+@@ -0,0 +1,63 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import net.raphimc.viabedrock.protocol.model.DataStoreAction;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class DataDrivenUiStorageTest {
++
++    @Test
++    void clientEditsContinueTheServerPathCountAndEchoThePropertyCount() {
++        final DataDrivenUiStorage storage = new DataDrivenUiStorage();
++        storage.apply(new DataStoreAction.Change("minecraft", "form", 4, form()));
++        storage.apply(new DataStoreAction.Update("minecraft", "form", "layout[1].value", 2D, 4, 6));
++        assertEquals(2D, storage.get("minecraft", "form", "layout[1].value"));
++
++        assertEquals(new DataStoreAction.Update("minecraft", "form", "layout[1].value", 9D, 4, 7),
++                storage.set("minecraft", "form", "layout[1].value", 9D));
++        assertEquals(new DataStoreAction.Update("minecraft", "form", "layout[0].text", "a", 4, 1),
++                storage.set("minecraft", "form", "layout[0].text", "a"));
++        assertEquals(9D, storage.get("minecraft", "form", "layout[1].value"));
++    }
++
++    @Test
++    void aWholePropertyChangeResetsPathCounts() {
++        final DataDrivenUiStorage storage = new DataDrivenUiStorage();
++        storage.apply(new DataStoreAction.Change("minecraft", "form", 1, form()));
++        storage.set("minecraft", "form", "title", "x");
++        storage.apply(new DataStoreAction.Change("minecraft", "form", 2, form()));
++        assertEquals(new DataStoreAction.Update("minecraft", "form", "title", "y", 2, 1),
++                storage.set("minecraft", "form", "title", "y"));
++    }
++
++    @Test
++    void ignoresUpdatesForUnknownPropertiesAndRemovedStores() {
++        final DataDrivenUiStorage storage = new DataDrivenUiStorage();
++        storage.apply(new DataStoreAction.Update("minecraft", "form", "title", "x", 1, 1));
++        assertNull(storage.get("minecraft", "form", "title"));
++        storage.apply(new DataStoreAction.Change("minecraft", "form", 1, form()));
++        storage.apply(new DataStoreAction.Removal("minecraft"));
++        assertNull(storage.set("minecraft", "form", "title", "x"));
++    }
++
++    private static Map<String, Object> form() {
++        final Map<String, Object> form = new LinkedHashMap<>();
++        form.put("title", "Settings");
++        final List<Object> layout = new ArrayList<>();
++        layout.add(new LinkedHashMap<>(Map.of("text", "")));
++        layout.add(new LinkedHashMap<>(Map.of("value", 1D)));
++        form.put("layout", layout);
++        return form;
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/types/DataStoreActionTypeTest.java b/src/test/java/net/raphimc/viabedrock/protocol/types/DataStoreActionTypeTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fbb89939a0a30442e25140fce3c70a69cd059d7
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/types/DataStoreActionTypeTest.java
+@@ -0,0 +1,85 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.types;
++
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import java.nio.charset.StandardCharsets;
++import java.util.Arrays;
++import java.util.HexFormat;
++import java.util.List;
++import java.util.Map;
++import net.raphimc.viabedrock.protocol.model.DataStoreAction;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class DataStoreActionTypeTest {
++
++    @Test
++    void decodesChangeUpdateAndRemovalFromTheNativeLayout() {
++        final ByteBuf input = Unpooled.buffer();
++        try {
++            input.writeByte(3); // action count
++            input.writeByte(1); // change
++            string(input, "minecraft");
++            string(input, "form_7");
++            input.writeIntLE(2); // property update count
++            input.writeIntLE(6); // map
++            input.writeByte(2);
++            string(input, "title");
++            input.writeIntLE(4);
++            string(input, "Hi");
++            string(input, "layout");
++            input.writeIntLE(5); // list
++            input.writeByte(2);
++            input.writeIntLE(2); // int64
++            input.writeLongLE(-3);
++            input.writeIntLE(0); // null
++            input.writeByte(0); // update
++            string(input, "minecraft");
++            string(input, "form_7");
++            string(input, "layout[0]");
++            input.writeByte(0); // double
++            input.writeDoubleLE(5.5);
++            input.writeIntLE(-1); // property update count 0xffffffff
++            input.writeIntLE(1);
++            input.writeByte(2); // removal
++            string(input, "other");
++
++            final DataStoreAction[] actions = BedrockTypes.DATA_STORE_ACTION_ARRAY.read(input);
++            assertFalse(input.isReadable());
++            assertEquals(List.of(
++                    new DataStoreAction.Change("minecraft", "form_7", 2, Map.of("title", "Hi", "layout",
++                            Arrays.asList(-3L, null))),
++                    new DataStoreAction.Update("minecraft", "form_7", "layout[0]", 5.5, 0xFFFFFFFFL, 1),
++                    new DataStoreAction.Removal("other")), List.of(actions));
++        } finally {
++            input.release();
++        }
++    }
++
++    @Test
++    void encodesTheServerboundUpdateWithoutItsVariantIndex() {
++        final ByteBuf output = Unpooled.buffer();
++        try {
++            BedrockTypes.DATA_STORE_UPDATE.write(output, new DataStoreAction.Update("s", "p", "a", true, 2, 3));
++            final byte[] bytes = new byte[output.readableBytes()];
++            output.readBytes(bytes);
++            // name, property and path strings, value variant 1 (boolean), then two little-endian uint32 counts.
++            assertEquals("01730170016101010200000003000000", HexFormat.of().formatHex(bytes));
++        } finally {
++            output.release();
++        }
++    }
++
++    private static void string(final ByteBuf buffer, final String value) {
++        final byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
++        buffer.writeByte(bytes.length);
++        buffer.writeBytes(bytes);
++    }
++
++}

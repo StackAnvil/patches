@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:38:34 +0100
+Subject: [PATCH] fix(mining): refuse block breaking without the native Mine
+ ability
+
+A Survival player whose Mine ability is off, such as a server visitor,
+could still start breaking blocks on Java. The Java game mode stays
+Survival, so the client cracked the block and sent a start action that
+ViaBedrock then refused, and the block snapped back.
+
+Refuse the start in MultiPlayerGameMode.startDestroyBlock when the
+native ability state has Mine off and the held item may not break the
+block, the same way Java adventure mode refuses it. Java then records no
+destroy target or progress, shows no crack overlay and sends no start
+action. The arm still swings, because Java swings on every attack press.
+
+Evidence from the 1.26.60.5 client (REA, single-function analyses and a
+byte-disassembly control):
+- GameMode vtable 0x14f1a8e90 slot 1, startDestroyBlock 0x143769980,
+  first calls the block source's destroy permission check (vtable
+  +0x1e0) with the player, the position, the selected item and false.
+  It runs before the Creative branch at 0x143769a93.
+- When that check fails, it calls the injected messenger's deny slot
+  (GameMode+0xc0, vtable +0x10) with the position and face and returns
+  false. It stores no destroy target at +0x10..+0x1c and no progress
+  deadline, and skips the start notification (+0x18).
+- The check receives the selected item, which matches Bedrock adventure
+  mode: Mine is off there and items with CanDestroy still break their
+  blocks. The ability read inside the check was not traced.
+
+Build off already applies through the transported abilities: they set
+Java mayBuild, so Java refuses placement unless the held item may be
+placed on the block.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinNativeMinePermission.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinNativeMinePermission.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2462b5b43d1cc50d9a8cd32b0cb7a3d978b30f4c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinNativeMinePermission.java
+@@ -0,0 +1,34 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.misc;
++
++import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
++import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import com.viaversion.viafabricplus.bedrock.input.BedrockPlayerModes;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.multiplayer.MultiPlayerGameMode;
++import net.minecraft.client.player.LocalPlayer;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.Direction;
++import net.minecraft.world.level.block.state.pattern.BlockInWorld;
++import org.spongepowered.asm.mixin.Final;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.injection.At;
++
++@Mixin(MultiPlayerGameMode.class)
++public abstract class MixinNativeMinePermission {
++    @Shadow @Final private Minecraft minecraft;
++
++    @ModifyExpressionValue(method = "startDestroyBlock", at = @At(value = "INVOKE",
++            target = "Lnet/minecraft/client/player/LocalPlayer;blockActionRestricted(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/GameType;)Z"), require = 1)
++    private boolean refuseNativeMiningWithoutMineAbility(final boolean restricted, final BlockPos position, final Direction direction) {
++        if (restricted || !BedrockInputPermissions.isBedrockConnection()) return restricted;
++        final LocalPlayer player = this.minecraft.player;
++        return BedrockPlayerModes.miningRestricted(player,
++                player.getMainHandItem().canBreakBlockInAdventureMode(new BlockInWorld(this.minecraft.level, position, false)));
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPlayerModes.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPlayerModes.java
+index 2f9f49a5297949f91bb86195bf9c8eff98426f0c..a16778cc014d961d664da7bde4560e6e3b16eb27 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPlayerModes.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPlayerModes.java
+@@ -129,6 +129,19 @@ public final class BedrockPlayerModes {
+         return state == null ? fallback : state.abilities().getBooleanValue(AbilitiesIndex.NoClip);
+     }
+ 
++    /**
++     * The native client asks its destroy permission check before it starts breaking. Without the Mine ability only a
++     * held item that may break the block passes, as in Java adventure mode. A refused start records no target or
++     * progress, so no crack overlay appears and no start action reaches the server.
++     */
++    public static boolean miningRestricted(final Player player, final boolean heldItemMayBreak) {
++        return miningRestricted(current(player), heldItemMayBreak);
++    }
++
++    static boolean miningRestricted(final PlayerModeMessage.State state, final boolean heldItemMayBreak) {
++        return state != null && !state.abilities().getBooleanValue(AbilitiesIndex.Mine) && !heldItemMayBreak;
++    }
++
+     public static int portalDuration(final Player player, final int fallback) {
+         final var state = current(player);
+         return state == null ? fallback : state.portalDuration();
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index c0524f589d9873496c07afa80aac2fb633be9cc2..e0f422971e3787adff41d7f75cd16e1b040291c6 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -122,6 +122,7 @@
+     "features.misc.MixinSocialInteractionsPlayerList",
+     "features.misc.MixinBedrockMining",
+     "features.misc.MixinBedrockMiningInput",
++    "features.misc.MixinNativeMinePermission",
+     "features.misc.MixinMinecraft",
+     "features.render.MixinNativeActorAttack",
+     "features.render.MixinNativeActorPickingEntity",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockPlayerModesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockPlayerModesTest.java
+index eb32b98569ba48517a03b05b48c2f0f60d0c1bf6..21e3975cde9e89d2a5b26019abcbf17a6f5cc81b 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockPlayerModesTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockPlayerModesTest.java
+@@ -163,6 +163,22 @@ class BedrockPlayerModesTest {
+         }
+     }
+ 
++    @Test
++    void miningStartNeedsTheMineAbilityOrAHeldItemThatMayBreakTheBlock() {
++        final var abilities = new PlayerAbilities(10, (byte) 0, (byte) 0);
++        abilities.getOrCreateLayer(SerializedAbilitiesData_SerializedAbilitiesLayer.Base).setAbility(AbilitiesIndex.Mine, true);
++        final var miner = PlayerModeMessage.State.capture(0, 0, 0, abilities);
++        assertFalse(BedrockPlayerModes.miningRestricted(miner, false));
++
++        // A visitor-style policy layer turns Mine off above the survival Base layer.
++        abilities.getOrCreateLayer(SerializedAbilitiesData_SerializedAbilitiesLayer.Commands).setAbility(AbilitiesIndex.Mine, false);
++        final var visitor = PlayerModeMessage.State.capture(0, 0, 0, abilities);
++        assertTrue(BedrockPlayerModes.miningRestricted(visitor, false));
++        assertFalse(BedrockPlayerModes.miningRestricted(visitor, true));
++        // Without a native mode update, Java's own restriction stays in charge.
++        assertFalse(BedrockPlayerModes.miningRestricted((PlayerModeMessage.State) null, false));
++    }
++
+     private static PlayerModeMessage.State state() {
+         final var abilities = new PlayerAbilities(10, (byte) 0, (byte) 0);
+         abilities.getOrCreateLayer(SerializedAbilitiesData_SerializedAbilitiesLayer.Base).setAbility(AbilitiesIndex.Flying, true);

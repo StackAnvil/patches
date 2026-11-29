@@ -1,0 +1,490 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:24:04 +0100
+Subject: [PATCH] feat(forms): request and answer Bedrock server settings forms
+
+ViaBedrock never sent ServerSettingsRequest and dropped
+ServerSettingsResponse. Servers that offer a custom settings form, which
+native clients show in their settings screen, therefore never received a
+request.
+
+The 1.26.60.5 client builds the request while it builds the settings
+screen. It does so in both the OreUI settings registry builder
+(REA: 0x1400c3ae0, with "SettingsRegistryBuilderContext" and
+"settings.screen_controls_and_settings"; packet at 0x1400c4d1e) and the
+JSON UI settings screen controller (0x145255770; packet at 0x1452574d0).
+Each sends through the ClientInstance packet sender (vtable +0x910) unless
+the ClientInstance predicate at vtable +0x548 is true. That predicate is
+not identified. The packet is ServerSettingsRequestPacket (getId
+0x140d43f80 returns 102; vtable 0x14f0b24f0). The client therefore sends
+one request each time the settings screen opens, not once per session.
+
+The JSON UI controller then creates a child form controller (constructor
+0x1450dd230, vtable 0x14f22b1d0). Its slot 17 (0x1450de110) accepts the
+response, stores the form ID, and parses the custom form (0x1450de300).
+When it closes, slot 8 (0x1450def80) answers at most once. If the form
+was loaded, it sends ModalFormResponse with the form ID and the values
+(0x144d562d0). Otherwise it sends the form ID with the UserClosed reason
+(0x144d56480, reason 0). The two flags that select the submit branch
+(+0xd88 and the form model's +0xe9) are not identified.
+
+ViaBedrock cannot see the Java settings screen, so a frontend signals it.
+The frontend sends the "viabedrock:server_settings" click action when its
+settings screen opens. ViaBedrock then sends ServerSettingsRequest, and
+it returns an unanswered form from an earlier screen as UserClosed. A
+custom form that arrives while the frontend waits goes to the frontend on
+the viabedrock:server_settings_v1 channel. The message carries the UI
+context for native presentation, or 0 when no UI program is confirmed.
+Other form types and responses that no screen waits for are dropped.
+
+The frontend answers with "viabedrock:server_settings/<id>". A payload
+with values submits them, including the Java dialog's exit action, because
+leaving the native settings screen submits the form. A "closed" payload
+sends UserClosed, for a settings screen closed without opening the form.
+A "fallback" payload shows the form as Java dialog controls. Each form is
+answered once. The Java dialog path shares the ordinary form dialog
+builder and its custom input decoding.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/ServerSettingsFormMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/ServerSettingsFormMessage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fa18425432ff1c6b14dbb2cbf21fb597f170f75
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/ServerSettingsFormMessage.java
+@@ -0,0 +1,64 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import java.nio.charset.StandardCharsets;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++/**
++ * A server settings form for the frontend's settings screen. The frontend requests it with the
++ * {@link #REQUEST_IDENTIFIER} click action when that screen opens, and answers with
++ * {@code viabedrock:server_settings/<formId>}. A context of 0 means the backend has no confirmed UI program, so the
++ * frontend asks for the ordinary form controls with a {@code fallback} answer.
++ */
++public record ServerSettingsFormMessage(int context, int formId, String form) {
++
++    public static final String CHANNEL = "viabedrock:server_settings_v1";
++    public static final String REQUEST_IDENTIFIER = "viabedrock:server_settings";
++    public static final String RESPONSE_PREFIX = "viabedrock:server_settings/";
++    private static final int FORMAT = 1;
++    public static final Type<ServerSettingsFormMessage> TYPE = new Type<>(ServerSettingsFormMessage.class) {
++        @Override
++        public ServerSettingsFormMessage read(final ByteBuf buffer) {
++            if (buffer.readableBytes() > NativeFormMessage.MAX_PAYLOAD_BYTES + 32
++                    || Types.VAR_INT.readPrimitive(buffer) != FORMAT
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported server settings form message");
++            }
++            final int context = Types.VAR_INT.readPrimitive(buffer);
++            final int id = Types.VAR_INT.readPrimitive(buffer);
++            final int length = Types.VAR_INT.readPrimitive(buffer);
++            if (length < 0 || length > NativeFormMessage.MAX_PAYLOAD_BYTES || length != buffer.readableBytes()) {
++                throw new IllegalArgumentException("Invalid server settings form length");
++            }
++            return new ServerSettingsFormMessage(context, id, buffer.readCharSequence(length, StandardCharsets.UTF_8).toString());
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final ServerSettingsFormMessage value) {
++            final byte[] bytes = value.form.getBytes(StandardCharsets.UTF_8);
++            if (bytes.length > NativeFormMessage.MAX_PAYLOAD_BYTES) {
++                throw new IllegalArgumentException("Server settings form exceeds the payload limit");
++            }
++            Types.VAR_INT.writePrimitive(buffer, FORMAT);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_INT.writePrimitive(buffer, value.context);
++            Types.VAR_INT.writePrimitive(buffer, value.formId);
++            Types.VAR_INT.writePrimitive(buffer, bytes.length);
++            buffer.writeBytes(bytes);
++        }
++    };
++
++    public ServerSettingsFormMessage {
++        if (context < 0 || form == null || form.length() > NativeFormMessage.MAX_PAYLOAD_BYTES) {
++            throw new IllegalArgumentException("Invalid server settings form");
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
+index 34a7dd4e12ddab4f9c49b1db4079ee6efb342577..b044365d8debd8db163c0b81777907c6b2d9cd6e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
+@@ -27,6 +27,7 @@ import com.viaversion.viaversion.libs.gson.JsonPrimitive;
+ import net.raphimc.viabedrock.api.resourcepack.ui.ServerFormUi;
+ import net.raphimc.viabedrock.api.resourcepack.ui.FormText;
+ import net.raphimc.viabedrock.api.model.NativeFormMessage;
++import net.raphimc.viabedrock.api.model.ServerSettingsFormMessage;
+ import net.raphimc.viabedrock.api.model.NativeContainerMessage;
+ import net.raphimc.viabedrock.api.resourcepack.ui.ContainerUi;
+ 
+@@ -379,6 +380,8 @@ public final class InventoryPackets {
+                 ClientboundBedrockPackets.MODAL_FORM_REQUEST,
+                 ClientboundPackets26_3.SHOW_DIALOG,
+                 InventoryPackets::handleModalFormRequest);
++        protocol.registerClientbound(ClientboundBedrockPackets.SERVER_SETTINGS_RESPONSE, ClientboundPackets26_3.CUSTOM_PAYLOAD,
++                InventoryPackets::handleServerSettingsResponse);
+         protocol.registerClientbound(ClientboundBedrockPackets.CLOSE_FORM, ClientboundPackets26_3.CLEAR_DIALOG, wrapper -> {
+             final InventoryTracker inventoryTracker = wrapper.user().get(InventoryTracker.class);
+             if (inventoryTracker.getCurrentForm() != null) {
+@@ -509,6 +512,9 @@ public final class InventoryPackets {
+             if (DataDrivenUiPackets.handleResponse(wrapper, id, payload)) {
+                 return;
+             }
++            if (handleServerSettingsClick(wrapper, id, payload)) {
++                return;
++            }
+             final InventoryTracker inventoryTracker = wrapper.user().get(InventoryTracker.class);
+             if (inventoryTracker.getCurrentForm() == null) {
+                 wrapper.cancel();
+@@ -561,24 +567,7 @@ public final class InventoryPackets {
+             } else if (form instanceof ActionForm actionForm) {
+                 actionForm.setClickedButton(payload.getInt("button_id"));
+             } else if (form instanceof CustomForm customForm) {
+-                for (int elementIndex = 0; elementIndex < customForm.getElements().length; elementIndex++) {
+-                    final String inputKey = String.valueOf(elementIndex);
+-                    if (!payload.contains(inputKey)) {
+-                        continue;
+-                    }
+-                    final FormElement element = customForm.getElements()[elementIndex];
+-                    if (element instanceof CheckboxFormElement checkbox) {
+-                        checkbox.setChecked(payload.getBoolean(inputKey));
+-                    } else if (element instanceof DropdownFormElement dropdown) {
+-                        dropdown.setSelected(Integer.parseInt(payload.getString(inputKey)));
+-                    } else if (element instanceof SliderFormElement slider) {
+-                        slider.setCurrent(payload.getFloat(inputKey));
+-                    } else if (element instanceof StepSliderFormElement stepSlider) {
+-                        stepSlider.setSelected(Integer.parseInt(payload.getString(inputKey)));
+-                    } else if (element instanceof TextFieldFormElement textField) {
+-                        textField.setValue(payload.getString(inputKey));
+-                    }
+-                }
++                applyCustomInputs(customForm, payload);
+             } else {
+                 throw new IllegalArgumentException("Unhandled form type: " + form.getClass().getSimpleName());
+             }
+@@ -780,8 +769,13 @@ public final class InventoryPackets {
+ 
+     private static Dialog createFormDialog(final UserConnection user, final int id, final Form form,
+             final ServerFormUi.Presentation presentation) {
++        return createFormDialog(user, "form/" + id, form, presentation);
++    }
++
++    private static Dialog createFormDialog(final UserConnection user, final String responsePath, final Form form,
++            final ServerFormUi.Presentation presentation) {
+         final ResourcePackStorage resourcePackStorage = user.get(ResourcePackStorage.class);
+-        final Identifier responseIdentifier = Identifier.of("viabedrock", "form/" + id);
++        final Identifier responseIdentifier = Identifier.of("viabedrock", responsePath);
+         final CompoundTag exitButtonAdditions = new CompoundTag();
+         exitButtonAdditions.putBoolean("exit", true);
+         final ActionButton exitButton =
+@@ -1082,6 +1076,128 @@ public final class InventoryPackets {
+         }
+     }
+ 
++    /**
++     * The native settings screen shows a server settings response only while it waits for one, and only as a custom
++     * form. A frontend without a confirmed UI program still receives the form and asks for the ordinary controls.
++     */
++    static void handleServerSettingsResponse(final PacketWrapper wrapper) {
++        final int id = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT); // id
++        final String data = wrapper.read(BedrockTypes.STRING); // data
++        final ServerSettingsFormStorage settings = wrapper.user().get(ServerSettingsFormStorage.class);
++        final ChannelStorage channels = wrapper.user().get(ChannelStorage.class);
++        if (settings == null || channels == null || !channels.hasChannel(ServerSettingsFormMessage.CHANNEL)) {
++            wrapper.cancel();
++            return;
++        }
++        final ResourcePackStorage resourcePackStorage = wrapper.user().get(ResourcePackStorage.class);
++        final Form form;
++        try {
++            form = FormSerializer.deserialize(FormText.resolve(JsonParser.parseString(data).getAsJsonObject(),
++                    resourcePackStorage.getTexts()::translate).toString());
++        } catch (final Throwable e) {
++            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Error while deserializing server settings form: " + data, e);
++            wrapper.cancel();
++            return;
++        }
++        final String formInputs = FormSerializer.serialize(form);
++        if (!(form instanceof CustomForm customForm)
++                || formInputs.getBytes(StandardCharsets.UTF_8).length > NativeFormMessage.MAX_PAYLOAD_BYTES
++                || !settings.receive(id, customForm)) {
++            wrapper.cancel();
++            return;
++        }
++        customForm.setTranslator(resourcePackStorage.getTexts()::translate);
++        wrapper.write(Types.STRING, ServerSettingsFormMessage.CHANNEL);
++        wrapper.write(ServerSettingsFormMessage.TYPE, new ServerSettingsFormMessage(
++                resourcePackStorage.getUiContextGeneration(), id, formInputs));
++    }
++
++    /**
++     * Translates the frontend's settings screen lifetime. Opening it requests the server settings form. Leaving the
++     * form submits its values, as leaving the native settings screen does. Closing the settings screen without opening
++     * the form sends the native UserClosed cancellation.
++     */
++    static boolean handleServerSettingsClick(final PacketWrapper wrapper, final String id, final CompoundTag payload) {
++        if (!id.equals(ServerSettingsFormMessage.REQUEST_IDENTIFIER) && !id.startsWith(ServerSettingsFormMessage.RESPONSE_PREFIX)) {
++            return false;
++        }
++        wrapper.cancel();
++        ServerSettingsFormStorage settings = wrapper.user().get(ServerSettingsFormStorage.class);
++        if (settings == null) {
++            settings = new ServerSettingsFormStorage();
++            wrapper.user().put(settings);
++        }
++        if (id.equals(ServerSettingsFormMessage.REQUEST_IDENTIFIER)) {
++            final ServerSettingsFormStorage.Pending previous = settings.open();
++            if (previous != null) {
++                sendFormCancel(wrapper.user(), previous.formId());
++            }
++            PacketWrapper.create(ServerboundBedrockPackets.SERVER_SETTINGS_REQUEST, wrapper.user()).sendToServer(BedrockProtocol.class);
++            return true;
++        }
++        final int formId;
++        try {
++            formId = Integer.parseInt(id.substring(ServerSettingsFormMessage.RESPONSE_PREFIX.length()));
++        } catch (final NumberFormatException invalid) {
++            return true;
++        }
++        final CustomForm form = settings.form(formId);
++        if (form == null || payload == null) {
++            return true;
++        }
++        if (payload.getBoolean("fallback", false)) {
++            final Dialog dialog = createFormDialog(wrapper.user(), "server_settings/" + formId, form, null);
++            final PacketWrapper show = PacketWrapper.create(ClientboundPackets26_3.SHOW_DIALOG, wrapper.user());
++            show.write(Types.TRUSTED_COMPOUND_TAG_HOLDER, Holder.of((CompoundTag) DialogSerializer.V1_21_6
++                    .getDirectCodec().serialize(NbtConverter_v1_21_5.INSTANCE, dialog).get()));
++            show.send(BedrockProtocol.class);
++            return true;
++        }
++        settings.close();
++        if (payload.getBoolean("closed", false)) {
++            sendFormCancel(wrapper.user(), formId);
++            return true;
++        }
++        applyCustomInputs(form, payload);
++        final PacketWrapper response = PacketWrapper.create(ServerboundBedrockPackets.MODAL_FORM_RESPONSE, wrapper.user());
++        response.write(BedrockTypes.UNSIGNED_VAR_INT, formId); // id
++        response.write(Types.BOOLEAN, true); // has response
++        response.write(BedrockTypes.STRING, formResponse(form) + '\n'); // response
++        response.write(Types.BOOLEAN, false); // has cancel reason
++        response.sendToServer(BedrockProtocol.class);
++        return true;
++    }
++
++    private static void sendFormCancel(final UserConnection user, final int formId) {
++        final PacketWrapper response = PacketWrapper.create(ServerboundBedrockPackets.MODAL_FORM_RESPONSE, user);
++        response.write(BedrockTypes.UNSIGNED_VAR_INT, formId); // id
++        response.write(Types.BOOLEAN, false); // has response
++        response.write(Types.BOOLEAN, true); // has cancel reason
++        response.write(Types.BYTE, (byte) ModalFormCancelReason.UserClosed.getValue()); // cancel reason
++        response.sendToServer(BedrockProtocol.class);
++    }
++
++    private static void applyCustomInputs(final CustomForm customForm, final CompoundTag payload) {
++        for (int elementIndex = 0; elementIndex < customForm.getElements().length; elementIndex++) {
++            final String inputKey = String.valueOf(elementIndex);
++            if (!payload.contains(inputKey)) {
++                continue;
++            }
++            final FormElement element = customForm.getElements()[elementIndex];
++            if (element instanceof CheckboxFormElement checkbox) {
++                checkbox.setChecked(payload.getBoolean(inputKey));
++            } else if (element instanceof DropdownFormElement dropdown) {
++                dropdown.setSelected(Integer.parseInt(payload.getString(inputKey)));
++            } else if (element instanceof SliderFormElement slider) {
++                slider.setCurrent(payload.getFloat(inputKey));
++            } else if (element instanceof StepSliderFormElement stepSlider) {
++                stepSlider.setSelected(Integer.parseInt(payload.getString(inputKey)));
++            } else if (element instanceof TextFieldFormElement textField) {
++                textField.setValue(payload.getString(inputKey));
++            }
++        }
++    }
++
+     /**
+      * Native clients write a whole-number slider value without a fraction, such as {@code 6}. The forms library
+      * serializes the Java float as {@code 6.0}, which servers that compare or parse the raw value can reject.
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ServerSettingsFormStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ServerSettingsFormStorage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..058d178a23c922482092e47c2d3c9152d71e4efa
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ServerSettingsFormStorage.java
+@@ -0,0 +1,51 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++import net.lenni0451.mcstructs_bedrock.forms.types.CustomForm;
++
++/**
++ * The server settings form of the settings screen that the frontend has open. Like the native settings screen, one
++ * request yields at most one form, and that form gets exactly one ModalFormResponse.
++ */
++public final class ServerSettingsFormStorage implements StorableObject {
++
++    private boolean requested;
++    private int formId;
++    private CustomForm form;
++
++    /** Starts a settings screen and returns the unanswered form of the previous one, if any. */
++    public Pending open() {
++        final Pending previous = this.form == null ? null : new Pending(this.formId, this.form);
++        this.requested = true;
++        this.form = null;
++        return previous;
++    }
++
++    /** Accepts the first form for the open settings screen. */
++    public boolean receive(final int formId, final CustomForm form) {
++        if (!this.requested || this.form != null) {
++            return false;
++        }
++        this.formId = formId;
++        this.form = form;
++        return true;
++    }
++
++    public CustomForm form(final int formId) {
++        return this.form != null && this.formId == formId ? this.form : null;
++    }
++
++    /** Ends the settings screen after its form was answered. */
++    public void close() {
++        this.requested = false;
++        this.form = null;
++    }
++
++    public record Pending(int formId, CustomForm form) { }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerSettingsFormTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerSettingsFormTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bac9bc1235bfec0551b5747ab10dce3d41bdc482
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerSettingsFormTest.java
+@@ -0,0 +1,107 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.Protocol;
++import com.viaversion.viaversion.api.protocol.packet.PacketType;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.ServerSettingsFormMessage;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ModalFormCancelReason;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import net.raphimc.viabedrock.protocol.storage.ServerSettingsFormStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.*;
++
++final class ServerSettingsFormTest {
++
++    private static final String FORM = "{\"type\":\"custom_form\",\"title\":\"Server\",\"content\":[{\"type\":\"toggle\",\"text\":\"PvP\",\"default\":false}]}";
++
++    @Test
++    void settingsScreenRequestsOneFormAndAnswersItOnceWithItsId() {
++        final var user = mock(UserConnection.class);
++        final var settings = new ServerSettingsFormStorage();
++        final var channels = mock(ChannelStorage.class);
++        final var resources = mock(ResourcePackStorage.class, RETURNS_DEEP_STUBS);
++        when(user.get(ServerSettingsFormStorage.class)).thenReturn(settings);
++        when(user.get(ChannelStorage.class)).thenReturn(channels);
++        when(user.get(ResourcePackStorage.class)).thenReturn(resources);
++        when(channels.hasChannel(ServerSettingsFormMessage.CHANNEL)).thenReturn(true);
++        when(resources.getTexts().translate(any(String.class))).thenAnswer(call -> call.getArgument(0));
++        when(resources.getUiContextGeneration()).thenReturn(3);
++        final List<PacketWrapper> sent = new ArrayList<>();
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            packets.when(() -> PacketWrapper.create(any(PacketType.class), any(UserConnection.class))).thenAnswer(call ->
++                    new PacketWrapperImpl(call.<PacketType>getArgument(0), null, user) {
++                        @Override
++                        public void sendToServer(final Class<? extends Protocol> protocol, final boolean skipCurrentPipeline) {
++                            sent.add(this);
++                        }
++                    });
++
++            assertNull(this.response(user, 7, FORM), "a response without an open settings screen is dropped");
++            assertTrue(this.click(user, ServerSettingsFormMessage.REQUEST_IDENTIFIER, null));
++            assertEquals(ServerboundBedrockPackets.SERVER_SETTINGS_REQUEST, sent.removeFirst().getPacketType());
++
++            final var message = this.response(user, 7, FORM);
++            assertEquals(new ServerSettingsFormMessage(3, 7, message.form()), message);
++            assertNull(this.response(user, 8, FORM), "one settings screen shows one form");
++
++            final var values = new CompoundTag();
++            values.putBoolean("0", true);
++            values.putBoolean("exit", true);
++            this.click(user, ServerSettingsFormMessage.RESPONSE_PREFIX + 7, values);
++            final PacketWrapper submitted = sent.removeFirst();
++            assertEquals(ServerboundBedrockPackets.MODAL_FORM_RESPONSE, submitted.getPacketType());
++            assertEquals(7, submitted.get(BedrockTypes.UNSIGNED_VAR_INT, 0));
++            assertEquals("[true]\n", submitted.get(BedrockTypes.STRING, 0));
++            this.click(user, ServerSettingsFormMessage.RESPONSE_PREFIX + 7, values);
++            assertTrue(sent.isEmpty(), "an answered form is not answered again");
++
++            this.click(user, ServerSettingsFormMessage.REQUEST_IDENTIFIER, null);
++            sent.clear();
++            this.response(user, 9, FORM);
++            final var closed = new CompoundTag();
++            closed.putBoolean("closed", true);
++            this.click(user, ServerSettingsFormMessage.RESPONSE_PREFIX + 9, closed);
++            final PacketWrapper cancelled = sent.removeFirst();
++            assertEquals(9, cancelled.get(BedrockTypes.UNSIGNED_VAR_INT, 0));
++            assertTrue(cancelled.get(Types.BOOLEAN, 1));
++            assertEquals((byte) ModalFormCancelReason.UserClosed.getValue(), cancelled.get(Types.BYTE, 0));
++        }
++    }
++
++    private boolean click(final UserConnection user, final String id, final CompoundTag payload) {
++        return InventoryPackets.handleServerSettingsClick(new PacketWrapperImpl(0, Unpooled.buffer(), user), id, payload);
++    }
++
++    private ServerSettingsFormMessage response(final UserConnection user, final int id, final String form) {
++        final var data = Unpooled.buffer();
++        BedrockTypes.UNSIGNED_VAR_INT.write(data, id);
++        BedrockTypes.STRING.write(data, form);
++        final var wrapper = new PacketWrapperImpl(0, data, user);
++        InventoryPackets.handleServerSettingsResponse(wrapper);
++        if (wrapper.isCancelled()) {
++            return null;
++        }
++        assertEquals(ServerSettingsFormMessage.CHANNEL, wrapper.get(Types.STRING, 0));
++        return wrapper.get(ServerSettingsFormMessage.TYPE, 0);
++    }
++
++}

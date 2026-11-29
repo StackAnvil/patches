@@ -1,0 +1,460 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 21:11:01 +0100
+Subject: [PATCH] feat(effects): translate Bedrock custom music commands
+
+Bedrock's /music command and the script music API send
+LevelEventGenericPacket (id 124) events 1900 to 1903: queue, play, stop
+and set volume. They were dropped, so adventure maps and scripted servers
+lost their music. Read them like the native client and send them over
+the native sound playback channel as a Music message. CustomMusic.Queue
+reproduces the client's queue so the client integration can play it.
+
+Native evidence, Minecraft.Windows.exe 1.26.60.5 (protocol 2225,
+SHA-256 988f6a61403b4381aa41e6c66d64cce441b14e561a9b10f647c2758ef3f2672a),
+decompiled and disassembled with REA:
+
+- The command (0x14becd040) builds the payload in 0x14becd880 (queue and
+  play), 0x14becdf80 (stop) and 0x14bece0c0 (volume). Queue and play
+  write trackName (String), volume (Float), fadeSeconds (Float) and
+  repeatMode (Byte: play_once 0, loop 1, from 0x14beca020). Stop writes
+  fadeSeconds; set volume writes volume. The packet vtable getId at
+  0x1433c20e0 returns 0x7c. The command accepts fades of 0 to 10 s and
+  volumes of 0.01 to 1, or 0 to 1 for set volume.
+- The client handler 0x146ba10e0 sends events 1900 to 1903 to the parser
+  0x14bece530. Its jump table at 0x14f44fee0 needs all four values for
+  queue and play, fadeSeconds for stop and volume for set volume. A
+  missing value or another tag type drops the event.
+- Queue (0x14211e3d0): an empty queue starts the track at once. A
+  non-empty queue whose last entry loops refuses the track and logs
+  "Trying to queue music `%s` after a looping entry". Otherwise the
+  track waits at the end. The front entry is the current track.
+- Play (handler case 0x146ba138c): fade out the playing music over the
+  new fadeSeconds, clear the queue (0x14211de60), then start the track.
+- When a track ends (0x14211e6c0), a looping track stays current.
+  Otherwise the queue drops it and starts the next entry after a delay of
+  its fadeSeconds, stored as fadeSeconds * 20 ticks.
+- Stop (vtable slot 0x6d0, 0x1408cd5c0) clears the queue and fades the
+  music out over fadeSeconds clamped to 0..10. Set volume (slot 0x6d8,
+  0x1408cd660) sets the music channel volume without clamping.
+
+Ordinary Java clients cannot express queued, fading or looping music, so
+these events still produce nothing for them. Each queued or played track
+carries its mapped Java sound so the client integration can fall back
+when the native sample is not available.
+
+Limits: the native music tick (0x14211cb50) is mostly virtual calls. The
+fade-out before a delayed queue start follows the stored fade timer and
+that tick's fade call, but its exact curve is not verified. The model
+applies set volume to the current track only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CustomMusic.java b/src/main/java/net/raphimc/viabedrock/api/model/CustomMusic.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0cce0fb0718b62a9c857eed2c46f306bc0097df0
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/CustomMusic.java
+@@ -0,0 +1,160 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.nbt.tag.ByteTag;
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.FloatTag;
++import com.viaversion.nbt.tag.StringTag;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.LevelEvent;
++
++import java.util.ArrayDeque;
++import java.util.List;
++
++/**
++ * Bedrock custom music, as sent by the /music command and the script music API.
++ * <p>
++ * The server sends LevelEventGenericPacket events 1900 to 1903. The client keeps a queue whose front entry is the
++ * current track. {@link Queue} reproduces that queue; the client integration plays its effects on the music channel.
++ */
++public final class CustomMusic {
++
++    /** The client accepts a stop fade of at most ten seconds. */
++    public static final float MAX_STOP_FADE_SECONDS = 10F;
++
++    private CustomMusic() {
++    }
++
++    public enum Action {
++        QUEUE, PLAY, STOP, SET_VOLUME
++    }
++
++    public record Track(String name, float volume, float fadeSeconds, boolean loop) {
++    }
++
++    /**
++     * One custom music event. {@code track} is present for queue and play, {@code fadeSeconds} for stop and
++     * {@code volume} for set volume.
++     */
++    public record Command(Action action, Track track, float fadeSeconds, float volume) {
++
++        /**
++         * Reads the event data like the native client: queue and play need all four values, stop needs the fade and
++         * set volume needs the volume. A missing value or a value of another tag type drops the event.
++         *
++         * @return the command, or {@code null} if the client ignores the event
++         */
++        public static Command read(final LevelEvent event, final CompoundTag data) {
++            final StringTag trackName = data.getStringTag("trackName");
++            final FloatTag volume = data.getFloatTag("volume");
++            final FloatTag fadeSeconds = data.getFloatTag("fadeSeconds");
++            final ByteTag repeatMode = data.getByteTag("repeatMode");
++            return switch (event) {
++                case QueueCustomMusic, PlayCustomMusic -> {
++                    if (trackName == null || volume == null || fadeSeconds == null || repeatMode == null) {
++                        yield null;
++                    }
++                    final Track track = new Track(trackName.getValue(), volume.asFloat(), fadeSeconds.asFloat(), repeatMode.asByte() == 1);
++                    yield new Command(event == LevelEvent.QueueCustomMusic ? Action.QUEUE : Action.PLAY, track, track.fadeSeconds(), track.volume());
++                }
++                case StopCustomMusic -> fadeSeconds == null ? null : new Command(Action.STOP, null, fadeSeconds.asFloat(), 0F);
++                case SetMusicVolume -> volume == null ? null : new Command(Action.SET_VOLUME, null, 0F, volume.asFloat());
++                default -> null;
++            };
++        }
++
++    }
++
++    /** Something the music channel must do after a queue change. */
++    public sealed interface Effect permits Start, FadeOut, SetVolume {
++    }
++
++    /** Start {@code track} after {@code delaySeconds}. */
++    public record Start(Track track, float delaySeconds) implements Effect {
++    }
++
++    /** Fade the playing music to silence over {@code seconds}, then stop it. */
++    public record FadeOut(float seconds) implements Effect {
++    }
++
++    /** Set the volume of the playing custom track. */
++    public record SetVolume(float volume) implements Effect {
++    }
++
++    /** The client's custom music queue. Its first entry is the current track. */
++    public static final class Queue {
++
++        private final ArrayDeque<Track> tracks = new ArrayDeque<>();
++
++        /**
++         * Applies a command.
++         *
++         * @param musicPlaying whether any music, custom or ambient, is audible now
++         * @return the effects to apply, in order
++         */
++        public List<Effect> accept(final Command command, final boolean musicPlaying) {
++            return switch (command.action()) {
++                case QUEUE -> this.queue(command.track(), musicPlaying);
++                case PLAY -> {
++                    this.tracks.clear();
++                    this.tracks.add(command.track());
++                    final Start start = new Start(command.track(), 0F);
++                    yield musicPlaying ? List.of(new FadeOut(command.track().fadeSeconds()), start) : List.of(start);
++                }
++                case STOP -> {
++                    this.tracks.clear();
++                    yield List.of(new FadeOut(Math.clamp(command.fadeSeconds(), 0F, MAX_STOP_FADE_SECONDS)));
++                }
++                case SET_VOLUME -> List.of(new SetVolume(command.volume()));
++            };
++        }
++
++        /** Called when the current track ends by itself. A looping track never ends. */
++        public List<Effect> finished() {
++            final Track current = this.tracks.peekFirst();
++            if (current == null) {
++                return List.of();
++            }
++            if (current.loop()) {
++                return List.of(new Start(current, 0F));
++            }
++            this.tracks.removeFirst();
++            final Track next = this.tracks.peekFirst();
++            return next == null ? List.of() : List.of(new Start(next, next.fadeSeconds()));
++        }
++
++        /** Whether custom music owns the music channel. Ambient music must not start while this is true. */
++        public boolean active() {
++            return !this.tracks.isEmpty();
++        }
++
++        public Track current() {
++            return this.tracks.peekFirst();
++        }
++
++        public void clear() {
++            this.tracks.clear();
++        }
++
++        private List<Effect> queue(final Track track, final boolean musicPlaying) {
++            if (this.tracks.isEmpty()) {
++                this.tracks.add(track);
++                if (!musicPlaying) {
++                    return List.of(new Start(track, 0F));
++                }
++                return List.of(new FadeOut(track.fadeSeconds()), new Start(track, track.fadeSeconds()));
++            }
++            // The client refuses to queue after a looping entry, because that entry never finishes.
++            if (this.tracks.peekLast().loop()) {
++                return List.of();
++            }
++            this.tracks.add(track);
++            return List.of();
++        }
++
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/SoundPlaybackMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/SoundPlaybackMessage.java
+index e20d2267df74b34db46a1bb701f6caaeb08ae461..9798153d5c0788f12fc4826af92cee1b03313751 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/SoundPlaybackMessage.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/SoundPlaybackMessage.java
+@@ -13,7 +13,7 @@ import net.raphimc.viabedrock.protocol.model.PlaySound;
+ import net.raphimc.viabedrock.protocol.model.SoundUpdate;
+ 
+ /** Ordered server audio commands for a client with native playback support. */
+-public sealed interface SoundPlaybackMessage permits SoundPlaybackMessage.Play, SoundPlaybackMessage.Update, SoundPlaybackMessage.Stop {
++public sealed interface SoundPlaybackMessage permits SoundPlaybackMessage.Play, SoundPlaybackMessage.Update, SoundPlaybackMessage.Stop, SoundPlaybackMessage.Music {
+ 
+     String CHANNEL = "viabedrock:sound_playback";
+     Type<SoundPlaybackMessage> TYPE = new Type<>(SoundPlaybackMessage.class) {
+@@ -27,6 +27,7 @@ public sealed interface SoundPlaybackMessage permits SoundPlaybackMessage.Play,
+                 case 0 -> new Play(PlaySound.TYPE.read(buffer), Types.STRING.read(buffer), Types.VAR_INT.readPrimitive(buffer));
+                 case 1 -> new Update(buffer.readLongLE(), SoundUpdate.readEvent(buffer));
+                 case 2 -> new Stop(Types.STRING.read(buffer), buffer.readBoolean(), buffer.readBoolean());
++                case 3 -> readMusic(buffer);
+                 default -> throw new IllegalArgumentException("Unknown sound playback message");
+             };
+         }
+@@ -46,10 +47,39 @@ public sealed interface SoundPlaybackMessage permits SoundPlaybackMessage.Play,
+             } else if (value instanceof Stop stop) {
+                 Types.STRING.write(buffer, stop.name);
+                 buffer.writeBoolean(stop.all).writeBoolean(stop.music);
++            } else if (value instanceof Music music) {
++                final CustomMusic.Command command = music.command;
++                buffer.writeByte(command.action().ordinal());
++                buffer.writeBoolean(command.track() != null);
++                if (command.track() != null) {
++                    Types.STRING.write(buffer, command.track().name());
++                    buffer.writeFloat(command.track().volume());
++                    buffer.writeFloat(command.track().fadeSeconds());
++                    buffer.writeBoolean(command.track().loop());
++                }
++                buffer.writeFloat(command.fadeSeconds());
++                buffer.writeFloat(command.volume());
++                Types.STRING.write(buffer, music.fallback);
+             }
+         }
+     };
+ 
++    private static Music readMusic(final ByteBuf buffer) {
++        final CustomMusic.Action[] actions = CustomMusic.Action.values();
++        final int action = buffer.readUnsignedByte();
++        if (action >= actions.length) {
++            throw new IllegalArgumentException("Unknown custom music action");
++        }
++        final CustomMusic.Track track = buffer.readBoolean()
++                ? new CustomMusic.Track(Types.STRING.read(buffer), buffer.readFloat(), buffer.readFloat(), buffer.readBoolean())
++                : null;
++        if ((track == null) != (actions[action] == CustomMusic.Action.STOP || actions[action] == CustomMusic.Action.SET_VOLUME)) {
++            throw new IllegalArgumentException("Invalid custom music track");
++        }
++        final CustomMusic.Command command = new CustomMusic.Command(actions[action], track, buffer.readFloat(), buffer.readFloat());
++        return new Music(command, Types.STRING.read(buffer));
++    }
++
+     int kind();
+ 
+     record Play(PlaySound sound, String fallback, int category) implements SoundPlaybackMessage {
+@@ -73,4 +103,12 @@ public sealed interface SoundPlaybackMessage permits SoundPlaybackMessage.Play,
+         }
+     }
+ 
++    /** A custom music event. {@code fallback} names the mapped Java sound for a queued or played track, or is empty. */
++    record Music(CustomMusic.Command command, String fallback) implements SoundPlaybackMessage {
++        @Override
++        public int kind() {
++            return 3;
++        }
++    }
++
+ }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index 08deebac932f553ac13ccda5d789f15fa3b5c6db..0685f9ef95db13e71952d6a0ec46d4b0daba3900 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -30,6 +30,7 @@ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets
+ import com.viaversion.viaversion.util.Key;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.BlockState;
++import net.raphimc.viabedrock.api.model.CustomMusic;
+ import net.raphimc.viabedrock.api.model.SoundPlaybackMessage;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+@@ -651,6 +652,20 @@ public final class WorldEffectPackets {
+                     final Particle particle = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:dust_plume"));
+                     PacketFactory.writeJavaLevelParticles(wrapper, position, new BedrockMappingData.JavaParticle(particle, 0F, 0F, 0F, 0F, 7));
+                 }
++                case QueueCustomMusic, PlayCustomMusic, StopCustomMusic, SetMusicVolume -> {
++                    final CustomMusic.Command command = CustomMusic.Command.read(levelEvent, data);
++                    String fallback = "";
++                    if (command != null && command.track() != null) {
++                        final BedrockMappingData.JavaSound javaSound = BedrockProtocol.MAPPINGS.getBedrockToJavaSounds().get(command.track().name());
++                        if (javaSound != null) {
++                            fallback = javaSound.identifier();
++                        }
++                    }
++                    // Java has no queued, fading or looping music control. Only the native playback channel can play it.
++                    if (command == null || !nativeSound(wrapper, new SoundPlaybackMessage.Music(command, fallback))) {
++                        wrapper.cancel();
++                    }
++                }
+                 case SleepingPlayers -> {
+                     wrapper.setPacketType(ClientboundPackets26_3.SYSTEM_CHAT);
+                     final TextDefinitions textDefinitions = wrapper.user().get(ResourcePackStorage.class).getTexts();
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CustomMusicTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CustomMusicTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a92d39c3d5bc95f8b0c06eeec643275893a8135
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/CustomMusicTest.java
+@@ -0,0 +1,129 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.LevelEvent;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++class CustomMusicTest {
++
++    private static final CustomMusic.Track CALM = new CustomMusic.Track("music.game", 0.8F, 2F, false);
++    private static final CustomMusic.Track BOSS = new CustomMusic.Track("music.map.boss", 1F, 0.5F, true);
++    private static final CustomMusic.Track END = new CustomMusic.Track("music.game.end", 1F, 3F, false);
++
++    private static CompoundTag trackData(final String name, final float volume, final float fade, final byte repeatMode) {
++        final CompoundTag data = new CompoundTag();
++        data.putString("trackName", name);
++        data.putFloat("volume", volume);
++        data.putFloat("fadeSeconds", fade);
++        data.putByte("repeatMode", repeatMode);
++        return data;
++    }
++
++    private static CustomMusic.Command command(final CustomMusic.Action action, final CustomMusic.Track track) {
++        return new CustomMusic.Command(action, track, track.fadeSeconds(), track.volume());
++    }
++
++    @Test
++    void readsTheCommandLayoutWrittenByTheMusicCommand() {
++        final CustomMusic.Command play = CustomMusic.Command.read(LevelEvent.PlayCustomMusic, trackData("music.map.boss", 1F, 0.5F, (byte) 1));
++        assertEquals(CustomMusic.Action.PLAY, play.action());
++        assertEquals(BOSS, play.track());
++
++        final CompoundTag stop = new CompoundTag();
++        stop.putFloat("fadeSeconds", 4F);
++        assertEquals(new CustomMusic.Command(CustomMusic.Action.STOP, null, 4F, 0F), CustomMusic.Command.read(LevelEvent.StopCustomMusic, stop));
++
++        final CompoundTag volume = new CompoundTag();
++        volume.putFloat("volume", 0.25F);
++        assertEquals(new CustomMusic.Command(CustomMusic.Action.SET_VOLUME, null, 0F, 0.25F), CustomMusic.Command.read(LevelEvent.SetMusicVolume, volume));
++    }
++
++    @Test
++    void dropsEventsWithMissingValuesOrOtherTagTypes() {
++        final CompoundTag missingRepeat = trackData("music.game", 1F, 0F, (byte) 0);
++        missingRepeat.remove("repeatMode");
++        assertNull(CustomMusic.Command.read(LevelEvent.QueueCustomMusic, missingRepeat));
++
++        final CompoundTag intVolume = trackData("music.game", 1F, 0F, (byte) 0);
++        intVolume.putInt("volume", 1);
++        assertNull(CustomMusic.Command.read(LevelEvent.PlayCustomMusic, intVolume));
++
++        assertNull(CustomMusic.Command.read(LevelEvent.StopCustomMusic, new CompoundTag()));
++    }
++
++    @Test
++    void musicMessageKeepsTheCommandAndFallback() {
++        final var message = new SoundPlaybackMessage.Music(command(CustomMusic.Action.QUEUE, CALM), "minecraft:music.game");
++        final var buffer = Unpooled.buffer();
++        try {
++            SoundPlaybackMessage.TYPE.write(buffer, message);
++            assertEquals(message, SoundPlaybackMessage.TYPE.read(buffer));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void queuedTrackStartsAfterTheCurrentTrackEndsWithItsFadeAsDelay() {
++        final CustomMusic.Queue queue = new CustomMusic.Queue();
++        assertEquals(List.of(new CustomMusic.Start(CALM, 0F)), queue.accept(command(CustomMusic.Action.QUEUE, CALM), false));
++        assertEquals(List.of(), queue.accept(command(CustomMusic.Action.QUEUE, END), true));
++
++        assertEquals(List.of(new CustomMusic.Start(END, 3F)), queue.finished());
++        assertEquals(List.of(), queue.finished());
++        assertFalse(queue.active());
++    }
++
++    @Test
++    void queueAfterLoopingEntryIsRefused() {
++        final CustomMusic.Queue queue = new CustomMusic.Queue();
++        queue.accept(command(CustomMusic.Action.QUEUE, BOSS), false);
++        assertEquals(List.of(), queue.accept(command(CustomMusic.Action.QUEUE, END), true));
++
++        assertEquals(List.of(new CustomMusic.Start(BOSS, 0F)), queue.finished());
++        assertEquals(BOSS, queue.current());
++    }
++
++    @Test
++    void queueOverAmbientMusicFadesItOutBeforeStarting() {
++        final CustomMusic.Queue queue = new CustomMusic.Queue();
++        assertEquals(List.of(new CustomMusic.FadeOut(2F), new CustomMusic.Start(CALM, 2F)),
++                queue.accept(command(CustomMusic.Action.QUEUE, CALM), true));
++    }
++
++    @Test
++    void playReplacesTheQueueAndFadesOutTheCurrentTrack() {
++        final CustomMusic.Queue queue = new CustomMusic.Queue();
++        queue.accept(command(CustomMusic.Action.QUEUE, CALM), false);
++        queue.accept(command(CustomMusic.Action.QUEUE, END), true);
++
++        assertEquals(List.of(new CustomMusic.FadeOut(0.5F), new CustomMusic.Start(BOSS, 0F)),
++                queue.accept(command(CustomMusic.Action.PLAY, BOSS), true));
++        assertEquals(BOSS, queue.current());
++    }
++
++    @Test
++    void stopClearsTheQueueAndLimitsTheFadeToTenSeconds() {
++        final CustomMusic.Queue queue = new CustomMusic.Queue();
++        queue.accept(command(CustomMusic.Action.QUEUE, CALM), false);
++        queue.accept(command(CustomMusic.Action.QUEUE, END), true);
++
++        assertEquals(List.of(new CustomMusic.FadeOut(10F)),
++                queue.accept(new CustomMusic.Command(CustomMusic.Action.STOP, null, 25F, 0F), true));
++        assertFalse(queue.active());
++        assertEquals(List.of(), queue.finished());
++    }
++
++}
