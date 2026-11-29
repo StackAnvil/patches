@@ -1,4 +1,6 @@
 import { Schema } from "effect";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { parseJson } from "../guards.ts";
 
 /** Samples one RGB pixel at fractions of the native client's content area. */
@@ -63,6 +65,41 @@ export async function acceptNativeTrust(
     await wait(1000);
   }
   return false;
+}
+
+/** The server row that native recordings add through the menu. */
+export const nativeRecordingServerName = "stackanvil-native-recording";
+
+/**
+ * Bedrock keeps every added server, and each recording binds a random loopback port. Once a port
+ * repeats, Add and play stops at "A server with this address and port has already been added".
+ * Drop earlier recording rows and number the remaining rows from 1 again.
+ */
+export function withoutNativeRecordingServers(list: string): string {
+  const rows = list
+    .split("\n")
+    .filter((row) => row.trim() !== "")
+    .filter((row) => row.split(":")[1] !== nativeRecordingServerName);
+  return rows
+    .map((row) => row.replace(/^\d+:/u, ""))
+    .map((row, index) => `${index + 1}:${row}\n`)
+    .join("");
+}
+
+/** Clean every user's server list in a private native profile. Missing lists are left alone. */
+export async function removeNativeRecordingServers(prefix: string): Promise<void> {
+  const users = join(prefix, "drive_c/users/steamuser/AppData/Roaming/Minecraft Bedrock/Users");
+  for await (const path of new Bun.Glob("*/games/com.mojang/minecraftpe/external_servers.txt").scan(
+    {
+      cwd: users,
+      followSymlinks: false,
+    },
+  )) {
+    const file = join(users, path);
+    const list = await readFile(file, "utf8");
+    const cleaned = withoutNativeRecordingServers(list);
+    if (cleaned !== list) await writeFile(file, cleaned, { mode: 0o600 });
+  }
 }
 
 const WindowsSchema = Schema.Array(Schema.Struct({ title: Schema.String, height: Schema.Finite }));

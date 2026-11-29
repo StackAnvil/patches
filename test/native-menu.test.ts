@@ -3,6 +3,7 @@ import {
   acceptNativeTrust,
   revealNativeTitle,
   scrollToNativeAddServer,
+  withoutNativeRecordingServers,
 } from "../src/replay/native-menu.ts";
 
 const button = [198, 198, 198];
@@ -84,4 +85,17 @@ test("the trust prompt is accepted when it appears after loading, and never on o
     ),
   ).toBe(false);
   expect(accepted).toBe(1);
+});
+
+test("earlier recording rows leave the native server list so a reused port can be added", () => {
+  const list = [
+    "1:Linesia:play.example.net:19132:1795041610",
+    "2:stackanvil-native-recording:127.0.0.1:34323:1795793535",
+    "3:local:127.0.0.1:19182:1795041611",
+    "4:stackanvil-native-recording:127.0.0.1:38925:1795952057",
+    "",
+  ].join("\n");
+  expect(withoutNativeRecordingServers(list)).toBe(
+    "1:Linesia:play.example.net:19132:1795041610\n2:local:127.0.0.1:19182:1795041611\n",
+  );
 });

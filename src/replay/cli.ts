@@ -52,7 +52,11 @@ import {
 } from "./native-offline.ts";
 import { prepareNativeReplayPrefix } from "./native-prefix.ts";
 import { prepareNativeProfile } from "./native-profile.ts";
-import { joinNativeServer } from "./native-menu.ts";
+import {
+  joinNativeServer,
+  nativeRecordingServerName,
+  removeNativeRecordingServers,
+} from "./native-menu.ts";
 import {
   cleanupReplaySession,
   requestReplayJavaStop,
@@ -538,6 +542,7 @@ async function launchNative(
   );
   const runtime = join(privateRoot, "native-client");
   await prepareNativeProfile({ source, privateRoot, runtime });
+  if (!offline) await removeNativeRecordingServers(join(runtime, "compatdata/pfx"));
   const replayPrefix = offline
     ? await prepareNativeReplayPrefix({
         privateRoot,
@@ -620,7 +625,7 @@ async function launchNative(
       },
       wait,
     },
-    { name: "stackanvil-native-recording", address: "127.0.0.1", port: bind },
+    { name: nativeRecordingServerName, address: "127.0.0.1", port: bind },
   );
   if (!trusted) print("The native client did not ask to trust the loopback server.");
   return { pid: child.pid, log };
