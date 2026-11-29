@@ -621,10 +621,10 @@ index 0000000000000000000000000000000000000000..bebcc3f1937632e79ab1a4a6cb8deaef
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedArchiveCache.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedArchiveCache.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..dd1188be1dfc03c5c9cbcedf7abea3c2abfc1881
+index 0000000000000000000000000000000000000000..201595e64bcab595efbbbc9daca5131d417cc1a1
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedArchiveCache.java
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,96 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -637,13 +637,16 @@ index 0000000000000000000000000000000000000000..dd1188be1dfc03c5c9cbcedf7abea3c2
 +import net.raphimc.viabedrock.api.resourcepack.BaseGameVersion;
 +
 +import java.io.IOException;
-+import java.util.ArrayList;
 +import java.util.IdentityHashMap;
 +import java.util.LinkedHashMap;
 +import java.util.List;
 +import java.util.Map;
 +
-+/** Reuses decoded bytes across resource generations without retaining their managers, packs or streams. */
++/**
++ * Reuses one decoded archive across resource generations without retaining their managers, packs or streams.
++ * Layer maps are immutable and every consumer reads the byte arrays without writing to them, so generations share
++ * the same arrays. A defensive copy per generation kept the whole decoded archive in memory twice.
++ */
 +final class BedrockAcceptedArchiveCache {
 +    private final Decoder decoder;
 +    private final long budget;
@@ -674,12 +677,12 @@ index 0000000000000000000000000000000000000000..dd1188be1dfc03c5c9cbcedf7abea3c2
 +        if (!cacheable) return loader.load();
 +        final Entry cached = this.entries.get(key);
 +        if (cached != null) {
-+            return copy(cached.archive);
++            return cached.archive;
 +        }
 +        final NativeActorLibrary.Archive archive = loader.load();
 +        final long weight = weight(archive);
 +        if (weight <= this.budget) {
-+            this.entries.put(key, new Entry(copy(archive), weight));
++            this.entries.put(key, new Entry(archive, weight));
 +            this.retained += weight;
 +            final var eldest = this.entries.values().iterator();
 +            while (this.retained > this.budget || this.entries.size() > this.maxEntries) {
@@ -688,23 +691,6 @@ index 0000000000000000000000000000000000000000..dd1188be1dfc03c5c9cbcedf7abea3c2
 +            }
 +        }
 +        return archive;
-+    }
-+
-+    private static NativeActorLibrary.Archive copy(final NativeActorLibrary.Archive archive) {
-+        final var layers = new ArrayList<NativeActorLibrary.Layer>(archive.layers().size());
-+        final Map<byte[], byte[]> copies = new IdentityHashMap<>();
-+        for (final var layer : archive.layers()) {
-+            final Map<String, byte[]> files = copyFiles(layer.resources(), copies);
-+            final Map<String, byte[]> source = layer.sourceResources() == layer.resources() ? files : copyFiles(layer.sourceResources(), copies);
-+            layers.add(new NativeActorLibrary.Layer(layer.server(), files, source, layer.selectedSubpack()));
-+        }
-+        return new NativeActorLibrary.Archive(archive.version(), layers);
-+    }
-+
-+    private static Map<String, byte[]> copyFiles(final Map<String, byte[]> files, final Map<byte[], byte[]> copies) {
-+        final Map<String, byte[]> result = new LinkedHashMap<>();
-+        files.forEach((path, bytes) -> result.put(path, copies.computeIfAbsent(bytes, byte[]::clone)));
-+        return result;
 +    }
 +
 +    private static long weight(final NativeActorLibrary.Archive archive) {
@@ -1451,10 +1437,10 @@ index 0000000000000000000000000000000000000000..e30f094b3924a5a322b145261802a1d9
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedArchiveCacheTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedArchiveCacheTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5c672f4a5e73aaf5aa57e6c976f8d9e5e1687b88
+index 0000000000000000000000000000000000000000..11244a2eb165ff4212b4eb7b357b7a6a6591a6e6
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedArchiveCacheTest.java
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,85 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1477,7 +1463,7 @@ index 0000000000000000000000000000000000000000..5c672f4a5e73aaf5aa57e6c976f8d9e5
 +
 +class BedrockAcceptedArchiveCacheTest {
 +    @Test
-+    void reloadsReuseDecodedContentWithoutSharingMutableBytesBetweenGenerations() throws Exception {
++    void reloadsShareOneDecodedArchiveInsteadOfCopyingItPerGeneration() throws Exception {
 +        final var decodes = new AtomicInteger();
 +        final var cache = new BedrockAcceptedArchiveCache(input -> {
 +            decodes.incrementAndGet();
@@ -1485,19 +1471,12 @@ index 0000000000000000000000000000000000000000..5c672f4a5e73aaf5aa57e6c976f8d9e5
 +        }, 4096, 2, 4096);
 +        final byte[] encoded = {1, 2, 3};
 +        final var first = cache.decode(source(encoded));
-+        first.layers().getFirst().resources().get("textures/probe.png")[0] = 99;
 +        final var second = cache.decode(source(encoded));
 +        assertEquals(1, decodes.get());
-+        assertNotSame(first, second);
-+        assertEquals(first.version(), second.version());
-+        assertEquals("", second.layers().getFirst().selectedSubpack());
-+        assertArrayEquals(encoded, second.layers().getFirst().sourceResources().get("future/probe.custom"));
-+        second.layers().getFirst().sourceResources().get("future/probe.custom")[0] = 88;
-+        assertArrayEquals(encoded, cache.decode(source(encoded)).layers().getFirst().sourceResources().get("future/probe.custom"));
++        assertSame(first, second);
 +        assertArrayEquals(encoded, second.layers().getFirst().resources().get("textures/probe.png"));
-+        second.layers().getFirst().resources().get("textures/probe.png")[1] = 99;
-+        assertArrayEquals(encoded, cache.decode(source(encoded)).layers().getFirst().resources().get("textures/probe.png"));
-+        assertEquals(1, decodes.get());
++        assertArrayEquals(encoded, second.layers().getFirst().sourceResources().get("future/probe.custom"));
++        assertThrows(UnsupportedOperationException.class, () -> second.layers().getFirst().resources().put("textures/other.png", encoded));
 +        assertArrayEquals(new byte[]{4}, cache.decode(source(new byte[]{4})).layers().getFirst().resources().get("textures/probe.png"));
 +        assertEquals(2, decodes.get());
 +    }
@@ -1548,7 +1527,7 @@ index 0000000000000000000000000000000000000000..5c672f4a5e73aaf5aa57e6c976f8d9e5
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java
-index 0571d0427be871f606737a87f38ee3d097d9fb60..bf4955b849c5e0e6eb2743ba849dbffaf6c2c378 100644
+index 0571d0427be871f606737a87f38ee3d097d9fb60..e33e7393b4ca46034bde856535f8629c11a2906e 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java
 @@ -13,6 +13,7 @@ import net.minecraft.server.packs.repository.PackSource;
@@ -1559,3 +1538,13 @@ index 0571d0427be871f606737a87f38ee3d097d9fb60..bf4955b849c5e0e6eb2743ba849dbffa
  import net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary;
  import net.raphimc.viabedrock.api.resourcepack.BedrockResourcePackPayloads;
  import net.raphimc.viabedrock.api.resourcepack.content.Content;
+@@ -66,7 +67,8 @@ class BedrockAcceptedResourcesTest {
+         final var manager = resources(List.of(resource(PackSource.SERVER, archive((byte) 1), opens)));
+         final var first = BedrockAcceptedResources.layers(manager);
+         BedrockAcceptedResources.clear();
+-        assertNotSame(first, BedrockAcceptedResources.layers(manager));
++        // The reload reopens the accepted pack, and the decoded archive cache shares the unchanged layers.
++        assertEquals(first, BedrockAcceptedResources.layers(manager));
+         assertEquals(2, opens.get());
+         final var replacement = resources(List.of(resource(PackSource.SERVER, archive((byte) 2), opens)));
+         assertArrayEquals(new byte[]{2}, BedrockAcceptedResources.layers(replacement).getLast().resources().get("textures/shared.png"));
