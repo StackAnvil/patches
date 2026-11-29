@@ -31,10 +31,10 @@ export function connectionFailure(
 
 export interface JoinProbe {
   route: JoinRoute;
-  serverLog(): Promise<string>;
-  clientLog(): Promise<string>;
+  serverLog: () => Promise<string>;
+  clientLog: () => Promise<string>;
   connectionLog?: (() => Promise<string>) | undefined;
-  clientAlive(): boolean;
+  clientAlive: () => boolean;
   onJoin?: ((player: string) => void | Promise<void>) | undefined;
   timeoutMs: number;
   dwellMs: number;

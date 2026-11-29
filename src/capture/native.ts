@@ -77,7 +77,11 @@ export function createCaptureWaylandBuilder(build: NativeBuild, directory = root
   }
 
   return (env: NodeJS.ProcessEnv): Promise<string> =>
-    (preparing ??= prepare(env).finally(() => {
-      preparing = undefined;
-    }));
+    (preparing ??= (async () => {
+      try {
+        return await prepare(env);
+      } finally {
+        preparing = undefined;
+      }
+    })());
 }

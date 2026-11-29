@@ -59,10 +59,8 @@ export function geyserEntityUpdatesMatch(id: string, observed: unknown, log: str
   );
 }
 
-const texture = (name: string) =>
-  Bun.file(join(source, "resource_pack", "textures", name))
-    .arrayBuffer()
-    .then((bytes) => Buffer.from(bytes));
+const texture = async (name: string) =>
+  Buffer.from(await Bun.file(join(source, "resource_pack", "textures", name)).arrayBuffer());
 
 export async function convertedGeyserTexturesMatch(proxyHome: string): Promise<boolean> {
   const converted = join(proxyHome, "viabedrock", "server_packs", "converted");

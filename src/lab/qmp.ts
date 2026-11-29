@@ -85,8 +85,8 @@ export function withQmpEffect<A, E, R>(
                       )
                     : Effect.succeed(message.return),
                 );
-              } catch (cause) {
-                fail(QmpError.make({ message: "Invalid QMP reply.", cause }));
+              } catch (error) {
+                fail(QmpError.make({ message: "Invalid QMP reply.", cause: error }));
                 return;
               }
             }

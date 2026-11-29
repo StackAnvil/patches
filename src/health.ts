@@ -66,7 +66,7 @@ export function prerequisiteCycles(series: Record<string, Series>): string[][] {
   const cycles: string[][] = [];
   function visit(key: string): void {
     const index = path.indexOf(key);
-    if (index >= 0) {
+    if (index !== -1) {
       cycles.push([...path.slice(index), key]);
       return;
     }

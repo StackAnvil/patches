@@ -75,14 +75,14 @@ function text(value: string): Buffer {
   return Buffer.concat([uint(bytes.length), bytes]);
 }
 class Reader {
-  offset = 0;
-  readonly bytes: Buffer;
+  public offset = 0;
+  public readonly bytes: Buffer;
 
-  constructor(bytes: Buffer) {
+  public constructor(bytes: Buffer) {
     this.bytes = bytes;
   }
 
-  take(length: number): Buffer {
+  public take(length: number): Buffer {
     if (!Number.isInteger(length) || length < 0 || this.offset + length > this.bytes.length) {
       throw new Error("Truncated fixture packet.");
     }
@@ -90,7 +90,7 @@ class Reader {
     this.offset += length;
     return result;
   }
-  uint(): number {
+  public uint(): number {
     let value = 0;
     for (let i = 0; i < 5; i++) {
       const part = this.take(1).readUInt8(0);
@@ -100,10 +100,10 @@ class Reader {
     }
     throw new Error("Unbounded fixture integer.");
   }
-  text(): string {
+  public text(): string {
     return this.take(this.uint()).toString("utf8");
   }
-  done(): void {
+  public done(): void {
     if (this.offset !== this.bytes.length) throw new Error("Unexpected fixture packet fields.");
   }
 }
@@ -246,7 +246,7 @@ export function buildFormFixtureJournal(
     }
   }
   const ids = new Set<number>();
-  forms.forEach((form, index) => {
+  for (const [index, form] of forms.entries()) {
     if (ids.has(form.id)) throw new Error("Duplicate fixture form ID.");
     ids.add(form.id);
     const data = Buffer.from(form.json);
@@ -258,7 +258,7 @@ export function buildFormFixtureJournal(
       nanos: cutoff + BigInt(5 + index * intervalSeconds) * 1_000_000_000n,
       payload: Buffer.concat([uint(100), uint(form.id), text(form.json)]),
     });
-  });
+  }
   const header = Buffer.alloc(8);
   header.writeUInt32BE(journalMagic);
   header.writeUInt32BE(protocol, 4);

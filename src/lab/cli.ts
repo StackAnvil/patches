@@ -15,6 +15,7 @@ import { vmMain } from "./vm.ts";
 import { isOneOf, parseJson, encodeIndentedJson, optionalEnv } from "../guards.ts";
 import { print, printError } from "../output.ts";
 import { pinnedBedrockRelease } from "../bedrock-release.ts";
+
 const privateRoot = join(root, ".stackanvil", "lab");
 const processFile = join(privateRoot, "processes.json");
 const serverHome = resolve(process.env["BEDROCK_SERVER_HOME"] ?? join(homedir(), "bedrock-server"));

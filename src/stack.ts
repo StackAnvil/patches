@@ -93,7 +93,7 @@ const applyPatch = Effect.fn("applyPatch")(function* (args: string[], dir: strin
   if (committer) return yield* git(args, dir);
 
   const text = yield* Effect.promise(() => readFile(patch, "utf8"));
-  const author = text.match(/^From: (.+) <([^<>]+)>$/mu);
+  const author = /^From: (.+) <([^<>]+)>$/mu.exec(text);
   if (!author) return yield* StackError.make({ message: `Patch has no author identity: ${patch}` });
   return yield* command("git", args, dir, {
     ...process.env,
@@ -553,7 +553,7 @@ export const rebuild = Effect.fn("rebuild")(function* (id: string) {
     for (const commit of session.remaining.slice(session.applied)) {
       const replay = yield* git(["cherry-pick", commit], dir).pipe(
         Effect.as(undefined),
-        Effect.catch((cause) => Effect.succeed(cause)),
+        Effect.catch((error) => Effect.succeed(error)),
       );
       if (replay && (yield* replayIsEmpty(dir))) {
         yield* dropEmptyReplay(id, dir, session);

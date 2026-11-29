@@ -168,10 +168,9 @@ export async function prepareSharedAddOnAssets(
       isPreparedManifest(prepared) &&
       prepared.source === identity.source &&
       prepared.images.sha256 === identity.images &&
-      (await verifyBuiltinAssets(library, version, coreImages).then(
-        () => true,
-        () => false,
-      ))
+      (await verifyBuiltinAssets(library, version, coreImages)
+        .then(() => true)
+        .catch(() => false))
     )
       return output;
   }

@@ -200,9 +200,9 @@ async function storedArtifact(home: string, sha256: string, source?: string): Pr
       await chmod(temporary, 0o400);
       if ((await artifactSha256(temporary)) !== sha256)
         throw new Error("Artifact SHA-256 changed while it was copied");
-      await link(temporary, path).catch((cause: unknown) => {
+      await link(temporary, path).catch((linkError: unknown) => {
         // Another import finished first. Its copy passed the same checksum before it was linked.
-        if (errorCode(cause) !== "EEXIST") throw cause;
+        if (errorCode(linkError) !== "EEXIST") throw linkError;
       });
     } finally {
       await rm(temporary, { force: true });
@@ -242,10 +242,10 @@ async function adoptRun(source: string, destination: string): Promise<boolean> {
     });
     await rename(temporary, destination);
     return true;
-  } catch (cause) {
+  } catch (migrationError) {
     // Another migration adopted the same run first.
     if (existsSync(destination)) return false;
-    throw cause;
+    throw migrationError;
   } finally {
     await rm(temporary, { recursive: true, force: true });
   }
@@ -490,23 +490,23 @@ async function invokeRea(args: string[], run: string, signal: AbortSignal): Prom
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
     });
-  } catch (cause) {
-    await writeFile(join(run, "evidence.json"), stringProperty(cause, "stdout") ?? "", {
+  } catch (reaError) {
+    await writeFile(join(run, "evidence.json"), stringProperty(reaError, "stdout") ?? "", {
       mode: 0o600,
     });
     await writeFile(
       join(run, "rea.stderr"),
-      stringProperty(cause, "stderr") ?? stringProperty(cause, "message") ?? "",
+      stringProperty(reaError, "stderr") ?? stringProperty(reaError, "message") ?? "",
       { mode: 0o600 },
     );
-    throw new Error(`REA failed. Preserved its output in ${run}`, { cause });
+    throw new Error(`REA failed. Preserved its output in ${run}`, { cause: reaError });
   }
   await writeFile(join(run, "evidence.json"), result.stdout, { mode: 0o600 });
   await writeFile(join(run, "rea.stderr"), result.stderr, { mode: 0o600 });
   try {
     return JSON.parse(result.stdout) as unknown;
-  } catch (cause) {
-    throw new Error(`Invalid REA JSON. Preserved its output in ${run}`, { cause });
+  } catch (parseError) {
+    throw new Error(`Invalid REA JSON. Preserved its output in ${run}`, { cause: parseError });
   }
 }
 
@@ -530,9 +530,9 @@ async function writePseudocode(
       text,
     ].join("\n"),
     { mode: 0o600, flag: "wx" },
-  ).catch((cause: unknown) => {
+  ).catch((writeError: unknown) => {
     // Another agent wrote the same file first.
-    if (errorCode(cause) !== "EEXIST") throw cause;
+    if (errorCode(writeError) !== "EEXIST") throw writeError;
   });
   return path;
 }
@@ -560,9 +560,9 @@ export interface StoredReaAnalysis {
 
 /** Completed analyses in one artifact's directory. Failed runs have no result.json and are skipped. */
 export async function storedReaAnalyses(directory: string): Promise<StoredReaAnalysis[]> {
-  const runs = await readdir(directory).catch((cause: unknown) => {
-    if (errorCode(cause) === "ENOENT") return [];
-    throw cause;
+  const runs = await readdir(directory).catch((readError: unknown) => {
+    if (errorCode(readError) === "ENOENT") return [];
+    throw readError;
   });
   const found: StoredReaAnalysis[] = [];
   for (const name of runs) {
@@ -727,8 +727,10 @@ export const analyzeReaFunction = Effect.fn("analyzeReaFunction")(function* (opt
       let identity: { id: string; profile: string };
       try {
         identity = validateReaEvidence(evidence, slice);
-      } catch (cause) {
-        throw new Error(`Invalid REA Evidence. Preserved its output in ${run}`, { cause });
+      } catch (evidenceError) {
+        throw new Error(`Invalid REA Evidence. Preserved its output in ${run}`, {
+          cause: evidenceError,
+        });
       }
       const pseudocode = hasPseudocode(evidence)
         ? await writePseudocode(run, identity.id, slice, evidence.normalized_result.pseudocode)
@@ -825,8 +827,10 @@ export const captureReaControl = Effect.fn("captureReaControl")(function* (optio
       let identity: ReturnType<typeof validateReaCapture>;
       try {
         identity = validateReaCapture(evidence);
-      } catch (cause) {
-        throw new Error(`Invalid REA capture. Preserved its output in ${run}`, { cause });
+      } catch (captureError) {
+        throw new Error(`Invalid REA capture. Preserved its output in ${run}`, {
+          cause: captureError,
+        });
       }
       await privateJson(join(run, "result.json"), {
         ...identity,
@@ -1001,8 +1005,8 @@ export async function reaMain(args: string[]): Promise<void> {
 if (import.meta.main) {
   try {
     await reaMain(process.argv.slice(2));
-  } catch (cause: unknown) {
-    printError(error(cause).message);
+  } catch (runError: unknown) {
+    printError(error(runError).message);
     process.exitCode = 1;
   }
 }

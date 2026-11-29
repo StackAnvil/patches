@@ -717,7 +717,7 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
       if (args[index] === "--reviewed-preview") index++;
     }
     const reviewedAt = args.indexOf("--reviewed-preview");
-    const reviewed = reviewedAt < 0 ? undefined : args[reviewedAt + 1];
+    const reviewed = reviewedAt === -1 ? undefined : args[reviewedAt + 1];
     if (args.includes("--apply") && (!reviewed || !/^[0-9a-f]{64}$/u.test(reviewed))) {
       throw new Error("Fixture creation requires --apply --reviewed-preview <preview-sha256>.");
     }
@@ -744,7 +744,7 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
   requireSessionOptions(args);
   const option = (name: string) => {
     const at = args.indexOf(name);
-    return at < 0 ? undefined : args[at + 1];
+    return at === -1 ? undefined : args[at + 1];
   };
   const seconds = Number(option("--seconds") ?? 120);
   const client = option("--client") ?? (mode === "replay" ? "addon" : "proxy");

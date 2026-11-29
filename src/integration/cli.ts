@@ -66,6 +66,7 @@ import {
 import { print, printError } from "../output.ts";
 import { joinNativeServer } from "../replay/native-menu.ts";
 import { launchBedrockDirect, stopBedrockDirect } from "../capture/bedrock-launcher.ts";
+
 const privateRoot = join(root, ".stackanvil", "integration");
 const captureCli = join(root, "src", "capture", "cli.ts");
 const captureUi = createCaptureUi({

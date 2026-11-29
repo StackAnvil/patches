@@ -312,10 +312,9 @@ export async function prepareOreUiShaper(
   const source = join(repositoryRoot, "native", "oreui-shaper");
   const host = hostOreUiShaperPlatform();
   if (id === "viafabricplus-bedrock" && !requireAllOreUiShapers() && host) {
-    const problem = await verifyOreUiShaper(directory, host, source).then(
-      () => undefined,
-      (error: unknown) => (error instanceof Error ? error.message : String(error)),
-    );
+    const problem = await verifyOreUiShaper(directory, host, source)
+      .then(() => undefined)
+      .catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
     if (problem !== undefined) {
       if (existsSync(join(directory, oreUiShaperResource, host)))
         print(`Rebuilding the OreUI shaper: ${problem}`);

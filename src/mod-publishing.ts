@@ -210,7 +210,7 @@ export async function publishCurseForge(
   );
 }
 
-if (import.meta.main) {
+async function main(): Promise<void> {
   const [platform, tag, manifestPath, changelogPath] = process.argv.slice(2);
   if (
     !platform ||
@@ -222,7 +222,8 @@ if (import.meta.main) {
     printError(
       "Usage: bun src/mod-publishing.ts <prepare|modrinth|curseforge> <tag> <manifest.json> <changelog.md>",
     );
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
   try {
     const artifact = await readPublishArtifact(manifestPath);
@@ -277,3 +278,5 @@ if (import.meta.main) {
     process.exitCode = 1;
   }
 }
+
+if (import.meta.main) await main();
