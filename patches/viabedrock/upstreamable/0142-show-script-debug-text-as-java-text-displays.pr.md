@@ -1,0 +1,30 @@
+## Purpose
+
+Servers that draw holograms with the `@minecraft/debug-utilities` script module send `PrimitiveShapesPacket` (328). ViaBedrock dropped the packet, so the text never appeared on Java. One public server draws its whole spawn hologram this way: a welcome message, a Discord link and live player counts per game mode.
+
+## Change
+
+Text shapes become Java text displays. Other shape types have no Java counterpart. The reader still parses their payloads so it reaches the next entry in the list.
+
+The display copies native 1.26.60 behavior:
+
+- **Position:** the text block's center sits half a line below the shape location.
+- **Color:** the shape color applies to unformatted text and to text after `§r`.
+- **Background:** a dark plate is drawn unless the script overrides it.
+- **Depth:** text stays visible through blocks, even with `depthTest` set.
+- **Rotation:** with `useRotation`, the text faces north at zero rotation. Each axis turns it right-handed, and the angles arrive in degrees.
+
+Attached shapes follow their entity. Shapes with a lifetime expire on their own. Dimension 3 means the script gave no dimension, so the shape shows in every dimension.
+
+## Validation
+
+- `PrimitiveShapeTrackerTest` parses four entries that BDS sent to the native client: a removal, a text, a box and an arrow. It also checks the anchor offset, the colors, the see-through flag and the yaw direction.
+- I compared native Bedrock 1.26.60 with the patched Java client on a BDS 1.26.66 world that has the Beta APIs experiment. Both drew the same scene: one-line and multi-line text, scale 2, a red shape color with `§a` and `§r` codes, the default and a transparent background, text behind a wall, and single-axis yaw, pitch and roll.
+- That server draws each hologram line twice: a dark copy, then a white copy about 0.04 blocks away. I recreated that pair on the probe world. Native and Java both kept the white copy on top, whether viewed from the north or the south.
+- The public server's spawn hologram now appears on Java.
+
+## Limits
+
+- Native hides the text when the HUD is hidden. Java text displays stay visible.
+- Native was compared only for single-axis rotations. Combined angles assume the order yaw, then pitch, then roll.
+- Line gap height and the backface options have no Java text display equivalent and are ignored.

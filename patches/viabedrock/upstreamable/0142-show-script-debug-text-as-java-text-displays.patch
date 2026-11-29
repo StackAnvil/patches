@@ -1,0 +1,668 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 16:00:43 +0100
+Subject: [PATCH] feat(shapes): show script debug text as Java text displays
+
+Servers that use the @minecraft/debug-utilities script module send
+PrimitiveShapesPacket (328) to draw holograms and labels. ViaBedrock
+left the packet unhandled, so those texts never appeared. Text shapes
+now become Java text displays. Lines, boxes, spheres and the other
+shape types have no Java counterpart and stay hidden.
+
+Each list entry adds, updates or removes a shape by network id. A
+removal carries only the id, so the reader treats every other field as
+optional. The extra payload's variant index follows the schema's
+payload order (arrow 1, text 2, box 3, ...), not the shape type enum.
+Every variant is read so the next entry starts at the right byte.
+
+Native 1.26.60 behavior, compared on a BDS 1.26.66 probe world with
+the Beta APIs experiment:
+- The text block's center sits half a line below the shape location,
+  so one line hangs down from it. Java text displays grow up from the
+  entity, so the translation moves the block down by (lines + 1) / 2
+  Java lines.
+- The shape color colors unformatted text and text after a reset,
+  rather than tinting formatted text.
+- Without a background override, native draws a dark plate like a
+  name tag. An override with alpha 0 hides it.
+- Text stays visible through blocks even when the script enables depth
+  testing, so the displays are always see-through.
+- Rotation arrives in degrees, although the schema says radians. At
+  zero the text faces north. Yaw, pitch and roll each turn it
+  right-handed around their axis. Only single-axis rotations were
+  compared, so the yaw, pitch, roll order for combined angles is an
+  assumption.
+- Hiding the HUD with F1 also hides the text natively. Java text
+  displays stay visible.
+
+An attached shape uses its location as an offset from the entity's
+feet and follows the entity each tick. Shapes with a time limit expire
+locally, although BDS also sends a removal when the time runs out.
+Dimension 3 means the script added the shape without a dimension, so
+it shows in every dimension. Line gap height and backface settings
+have no Java equivalent and are ignored.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShape.java b/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShape.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c10d71163ca610823ee90c18ff9314bcd18e7605
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShape.java
+@@ -0,0 +1,119 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ScriptModuleMinecraft_ScriptPrimitiveShapeType;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * One entry of a PrimitiveShapesPacket. Script debug shapes add, update and remove shapes by network id. A removal
++ * carries only the id, so every other field is optional on the wire.
++ */
++public record PrimitiveShape(long networkId, ScriptModuleMinecraft_ScriptPrimitiveShapeType type, Position3f location,
++                             Float scale, Position3f rotation, Float timeLeft, Float maxRenderDistance, Integer color,
++                             Integer dimension, Long attachedEntity, Text text) {
++
++    /** The dimension id that scripts send when they add a shape without a dimension. */
++    public static final int ANY_DIMENSION = 3;
++
++    public static List<PrimitiveShape> readList(final ByteBuf buffer) {
++        final int count = BedrockTypes.UNSIGNED_VAR_INT.read(buffer);
++        final List<PrimitiveShape> shapes = new ArrayList<>(count);
++        for (int i = 0; i < count; i++) {
++            shapes.add(read(buffer));
++        }
++        return shapes;
++    }
++
++    private static PrimitiveShape read(final ByteBuf buffer) {
++        final long networkId = BedrockTypes.UNSIGNED_VAR_LONG.read(buffer);
++        final Short type = optional(buffer, Types.UNSIGNED_BYTE);
++        final Position3f location = optional(buffer, BedrockTypes.POSITION_3F);
++        final Float scale = optional(buffer, BedrockTypes.FLOAT_LE);
++        final Position3f rotation = optional(buffer, BedrockTypes.POSITION_3F);
++        final Float timeLeft = optional(buffer, BedrockTypes.FLOAT_LE);
++        final Float maxRenderDistance = optional(buffer, BedrockTypes.FLOAT_LE);
++        final Integer color = optional(buffer, BedrockTypes.INT_LE);
++        final Integer dimension = optional(buffer, BedrockTypes.VAR_INT);
++        final Long attachedEntity = optional(buffer, BedrockTypes.VAR_LONG);
++        final Text text = readExtraData(buffer);
++        return new PrimitiveShape(networkId, type == null ? null : ScriptModuleMinecraft_ScriptPrimitiveShapeType.getByValue(type),
++                location, scale, rotation, timeLeft, maxRenderDistance, color, dimension, attachedEntity, text);
++    }
++
++    /**
++     * Reads the shape specific payload. Its variant index follows the payload order of the protocol schema, not the
++     * shape type enum, so every variant has to be read to reach the next shape.
++     */
++    private static Text readExtraData(final ByteBuf buffer) {
++        final int variant = BedrockTypes.UNSIGNED_VAR_INT.read(buffer);
++        switch (variant) {
++            case 0 -> {
++            }
++            case 1 -> { // Arrow
++                optional(buffer, BedrockTypes.POSITION_3F); // end location
++                optional(buffer, BedrockTypes.FLOAT_LE); // head length
++                optional(buffer, BedrockTypes.FLOAT_LE); // head radius
++                optional(buffer, Types.UNSIGNED_BYTE); // segments
++            }
++            case 2 -> {
++                return new Text(
++                        BedrockTypes.STRING.read(buffer),
++                        buffer.readBoolean(),
++                        optional(buffer, BedrockTypes.INT_LE),
++                        BedrockTypes.FLOAT_LE.readPrimitive(buffer),
++                        buffer.readBoolean(),
++                        buffer.readBoolean(),
++                        buffer.readBoolean());
++            }
++            case 3, 4 -> BedrockTypes.POSITION_3F.read(buffer); // Box bound or line end
++            case 5 -> buffer.readUnsignedByte(); // Sphere segments
++            case 6 -> { // Cylinder
++                buffer.skipBytes(Float.BYTES * 5);
++                buffer.readUnsignedByte();
++            }
++            case 7 -> { // Pyramid
++                BedrockTypes.FLOAT_LE.readPrimitive(buffer); // width
++                optional(buffer, BedrockTypes.FLOAT_LE); // depth
++                BedrockTypes.FLOAT_LE.readPrimitive(buffer); // height
++            }
++            case 8 -> { // Ellipsoid
++                BedrockTypes.POSITION_3F.read(buffer);
++                buffer.readUnsignedByte();
++            }
++            case 9 -> { // Cone
++                buffer.skipBytes(Float.BYTES * 3);
++                buffer.readUnsignedByte();
++            }
++            default -> throw new IllegalArgumentException("Unknown primitive shape payload: " + variant);
++        }
++        return null;
++    }
++
++    private static <T> T optional(final ByteBuf buffer, final Type<T> type) {
++        return buffer.readBoolean() ? type.read(buffer) : null;
++    }
++
++    public boolean removal() {
++        return this.type == null;
++    }
++
++    public boolean visibleIn(final int dimension) {
++        return this.dimension == null || this.dimension == ANY_DIMENSION || this.dimension == dimension;
++    }
++
++    public record Text(String text, boolean useRotation, Integer backgroundColor, float lineGapHeight, boolean depthTest,
++                       boolean showBackface, boolean showTextBackface) {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index 4ae6575fb624f6292633d4d67f97515ed8774d8b..121aa1bc3c121f049d677ef7221c91acc1bd7c26 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -102,6 +102,7 @@ public class BedrockProtocol
+         PlayPackets.register(this);
+         MultiStatePackets.register(this);
+         ResourcePackPackets.register(this);
++        PrimitiveShapePackets.register(this);
+         JoinPackets.register(this);
+         ChatPackets.register(this);
+         ClientPlayerPackets.register(this);
+@@ -194,6 +195,7 @@ public class BedrockProtocol
+ 
+         user.put(new InventoryTransactionRewriter(user));
+         user.put(new MapTracker(user));
++        user.put(new PrimitiveShapeTracker(user));
+         user.put(new EntityPropertyTracker(user));
+     }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
+index 3d1828361edff17bd83daa5097c0f0cc46b546b7..76ca08857d9153f406fe67fc531921f008bb9d37 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
+@@ -181,6 +181,7 @@ public enum ClientboundBedrockPackets implements ClientboundPacketType {
+     CONTAINER_REGISTRY_CLEANUP(MinecraftPacketIds.ContainerRegistryCleanup.getValue()),
+     MOVEMENT_EFFECT(MinecraftPacketIds.MovementEffect.getValue()),
+     CAMERA_AIM_ASSIST_PRESETS(MinecraftPacketIds.CameraAimAssistPresets.getValue()),
++    PRIMITIVE_SHAPES(MinecraftPacketIds.PrimitiveShapesPacket.getValue()),
+     PLAYER_VIDEO_CAPTURE(MinecraftPacketIds.PlayerVideoCapturePacket.getValue()),
+     PLAYER_UPDATE_ENTITY_OVERRIDES(MinecraftPacketIds.PlayerUpdateEntityOverridesPacket.getValue()),
+     PLAYER_LOCATION(MinecraftPacketIds.PlayerLocation.getValue()),
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PrimitiveShapePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PrimitiveShapePackets.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..54b00d3a618a3548d005bd66a5af39b3f08f4b41
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PrimitiveShapePackets.java
+@@ -0,0 +1,32 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.PrimitiveShape;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.PrimitiveShapeTracker;
++
++public final class PrimitiveShapePackets {
++
++    private PrimitiveShapePackets() {
++    }
++
++    public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.PRIMITIVE_SHAPES, null, wrapper -> {
++            wrapper.cancel();
++            final var input = Unpooled.wrappedBuffer(wrapper.read(Types.REMAINING_BYTES));
++            try {
++                wrapper.user().get(PrimitiveShapeTracker.class).apply(PrimitiveShape.readList(input));
++            } finally {
++                input.release();
++            }
++        });
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
+index e4e2a3eb2e9f0203a5093123171f00b8319a9d2c..586477aeffcbab382db2200510de1e23a515a3f2 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
+@@ -477,12 +477,20 @@ public class EntityTracker extends StoredObject {
+                 entity.tick();
+             }
+         }
++        final PrimitiveShapeTracker shapes = this.user().get(PrimitiveShapeTracker.class);
++        if (shapes != null) {
++            shapes.tick();
++        }
+     }
+ 
+     public void prepareForRespawn() {
+         for (Entity entity : this.entities.values()) {
+             entity.remove();
+         }
++        final PrimitiveShapeTracker shapes = this.user().get(PrimitiveShapeTracker.class);
++        if (shapes != null) {
++            shapes.onRespawn();
++        }
+     }
+ 
+     public Entity getEntityByRid(final long runtimeId) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTracker.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..26d05d1f64d780d3bbe34f72de381fa8f06e1fd8
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTracker.java
+@@ -0,0 +1,258 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StoredObject;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.Quaternion;
++import com.viaversion.viaversion.api.minecraft.Vector3d;
++import com.viaversion.viaversion.api.minecraft.Vector3f;
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_3;
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
++import com.viaversion.viaversion.libs.fastutil.longs.Long2ObjectOpenHashMap;
++import com.viaversion.viaversion.libs.fastutil.longs.Long2ObjectMap;
++import com.viaversion.viaversion.libs.mcstructs.text.Style;
++import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
++import com.viaversion.viaversion.libs.mcstructs.text.TextFormatting;
++import com.viaversion.viaversion.libs.mcstructs.text.components.StringComponent;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
++import net.raphimc.viabedrock.api.model.PrimitiveShape;
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.api.util.TextUtil;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ScriptModuleMinecraft_ScriptPrimitiveShapeType;
++import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Objects;
++import java.util.UUID;
++import java.util.concurrent.TimeUnit;
++
++/**
++ * Shows script debug text shapes as Java text displays. Other shape types have no Java counterpart and are ignored.
++ */
++public class PrimitiveShapeTracker extends StoredObject {
++
++    /** Java text displays draw text in 1/40 block pixels with ten pixel lines. */
++    static final float JAVA_LINE_HEIGHT = 10 * 0.025F;
++    /** The Java text display background when none is set, which the Bedrock text plate resembles. */
++    static final int DEFAULT_BACKGROUND = 0x40000000;
++    private static final byte BILLBOARD_FIXED = 0;
++    private static final byte BILLBOARD_CENTER = 3;
++    private static final Quaternion IDENTITY = new Quaternion(0F, 0F, 0F, 1F);
++    private static final byte STYLE_SEE_THROUGH = 0x02;
++    private static final int FULL_BRIGHTNESS = 15 << 4 | 15 << 20;
++
++    private final Long2ObjectMap<ShownText> texts = new Long2ObjectOpenHashMap<>();
++
++    public PrimitiveShapeTracker(final UserConnection user) {
++        super(user);
++    }
++
++    public void apply(final List<PrimitiveShape> shapes) {
++        for (PrimitiveShape shape : shapes) {
++            if (shape.removal() || shape.type() != ScriptModuleMinecraft_ScriptPrimitiveShapeType.Text || shape.text() == null) {
++                final ShownText removed = this.texts.remove(shape.networkId());
++                if (removed != null) {
++                    this.despawn(removed);
++                }
++                continue;
++            }
++
++            final ShownText shown = this.texts.computeIfAbsent(shape.networkId(), id -> new ShownText());
++            final boolean moved = shown.shape == null || !shown.shape.location().equals(shape.location())
++                    || !Objects.equals(shown.shape.attachedEntity(), shape.attachedEntity());
++            shown.shape = shape;
++            shown.expiresAt = shape.timeLeft() != null && shape.timeLeft() > 0F
++                    ? System.nanoTime() + (long) (shape.timeLeft() * TimeUnit.SECONDS.toNanos(1))
++                    : Long.MAX_VALUE;
++            if (shown.javaId != -1 && moved) {
++                this.despawn(shown);
++            }
++            this.refresh(shown, true);
++        }
++    }
++
++    public void tick() {
++        final long now = System.nanoTime();
++        final var iterator = this.texts.values().iterator();
++        while (iterator.hasNext()) {
++            final ShownText shown = iterator.next();
++            if (now >= shown.expiresAt) {
++                iterator.remove();
++                this.despawn(shown);
++            } else {
++                this.refresh(shown, false);
++            }
++        }
++    }
++
++    /** Removes the text entities before a dimension change. The next tick spawns the texts of the new dimension. */
++    public void onRespawn() {
++        for (ShownText shown : this.texts.values()) {
++            this.despawn(shown);
++        }
++    }
++
++    private void refresh(final ShownText shown, final boolean changed) {
++        final EntityTracker entityTracker = this.user().get(EntityTracker.class);
++        final ChunkTracker chunkTracker = this.user().get(ChunkTracker.class);
++        final Position3f position = entityTracker == null || chunkTracker == null ? null : this.position(shown.shape, entityTracker);
++        if (position == null || !shown.shape.visibleIn(chunkTracker.getDimension().ordinal())) {
++            this.despawn(shown);
++            return;
++        }
++
++        if (shown.javaId == -1) {
++            shown.javaId = entityTracker.getNextJavaEntityId();
++            shown.position = position;
++            final PacketWrapper addEntity = PacketWrapper.create(ClientboundPackets26_3.ADD_ENTITY, this.user());
++            addEntity.write(Types.VAR_INT, shown.javaId); // entity id
++            addEntity.write(Types.UUID, UUID.randomUUID()); // uuid
++            addEntity.write(Types.VAR_INT, EntityTypes26_3.TEXT_DISPLAY.getId()); // type id
++            addEntity.write(Types.DOUBLE, (double) position.x()); // x
++            addEntity.write(Types.DOUBLE, (double) position.y()); // y
++            addEntity.write(Types.DOUBLE, (double) position.z()); // z
++            addEntity.write(Types.LOW_PRECISION_VECTOR, Vector3d.ZERO); // velocity
++            addEntity.write(Types.BYTE, (byte) 0); // pitch
++            addEntity.write(Types.BYTE, (byte) 0); // yaw
++            addEntity.write(Types.BYTE, (byte) 0); // head yaw
++            addEntity.write(Types.VAR_INT, 0); // data
++            addEntity.send(BedrockProtocol.class);
++            this.sendData(shown);
++            return;
++        }
++
++        if (changed) {
++            this.sendData(shown);
++        }
++        if (!position.equals(shown.position)) {
++            shown.position = position;
++            final PacketWrapper positionSync = PacketWrapper.create(ClientboundPackets26_3.ENTITY_POSITION_SYNC, this.user());
++            positionSync.write(Types.VAR_INT, shown.javaId); // entity id
++            positionSync.write(Types.VAR_INT, 1); // Stepped
++            positionSync.write(Types.VAR_INT, 1); // 1 step
++            positionSync.write(Types.DOUBLE, (double) position.x()); // x
++            positionSync.write(Types.DOUBLE, (double) position.y()); // y
++            positionSync.write(Types.DOUBLE, (double) position.z()); // z
++            positionSync.write(Types.VAR_INT, 1); // interpolation step ticks
++            positionSync.write(Types.FLOAT, 0F); // yaw
++            positionSync.write(Types.FLOAT, 0F); // pitch
++            positionSync.write(Types.BOOLEAN, false); // on ground
++            positionSync.send(BedrockProtocol.class);
++        }
++    }
++
++    /** An attached shape uses its location as an offset from the entity's feet and waits until that entity exists. */
++    private Position3f position(final PrimitiveShape shape, final EntityTracker entityTracker) {
++        final Position3f location = shape.location() == null ? new Position3f(0F, 0F, 0F) : shape.location();
++        if (shape.attachedEntity() == null) {
++            return location;
++        }
++        final Entity entity = entityTracker.getEntityByUid(shape.attachedEntity());
++        return entity == null ? null : entity.position().subtract(0F, entity.eyeOffset(), 0F).add(location);
++    }
++
++    private void sendData(final ShownText shown) {
++        final ClientSettingsStorage settings = this.user().get(ClientSettingsStorage.class);
++        final PacketWrapper setEntityData = PacketWrapper.create(ClientboundPackets26_3.SET_ENTITY_DATA, this.user());
++        setEntityData.write(Types.VAR_INT, shown.javaId); // entity id
++        setEntityData.write(VersionedTypes.V26_3.entityDataList, javaEntityData(shown.shape, settings == null ? 0 : settings.viewDistance(),
++                BedrockProtocol.MAPPINGS.getJavaEntityDataFields().get(EntityTypes26_3.TEXT_DISPLAY)));
++        setEntityData.send(BedrockProtocol.class);
++    }
++
++    /**
++     * Maps a text shape to Java text display data. Native 1.26.60 draws the text centered half a line below its
++     * location, colors uncolored text with the shape color, keeps it visible through blocks even when the script asks
++     * for depth testing, and draws a dark plate unless the script overrides the background.
++     * <p>
++     * Text that uses its rotation faces north at zero rotation, while a Java text display faces south. The rotation
++     * arrives in degrees and turns the text right-handed around each axis, applied as yaw, pitch, then roll.
++     */
++    static List<EntityData> javaEntityData(final PrimitiveShape shape, final int viewDistanceChunks, final List<String> display) {
++        final var types = VersionedTypes.V26_3.entityDataTypes;
++        final PrimitiveShape.Text text = shape.text();
++        final float scale = shape.scale() == null ? 1F : shape.scale();
++        final int color = shape.color() == null ? 0xFFFFFFFF : shape.color();
++        final int lines = text.text().split("\n", -1).length;
++        final float renderDistance = shape.maxRenderDistance() != null && shape.maxRenderDistance() > 0F
++                ? shape.maxRenderDistance()
++                : viewDistanceChunks * 16F;
++
++        final TextComponent component = new StringComponent("")
++                .setStyle(new Style().setFormatting(new TextFormatting(color & 0xFFFFFF)))
++                .append(TextUtil.stringToTextComponent(text.text()));
++
++        final Vector3f anchorOffset = new Vector3f(0F, -(lines + 1) / 2F * JAVA_LINE_HEIGHT * scale, 0F);
++        final Quaternion rotation = text.useRotation() && shape.rotation() != null ? javaRotation(shape.rotation()) : IDENTITY;
++
++        final List<EntityData> data = new ArrayList<>();
++        data.add(new EntityData(display.indexOf(EntityDataFields.TRANSLATION), types.vector3FType, rotate(rotation, anchorOffset)));
++        data.add(new EntityData(display.indexOf(EntityDataFields.SCALE), types.vector3FType, new Vector3f(scale, scale, scale)));
++        data.add(new EntityData(display.indexOf(EntityDataFields.LEFT_ROTATION), types.quaternionType, rotation));
++        data.add(new EntityData(display.indexOf(EntityDataFields.BILLBOARD_RENDER_CONSTRAINTS), types.byteType, text.useRotation() ? BILLBOARD_FIXED : BILLBOARD_CENTER));
++        data.add(new EntityData(display.indexOf(EntityDataFields.BRIGHTNESS_OVERRIDE), types.varIntType, FULL_BRIGHTNESS));
++        data.add(new EntityData(display.indexOf(EntityDataFields.VIEW_RANGE), types.floatType, renderDistance / 64F));
++        data.add(new EntityData(display.indexOf(EntityDataFields.TEXT), types.componentType, TextUtil.textComponentToNbt(component)));
++        data.add(new EntityData(display.indexOf(EntityDataFields.LINE_WIDTH), types.varIntType, Integer.MAX_VALUE));
++        data.add(new EntityData(display.indexOf(EntityDataFields.BACKGROUND_COLOR), types.varIntType, text.backgroundColor() == null ? DEFAULT_BACKGROUND : text.backgroundColor()));
++        data.add(new EntityData(display.indexOf(EntityDataFields.TEXT_OPACITY), types.byteType, (byte) (color >>> 24)));
++        data.add(new EntityData(display.indexOf(EntityDataFields.STYLE_FLAGS), types.byteType, STYLE_SEE_THROUGH));
++        return data;
++    }
++
++    private static Quaternion javaRotation(final Position3f degrees) {
++        Quaternion rotation = axisAngle(0F, 1F, 0F, degrees.y());
++        rotation = multiply(rotation, axisAngle(1F, 0F, 0F, degrees.x()));
++        rotation = multiply(rotation, axisAngle(0F, 0F, 1F, degrees.z()));
++        return multiply(rotation, axisAngle(0F, 1F, 0F, 180F));
++    }
++
++    private static Quaternion axisAngle(final float x, final float y, final float z, final float degrees) {
++        final double half = Math.toRadians(degrees) / 2D;
++        final float sin = (float) Math.sin(half);
++        return new Quaternion(x * sin, y * sin, z * sin, (float) Math.cos(half));
++    }
++
++    private static Quaternion multiply(final Quaternion a, final Quaternion b) {
++        return new Quaternion(
++                a.w() * b.x() + a.x() * b.w() + a.y() * b.z() - a.z() * b.y(),
++                a.w() * b.y() - a.x() * b.z() + a.y() * b.w() + a.z() * b.x(),
++                a.w() * b.z() + a.x() * b.y() - a.y() * b.x() + a.z() * b.w(),
++                a.w() * b.w() - a.x() * b.x() - a.y() * b.y() - a.z() * b.z());
++    }
++
++    private static Vector3f rotate(final Quaternion q, final Vector3f v) {
++        final Quaternion rotated = multiply(multiply(q, new Quaternion(v.x(), v.y(), v.z(), 0F)), new Quaternion(-q.x(), -q.y(), -q.z(), q.w()));
++        return new Vector3f(rotated.x(), rotated.y(), rotated.z());
++    }
++
++    private void despawn(final ShownText shown) {
++        if (shown.javaId == -1) {
++            return;
++        }
++        final PacketWrapper removeEntities = PacketWrapper.create(ClientboundPackets26_3.REMOVE_ENTITIES, this.user());
++        removeEntities.write(Types.VAR_INT_ARRAY_PRIMITIVE, new int[]{shown.javaId}); // entity ids
++        removeEntities.send(BedrockProtocol.class);
++        shown.javaId = -1;
++    }
++
++    private static final class ShownText {
++
++        private PrimitiveShape shape;
++        private long expiresAt;
++        private int javaId = -1;
++        private Position3f position;
++
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTrackerTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..87ce2eabdfa710107b2303fd0ec77a46e86a454f
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTrackerTest.java
+@@ -0,0 +1,134 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.minecraft.Quaternion;
++import com.viaversion.viaversion.api.minecraft.Vector3f;
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import com.viaversion.nbt.tag.Tag;
++import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.ByteBufUtil;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.PrimitiveShape;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ScriptModuleMinecraft_ScriptPrimitiveShapeType;
++import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class PrimitiveShapeTrackerTest {
++
++    /**
++     * Four entries that BDS 1.26.66 sent to the native client for script debug shapes: a removal, a two line text
++     * without a background override, a box and an arrow.
++     */
++    private static final String NATIVE_SHAPES = "048a818080a080808001000000000000000000008a818080b080808001010401000060c0000068c20000d040010000803f01000000000000000000000000010000000001000080bf01ffffffff0106000210416e63686f720a54776f206c696e65730000000000000001009281808090808080010101010000c04000006cc200000041010000803f01000000000000000000000000010000000001000080bf01ffffffff010600030000803f0000803f0000803fa881808080808080010105010000c0c000006cc200000041010000803f01000000000000000000000000010000000001000080bf01ffffffff01060001010000c0c0000064c200000041010000803f010000003f0104";
++
++    private static final List<String> TEXT_DISPLAY_FIELDS = List.of(
++            EntityDataFields.TRANSLATION, EntityDataFields.SCALE, EntityDataFields.LEFT_ROTATION, EntityDataFields.BILLBOARD_RENDER_CONSTRAINTS,
++            EntityDataFields.BRIGHTNESS_OVERRIDE, EntityDataFields.VIEW_RANGE, EntityDataFields.TEXT,
++            EntityDataFields.LINE_WIDTH, EntityDataFields.BACKGROUND_COLOR, EntityDataFields.TEXT_OPACITY,
++            EntityDataFields.STYLE_FLAGS);
++
++    @BeforeAll
++    static void initializeStructuredDataKeys() throws Exception {
++        Class.forName("com.viaversion.viaversion.api.minecraft.data.StructuredDataKey");
++    }
++
++    @Test
++    void readsTextShapesBetweenRemovalsAndOtherShapeTypes() {
++        final ByteBuf buffer = Unpooled.wrappedBuffer(ByteBufUtil.decodeHexDump(NATIVE_SHAPES));
++        final List<PrimitiveShape> shapes = PrimitiveShape.readList(buffer);
++
++        assertEquals(0, buffer.readableBytes());
++        assertEquals(4, shapes.size());
++        assertTrue(shapes.get(0).removal());
++        final PrimitiveShape text = shapes.get(1);
++        assertEquals(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Text, text.type());
++        assertEquals(new Position3f(-3.5F, -58F, 6.5F), text.location());
++        assertEquals("Anchor\nTwo lines", text.text().text());
++        assertNull(text.text().backgroundColor());
++        assertTrue(text.visibleIn(1));
++        assertEquals(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Box, shapes.get(2).type());
++        assertEquals(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Arrow, shapes.get(3).type());
++        assertNull(shapes.get(3).text());
++    }
++
++    @Test
++    void hangsScaledTextBelowItsLocationAndShowsItThroughBlocks() {
++        final PrimitiveShape shape = text("One\nTwo\nThree", 2F, 0x80FFFFFF, null, -1F);
++        final List<EntityData> data = PrimitiveShapeTracker.javaEntityData(shape, 12, TEXT_DISPLAY_FIELDS);
++
++        final Vector3f translation = (Vector3f) value(data, EntityDataFields.TRANSLATION);
++        assertEquals(-1F, translation.y(), 1.0E-6F);
++        assertEquals(new Vector3f(2F, 2F, 2F), value(data, EntityDataFields.SCALE));
++        assertEquals((byte) 0x02, value(data, EntityDataFields.STYLE_FLAGS));
++        assertEquals(PrimitiveShapeTracker.DEFAULT_BACKGROUND, value(data, EntityDataFields.BACKGROUND_COLOR));
++        assertEquals((byte) 0x80, value(data, EntityDataFields.TEXT_OPACITY));
++        assertEquals(3F, (Float) value(data, EntityDataFields.VIEW_RANGE), 1.0E-6F);
++    }
++
++    @Test
++    void colorsUnformattedAndResetTextWithTheShapeColor() {
++        final PrimitiveShape shape = text("§aGreen §rPlain", 1F, 0xFFFF0000, 0, 8192F);
++        final List<EntityData> data = PrimitiveShapeTracker.javaEntityData(shape, 12, TEXT_DISPLAY_FIELDS);
++
++        final TextComponent text = ProtocolConstants.JAVA_TEXT_COMPONENT_SERIALIZER.deserializeNbtTree((Tag) value(data, EntityDataFields.TEXT));
++        assertEquals("Green Plain", text.asUnformattedString());
++        assertEquals(0xFF0000, text.getStyle().getColor().getRgbValue());
++        final List<TextComponent> parts = new ArrayList<>();
++        text.forEach(parts::add);
++        final TextComponent plain = parts.stream().filter(part -> part.asSingleString().equals("Plain")).findFirst().orElseThrow();
++        assertNull(plain.getStyle().getColor(), "reset text inherits the shape color");
++        assertEquals(0, value(data, EntityDataFields.BACKGROUND_COLOR));
++        assertEquals(128F, (Float) value(data, EntityDataFields.VIEW_RANGE), 1.0E-6F);
++    }
++
++    @Test
++    void turnsRotatedTextSoNativeYawNinetyFacesWest() {
++        final PrimitiveShape shape = new PrimitiveShape(1L, ScriptModuleMinecraft_ScriptPrimitiveShapeType.Text, new Position3f(0F, 0F, 0F),
++                1F, new Position3f(0F, 90F, 0F), 0F, -1F, 0xFFFFFFFF, PrimitiveShape.ANY_DIMENSION, null,
++                new PrimitiveShape.Text("Yaw 90", true, null, 0F, false, true, false));
++        final List<EntityData> data = PrimitiveShapeTracker.javaEntityData(shape, 12, TEXT_DISPLAY_FIELDS);
++
++        assertEquals((byte) 0, value(data, EntityDataFields.BILLBOARD_RENDER_CONSTRAINTS));
++        // A Java text display shows its text toward +z before the left rotation.
++        final Quaternion rotation = (Quaternion) value(data, EntityDataFields.LEFT_ROTATION);
++        final Vector3f front = rotate(rotation, new Vector3f(0F, 0F, 1F));
++        assertEquals(-1F, front.x(), 1.0E-5F);
++        assertEquals(0F, front.z(), 1.0E-5F);
++    }
++
++    private static Vector3f rotate(final Quaternion q, final Vector3f v) {
++        final float x = q.w() * v.x() + q.y() * v.z() - q.z() * v.y();
++        final float y = q.w() * v.y() + q.z() * v.x() - q.x() * v.z();
++        final float z = q.w() * v.z() + q.x() * v.y() - q.y() * v.x();
++        final float w = -q.x() * v.x() - q.y() * v.y() - q.z() * v.z();
++        return new Vector3f(
++                w * -q.x() + x * q.w() + y * -q.z() - z * -q.y(),
++                w * -q.y() - x * -q.z() + y * q.w() + z * -q.x(),
++                w * -q.z() + x * -q.y() - y * -q.x() + z * q.w());
++    }
++
++    private static PrimitiveShape text(final String value, final float scale, final int color, final Integer background, final float maxRenderDistance) {
++        return new PrimitiveShape(1L, ScriptModuleMinecraft_ScriptPrimitiveShapeType.Text, new Position3f(0F, 0F, 0F),
++                scale, new Position3f(0F, 0F, 0F), 0F, maxRenderDistance, color, PrimitiveShape.ANY_DIMENSION, null,
++                new PrimitiveShape.Text(value, false, background, 0F, true, false, false));
++    }
++
++    private static Object value(final List<EntityData> data, final String field) {
++        final int index = TEXT_DISPLAY_FIELDS.indexOf(field);
++        return data.stream().filter(entry -> entry.id() == index).findFirst().orElseThrow().getValue();
++    }
++
++}
