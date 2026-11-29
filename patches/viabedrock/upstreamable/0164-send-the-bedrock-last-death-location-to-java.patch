@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:44:42 +0100
+Subject: [PATCH] feat(entity): send the Bedrock last death location to Java
+
+ViaBedrock ignored the local player's PLAYER_LAST_DEATH_POS,
+PLAYER_LAST_DEATH_DIMENSION and PLAYER_HAS_DIED actor data and sent no
+last death location to Java, so a recovery compass always spun. The
+client player now derives the location from those three values. Java
+respawn packets carry it, because Java recreates the player on respawn.
+Clients that register the viabedrock:last_death_location_v1 channel
+also receive each change between respawns, such as the location that
+the server sends after login.
+
+Native evidence, Minecraft.Windows.exe 1.26.60.5 (protocol 2225,
+SHA-256 988f6a61403b4381aa41e6c66d64cce441b14e561a9b10f647c2758ef3f2672a),
+decompiled with REA one function at a time:
+
+- Player save loading at 0x1402c9fe0 reads "HasDiedBefore"
+  (0x14f5c899a), "DeathPositionX/Y/Z" and "DeathDimension"
+  (0x14f5900e3). It stores the position in synched data slot 127
+  (+0x3f8, type 6, BlockPos), the dimension in slot 128 (+0x400,
+  type 2, Int) and HasDiedBefore != 0 in slot 129 (+0x408, type 0,
+  Byte).
+- The artifact contains the recovery_compass item
+  ("recovery_compass_item" at 0x14f59dcd8).
+
+A player whose PLAYER_HAS_DIED byte is 0 has no location, even when the
+position slots hold values, and an unknown dimension id also gives no
+location. Java's recovery compass then spins. Java login has no actor
+data yet and still sends no location.
+
+This change does not trace the native recovery compass needle. Java
+points the needle at the location only in the same dimension.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/LastDeathLocation.java b/src/main/java/net/raphimc/viabedrock/api/model/LastDeathLocation.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f04b65246834629bf6f98f8fd5f8cab995b4feb1
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/LastDeathLocation.java
+@@ -0,0 +1,61 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.minecraft.GlobalBlockPosition;
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.enums.Dimension;
++
++/**
++ * The local player's last death location for recovery compasses. Java receives it in login and
++ * respawn packets, and clients with this channel also receive changes between respawns.
++ */
++public record LastDeathLocation(GlobalBlockPosition position) {
++
++    public static final String CHANNEL = "viabedrock:last_death_location_v1";
++    public static final LastDeathLocation NONE = new LastDeathLocation(null);
++    public static final Type<LastDeathLocation> TYPE = new Type<>(LastDeathLocation.class) {
++        @Override
++        public LastDeathLocation read(final ByteBuf buffer) {
++            if (Types.VAR_INT.readPrimitive(buffer) != 1) {
++                throw new IllegalArgumentException("Unsupported last death location payload version");
++            }
++            final LastDeathLocation location = new LastDeathLocation(Types.OPTIONAL_GLOBAL_POSITION.read(buffer));
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Unexpected last death location payload fields");
++            }
++            return location;
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final LastDeathLocation value) {
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.OPTIONAL_GLOBAL_POSITION.write(buffer, value.position());
++        }
++    };
++
++    /**
++     * Reads PLAYER_LAST_DEATH_POS (BlockPos), PLAYER_LAST_DEATH_DIMENSION (Int) and PLAYER_HAS_DIED
++     * (Byte). A player who has not died has no location, even when the position slots hold values.
++     */
++    public static LastDeathLocation fromActorData(final EntityData position, final EntityData dimension, final EntityData hasDied) {
++        if (hasDied == null || !(hasDied.value() instanceof Number died) || died.byteValue() == 0
++                || position == null || !(position.value() instanceof BlockPosition block)
++                || dimension == null || !(dimension.value() instanceof Number dimensionId)) {
++            return NONE;
++        }
++        final Dimension javaDimension = Dimension.getByValue(dimensionId.intValue());
++        if (javaDimension == null) {
++            return NONE;
++        }
++        return new LastDeathLocation(new GlobalBlockPosition(javaDimension.getKey(), block.x(), block.y(), block.z()));
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+index 817babce2d2f20efdab8da2033884f4560aff5bc..b26e17b122d151f492ac421613e15d5a303e6c7f 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+@@ -19,6 +19,7 @@ package net.raphimc.viabedrock.api.model.entity;
+ 
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.minecraft.GlobalBlockPosition;
+ import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.protocol.packet.State;
+@@ -35,6 +36,7 @@ import net.raphimc.viabedrock.protocol.PlayerActionPacketFactory;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.Direction;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.*;
+ import net.raphimc.viabedrock.protocol.data.enums.java.*;
+@@ -44,6 +46,7 @@ import net.raphimc.viabedrock.protocol.model.EntityAttribute;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+ import net.raphimc.viabedrock.api.model.PlayerInputPermissions;
+ import net.raphimc.viabedrock.api.model.FlightMovementContext;
++import net.raphimc.viabedrock.api.model.LastDeathLocation;
+ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+@@ -71,6 +74,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+     // Initial spawn and respawning
+     private boolean initiallySpawned;
++    private LastDeathLocation lastDeathLocation = LastDeathLocation.NONE;
+     private DimensionChangeInfo dimensionChangeInfo;
+     private boolean showingCredits;
+     private boolean wasInsideUnloadedChunk;
+@@ -450,6 +454,28 @@ public class ClientPlayerEntity extends PlayerEntity {
+             this.flightLegacyFriction = legacy;
+             this.sendFlightMovementSnapshot();
+         }
++        final LastDeathLocation lastDeathLocation = LastDeathLocation.fromActorData(this.entityData.get(ActorDataIds.PLAYER_LAST_DEATH_POS),
++                this.entityData.get(ActorDataIds.PLAYER_LAST_DEATH_DIMENSION), this.entityData.get(ActorDataIds.PLAYER_HAS_DIED));
++        if (!lastDeathLocation.equals(this.lastDeathLocation)) {
++            this.lastDeathLocation = lastDeathLocation;
++            this.sendLastDeathLocation();
++        }
++    }
++
++    /** Java respawn and login packets carry this location; recreating the player resets it. */
++    public GlobalBlockPosition lastDeathLocation() {
++        return this.lastDeathLocation.position();
++    }
++
++    private void sendLastDeathLocation() {
++        final ChannelStorage channels = this.user.get(ChannelStorage.class);
++        if (this.user.getProtocolInfo().getServerState() != State.PLAY || channels == null || !channels.hasChannel(LastDeathLocation.CHANNEL)) {
++            return;
++        }
++        final PacketWrapper payload = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, this.user);
++        payload.write(Types.STRING, LastDeathLocation.CHANNEL);
++        payload.write(LastDeathLocation.TYPE, this.lastDeathLocation);
++        payload.send(BedrockProtocol.class);
+     }
+ 
+     public boolean isInitiallySpawned() {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 3d7a88d873e8eb475e9f938deef69b347dd87737..1dfa1849d3a2fb3e611be1e0ec43e8d46ac6d665 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -247,7 +247,7 @@ public final class ClientPlayerPackets {
+                         wrapper.write(Types.OPTIONAL_VAR_INT, null); // previous game mode
+                         wrapper.write(Types.BOOLEAN, false); // is debug
+                         wrapper.write(Types.BOOLEAN, gameSession.isFlatGenerator()); // is flat
+-                        wrapper.write(Types.OPTIONAL_GLOBAL_POSITION, null); // last death position
++                        wrapper.write(Types.OPTIONAL_GLOBAL_POSITION, clientPlayer.lastDeathLocation()); // last death position
+                         wrapper.write(Types.VAR_INT, 0); // portal cooldown
+                         wrapper.write(Types.VAR_INT, 64); // sea level
+                         wrapper.write(Types.BYTE, (byte) (RespawnKeepFlag.ATTRIBUTE_MODIFIERS.getBit() | RespawnKeepFlag.ENTITY_DATA.getBit())); // keep data mask
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+index 79b6892b825ba90f025bae96e251685e2b516b8f..636e406154206673be9d2c5973da5bd478bdce77 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+@@ -196,7 +196,7 @@ public final class WorldPackets {
+             wrapper.write(Types.OPTIONAL_VAR_INT, null); // previous game mode
+             wrapper.write(Types.BOOLEAN, false); // is debug
+             wrapper.write(Types.BOOLEAN, gameSession.isFlatGenerator()); // is flat
+-            wrapper.write(Types.OPTIONAL_GLOBAL_POSITION, null); // last death position
++            wrapper.write(Types.OPTIONAL_GLOBAL_POSITION, clientPlayer.lastDeathLocation()); // last death position
+             wrapper.write(Types.VAR_INT, 0); // portal cooldown
+             wrapper.write(Types.VAR_INT, 64); // sea level
+             wrapper.write(Types.BYTE, (byte) (RespawnKeepFlag.ATTRIBUTE_MODIFIERS.getBit() | RespawnKeepFlag.ENTITY_DATA.getBit())); // keep data mask
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/LastDeathLocationTest.java b/src/test/java/net/raphimc/viabedrock/api/model/LastDeathLocationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..feda4f630125e0370035101c5717b40f62baa22a
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/LastDeathLocationTest.java
+@@ -0,0 +1,59 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.minecraft.GlobalBlockPosition;
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class LastDeathLocationTest {
++
++    private static final EntityData POSITION = new EntityData(ActorDataIds.PLAYER_LAST_DEATH_POS.getValue(),
++            EntityDataTypesBedrock.BLOCK_POSITION, new BlockPosition(-20, 64, 33));
++    private static final EntityData NETHER = new EntityData(ActorDataIds.PLAYER_LAST_DEATH_DIMENSION.getValue(),
++            EntityDataTypesBedrock.INT, 1);
++
++    @Test
++    void deathDataPointsTheRecoveryCompassAtTheDeathDimension() {
++        assertEquals(new GlobalBlockPosition("minecraft:the_nether", -20, 64, 33),
++                LastDeathLocation.fromActorData(POSITION, NETHER, hasDied(1)).position());
++    }
++
++    @Test
++    void playerWhoHasNotDiedHasNoLocation() {
++        assertNull(LastDeathLocation.fromActorData(POSITION, NETHER, hasDied(0)).position());
++        assertNull(LastDeathLocation.fromActorData(POSITION, NETHER, null).position());
++        assertNull(LastDeathLocation.fromActorData(null, NETHER, hasDied(1)).position());
++    }
++
++    @Test
++    void unknownDimensionHasNoLocation() {
++        final EntityData unknown = new EntityData(ActorDataIds.PLAYER_LAST_DEATH_DIMENSION.getValue(), EntityDataTypesBedrock.INT, 7);
++        assertNull(LastDeathLocation.fromActorData(POSITION, unknown, hasDied(1)).position());
++    }
++
++    @Test
++    void payloadRoundTripsPresentAndClearedLocations() {
++        final LastDeathLocation present = new LastDeathLocation(new GlobalBlockPosition("minecraft:overworld", 1, -2, 3));
++        for (LastDeathLocation location : new LastDeathLocation[]{LastDeathLocation.NONE, present}) {
++            final ByteBuf buffer = Unpooled.buffer();
++            LastDeathLocation.TYPE.write(buffer, location);
++            assertEquals(location, LastDeathLocation.TYPE.read(buffer));
++        }
++    }
++
++    private static EntityData hasDied(final int value) {
++        return new EntityData(ActorDataIds.PLAYER_HAS_DIED.getValue(), EntityDataTypesBedrock.BYTE, (byte) value);
++    }
++
++}

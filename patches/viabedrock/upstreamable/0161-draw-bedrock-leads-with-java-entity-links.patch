@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:19:01 +0100
+Subject: [PATCH] feat(entities): draw Bedrock leads with Java entity links
+
+Bedrock synchronizes a lead through actor data: LEASH_HOLDER (37) holds
+the holder's actor unique ID and the LEASHED flag (30) follows it. Java
+draws a lead only after a set entity link packet, so leads on mobs,
+boats and fence knots were invisible.
+
+Native 1.26.60.5 (protocol 2225) evidence, REA:
+- Actor::setLeashHolder (0x140b951a0) sets LEASHED to (id != -1) and
+  writes the int64 data item at index 37.
+- The actor virtual at 0x140b95130 reapplies the holder from synched
+  data and treats a missing item or holder 0 as -1.
+- Actor::handleEntityEvent (0x140bb2150) dispatches LEASH_DESTROYED
+  (63) to 0x140bb21d4. It updates or releases the actor's rope
+  simulation (actor + 0xa8) by its data and then calls setLeashHolder(-1).
+  It spawns no particle and plays no sound; the server sends the knot
+  sound itself. The handler's raw jump-table index is the protocol value
+  minus one, which FEED (57) confirms by decoding its item data.
+
+Track the holder with the entity reference tracker, keyed by the
+leashed actor's lifetime and the holder's unique ID. Send a link after
+the holder's Java spawn, clear it when the holder unloads, and send the
+new Java ID when it returns. Java keeps a removed holder entity until
+another link replaces it, so the clear is required to stop a lead to a
+stale position. The local player resolves through the same lookup, so a
+lead held by the client player attaches to the Java player. Leash knots
+already map to Java leash knot entities.
+
+LEASH_DESTROYED applies the native setter: it clears LEASHED and
+LEASH_HOLDER locally, which removes the Java lead.
+
+Limits: Java implements Leashable only for mobs and boats, so leads on
+other Bedrock actors stay invisible. Java draws its own lead curve; the
+native rope simulation and the short rope remnant after a break with
+non-zero event data have no Java counterpart.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 8159fefaa9d3bdc258281a005b4fcc36de8bccc7..49c2cd619ee97e42a74c549d7a89213e5d9b5644 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -59,6 +59,7 @@ import net.raphimc.viabedrock.protocol.data.enums.Direction;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ParticleType;
++import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.*;
+ import net.raphimc.viabedrock.protocol.data.enums.java.AnimateAction;
+ import net.raphimc.viabedrock.protocol.data.enums.java.Relative;
+@@ -664,6 +665,10 @@ public final class EntityPackets {
+                         livingEntity.sendAttribute("minecraft:health");
+                     }
+                 }
++                case LEASH_DESTROYED -> {
++                    wrapper.cancel();
++                    dropLeash(wrapper.user(), entity);
++                }
+                 default -> {
+                     wrapper.cancel();
+                     // TODO: Handle remaining events
+@@ -967,6 +972,25 @@ public final class EntityPackets {
+         wrapper.write(Types.LOW_PRECISION_VECTOR, new Vector3d(motion.x(), motion.y(), motion.z())); // velocity
+     }
+ 
++    /**
++     * The native actor handler clears the holder with the same setter as a server update: LEASHED off and LEASH_HOLDER -1.
++     * Its only other effect is on the native rope simulation, which Java does not have.
++     */
++    static void dropLeash(final UserConnection user, final Entity entity) {
++        final EntityData flags = entity.entityData().get(ActorDataIds.RESERVED_0);
++        if (flags != null && flags.value() instanceof Long mask) {
++            entity.entityData().put(ActorDataIds.RESERVED_0, new EntityData(flags.id(), flags.dataType(), mask & ~(1L << ActorFlags.LEASHED.getValue())));
++        }
++        final List<EntityData> javaEntityData = new ArrayList<>();
++        entity.updateEntityData(new EntityData[]{new EntityData(ActorDataIds.LEASH_HOLDER.getValue(), EntityDataTypesBedrock.LONG, -1L)}, javaEntityData);
++        if (!javaEntityData.isEmpty()) {
++            final PacketWrapper setEntityData = PacketWrapper.create(ClientboundPackets26_3.SET_ENTITY_DATA, user);
++            setEntityData.write(Types.VAR_INT, entity.javaId()); // entity id
++            setEntityData.write(VersionedTypes.V26_3.entityDataList, javaEntityData); // entity data
++            setEntityData.send(BedrockProtocol.class);
++        }
++    }
++
+     /**
+      * Native Squid and GlowSquid handle only the fleeing event: an ink emitter of 15 particles, or 8 for a baby, five
+      * ink bubbles, and the class's ink squirt sound. Java ink particles stand in for both emitters.
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+index d6e532cd40c152ecfd5f129965782dad53732a68..a65360163bd97c9342ef2d79b2edbb3e32660159 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+@@ -478,6 +478,7 @@ public final class EntityMetadataRewriter {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received OWNER for non-TAMEABLE_ANIMAL entity " + entity.type());
+                 }
+             }
++            case LEASH_HOLDER -> entityTracker.references().updateLeashHolder(user, entity, readNumber(entityData).longValue());
+             case FUSE_TIME -> {
+                 final int fuseTime = readNumber(entityData).intValue();
+                 if (entity.javaType().is(EntityTypes26_3.TNT)) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityReferenceTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityReferenceTracker.java
+index 995874f83ae05d9f3f048fdf1734018d6a9ac09c..092465ebd79cc66627ab64d85463b5626d99136e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityReferenceTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityReferenceTracker.java
+@@ -50,6 +50,29 @@ public final class EntityReferenceTracker {
+         sendProjectileMessage(user, projectileOwner(source, this.bind(source, Kind.PROJECTILE_OWNER, targetId)));
+     }
+ 
++    /**
++     * Follows a native LEASH_HOLDER value with Java entity links. Native holder 0 means no holder, like -1.
++     * Java can only attach a lead to mobs and boats.
++     */
++    public void updateLeashHolder(final UserConnection user, final Entity source, final long holderId) {
++        if (!isLeashable(source.javaType())) {
++            return;
++        }
++        final long targetId = holderId == 0L ? Kind.LEASH_HOLDER.emptyId : holderId;
++        final EnumMap<Kind, Binding> bindings = this.sources.get(source);
++        final Binding previous = bindings == null ? null : bindings.get(Kind.LEASH_HOLDER);
++        if (previous == null ? targetId == Kind.LEASH_HOLDER.emptyId : previous.targetId == targetId) {
++            // Spawn and removal hooks keep an unchanged holder's Java link current.
++            return;
++        }
++        sendLeashLink(user, new LeashLink(source, this.bind(source, Kind.LEASH_HOLDER, targetId)));
++    }
++
++    public static boolean isLeashable(final EntityTypes26_3 type) {
++        // Java implements Leashable only on mobs and boats.
++        return type.isOrHasParent(EntityTypes26_3.MOB) || type.isOrHasParent(EntityTypes26_3.ABSTRACT_BOAT);
++    }
++
+     public static boolean isProjectile(final EntityTypes26_3 type) {
+         // ViaVersion groups fireballs separately from its projectile metadata family.
+         return type.isOrHasParent(EntityTypes26_3.PROJECTILE) || type.isOrHasParent(EntityTypes26_3.ABSTRACT_FIREBALL);
+@@ -100,7 +123,7 @@ public final class EntityReferenceTracker {
+ 
+     /** Call only after the target's Java spawn packet has been sent. */
+     public Updates actorSpawned(final Entity target) {
+-        final Updates updates = new Updates(new LinkedHashMap<>(), new ArrayList<>());
++        final Updates updates = new Updates(new LinkedHashMap<>(), new ArrayList<>(), new ArrayList<>());
+         if (this.lookup.apply(target.uniqueId()) != target) {
+             return updates;
+         }
+@@ -115,7 +138,7 @@ public final class EntityReferenceTracker {
+ 
+     public Updates actorRemoved(final Entity actor) {
+         final EnumMap<Kind, Binding> owned = this.sources.remove(actor);
+-        final Updates updates = new Updates(new LinkedHashMap<>(), new ArrayList<>());
++        final Updates updates = new Updates(new LinkedHashMap<>(), new ArrayList<>(), new ArrayList<>());
+         if (owned != null) {
+             owned.values().forEach(this::detach);
+             if (owned.containsKey(Kind.PROJECTILE_OWNER)) {
+@@ -139,11 +162,15 @@ public final class EntityReferenceTracker {
+             metadata.send(BedrockProtocol.class);
+         });
+         updates.owners.forEach(message -> sendProjectileMessage(user, message));
++        updates.leashes.forEach(link -> sendLeashLink(user, link));
+     }
+ 
+     private static void addUpdate(final Updates updates, final Binding binding, final Entity target) {
+         if (binding.kind == Kind.PROJECTILE_OWNER) {
+             updates.owners.add(projectileOwner(binding.source, target));
++        } else if (binding.kind == Kind.LEASH_HOLDER) {
++            // Java keeps a removed holder until a new link replaces it, so an unloaded holder must clear the lead.
++            updates.leashes.add(new LeashLink(binding.source, target));
+         } else {
+             updates.metadata.computeIfAbsent(binding.source, ignored -> new ArrayList<>())
+                     .add(metadata(binding.source, binding.kind, target));
+@@ -155,6 +182,13 @@ public final class EntityReferenceTracker {
+                 : new NativeProjectileOwnerMessage.Target(target.javaUuid(), target.javaId(), target instanceof ClientPlayerEntity));
+     }
+ 
++    private static void sendLeashLink(final UserConnection user, final LeashLink link) {
++        final PacketWrapper entityLink = PacketWrapper.create(ClientboundPackets26_3.SET_ENTITY_LINK, user);
++        entityLink.write(Types.INT, link.source.javaId()); // source id
++        entityLink.write(Types.INT, link.holder == null ? 0 : link.holder.javaId()); // holder id
++        entityLink.send(BedrockProtocol.class);
++    }
++
+     private static void sendProjectileMessage(final UserConnection user, final NativeProjectileOwnerMessage message) {
+         final ChannelStorage channels = user.get(ChannelStorage.class);
+         if (channels != null && channels.hasChannel(NativeProjectileOwnerMessage.CHANNEL)
+@@ -182,7 +216,10 @@ public final class EntityReferenceTracker {
+                 target == null ? 0 : target.javaId() + (kind == Kind.FISHING_TARGET ? 1 : 0));
+     }
+ 
+-    public record Updates(Map<Entity, List<EntityData>> metadata, List<NativeProjectileOwnerMessage> owners) {
++    public record Updates(Map<Entity, List<EntityData>> metadata, List<NativeProjectileOwnerMessage> owners, List<LeashLink> leashes) {
++    }
++
++    public record LeashLink(Entity source, Entity holder) {
+     }
+ 
+     public enum Kind {
+@@ -192,7 +229,8 @@ public final class EntityReferenceTracker {
+         WITHER_TARGET_A(EntityDataFields.TARGET_A, -1L, false),
+         WITHER_TARGET_B(EntityDataFields.TARGET_B, -1L, false),
+         WITHER_TARGET_C(EntityDataFields.TARGET_C, -1L, false),
+-        PROJECTILE_OWNER(null, -1L, false);
++        PROJECTILE_OWNER(null, -1L, false),
++        LEASH_HOLDER(null, -1L, false);
+ 
+         private final String field;
+         private final long emptyId;
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
+index 334a94c97ab70b2c6d3f7a8de54b2ed5d39e2e2f..494fed76035d3525fef677a5fd8af018659341d1 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
+@@ -42,6 +42,8 @@ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.WorldPacketBuffer;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ActorEvent;
+ import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
+@@ -73,6 +75,7 @@ class EntityReferenceMetadataTest {
+     private final List<PacketType> packetOrder = new ArrayList<>();
+     private final List<NativeProjectileOwnerMessage> owners = new ArrayList<>();
+     private final List<Spawn> spawns = new ArrayList<>();
++    private final List<Link> links = new ArrayList<>();
+ 
+     @BeforeAll
+     static void initializeTypes() throws Exception {
+@@ -165,6 +168,9 @@ class EntityReferenceMetadataTest {
+                                     } finally {
+                                         buffer.release();
+                                     }
++                                } else if (this.getPacketType() == ClientboundPackets26_3.SET_ENTITY_LINK) {
++                                    this.resetReader();
++                                    EntityReferenceMetadataTest.this.links.add(new Link(this.read(Types.INT), this.read(Types.INT)));
+                                 } else if (this.getPacketType() == ClientboundPackets26_3.SET_ENTITY_DATA) {
+                                     this.resetReader();
+                                     EntityReferenceMetadataTest.this.sent.add(new MetadataUpdate(this.read(Types.VAR_INT),
+@@ -483,6 +489,83 @@ class EntityReferenceMetadataTest {
+                 new EntityData[]{new EntityData(ActorDataIds.OWNER.getValue(), EntityDataTypesBedrock.LONG, 0L)}));
+     }
+ 
++    @Test
++    void linksLeadsToHoldersThatSpawnLaterAndClearsThemWhileTheHolderIsUnloaded() {
++        final Entity cow = this.tracker.addEntity(this.actor(EntityTypes26_3.COW), false);
++        final long holderId = -231928233983L;
++        assertTrue(this.update(cow, ActorDataIds.LEASH_HOLDER, holderId).isEmpty());
++        assertEquals(new Link(cow.javaId(), 0), this.links.remove(0));
++        final Entity late = this.target(holderId, 41);
++        this.tracker.entitySpawned(late);
++        assertEquals(new Link(cow.javaId(), 41), this.links.remove(0));
++        this.tracker.removeEntity(late);
++        assertEquals(new Link(cow.javaId(), 0), this.links.remove(0));
++        assertEquals(holderId, (long) cow.entityData().get(ActorDataIds.LEASH_HOLDER).value());
++        final Entity returned = this.target(holderId, 52);
++        this.tracker.entitySpawned(returned);
++        assertEquals(new Link(cow.javaId(), 52), this.links.remove(0));
++        this.tracker.removeEntity(cow);
++        this.tracker.removeEntity(returned);
++        this.tracker.entitySpawned(this.target(holderId, 53));
++        assertTrue(this.links.isEmpty());
++        assertTrue(this.sent.isEmpty());
++    }
++
++    @Test
++    void clearsLeadsForHolderZeroOrMinusOneAndSkipsUnchangedHolders() {
++        final Entity knot = this.target(-7L, 61);
++        final Entity cow = this.tracker.addEntity(this.actor(EntityTypes26_3.COW), false);
++        this.update(cow, ActorDataIds.LEASH_HOLDER, -1L);
++        assertTrue(this.links.isEmpty());
++        this.update(cow, ActorDataIds.LEASH_HOLDER, knot.uniqueId());
++        this.update(cow, ActorDataIds.LEASH_HOLDER, knot.uniqueId());
++        assertEquals(List.of(new Link(cow.javaId(), 61)), this.links);
++        this.links.clear();
++        // The native client treats holder 0 like -1 (REA 0x140b95130).
++        this.update(cow, ActorDataIds.LEASH_HOLDER, 0L);
++        this.update(cow, ActorDataIds.LEASH_HOLDER, -1L);
++        assertEquals(List.of(new Link(cow.javaId(), 0)), this.links);
++    }
++
++    @Test
++    void linksLeadsOnlyForJavaLeashableActors() {
++        final Entity holder = this.target(-7L, 61);
++        final Entity boat = this.tracker.addEntity(this.actor(EntityTypes26_3.OAK_BOAT), false);
++        this.update(boat, ActorDataIds.LEASH_HOLDER, holder.uniqueId());
++        assertEquals(List.of(new Link(boat.javaId(), 61)), this.links);
++        this.links.clear();
++        this.update(this.tracker.addEntity(new Entity(this.user, 11, 11, EntityTypes26_3.ARMOR_STAND.identifier(), 6,
++                UUID.randomUUID(), EntityTypes26_3.ARMOR_STAND), false), ActorDataIds.LEASH_HOLDER, holder.uniqueId());
++        assertTrue(this.links.isEmpty());
++    }
++
++    @Test
++    void leashDestroyedEventDropsTheLeadLikeTheNativeHolderSetter() throws Exception {
++        final Entity holder = this.target(-7L, 61);
++        final Entity cow = this.tracker.addEntity(this.actor(EntityTypes26_3.COW), false);
++        final long leashed = 1L << ActorFlags.LEASHED.getValue();
++        cow.updateEntityData(new EntityData[]{new EntityData(ActorDataIds.LEASH_HOLDER.getValue(), EntityDataTypesBedrock.LONG, holder.uniqueId())},
++                new ArrayList<>());
++        cow.entityData().put(ActorDataIds.RESERVED_0, new EntityData(ActorDataIds.RESERVED_0.getValue(), EntityDataTypesBedrock.LONG, leashed | 1L));
++        this.links.clear();
++        final var input = Unpooled.buffer();
++        try {
++            BedrockTypes.UNSIGNED_VAR_LONG.write(input, cow.runtimeId());
++            Types.UNSIGNED_BYTE.write(input, (short) ActorEvent.LEASH_DESTROYED.getValue());
++            BedrockTypes.VAR_INT.write(input, 1);
++            BedrockTypes.OPTIONAL_POSITION_3F.write(input, null);
++            new TestProtocol().transform(Direction.CLIENTBOUND, State.PLAY, PacketWrapper.create(ClientboundBedrockPackets.ENTITY_EVENT, input, this.user));
++            fail("The actor event has no Java packet of its own");
++        } catch (final CancelException expected) {
++            // The lead is cleared through an entity link packet.
++        } finally {
++            input.release();
++        }
++        assertEquals(List.of(new Link(cow.javaId(), 0)), this.links);
++        assertEquals(-1L, (long) cow.entityData().get(ActorDataIds.LEASH_HOLDER).value());
++        assertEquals(1L, (long) cow.entityData().get(ActorDataIds.RESERVED_0).value());
++    }
++
+     private void spawnActor(final long uniqueId, final EntityTypes26_3 type, final EntityData[] data) throws Exception {
+         this.replaceMapping("bedrockToJavaEntities", Map.of(type.identifier(), type));
+         final Field typeId = EntityTypes26_3.class.getDeclaredField("id");
+@@ -570,6 +653,9 @@ class EntityReferenceMetadataTest {
+     private record Spawn(int id, UUID uuid, int owner) {
+     }
+ 
++    private record Link(int source, int holder) {
++    }
++
+     private record MetadataUpdate(int entityId, List<EntityData> data) {
+     }
+ 

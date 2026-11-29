@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:43:57 +0100
+Subject: [PATCH] feat(blocks): color Bedrock cauldron liquids like the native
+ client
+
+Bedrock shows a potion or dye in a water cauldron with its own color.
+Java water cauldrons have no block entity and always use the biome water
+tint. ViaBedrock sends the native liquid of each cauldron on
+viabedrock:cauldron_liquid_v1.
+
+Keep that color per position and wrap the Java water cauldron tint
+source. A dyed cauldron uses its dye color. A potion uses the color that
+Java's PotionContents gives the mapped potion, which is the native mixing
+rule (visible effect colors weighted by amplifier + 1, 0x385DC6 without
+effects; 0x14355ee20 in 1.26.60.5). Plain water removes the entry and
+keeps the Java tint. A changed color rebuilds the cauldron's section.
+
+Section builds read the colors off the render thread, so they live in a
+concurrent map. The wrapper stays the same for the same Java tint list,
+so a caller may cache it. Colors clear on disconnect. Lava and powder
+snow cauldrons are not water cauldrons and keep their Java look.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index 0c66fc7dfaeed3bdff1e54e63819e2498929280a..b121c673bddd6db30f80d0fa4f9ed68d7934c8d2 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -22,6 +22,8 @@
+ package com.viaversion.viafabricplus.bedrock;
+ 
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockMapIcons;
++import com.viaversion.viafabricplus.bedrock.block.BedrockCauldronLiquids;
++import com.viaversion.viafabricplus.bedrock.block.CauldronLiquidPayload;
+ import com.viaversion.viafabricplus.bedrock.appearance.MapDecorationsPayload;
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockSkinChange;
+ 
+@@ -264,6 +266,10 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+         ClientPlayNetworking.registerGlobalReceiver(MapDecorationsPayload.TYPE,
+             (payload, context) -> BedrockMapIcons.accept(payload.message()));
+         ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> client.execute(BedrockMapIcons::clear));
++        PayloadTypeRegistry.clientboundPlay().register(CauldronLiquidPayload.TYPE, CauldronLiquidPayload.CODEC);
++        ClientPlayNetworking.registerGlobalReceiver(CauldronLiquidPayload.TYPE,
++            (payload, context) -> BedrockCauldronLiquids.accept(payload.message()));
++        ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> client.execute(BedrockCauldronLiquids::clear));
+         PayloadTypeRegistry.clientboundPlay().register(LocatorBarPayload.TYPE, LocatorBarPayload.CODEC);
+         ClientPlayConnectionEvents.INIT.register((listener, client) ->
+             ClientPlayNetworking.registerReceiver(LocatorBarPayload.TYPE,
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCauldronLiquids.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCauldronLiquids.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5e492a50453c3673e3d648b1bf05f63a14b8703
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCauldronLiquids.java
+@@ -0,0 +1,116 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.block;
++
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.color.block.BlockTintSource;
++import net.minecraft.client.renderer.block.BlockAndTintGetter;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.SectionPos;
++import net.minecraft.core.registries.Registries;
++import net.minecraft.resources.Identifier;
++import net.minecraft.resources.ResourceKey;
++import net.minecraft.world.item.alchemy.PotionContents;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.block.state.properties.Property;
++import net.raphimc.viabedrock.api.model.CauldronLiquidMessage;
++
++import java.util.List;
++import java.util.OptionalInt;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++
++/**
++ * Bedrock colors water cauldrons that hold a potion or dye. Java water cauldrons have no block entity, so the
++ * native color is kept per position and replaces the Java water tint there. Plain water keeps the Java tint.
++ */
++public final class BedrockCauldronLiquids {
++    // Section builds read the colors off the render thread.
++    private static final Map<Long, Integer> COLORS = new ConcurrentHashMap<>();
++    private static volatile Wrapped wrapped;
++
++    private BedrockCauldronLiquids() {}
++
++    public static void accept(final CauldronLiquidMessage message) {
++        final var position = message.position();
++        final long key = BlockPos.asLong(position.x(), position.y(), position.z());
++        final var level = Minecraft.getInstance().level;
++        if (store(key, color(message)) && level != null) {
++            level.setSectionDirtyWithNeighbors(SectionPos.blockToSectionCoord(position.x()),
++                SectionPos.blockToSectionCoord(position.y()), SectionPos.blockToSectionCoord(position.z()));
++        }
++    }
++
++    /** Returns whether the color at that position changed, so its section needs a rebuild. */
++    static boolean store(final long key, final OptionalInt color) {
++        final Integer previous = color.isPresent() ? COLORS.put(key, color.getAsInt()) : COLORS.remove(key);
++        return color.isPresent() ? previous == null || previous != color.getAsInt() : previous != null;
++    }
++
++    private static OptionalInt color(final CauldronLiquidMessage message) {
++        return switch (message.kind()) {
++            case WATER -> OptionalInt.empty();
++            case DYE -> OptionalInt.of(message.argb());
++            case POTION -> potionColor(message.potion());
++        };
++    }
++
++    /** Bedrock mixes visible effect colors by amplifier + 1, the same rule as Java potion contents. */
++    private static OptionalInt potionColor(final String potion) {
++        final var level = Minecraft.getInstance().level;
++        final Identifier id = Identifier.tryParse(potion);
++        if (level == null || id == null) return OptionalInt.empty();
++        return level.registryAccess().lookupOrThrow(Registries.POTION).get(ResourceKey.create(Registries.POTION, id))
++            .map(holder -> OptionalInt.of(new PotionContents(holder).getColor()))
++            .orElse(OptionalInt.empty());
++    }
++
++    /**
++     * Wraps the Java water cauldron tint so native liquid colors replace it where the server set one. The wrapper
++     * reads the colors when a section builds, so a caller may keep it.
++     */
++    public static List<BlockTintSource> tint(final List<BlockTintSource> java) {
++        if (java.isEmpty()) return java;
++        Wrapped current = wrapped;
++        if (current == null || current.java != java) {
++            current = new Wrapped(java, wrap(java.getFirst()));
++            wrapped = current;
++        }
++        return current.tint;
++    }
++
++    private static List<BlockTintSource> wrap(final BlockTintSource water) {
++        return List.of(new BlockTintSource() {
++            @Override
++            public int color(final BlockState state) {
++                return water.color(state);
++            }
++
++            @Override
++            public int colorInWorld(final BlockState state, final BlockAndTintGetter level, final BlockPos pos) {
++                final Integer color = COLORS.get(pos.asLong());
++                return color != null ? color : water.colorInWorld(state, level, pos);
++            }
++
++            @Override
++            public int colorAsTerrainParticle(final BlockState state, final BlockAndTintGetter level, final BlockPos pos) {
++                return water.colorAsTerrainParticle(state, level, pos);
++            }
++
++            @Override
++            public Set<Property<?>> relevantProperties() {
++                return water.relevantProperties();
++            }
++        });
++    }
++
++    public static void clear() {
++        COLORS.clear();
++    }
++
++    private record Wrapped(List<BlockTintSource> java, List<BlockTintSource> tint) {}
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/CauldronLiquidPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/CauldronLiquidPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..824804559bbc4f6c01f9809aebcfaba693de19dd
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/block/CauldronLiquidPayload.java
+@@ -0,0 +1,24 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.block;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.CauldronLiquidMessage;
++
++public record CauldronLiquidPayload(CauldronLiquidMessage message) implements CustomPacketPayload {
++    public static final Type<CauldronLiquidPayload> TYPE = new Type<>(Identifier.parse(CauldronLiquidMessage.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, CauldronLiquidPayload> CODEC = CustomPacketPayload.codec(
++        (payload, buffer) -> CauldronLiquidMessage.TYPE.write(buffer, payload.message),
++        buffer -> new CauldronLiquidPayload(CauldronLiquidMessage.TYPE.read(buffer)));
++
++    @Override
++    public Type<CauldronLiquidPayload> type() {
++        return TYPE;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinBlockColorsCauldron.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinBlockColorsCauldron.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b46f090a29aa7f82ca9fe3d1124d24c4ddce9c9
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinBlockColorsCauldron.java
+@@ -0,0 +1,30 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.block;
++
++import com.viaversion.viafabricplus.bedrock.block.BedrockCauldronLiquids;
++import net.minecraft.client.color.block.BlockColors;
++import net.minecraft.client.color.block.BlockTintSource;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.state.BlockState;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
++
++import java.util.List;
++
++@Mixin(BlockColors.class)
++public abstract class MixinBlockColorsCauldron {
++
++    @Inject(method = "getTintSources", at = @At("RETURN"), cancellable = true)
++    private void colorNativeCauldronLiquids(final BlockState state, final CallbackInfoReturnable<List<BlockTintSource>> cir) {
++        if (state.is(Blocks.WATER_CAULDRON)) {
++            cir.setReturnValue(BedrockCauldronLiquids.tint(cir.getReturnValue()));
++        }
++    }
++
++}
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index 1b9b11d6033cdde67d5971555924c71395d80dee..23894c49cf7bd38e1aca73ef1c5f3406e5d50435 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -279,7 +279,8 @@
+     "features.render.MixinNativeToasts",
+     "features.render.MixinNativeUiViewport",
+     "features.render.MixinMapDecorationRenderState",
+-    "features.render.MixinMapRenderer"
++    "features.render.MixinMapRenderer",
++    "features.block.MixinBlockColorsCauldron"
+   ],
+   "injectors": {
+     "defaultRequire": 1
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCauldronLiquidsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCauldronLiquidsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..de67d771f0c3cf42a4c5c466f8d6d49a300a803b
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCauldronLiquidsTest.java
+@@ -0,0 +1,62 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.block;
++
++import net.minecraft.client.color.block.BlockTintSource;
++import net.minecraft.client.renderer.block.BlockAndTintGetter;
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.level.block.state.BlockState;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.OptionalInt;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class BedrockCauldronLiquidsTest {
++    private static final int JAVA_WATER = 0xFF3F76E4;
++    private static final List<BlockTintSource> JAVA = List.of(new BlockTintSource() {
++        @Override
++        public int color(final BlockState state) {
++            return JAVA_WATER;
++        }
++
++        @Override
++        public int colorInWorld(final BlockState state, final BlockAndTintGetter level, final BlockPos pos) {
++            return JAVA_WATER;
++        }
++    });
++
++    @AfterEach
++    void clear() {
++        BedrockCauldronLiquids.clear();
++    }
++
++    @Test
++    void nativeColorsReplaceTheJavaWaterTintOnlyAtTheirCauldron() {
++        final BlockPos dyed = new BlockPos(-3, 64, 17);
++        assertTrue(BedrockCauldronLiquids.store(dyed.asLong(), OptionalInt.of(0xFFB02E26)));
++        final BlockTintSource tint = BedrockCauldronLiquids.tint(JAVA).getFirst();
++        assertEquals(0xFFB02E26, tint.colorInWorld(null, null, dyed));
++        assertEquals(JAVA_WATER, tint.colorInWorld(null, null, dyed.above()));
++        // The wrapper reads colors when a section builds, so a cached wrapper sees later changes.
++        assertSame(tint, BedrockCauldronLiquids.tint(JAVA).getFirst());
++    }
++
++    @Test
++    void plainWaterRestoresTheJavaTintAndOnlyChangesRebuildSections() {
++        final long key = new BlockPos(0, 70, 0).asLong();
++        assertFalse(BedrockCauldronLiquids.store(key, OptionalInt.empty()));
++        assertTrue(BedrockCauldronLiquids.store(key, OptionalInt.of(0xFF385DC6)));
++        assertFalse(BedrockCauldronLiquids.store(key, OptionalInt.of(0xFF385DC6)));
++        assertTrue(BedrockCauldronLiquids.store(key, OptionalInt.empty()));
++        assertEquals(JAVA_WATER, BedrockCauldronLiquids.tint(JAVA).getFirst().colorInWorld(null, null, BlockPos.of(key)));
++    }
++}

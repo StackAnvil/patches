@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:35:17 +0100
+Subject: [PATCH] fix(block-entities): swing Bedrock bells rung by the server
+
+Bedrock animates a bell only from its block actor data. The bell
+BlockActor::load at 0x143300450 (1.26.60.5, protocol 2225) reads the byte
+"Ringing", the int "Ticks" and the int "Direction". The bell renderer at
+0x146a4ea00 swings the body only while Ringing is set and Direction is
+below 4. It uses sin(t / pi) / (t / 3 + 4) with t = Ticks plus the partial
+tick (constants at 0x14ef3e024, 0x14ef3e020 and 0x14efc1540). Its jump
+table at 0x14f2cad70 rotates +A about the first axis for 0 (south), -A for
+2 (north), +A about the second axis for 1 (west) and -A for 3 (east).
+Java's BellModel uses the same amplitude and the same sign pattern for
+SOUTH, NORTH, WEST and EAST, so the Java bell block event reproduces it.
+
+The bell block entity stayed a no-op, so rings from other players,
+redstone and the server never moved the Java bell. Send the Java bell
+block event (type 1, 3D direction value) when block entity data starts a
+ring: Ringing is set and the previous data did not ring or restarted its
+tick count. Later data for the same ring only advances the native
+animation and does not restart the Java swing. The ring sound stays with
+the existing level sound event translation.
+
+A chunk that loads in the middle of a ring has no update, so the Java
+bell stays still there. Java has no way to start a swing at a later tick.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+index 4c1c3e360ebfe7c5b26e14faee5b079c2ab2f6c7..37cdff2341202e7bcadeadda0eb8dff3a6e96a8d 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+@@ -71,6 +71,7 @@ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockEntityRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.blockentity.SignBlockEntityRewriter;
++import net.raphimc.viabedrock.protocol.rewriter.blockentity.BellBlockEntityRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.blockentity.PistonBlockEntityRewriter;
+ import net.raphimc.viabedrock.protocol.storage.*;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+@@ -531,6 +532,7 @@ public final class WorldPackets {
+ 
+                     final ChunkTracker chunkTracker = wrapper.user().get(ChunkTracker.class);
+                     final BedrockBlockEntity bedrockBlockEntity = new BedrockBlockEntity(wrapper.get(Types.BLOCK_POSITION1_14, 0), (CompoundTag) tag);
++                    final BedrockBlockEntity previousBlockEntity = chunkTracker.getBlockEntity(bedrockBlockEntity.position());
+                     chunkTracker.addBlockEntity(bedrockBlockEntity);
+                     wrapper.user().get(EntityTracker.class).updateItemFrame(bedrockBlockEntity.position(), bedrockBlockEntity);
+ 
+@@ -540,6 +542,7 @@ public final class WorldPackets {
+                     }
+ 
+                     PistonBlockEntityRewriter.sendAnimationUpdates(wrapper.user(), bedrockBlockEntity);
++                    BellBlockEntityRewriter.sendRing(wrapper.user(), previousBlockEntity, bedrockBlockEntity);
+                     if (javaBlockEntity != null && javaBlockEntity.tag() != null) {
+                         wrapper.write(Types.VAR_INT, javaBlockEntity.typeId()); // type
+                         wrapper.write(Types.COMPOUND_TAG, javaBlockEntity.tag()); // block entity tag
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/BellBlockEntityRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/BellBlockEntityRewriter.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7f2b2e476272b59c2ffbcef90b0d1c9b184d646
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/BellBlockEntityRewriter.java
+@@ -0,0 +1,75 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.rewriter.blockentity;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.NumberTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
++import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
++import net.raphimc.viabedrock.api.model.BlockState;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.data.enums.Direction;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
++
++/**
++ * Bedrock animates a bell from its block actor data: the renderer swings it while "Ringing" is set, by
++ * "Ticks" and the horizontal "Direction". Java starts the same swing from a bell block event.
++ */
++public final class BellBlockEntityRewriter {
++
++    private static final int JAVA_RING_EVENT = 1;
++
++    private BellBlockEntityRewriter() {
++    }
++
++    public static void sendRing(final UserConnection user, final BedrockBlockEntity previous, final BedrockBlockEntity bell) {
++        if (!"Bell".equals(bell.tag().getString("id"))) {
++            return;
++        }
++        final Direction direction = ringDirection(previous == null ? null : previous.tag(), bell.tag());
++        if (direction == null) {
++            return;
++        }
++        final BlockState javaState = BedrockProtocol.MAPPINGS.getJavaBlockStates().inverse()
++                .get(user.get(ChunkTracker.class).getJavaBlockState(bell.position()));
++        if (javaState == null || !javaState.identifier().equals("bell")) {
++            return;
++        }
++        final PacketWrapper event = PacketWrapper.create(ClientboundPackets26_3.BLOCK_EVENT, user);
++        event.write(Types.BLOCK_POSITION1_14, bell.position());
++        event.write(Types.UNSIGNED_BYTE, (short) JAVA_RING_EVENT);
++        event.write(Types.UNSIGNED_BYTE, (short) direction.verticalId());
++        event.write(Types.VAR_INT, BedrockProtocol.MAPPINGS.getJavaBlocks().get(javaState.namespacedIdentifier()));
++        event.send(BedrockProtocol.class);
++    }
++
++    /**
++     * Returns the swing direction when the data starts a ring: the bell rings and either did not ring before or
++     * restarted its tick count. Later data for the same ring only advances the native animation.
++     */
++    static Direction ringDirection(final CompoundTag previous, final CompoundTag current) {
++        if (!ringing(current)) {
++            return null;
++        }
++        if (previous != null && ringing(previous) && ticks(current) >= ticks(previous)) {
++            return null;
++        }
++        // The native renderer ignores directions outside the four horizontal values.
++        return current.get("Direction") instanceof NumberTag direction ? Direction.getFromHorizontalId(direction.asInt()) : null;
++    }
++
++    private static boolean ringing(final CompoundTag tag) {
++        return tag.get("Ringing") instanceof NumberTag ringing && ringing.asByte() != 0;
++    }
++
++    private static int ticks(final CompoundTag tag) {
++        return tag.get("Ticks") instanceof NumberTag ticks ? ticks.asInt() : 0;
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/BellBlockEntityRewriterTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/BellBlockEntityRewriterTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..16a7f1fb244eb8057121a7ddb761f8719c024a5c
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/BellBlockEntityRewriterTest.java
+@@ -0,0 +1,46 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.rewriter.blockentity;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import net.raphimc.viabedrock.protocol.data.enums.Direction;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++final class BellBlockEntityRewriterTest {
++
++    @Test
++    void aNewRingSwingsTowardTheNativeHorizontalDirection() {
++        final Direction south = BellBlockEntityRewriter.ringDirection(bell(false, 0, 0), bell(true, 0, 0));
++        assertEquals(Direction.SOUTH, south);
++        assertEquals(3, south.verticalId()); // Java Direction.SOUTH data value
++        assertEquals(Direction.EAST, BellBlockEntityRewriter.ringDirection(null, bell(true, 1, 3)));
++    }
++
++    @Test
++    void laterDataForTheSameRingDoesNotRestartTheSwing() {
++        assertNull(BellBlockEntityRewriter.ringDirection(bell(true, 4, 1), bell(true, 9, 1)));
++        assertEquals(Direction.WEST, BellBlockEntityRewriter.ringDirection(bell(true, 30, 1), bell(true, 0, 1)));
++    }
++
++    @Test
++    void silentBellsAndUnknownDirectionsDoNotSwing() {
++        assertNull(BellBlockEntityRewriter.ringDirection(bell(true, 10, 2), bell(false, 0, 2)));
++        assertNull(BellBlockEntityRewriter.ringDirection(null, bell(true, 0, 4)));
++    }
++
++    private static CompoundTag bell(final boolean ringing, final int ticks, final int direction) {
++        final CompoundTag tag = new CompoundTag();
++        tag.putString("id", "Bell");
++        tag.putBoolean("Ringing", ringing);
++        tag.putInt("Ticks", ticks);
++        tag.putInt("Direction", direction);
++        return tag;
++    }
++
++}

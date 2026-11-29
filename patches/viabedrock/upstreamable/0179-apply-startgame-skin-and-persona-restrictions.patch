@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:30:53 +0100
+Subject: [PATCH] feat(skins): apply StartGame custom skin and persona
+ restrictions
+
+StartGame carries "disable personas" and "disable custom skins". ViaBedrock
+read and discarded both, so a restricted world still showed every player's
+custom skin or persona.
+
+Native Bedrock 1.26.60.5 behavior (REA, artifact sha256 988f6a61...2672a):
+- The level setup at 0x141013870 copies LevelSettings +0x103 (disable
+  personas), +0x104 (disable custom skins) and +0x105 (mute emote chat) into
+  LevelData +0x557, +0x558 and +0x559. The order matches the wire fields.
+- The player skin handler 0x1422b8930 (event listener vtable 0x14f132b08)
+  reads the received SerializedSkin. If the skin is a persona (+0x1ea), it
+  uses LevelData +0x557. Otherwise it uses LevelData +0x558, unless the
+  TrustedSkinFlag (+0x1e8) is True (2). When the selected restriction is set,
+  it replaces the skin with 0x14298e140: a default-constructed
+  SerializedSkin (0x1429a5f20) whose trust flag is True.
+- The join notice 0x145488830 reads the same two LevelData bytes and selects
+  disabledSkin.type.customSkins, .persona or .both for "You are being
+  displayed as a default character".
+
+SkinProvider now applies the same rule to every player-list and PlayerSkin
+update and passes the default-constructed skin to the native skin transport
+and the skin utility channels. Skin-change confirmation still uses the skin
+that the server sent. Skin packets that arrive before StartGame already wait
+for the join, so the restrictions are known when they are applied.
+
+The default skin's appearance and the join notice are not reproduced here.
+The handler's separate validity check (0x14298eca0) also replaces malformed
+skins and is out of scope for this change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index 89292174240d3fc5c3d4d3728c68e11ccc08911c..1c260a533e063720c8e7ca39a4bf3b6629c00417 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -272,8 +272,8 @@ public final class JoinPackets {
+                 wrapper.read(Types.BOOLEAN); // from world template
+                 wrapper.read(Types.BOOLEAN); // world template option locked
+                 wrapper.read(Types.BOOLEAN); // only spawn v1 villagers
+-                wrapper.read(Types.BOOLEAN); // disable personas
+-                wrapper.read(Types.BOOLEAN); // disable custom skins
++                final boolean personasDisabled = wrapper.read(Types.BOOLEAN); // disable personas
++                final boolean customSkinsDisabled = wrapper.read(Types.BOOLEAN); // disable custom skins
+                 final boolean emoteChatMuted = wrapper.read(Types.BOOLEAN); // mute emote chat
+                 final String vanillaVersion = wrapper.read(BedrockTypes.STRING); // vanilla version
+                 gameSession.setBedrockBaseGameVersion(BaseGameVersion.parse(vanillaVersion));
+@@ -360,6 +360,7 @@ public final class JoinPackets {
+                 gameSession.setHardcoreMode(hardcore);
+                 gameSession.setChatRestrictionLevel(chatRestrictionLevel);
+                 gameSession.setEmoteChatMuted(emoteChatMuted);
++                gameSession.setSkinRestrictions(personasDisabled, customSkinsDisabled);
+                 gameSession.setCommandsEnabled(commandsEnabled);
+                 gameSession.setInventoryServerAuthoritative(inventoryServerAuthoritative);
+                 gameSession.setBlockBreakingServerAuthoritative(blockBreakingServerAuthoritative);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/provider/SkinProvider.java b/src/main/java/net/raphimc/viabedrock/protocol/provider/SkinProvider.java
+index e01068984b08ccf6b974c94b9526be40a32346ad..f367929fff35c2b3f7c9a70c983059e8c73181c6 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/provider/SkinProvider.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/provider/SkinProvider.java
+@@ -32,6 +32,7 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.UiProfile;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.BuildPlatform;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.GraphicsMode;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InputMode;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.TrustedSkinFlag;
+ import net.raphimc.viabedrock.protocol.model.SkinData;
+ import net.raphimc.viabedrock.protocol.storage.AuthData;
+ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+@@ -39,6 +40,7 @@ import net.raphimc.viabedrock.protocol.storage.NativeSkinStorage;
+ import net.raphimc.viabedrock.protocol.storage.SkinChangeStorage;
+ import net.raphimc.viabedrock.protocol.storage.PlayerListStorage;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.HandshakeStorage;
+ import net.raphimc.viabedrock.protocol.types.primitive.ImageType;
+ 
+@@ -48,6 +50,11 @@ import java.util.*;
+ 
+ public class SkinProvider implements Provider {
+ 
++    /** The default-constructed native skin that replaces a skin the level does not allow. */
++    static final SkinData DEFAULT_SKIN = new SkinData("", "", null, List.of(), null, "", "", "",
++            false, false, false, false, "", "", "Wide", "#0", List.of(), List.of(),
++            false, TrustedSkinFlag.True.name(), "");
++
+     public Map<String, Object> getClientPlayerSkin(final UserConnection user) {
+         final AuthData authData = user.get(AuthData.class);
+         final Map<String, Object> claims = new HashMap<>();
+@@ -129,7 +136,10 @@ public class SkinProvider implements Provider {
+         final var entry = user.get(PlayerListStorage.class).getPlayer(playerUuid);
+         final boolean local = isLocalPlayer(playerUuid, user.getProtocolInfo().getUuid(),
+                 entry == null ? null : entry.key(), entities == null ? null : entities.getClientPlayer().abilities().entityUniqueId());
+-        user.get(NativeSkinStorage.class).update(playerUuid, local, skin);
++        final GameSessionStorage gameSession = user.get(GameSessionStorage.class);
++        final SkinData shown = gameSession == null ? skin
++                : displayedSkin(skin, gameSession.arePersonasDisabled(), gameSession.areCustomSkinsDisabled());
++        user.get(NativeSkinStorage.class).update(playerUuid, local, shown);
+         final SkinChangeStorage changes = user.get(SkinChangeStorage.class);
+         if (changes != null) {
+             changes.confirm(playerUuid, skin);
+@@ -139,12 +149,23 @@ public class SkinProvider implements Provider {
+             return;
+         }
+         if (channelStorage.hasChannel(ViaBedrockUtilityInterface.CHANNEL)) {
+-            ViaBedrockUtilityInterface.sendSkin(user, playerUuid, skin);
++            ViaBedrockUtilityInterface.sendSkin(user, playerUuid, shown);
+         } else if (channelStorage.hasChannel(BedrockSkinUtilityInterface.CHANNEL)) {
+-            BedrockSkinUtilityInterface.sendSkin(user, playerUuid, skin);
++            BedrockSkinUtilityInterface.sendSkin(user, playerUuid, shown);
+         }
+     }
+ 
++    /**
++     * Applies the StartGame skin restrictions like the native player skin handler.
++     * A persona follows "disable personas". Any other skin follows "disable custom skins" unless its trust flag is True.
++     */
++    static SkinData displayedSkin(final SkinData skin, final boolean personasDisabled, final boolean customSkinsDisabled) {
++        final boolean restricted = skin.persona()
++                ? personasDisabled
++                : customSkinsDisabled && !TrustedSkinFlag.True.name().equals(skin.trustedSkinFlag());
++        return restricted ? DEFAULT_SKIN : skin;
++    }
++
+     static boolean isLocalPlayer(final UUID player, final UUID loginPlayer, final Long actorId, final Long localActorId) {
+         return player.equals(loginPlayer) || actorId != null && actorId.equals(localActorId);
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+index 55e3f6accd2526e09ef75a45bd10d6d2863eeb6f..3d97aeebbed719bc8c88b4ee8f26cf6e6f79518e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+@@ -54,6 +54,8 @@ public class GameSessionStorage extends StoredObject {
+     private boolean hardcoreMode;
+     private ChatRestrictionLevel chatRestrictionLevel;
+     private boolean emoteChatMuted;
++    private boolean personasDisabled;
++    private boolean customSkinsDisabled;
+     private boolean commandsEnabled;
+     private boolean inventoryServerAuthoritative;
+     private boolean itemRegistryReceived;
+@@ -78,6 +80,19 @@ public class GameSessionStorage extends StoredObject {
+         this.emoteChatMuted = emoteChatMuted;
+     }
+ 
++    public boolean arePersonasDisabled() {
++        return this.personasDisabled;
++    }
++
++    public boolean areCustomSkinsDisabled() {
++        return this.customSkinsDisabled;
++    }
++
++    public void setSkinRestrictions(final boolean personasDisabled, final boolean customSkinsDisabled) {
++        this.personasDisabled = personasDisabled;
++        this.customSkinsDisabled = customSkinsDisabled;
++    }
++
+     public CompoundTag getJavaRegistries() {
+         if (this.javaRegistries == null) {
+             this.javaRegistries = JavaRegistries.createJavaRegistries(this, this.user().get(ResourcePackStorage.class));
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/provider/StartGameSkinRestrictionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/provider/StartGameSkinRestrictionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b587fbab07a87a3a46917962d3759a250b5021d0
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/provider/StartGameSkinRestrictionTest.java
+@@ -0,0 +1,64 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.provider;
++
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.NativeSkinFragment;
++import net.raphimc.viabedrock.protocol.model.SkinData;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++
++import java.awt.image.BufferedImage;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class StartGameSkinRestrictionTest {
++
++    @Test
++    void untrustedCustomSkinShowsTheDefaultSkinWhenCustomSkinsAreDisabled() {
++        final SkinData custom = skin(false, "False");
++
++        final SkinData shown = SkinProvider.displayedSkin(custom, false, true);
++
++        assertNull(shown.skinData());
++        assertEquals("", shown.skinId());
++        assertEquals("True", shown.trustedSkinFlag());
++        assertSame(custom, SkinProvider.displayedSkin(custom, true, false));
++    }
++
++    @Test
++    void trustedCustomSkinKeepsItsAppearanceWhenCustomSkinsAreDisabled() {
++        final SkinData trusted = skin(false, "True");
++
++        assertSame(trusted, SkinProvider.displayedSkin(trusted, false, true));
++    }
++
++    @Test
++    void personaFollowsOnlyThePersonaRestriction() {
++        final SkinData persona = skin(true, "True");
++
++        assertSame(persona, SkinProvider.displayedSkin(persona, false, true));
++        assertNull(SkinProvider.displayedSkin(persona, true, false).skinData());
++    }
++
++    @Test
++    void defaultSkinSurvivesTheNativeSkinTransport() {
++        final byte[] encoded = NativeSkinFragment.encode(SkinProvider.DEFAULT_SKIN);
++        final SkinData decoded = BedrockTypes.SKIN.read(Unpooled.wrappedBuffer(encoded));
++
++        assertNull(decoded.skinData());
++        assertFalse(decoded.persona());
++        assertEquals("True", decoded.trustedSkinFlag());
++    }
++
++    private static SkinData skin(final boolean persona, final String trustedSkinFlag) {
++        return new SkinData("custom", "{}", new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB), List.of(), null,
++                "{}", "1.0.0", "", false, persona, false, false, "", "custom-full", "Wide", "#0",
++                List.of(), List.of(), false, trustedSkinFlag, "");
++    }
++
++}

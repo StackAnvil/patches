@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:50:23 +0100
+Subject: [PATCH] feat(entities): translate command block minecart edits to
+ Bedrock
+
+Java 26.3 edits a command block minecart with SET_COMMAND_MINECART, which ViaBedrock cancelled. Its editor also showed an empty command and output because the minecart's actor data was not translated. Send the edit as a Bedrock CommandBlockUpdate with the entity target. Forward the minecart's COMMAND_NAME and LAST_COMMAND_OUTPUT actor data to Java's COMMAND_NAME and LAST_OUTPUT entity data.
+
+Native behavior, established with REA on Minecraft.Windows.exe 1.26.60.5 (SHA-256 988f6a61403b4381aa41e6c66d64cce441b14e561a9b10f647c2758ef3f2672a):
+- The command block screen controller (0x1474dfb40) sends an update only when the screen changed something. For a minecart it calls 0x14267e000, which finds the actor and builds the packet from its command block component (0x144194d60). The packet copies the command, last output, name, track output, tick delay and execute on first tick fields from that component.
+- CommandBlockUpdatePacket::write (0x14418d750) writes the "Is Block?" variant flag as a bool (0x14418d7d4). The entity variant (0x1441cef50) writes the actor runtime ID as an unsigned varint64. The protocol 2225 schema gives the order of the remaining fields.
+
+Java can edit the command and track output only. The other fields come from the synced actor data: LAST_COMMAND_OUTPUT, NAME, COMMAND_BLOCK_TICK_DELAY and COMMAND_BLOCK_EXECUTE_ON_FIRST_TICK. Java never syncs a minecart's track output, so a vanilla Java editor shows its own default. trackOutput exposes the synced TRACK_COMMAND_OUTPUT value for a client add-on.
+
+Java opens the minecart editor locally. The native COMMAND_BLOCK window for a minecart has no block entity, so the existing command block path closes it, as it does for a command block without the add-on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index 905fcaa70ddac64d6242573d297cb886d0d56b0d..ce813beb8c8ac477af69ce793d5ef7eb0dd4a9d3 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -128,6 +128,7 @@ public class BedrockProtocol
+         JigsawPackets.register(this);
+         StructureBlockPackets.register(this);
+         TrimDataPackets.register(this);
++        CommandMinecartPackets.register(this);
+ 
+         // Fallback for unhandled packets (Temporary)
+         for (ClientboundBedrockPackets packet : this.unmappedClientboundPacketType.getEnumConstants()) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/CommandMinecartPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/CommandMinecartPackets.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5833b1075842813cdab4c47ae15276e3f23da73f
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/CommandMinecartPackets.java
+@@ -0,0 +1,79 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_3;
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++import java.util.Map;
++
++/**
++ * Translates Java command block minecart edits. The native 1.26.60.5 editor sends CommandBlockUpdate with the entity
++ * target when a changed minecart screen closes (0x1474dfb40 to 0x14267e000). It copies every field from the minecart's
++ * command block component (0x144194d60), so fields that Java cannot edit keep their synced actor data values.
++ */
++public final class CommandMinecartPackets {
++
++    public static void register(final BedrockProtocol protocol) {
++        protocol.registerServerbound(ServerboundPackets26_3.SET_COMMAND_MINECART, ServerboundBedrockPackets.COMMAND_BLOCK_UPDATE, wrapper -> {
++            final int javaId = wrapper.read(Types.VAR_INT); // entity id
++            final String command = wrapper.read(Types.STRING); // command
++            final boolean trackOutput = wrapper.read(Types.BOOLEAN); // track output
++            final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByJid(javaId);
++            if (entity == null || !entity.javaType().is(EntityTypes26_3.COMMAND_BLOCK_MINECART)) {
++                wrapper.cancel();
++                return;
++            }
++            writeUpdate(wrapper, entity.runtimeId(), command, trackOutput, entity.entityData());
++        });
++    }
++
++    /** Writes the protocol 2225 CommandBlockUpdatePacket entity variant after the packet id. */
++    static void writeUpdate(final PacketWrapper wrapper, final long runtimeId, final String command, final boolean trackOutput,
++                            final Map<ActorDataIds, EntityData> data) {
++        wrapper.write(Types.BOOLEAN, false); // block target
++        wrapper.write(BedrockTypes.UNSIGNED_VAR_LONG, runtimeId); // target runtime id
++        wrapper.write(BedrockTypes.STRING, command); // command
++        wrapper.write(BedrockTypes.STRING, stringValue(data, ActorDataIds.LAST_COMMAND_OUTPUT)); // last output
++        wrapper.write(BedrockTypes.STRING, stringValue(data, ActorDataIds.NAME)); // name
++        wrapper.write(BedrockTypes.STRING, ""); // filtered name
++        wrapper.write(Types.BOOLEAN, trackOutput); // track output
++        wrapper.write(BedrockTypes.INT_LE, numberValue(data, ActorDataIds.COMMAND_BLOCK_TICK_DELAY)); // tick delay
++        wrapper.write(Types.BOOLEAN, numberValue(data, ActorDataIds.COMMAND_BLOCK_EXECUTE_ON_FIRST_TICK) != 0); // execute on first tick
++    }
++
++    /**
++     * Returns the minecart's synced TRACK_COMMAND_OUTPUT. Java never syncs this setting, so its editor needs it from the
++     * native actor data. A minecart without the value tracks output, like a new native command block.
++     */
++    public static boolean trackOutput(final Map<ActorDataIds, EntityData> data) {
++        final EntityData value = data.get(ActorDataIds.TRACK_COMMAND_OUTPUT);
++        return value == null || !(value.value() instanceof Number number) || number.intValue() != 0;
++    }
++
++    private static String stringValue(final Map<ActorDataIds, EntityData> data, final ActorDataIds id) {
++        final EntityData value = data.get(id);
++        return value != null && value.value() instanceof String string ? string : "";
++    }
++
++    private static int numberValue(final Map<ActorDataIds, EntityData> data, final ActorDataIds id) {
++        final EntityData value = data.get(id);
++        return value != null && value.value() instanceof Number number ? number.intValue() : 0;
++    }
++
++    private CommandMinecartPackets() {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+index a65360163bd97c9342ef2d79b2edbb3e32660159..54717b191d976a264f09d58f65174e15368ca3d9 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+@@ -781,6 +781,18 @@ public final class EntityMetadataRewriter {
+                     updateArmorStandFlags(entity, javaEntityData);
+                 }
+             }
++            case COMMAND_NAME -> {
++                if (entity.javaType().is(EntityTypes26_3.COMMAND_BLOCK_MINECART)) {
++                    javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.COMMAND_NAME),
++                            VersionedTypes.V26_3.entityDataTypes().stringType, entityData.value()));
++                }
++            }
++            case LAST_COMMAND_OUTPUT -> {
++                if (entity.javaType().is(EntityTypes26_3.COMMAND_BLOCK_MINECART)) {
++                    javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.LAST_OUTPUT),
++                            VersionedTypes.V26_3.entityDataTypes().componentType, commandOutput(user, entityData.value())));
++                }
++            }
+             case HITBOX -> {
+                 // Retained metadata drives separate picking targets after the full sparse update.
+             }
+@@ -794,6 +806,11 @@ public final class EntityMetadataRewriter {
+         return true;
+     }
+ 
++    /** Java's minecart editor shows LAST_OUTPUT as its previous output. An empty Bedrock output stays empty. */
++    static Tag commandOutput(final UserConnection user, final String output) {
++        return output.isEmpty() ? TextUtil.stringToNbt("") : TextUtil.stringToNbt(output, user);
++    }
++
+     public static void rewriteProperties(final UserConnection user, final Entity entity, final EntityProperties syncedProperties, final List<EntityData> javaEntityData) {
+         final EntityPropertyTracker epTracker = user.get(EntityPropertyTracker.class);
+         final EntityProperties properties = epTracker.applyOverrides(entity.uniqueId(), syncedProperties);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/CommandMinecartPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/CommandMinecartPacketsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..75e3f1a784bd60770ae36dc26c67d04462ea6e3a
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/CommandMinecartPacketsTest.java
+@@ -0,0 +1,66 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
++import org.junit.jupiter.api.Test;
++
++import java.util.EnumMap;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class CommandMinecartPacketsTest {
++
++    @Test
++    void writesTheEntityTargetWithTheMinecartSettingsJavaCannotEdit() throws Exception {
++        final Map<ActorDataIds, EntityData> data = new EnumMap<>(ActorDataIds.class);
++        data.put(ActorDataIds.NAME, new EntityData(ActorDataIds.NAME.getValue(), EntityDataTypesBedrock.STRING, "Cart"));
++        data.put(ActorDataIds.LAST_COMMAND_OUTPUT, new EntityData(ActorDataIds.LAST_COMMAND_OUTPUT.getValue(), EntityDataTypesBedrock.STRING, "commands.say.success"));
++        data.put(ActorDataIds.COMMAND_BLOCK_TICK_DELAY, new EntityData(ActorDataIds.COMMAND_BLOCK_TICK_DELAY.getValue(), EntityDataTypesBedrock.INT, 12));
++        data.put(ActorDataIds.COMMAND_BLOCK_EXECUTE_ON_FIRST_TICK, new EntityData(ActorDataIds.COMMAND_BLOCK_EXECUTE_ON_FIRST_TICK.getValue(), EntityDataTypesBedrock.BYTE, (byte) 1));
++        final PacketWrapper wrapper = new PacketWrapperImpl(ServerboundBedrockPackets.COMMAND_BLOCK_UPDATE, null, null);
++        CommandMinecartPackets.writeUpdate(wrapper, 300L, "say hi", false, data);
++
++        final ByteBuf buffer = Unpooled.buffer();
++        try {
++            wrapper.writeToBuffer(buffer);
++            assertEquals(ServerboundBedrockPackets.COMMAND_BLOCK_UPDATE.getId(), Types.VAR_INT.read(buffer));
++            assertFalse(Types.BOOLEAN.read(buffer)); // entity target
++            assertEquals(300L, BedrockTypes.UNSIGNED_VAR_LONG.read(buffer));
++            assertEquals("say hi", BedrockTypes.STRING.read(buffer));
++            assertEquals("commands.say.success", BedrockTypes.STRING.read(buffer));
++            assertEquals("Cart", BedrockTypes.STRING.read(buffer));
++            assertEquals("", BedrockTypes.STRING.read(buffer));
++            assertFalse(Types.BOOLEAN.read(buffer)); // track output
++            assertEquals(12, BedrockTypes.INT_LE.read(buffer));
++            assertTrue(Types.BOOLEAN.read(buffer)); // execute on first tick
++            assertEquals(0, buffer.readableBytes());
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void readsTheSyncedTrackOutputSettingForTheJavaEditor() {
++        final Map<ActorDataIds, EntityData> data = new EnumMap<>(ActorDataIds.class);
++        assertTrue(CommandMinecartPackets.trackOutput(data));
++        data.put(ActorDataIds.TRACK_COMMAND_OUTPUT, new EntityData(ActorDataIds.TRACK_COMMAND_OUTPUT.getValue(), EntityDataTypesBedrock.BYTE, (byte) 0));
++        assertFalse(CommandMinecartPackets.trackOutput(data));
++    }
++
++}

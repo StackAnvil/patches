@@ -1,0 +1,428 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:40:53 +0100
+Subject: [PATCH] feat(items): resolve Bedrock lodestone compass targets
+
+ViaBedrock dropped PositionTrackingDBServerBroadcast and never sent
+PositionTrackingDBClientRequest, so a lodestone compass arrived on Java
+as a plain compass that pointed at the world spawn. Lodestone compasses
+now carry the Java lodestone_tracker component. The connection keeps a
+client copy of the server's position tracking records, queries each
+unknown trackingHandle once, and sends the player's menus again when a
+broadcast changes a handle that they hold.
+
+Native evidence, Minecraft.Windows.exe 1.26.60.5 (protocol 2225,
+SHA-256 988f6a61403b4381aa41e6c66d64cce441b14e561a9b10f647c2758ef3f2672a),
+decompiled with REA one function at a time:
+
+- The item component at 0x144c40c90 reads "trackingHandle" as an Int
+  tag (tag type 3), and 0x144c40ff0 writes it back as one.
+- The client lookup 0x1437f99b0 finds a handle in a std::map. A missing
+  handle gets a new record with status 1 (pending), and the function
+  sends one PositionTrackingDBClientRequestPacket (vtable 0x14f1dcb20,
+  getId 0x14434fb70 returns 154) with action Query. A pending record is
+  never queried again.
+- The broadcast handler 0x1437f9b30 ignores a tracking id that has no
+  client record. Update (0) reads the record from the packet's tag
+  through 0x1437f7010. Destroy (1) and NotFound (2) set the record's
+  status to 2. The broadcast vtable is 0x14f1aafe0 (getId 0x1443545b0
+  returns 153).
+- 0x1437f7010 changes nothing unless the tag's "version" byte is 1.
+  It then reads "pos" (three Int list entries), "dim" (Int), "id"
+  (String) and "status" (Byte). The key strings are at 0x14f1aa970
+  through 0x14f1aa9f0.
+- The compass target lookup 0x141adf430 reads the handle through
+  0x1437f99b0. It produces a target only when the record is not pending
+  and its status is 0.
+
+Mojang's 1.26.60 protocol metadata gives the packet layouts: a uint8
+action, the int32 PositionTrackingId as a signed VarInt, and, for the
+broadcast, a network compound tag.
+
+A record without a usable target maps to a tracker with no target, so
+the Java needle spins. A compass without a trackingHandle tag gets the
+same tracker, because Java would otherwise point a plain compass at the
+world spawn. The native client queries when it evaluates a held
+compass; this translation queries when it first translates the item.
+Item frames and dropped item entities are not sent again after a
+broadcast.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index ca152410bf2158d46171fd51328fc3a6d27e8253..fced5c8129d85b6bcf1c3dda083c5b4aae643533 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -112,6 +112,7 @@ public class BedrockProtocol
+         WorldPackets.register(this);
+         VoxelShapePackets.register(this);
+         MapPackets.register(this);
++        PositionTrackingPackets.register(this);
+         EntityPackets.register(this);
+         HudPackets.register(this);
+         HudVisibilityPackets.register(this);
+@@ -200,6 +201,7 @@ public class BedrockProtocol
+ 
+         user.put(new InventoryTransactionRewriter(user));
+         user.put(new MapTracker(user));
++        user.put(new PositionTrackingStorage(user));
+         user.put(new PrimitiveShapeTracker(user));
+         user.put(new EntityPropertyTracker(user));
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PositionTrackingPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PositionTrackingPackets.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..241e31234587f5e1534a33708785cd93f8fc6564
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PositionTrackingPackets.java
+@@ -0,0 +1,65 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.Tag;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.type.Types;
++import net.raphimc.viabedrock.api.model.container.Container;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++import net.raphimc.viabedrock.protocol.storage.PositionTrackingStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++import java.util.List;
++
++public final class PositionTrackingPackets {
++
++    public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.POSITION_TRACKING_DB_SERVER_BROADCAST, null, wrapper -> {
++            wrapper.cancel();
++            final int action = wrapper.read(Types.UNSIGNED_BYTE); // action
++            final int handle = wrapper.read(BedrockTypes.VAR_INT); // tracking id
++            final Tag data = wrapper.read(BedrockTypes.NETWORK_TAG); // position tracking data
++            if (wrapper.user().get(PositionTrackingStorage.class).handleBroadcast(action, handle,
++                    data instanceof CompoundTag compound ? compound : null)) {
++                refreshCompasses(wrapper.user(), handle);
++            }
++        });
++    }
++
++    /** Java items carry the resolved target, so menus that show the handle are sent again. */
++    private static void refreshCompasses(final UserConnection user, final int handle) {
++        final InventoryTracker inventory = user.get(InventoryTracker.class);
++        final List<Container> playerContainers = List.of(inventory.getInventoryContainer(), inventory.getOffhandContainer(),
++                inventory.getArmorContainer(), inventory.getHudContainer());
++        if (playerContainers.stream().anyMatch(container -> contains(container, handle))) {
++            PacketFactory.sendJavaContainerSetContent(user, inventory.getInventoryContainer());
++        }
++        final Container current = inventory.getCurrentContainer();
++        if (current != null && !playerContainers.contains(current) && contains(current, handle)) {
++            PacketFactory.sendJavaContainerSetContent(user, current);
++        }
++    }
++
++    private static boolean contains(final Container container, final int handle) {
++        for (BedrockItem item : container.getItems()) {
++            final Integer itemHandle = PositionTrackingStorage.trackingHandle(item.tag());
++            if (itemHandle != null && itemHandle == handle) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    private PositionTrackingPackets() {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+index af8566e45c19c36fd2b3d8ef2555a88dd8ff91ad..5ef4ffb5915a0ae22fd8394d7d8edcd3173095d6 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+@@ -30,6 +30,7 @@ import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
+ import com.viaversion.viaversion.api.minecraft.item.Item;
+ import com.viaversion.viaversion.api.minecraft.item.StructuredItem;
+ import com.viaversion.viaversion.api.minecraft.item.data.AdventureModePredicate;
++import com.viaversion.viaversion.api.minecraft.item.data.LodestoneTracker;
+ import com.viaversion.viaversion.api.type.OptionalType;
+ import com.viaversion.viaversion.api.type.Type;
+ import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectMap;
+@@ -76,6 +77,7 @@ import net.raphimc.viabedrock.protocol.storage.GameRulesStorage;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
+ import net.raphimc.viabedrock.protocol.storage.MapTracker;
++import net.raphimc.viabedrock.protocol.storage.PositionTrackingStorage;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import net.raphimc.viabedrock.protocol.types.array.ArrayType;
+@@ -324,6 +326,15 @@ public class ItemRewriter extends StoredObject {
+                 javaItem.dataContainer().set(StructuredDataKey.CUSTOM_NAME, TextUtil.stringToNbt(customName));
+             }
+         }
++        if (identifier.equals("minecraft:lodestone_compass")) {
++            final PositionTrackingStorage tracking = this.user().get(PositionTrackingStorage.class);
++            if (tracking != null) {
++                final Integer handle = PositionTrackingStorage.trackingHandle(bedrockTag);
++                // A compass without a handle has no lodestone. Java would otherwise point it at the world spawn.
++                javaItem.dataContainer().set(StructuredDataKey.LODESTONE_TRACKER,
++                        handle != null ? tracking.tracker(handle) : new LodestoneTracker(null, true));
++            }
++        }
+ 
+         final BlockStateRewriter blocks = this.user().get(BlockStateRewriter.class);
+         final AdventureModePredicate canPlaceOn = AdventureModeBlocks.predicate(bedrockItem.canPlace(), blocks::restrictionBlocks, blocks::javaBlockIds);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PositionTrackingStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PositionTrackingStorage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e387ef5e9dbb0deca7fd6f5dfb3d1976b90f25a
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PositionTrackingStorage.java
+@@ -0,0 +1,133 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.IntTag;
++import com.viaversion.nbt.tag.ListTag;
++import com.viaversion.nbt.tag.NumberTag;
++import com.viaversion.nbt.tag.Tag;
++import com.viaversion.viaversion.api.connection.StoredObject;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.GlobalBlockPosition;
++import com.viaversion.viaversion.api.minecraft.item.data.LodestoneTracker;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.Dimension;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PositionTrackingDBClientRequestPacketPayload_Action;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PositionTrackingDBServerBroadcastPacketPayload_Action;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++import java.util.HashMap;
++import java.util.Map;
++import java.util.function.IntConsumer;
++
++/**
++ * The client copy of the server's PositionTrackingDB. Lodestone compasses name a record by the
++ * {@code trackingHandle} item tag, and the client resolves each unknown handle with one query.
++ */
++public final class PositionTrackingStorage extends StoredObject {
++
++    public static final String TRACKING_HANDLE_TAG = "trackingHandle";
++    private static final int RECORD_VERSION = 1;
++    private static final int STATUS_VALID = 0;
++
++    private final Map<Integer, Record> records = new HashMap<>();
++    private final IntConsumer requests;
++
++    public PositionTrackingStorage(final UserConnection user) {
++        this(user, id -> sendQuery(user, id));
++    }
++
++    PositionTrackingStorage(final UserConnection user, final IntConsumer requests) {
++        super(user);
++        this.requests = requests;
++    }
++
++    public static Integer trackingHandle(final CompoundTag itemTag) {
++        return itemTag != null && itemTag.get(TRACKING_HANDLE_TAG) instanceof IntTag handle ? handle.asInt() : null;
++    }
++
++    /**
++     * Returns the Java tracker for a handle. An unresolved, destroyed or unknown record has no
++     * target, so the Java needle spins like the native one without a valid record.
++     */
++    public LodestoneTracker tracker(final int handle) {
++        Record record = this.records.get(handle);
++        if (record == null) {
++            record = Record.PENDING;
++            this.records.put(handle, record);
++            this.requests.accept(handle);
++        }
++        return new LodestoneTracker(record.target(), true);
++    }
++
++    /**
++     * Applies a broadcast to a record this client requested. Returns whether a requested record
++     * changed, so the caller can refresh compasses that already show its handle.
++     */
++    public boolean handleBroadcast(final int action, final int handle, final CompoundTag data) {
++        final Record previous = this.records.get(handle);
++        if (previous == null) {
++            return false;
++        }
++        final PositionTrackingDBServerBroadcastPacketPayload_Action type = PositionTrackingDBServerBroadcastPacketPayload_Action.getByValue(action);
++        final Record next;
++        if (type == PositionTrackingDBServerBroadcastPacketPayload_Action.Update) {
++            next = Record.fromTag(data, previous);
++        } else if (type == PositionTrackingDBServerBroadcastPacketPayload_Action.Destroy
++                || type == PositionTrackingDBServerBroadcastPacketPayload_Action.NotFound) {
++            next = Record.INVALID;
++        } else {
++            return false;
++        }
++        this.records.put(handle, next);
++        return !next.equals(previous);
++    }
++
++    private static void sendQuery(final UserConnection user, final int handle) {
++        final PacketWrapper request = PacketWrapper.create(ServerboundBedrockPackets.POSITION_TRACKING_DB_CLIENT_REQUEST, user);
++        request.write(Types.BYTE, (byte) PositionTrackingDBClientRequestPacketPayload_Action.Query.getValue()); // action
++        request.write(BedrockTypes.VAR_INT, handle); // tracking id
++        request.scheduleSendToServer(BedrockProtocol.class);
++    }
++
++    private record Record(boolean valid, GlobalBlockPosition position) {
++
++        private static final Record PENDING = new Record(false, null);
++        private static final Record INVALID = new Record(false, null);
++
++        GlobalBlockPosition target() {
++            return this.valid ? this.position : null;
++        }
++
++        /** Native records ignore an update whose version is not 1. */
++        static Record fromTag(final CompoundTag data, final Record previous) {
++            if (data == null || !(data.get("version") instanceof NumberTag version) || version.asByte() != RECORD_VERSION) {
++                return previous;
++            }
++            final int[] position = new int[3];
++            if (data.get("pos") instanceof ListTag<?> list) {
++                for (int i = 0; i < Math.min(3, list.size()); i++) {
++                    final Tag entry = list.get(i);
++                    if (entry instanceof IntTag value) {
++                        position[i] = value.asInt();
++                    }
++                }
++            }
++            final int dimensionId = data.get("dim") instanceof NumberTag dim ? dim.asInt() : 0;
++            final int status = data.get("status") instanceof NumberTag value ? value.asByte() : 0;
++            final Dimension dimension = Dimension.getByValue(dimensionId);
++            if (status != STATUS_VALID || dimension == null) {
++                return INVALID;
++            }
++            return new Record(true, new GlobalBlockPosition(dimension.getKey(), position[0], position[1], position[2]));
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/PositionTrackingStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/PositionTrackingStorageTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f2d008c55190d1c67a4e79902abfcb58ef14460
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/PositionTrackingStorageTest.java
+@@ -0,0 +1,105 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.nbt.tag.ByteTag;
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.IntTag;
++import com.viaversion.nbt.tag.ListTag;
++import com.viaversion.nbt.tag.StringTag;
++import com.viaversion.viaversion.api.minecraft.GlobalBlockPosition;
++import com.viaversion.viaversion.api.minecraft.item.data.LodestoneTracker;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class PositionTrackingStorageTest {
++
++    private static final int UPDATE = 0;
++    private static final int DESTROY = 1;
++    private static final int NOT_FOUND = 2;
++
++    private final List<Integer> requests = new ArrayList<>();
++    private final PositionTrackingStorage storage = new PositionTrackingStorage(null, this.requests::add);
++
++    @Test
++    void unknownHandleIsQueriedOnceAndSpinsUntilResolved() {
++        assertEquals(new LodestoneTracker(null, true), this.storage.tracker(7));
++        assertEquals(new LodestoneTracker(null, true), this.storage.tracker(7));
++        assertEquals(List.of(7), this.requests);
++    }
++
++    @Test
++    void updatePointsTheCompassAtTheRecordedLodestone() {
++        this.storage.tracker(7);
++        assertTrue(this.storage.handleBroadcast(UPDATE, 7, record(1, 0, 12, -60, 300, 2)));
++        assertEquals(new LodestoneTracker(new GlobalBlockPosition("minecraft:the_end", 12, -60, 300), true), this.storage.tracker(7));
++        assertEquals(List.of(7), this.requests);
++    }
++
++    @Test
++    void destroyedOrMissingLodestoneMakesTheCompassSpin() {
++        this.storage.tracker(7);
++        this.storage.tracker(8);
++        this.storage.handleBroadcast(UPDATE, 7, record(1, 0, 1, 2, 3, 0));
++        this.storage.handleBroadcast(UPDATE, 8, record(1, 0, 4, 5, 6, 1));
++
++        assertTrue(this.storage.handleBroadcast(DESTROY, 7, new CompoundTag()));
++        assertTrue(this.storage.handleBroadcast(NOT_FOUND, 8, new CompoundTag()));
++        assertNull(this.storage.tracker(7).position());
++        assertNull(this.storage.tracker(8).position());
++    }
++
++    @Test
++    void nonzeroStatusLeavesTheCompassWithoutTarget() {
++        this.storage.tracker(7);
++        assertFalse(this.storage.handleBroadcast(UPDATE, 7, record(1, 2, 1, 2, 3, 0)));
++        assertNull(this.storage.tracker(7).position());
++    }
++
++    @Test
++    void broadcastsForUnrequestedHandlesAreIgnored() {
++        assertFalse(this.storage.handleBroadcast(UPDATE, 9, record(1, 0, 1, 2, 3, 0)));
++        assertNull(this.storage.tracker(9).position());
++        assertEquals(List.of(9), this.requests);
++    }
++
++    @Test
++    void updateWithAnotherRecordVersionKeepsTheCurrentTarget() {
++        this.storage.tracker(7);
++        this.storage.handleBroadcast(UPDATE, 7, record(1, 0, 1, 2, 3, 0));
++        assertFalse(this.storage.handleBroadcast(UPDATE, 7, record(2, 0, 9, 9, 9, 0)));
++        assertEquals(new GlobalBlockPosition("minecraft:overworld", 1, 2, 3), this.storage.tracker(7).position());
++    }
++
++    @Test
++    void handleIsReadFromTheIntegerItemTag() {
++        final CompoundTag tag = new CompoundTag();
++        tag.putInt(PositionTrackingStorage.TRACKING_HANDLE_TAG, 42);
++        assertEquals(42, PositionTrackingStorage.trackingHandle(tag));
++        tag.putString(PositionTrackingStorage.TRACKING_HANDLE_TAG, "42");
++        assertNull(PositionTrackingStorage.trackingHandle(tag));
++        assertNull(PositionTrackingStorage.trackingHandle(null));
++    }
++
++    private static CompoundTag record(final int version, final int status, final int x, final int y, final int z, final int dimension) {
++        final CompoundTag tag = new CompoundTag();
++        tag.put("version", new ByteTag((byte) version));
++        tag.put("id", new StringTag("0x00000007"));
++        final ListTag<IntTag> position = new ListTag<>(IntTag.class);
++        position.add(new IntTag(x));
++        position.add(new IntTag(y));
++        position.add(new IntTag(z));
++        tag.put("pos", position);
++        tag.put("dim", new IntTag(dimension));
++        tag.put("status", new ByteTag((byte) status));
++        return tag;
++    }
++
++}

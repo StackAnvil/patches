@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:43:30 +0100
+Subject: [PATCH] feat(maps): draw native Bedrock map decoration icons and
+ colors
+
+Bedrock draws map decorations from its own icons and multiplies each one
+by the decoration color. Java has no colored, sign or green triangle
+markers, so ViaBedrock gives those a white Java icon of the same shape.
+
+Register viabedrock:map_decorations_v1 to receive the native type and
+ARGB color of each Java decoration in the same order. When the counts
+match, replace each Java sprite with the native icon: types 0 to 15 use
+their cell of the 4 by 4 textures/map/map_icons atlas, and types 17 to 29
+use one structure texture each, as in the native map renderer
+(0x146e7ad20 and 0x146e82d40 in 1.26.60.5). Draw the same quad, depth step
+and light as Java, multiplied by the native color. Positions, rotation and
+labels stay with the Java decoration.
+
+The icons load once per session from the selected native world library,
+so a world on an older base game version gets its own atlas. Until they
+load, or without a native resource context, the Java icons stay. Java
+26.3 pops the decoration pose only when a sprite exists, so the change
+wraps the sprite draw instead of clearing the sprite.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index 3840f7465071b27def710dfdbc62e4eba2f59277..0c66fc7dfaeed3bdff1e54e63819e2498929280a 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -21,6 +21,8 @@
+ 
+ package com.viaversion.viafabricplus.bedrock;
+ 
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockMapIcons;
++import com.viaversion.viafabricplus.bedrock.appearance.MapDecorationsPayload;
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockSkinChange;
+ 
+ 
+@@ -258,6 +260,10 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+         PayloadTypeRegistry.clientboundPlay().register(HudVisibilityPayload.TYPE, HudVisibilityPayload.CODEC);
+         ClientPlayNetworking.registerGlobalReceiver(HudVisibilityPayload.TYPE,
+             (payload, context) -> BedrockHudVisibility.accept(payload.state()));
++        PayloadTypeRegistry.clientboundPlay().register(MapDecorationsPayload.TYPE, MapDecorationsPayload.CODEC);
++        ClientPlayNetworking.registerGlobalReceiver(MapDecorationsPayload.TYPE,
++            (payload, context) -> BedrockMapIcons.accept(payload.message()));
++        ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> client.execute(BedrockMapIcons::clear));
+         PayloadTypeRegistry.clientboundPlay().register(LocatorBarPayload.TYPE, LocatorBarPayload.CODEC);
+         ClientPlayConnectionEvents.INIT.register((listener, client) ->
+             ClientPlayNetworking.registerReceiver(LocatorBarPayload.TYPE,
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMapIcons.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMapIcons.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c81a97983a91dc9c862fc9dbbcc4b9b85676e8d3
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMapIcons.java
+@@ -0,0 +1,127 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import com.mojang.blaze3d.platform.NativeImage;
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.renderer.texture.DynamicTexture;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.MapDecorationsMessage;
++
++import javax.imageio.ImageIO;
++import java.io.ByteArrayOutputStream;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++import java.util.concurrent.CompletableFuture;
++
++/**
++ * Draws Bedrock map decorations with their native icons and colors. ViaBedrock lists the native type and color of
++ * each Java decoration in order. Types 0 to 15 are cells of the 4 by 4 textures/map/map_icons atlas, and types 17
++ * to 29 have one texture each, as in the native map renderer. Until the textures load, or without a native
++ * resource context, the Java icons stay.
++ */
++public final class BedrockMapIcons {
++    static final String ATLAS = "textures/map/map_icons";
++    private static final List<String> STRUCTURES = List.of("village_desert", "village_plains", "village_savanna",
++        "village_snowy", "village_taiga", "jungle_temple", "swamp_hut", "trial_chambers", "abandoned_camp",
++        "ancient_city", "mineshaft", "desert_pyramid", "warm_ocean_ruins");
++    // Maps that a server stops updating stay until disconnect, like the Java map data they decorate.
++    private static final Map<Integer, List<MapDecorationsMessage.Decoration>> DECORATIONS = new HashMap<>();
++    private static final Map<String, Identifier> TEXTURES = new HashMap<>();
++    private static boolean loading;
++    private static long generation;
++
++    private BedrockMapIcons() {}
++
++    public static void accept(final MapDecorationsMessage message) {
++        DECORATIONS.put(message.mapId(), message.decorations());
++        if (!loading && TEXTURES.isEmpty()) load();
++    }
++
++    /** Returns the native icon for a Java decoration, or null to keep the Java icon. */
++    public static Icon icon(final int mapId, final int index, final int javaDecorations) {
++        final var decorations = DECORATIONS.get(mapId);
++        if (decorations == null || decorations.size() != javaDecorations || index >= decorations.size()) return null;
++        final var decoration = decorations.get(index);
++        final Region region = region(decoration.type());
++        if (region == null) return null;
++        final Identifier texture = TEXTURES.get(region.path());
++        return texture == null ? null : new Icon(texture, region.u0(), region.v0(), region.u1(), region.v1(), decoration.argb());
++    }
++
++    /** The native texture region for a decoration type, or null for NoDraw and unknown types. */
++    static Region region(final int type) {
++        if (type >= 0 && type < 16) {
++            final float u = (type & 3) / 4F;
++            final float v = (type >> 2) / 4F;
++            return new Region(ATLAS, u, v, u + 0.25F, v + 0.25F);
++        }
++        if (type >= 17 && type < 17 + STRUCTURES.size()) {
++            return new Region("textures/map/" + STRUCTURES.get(type - 17), 0, 0, 1, 1);
++        }
++        return null;
++    }
++
++    public static void clear() {
++        DECORATIONS.clear();
++        generation++;
++        loading = false;
++        for (final Identifier texture : TEXTURES.values()) Minecraft.getInstance().getTextureManager().release(texture);
++        TEXTURES.clear();
++    }
++
++    private static void load() {
++        loading = true;
++        final long expected = generation;
++        CompletableFuture.supplyAsync(() -> {
++            final Map<String, byte[]> images = new LinkedHashMap<>();
++            try {
++                final var library = BedrockServerResources.library();
++                for (final String path : paths()) {
++                    final byte[] file = library.particleTexture(path);
++                    if (file == null) continue;
++                    final var image = BedrockParticleTexture.read(file);
++                    if (image.getWidth() > 256 || image.getHeight() > 256) continue;
++                    final var encoded = new ByteArrayOutputStream();
++                    ImageIO.write(image, "png", encoded);
++                    images.put(path, encoded.toByteArray());
++                }
++            } catch (final Exception error) {
++                ViaFabricPlusBedrock.impl().logger().warn("Could not load native map icons", error);
++            }
++            return images;
++        }).thenAccept(images -> Minecraft.getInstance().execute(() -> {
++            if (generation != expected) return;
++            for (final var entry : images.entrySet()) {
++                try {
++                    final NativeImage pixels = NativeImage.read(entry.getValue());
++                    final Identifier id = Identifier.fromNamespaceAndPath("viafabricplus-bedrock",
++                        "map_icons/" + UUID.randomUUID() + '/' + entry.getKey());
++                    Minecraft.getInstance().getTextureManager().register(id, new DynamicTexture(id::toString, pixels));
++                    TEXTURES.put(entry.getKey(), id);
++                } catch (final Exception ignored) {
++                    // That icon keeps its Java sprite.
++                }
++            }
++        }));
++    }
++
++    private static List<String> paths() {
++        final List<String> paths = new ArrayList<>();
++        paths.add(ATLAS);
++        for (final String structure : STRUCTURES) paths.add("textures/map/" + structure);
++        return paths;
++    }
++
++    record Region(String path, float u0, float v0, float u1, float v1) {}
++
++    public record Icon(Identifier texture, float u0, float v0, float u1, float v1, int argb) {}
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/MapDecorationsPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/MapDecorationsPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6319ac10d1784a728daf331874cf1677a946a838
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/MapDecorationsPayload.java
+@@ -0,0 +1,24 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.MapDecorationsMessage;
++
++public record MapDecorationsPayload(MapDecorationsMessage message) implements CustomPacketPayload {
++    public static final Type<MapDecorationsPayload> TYPE = new Type<>(Identifier.parse(MapDecorationsMessage.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, MapDecorationsPayload> CODEC = CustomPacketPayload.codec(
++        (payload, buffer) -> MapDecorationsMessage.TYPE.write(buffer, payload.message),
++        buffer -> new MapDecorationsPayload(MapDecorationsMessage.TYPE.read(buffer)));
++
++    @Override
++    public Type<MapDecorationsPayload> type() {
++        return TYPE;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockMapDecorationIcon.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockMapDecorationIcon.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2741439ce21b093818be15f5f185f227219d1ae5
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockMapDecorationIcon.java
+@@ -0,0 +1,15 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.access;
++
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockMapIcons;
++
++/** The native Bedrock icon that replaces a map decoration's Java sprite, or null. */
++public interface IBedrockMapDecorationIcon {
++    BedrockMapIcons.Icon viaFabricPlusBedrock$icon();
++
++    void viaFabricPlusBedrock$setIcon(BedrockMapIcons.Icon icon);
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMapDecorationRenderState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMapDecorationRenderState.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..97a8b57a879da51de2d51812e7ade7450c89caf9
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMapDecorationRenderState.java
+@@ -0,0 +1,30 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockMapIcons;
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockMapDecorationIcon;
++import net.minecraft.client.renderer.state.MapRenderState;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Unique;
++
++@Mixin(MapRenderState.MapDecorationRenderState.class)
++public abstract class MixinMapDecorationRenderState implements IBedrockMapDecorationIcon {
++
++    @Unique
++    private BedrockMapIcons.Icon viaFabricPlusBedrock$icon;
++
++    @Override
++    public BedrockMapIcons.Icon viaFabricPlusBedrock$icon() {
++        return this.viaFabricPlusBedrock$icon;
++    }
++
++    @Override
++    public void viaFabricPlusBedrock$setIcon(final BedrockMapIcons.Icon icon) {
++        this.viaFabricPlusBedrock$icon = icon;
++    }
++
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMapRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMapRenderer.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3412d81a6cd93e5d98a4074bcd6fff9dda71713
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMapRenderer.java
+@@ -0,0 +1,59 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
++import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
++import com.llamalad7.mixinextras.sugar.Local;
++import com.mojang.blaze3d.vertex.PoseStack;
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockMapIcons;
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockMapDecorationIcon;
++import net.minecraft.client.renderer.MapRenderer;
++import net.minecraft.client.renderer.SubmitNodeCollector;
++import net.minecraft.client.renderer.rendertype.RenderType;
++import net.minecraft.client.renderer.rendertype.RenderTypes;
++import net.minecraft.client.renderer.state.MapRenderState;
++import net.minecraft.world.level.saveddata.maps.MapId;
++import net.minecraft.world.level.saveddata.maps.MapItemSavedData;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++@Mixin(MapRenderer.class)
++public abstract class MixinMapRenderer {
++
++    @Inject(method = "extractRenderState", at = @At("TAIL"))
++    private void useNativeDecorationIcons(final MapId id, final MapItemSavedData data, final MapRenderState state, final CallbackInfo ci) {
++        final int count = state.decorations.size();
++        for (int index = 0; index < count; index++) {
++            ((IBedrockMapDecorationIcon) state.decorations.get(index))
++                .viaFabricPlusBedrock$setIcon(BedrockMapIcons.icon(id.id(), index, count));
++        }
++    }
++
++    @WrapOperation(method = "render", at = @At(value = "INVOKE", ordinal = 1,
++        target = "Lnet/minecraft/client/renderer/SubmitNodeCollector;submitCustomGeometry(Lcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/rendertype/RenderType;Lnet/minecraft/client/renderer/SubmitNodeCollector$CustomGeometryRenderer;)V"))
++    private void drawNativeDecorationIcon(final SubmitNodeCollector collector, final PoseStack poseStack, final RenderType type,
++                                          final SubmitNodeCollector.CustomGeometryRenderer renderer, final Operation<Void> original,
++                                          @Local(argsOnly = true) final MapRenderState state, @Local(argsOnly = true) final int light,
++                                          @Local final MapRenderState.MapDecorationRenderState decoration) {
++        final BedrockMapIcons.Icon icon = ((IBedrockMapDecorationIcon) decoration).viaFabricPlusBedrock$icon();
++        if (icon == null) {
++            original.call(collector, poseStack, type, renderer);
++            return;
++        }
++        // The Java decoration quad and depth step, with the native icon multiplied by its color.
++        final float depth = state.decorations.indexOf(decoration) * -0.001F;
++        original.call(collector, poseStack, RenderTypes.text(icon.texture()), (SubmitNodeCollector.CustomGeometryRenderer) (pose, consumer) -> {
++            consumer.addVertex(pose, -1, 1, depth).setColor(icon.argb()).setUv(icon.u0(), icon.v0()).setLight(light);
++            consumer.addVertex(pose, 1, 1, depth).setColor(icon.argb()).setUv(icon.u1(), icon.v0()).setLight(light);
++            consumer.addVertex(pose, 1, -1, depth).setColor(icon.argb()).setUv(icon.u1(), icon.v1()).setLight(light);
++            consumer.addVertex(pose, -1, -1, depth).setColor(icon.argb()).setUv(icon.u0(), icon.v1()).setLight(light);
++        });
++    }
++
++}
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index ebaaefa0aa37db8e56df880111b9477418dfa09c..1b9b11d6033cdde67d5971555924c71395d80dee 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -277,7 +277,9 @@
+     "features.render.MixinNativeUiScissorRenderer",
+     "features.render.MixinNativeHudOverlays",
+     "features.render.MixinNativeToasts",
+-    "features.render.MixinNativeUiViewport"
++    "features.render.MixinNativeUiViewport",
++    "features.render.MixinMapDecorationRenderState",
++    "features.render.MixinMapRenderer"
+   ],
+   "injectors": {
+     "defaultRequire": 1
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMapIconsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMapIconsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..68d1ff058ca78d7091d0f1e5453fea283eca53ba
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMapIconsTest.java
+@@ -0,0 +1,30 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++class BedrockMapIconsTest {
++
++    @Test
++    void atlasTypesSelectTheirNativeCellAndStructuresTheirOwnTexture() {
++        // SmallSquareWhite (13) is the second cell of the fourth row of textures/map/map_icons.
++        assertEquals(new BedrockMapIcons.Region(BedrockMapIcons.ATLAS, 0.25F, 0.75F, 0.5F, 1F), BedrockMapIcons.region(13));
++        assertEquals(new BedrockMapIcons.Region(BedrockMapIcons.ATLAS, 0.75F, 0.25F, 1F, 0.5F), BedrockMapIcons.region(7));
++        assertEquals(new BedrockMapIcons.Region("textures/map/abandoned_camp", 0, 0, 1, 1), BedrockMapIcons.region(25));
++        assertEquals("textures/map/mineshaft", BedrockMapIcons.region(27).path());
++        assertEquals("textures/map/warm_ocean_ruins", BedrockMapIcons.region(29).path());
++    }
++
++    @Test
++    void hiddenAndUnknownTypesKeepTheJavaIcon() {
++        assertNull(BedrockMapIcons.region(16));
++        assertNull(BedrockMapIcons.region(30));
++    }
++}

@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:50:57 +0100
+Subject: [PATCH] feat(entity-sounds): play client-timed Bedrock ambient and
+ heartbeat sounds
+
+The Bedrock 1.26.60.5 client (protocol 2225) times some mob sounds
+itself from synchronized actor data. The server sends no level sound
+event for them, so Java heard nothing. Reproduce the native timers.
+
+AmbientSoundSystem is a client system (registered in 0x1470414d0,
+vtable 0x14f2eabd0, per actor 0x147b3b9d0). When the interval data
+changes, it sets interval = max(20, int(AMBIENT_SOUND_INTERVAL * 20))
+and range = max(0, int(AMBIENT_SOUND_INTERVAL_RANGE * 20)), and starts
+a countdown of max(20, interval + nextInt(range + 1)) ticks. Each tick
+it skips actors with ActorIsFirstTickFlagComponent and immobile mobs
+(Mob::isImmobile 0x142c2d430: ActorIsImmobileFlagComponent, the NOAI
+flag or a dead mob). When the countdown runs out, it restarts it and
+calls Actor::playAmbientSound (0x140bb4a60). That plays the sound from
+AMBIENT_SOUND_EVENT_NAME (0x140bb4b20) at the head. Only actors with
+UsesLegacyAmbientSoundsComponent swap in the in-water, in-air or baby
+variants, and no vanilla behavior pack entity uses it. The server side
+AmbientSoundServerSystem (0x147b3c500) serves the data-driven
+minecraft:ambient_sounds list instead, so interval sounds stay client
+played.
+
+HeartbeatClientSystem (vtable 0x14f2eac00, per actor 0x146d27200) plays
+the heartbeat on its first update and then whenever the level tick
+passes the last beat by more than HEARTBEAT_INTERVAL_TICKS, so beats are
+interval + 1 ticks apart. Each beat rereads the interval and the sound
+from HEARTBEAT_SOUND_EVENT, skips Undefined (615), and plays at the body
+center. The heartbeat data carries a level sound event id. The client's
+ids for drink (30), haggle (122, 124), balloonpop (190) and drink.milk
+(432) match the earlier numeric table, so 376 is heartbeat.
+
+Java wardens play their own client heartbeat unless they are silent.
+Translated wardens are silent in Java so that only the server's
+heartbeat data plays. The translation has no other client-side Java
+warden sounds.
+
+Component type ids are FNV-1a hashes of their class names, for example
+0x43a31676 is ActorIsFirstTickFlagComponent and 0x0c1e4a6d is
+UsesLegacyAmbientSoundsComponent.
+
+Movement sounds stay untranslated. The client accumulates the distance
+moved per actor and adds MOVEMENT_SOUND_DISTANCE_OFFSET to pick the next
+step (0x143394af0), but the request system that maps the movement mode
+and block to a sound is not established yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientActorSounds.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientActorSounds.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..12d54b610f62c7be6f95250e6d5c7e92be179946
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientActorSounds.java
+@@ -0,0 +1,122 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model.entity;
++
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++
++import java.util.Map;
++import java.util.function.IntUnaryOperator;
++
++/**
++ * Sounds that the Bedrock client plays itself from synchronized actor data, without a level sound event from the
++ * server.
++ */
++public final class ClientActorSounds {
++
++    /** Level sound event ids that the heartbeat data can name. The id table is append-only below Undefined (615). */
++    private static final Map<Integer, String> HEARTBEAT_SOUND_EVENTS = Map.of(376, "heartbeat");
++    private static final int UNDEFINED_SOUND_EVENT = 615;
++    private static final int MIN_AMBIENT_TICKS = 20;
++    private static final float TICKS_PER_SECOND = 20F;
++
++    private final Ambient ambient = new Ambient();
++    private final Heartbeat heartbeat = new Heartbeat();
++
++    /**
++     * Advances both timers by one client tick and returns the level sound events to play this tick. Actors without the
++     * synchronized ambient or heartbeat data have no native component and play neither sound.
++     */
++    public Sounds tick(final Map<ActorDataIds, EntityData> data, final long tick, final boolean firstTick, final boolean immobile,
++                       final IntUnaryOperator nextInt) {
++        String ambientSound = null;
++        if (data.get(ActorDataIds.AMBIENT_SOUND_INTERVAL) != null
++                && this.ambient.tick(floatData(data, ActorDataIds.AMBIENT_SOUND_INTERVAL), floatData(data, ActorDataIds.AMBIENT_SOUND_INTERVAL_RANGE), firstTick, immobile, nextInt)
++                && data.get(ActorDataIds.AMBIENT_SOUND_EVENT_NAME) != null && data.get(ActorDataIds.AMBIENT_SOUND_EVENT_NAME).value() instanceof String name && !name.isEmpty()) {
++            ambientSound = name;
++        }
++        String heartbeatSound = null;
++        if (data.get(ActorDataIds.HEARTBEAT_SOUND_EVENT) != null) {
++            final int soundEvent = this.heartbeat.tick(tick, intData(data, ActorDataIds.HEARTBEAT_INTERVAL_TICKS), intData(data, ActorDataIds.HEARTBEAT_SOUND_EVENT));
++            if (soundEvent != UNDEFINED_SOUND_EVENT) {
++                heartbeatSound = HEARTBEAT_SOUND_EVENTS.get(soundEvent);
++            }
++        }
++        return new Sounds(ambientSound, heartbeatSound);
++    }
++
++    private static float floatData(final Map<ActorDataIds, EntityData> data, final ActorDataIds id) {
++        final EntityData field = data.get(id);
++        return field != null && field.value() instanceof Number number ? number.floatValue() : 0F;
++    }
++
++    private static int intData(final Map<ActorDataIds, EntityData> data, final ActorDataIds id) {
++        final EntityData field = data.get(id);
++        return field != null && field.value() instanceof Number number ? number.intValue() : 0;
++    }
++
++    public record Sounds(String ambient, String heartbeat) {
++    }
++
++    /**
++     * The native AmbientSoundSystem (REA: 0x147b3b9d0). Changed interval data restarts the countdown at
++     * max(20, interval + nextInt(range + 1)) ticks. The countdown skips the actor's first tick and pauses while
++     * the mob is immobile. When it runs out, it restarts and the actor plays its ambient sound.
++     */
++    static final class Ambient {
++
++        private float intervalSeconds = Float.NaN;
++        private float rangeSeconds = Float.NaN;
++        private int interval;
++        private int range;
++        private int countdown;
++
++        boolean tick(final float intervalSeconds, final float rangeSeconds, final boolean firstTick, final boolean immobile, final IntUnaryOperator nextInt) {
++            if (Float.compare(this.intervalSeconds, intervalSeconds) != 0 || Float.compare(this.rangeSeconds, rangeSeconds) != 0) {
++                this.intervalSeconds = intervalSeconds;
++                this.rangeSeconds = rangeSeconds;
++                this.interval = Math.max(MIN_AMBIENT_TICKS, (int) (intervalSeconds * TICKS_PER_SECOND));
++                this.range = Math.max(0, (int) (rangeSeconds * TICKS_PER_SECOND));
++                this.countdown = this.nextCountdown(nextInt);
++            }
++            if (firstTick || immobile || --this.countdown > 0) {
++                return false;
++            }
++            this.countdown = this.nextCountdown(nextInt);
++            return true;
++        }
++
++        private int nextCountdown(final IntUnaryOperator nextInt) {
++            return Math.max(MIN_AMBIENT_TICKS, nextInt.applyAsInt(this.range + 1) + this.interval);
++        }
++
++    }
++
++    /**
++     * The native HeartbeatClientSystem (REA: 0x146d27200). It plays the heartbeat on the first tick, then once the
++     * level tick passes the last beat by more than the interval. Each beat rereads the interval and sound.
++     */
++    static final class Heartbeat {
++
++        private boolean started;
++        private long lastBeat;
++        private int interval;
++        private int soundEvent = UNDEFINED_SOUND_EVENT;
++
++        int tick(final long tick, final int interval, final int soundEvent) {
++            if (this.started && tick <= this.lastBeat + this.interval) {
++                return UNDEFINED_SOUND_EVENT;
++            }
++            this.interval = interval;
++            this.soundEvent = soundEvent;
++            this.started = true;
++            this.lastBeat = tick;
++            return this.soundEvent;
++        }
++
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+index f0b3648680f97824a318e5ded0c97d187f5ce398..cee0a2b0cee92a9ba70c89959686e83e637633b7 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+@@ -54,6 +54,7 @@ import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
+ 
+ import java.math.BigInteger;
+ import java.util.*;
++import java.util.concurrent.ThreadLocalRandom;
+ import java.util.logging.Level;
+ import static net.raphimc.viabedrock.protocol.storage.EntityTracker.removeEntityReferences;
+ 
+@@ -101,6 +102,7 @@ public class Entity {
+     private final Map<String, Object> entityProperties = new HashMap<>();
+     protected String name;
+     protected int age;
++    private final ClientActorSounds clientSounds = new ClientActorSounds();
+     protected boolean hasBossBar;
+     protected boolean hasNectar;
+ 
+@@ -163,6 +165,19 @@ public class Entity {
+ 
+     public void tick() {
+         this.age++;
++        this.tickClientSounds();
++    }
++
++    /** Plays the ambient and heartbeat sounds that the native client times itself from synchronized actor data. */
++    private void tickClientSounds() {
++        final boolean immobile = this.entityFlags().contains(ActorFlags.NOAI) || this instanceof LivingEntity living && living.isDead();
++        final ClientActorSounds.Sounds sounds = this.clientSounds.tick(this.entityData, this.age, this.age == 1, immobile, ThreadLocalRandom.current()::nextInt);
++        if (sounds.ambient() != null) {
++            this.playSound(sounds.ambient());
++        }
++        if (sounds.heartbeat() != null) {
++            this.playSound(sounds.heartbeat());
++        }
+     }
+ 
+     public void remove() {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+index 54717b191d976a264f09d58f65174e15368ca3d9..abaa58a63dd6ad054503167bec3a67a2d951bf1d 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+@@ -103,7 +103,9 @@ public final class EntityMetadataRewriter {
+                     javaEntityData.add(livingUseMetadata(entity));
+                 }
+ 
+-                javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.SILENT), VersionedTypes.V26_3.entityDataTypes().booleanType, bedrockFlags.contains(ActorFlags.SILENT)));
++                // Java wardens play their own heartbeat unless silent; the translation plays the server's heartbeat data instead.
++                final boolean javaSilent = bedrockFlags.contains(ActorFlags.SILENT) || entity.javaType() == EntityTypes26_3.WARDEN;
++                javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.SILENT), VersionedTypes.V26_3.entityDataTypes().booleanType, javaSilent));
+                 javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.NO_GRAVITY), VersionedTypes.V26_3.entityDataTypes().booleanType, !bedrockFlags.contains(ActorFlags.HAS_GRAVITY)));
+ 
+                 if (entity.javaType().is(EntityTypes26_3.END_CRYSTAL)) {
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientActorSoundsTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientActorSoundsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6623ae2863f95b04f14ecc7e5c033ff79ef2ea24
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/ClientActorSoundsTest.java
+@@ -0,0 +1,98 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model.entity;
++
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.EnumMap;
++import java.util.List;
++import java.util.Map;
++import java.util.function.IntPredicate;
++import java.util.function.IntUnaryOperator;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class ClientActorSoundsTest {
++
++    // The native random range includes its upper bound; this picks the largest value.
++    private static final IntUnaryOperator MAX_RANDOM = bound -> bound - 1;
++
++    @Test
++    void ambientSoundWaitsForTheIntervalPlusRandomRangeAfterTheFirstTick() {
++        final Map<ActorDataIds, EntityData> data = ambientData(2F, 1F, "ambient.in.raid");
++        final ClientActorSounds sounds = new ClientActorSounds();
++
++        // 40 interval ticks plus up to 20 random ticks; the countdown starts on the second tick.
++        assertEquals(List.of(61, 121), ambientTicks(sounds, data, 130, tick -> false));
++    }
++
++    @Test
++    void immobileMobsPauseTheAmbientCountdown() {
++        final Map<ActorDataIds, EntityData> data = ambientData(1F, 0F, "ambient");
++        final ClientActorSounds sounds = new ClientActorSounds();
++
++        assertEquals(List.of(31), ambientTicks(sounds, data, 40, tick -> tick > 5 && tick <= 15));
++    }
++
++    @Test
++    void ambientIntervalsBelowOneSecondWaitTwentyTicks() {
++        final Map<ActorDataIds, EntityData> data = ambientData(0F, 0F, "ambient");
++        final ClientActorSounds sounds = new ClientActorSounds();
++
++        assertEquals(List.of(21, 41), ambientTicks(sounds, data, 45, tick -> false));
++    }
++
++    @Test
++    void heartbeatPlaysAtOnceThenAfterMoreThanTheIntervalHasPassed() {
++        final Map<ActorDataIds, EntityData> data = new EnumMap<>(ActorDataIds.class);
++        data.put(ActorDataIds.HEARTBEAT_INTERVAL_TICKS, new EntityData(ActorDataIds.HEARTBEAT_INTERVAL_TICKS.getValue(), EntityDataTypesBedrock.INT, 40));
++        data.put(ActorDataIds.HEARTBEAT_SOUND_EVENT, new EntityData(ActorDataIds.HEARTBEAT_SOUND_EVENT.getValue(), EntityDataTypesBedrock.INT, 376));
++        final ClientActorSounds sounds = new ClientActorSounds();
++
++        final List<Integer> beats = new ArrayList<>();
++        for (int tick = 1; tick <= 90; tick++) {
++            if ("heartbeat".equals(sounds.tick(data, tick, tick == 1, false, MAX_RANDOM).heartbeat())) {
++                beats.add(tick);
++            }
++        }
++        assertEquals(List.of(1, 42, 83), beats);
++    }
++
++    @Test
++    void actorsWithoutSoundDataPlayNothing() {
++        final ClientActorSounds sounds = new ClientActorSounds();
++
++        for (int tick = 1; tick <= 100; tick++) {
++            assertEquals(new ClientActorSounds.Sounds(null, null), sounds.tick(new EnumMap<>(ActorDataIds.class), tick, tick == 1, false, MAX_RANDOM));
++        }
++    }
++
++    private static List<Integer> ambientTicks(final ClientActorSounds sounds, final Map<ActorDataIds, EntityData> data, final int ticks,
++                                              final IntPredicate immobile) {
++        final List<Integer> played = new ArrayList<>();
++        for (int tick = 1; tick <= ticks; tick++) {
++            final ClientActorSounds.Sounds result = sounds.tick(data, tick, tick == 1, immobile.test(tick), MAX_RANDOM);
++            if (result.ambient() != null) {
++                assertEquals(data.get(ActorDataIds.AMBIENT_SOUND_EVENT_NAME).value(), result.ambient());
++                played.add(tick);
++            }
++        }
++        return played;
++    }
++
++    private static Map<ActorDataIds, EntityData> ambientData(final float interval, final float range, final String event) {
++        final Map<ActorDataIds, EntityData> data = new EnumMap<>(ActorDataIds.class);
++        data.put(ActorDataIds.AMBIENT_SOUND_INTERVAL, new EntityData(ActorDataIds.AMBIENT_SOUND_INTERVAL.getValue(), EntityDataTypesBedrock.FLOAT, interval));
++        data.put(ActorDataIds.AMBIENT_SOUND_INTERVAL_RANGE, new EntityData(ActorDataIds.AMBIENT_SOUND_INTERVAL_RANGE.getValue(), EntityDataTypesBedrock.FLOAT, range));
++        data.put(ActorDataIds.AMBIENT_SOUND_EVENT_NAME, new EntityData(ActorDataIds.AMBIENT_SOUND_EVENT_NAME.getValue(), EntityDataTypesBedrock.STRING, event));
++        return data;
++    }
++
++}

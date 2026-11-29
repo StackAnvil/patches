@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 23:33:55 +0100
+Subject: [PATCH] feat(hud): supply native coordinates and days played labels
+
+The native HUD shows two labels at the top of root_panel/chat_stack in
+hud_screen.json: player_position (#player_position_text and
+#player_position_visible) and number_of_days_played
+(#number_of_days_played_text and #number_of_days_played_visible).
+Nothing supplied their values, so the showCoordinates game rule only
+reached Java as the optional reduced debug info flag and showDaysPlayed
+was never read.
+
+Add HudStatusLines, which produces both labels from the current game
+rules, resource pack texts and Overworld time. A frontend that draws the
+native HUD passes in the local player's position. Add
+WorldPackets.overworldTime and WorldClockTracker.overworldTime to read the
+current Overworld time from either a legacy SetTime value or the explicit
+minecraft:overworld clock.
+
+Native 1.26.60.5 behavior (REA, artifact
+988f6a61403b4381aa41e6c66d64cce441b14e561a9b10f647c2758ef3f2672a):
+- The HUD controller binding function 0x144b69350 dispatches on FNV-1a
+  hashes of binding names. #player_position_visible (0x68097782) and
+  #number_of_days_played_visible (0x700a3550) are the game rule value
+  and a controller flag at +0x10e8 that hides the HUD.
+- 0x14267c070 reads game rule 16 (value at +0x1184) and 0x14267c120
+  reads game rule 19 (+0x14cc). The registration at 0x14070a550 stores
+  showCoordinates at rule offset 0x1180 and showDaysPlayed at 0x14c8.
+  No client option takes part.
+- #player_position_text (-0x33b59e09) takes x and z from the actor
+  position and y from the component at +0x248 (0x14267b760). That y is
+  the feet level. Each value is floored with floorf and passed as a
+  string to map.position ("Position: %s, %s, %s", lea at 0x144b6bd18).
+  The controller caches the three integers and updates the label only
+  when one changes. It is evaluated every frame. The second line,
+  map.position.agent, is shown only for the Education Edition agent.
+- #number_of_days_played_text (-0xacd80c3) divides the 32-bit level
+  time by 24000 (0x14267c1d0). A negative quotient prints
+  hudScreen.daysPlayed.overflow in place of the number; the result is
+  passed to hudScreen.daysPlayed (0x144b6c169, 0x144b6c239).
+
+The native function reads the time through a level vtable getter. We use
+the Overworld time that ViaBedrock already forwards to Java.
+
+Vanilla Java clients have no HUD element for these labels. For them,
+the translate-show-coordinates-game-rule option still maps
+showCoordinates to Java's reduced debug info flag, and the days-played
+label is not shown.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/HudStatusLines.java b/src/main/java/net/raphimc/viabedrock/api/model/HudStatusLines.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0747c8396b265faece91324c873383c19ef79f5c
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/HudStatusLines.java
+@@ -0,0 +1,63 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import net.raphimc.viabedrock.api.resourcepack.definition.TextDefinitions;
++import net.raphimc.viabedrock.protocol.packet.WorldPackets;
++import net.raphimc.viabedrock.protocol.storage.GameRulesStorage;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++
++import java.util.Optional;
++import java.util.OptionalLong;
++
++/**
++ * The coordinates and days-played labels that the native HUD shows in its chat stack
++ * (hud_screen.json player_position and number_of_days_played).
++ */
++public final class HudStatusLines {
++
++    public static final int TICKS_PER_DAY = 24000;
++
++    private HudStatusLines() {
++    }
++
++    /** The current labels, or empty values when the server's game rules hide them. */
++    public static Lines current(final UserConnection user, final double x, final double feetY, final double z) {
++        final GameRulesStorage rules = user.get(GameRulesStorage.class);
++        final ResourcePackStorage packs = user.get(ResourcePackStorage.class);
++        if (rules == null || packs == null) {
++            return Lines.NONE;
++        }
++        final TextDefinitions texts = packs.getTexts();
++        final Optional<String> position = Boolean.TRUE.equals(rules.getGameRule("showCoordinates"))
++                ? Optional.of(position(texts, x, feetY, z)) : Optional.empty();
++        final OptionalLong time = Boolean.TRUE.equals(rules.getGameRule("showDaysPlayed"))
++                ? WorldPackets.overworldTime(user) : OptionalLong.empty();
++        final Optional<String> days = time.isPresent() ? Optional.of(daysPlayed(texts, time.getAsLong())) : Optional.empty();
++        return new Lines(position, days);
++    }
++
++    /** Native map.position with each component floored to a block coordinate. */
++    public static String position(final TextDefinitions texts, final double x, final double feetY, final double z) {
++        return texts.translate("map.position", (int) Math.floor(x), (int) Math.floor(feetY), (int) Math.floor(z));
++    }
++
++    /**
++     * Native hudScreen.daysPlayed with the 32-bit level time divided by a day length. A negative quotient means the
++     * time overflowed, and the native HUD prints hudScreen.daysPlayed.overflow in place of the number.
++     */
++    public static String daysPlayed(final TextDefinitions texts, final long time) {
++        final int days = (int) time / TICKS_PER_DAY;
++        final String count = days < 0 ? texts.translate("hudScreen.daysPlayed.overflow") : Integer.toString(days);
++        return texts.translate("hudScreen.daysPlayed", count);
++    }
++
++    public record Lines(Optional<String> position, Optional<String> daysPlayed) {
++        public static final Lines NONE = new Lines(Optional.empty(), Optional.empty());
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+index 636e406154206673be9d2c5973da5bd478bdce77..4c1c3e360ebfe7c5b26e14faee5b079c2ab2f6c7 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+@@ -80,6 +80,7 @@ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
+ import java.util.HashMap;
+ import java.util.List;
++import java.util.OptionalLong;
+ import java.util.Map;
+ import java.util.function.Consumer;
+ import java.util.logging.Level;
+@@ -794,6 +795,11 @@ public final class WorldPackets {
+         });
+     }
+ 
++    public static OptionalLong overworldTime(final UserConnection user) {
++        final WorldClockTracker tracker = user.get(WorldClockTracker.class);
++        return tracker != null ? tracker.overworldTime(currentJavaGameTime(user), currentClientTick(user)) : OptionalLong.empty();
++    }
++
+     static long currentJavaGameTime(final UserConnection user) {
+         final long levelTime = user.get(GameSessionStorage.class).getLevelTime();
+         final ClientPlayerEntity player = user.get(EntityTracker.class).getClientPlayer();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldClockTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldClockTracker.java
+index 70d00ae8cb673a3ac4606186aea5d06de0068512..436907d6f3472847aab236f9f4ccaa02f6f065b5 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldClockTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldClockTracker.java
+@@ -22,6 +22,7 @@ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Optional;
++import java.util.OptionalLong;
+ 
+ public class WorldClockTracker implements StorableObject {
+ 
+@@ -118,6 +119,20 @@ public class WorldClockTracker implements StorableObject {
+         return updates;
+     }
+ 
++    /** The current Overworld time, from a legacy SetTime value or the explicit minecraft:overworld clock. */
++    public OptionalLong overworldTime(final long gameTime, final int clientTick) {
++        if (this.legacyOverworld != null) {
++            return OptionalLong.of(this.legacyOverworld.time() + (this.legacyOverworld.running()
++                ? Math.max(0L, gameTime - this.legacyOverworld.gameTime()) : 0L));
++        }
++        for (ClockUpdate clock : this.currentClocks(clientTick)) {
++            if (Key.namespaced(clock.name()).equals("minecraft:overworld")) {
++                return OptionalLong.of(clock.time());
++            }
++        }
++        return OptionalLong.empty();
++    }
++
+     public List<ClockUpdate> currentClocks(final int clientTick) {
+         return this.clocks.values().stream().map(sample -> this.project(sample, clientTick)).toList();
+     }
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/HudStatusLinesTest.java b/src/test/java/net/raphimc/viabedrock/api/model/HudStatusLinesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0473fbc515d6c5377a6dbb32b5d98ebc2c23df60
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/HudStatusLinesTest.java
+@@ -0,0 +1,57 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.api.io.NbtUtf8;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.api.resourcepack.definition.TextDefinitions;
++import net.raphimc.viabedrock.protocol.storage.WorldClockTracker;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class HudStatusLinesTest {
++
++    private static final TextDefinitions TEXTS = texts("""
++            map.position=Position: %s, %s, %s
++            hudScreen.daysPlayed=Days played: %s
++            hudScreen.daysPlayed.overflow=Too many to count!
++            """);
++
++    @Test
++    void positionFloorsEachComponentTowardNegativeInfinity() {
++        assertEquals("Position: -1, 64, 12", HudStatusLines.position(TEXTS, -0.25, 64.999, 12.5));
++    }
++
++    @Test
++    void daysPlayedCountsWholeDaysAndReportsAnOverflowedTime() {
++        assertEquals("Days played: 0", HudStatusLines.daysPlayed(TEXTS, 23_999L));
++        assertEquals("Days played: 3", HudStatusLines.daysPlayed(TEXTS, 72_000L));
++        assertEquals("Days played: Too many to count!", HudStatusLines.daysPlayed(TEXTS, 1L << 31));
++    }
++
++    @Test
++    void legacyOverworldTimeAdvancesOnlyWhileTheDayCycleRuns() {
++        final WorldClockTracker tracker = new WorldClockTracker();
++        tracker.setLegacyTime(100L, 30_000L, true);
++        assertEquals(30_050L, tracker.overworldTime(150L, 0).orElseThrow());
++        tracker.setLegacyTime(150L, 30_050L, false);
++        assertEquals(30_050L, tracker.overworldTime(400L, 0).orElseThrow());
++    }
++
++    private static TextDefinitions texts(final String lang) {
++        final InMemoryContent content = new InMemoryContent();
++        content.putString("manifest.json", "{\"format_version\":2,\"header\":{\"uuid\":\"" + UUID.randomUUID()
++                + "\",\"version\":[1,0,0],\"name\":\"HUD status texts\"}}");
++        content.put("texts/en_US.lang", NbtUtf8.encode(lang));
++        return new TextDefinitions(List.of(new ResourcePack(content)));
++    }
++
++}

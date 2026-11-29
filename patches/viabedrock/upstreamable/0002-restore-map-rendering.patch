@@ -24,6 +24,109 @@ made a sword with ItemRotation 45 show at 225 degrees. Frames now send
 degrees / 45 for items and degrees / 90 for maps. The native
 1.26.60.5 client shows the 45-degree sword one eighth turn clockwise.
 
+Map decorations:
+Several Bedrock decoration types drew the wrong Java icon, types 25 to 29
+disappeared, and the decoration color was dropped.
+
+Native evidence from 1.26.60.5 (protocol 2225):
+- The map renderer constructor at 0x146e7ad20 gives decoration types 0 to
+  15 the textures/map/map_icons atlas and type 16 (NoDraw) an empty
+  texture. Types 17 to 29 each load one texture, in enum order:
+  village_desert, village_plains, village_savanna, village_snowy,
+  village_taiga, jungle_temple, swamp_hut, trial_chambers, abandoned_camp,
+  ancient_city, mineshaft, desert_pyramid and warm_ocean_ruins.
+- The atlas cells in the vanilla and vanilla_1.26.50 packs follow the
+  enum: white, green, red and blue markers, a red X (XWhite), a red
+  triangle, a white dot, a sign, pink, orange, yellow and teal markers, a
+  green triangle, a small white dot, the mansion and the monument.
+- The decoration draw loop at 0x146e82d40 skips NoDraw, selects the
+  texture at this + 0x240 + type * 0x20 and copies the decoration's RGBA
+  color (+0x24) into the draw constants, so the color tints the icon.
+- Mojang's protocol 2225 schema pairs "Tracked Actor IDs" with the
+  decorations list. They identify a decoration's owner and draw nothing
+  themselves. Gophertunnel and PocketMine decode the color with red in the
+  lowest byte and alpha in the highest.
+
+Use the Java 26.3 MapDecorationTypes registry order to pick the Java
+icon with the same artwork. XWhite becomes red_x, the triangle becomes
+target_point, the dots become player_off_map and player_off_limits, and
+the newer structures map to their Java types. Java has no colored, sign
+or green triangle markers, so those keep their shape in white. A client
+that registers viabedrock:map_decorations_v1 also receives the native
+type and ARGB color of each Java decoration in the same order. It can
+replace the Java sprite with the native icon and tint, so a sign marker
+then gets a Java placeholder entry.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebe30bc8ff87b63705be124fffa5942ee35df232
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java
+@@ -0,0 +1,64 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Native icons for the Java decorations of one map, in the same order as the Java MAP_ITEM_DATA decoration list.
++ * A client that draws these replaces each Java sprite with the native atlas icon and multiplies it by the color.
++ */
++public record MapDecorationsMessage(int mapId, List<Decoration> decorations) {
++
++    public static final String CHANNEL = "viabedrock:map_decorations_v1";
++    /** Bedrock decorations hold at most 65535 entries; each one is two bytes or more on this channel. */
++    private static final int MAX_DECORATIONS = 65535;
++    public static final Type<MapDecorationsMessage> TYPE = new Type<>(MapDecorationsMessage.class) {
++        @Override
++        public MapDecorationsMessage read(final ByteBuf buffer) {
++            final int mapId = Types.VAR_INT.readPrimitive(buffer);
++            final int count = Types.VAR_INT.readPrimitive(buffer);
++            if (count < 0 || count > MAX_DECORATIONS || count > buffer.readableBytes() / 5) {
++                throw new IllegalArgumentException("Map decorations exceed the payload boundary");
++            }
++            final List<Decoration> decorations = new ArrayList<>(count);
++            for (int i = 0; i < count; i++) {
++                decorations.add(new Decoration(buffer.readUnsignedByte(), buffer.readInt()));
++            }
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Unexpected map decoration fields");
++            }
++            return new MapDecorationsMessage(mapId, decorations);
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final MapDecorationsMessage message) {
++            Types.VAR_INT.writePrimitive(buffer, message.mapId);
++            Types.VAR_INT.writePrimitive(buffer, message.decorations.size());
++            for (Decoration decoration : message.decorations) {
++                buffer.writeByte(decoration.type());
++                buffer.writeInt(decoration.argb());
++            }
++        }
++    };
++
++    public MapDecorationsMessage {
++        decorations = List.copyOf(decorations);
++    }
++
++    /**
++     * @param type Bedrock MapDecoration::Type value
++     * @param argb tint in ARGB order
++     */
++    public record Decoration(int type, int argb) {
++    }
++
++}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 index 40d7f439895b4c0001ca7ccd73dcdf3238b2ff18..bc529cb375bf1e7267cd42a99a4b82b2c77d1e30 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
@@ -422,10 +525,10 @@ index 20a180fbb9e94044df6102de8402da2a9fc99ca5..d7260f7cbd8410006117508ef643b225
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5847a29c5b983ca506e9669c5f47e7721c8bede7
+index 0000000000000000000000000000000000000000..81d2bfe4969b21e36507cd73c7bcfcbd08e4c67e
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MapPackets.java
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,201 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -447,11 +550,14 @@ index 0000000000000000000000000000000000000000..5847a29c5b983ca506e9669c5f47e772
 +
 +import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
++import net.raphimc.viabedrock.api.model.MapDecorationsMessage;
 +import net.raphimc.viabedrock.api.util.TextUtil;
 +import net.raphimc.viabedrock.protocol.util.map.JavaMapPaletteUtil;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
 +import net.raphimc.viabedrock.protocol.storage.MapTracker;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +
@@ -482,6 +588,8 @@ index 0000000000000000000000000000000000000000..5847a29c5b983ca506e9669c5f47e772
 +            }
 +
 +            final Byte scale = wrapper.read(Types.BOOLEAN) ? wrapper.read(Types.BYTE) : null;
++            // Protocol 2225 pairs these ids with the decorations by index. They identify a decoration's
++            // owner and never draw a marker of their own, so the decorations alone carry what is drawn.
 +            if (wrapper.read(Types.BOOLEAN)) { // tracked actor ids present
 +                final int trackedCount = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
 +                for (int i = 0; i < trackedCount; i++) {
@@ -495,7 +603,10 @@ index 0000000000000000000000000000000000000000..5847a29c5b983ca506e9669c5f47e772
 +                }
 +            }
 +
++            final ChannelStorage channels = wrapper.user().get(ChannelStorage.class);
++            final boolean nativeIcons = channels != null && channels.hasChannel(MapDecorationsMessage.CHANNEL);
 +            final List<Decoration> decorations = new ArrayList<>();
++            final List<MapDecorationsMessage.Decoration> nativeDecorations = new ArrayList<>();
 +            final boolean hasDecorations = wrapper.read(Types.BOOLEAN);
 +            if (hasDecorations) {
 +                final int count = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
@@ -505,10 +616,11 @@ index 0000000000000000000000000000000000000000..5847a29c5b983ca506e9669c5f47e772
 +                    final byte x = wrapper.read(Types.BYTE);
 +                    final byte y = wrapper.read(Types.BYTE);
 +                    final String label = wrapper.read(BedrockTypes.STRING);
-+                    wrapper.read(BedrockTypes.INT_LE); // color, used by Bedrock markers
-+                    final int javaType = javaDecorationType(type);
++                    final int color = wrapper.read(BedrockTypes.INT_LE);
++                    final int javaType = javaDecorationType(type, nativeIcons);
 +                    if (javaType != -1) {
 +                        decorations.add(new Decoration(javaType, x, y, rotation, label));
++                        nativeDecorations.add(new MapDecorationsMessage.Decoration(type, argb(color)));
 +                    }
 +                }
 +            }
@@ -547,6 +659,12 @@ index 0000000000000000000000000000000000000000..5847a29c5b983ca506e9669c5f47e772
 +
 +            final MapTracker maps = wrapper.user().get(MapTracker.class);
 +            final MapTracker.MapData mapData = maps.updateData(bedrockId, dimension, locked, origin, scale, creationMapIds);
++            if (nativeIcons && hasDecorations) {
++                final PacketWrapper icons = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, wrapper.user());
++                icons.write(Types.STRING, MapDecorationsMessage.CHANNEL);
++                icons.write(MapDecorationsMessage.TYPE, new MapDecorationsMessage(maps.javaId(bedrockId), nativeDecorations));
++                icons.send(BedrockProtocol.class);
++            }
 +            wrapper.write(Types.VAR_INT, maps.javaId(bedrockId));
 +            wrapper.write(Types.BYTE, mapData.javaScale());
 +            wrapper.write(Types.BOOLEAN, locked);
@@ -574,27 +692,38 @@ index 0000000000000000000000000000000000000000..5847a29c5b983ca506e9669c5f47e772
 +        });
 +    }
 +
-+    private static int javaDecorationType(final int bedrockType) {
++    /**
++     * Selects the Java 26.3 map decoration type whose icon matches the native one. Bedrock draws types 0 to 15 from
++     * cells of textures/map/map_icons and types 17 to 29 from one structure texture each, and skips NoDraw (16).
++     * Markers that Java lacks keep the same shape in white when the client cannot draw native icons. With native
++     * icons, the client replaces the sprite, so a sign marker only needs a Java entry to hold its place.
++     */
++    static int javaDecorationType(final int bedrockType, final boolean nativeIcons) {
 +        return switch (bedrockType) {
-+            case 0 -> 0; // player
-+            case 1 -> 23; // green banner
-+            case 2 -> 24; // red banner
-+            case 3 -> 21; // blue banner
-+            case 4 -> 4; // target x
-+            case 5 -> 2; // red marker
-+            case 6 -> 5; // target point
-+            case 7 -> 10; // white banner
-+            case 8 -> 16; // pink banner
-+            case 9 -> 11; // orange banner
-+            case 10 -> 14; // yellow banner
-+            case 11 -> 19; // cyan banner
-+            case 12 -> 23; // green banner
-+            case 13 -> 1; // frame
-+            case 14 -> 8; // mansion
-+            case 15 -> 9; // monument
-+            case 17, 18, 19, 20, 21, 22, 23, 24 -> bedrockType + 10; // structures
++            case 0, 8, 9, 10, 11 -> 0; // white, pink, orange, yellow and teal markers -> player
++            case 1 -> 1; // green marker -> frame
++            case 2 -> 2; // red marker
++            case 3 -> 3; // blue marker
++            case 4 -> 26; // the XWhite cell draws a red X -> red_x
++            case 5, 12 -> 5; // red and green triangles -> target_point
++            case 6 -> 6; // player_off_map
++            case 7 -> nativeIcons ? 0 : -1; // sign marker, no Java shape
++            case 13 -> 7; // player_off_limits
++            case 14 -> 8; // woodland_mansion
++            case 15 -> 9; // ocean_monument
++            case 17, 18, 19, 20, 21, 22, 23, 24 -> bedrockType + 10; // villages, jungle temple, swamp hut, trial chambers
++            case 25 -> 35; // abandoned_camp
++            case 26 -> 36; // ancient_city
++            case 27 -> 38; // mineshaft
++            case 28 -> 37; // desert_pyramid
++            case 29 -> 39; // ocean_ruin_warm
 +            default -> -1;
 +        };
++    }
++
++    /** Bedrock writes the decoration color with red in the lowest byte and alpha in the highest. */
++    static int argb(final int abgr) {
++        return (abgr & 0xFF00FF00) | (abgr & 0xFF) << 16 | (abgr >>> 16) & 0xFF;
 +    }
 +
 +    private record Decoration(int type, byte x, byte y, byte rotation, String label) {
@@ -1454,6 +1583,73 @@ index 0000000000000000000000000000000000000000..d0e3a174f43e0c9588781fa57272ba1f
 +
 +    public Color getColor() {
 +        return new Color((this.value >> 16) & 0xFF, (this.value >> 8) & 0xFF, this.value & 0xFF, (this.value >> 24) & 0xFF);
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MapDecorationPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MapDecorationPacketsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c025dbfba23e8866aa39b8eb2a01bb0311bfc8e6
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MapDecorationPacketsTest.java
+@@ -0,0 +1,61 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.MapDecorationsMessage;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++final class MapDecorationPacketsTest {
++
++    @Test
++    void nativeIconsSelectJavaDecorationsWithTheSameArtwork() {
++        assertEquals(26, MapPackets.javaDecorationType(4, false)); // red X cell -> red_x
++        assertEquals(5, MapPackets.javaDecorationType(5, false)); // red triangle -> target_point
++        assertEquals(6, MapPackets.javaDecorationType(6, false)); // player_off_map
++        assertEquals(7, MapPackets.javaDecorationType(13, false)); // player_off_limits
++        assertEquals(35, MapPackets.javaDecorationType(25, false)); // abandoned_camp
++        assertEquals(38, MapPackets.javaDecorationType(27, false)); // buried mineshaft -> mineshaft
++        assertEquals(37, MapPackets.javaDecorationType(28, false)); // desert_pyramid
++        assertEquals(39, MapPackets.javaDecorationType(29, false)); // warm ocean ruins
++        assertEquals(-1, MapPackets.javaDecorationType(16, true)); // NoDraw
++    }
++
++    @Test
++    void markersWithoutJavaArtworkKeepTheirShapeUntilNativeIconsReplaceThem() {
++        assertEquals(0, MapPackets.javaDecorationType(8, false)); // pink marker drawn as a white marker
++        assertEquals(5, MapPackets.javaDecorationType(12, false)); // green triangle drawn as the red one
++        assertEquals(-1, MapPackets.javaDecorationType(7, false)); // sign marker has no Java shape
++        assertEquals(0, MapPackets.javaDecorationType(7, true)); // the native icon replaces the placeholder sprite
++    }
++
++    @Test
++    void decorationColorsReachTheClientAsArgb() {
++        assertEquals(0x80112233, MapPackets.argb(0x80332211));
++        assertEquals(0xFFFFFFFF, MapPackets.argb(-1));
++
++        final MapDecorationsMessage message = new MapDecorationsMessage(-7, List.of(
++                new MapDecorationsMessage.Decoration(8, 0xFFF38BAA), new MapDecorationsMessage.Decoration(29, -1)));
++        final ByteBuf buffer = Unpooled.buffer();
++        try {
++            MapDecorationsMessage.TYPE.write(buffer, message);
++            assertEquals(message, MapDecorationsMessage.TYPE.read(buffer));
++            buffer.clear();
++            MapDecorationsMessage.TYPE.write(buffer, message);
++            buffer.writeByte(0);
++            assertThrows(IllegalArgumentException.class, () -> MapDecorationsMessage.TYPE.read(buffer));
++        } finally {
++            buffer.release();
++        }
 +    }
 +
 +}
