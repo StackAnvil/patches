@@ -390,6 +390,20 @@ for an absent or non-integer slot:
 The typed queries take the actor identifier, so the shared table needs
 it from both the core binding and the add-on.
 
+Revision 7 of the native actor channel adds the short, long and float
+actor data that 1.26.60.5 queries read with their own type checks:
+- query.is_shield_powered (0x142cb78b0) answers 0 for actors other than
+  the wither (ActorType 0x10b34). A wither answers 0 only while its
+  AERIAL_ATTACK (52) short is nonzero.
+- query.has_owner (0x142cb7fa0, helper 0x140ba0e00) answers 1 when the
+  OWNER (5) long is present and not -1.
+- query.sit_amount (0x142cb4aa0, helper 0x149a89730) answers only for
+  the panda. It clamps the SITTING_AMOUNT (89) and
+  SITTING_AMOUNT_PREVIOUS (90) floats to [0, 1] and interpolates them
+  with the frame alpha.
+Only these four slots enter the snapshot, so changes to other float
+data, such as the bounds, do not republish it.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeActorBoundsMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorBoundsMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..1b12ea63724222a977c0efe1135465dc43daa354
@@ -552,10 +566,10 @@ index 0000000000000000000000000000000000000000..3005710e4b1ccb6c8bc28d8e7a3a95c4
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeActorMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorMessage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..982e59be65385e4f1df3789eff351201ec37ceb3
+index 0000000000000000000000000000000000000000..65137515c51cd9183be98ba35420f96b69f6c707
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorMessage.java
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,364 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -589,6 +603,7 @@ index 0000000000000000000000000000000000000000..982e59be65385e4f1df3789eff351201
 +    String QUERY_CHANNEL = "viabedrock:actor_state_v4";
 +    String METADATA_CHANNEL = "viabedrock:actor_state_v5";
 +    String COLOR_CHANNEL = "viabedrock:actor_state_v6";
++    String DATA_CHANNEL = "viabedrock:actor_state_v7";
 +    int MAX_PAYLOAD_BYTES = 1 << 20;
 +    int MAX_PROPERTIES = 4096;
 +    StringType STRING = new StringType(4096);
@@ -598,7 +613,8 @@ index 0000000000000000000000000000000000000000..982e59be65385e4f1df3789eff351201
 +
 +    Type<NativeActorMessage> METADATA_TYPE = codec(5);
 +    Type<NativeActorMessage> COLOR_TYPE = codec(6);
-+    List<String> CHANNELS = List.of(COLOR_CHANNEL, METADATA_CHANNEL, QUERY_CHANNEL, CURRENT_CHANNEL, CHANNEL);
++    Type<NativeActorMessage> DATA_TYPE = codec(7);
++    List<String> CHANNELS = List.of(DATA_CHANNEL, COLOR_CHANNEL, METADATA_CHANNEL, QUERY_CHANNEL, CURRENT_CHANNEL, CHANNEL);
 +
 +    static String preferredChannel(final Predicate<String> registered) {
 +        for (final String channel : CHANNELS) {
@@ -620,6 +636,7 @@ index 0000000000000000000000000000000000000000..982e59be65385e4f1df3789eff351201
 +
 +    static Type<NativeActorMessage> type(final String channel) {
 +        return switch (channel) {
++            case DATA_CHANNEL -> DATA_TYPE;
 +            case COLOR_CHANNEL -> COLOR_TYPE;
 +            case METADATA_CHANNEL -> METADATA_TYPE;
 +            case QUERY_CHANNEL -> QUERY_TYPE;
@@ -692,7 +709,26 @@ index 0000000000000000000000000000000000000000..982e59be65385e4f1df3789eff351201
 +                        integerMetadata = null;
 +                    }
 +                    final Colors colors = revision >= 6 ? new Colors(buffer.readUnsignedByte(), buffer.readUnsignedByte()) : null;
-+                    message = new Snapshot(uuid, lifetime, local, runtimeId, identifier, actorName, scale, flags, variant, markVariant, spellColor, properties, uniqueId, targetId, integerMetadata, colors);
++                    final Map<ActorDataIds, Number> numericMetadata;
++                    if (revision >= 7) {
++                        numericMetadata = new EnumMap<>(ActorDataIds.class);
++                        final int metadataCount = count(buffer, ActorDataIds.values().length);
++                        for (int i = 0; i < metadataCount; i++) {
++                            final var id = ActorDataIds.getByValue(Types.VAR_INT.readPrimitive(buffer));
++                            final Number value = switch (buffer.readUnsignedByte()) {
++                                case 0 -> buffer.readShort();
++                                case 1 -> buffer.readLong();
++                                case 2 -> buffer.readFloat();
++                                default -> throw new IllegalArgumentException("Invalid native actor data type");
++                            };
++                            if (id == null || numericMetadata.putIfAbsent(id, value) != null) {
++                                throw new IllegalArgumentException("Invalid native actor data");
++                            }
++                        }
++                    } else {
++                        numericMetadata = null;
++                    }
++                    message = new Snapshot(uuid, lifetime, local, runtimeId, identifier, actorName, scale, flags, variant, markVariant, spellColor, properties, uniqueId, targetId, integerMetadata, colors, numericMetadata);
 +                } else if (kind == 1) {
 +                    message = new Remove(uuid, lifetime, local);
 +                } else {
@@ -714,6 +750,9 @@ index 0000000000000000000000000000000000000000..982e59be65385e4f1df3789eff351201
 +                }
 +                if (revision >= 5 && message instanceof Snapshot snapshot && snapshot.integerMetadata == null) {
 +                    throw new IllegalArgumentException("Missing native actor integer metadata");
++                }
++                if (revision >= 7 && message instanceof Snapshot snapshot && snapshot.numericMetadata == null) {
++                    throw new IllegalArgumentException("Native actor data is unavailable");
 +                }
 +                if (revision >= 6 && message instanceof Snapshot snapshot && snapshot.colors == null) {
 +                    throw new IllegalArgumentException("Native actor color metadata is unavailable");
@@ -776,6 +815,20 @@ index 0000000000000000000000000000000000000000..982e59be65385e4f1df3789eff351201
 +                    if (revision >= 6) {
 +                        buffer.writeByte(snapshot.colors.primary).writeByte(snapshot.colors.secondary);
 +                    }
++                    if (revision >= 7) {
++                        Types.VAR_INT.writePrimitive(buffer, snapshot.numericMetadata.size());
++                        for (var entry : snapshot.numericMetadata.entrySet().stream()
++                                .sorted(java.util.Comparator.comparingInt(value -> value.getKey().getValue())).toList()) {
++                            Types.VAR_INT.writePrimitive(buffer, entry.getKey().getValue());
++                            switch (entry.getValue()) {
++                                case Short value -> buffer.writeByte(0).writeShort(value);
++                                case Long value -> buffer.writeByte(1).writeLong(value);
++                                case Float value -> buffer.writeByte(2).writeFloat(value);
++                                default -> throw new IllegalArgumentException("Unsupported native actor data type");
++                            }
++                            checkSize(buffer, start);
++                        }
++                    }
 +                }
 +                checkSize(buffer, start);
 +            }
@@ -805,12 +858,13 @@ index 0000000000000000000000000000000000000000..982e59be65385e4f1df3789eff351201
 +    record Snapshot(UUID uuid, UUID lifetime, boolean localPlayer, long runtimeId, String identifier, String name,
 +                    float scale, Set<ActorFlags> flags, int variant, int markVariant, Integer spellColor,
 +                    Map<String, Object> properties, Long uniqueId, Long targetId,
-+                    Map<ActorDataIds, Integer> integerMetadata, Colors colors) implements NativeActorMessage {
++                    Map<ActorDataIds, Integer> integerMetadata, Colors colors,
++                    Map<ActorDataIds, Number> numericMetadata) implements NativeActorMessage {
 +        /** Legacy snapshots have no native unique ID association. */
 +        public Snapshot(final UUID uuid, final UUID lifetime, final boolean localPlayer, final long runtimeId,
 +                        final String identifier, final String name, final float scale, final Set<ActorFlags> flags,
 +                        final int variant, final int markVariant, final Integer spellColor, final Map<String, Object> properties) {
-+            this(uuid, lifetime, localPlayer, runtimeId, identifier, name, scale, flags, variant, markVariant, spellColor, properties, null, null, null, null);
++            this(uuid, lifetime, localPlayer, runtimeId, identifier, name, scale, flags, variant, markVariant, spellColor, properties, null, null, null, null, null);
 +        }
 +
 +        /** Identity-only snapshots do not carry native query metadata. */
@@ -818,7 +872,7 @@ index 0000000000000000000000000000000000000000..982e59be65385e4f1df3789eff351201
 +                        final String identifier, final String name, final float scale, final Set<ActorFlags> flags,
 +                        final int variant, final int markVariant, final Integer spellColor, final Map<String, Object> properties,
 +                        final Long uniqueId) {
-+            this(uuid, lifetime, localPlayer, runtimeId, identifier, name, scale, flags, variant, markVariant, spellColor, properties, uniqueId, null, null, null);
++            this(uuid, lifetime, localPlayer, runtimeId, identifier, name, scale, flags, variant, markVariant, spellColor, properties, uniqueId, null, null, null, null);
 +        }
 +
 +        /** Target-aware legacy snapshots have no typed integer metadata view. */
@@ -827,7 +881,7 @@ index 0000000000000000000000000000000000000000..982e59be65385e4f1df3789eff351201
 +                        final int variant, final int markVariant, final Integer spellColor, final Map<String, Object> properties,
 +                        final Long uniqueId, final Long targetId) {
 +            this(uuid, lifetime, localPlayer, runtimeId, identifier, name, scale, flags, variant, markVariant,
-+                    spellColor, properties, uniqueId, targetId, null, null);
++                    spellColor, properties, uniqueId, targetId, null, null, null);
 +        }
 +
 +        /** Integer-metadata snapshots predate native byte-sized palette indices. */
@@ -836,11 +890,26 @@ index 0000000000000000000000000000000000000000..982e59be65385e4f1df3789eff351201
 +                        final int variant, final int markVariant, final Integer spellColor, final Map<String, Object> properties,
 +                        final Long uniqueId, final Long targetId, final Map<ActorDataIds, Integer> integerMetadata) {
 +            this(uuid, lifetime, localPlayer, runtimeId, identifier, name, scale, flags, variant, markVariant,
-+                    spellColor, properties, uniqueId, targetId, integerMetadata, null);
++                    spellColor, properties, uniqueId, targetId, integerMetadata, null, null);
++        }
++
++        /** Palette snapshots predate the short, long and float actor data view. */
++        public Snapshot(final UUID uuid, final UUID lifetime, final boolean localPlayer, final long runtimeId,
++                        final String identifier, final String name, final float scale, final Set<ActorFlags> flags,
++                        final int variant, final int markVariant, final Integer spellColor, final Map<String, Object> properties,
++                        final Long uniqueId, final Long targetId, final Map<ActorDataIds, Integer> integerMetadata,
++                        final Colors colors) {
++            this(uuid, lifetime, localPlayer, runtimeId, identifier, name, scale, flags, variant, markVariant,
++                    spellColor, properties, uniqueId, targetId, integerMetadata, colors, null);
 +        }
 +
 +        public Snapshot {
 +            integerMetadata = integerMetadata == null ? null : Map.copyOf(integerMetadata);
++            numericMetadata = numericMetadata == null ? null : Map.copyOf(numericMetadata);
++            if (numericMetadata != null && !numericMetadata.values().stream()
++                    .allMatch(value -> value instanceof Short || value instanceof Long || value instanceof Float)) {
++                throw new IllegalArgumentException("Unsupported native actor data type");
++            }
 +            flags = Set.copyOf(flags);
 +            properties = Map.copyOf(properties);
 +            for (Object value : properties.values()) {
@@ -1520,7 +1589,7 @@ index bf3919338fee5aeec492ede17ffe7ac36ae95312..097e8bbdfa87a4a1558c842e8988e8fa
  
      private class ItemDisplayEntity extends Entity {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
-index 767c62d661dc06ade66f4bb317aef27918eb3c07..c1d364d280a8e723417c502cddeb97f39a9f8e9b 100644
+index 767c62d661dc06ade66f4bb317aef27918eb3c07..cd3c9cedb48dc2405a9b08588243a3458a4eba6d 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
 @@ -21,6 +21,11 @@ import com.viaversion.viaversion.api.connection.UserConnection;
@@ -1535,7 +1604,17 @@ index 767c62d661dc06ade66f4bb317aef27918eb3c07..c1d364d280a8e723417c502cddeb97f3
  import com.viaversion.viaversion.api.type.Types;
  import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
  import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
-@@ -67,6 +72,11 @@ public class Entity {
+@@ -45,6 +50,9 @@ import java.util.logging.Level;
+ 
+ public class Entity {
+ 
++    private static final java.util.Set<ActorDataIds> NATIVE_NUMERIC_DATA = java.util.EnumSet.of(ActorDataIds.AERIAL_ATTACK,
++            ActorDataIds.OWNER, ActorDataIds.SITTING_AMOUNT, ActorDataIds.SITTING_AMOUNT_PREVIOUS);
++
+     protected final UserConnection user;
+     protected final long uniqueId;
+     protected final long runtimeId;
+@@ -67,6 +75,11 @@ public class Entity {
      protected Position3f rotation = Position3f.ZERO;
      protected boolean onGround;
      protected final Map<ActorDataIds, EntityData> entityData = new EnumMap<>(ActorDataIds.class);
@@ -1547,7 +1626,7 @@ index 767c62d661dc06ade66f4bb317aef27918eb3c07..c1d364d280a8e723417c502cddeb97f3
      protected String name;
      protected int age;
      protected boolean hasBossBar;
-@@ -85,11 +95,35 @@ public class Entity {
+@@ -85,11 +98,35 @@ public class Entity {
          this.javaType = javaType;
      }
  
@@ -1583,7 +1662,7 @@ index 767c62d661dc06ade66f4bb317aef27918eb3c07..c1d364d280a8e723417c502cddeb97f3
          if (this.hasBossBar) {
              this.hasBossBar = false;
              final PacketWrapper bossEvent = PacketWrapper.create(ClientboundPackets26_3.BOSS_EVENT, this.user);
-@@ -339,6 +373,111 @@ public class Entity {
+@@ -339,6 +376,131 @@ public class Entity {
      }
  
      protected void onEntityDataChanged() {
@@ -1599,7 +1678,7 @@ index 767c62d661dc06ade66f4bb317aef27918eb3c07..c1d364d280a8e723417c502cddeb97f3
 +                && spell.value() instanceof Integer color ? color : null;
 +        return new NativeActorMessage.Snapshot(this.javaUuid(), this.nativeLifetime, this instanceof ClientPlayerEntity,
 +                this.runtimeId(), this.type == null ? "" : this.type, nativeName, this.scale(), this.entityFlags(),
-+                this.nativeMetadataInt(ActorDataIds.VARIANT), this.nativeMetadataInt(ActorDataIds.MARK_VARIANT), spellColor, this.entityProperties(), this.uniqueId(), this.nativeTargetId(), this.nativeIntegerMetadata(), this.nativeColors());
++                this.nativeMetadataInt(ActorDataIds.VARIANT), this.nativeMetadataInt(ActorDataIds.MARK_VARIANT), spellColor, this.entityProperties(), this.uniqueId(), this.nativeTargetId(), this.nativeIntegerMetadata(), this.nativeColors(), this.nativeNumericMetadata());
 +    }
 +
 +    public final void sendNativeActorSnapshot() {
@@ -1665,6 +1744,26 @@ index 767c62d661dc06ade66f4bb317aef27918eb3c07..c1d364d280a8e723417c502cddeb97f3
 +        this.entityData.forEach((id, data) -> {
 +            if (data.dataType() == EntityDataTypesBedrock.INT && data.value() instanceof Integer value) {
 +                values.put(id, value);
++            }
++        });
++        return java.util.Map.copyOf(values);
++    }
++
++    /**
++     * Short, long and float actor data that native 1.26.60.5 queries read with their own type checks: the wither's
++     * AERIAL_ATTACK short (query.is_shield_powered), the OWNER long (query.has_owner) and the panda's sitting floats
++     * (query.sit_amount). Other slots stay out so their changes do not republish the snapshot.
++     */
++    protected final java.util.Map<ActorDataIds, Number> nativeNumericMetadata() {
++        final java.util.Map<ActorDataIds, Number> values = new java.util.EnumMap<>(ActorDataIds.class);
++        this.entityData.forEach((id, data) -> {
++            if (!NATIVE_NUMERIC_DATA.contains(id)) {
++                return;
++            }
++            if (data.dataType() == EntityDataTypesBedrock.SHORT && data.value() instanceof Short
++                    || data.dataType() == EntityDataTypesBedrock.LONG && data.value() instanceof Long
++                    || data.dataType() == EntityDataTypesBedrock.FLOAT && data.value() instanceof Float) {
++                values.put(id, (Number) data.value());
 +            }
 +        });
 +        return java.util.Map.copyOf(values);
@@ -1909,10 +2008,10 @@ index 0000000000000000000000000000000000000000..46619f012025b7f9cf191b056957eb79
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeActorEntityTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeActorEntityTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c5a423ba60d24848193b6997c80c75aab242fa87
+index 0000000000000000000000000000000000000000..a23049b6efab2cce337a283dc4a1a9de366771b9
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeActorEntityTest.java
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,160 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -2055,6 +2154,17 @@ index 0000000000000000000000000000000000000000..c5a423ba60d24848193b6997c80c75aa
 +        assertEquals("", actor.nativeActorSnapshot().name());
 +    }
 +
++    @Test
++    void snapshotsCarryOnlyTheShortLongAndFloatDataThatNativeQueriesRead() {
++        final Entity wither = new Entity(null, 1, 2, "minecraft:wither", 3, UUID.randomUUID(), EntityTypes26_3.WITHER);
++        wither.entityData().put(ActorDataIds.AERIAL_ATTACK, new EntityData(52, EntityDataTypesBedrock.SHORT, (short) 1));
++        wither.entityData().put(ActorDataIds.OWNER, new EntityData(5, EntityDataTypesBedrock.LONG, -1L));
++        wither.entityData().put(ActorDataIds.RESERVED_053, new EntityData(53, EntityDataTypesBedrock.FLOAT, .6F));
++        wither.entityData().put(ActorDataIds.SITTING_AMOUNT, new EntityData(89, EntityDataTypesBedrock.INT, 1));
++        assertEquals(Map.of(ActorDataIds.AERIAL_ATTACK, (short) 1, ActorDataIds.OWNER, -1L),
++                wither.nativeActorSnapshot().numericMetadata());
++    }
++
 +    private static Map<String, Float> tradeQueries(final Map<ActorDataIds, Integer> metadata) {
 +        final var values = new HashMap<>(NativeActorIntegerQueries.values("minecraft:villager_v2", metadata));
 +        values.keySet().retainAll(Set.of("skin_id", "trade_tier", "max_trade_tier", "structural_integrity"));
@@ -2127,10 +2237,10 @@ index 0000000000000000000000000000000000000000..9857c689bc3e9fd6a64de1dfaef82253
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeActorMessageTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeActorMessageTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..81afe3c9f04816b62cb5a6808824fc47708330b3
+index 0000000000000000000000000000000000000000..a57ea9bd3c8930dd4d4dc4ae0e1e9d3cec9e25fc
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeActorMessageTest.java
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,397 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -2198,6 +2308,32 @@ index 0000000000000000000000000000000000000000..81afe3c9f04816b62cb5a6808824fc47
 +        }
 +        assertThrows(IllegalArgumentException.class, () -> new NativeActorMessage.Colors(-1, 0));
 +        assertThrows(IllegalArgumentException.class, () -> new NativeActorMessage.Colors(0, 256));
++    }
++
++    @Test
++    void dataCodecRetainsShortLongAndFloatActorDataAndRejectsSnapshotsWithoutIt() {
++        final var colors = new NativeActorMessage.Colors(0, 0);
++        final var snapshot = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 91,
++                "minecraft:wither", "", 1F, Set.of(), 0, 0, null, Map.of(), -7L, 0L, Map.of(), colors,
++                Map.of(ActorDataIds.AERIAL_ATTACK, (short) -2, ActorDataIds.OWNER, -1L, ActorDataIds.SITTING_AMOUNT, Float.NaN));
++        final var bytes = Unpooled.buffer();
++        try {
++            NativeActorMessage.DATA_TYPE.write(bytes, snapshot);
++            final var decoded = (NativeActorMessage.Snapshot) NativeActorMessage.DATA_TYPE.read(bytes);
++            assertEquals((short) -2, decoded.numericMetadata().get(ActorDataIds.AERIAL_ATTACK));
++            assertEquals(-1L, decoded.numericMetadata().get(ActorDataIds.OWNER));
++            assertTrue(Float.isNaN((Float) decoded.numericMetadata().get(ActorDataIds.SITTING_AMOUNT)));
++            bytes.clear();
++            NativeActorMessage.COLOR_TYPE.write(bytes, snapshot);
++            final var older = (NativeActorMessage.Snapshot) NativeActorMessage.COLOR_TYPE.read(bytes);
++            assertNull(older.numericMetadata());
++            bytes.clear();
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.DATA_TYPE.write(bytes, older));
++        } finally {
++            bytes.release();
++        }
++        assertThrows(IllegalArgumentException.class, () -> new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(),
++                false, 1, "", "", 1F, Set.of(), 0, 0, null, Map.of(), 0L, 0L, Map.of(), colors, Map.of(ActorDataIds.OWNER, 1)));
 +    }
 +
 +    @Test
