@@ -69,6 +69,22 @@ expression cache therefore keeps a parse failure, reports it the first time
 and skips that source in later pre-animation passes. Re-parsing it every
 frame logged tens of thousands of stack traces and hid the actor each time.
 
+Four math functions follow native results that the library differs
+from. Behavior pack probes on BDS 1.26.66.1, which shares the
+1.26.60.5 Molang evaluator, gave these values. They supplement the
+native function table at 0x14f1c77f8, where sign is operator 38, clamp
+16, die_roll 19 and random_integer 35:
+- math.sign(0) is 1.
+- math.clamp(5, 10, 0) is 0, so the maximum applies last.
+- math.die_roll(1.5, 1, 1) rolls once and a negative count rolls none.
+- math.random_integer(1.7, 3.2) returns only 1.7, 2, 3 and 3.2 over
+  400 draws, and (3, 1) covers 1 to 3. It draws a whole number between
+  the bounds rounded outward and clamps it to the bounds.
+The same probes confirmed that division by zero answers 0 and that
+round, mod, trunc, floor, hermite_blend, min_angle and lerprotate
+already match. math.copy_sign(2, -0.0) is -2 natively, but the runtime
+folds -0 to 0 before the call, so that edge stays unmatched.
+
 diff --git a/build.gradle b/build.gradle
 index 72cced30b213b589a0beafcf59f44f398848e96c..3ed0ca5b1298d9e9f43931ae33cf6e8f65ba0331 100644
 --- a/build.gradle
@@ -946,10 +962,10 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..b74ec1a2593e3cff28cba2e483ae19d8
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangMath.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangMath.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..875d51eca86abb75b8e2913be1702f42c4e1f4d3
+index 0000000000000000000000000000000000000000..e39321555372893e05d8ca64b5b6fa05fcebaadb
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangMath.java
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,294 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -965,6 +981,7 @@ index 0000000000000000000000000000000000000000..875d51eca86abb75b8e2913be1702f42
 +import java.util.HashMap;
 +import java.util.Locale;
 +import java.util.Map;
++import java.util.concurrent.ThreadLocalRandom;
 +
 +import static net.raphimc.viabedrock.api.util.BedrockTrigonometry.cosine;
 +import static net.raphimc.viabedrock.api.util.BedrockTrigonometry.sine;
@@ -996,6 +1013,33 @@ index 0000000000000000000000000000000000000000..875d51eca86abb75b8e2913be1702f42
 +            final float progress = arguments.next().eval().getAsNumber();
 +            return NumberValue.of(lerpRotate(start, end, progress));
 +        }, true));
++        // Native 1.26.60.5 results that differ from the library, measured with BDS 1.26.66.1 behavior pack probes.
++        functions.put("sign", ObjectProperty.property((Function<Object>) (_, arguments) ->
++                NumberValue.of(sign(arguments.next().eval().getAsNumber())), true));
++        functions.put("clamp", ObjectProperty.property((Function<Object>) (_, arguments) -> {
++            final float value = arguments.next().eval().getAsNumber();
++            final float min = arguments.next().eval().getAsNumber();
++            final float max = arguments.next().eval().getAsNumber();
++            return NumberValue.of(clamp(value, min, max));
++        }, true));
++        functions.put("die_roll", ObjectProperty.property((Function<Object>) (_, arguments) -> {
++            final float count = arguments.next().eval().getAsNumber();
++            final float low = arguments.next().eval().getAsNumber();
++            final float high = arguments.next().eval().getAsNumber();
++            float total = 0F;
++            for (int i = 0; i < (int) count; i++) {
++                total += low + ThreadLocalRandom.current().nextFloat() * (high - low);
++            }
++            return NumberValue.of(total);
++        }, false));
++        functions.put("random_integer", ObjectProperty.property((Function<Object>) (_, arguments) -> {
++            final float first = arguments.next().eval().getAsNumber();
++            final float second = arguments.next().eval().getAsNumber();
++            final float low = Math.min(first, second);
++            final float high = Math.max(first, second);
++            return NumberValue.of(randomInteger(low, high,
++                    ThreadLocalRandom.current().nextLong((long) Math.floor(low), (long) Math.ceil(high) + 1L)));
++        }, false));
 +        for (final Operation operation : Operation.values()) {
 +            final Function<Object> function =
 +                    (_, arguments) -> {
@@ -1009,6 +1053,24 @@ index 0000000000000000000000000000000000000000..875d51eca86abb75b8e2913be1702f42
 +                    ObjectProperty.property(function, true));
 +        }
 +        return Map.copyOf(functions);
++    }
++
++    /** Native math.sign answers 1 for zero. */
++    public static float sign(final float value) {
++        return value < 0F ? -1F : 1F;
++    }
++
++    /** Native math.clamp applies the maximum last, so an inverted range answers the maximum. */
++    public static float clamp(final float value, final float min, final float max) {
++        return Math.min(Math.max(value, min), max);
++    }
++
++    /**
++     * Native math.random_integer draws a whole number between the bounds rounded outward and clamps it to the bounds,
++     * so fractional bounds can be returned themselves.
++     */
++    public static float randomInteger(final float low, final float high, final long drawn) {
++        return Math.min(Math.max((float) drawn, low), high);
 +    }
 +
 +    /** Native reduction adds the half-turn before the remainder, including float rounding. */
@@ -2334,10 +2396,10 @@ index 0000000000000000000000000000000000000000..a5b405853226e76c0e5344ffda34aef4
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/util/MoLangMathTest.java b/src/test/java/net/raphimc/viabedrock/api/util/MoLangMathTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5d3c1f64b26aa2e98ddda87575530b04d5a95585
+index 0000000000000000000000000000000000000000..502c337768d91ad76a7166096a9ea757cbbf485c
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/util/MoLangMathTest.java
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,141 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2358,7 +2420,9 @@ index 0000000000000000000000000000000000000000..5d3c1f64b26aa2e98ddda87575530b04
 +import java.nio.file.Path;
 +import java.time.Duration;
 +import java.util.HashMap;
++import java.util.HashSet;
 +import java.util.List;
++import java.util.Set;
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +
@@ -2398,6 +2462,30 @@ index 0000000000000000000000000000000000000000..5d3c1f64b26aa2e98ddda87575530b04
 +        assertEquals(.25F, MoLangEngine.eval(scope, "math.ease_in_quad(0,1,0.5)").getAsNumber());
 +        assertEquals(2F, MoLangEngine.eval(scope, "math.inverse_lerp(5,7,9)").getAsNumber());
 +        assertEquals(3F, MoLangEngine.eval(scope, "math.abs(-3)").getAsNumber());
++    }
++
++    @Test
++    void matchesNativeSignClampAndDieRollEdges() throws Exception {
++        final Scope scope = MolangInterpreter.standard().scope();
++        assertEquals(1F, MoLangEngine.eval(scope, "math.sign(0)").getAsNumber());
++        assertEquals(-1F, MoLangEngine.eval(scope, "math.sign(-0.5)").getAsNumber());
++        assertEquals(0F, MoLangEngine.eval(scope, "math.clamp(5, 10, 0)").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.die_roll(1.5, 1, 1)").getAsNumber());
++        assertEquals(0F, MoLangEngine.eval(scope, "math.die_roll(-1, 1, 1)").getAsNumber());
++        assertEquals(0F, MoLangEngine.eval(scope, "1 / 0").getAsNumber());
++    }
++
++    @Test
++    void clampsOutwardRandomIntegersToFractionalBounds() throws Exception {
++        assertEquals(1.7F, MoLangMath.randomInteger(1.7F, 3.2F, 1L));
++        assertEquals(2F, MoLangMath.randomInteger(1.7F, 3.2F, 2L));
++        assertEquals(3.2F, MoLangMath.randomInteger(1.7F, 3.2F, 4L));
++        final Scope scope = MolangInterpreter.standard().scope();
++        final Set<Float> seen = new HashSet<>();
++        for (int i = 0; i < 400; i++) {
++            seen.add(MoLangEngine.eval(scope, "math.random_integer(3.2, 1.7)").getAsNumber());
++        }
++        assertEquals(Set.of(1.7F, 2F, 3F, 3.2F), seen);
 +    }
 +
 +    @Test
