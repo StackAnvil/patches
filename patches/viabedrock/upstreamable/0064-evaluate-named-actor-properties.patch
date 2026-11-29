@@ -374,6 +374,22 @@ query.structural_integrity (target 1.26.60.5 0x142cbab70) reads
 STRUCTURAL_INTEGRITY (1) when it is an integer, the same way the trade
 tier queries read their slots.
 
+Five more 1.26.60.5 queries read integer data the same way and answer 0
+for an absent or non-integer slot:
+- query.fuse_time (0x142cb52d0) returns FUSE_TIME (55) ticks.
+- query.life_span (0x142cb9b00) returns DATA_LIFETIME_TICKS (78) and
+  clamps negative values to 0.
+- query.heartbeat_interval (0x142cbb1d0) divides
+  HEARTBEAT_INTERVAL_TICKS (125) by 20.0 (0x14efd2348).
+- query.invulnerable_ticks (0x142cb7960) reads INV (48) only for the
+  wither (ActorType 0x10b34).
+- query.texture_frame_index (0x142cbf2a0) answers only for the
+  experience orb (ActorType 0x45). It maps VALUE (15) to frame 0 below
+  3 and steps one frame at 3, 7, 17, 37, 73, 149, 307, 617, 1237 and
+  2477, up to frame 10.
+The typed queries take the actor identifier, so the shared table needs
+it from both the core binding and the add-on.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeActorBoundsMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorBoundsMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..1b12ea63724222a977c0efe1135465dc43daa354
@@ -457,10 +473,10 @@ index 0000000000000000000000000000000000000000..1b12ea63724222a977c0efe1135465dc
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeActorIntegerQueries.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorIntegerQueries.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3d62147bf519658e2d7716dccb67e946253f6977
+index 0000000000000000000000000000000000000000..3005710e4b1ccb6c8bc28d8e7a3a95c4a64d88b7
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorIntegerQueries.java
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,73 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -473,13 +489,31 @@ index 0000000000000000000000000000000000000000..3d62147bf519658e2d7716dccb67e946
 +import java.util.Set;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
 +
-+/** Target-verified Molang reads from the actor's typed integer metadata, without Java entity substitutions. */
++/**
++ * Target-verified Molang reads from the actor's typed integer metadata, without Java entity substitutions. Native
++ * 1.26.60.5 answers 0 when the slot is absent or not an INT, and the typed queries answer 0 for other actor types.
++ */
 +public final class NativeActorIntegerQueries {
 +
-+    private static final Map<String, ActorDataIds> FIELDS = Map.of(
-+            "skin_id", ActorDataIds.SKIN_ID, "trade_tier", ActorDataIds.TRADE_TIER,
-+            "max_trade_tier", ActorDataIds.MAX_TRADE_TIER,
-+            "structural_integrity", ActorDataIds.STRUCTURAL_INTEGRITY);
++    private static final Map<String, ToFloatBiFunction> FIELDS = Map.of(
++            "skin_id", raw(ActorDataIds.SKIN_ID), "trade_tier", raw(ActorDataIds.TRADE_TIER),
++            "max_trade_tier", raw(ActorDataIds.MAX_TRADE_TIER),
++            "structural_integrity", raw(ActorDataIds.STRUCTURAL_INTEGRITY),
++            // query.fuse_time (0x142cb52d0) returns the fuse ticks.
++            "fuse_time", raw(ActorDataIds.FUSE_TIME),
++            // query.life_span (0x142cb9b00) clamps negative lifetime ticks to 0.
++            "life_span", (identifier, metadata) -> Math.max(0, metadata.getOrDefault(ActorDataIds.DATA_LIFETIME_TICKS, 0)),
++            // query.heartbeat_interval (0x142cbb1d0) divides the ticks by 20.0 (0x14efd2348), giving seconds.
++            "heartbeat_interval", (identifier, metadata) -> metadata.getOrDefault(ActorDataIds.HEARTBEAT_INTERVAL_TICKS, 0) / 20F,
++            // query.invulnerable_ticks (0x142cb7960) reads INV only for the wither.
++            "invulnerable_ticks", (identifier, metadata) -> "minecraft:wither".equals(identifier)
++                    ? metadata.getOrDefault(ActorDataIds.INV, 0) : 0F,
++            // query.texture_frame_index (0x142cbf2a0) picks an experience orb frame from its value.
++            "texture_frame_index", (identifier, metadata) -> "minecraft:xp_orb".equals(identifier)
++                    ? experienceFrame(metadata.getOrDefault(ActorDataIds.VALUE, 0)) : 0F);
++
++    /** The lowest experience value of frames 1 to 10. */
++    private static final int[] EXPERIENCE_FRAMES = {3, 7, 17, 37, 73, 149, 307, 617, 1237, 2477};
 +
 +    private NativeActorIntegerQueries() {
 +    }
@@ -489,13 +523,30 @@ index 0000000000000000000000000000000000000000..3d62147bf519658e2d7716dccb67e946
 +    }
 +
 +    /** A null view is unavailable in older channel revisions; an empty view has native zero defaults. */
-+    public static Map<String, Float> values(final Map<ActorDataIds, Integer> metadata) {
++    public static Map<String, Float> values(final String identifier, final Map<ActorDataIds, Integer> metadata) {
 +        if (metadata == null) {
 +            return Map.of();
 +        }
 +        final Map<String, Float> values = new HashMap<>();
-+        FIELDS.forEach((name, id) -> values.put(name, metadata.getOrDefault(id, 0).floatValue()));
++        FIELDS.forEach((name, query) -> values.put(name, query.apply(identifier, metadata)));
 +        return Map.copyOf(values);
++    }
++
++    static float experienceFrame(final int value) {
++        int frame = 0;
++        while (frame < EXPERIENCE_FRAMES.length && value >= EXPERIENCE_FRAMES[frame]) {
++            frame++;
++        }
++        return frame;
++    }
++
++    private static ToFloatBiFunction raw(final ActorDataIds id) {
++        return (identifier, metadata) -> metadata.getOrDefault(id, 0).floatValue();
++    }
++
++    @FunctionalInterface
++    private interface ToFloatBiFunction {
++        float apply(String identifier, Map<ActorDataIds, Integer> metadata);
 +    }
 +
 +}
@@ -1212,7 +1263,7 @@ index 0000000000000000000000000000000000000000..cd839b67ac524e854bfcb1bf55d4e20e
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
-index bf3919338fee5aeec492ede17ffe7ac36ae95312..4e87e6acb64959a57107788013245c8a7caf630d 100644
+index bf3919338fee5aeec492ede17ffe7ac36ae95312..097e8bbdfa87a4a1558c842e8988e8faf41bfcbe 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
 @@ -26,11 +26,13 @@ import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_3;
@@ -1353,7 +1404,7 @@ index bf3919338fee5aeec492ede17ffe7ac36ae95312..4e87e6acb64959a57107788013245c8a
 +        queryBinding.set("delta_time", Value.of(0.05F));
 +        queryBinding.set("model_scale", Value.of(scale));
 +        queryBinding.set("has_target", Value.of(this.nativeTargetId() != 0));
-+        net.raphimc.viabedrock.api.model.NativeActorIntegerQueries.values(this.nativeIntegerMetadata())
++        net.raphimc.viabedrock.api.model.NativeActorIntegerQueries.values(this.type(), this.nativeIntegerMetadata())
 +                .forEach((name, value) -> queryBinding.set(name, Value.of(value.floatValue())));
          if (this.entityData.containsKey(ActorDataIds.VARIANT)) {
              queryBinding.set("variant", Value.of(this.entityData.get(ActorDataIds.VARIANT).<Integer>value()));
@@ -1858,10 +1909,10 @@ index 0000000000000000000000000000000000000000..46619f012025b7f9cf191b056957eb79
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeActorEntityTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeActorEntityTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..cce6b2126f0f2b4734c4f86f13ee076ad853e2b8
+index 0000000000000000000000000000000000000000..c5a423ba60d24848193b6997c80c75aab242fa87
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeActorEntityTest.java
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,149 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -1877,8 +1928,10 @@ index 0000000000000000000000000000000000000000..cce6b2126f0f2b4734c4f86f13ee076a
 +import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
 +import org.junit.jupiter.api.Test;
 +
++import java.util.HashMap;
 +import java.util.Map;
 +import java.util.Optional;
++import java.util.Set;
 +import java.util.UUID;
 +
 +import static org.junit.jupiter.api.Assertions.*;
@@ -1888,7 +1941,7 @@ index 0000000000000000000000000000000000000000..cce6b2126f0f2b4734c4f86f13ee076a
 +    @Test
 +    void integerQueriesRetainOnlyTypedValuesAndSnapshotSparseMetadata() {
 +        final Entity actor = new Entity(null, 1, 2, "minecraft:villager_v2", 3, UUID.randomUUID(), EntityTypes26_3.VILLAGER);
-+        assertEquals(Map.of("skin_id", 0F, "trade_tier", 0F, "max_trade_tier", 0F, "structural_integrity", 0F), NativeActorIntegerQueries.values(actor.nativeActorSnapshot().integerMetadata()));
++        assertEquals(Map.of("skin_id", 0F, "trade_tier", 0F, "max_trade_tier", 0F, "structural_integrity", 0F), tradeQueries(actor.nativeActorSnapshot().integerMetadata()));
 +        actor.entityData().put(ActorDataIds.SKIN_ID, new EntityData(104, EntityDataTypesBedrock.INT, 16777217));
 +        actor.entityData().put(ActorDataIds.TRADE_TIER, new EntityData(101, EntityDataTypesBedrock.INT, -1));
 +        final var captured = actor.nativeActorSnapshot();
@@ -1896,8 +1949,8 @@ index 0000000000000000000000000000000000000000..cce6b2126f0f2b4734c4f86f13ee076a
 +        assertEquals(captured.integerMetadata(), actor.nativeActorSnapshot().integerMetadata());
 +        actor.entityData().put(ActorDataIds.SKIN_ID, new EntityData(104, EntityDataTypesBedrock.FLOAT, 2F));
 +        actor.entityData().put(ActorDataIds.TRADE_TIER, new EntityData(101, EntityDataTypesBedrock.LONG, 3L));
-+        assertEquals(Map.of("skin_id", 0F, "trade_tier", 0F, "max_trade_tier", 0F, "structural_integrity", 0F), NativeActorIntegerQueries.values(actor.nativeActorSnapshot().integerMetadata()));
-+        assertEquals(Map.of("skin_id", 16777216F, "trade_tier", -1F, "max_trade_tier", 0F, "structural_integrity", 0F), NativeActorIntegerQueries.values(captured.integerMetadata()));
++        assertEquals(Map.of("skin_id", 0F, "trade_tier", 0F, "max_trade_tier", 0F, "structural_integrity", 0F), tradeQueries(actor.nativeActorSnapshot().integerMetadata()));
++        assertEquals(Map.of("skin_id", 16777216F, "trade_tier", -1F, "max_trade_tier", 0F, "structural_integrity", 0F), tradeQueries(captured.integerMetadata()));
 +        assertThrows(UnsupportedOperationException.class, () -> captured.integerMetadata().clear());
 +        actor.entityData().put(ActorDataIds.SKIN_ID, new EntityData(104, EntityDataTypesBedrock.BYTE, (byte) 2));
 +        assertFalse(actor.nativeActorSnapshot().integerMetadata().containsKey(ActorDataIds.SKIN_ID));
@@ -2002,13 +2055,19 @@ index 0000000000000000000000000000000000000000..cce6b2126f0f2b4734c4f86f13ee076a
 +        assertEquals("", actor.nativeActorSnapshot().name());
 +    }
 +
++    private static Map<String, Float> tradeQueries(final Map<ActorDataIds, Integer> metadata) {
++        final var values = new HashMap<>(NativeActorIntegerQueries.values("minecraft:villager_v2", metadata));
++        values.keySet().retainAll(Set.of("skin_id", "trade_tier", "max_trade_tier", "structural_integrity"));
++        return values;
++    }
++
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeActorIntegerQueriesTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeActorIntegerQueriesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..bef1763fa3414998041d791081acfbf199c135e1
+index 0000000000000000000000000000000000000000..9857c689bc3e9fd6a64de1dfaef82253f1ab6c2f
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeActorIntegerQueriesTest.java
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,57 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -2025,22 +2084,44 @@ index 0000000000000000000000000000000000000000..bef1763fa3414998041d791081acfbf1
 +
 +    @Test
 +    void preservesSignedFloatConversionDefaultsAndUnavailableLegacyMetadata() {
-+        assertTrue(NativeActorIntegerQueries.values(null).isEmpty());
-+        final var empty = NativeActorIntegerQueries.values(Map.of());
++        assertTrue(NativeActorIntegerQueries.values("minecraft:cow", null).isEmpty());
++        final var empty = NativeActorIntegerQueries.values("minecraft:cow", Map.of());
 +        assertEquals(0F, empty.get("skin_id"));
 +        assertEquals(0F, empty.get("trade_tier"));
 +        assertEquals(0F, empty.get("max_trade_tier"));
 +        assertEquals(0F, empty.get("structural_integrity"));
 +        for (final int value : new int[]{0, 1, -1, 4, 5, 16777217, Integer.MIN_VALUE, Integer.MAX_VALUE}) {
-+            final var values = NativeActorIntegerQueries.values(Map.of(ActorDataIds.SKIN_ID, value, ActorDataIds.TRADE_TIER, value,
++            final var values = NativeActorIntegerQueries.values("minecraft:cow", Map.of(ActorDataIds.SKIN_ID, value, ActorDataIds.TRADE_TIER, value,
 +                    ActorDataIds.MAX_TRADE_TIER, -value, ActorDataIds.STRUCTURAL_INTEGRITY, value));
 +            assertEquals((float) value, values.get("skin_id"));
 +            assertEquals((float) value, values.get("trade_tier"));
 +            assertEquals((float) -value, values.get("max_trade_tier"));
 +            assertEquals((float) value, values.get("structural_integrity"));
-+            assertEquals(4, values.size());
 +            assertThrows(UnsupportedOperationException.class, values::clear);
 +        }
++    }
++
++    @Test
++    void readsTypedNativeDataOnlyForTheActorTypesThatOwnIt() {
++        final Map<ActorDataIds, Integer> metadata = Map.of(ActorDataIds.INV, 120, ActorDataIds.VALUE, 17,
++                ActorDataIds.FUSE_TIME, 40, ActorDataIds.DATA_LIFETIME_TICKS, -5, ActorDataIds.HEARTBEAT_INTERVAL_TICKS, 30);
++        final var wither = NativeActorIntegerQueries.values("minecraft:wither", metadata);
++        assertEquals(120F, wither.get("invulnerable_ticks"));
++        assertEquals(0F, wither.get("texture_frame_index"));
++        assertEquals(40F, wither.get("fuse_time"));
++        assertEquals(0F, wither.get("life_span"), "negative lifetimes clamp to 0");
++        assertEquals(1.5F, wither.get("heartbeat_interval"));
++        final var orb = NativeActorIntegerQueries.values("minecraft:xp_orb", metadata);
++        assertEquals(0F, orb.get("invulnerable_ticks"));
++        assertEquals(3F, orb.get("texture_frame_index"));
++    }
++
++    @Test
++    void picksExperienceOrbFramesAtTheNativeThresholds() {
++        assertEquals(0F, NativeActorIntegerQueries.experienceFrame(2));
++        assertEquals(1F, NativeActorIntegerQueries.experienceFrame(3));
++        assertEquals(9F, NativeActorIntegerQueries.experienceFrame(2476));
++        assertEquals(10F, NativeActorIntegerQueries.experienceFrame(2477));
 +    }
 +
 +}
