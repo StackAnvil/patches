@@ -1,0 +1,242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 20:21:10 +0100
+Subject: [PATCH] fix(bedrock): load server packs without a loopback download
+
+ViaBedrock serves converted packs from a local HTTP server, and the Java
+client downloads them from 127.0.0.1. ExploitPreventer rejects every
+pack download from a local address, so no Bedrock server pack loaded on
+clients with that mod, and blocks stayed untranslated.
+
+ViaBedrock runs in the client process, so the add-on now writes the
+served pack to the file that HttpUtil.downloadFile checks before it
+connects. The file is named after the requested SHA-1, and vanilla
+verifies its content, so a stale or partial file falls back to the
+normal download. Packs that ViaBedrock does not serve are left alone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinHttpUtil.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinHttpUtil.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b4e96f8fb89fb3d78723831783b6ca3eee7eb8a
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinHttpUtil.java
+@@ -0,0 +1,34 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.core.connection;
++
++import com.google.common.hash.HashCode;
++import com.google.common.hash.HashFunction;
++import com.viaversion.viafabricplus.bedrock.protocoltranslator.ServedResourcePacks;
++import java.net.Proxy;
++import java.net.URL;
++import java.nio.file.Path;
++import java.util.Map;
++import net.minecraft.util.HttpUtil;
++import org.jspecify.annotations.Nullable;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
++
++/** Supplies converted Bedrock packs from memory before Java looks for a cached download. */
++@Mixin(HttpUtil.class)
++public abstract class MixinHttpUtil {
++
++    @Inject(method = "downloadFile", at = @At("HEAD"))
++    private static void viaFabricPlusBedrock$cacheServedPack(final Path targetDir, final URL url, final Map<String, String> headers,
++                                                            final HashFunction hashFunction, final @Nullable HashCode requestedHash,
++                                                            final int maxSize, final Proxy proxy, final HttpUtil.DownloadProgressListener listener,
++                                                            final CallbackInfoReturnable<Path> cir) {
++        ServedResourcePacks.cache(targetDir, url, requestedHash == null ? null : requestedHash.toString());
++    }
++
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/protocoltranslator/ServedResourcePacks.java b/src/main/java/com/viaversion/viafabricplus/bedrock/protocoltranslator/ServedResourcePacks.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce48c6fd39da05b404f4789862ca5ca0547e5767
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/protocoltranslator/ServedResourcePacks.java
+@@ -0,0 +1,73 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.protocoltranslator;
++
++import java.io.IOException;
++import java.net.URL;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.nio.file.StandardCopyOption;
++import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.api.resourcepack.http.ConvertedResourcePackCache;
++import net.raphimc.viabedrock.api.resourcepack.http.ResourcePackHttpServer;
++import org.apache.logging.log4j.LogManager;
++import org.apache.logging.log4j.Logger;
++import org.jspecify.annotations.Nullable;
++
++/**
++ * Hands the client the packs that ViaBedrock serves in this process through Java's pack download cache.
++ * The client then finds a file with the requested hash and makes no loopback HTTP request, which mods
++ * such as ExploitPreventer block as a connection to a local address.
++ */
++public final class ServedResourcePacks {
++
++    private static final Logger LOGGER = LogManager.getLogger("ViaFabricPlus Bedrock");
++
++    private ServedResourcePacks() {
++    }
++
++    /** Writes the pack served at {@code url} to the file that HttpUtil.downloadFile checks before it connects. */
++    public static void cache(final Path targetDir, final URL url, final @Nullable String requestedHash) {
++        final ResourcePackHttpServer server = ViaBedrock.getResourcePackServer();
++        if (requestedHash == null || server == null) {
++            return;
++        }
++        final ConvertedResourcePackCache.Pack pack = server.getServedPack(url.toString());
++        if (pack == null) {
++            return;
++        }
++        try {
++            cache(targetDir, requestedHash, pack);
++        } catch (final IOException e) {
++            // The client still falls back to the HTTP download.
++            LOGGER.warn("Could not cache the served resource pack {}", pack.id(), e);
++        }
++    }
++
++    static void cache(final Path targetDir, final String requestedHash, final ConvertedResourcePackCache.Pack pack) throws IOException {
++        if (!pack.sha1().equalsIgnoreCase(requestedHash)) {
++            return;
++        }
++        // HttpUtil.cachedFilePath names the file after the requested hash and verifies its content.
++        final Path target = targetDir.resolve(requestedHash);
++        if (Files.isRegularFile(target) && Files.size(target) == pack.size()) {
++            return;
++        }
++        Files.createDirectories(targetDir);
++        final Path temporary = Files.createTempFile(targetDir, "viabedrock", ".tmp");
++        try {
++            if (pack.bytes() != null) {
++                Files.write(temporary, pack.bytes());
++            } else {
++                Files.copy(pack.path(), temporary, StandardCopyOption.REPLACE_EXISTING);
++            }
++            Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING);
++        } finally {
++            Files.deleteIfExists(temporary);
++        }
++    }
++
++}
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index 037ed60a28332a91fe64dfc0463ff05d6f8fc231..00f06db1ac76dbe9bd989d7d7758827e6dcf654f 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -54,6 +54,7 @@
+     "core.access.MixinServerAddress",
+     "core.connection.MixinConnectScreen_1",
+     "core.connection.MixinConnection",
++    "core.connection.MixinHttpUtil",
+     "core.connection.MixinConnection_1",
+     "core.connection.MixinNetherNetDiscovery",
+     "core.connection.MixinServerNameResolver",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/protocoltranslator/ServedResourcePacksTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/protocoltranslator/ServedResourcePacksTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6234d3d232be863ab8561f5820f7a53bbac92b72
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/protocoltranslator/ServedResourcePacksTest.java
+@@ -0,0 +1,87 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.protocoltranslator;
++
++import com.google.common.hash.HashCode;
++import com.google.common.hash.Hashing;
++import java.io.IOException;
++import java.net.Proxy;
++import java.net.ServerSocket;
++import java.net.URI;
++import java.net.URL;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.Map;
++import java.util.OptionalLong;
++import java.util.UUID;
++import net.minecraft.util.HttpUtil;
++import net.raphimc.viabedrock.api.resourcepack.http.ConvertedResourcePackCache;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++
++class ServedResourcePacksTest {
++
++    private static final byte[] CONTENT = "converted pack".getBytes(StandardCharsets.UTF_8);
++    private static final HashCode HASH = Hashing.sha1().hashBytes(CONTENT);
++
++    @Test
++    void javaDownloadUsesTheCachedPackWithoutConnecting(@TempDir final Path directory) throws IOException {
++        final Path packFile = directory.resolve("pack.zip");
++        Files.write(packFile, CONTENT);
++        final Path downloads = directory.resolve("downloads");
++
++        ServedResourcePacks.cache(downloads, HASH.toString(), pack(packFile, null));
++
++        final Path downloaded = HttpUtil.downloadFile(downloads, closedPortUrl(), Map.of(), Hashing.sha1(), HASH,
++                Integer.MAX_VALUE, Proxy.NO_PROXY, new IgnoredProgress());
++        assertArrayEquals(CONTENT, Files.readAllBytes(downloaded));
++    }
++
++    @Test
++    void packWithAnotherHashIsNotCached(@TempDir final Path directory) throws IOException {
++        final HashCode otherHash = Hashing.sha1().hashBytes(new byte[]{1});
++
++        ServedResourcePacks.cache(directory, otherHash.toString(), pack(null, CONTENT));
++
++        assertFalse(Files.exists(directory.resolve(otherHash.toString())));
++    }
++
++    private static ConvertedResourcePackCache.Pack pack(final Path path, final byte[] bytes) {
++        return new ConvertedResourcePackCache.Pack(path, bytes, CONTENT.length, HASH.toString(), UUID.randomUUID(), Map.of());
++    }
++
++    /** A URL that refuses connections, so the download succeeds only from the cache. */
++    private static URL closedPortUrl() throws IOException {
++        final int port;
++        try (ServerSocket socket = new ServerSocket(0)) {
++            port = socket.getLocalPort();
++        }
++        return URI.create("http://127.0.0.1:" + port + "/?token=" + UUID.randomUUID()).toURL();
++    }
++
++    private static final class IgnoredProgress implements HttpUtil.DownloadProgressListener {
++        @Override
++        public void requestStart() {
++        }
++
++        @Override
++        public void downloadStart(final OptionalLong sizeBytes) {
++        }
++
++        @Override
++        public void downloadedBytes(final long bytesSoFar) {
++        }
++
++        @Override
++        public void requestFinished(final boolean success) {
++        }
++    }
++
++}
