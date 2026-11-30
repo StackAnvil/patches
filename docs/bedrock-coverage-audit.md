@@ -44,4 +44,4 @@ One disposition for every remaining limit in [the coverage table](bedrock-covera
 
 Capture rows require a paired native/add-on artifact; none is stored in this repository. Capture recipes use the same world seed, GUI scale and render distance on both clients.
 
-Every `Blocked (capture)` row needs a licensed native client and the add-on on the private lab display, or a native debugger for the lightmap call site,, with the listed scene, seed, GUI scale and render distance. No paired capture artifact is stored in the repository.
+Every `Blocked (capture)` row needs a licensed native client and the add-on on the private lab display, or a native debugger for the lightmap call site, with the listed scene, seed, GUI scale and render distance. The first attempt (`20261130t175144-underwater-fog`) reached the native main menu and Servers screens at 1280×720, but the Java quick join failed with "Failed to Quick Play", so no paired scene exists yet.
