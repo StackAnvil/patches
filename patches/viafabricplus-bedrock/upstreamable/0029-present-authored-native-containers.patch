@@ -1415,6 +1415,17 @@ the shaded Gson tree to text and parsing it again.
 
 When ViaBedrock reports a deferred player screen ready, the native presentation is installed in the same client task, so no Java inventory frame draws first. While a native container presentation waits for its contents, the ordinary Java menu stays undrawn for at most ten ticks. DonutSMP's auction house otherwise showed an empty Java chest before the native one.
 
+Player, cooking and storage openings validate the presentation with
+prepare() at the native viewport before installing the screen, and
+Screen.init() then rebuilt the same scene. One full refresh of the
+default player inventory costs about 70 ms on a warm JVM (JSON UI
+expansion about 46 percent, layout about 35 percent), so every opening
+paid that cost twice. The first init after prepare() now reuses the
+prepared scene when the font and viewport match and the presentation,
+slots, cursor, tag rule and images are unchanged. It rebuilds otherwise,
+including after a resize. Installation fell from about 70 ms to 0.1 ms
+in the scene-timing control.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 068d7c1943123927aa7b682f02ed2d488f9987f0..a97eed4edc3bddfa7f659869bdcd295116a1c8f6 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -1954,10 +1965,10 @@ index 0000000000000000000000000000000000000000..1583ce03e315d5fac1337faf5c8093b6
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e102d3540c071512c5a078f4846e6dbc8f3afb91
+index 0000000000000000000000000000000000000000..8a07df2b2ce865e889f61719f13cfd9ff43e32f4
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
-@@ -0,0 +1,2332 @@
+@@ -0,0 +1,2345 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2078,6 +2089,7 @@ index 0000000000000000000000000000000000000000..e102d3540c071512c5a078f4846e6dbc
 +    private int activationTicks;
 +    private final NativeUiImages images = new NativeUiImages();
 +    private NativeUiRenderer renderer;
++    private Prepared prepared;
 +    private NativeUiScene.Node scene;
 +    private NativeUiAnimationLifecycle lifecycle;
 +    private long animationStarted;
@@ -2241,11 +2253,13 @@ index 0000000000000000000000000000000000000000..e102d3540c071512c5a078f4846e6dbc
 +    }
 +
 +    void prepare(final Font font, final int width, final int height) {
++        this.prepared = null;
 +        this.width = width;
 +        this.height = height;
 +        if (this.renderer != null) this.renderer.close();
 +        this.renderer = new NativeUiRenderer(font, this.images);
 +        this.refresh();
++        this.prepared = new Prepared(font, width, height);
 +    }
 +
 +    @Override
@@ -2253,6 +2267,12 @@ index 0000000000000000000000000000000000000000..e102d3540c071512c5a078f4846e6dbc
 +        super.init();
 +        this.leftPos = 0;
 +        this.topPos = 0;
++        final Prepared prepared = this.prepared;
++        this.prepared = null;
++        // Installation directly follows a validating prepare() at the native viewport. A full scene refresh costs tens
++        // of milliseconds, so the first init reuses that scene unless its size or inputs changed in between.
++        if (prepared != null && prepared.font() == this.font && prepared.width() == this.width && prepared.height() == this.height
++                && !this.stale()) return;
 +        if (this.renderer != null) this.renderer.close();
 +        this.renderer = new NativeUiRenderer(this.font, this.images);
 +        this.refresh();
@@ -2909,13 +2929,16 @@ index 0000000000000000000000000000000000000000..e102d3540c071512c5a078f4846e6dbc
 +            this.fallback(new IllegalStateException("Native cooking preferences are unavailable"));
 +            return;
 +        }
++        if (this.stale()) this.refreshSafely();
++    }
++
++    /** Whether the last refreshed scene no longer reflects the presentation, slots, cursor, or image state. */
++    private boolean stale() {
 +        boolean changed = this.presentation.revision() != this.previousPresentationRevision || this.previous.size() != this.sceneSlots.size()
 +            || !ItemStack.matches(this.previousCarried, this.menu.getCarried());
 +        for (int i = 0; !changed && i < this.previous.size(); i++)
 +            changed = !ItemStack.matches(this.previous.get(i), this.sceneSlots.get(i).getItem());
-+        if (changed || !Objects.equals(this.showTags, this.showTags()) || this.images.revision() != this.imageRevision) {
-+            this.refreshSafely();
-+        }
++        return changed || !Objects.equals(this.showTags, this.showTags()) || this.images.revision() != this.imageRevision;
 +    }
 +
 +    private void refreshSafely() {
@@ -3255,6 +3278,7 @@ index 0000000000000000000000000000000000000000..e102d3540c071512c5a078f4846e6dbc
 +    }
 +
 +    private record Preview(ItemStack stack, String count) {}
++    private record Prepared(Font font, int width, int height) {}
 +    private record SelectedPreview(int slot, ItemStack stack, Boolean showTags, ContainerUi.SelectedItem bindings) {}
 +
 +    @Override
@@ -19765,10 +19789,10 @@ index 0000000000000000000000000000000000000000..083231471c49539913fdc3b8783d80cc
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerScreenTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerScreenTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4205a0ef7d14d0763efffea29566ba5c3c60eb89
+index 0000000000000000000000000000000000000000..6faf42d8ffe92aae3c5f16f64994bc3a4c25901e
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerScreenTest.java
-@@ -0,0 +1,1213 @@
+@@ -0,0 +1,1268 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -19933,6 +19957,61 @@ index 0000000000000000000000000000000000000000..4205a0ef7d14d0763efffea29566ba5c
 +                assertTrue(screen.mouseReleased(click));
 +                verifyNoInteractions(game.gameMode);
 +                assertSame(held, menu.getCarried());
++                network.verifyNoInteractions();
++            } finally { screen.discard(); }
++        }
++    }
++
++    @Test
++    void installationReusesThePreparedSceneUntilItsSizeOrSlotsChange() throws Exception {
++        final var game = mock(Minecraft.class);
++        final var player = mock(LocalPlayer.class);
++        final var inventory = new Inventory(player, new EntityEquipment());
++        final var menu = new InventoryMenu(inventory, true, player);
++        final var owner = mock(ClientPacketListener.class);
++        final var ordinary = mock(AbstractContainerScreen.class);
++        final var options = mock(Options.class);
++        final var font = mock(Font.class);
++        final var clock = new AtomicLong();
++        when(ordinary.getMenu()).thenReturn(menu);
++        when(owner.getConnection()).thenReturn(mock(Connection.class));
++        for (final String name : List.of("keyPickItem", "keyDrop", "keyInventory"))
++            set(Options.class, options, name, mock(KeyMapping.class));
++        set(Minecraft.class, game, "options", options);
++        set(Minecraft.class, game, "gui", mock(Gui.class));
++        try (final var singleton = mockStatic(Minecraft.class);
++             final var network = mockStatic(BedrockNativePlayerInventory.class)) {
++            singleton.when(Minecraft::getInstance).thenReturn(game);
++            final var state = new PlayerInventoryUi.State(false, false, 2, 2, 4, 2, false, "", "All", "Crafting",
++                    List.of(0, 0, 0, 0), List.of(), "", -1);
++            final var source = new NativePlayerInventoryMessage(UiProgramFixtures.defaultContext(), 0, 1, 8, 1,
++                    GsonUtil.getGson().toJson(state), Map.of());
++            final var presentation = spy(new NativePlayerPresentation(source, Map.of(), Map.of(), clock::get));
++            final var screen = new BedrockNativeContainerScreen(owner, ordinary, inventory, Component.empty(), presentation,
++                    false, 1, clock::get, () -> true);
++            set(Screen.class, screen, "minecraft", game);
++            set(Screen.class, screen, "font", font);
++            final LongSupplier resolutions = () -> mockingDetails(presentation).getInvocations().stream()
++                    .filter(invocation -> invocation.getMethod().getName().equals("resolve")).count();
++            try {
++                screen.prepare(font, 640, 360);
++                final long prepared = resolutions.getAsLong();
++                assertTrue(prepared > 0);
++                screen.init();
++                assertEquals(prepared, resolutions.getAsLong(), "Installing a prepared scene must not resolve it again");
++
++                screen.prepare(font, 640, 360);
++                final long beforeSlotChange = resolutions.getAsLong();
++                menu.getSlot(36).set(new ItemStack(Items.IRON_INGOT, 2));
++                screen.init();
++                assertTrue(resolutions.getAsLong() > beforeSlotChange, "A slot change after preparation needs a fresh scene");
++
++                screen.prepare(font, 640, 360);
++                final long beforeResize = resolutions.getAsLong();
++                screen.width = 480;
++                screen.height = 270;
++                screen.init();
++                assertTrue(resolutions.getAsLong() > beforeResize, "Another viewport needs a fresh layout");
 +                network.verifyNoInteractions();
 +            } finally { screen.discard(); }
 +        }
