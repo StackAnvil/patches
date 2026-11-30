@@ -47,7 +47,7 @@ No complete area has verified Bedrock parity.
 
 These limits cannot be closed from the current checkout without new native evidence or a platform capability:
 
-- Held-block air and entity dispatch: the use-item dispatcher and its target order are not identified. The owning patch records helper `0x14376b8d0` and air use `0x14376e0c0`, but no evidence establishes entity target selection.
+- Held-block air and entity dispatch: REA analyzed the air-use caller at `0x146586248` in `0x146584810-0x14658636e`. The function calls air use `0x14376e0c0` behind component and block/entity predicates, and `0x141ace1f0` is an untyped component predicate. No function in this slice returns a typed block/entity/air target, so the entity target order is still unidentified and needs the use-item target query or a native capture.
 - Other font families, complete screens, OreUI layout fallback, mixed or scaled aliases, and broader viewports: these need additional native scenes or captures. The bundled layer has the Minecraft Ten and Minecraft Seven faces, but not every pack face.
 - Inventory search across server transfers: no evidence establishes whether the native client keeps or clears the search query when the connection is replaced.
 - Skin wardrobe masking: the checkout has no persona or profile mask definitions beyond the classic flags already handled.
