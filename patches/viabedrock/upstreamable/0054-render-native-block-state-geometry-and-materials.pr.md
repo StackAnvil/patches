@@ -105,3 +105,8 @@ Regressions use original Bedrock 1.26.60.5 results: emitter cases for exponents 
 ## Reserved carrier states
 
 Vanilla carrier states run out on large servers: Galaxite defines about 3,590 custom states and about 2,220 vanilla states can carry them, so 1,371 fell back. A platform that registers Java blocks at startup can pass their state ids to `BedrockMappingData.reserveJavaBlockStates`. Custom blocks use reserved states first. A reserved block gets a definition with every state, and unused states use the platform's empty model. The reservation is ignored if its ids overlap known ids. Validation: a unit test checks the generated reserved definition. On Galaxite with the ViaFabricPlus Bedrock add-on and a 16,384-state pool, the capacity warning is gone, and the hub's path edges and lamp posts render.
+
+## Terrain texture variations
+
+When a `textures/terrain_texture.json` group element carries a `variations` array, the atlas parser at `0x145a8e300` uses that array and ignores the element's sibling `path`. The static fallback now keeps the first path in each group while preserving the outer array indices for auxiliary lookups, so a variation group does not shift later group indices. `CustomBlockModelSelectionTest` covers the override, the preserved indices and the missing-index case. Weighted render selection and the native random source remain unresolved.
+

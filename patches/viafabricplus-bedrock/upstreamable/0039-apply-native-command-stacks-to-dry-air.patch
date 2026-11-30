@@ -112,6 +112,8 @@ weather medium keeps the air setting instead of dropping to Java fog.
 
 BREAKING CHANGE: The fog receiver requires the matching core payload version 3.
 
+Apply the camera-facing sunrise tint after the dry Overworld fog blend. Native 1.26.60.5 at 0x145372970 uses the existing sunrise color (0x14212ecc0) and the view-direction weight from 0x14212efe0 with a 0.35 cutoff. The prepass at 0x1453750c0 uses the same helper with a 0.9 cutoff and subtracts up to 0.2 from RGB. Both directional terms fade with Weather+0x4c. Match the computed-weight path for ordinary Overworld air and keep the fluid paths. Native captures, caller-supplied weight overrides, and other render modes remain open.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 3a926401ba9b1c257af67284f7188eead47f0003..e45b247812edf97de5c5551c0f0bdde9d9346f33 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -404,10 +406,10 @@ index 0000000000000000000000000000000000000000..09d62f3ed404ff047bfef746a6e22559
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5b2ab5dcf2e305d21f34f646d8732bea8e5eaed6
+index 0000000000000000000000000000000000000000..509c8000ff8e430c35d008d464b7842b5d8c0623
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,291 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -518,7 +520,36 @@ index 0000000000000000000000000000000000000000..5b2ab5dcf2e305d21f34f646d8732bea
 +            transition, seconds, (float) camera.position().y, level.getSeaLevel());
 +        frameDistance = distance;
 +        frameAir = medium.equals("air");
-+        return new Vector3f(frame.red(), frame.green(), frame.blue());
++        final var color = new Vector3f(frame.red(), frame.green(), frame.blue());
++        if (dimension == Dimension.OVERWORLD && fluid == FogType.NONE) {
++            final var forward = camera.forwardVector();
++            applySunrise(color, BedrockLightmapMath.overworldAngle(time, 0F), forward.x(), forward.y(), weatherWeight);
++        }
++        return color;
++    }
++
++    /** Applies the classic dry-air tint after the fog blend, using the computed direction weight in 0x145372970. */
++    static void applySunrise(final Vector3f color, final float angle, final float lookX, final float lookY,
++                             final float weather) {
++        final float radians = angle * ((float) Math.PI * 2F);
++        final float cosine = (float) Math.cos(radians);
++        if (cosine < -0.1F) return;
++        final float horizon = 1F + Math.min(cosine, 0F) / 0.1F;
++        final float facing = lookY * cosine - lookX * (float) Math.sin(radians);
++        final float direction = (facing + 1F) * 0.5F * horizon;
++        final float clear = 1F - weather;
++        final var sunrise = BedrockLightmapMath.sunrise(angle);
++        final float tint = cutoff(direction, 0.35F) * clear * sunrise.alpha();
++        final float shade = cutoff(direction, 0.9F) * clear * 0.2F;
++        color.set(
++                Mth.clamp(Mth.lerp(tint, color.x, sunrise.red()) - shade, 0F, 1F),
++                Mth.clamp(Mth.lerp(tint, color.y, sunrise.green()) - shade, 0F, 1F),
++                Mth.clamp(Mth.lerp(tint, color.z, sunrise.blue()) - shade, 0F, 1F)
++        );
++    }
++
++    private static float cutoff(final float direction, final float threshold) {
++        return (Mth.clamp(direction, threshold, 1F) - threshold) / (1F - threshold);
 +    }
 +
 +    /** Whether the latest frame rendered native water fog instead of Java's water vision ramp. */
@@ -1119,10 +1150,10 @@ index 713c1e6146ec84355113f30cf4a564d8e30e8a08..84810b3b3bdb332c1a975057960ffde3
      "features.render.MixinEntityRenderDispatcher",
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFogTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFogTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ebdcd5e38dfe1d26744689a0fcaac23c034b705c
+index 0000000000000000000000000000000000000000..2d6a3815dd268dd5d76065dcc298031395fcea6e
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFogTest.java
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,184 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1158,6 +1189,34 @@ index 0000000000000000000000000000000000000000..ebdcd5e38dfe1d26744689a0fcaac23c
 +        for (final Dimension dimension : new Dimension[]{Dimension.NETHER, Dimension.END}) {
 +            assertEquals(day, BedrockFog.color(rgb(0x204060), dimension, 18000));
 +        }
++    }
++
++    @Test
++    void sunsetFogWarmsWhenLookingTowardTheSunAndFadesInRain() {
++        final var base = new Vector3f(0.2F, 0.4F, 0.6F);
++        final var west = new Vector3f(base);
++        BedrockFog.applySunrise(west, 0.25F, -1F, 0F, 0F);
++        assertEquals(0.65F, west.x(), 1.0E-5F);
++        assertEquals(0.175F, west.y(), 1.0E-5F);
++        assertEquals(0F, west.z(), 1.0E-5F);
++
++        final var east = new Vector3f(base);
++        BedrockFog.applySunrise(east, 0.25F, 1F, 0F, 0F);
++        assertEquals(base, east);
++
++        final var rainyWest = new Vector3f(base);
++        BedrockFog.applySunrise(rainyWest, 0.25F, -1F, 0F, 0.5F);
++        assertEquals(0.425F, rainyWest.x(), 1.0E-5F);
++        assertEquals(0.2875F, rainyWest.y(), 1.0E-5F);
++        assertEquals(0.3F, rainyWest.z(), 1.0E-5F);
++    }
++
++    @Test
++    void nightFogKeepsItsBaseColorInEveryDirection() {
++        final var base = new Vector3f(0.2F, 0.4F, 0.6F);
++        final var towardSun = new Vector3f(base);
++        BedrockFog.applySunrise(towardSun, 0.5F, 0F, -1F, 0F);
++        assertEquals(base, towardSun);
 +    }
 +
 +    @Test

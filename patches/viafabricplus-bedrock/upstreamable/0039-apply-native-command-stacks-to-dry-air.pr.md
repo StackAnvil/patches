@@ -31,5 +31,6 @@ Both recordings exit normally.
 
 Fluid fog, transitions, depth, and the submerged cap rest on static REA evidence without native underwater captures.
 Rain blends the native air and weather stacks by the Weather+0x4c writer at `0x145ad0a70`; `BedrockFogTest` covers the weight and blend.
-Directional sunrise tint, other status effects, and End sky sampling remain open.
+Dry Overworld air applies the native directional sunrise tint after the fog blend, with the 0.35 tint and 0.9 shade cutoffs, and fades both with weather. `BedrockFogTest` covers the direction, rain fade and night cutoff.
+Other status effects and End sky sampling remain open.
 The [owning patch](0039-apply-native-command-stacks-to-dry-air.patch) retains implementation rationale and native evidence.
