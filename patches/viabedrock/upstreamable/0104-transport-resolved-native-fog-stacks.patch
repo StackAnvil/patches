@@ -15,6 +15,14 @@ legacy bindings leaves modern biome definitions available. World changes
 retire the entire snapshot; no client payload change is necessary for
 these resolved resource layers.
 
+Seed that data-default layer with native 1.26.60.5's compiled distances
+(0x14f123620..0x14f1236b0) and let a world's default biome entry override
+their colors. The default-entry parser (0x141e9eac0) reads fog_color,
+water_fog_color and water_fog_distance, so a water-only or color-only
+default still yields defined air, weather and water settings. Biome samples
+without a medium then blend toward the default instead of black, which
+matches native crossing a biome boundary.
+
 Native Bedrock 1.26.60.5 with BDS 1.26.60.6, protocol 2225, confirms the
 unsigned-count string array, matching-medium command priority, and red
 32-block End fog without commands or living dragons. Native Fancy controls
@@ -23,23 +31,10 @@ binding, green 24-block data-default air after replacement, and restoration
 of modern red 32-block fog after legacy clearing. Captures stay private.
 
 Regressions cover composed resource-to-snapshot behavior, replacement,
-immutable ownership, command removal, codec bounds, and late registration.
-Biome-boundary blending, remote legacy name cutoffs, engine-specific
-vanilla rules, and other render modes remain separate acceptance work.
-
-The snapshot carries layers, biome settings and defaults without a
-resolver. Native 1.26.60.5 blends commands, biome samples and defaults by
-weight (0x142148a80), so a first-match lookup here would disagree with the
-client. Consumers resolve the weighted stack themselves.
-
-Each complete distance setting also carries its transition_fog entry:
-the initial setting, min_percent, mid_seconds, mid_percent and
-max_seconds. Native 1.26.60.5 resolves that entry through its own weighted
-stack walk (0x142149e30) and uses it when the camera enters water
-(0x145372970). Vanilla ocean and river fogs define it. An entry without a
-complete initial setting or timing is dropped, as is a color-only setting.
-
-BREAKING CHANGE: FogDefinition includes distances; FogState requires biome/default settings and the negotiated fog payload uses version 3, which adds optional transitions to each distance setting.
+immutable ownership, command removal, codec bounds, late registration, and
+the compiled defaults under water-only and color-only default entries.
+Biome-boundary blending, remote legacy name cutoffs, and other render modes
+remain separate acceptance work.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/FogState.java b/src/main/java/net/raphimc/viabedrock/api/model/FogState.java
 new file mode 100644
@@ -246,6 +241,102 @@ index 0000000000000000000000000000000000000000..4fb49af91be965d47bd50a2fbc067e93
 +    }
 +
 +}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BiomeDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BiomeDefinitions.java
+index 01876acf277fe17a6fd991356a1bf33e38930712..fdbd8d48cd04de57ad807b89f8df2dc318e2625e 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BiomeDefinitions.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BiomeDefinitions.java
+@@ -39,13 +39,26 @@ public class BiomeDefinitions {
+     private final Map<String, BiomeDefinition> biomes = new HashMap<>();
+     private final Map<String, List<String>> fogBindings;
+     private final List<String> defaultFog;
++    private Integer defaultAirColor;
++    private Integer defaultWaterColor;
++    private Float defaultWaterDistance;
+ 
+     public BiomeDefinitions(final ResourcePackStorage resourcePackStorage) {
+         final Map<String, List<String>> legacyFog = new HashMap<>();
+         for (ResourcePack pack : resourcePackStorage.getPackStackBottomToTop()) {
+-            if (pack.content().contains("biomes_client.json") && (resourcePackStorage.isServerPack(pack)
+-                    || resourcePackStorage.getBaseGameVersion().compareTo(CLIENT_BIOMES_VERSION) < 0)) {
+-                this.loadLegacyFog(pack, legacyFog);
++            if (pack.content().contains("biomes_client.json")) {
++                final JsonObject defaults = defaultEntry(pack);
++                if (defaults != null) {
++                    try {
++                        this.readDefaultAppearance(defaults);
++                    } catch (final Throwable e) {
++                        ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse the default fog colors in pack " + pack.key(), e);
++                    }
++                }
++                if (resourcePackStorage.isServerPack(pack)
++                        || resourcePackStorage.getBaseGameVersion().compareTo(CLIENT_BIOMES_VERSION) < 0) {
++                    this.loadLegacyFog(pack, legacyFog);
++                }
+             }
+             for (String biomePath : pack.content().getFilesDeep("biomes/", ".json")) {
+                 try {
+@@ -83,6 +96,39 @@ public class BiomeDefinitions {
+         this.fogBindings = Map.copyOf(bindings);
+     }
+ 
++    private static JsonObject defaultEntry(final ResourcePack pack) {
++        try {
++            return pack.content().getJson("biomes_client.json").getAsJsonObject("biomes").getAsJsonObject("default");
++        } catch (final Throwable e) {
++            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse the default biome entry in pack " + pack.key(), e);
++            return null;
++        }
++    }
++
++    /**
++     * Reads the color-only default that modern clients keep when the entry has no {@code fog_identifier}. Native reparses
++     * {@code fog_color}, {@code water_fog_color} and {@code water_fog_distance} from the default entry for its data fog
++     * layer (default-entry parser 0x141e9eac0), so the last pack with a value wins.
++     */
++    private void readDefaultAppearance(final JsonObject defaults) {
++        if (defaults.has("fog_color")) {
++            this.defaultAirColor = color(defaults.get("fog_color").getAsString());
++        }
++        if (defaults.has("water_fog_color")) {
++            this.defaultWaterColor = color(defaults.get("water_fog_color").getAsString());
++        }
++        if (defaults.has("water_fog_distance")) {
++            final float distance = defaults.get("water_fog_distance").getAsFloat();
++            if (Float.isFinite(distance) && distance >= 0) {
++                this.defaultWaterDistance = distance;
++            }
++        }
++    }
++
++    private static int color(final String value) {
++        return Integer.parseInt(value.substring(1, 7), 16);
++    }
++
+     private void loadLegacyFog(final ResourcePack pack, final Map<String, List<String>> bindings) {
+         try {
+             final JsonObject biomes = pack.content().getJson("biomes_client.json").getAsJsonObject("biomes");
+@@ -116,6 +162,21 @@ public class BiomeDefinitions {
+         return this.defaultFog;
+     }
+ 
++    /** The default {@code fog_color}, or null when no pack entry defines one. */
++    public Integer defaultAirColor() {
++        return this.defaultAirColor;
++    }
++
++    /** The default {@code water_fog_color}, or null when no pack entry defines one. */
++    public Integer defaultWaterColor() {
++        return this.defaultWaterColor;
++    }
++
++    /** The default {@code water_fog_distance}, or null when no pack entry defines one. */
++    public Float defaultWaterDistance() {
++        return this.defaultWaterDistance;
++    }
++
+     public BiomeDefinition get(final String name) {
+         return this.biomes.get(Key.namespaced(name));
+     }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java
 index 00e7f86d3ce0e4c594ea2d714e92c2b35708ff85..3ad4c9b80910bda8ac0873de6bb2f68a47d81c67 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java
@@ -462,10 +553,10 @@ index 776b18d59efa6e5d1d282ac3cfdd1930cbb832fa..06514dfb03ca4b6658ca99dc8c331168
          protocol.cancelClientbound(ClientboundBedrockPackets.LESSON_PROGRESS); // Not relevant (Education Edition)
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/FogStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/FogStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..13a918f75f79e68adabd68b4c5890549ab0bafb5
+index 0000000000000000000000000000000000000000..65135705973eef6ab6f31f64fabf8fe5ad5a0c9e
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/FogStorage.java
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,108 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -480,8 +571,10 @@ index 0000000000000000000000000000000000000000..13a918f75f79e68adabd68b4c5890549
 +import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
 +import net.raphimc.viabedrock.api.model.FogState;
++import net.raphimc.viabedrock.api.resourcepack.definition.BiomeDefinitions;
 +import net.raphimc.viabedrock.api.resourcepack.definition.FogDefinitions;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import org.jetbrains.annotations.Nullable;
 +
 +import java.util.Arrays;
 +import java.util.LinkedHashMap;
@@ -489,6 +582,18 @@ index 0000000000000000000000000000000000000000..13a918f75f79e68adabd68b4c5890549
 +import java.util.Map;
 +
 +public final class FogStorage extends StoredObject {
++
++    /**
++     * Compiled data-default distances from native 1.26.60.5 (0x14f123620..0x14f1236b0). The last fog layer starts
++     * from these settings, then a world's default entry overrides their colors.
++     */
++    private static final Map<String, FogState.Distance> NATIVE_DEFAULT_DISTANCES = Map.of(
++            "air", new FogState.Distance(0.92F, 1F, 0xABD2FF, true),
++            "weather", new FogState.Distance(0.23F, 0.7F, 0x666666, true),
++            "water", new FogState.Distance(0F, 15F, 0x44AFF5, false),
++            "lava", new FogState.Distance(0F, 0.64F, 0x991A00, false),
++            "lava_resistance", new FogState.Distance(2F, 4F, 0x991A00, false)
++    );
 +
 +    private List<String> identifiers = List.of();
 +    private boolean joined;
@@ -517,7 +622,32 @@ index 0000000000000000000000000000000000000000..13a918f75f79e68adabd68b4c5890549
 +        return new FogState(this.identifiers.stream().map(identifier -> {
 +            final FogDefinitions.FogDefinition definition = definitions.get(identifier);
 +            return new FogState.Layer(identifier, definition == null ? Map.of() : definition.distances());
-+        }).toList(), biomes, defaults == null ? Map.of() : defaults.distances());
++        }).toList(), biomes, defaults(resources.getBiomes(), defaults));
++    }
++
++    /**
++     * Native 1.26.60.5 seeds the last fog layer from compiled distances (0x14f123620..0x14f1236b0) and lets the
++     * default biome entry override its colors. A world that ships only biome overrides therefore still has a defined
++     * air, weather and water default, so biome samples without that medium blend toward it instead of black.
++     */
++    private static Map<String, FogState.Distance> defaults(final BiomeDefinitions biomes,
++                                                           final FogDefinitions.@Nullable FogDefinition resolved) {
++        final Map<String, FogState.Distance> distances = new LinkedHashMap<>(NATIVE_DEFAULT_DISTANCES);
++        if (resolved != null) {
++            distances.putAll(resolved.distances());
++        } else {
++            if (biomes.defaultAirColor() != null) {
++                final FogState.Distance air = distances.get("air");
++                distances.put("air", new FogState.Distance(air.start(), air.end(), biomes.defaultAirColor(), true));
++            }
++            if (biomes.defaultWaterColor() != null || biomes.defaultWaterDistance() != null) {
++                final FogState.Distance water = distances.get("water");
++                distances.put("water", new FogState.Distance(water.start(),
++                        biomes.defaultWaterDistance() != null ? biomes.defaultWaterDistance() : water.end(),
++                        biomes.defaultWaterColor() != null ? biomes.defaultWaterColor() : water.color(), false));
++            }
++        }
++        return Map.copyOf(distances);
 +    }
 +
 +    public void markJoined() {
@@ -788,10 +918,10 @@ index 05383c57dc6afc18acd154b90f6b6939781bdbdf..658e165229284dae6b49bd3a2330c4e5
  
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/FogStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/FogStorageTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c12eba15d5bd9311724793e213b5b5bd2b147ff3
+index 0000000000000000000000000000000000000000..3d52e017944f224631a388c59c1976712eadfbdc
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/FogStorageTest.java
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,177 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -838,7 +968,9 @@ index 0000000000000000000000000000000000000000..c12eba15d5bd9311724793e213b5b5bd
 +        storage.update(new String[]{"test:missing"});
 +        assertNull(command(storage.snapshot(resources), "air"));
 +        storage.update(new String[0]);
-+        assertEquals(FogState.EMPTY, storage.snapshot(resources));
++        final var cleared = storage.snapshot(resources);
++        assertTrue(cleared.layers().isEmpty());
++        assertEquals(new FogState.Distance(0.92F, 1F, 0xABD2FF, true), cleared.defaults().get("air"));
 +    }
 +
 +    @Test
@@ -866,7 +998,7 @@ index 0000000000000000000000000000000000000000..c12eba15d5bd9311724793e213b5b5bd
 +            verifyNoInteractions(output);
 +            when(info.getServerState()).thenReturn(State.PLAY);
 +            storage.sendSnapshot();
-+            verify(output).write(FogState.TYPE, FogState.EMPTY);
++            verify(output).write(FogState.TYPE, storage.snapshot(resources));
 +        }
 +    }
 +
@@ -894,8 +1026,25 @@ index 0000000000000000000000000000000000000000..c12eba15d5bd9311724793e213b5b5bd
 +        assertEquals(new FogState.Distance(0, 24, 0x00FF00, false), first.defaults().get("air"));
 +        final var replaced = storage.snapshot(resources(lower, upper, clear));
 +        assertEquals(new FogState.Distance(0, 32, 0xFF0000, false), biome(replaced, "air"));
-+        assertNull(replaced.defaults().get("air"));
++        assertEquals(new FogState.Distance(0.92F, 1F, 0xABD2FF, true), replaced.defaults().get("air"));
 +        assertEquals(48, biome(first, "air").end());
++    }
++
++    @Test
++    void nativeCompiledDefaultsSurviveWaterOnlyAndColorOnlyDefaultEntries() {
++        final var waterOnly = pack("{\"default\":{\"fog_identifier\":\"test:water\"}}");
++        waterOnly.content().putString("fogs/water.json", fog("test:water", "water", 8, "#00FF00"));
++        final var storage = new FogStorage(mock(UserConnection.class));
++        final var state = storage.snapshot(resources(waterOnly));
++        assertEquals(new FogState.Distance(0.92F, 1F, 0xABD2FF, true), state.defaults().get("air"));
++        assertEquals(new FogState.Distance(0, 8, 0x00FF00, false), state.defaults().get("water"));
++
++        final var colored = pack("""
++                {"default":{"fog_color":"#102030","water_fog_color":"#405060","water_fog_distance":12}}
++                """);
++        final var coloredState = storage.snapshot(resources(colored));
++        assertEquals(new FogState.Distance(0.92F, 1F, 0x102030, true), coloredState.defaults().get("air"));
++        assertEquals(new FogState.Distance(0, 12, 0x405060, false), coloredState.defaults().get("water"));
 +    }
 +
 +    private static FogState.Distance command(final FogState state, final String medium) {
@@ -942,6 +1091,10 @@ index 0000000000000000000000000000000000000000..c12eba15d5bd9311724793e213b5b5bd
 +        when(resources.getFogs()).thenReturn(definitions);
 +        when(resources.getBiomes()).thenReturn(biomes);
 +        when(biomes.fogBindings()).thenReturn(bindings);
++        when(biomes.defaultFog()).thenReturn(List.of());
++        when(biomes.defaultAirColor()).thenReturn(null);
++        when(biomes.defaultWaterColor()).thenReturn(null);
++        when(biomes.defaultWaterDistance()).thenReturn(null);
 +        return resources;
 +    }
 +
