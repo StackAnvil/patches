@@ -2,7 +2,7 @@
 
 Use this reference when changing furnace, smoker, or blast-furnace recipe controls.
 Core executes snapshot-bound recipe actions through native transfer batches.
-The default cooking program retains ordinary Java controls until the authored bindings are complete.
+Default desktop cooking screens use supported authored bindings. When the required bindings are unavailable, the add-on keeps ordinary Java controls.
 
 ## Ownership
 
