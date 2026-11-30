@@ -43,6 +43,22 @@ No complete area has verified Bedrock parity.
 | Custom content | Resource-defined actors, materials, particles, sound, block geometry, lighting, and collision. Verified base-factory blocks and hardcoded primary providers retain [camera bounds without visual models](../patches/viafabricplus-bedrock/upstreamable/0017-apply-custom-block-shapes.pr.md). Armor stands receive the native frame and hurt-time queries, so they draw through their native resources and wobble when hit. Mobs wearing humanoid armor draw natively with Java's player armor model on the native bone roles. Native actor rendering covers all 86 configured vanilla types, including the horse family, multitexture llamas, blended layers such as breeze, slime and warden, and the tropicalfish pattern tint. Horse armor and saddles draw natively, and the third multitexture layer takes the controller color. Under Iris, layered actors bake their extra layers into one texture. All native render methods, double-sided back faces on solid cubes, box-preserving scaling of rotated cubes, and waterlogged add-on carriers convert. | Distance switching of `_to_opaque` materials, skewed scaling of rotated cubes, second-layer water on vanilla carriers (ViaProxy), weighted texture variation selection beyond the static variations path, carrier pool capacity, and missing assets remain. Baked shader-pack layer pixels and layers with mismatched dimensions remain unverified. Visual differences remain. Live-server admission does not establish parity. |
 | Platforms | Linux build, replay, and selected native comparisons. | Windows and macOS launcher/account/rendering paths need their own results. See [platform testing](platform-testing.md). |
 
+## Blocked gaps
+
+These limits cannot be closed from the current checkout without new native evidence or a platform capability:
+
+- Held-block air and entity dispatch: the use-item dispatcher and its target order are not identified. The owning patch records helper `0x14376b8d0` and air use `0x14376e0c0`, but no evidence establishes entity target selection.
+- Fonts bold and shadowed text: the bundled UI layer lacks the native title and rune faces, and no capture establishes the fallback style. The UI program resolves `font_type`, but the add-on cannot select a missing face.
+- Inventory search across server transfers: no evidence establishes whether the native client keeps or clears the search query when the connection is replaced.
+- Skin wardrobe masking: the checkout has no persona or profile mask definitions beyond the classic flags already handled.
+- Server settings tab: the add-on has no native settings host, and the native settings scene is not resolved, so the Java options screen stands in.
+- `_to_opaque` far boundary: the chunk material binding that selects `terrain_far*` and the numeric boundary are unidentified.
+- End sky fog sampling and End flash sky direction: the native consumers are unidentified.
+- Powder-snow climbing: the Bedrock entity and equipment component sets are not retained.
+- Bundle controller input: no device or polling source exists in the client.
+- Death camera activation: the per-entity activation body and counter seed are unrecovered.
+- Boats, complete inventory and workbench UI, skin profile and LOD changes, and lighting ambient occlusion, Vibrant Visuals and clouds remain larger features without native controls.
+
 ## Reported regressions
 
 Retain these reports until a matching reproduction establishes the result:
