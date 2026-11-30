@@ -11,7 +11,7 @@ Entering water starts the pack's timed `transition_fog`. Water fog shortens with
 
 Keep snapshots and End sky textures with their connection. Reject callbacks from retired generations.
 Apply Overworld clock modulation before the existing vision, void, and camera modifiers.
-Retain Java's weather and status-effect distance paths. Spectators skip lava and powder snow fog, as in native.
+Retain Java's status-effect distance paths. Spectators skip lava and powder snow fog, as in native.
 
 An admitted living Ender Dragon caps distance at 100 blocks or the effective render distance.
 Death restores ordinary settings. Boss bars do not own this lifetime.
@@ -30,6 +30,6 @@ Fresh direct and ViaProxy renderer samples match native day, midnight, night-vis
 Both recordings exit normally.
 
 Fluid fog, transitions, depth, and the submerged cap rest on static REA evidence without native underwater captures.
-Directional sunrise tint, other status effects, End sky sampling, and weather remain open.
-Weather needs the writer of the native weather fog weight.
+Rain blends the native air and weather stacks by the Weather+0x4c writer at `0x145ad0a70`; `BedrockFogTest` covers the weight and blend.
+Directional sunrise tint, other status effects, and End sky sampling remain open.
 The [owning patch](0039-apply-native-command-stacks-to-dry-air.patch) retains implementation rationale and native evidence.

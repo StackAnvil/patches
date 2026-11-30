@@ -101,14 +101,14 @@ render-mode service (0x1528c3048, vtable +0x228) reports true. The same
 check selects the alternate fog registry 0x152946200 in 0x145372970, so we
 take it as the non-classic path.
 
-Rain and thunder frames still use Java fog. For weather native resolves
-the air and weather stacks and blends them by the Weather float at +0x4c
-(Dimension+0x1e8, 0x145373218). That float is not the rain level, which
-moves 0.01 per tick at +0x34/+0x38 (0x145e27530). It also darkens the sky
-by 1 - 6.1/16 per unit (0x142938180). No writer was found in the Weather
-listener (0x145e274d0 only handles level events 3001..3004) or in a scan of
-float stores to +0x4c next to Weather field reads, so its value needs a
-native capture.
+Rain and thunder now resolve the native weather blend. Writer 0x145ad0a70
+advances Weather+0x4c once per frame by w = 0.99 w + 0.01 clamp(0.1 * rain
+* wetSamples, 0, 1), where wetSamples counts the 27 camera biome samples
+whose biome sets the precipitation bit. Reader 0x145373218 blends medium 0
+(air) and medium 1 (weather) by w. The translation resolves both stacks and
+blends color, start and end before the per-frame smoothing, using the
+previous tick's rain level (getRainLevel(0F)). A world that omits the
+weather medium keeps the air setting instead of dropping to Java fog.
 
 BREAKING CHANGE: The fog receiver requires the matching core payload version 3.
 
@@ -404,10 +404,10 @@ index 0000000000000000000000000000000000000000..09d62f3ed404ff047bfef746a6e22559
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..959a957cd907e4821af892f5c22bf57464ae5aa5
+index 0000000000000000000000000000000000000000..5b2ab5dcf2e305d21f34f646d8732bea8e5eaed6
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,262 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -447,6 +447,8 @@ index 0000000000000000000000000000000000000000..959a957cd907e4821af892f5c22bf574
 +    /** The fog distance that caps the latest frame, shorter while the camera is in water. */
 +    private static float frameDistance;
 +    private static boolean frameAir;
++    /** Native Weather+0x4c, advanced once per frame by 0x145ad0a70. */
++    private static float weatherWeight;
 +    private static long frameNanos;
 +
 +    private BedrockFog() {
@@ -493,8 +495,14 @@ index 0000000000000000000000000000000000000000..959a957cd907e4821af892f5c22bf574
 +        frameNanos = now;
 +        final boolean water = fluid == FogType.WATER;
 +        final float distance = water ? submergedDistance(fogDistance(renderChunks * 16F)) : fogDistance(renderChunks * 16F);
-+        final List<@Nullable String> biomes = medium == null ? List.of() : biomes(camera, level);
-+        final FogSetting target = medium == null ? null : FogStack.resolve(SESSION.snapshot(), medium, biomes, distance);
++        final BiomeSamples samples = medium == null ? BiomeSamples.EMPTY : biomes(camera, level);
++        if (medium != null) {
++            weatherWeight = weatherWeight(weatherWeight, level.getRainLevel(0F), samples.wet());
++        }
++        final List<@Nullable String> biomeKeys = samples.keys();
++        final FogSetting target = medium == null ? null : medium.equals("weather")
++            ? weatherTarget(biomeKeys, distance)
++            : FogStack.resolve(SESSION.snapshot(), medium, biomeKeys, distance);
 +        if (target == null) {
 +            clearFrame();
 +            return null;
@@ -502,7 +510,7 @@ index 0000000000000000000000000000000000000000..959a957cd907e4821af892f5c22bf574
 +        final long time = level.getOverworldClockTime();
 +        FogTransition transition = FogTransition.NONE;
 +        if (water) {
-+            transition = FogStack.resolveTransition(SESSION.snapshot(), medium, biomes, distance);
++            transition = FogStack.resolveTransition(SESSION.snapshot(), medium, biomeKeys, distance);
 +            transition = transition.withInitial(modulate(transition.initial(), dimension, time));
 +        }
 +        // Native modulates the clock color before the blend (0x145373c82 precedes the blend at 0x145373e20).
@@ -525,19 +533,53 @@ index 0000000000000000000000000000000000000000..959a957cd907e4821af892f5c22bf574
 +
 +    private static void clearFrame() {
 +        frame = null;
++        weatherWeight = 0F;
 +        STATE.reset();
 +    }
 +
++    /**
++     * Blends the native air and weather media. Writer 0x145ad0a70 advances Weather+0x4c once per frame by
++     * {@code w = 0.99 w + 0.01 clamp(0.1 * rain * wetSamples, 0, 1)}; the reader at 0x145373218 blends medium 0 and
++     * medium 1 with it.
++     */
++    static float weatherWeight(final float previous, final float rain, final int wetSamples) {
++        final float target = Mth.clamp(0.1F * rain * wetSamples, 0F, 1F);
++        return 0.99F * previous + 0.01F * target;
++    }
++
++    static FogSetting weatherBlend(final FogSetting air, final FogSetting weather, final float weight) {
++        final float keep = 1F - weight;
++        return new FogSetting(air.red() * keep + weather.red() * weight, air.green() * keep + weather.green() * weight,
++            air.blue() * keep + weather.blue() * weight, air.start() * keep + weather.start() * weight,
++            air.end() * keep + weather.end() * weight);
++    }
++
++    private static @Nullable FogSetting weatherTarget(final List<@Nullable String> biomes, final float distance) {
++        final FogSetting air = FogStack.resolve(SESSION.snapshot(), "air", biomes, distance);
++        if (air == null) return null;
++        final FogSetting weather = FogStack.resolve(SESSION.snapshot(), "weather", biomes, distance);
++        // A world that omits the weather medium keeps the native air setting rather than dropping to Java fog.
++        return weather == null ? air : weatherBlend(air, weather, weatherWeight);
++    }
++
 +    /** The camera biome at each native sample position around the floored camera position. */
-+    private static List<@Nullable String> biomes(final Camera camera, final ClientLevel level) {
++    private static BiomeSamples biomes(final Camera camera, final ClientLevel level) {
 +        final BlockPos origin = camera.blockPosition();
 +        final var position = new BlockPos.MutableBlockPos();
 +        final List<@Nullable String> biomes = new ArrayList<>(FogStack.BIOME_SAMPLES.length);
++        int wet = 0;
 +        for (final int[] offset : FogStack.BIOME_SAMPLES) {
 +            position.setWithOffset(origin, offset[0], offset[1], offset[2]);
-+            biomes.add(level.getBiome(position).unwrapKey().map(key -> key.identifier().toString()).orElse(null));
++            final var biome = level.getBiome(position);
++            biomes.add(biome.unwrapKey().map(key -> key.identifier().toString()).orElse(null));
++            if (biome.value().hasPrecipitation()) wet++;
 +        }
-+        return biomes;
++        return new BiomeSamples(biomes, wet);
++    }
++
++    /** Native Weather+0x4c counts the samples whose biome sets the precipitation bit. */
++    private record BiomeSamples(List<@Nullable String> keys, int wet) {
++        private static final BiomeSamples EMPTY = new BiomeSamples(List.of(), 0);
 +    }
 +
 +    public static boolean endSky() {
@@ -547,8 +589,8 @@ index 0000000000000000000000000000000000000000..959a957cd907e4821af892f5c22bf574
 +
 +    /**
 +     * Native selects the medium per frame (0x145383570): water, then lava and powder snow unless the camera's player
-+     * is a spectator, then weather or air. Rain and thunder still keep Java's air fog here, because the native weather
-+     * weight (Weather+0x4c, read at 0x145373218) has no established writer.
++     * is a spectator, then weather or air. Writer 0x145ad0a70 advances the weather weight (Weather+0x4c), which the
++     * fog reader at 0x145373218 blends between air and weather.
 +     *
 +     * @return the fog medium, or null to keep Java's fog
 +     */
@@ -558,7 +600,7 @@ index 0000000000000000000000000000000000000000..959a957cd907e4821af892f5c22bf574
 +        if (fluid == FogType.WATER) return "water";
 +        if (fluid == FogType.LAVA && !spectator) return "lava";
 +        if (fluid == FogType.POWDER_SNOW && !spectator) return "powder_snow";
-+        return rain <= 0 && thunder <= 0 ? "air" : null;
++        return rain > 0 ? "weather" : "air";
 +    }
 +
 +    public static Vector3f color(final Vector3f rgb, final @Nullable Dimension dimension, final long time) {
@@ -1077,10 +1119,10 @@ index 713c1e6146ec84355113f30cf4a564d8e30e8a08..84810b3b3bdb332c1a975057960ffde3
      "features.render.MixinEntityRenderDispatcher",
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFogTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFogTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..eb440340a28d490564e8844bb1ff5f53bbd2a958
+index 0000000000000000000000000000000000000000..ebdcd5e38dfe1d26744689a0fcaac23c034b705c
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFogTest.java
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,156 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1119,11 +1161,12 @@ index 0000000000000000000000000000000000000000..eb440340a28d490564e8844bb1ff5f53
 +    }
 +
 +    @Test
-+    void cameraMediumFollowsNativeFluidOrderAndKeepsJavaWeatherFog() {
++    void cameraMediumFollowsNativeFluidOrderAndSelectsWeather() {
 +        for (final Dimension dimension : Dimension.values()) {
 +            assertEquals("air", BedrockFog.medium(dimension, FogType.NONE, false, 0, 0));
-+            assertNull(BedrockFog.medium(dimension, FogType.NONE, false, 0.5F, 0));
-+            assertNull(BedrockFog.medium(dimension, FogType.NONE, false, 0, 0.5F));
++            assertEquals("weather", BedrockFog.medium(dimension, FogType.NONE, false, 0.5F, 0));
++            // The native weight uses rain only, so thunder alone leaves the air medium in place.
++            assertEquals("air", BedrockFog.medium(dimension, FogType.NONE, false, 0, 0.5F));
 +            assertEquals("water", BedrockFog.medium(dimension, FogType.WATER, true, 1, 1));
 +            assertEquals("lava", BedrockFog.medium(dimension, FogType.LAVA, false, 1, 1));
 +            assertEquals("powder_snow", BedrockFog.medium(dimension, FogType.POWDER_SNOW, false, 1, 1));
@@ -1132,6 +1175,31 @@ index 0000000000000000000000000000000000000000..eb440340a28d490564e8844bb1ff5f53
 +            assertEquals("air", BedrockFog.medium(dimension, FogType.POWDER_SNOW, true, 0, 0));
 +        }
 +        assertNull(BedrockFog.medium(null, FogType.WATER, false, 0, 0));
++    }
++
++    @Test
++    void nativeWeatherWeightSmoothsRainAcrossWetBiomeSamples() {
++        // Writer 0x145ad0a70: w' = 0.99 w + 0.01 clamp(0.1 * rain * wetSamples, 0, 1).
++        assertEquals(0F, BedrockFog.weatherWeight(0F, 0F, 27));
++        assertEquals(0F, BedrockFog.weatherWeight(0F, 1F, 0));
++        assertEquals(0.005F, BedrockFog.weatherWeight(0F, 1F, 5), 1.0E-7F);
++        assertEquals(0.01F, BedrockFog.weatherWeight(0F, 1F, 27), 1.0E-7F);
++        assertEquals(0.01F, BedrockFog.weatherWeight(0F, 2F, 27), 1.0E-7F);
++        assertEquals(0.495F, BedrockFog.weatherWeight(0.5F, 0F, 27), 1.0E-6F);
++    }
++
++    @Test
++    void weatherFogBlendsTheNativeAirAndWeatherSettings() {
++        final var air = new FogSetting(0.1F, 0.2F, 0.3F, 10F, 100F);
++        final var weather = new FogSetting(0.5F, 0.6F, 0.7F, 20F, 80F);
++        assertEquals(air, BedrockFog.weatherBlend(air, weather, 0F));
++        assertEquals(weather, BedrockFog.weatherBlend(air, weather, 1F));
++        final var half = BedrockFog.weatherBlend(air, weather, 0.5F);
++        assertEquals(0.3F, half.red(), 1.0E-6F);
++        assertEquals(0.4F, half.green(), 1.0E-6F);
++        assertEquals(0.5F, half.blue(), 1.0E-6F);
++        assertEquals(15F, half.start(), 1.0E-6F);
++        assertEquals(90F, half.end(), 1.0E-6F);
 +    }
 +
 +    @Test
