@@ -1,13 +1,13 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 16:00:43 +0100
-Subject: [PATCH] feat(shapes): show script debug text as Java text displays
+Subject: [PATCH] feat(shapes): show script debug shapes
 
 Servers that use the @minecraft/debug-utilities script module send
 PrimitiveShapesPacket (328) to draw holograms and labels. ViaBedrock
 left the packet unhandled, so those texts never appeared. Text shapes
-now become Java text displays. Lines, boxes, spheres and the other
-shape types have no Java counterpart and stay hidden.
+now become Java text displays. The other shape types become native
+line lists for a client that registers viabedrock:primitive_shapes_v1.
 
 Each list entry adds, updates or removes a shape by network id. A
 removal carries only the id, so the reader treats every other field as
@@ -42,12 +42,49 @@ Dimension 3 means the script added the shape without a dimension, so
 it shows in every dimension. Line gap height and backface settings
 have no Java equivalent and are ignored.
 
+Native 1.26.60.5 geometry for the other shapes, established with REA:
+the client shape system tick (0x146d51090, vtable 0x14f2d75f0) creates
+one renderer per shape through the jump table at 0x14f2d81fc. Slot 7 of
+each renderer vtable builds the vertices (line 0x146c13da0, box
+0x146c127f0, sphere 0x146c14eb0, circle 0x146c14b60, arrow 0x146c15310,
+cylinder 0x146c16060, pyramid 0x146c17720, ellipsoid 0x146c1b0d0, cone
+0x146c1cce0). The frame collector 0x146c1ee40 sends lines to a
+LineList tessellated by 0x146c1f8a0 with the depth-tested "debug"
+material, which has no blending. Each builder ran under emulation with
+chosen inputs; the tests use those outputs.
+- Rotation is in degrees, right-handed, applied around Z, then Y, then
+  X (0x141a75290), about the shape location.
+- A box is centered on its location. Its bound is multiplied by scale.
+- A circle is a horizontal ring with radius scale. A sphere adds rings
+  around Z and X. Both use max(segments, 1) and the 65536 entry sine
+  table. The ring basis (0x146c15ae0) crosses the normal with the axis
+  of its smallest component and does not normalize it.
+- Lines and arrows ignore scale. An arrow draws a head ring at
+  headLength before the tip, spokes from each ring point to the tip and
+  to the ring center, and the shaft. Head segments clamp to 3..128.
+- Cylinders draw both rings and a side line on every fourth segment.
+- Pyramids scale width and height but not the given depth.
+- Ellipsoids walk segments bands and twice as many steps, with a band
+  line on every fourth band and a step line on every fourth step.
+- Cones connect every base point to the apex.
+- Cylinders, pyramids, ellipsoids and cones also have a filled triangle
+  path, but the packet path never enables it, so only wireframes show.
+The cylinder schema declares both radii as Vec2 over float members
+(0x1443fef60 with the Vec2 reflector 0x143508900), so the five wire
+floats are radius x, radius z, radius z, height, height and the native
+reader keeps radius x, the second radius z and the second height.
+The arrow head fields map by name: the creation code swaps the two
+payload floats into the renderer's length and radius slots, and BDS
+sends 1 and 0.5 when the script sets neither. A missing color is white
+(0x14f0feaa0). The frame collector skips shapes farther from the camera
+than a positive maximum render distance.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShape.java b/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShape.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c10d71163ca610823ee90c18ff9314bcd18e7605
+index 0000000000000000000000000000000000000000..8b112229b0d78c8b554d9bcbcdb462ac95dad9a5
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShape.java
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,153 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -71,7 +108,7 @@ index 0000000000000000000000000000000000000000..c10d71163ca610823ee90c18ff9314bc
 + */
 +public record PrimitiveShape(long networkId, ScriptModuleMinecraft_ScriptPrimitiveShapeType type, Position3f location,
 +                             Float scale, Position3f rotation, Float timeLeft, Float maxRenderDistance, Integer color,
-+                             Integer dimension, Long attachedEntity, Text text) {
++                             Integer dimension, Long attachedEntity, Data data) {
 +
 +    /** The dimension id that scripts send when they add a shape without a dimension. */
 +    public static final int ANY_DIMENSION = 3;
@@ -96,58 +133,57 @@ index 0000000000000000000000000000000000000000..c10d71163ca610823ee90c18ff9314bc
 +        final Integer color = optional(buffer, BedrockTypes.INT_LE);
 +        final Integer dimension = optional(buffer, BedrockTypes.VAR_INT);
 +        final Long attachedEntity = optional(buffer, BedrockTypes.VAR_LONG);
-+        final Text text = readExtraData(buffer);
++        final Data data = readExtraData(buffer);
 +        return new PrimitiveShape(networkId, type == null ? null : ScriptModuleMinecraft_ScriptPrimitiveShapeType.getByValue(type),
-+                location, scale, rotation, timeLeft, maxRenderDistance, color, dimension, attachedEntity, text);
++                location, scale, rotation, timeLeft, maxRenderDistance, color, dimension, attachedEntity, data);
 +    }
 +
 +    /**
 +     * Reads the shape specific payload. Its variant index follows the payload order of the protocol schema, not the
 +     * shape type enum, so every variant has to be read to reach the next shape.
 +     */
-+    private static Text readExtraData(final ByteBuf buffer) {
++    private static Data readExtraData(final ByteBuf buffer) {
 +        final int variant = BedrockTypes.UNSIGNED_VAR_INT.read(buffer);
-+        switch (variant) {
-+            case 0 -> {
++        return switch (variant) {
++            case 0 -> null;
++            case 1 -> new Arrow(
++                    optional(buffer, BedrockTypes.POSITION_3F),
++                    optional(buffer, BedrockTypes.FLOAT_LE),
++                    optional(buffer, BedrockTypes.FLOAT_LE),
++                    optional(buffer, Types.UNSIGNED_BYTE));
++            case 2 -> new Text(
++                    BedrockTypes.STRING.read(buffer),
++                    buffer.readBoolean(),
++                    optional(buffer, BedrockTypes.INT_LE),
++                    BedrockTypes.FLOAT_LE.readPrimitive(buffer),
++                    buffer.readBoolean(),
++                    buffer.readBoolean(),
++                    buffer.readBoolean());
++            case 3 -> new Box(BedrockTypes.POSITION_3F.read(buffer));
++            case 4 -> new Line(BedrockTypes.POSITION_3F.read(buffer));
++            case 5 -> new Segments(buffer.readUnsignedByte()); // sphere and circle
++            case 6 -> {
++                // The schema declares both radii as Vec2 fields over float members, so each one also writes the member
++                // after it: radius x, radius z, radius z, height, height. The native reader keeps the last write.
++                final float radiusX = BedrockTypes.FLOAT_LE.readPrimitive(buffer);
++                BedrockTypes.FLOAT_LE.readPrimitive(buffer);
++                final float radiusZ = BedrockTypes.FLOAT_LE.readPrimitive(buffer);
++                BedrockTypes.FLOAT_LE.readPrimitive(buffer);
++                final float height = BedrockTypes.FLOAT_LE.readPrimitive(buffer);
++                yield new Cylinder(radiusX, radiusZ, height, buffer.readUnsignedByte());
 +            }
-+            case 1 -> { // Arrow
-+                optional(buffer, BedrockTypes.POSITION_3F); // end location
-+                optional(buffer, BedrockTypes.FLOAT_LE); // head length
-+                optional(buffer, BedrockTypes.FLOAT_LE); // head radius
-+                optional(buffer, Types.UNSIGNED_BYTE); // segments
-+            }
-+            case 2 -> {
-+                return new Text(
-+                        BedrockTypes.STRING.read(buffer),
-+                        buffer.readBoolean(),
-+                        optional(buffer, BedrockTypes.INT_LE),
-+                        BedrockTypes.FLOAT_LE.readPrimitive(buffer),
-+                        buffer.readBoolean(),
-+                        buffer.readBoolean(),
-+                        buffer.readBoolean());
-+            }
-+            case 3, 4 -> BedrockTypes.POSITION_3F.read(buffer); // Box bound or line end
-+            case 5 -> buffer.readUnsignedByte(); // Sphere segments
-+            case 6 -> { // Cylinder
-+                buffer.skipBytes(Float.BYTES * 5);
-+                buffer.readUnsignedByte();
-+            }
-+            case 7 -> { // Pyramid
-+                BedrockTypes.FLOAT_LE.readPrimitive(buffer); // width
-+                optional(buffer, BedrockTypes.FLOAT_LE); // depth
-+                BedrockTypes.FLOAT_LE.readPrimitive(buffer); // height
-+            }
-+            case 8 -> { // Ellipsoid
-+                BedrockTypes.POSITION_3F.read(buffer);
-+                buffer.readUnsignedByte();
-+            }
-+            case 9 -> { // Cone
-+                buffer.skipBytes(Float.BYTES * 3);
-+                buffer.readUnsignedByte();
-+            }
++            case 7 -> new Pyramid(
++                    BedrockTypes.FLOAT_LE.readPrimitive(buffer),
++                    optional(buffer, BedrockTypes.FLOAT_LE),
++                    BedrockTypes.FLOAT_LE.readPrimitive(buffer));
++            case 8 -> new Ellipsoid(BedrockTypes.POSITION_3F.read(buffer), buffer.readUnsignedByte());
++            case 9 -> new Cone(
++                    BedrockTypes.FLOAT_LE.readPrimitive(buffer),
++                    BedrockTypes.FLOAT_LE.readPrimitive(buffer),
++                    BedrockTypes.FLOAT_LE.readPrimitive(buffer),
++                    buffer.readUnsignedByte());
 +            default -> throw new IllegalArgumentException("Unknown primitive shape payload: " + variant);
-+        }
-+        return null;
++        };
 +    }
 +
 +    private static <T> T optional(final ByteBuf buffer, final Type<T> type) {
@@ -162,8 +198,476 @@ index 0000000000000000000000000000000000000000..c10d71163ca610823ee90c18ff9314bc
 +        return this.dimension == null || this.dimension == ANY_DIMENSION || this.dimension == dimension;
 +    }
 +
++    public Text text() {
++        return this.data instanceof Text text ? text : null;
++    }
++
++    /** The shape specific payload. */
++    public sealed interface Data permits Text, Arrow, Box, Line, Segments, Cylinder, Pyramid, Ellipsoid, Cone {
++    }
++
 +    public record Text(String text, boolean useRotation, Integer backgroundColor, float lineGapHeight, boolean depthTest,
-+                       boolean showBackface, boolean showTextBackface) {
++                       boolean showBackface, boolean showTextBackface) implements Data {
++    }
++
++    /** Head length, head radius and head segments are optional on the wire. */
++    public record Arrow(Position3f end, Float headLength, Float headRadius, Short headSegments) implements Data {
++    }
++
++    public record Box(Position3f bound) implements Data {
++    }
++
++    public record Line(Position3f end) implements Data {
++    }
++
++    /** The segment count of a sphere or a circle. */
++    public record Segments(int segments) implements Data {
++    }
++
++    public record Cylinder(float radiusX, float radiusZ, float height, int segments) implements Data {
++    }
++
++    /** A missing depth uses the width. */
++    public record Pyramid(float width, Float depth, float height) implements Data {
++    }
++
++    public record Ellipsoid(Position3f radii, int segments) implements Data {
++    }
++
++    public record Cone(float radiusX, float radiusZ, float height, int segments) implements Data {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShapeGeometry.java b/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShapeGeometry.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1eeac8afd7a64bf910691676c1514654cfaf3fec
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShapeGeometry.java
+@@ -0,0 +1,309 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ScriptModuleMinecraft_ScriptPrimitiveShapeType;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++import java.util.Arrays;
++
++/**
++ * The line list that native Bedrock 1.26.60 draws for a script debug shape. Each pair of points is one line. The
++ * points are relative to the shape location, which is also the rotation pivot, and already rotated.
++ */
++public final class PrimitiveShapeGeometry {
++
++    private static final float TWO_PI = (float) (Math.PI * 2D);
++    private static final float[] SINE = new float[65536];
++
++    static {
++        for (int i = 0; i < SINE.length; i++) {
++            SINE[i] = (float) Math.sin(i * Math.PI * 2D / 65536D);
++        }
++    }
++
++    private PrimitiveShapeGeometry() {
++    }
++
++    /**
++     * Builds the native line list.
++     *
++     * @return x, y, z triples, two points per line, or an empty array for text and shapes without data
++     */
++    public static float[] lines(final PrimitiveShape shape) {
++        if (shape.type() == null || shape.data() == null) {
++            return new float[0];
++        }
++        final float scale = shape.scale() == null ? 1F : shape.scale();
++        final Position3f location = shape.location() == null ? new Position3f(0F, 0F, 0F) : shape.location();
++        final Lines lines = new Lines();
++        switch (shape.data()) {
++            case PrimitiveShape.Line line -> lines.add(0F, 0F, 0F, line.end().x() - location.x(), line.end().y() - location.y(), line.end().z() - location.z());
++            case PrimitiveShape.Box box -> box(lines, box.bound().x() * scale / 2F, box.bound().y() * scale / 2F, box.bound().z() * scale / 2F);
++            case PrimitiveShape.Segments segments -> {
++                final int count = Math.max(segments.segments(), 1);
++                circle(lines, 0F, 0F, 0F, scale, 0F, 1F, 0F, count);
++                if (shape.type() == ScriptModuleMinecraft_ScriptPrimitiveShapeType.Sphere) {
++                    circle(lines, 0F, 0F, 0F, scale, 0F, 0F, 1F, count);
++                    circle(lines, 0F, 0F, 0F, scale, 1F, 0F, 0F, count);
++                }
++            }
++            case PrimitiveShape.Arrow arrow -> arrow(lines, arrow, location);
++            case PrimitiveShape.Cylinder cylinder -> cylinder(lines, cylinder.radiusX() * scale, cylinder.radiusZ() * scale, cylinder.height() * scale, cylinder.segments());
++            case PrimitiveShape.Pyramid pyramid -> {
++                final float width = pyramid.width() * scale;
++                // Native scales the width and height when it creates the shape, but not the depth.
++                pyramid(lines, width, pyramid.depth() == null ? width : pyramid.depth(), pyramid.height() * scale);
++            }
++            case PrimitiveShape.Ellipsoid ellipsoid -> ellipsoid(lines, ellipsoid.radii().x() * scale, ellipsoid.radii().y() * scale, ellipsoid.radii().z() * scale, ellipsoid.segments());
++            case PrimitiveShape.Cone cone -> cone(lines, cone.radiusX() * scale, cone.radiusZ() * scale, cone.height() * scale, cone.segments());
++            default -> { // text draws as a Java text display
++            }
++        }
++        final float[] points = lines.toArray();
++        if (shape.rotation() != null) {
++            rotate(points, shape.rotation());
++        }
++        return points;
++    }
++
++    private static void box(final Lines lines, final float x, final float y, final float z) {
++        for (int i = 0; i < 4; i++) {
++            final float a = (i & 1) == 0 ? -x : x;
++            final float b = (i & 2) == 0 ? -y : y;
++            lines.add(a, b, -z, a, b, z);
++            final float c = (i & 1) == 0 ? -y : y;
++            final float d = (i & 2) == 0 ? -z : z;
++            lines.add(-x, c, d, x, c, d);
++            final float e = (i & 1) == 0 ? -x : x;
++            final float f = (i & 2) == 0 ? -z : z;
++            lines.add(e, -y, f, e, y, f);
++        }
++    }
++
++    /**
++     * Native circle at 0x146c15ae0: the first basis vector is the normal crossed with the axis of its smallest
++     * component, without normalizing it, and the angles come from the 65536 entry sine table.
++     */
++    private static void circle(final Lines lines, final float cx, final float cy, final float cz, final float radius,
++                               final float nx, final float ny, final float nz, final int segments) {
++        final float ax = Math.abs(nx);
++        final float ay = Math.abs(ny);
++        final float az = Math.abs(nz);
++        final float ex = ax < ay && ax < az ? 1F : 0F;
++        final float ey = ay <= ax && ay < az ? 1F : 0F;
++        final float ez = az <= ax && az <= ay ? 1F : 0F;
++        final float ux = ny * ez - nz * ey;
++        final float uy = nz * ex - nx * ez;
++        final float uz = nx * ey - ny * ex;
++        final float vx = uy * nz - uz * ny;
++        final float vy = uz * nx - ux * nz;
++        final float vz = ux * ny - uy * nx;
++        final float step = TWO_PI / segments;
++        float px = 0F;
++        float py = 0F;
++        float pz = 0F;
++        for (int i = 0; i <= segments; i++) {
++            final float angle = i * step;
++            final float cos = cosine(angle) * radius;
++            final float sin = sine(angle) * radius;
++            final float x = cx + ux * cos + vx * sin;
++            final float y = cy + uy * cos + vy * sin;
++            final float z = cz + uz * cos + vz * sin;
++            if (i > 0) {
++                lines.add(px, py, pz, x, y, z);
++            }
++            px = x;
++            py = y;
++            pz = z;
++        }
++    }
++
++    /** Native arrows ignore the shape scale and clamp the head segments to 3 through 128. */
++    private static void arrow(final Lines lines, final PrimitiveShape.Arrow arrow, final Position3f location) {
++        final Position3f end = arrow.end() == null ? location : arrow.end();
++        final float tx = end.x() - location.x();
++        final float ty = end.y() - location.y();
++        final float tz = end.z() - location.z();
++        final float length = (float) Math.sqrt(tx * tx + ty * ty + tz * tz);
++        if (length > 0F) {
++            final float nx = tx / length;
++            final float ny = ty / length;
++            final float nz = tz / length;
++            final float headLength = arrow.headLength() == null ? 1F : arrow.headLength();
++            final float headRadius = arrow.headRadius() == null ? .5F : arrow.headRadius();
++            final int segments = Math.min(Math.max(arrow.headSegments() == null ? 4 : arrow.headSegments(), 3), 128);
++            final float bx = tx - nx * headLength;
++            final float by = ty - ny * headLength;
++            final float bz = tz - nz * headLength;
++            final int base = lines.size();
++            circle(lines, bx, by, bz, headRadius, nx, ny, nz, segments);
++            for (int i = 0; i < segments; i++) {
++                final float[] point = lines.start(base + i);
++                lines.add(point[0], point[1], point[2], tx, ty, tz);
++                lines.add(point[0], point[1], point[2], bx, by, bz);
++            }
++        }
++        lines.add(0F, 0F, 0F, tx, ty, tz);
++    }
++
++    /** Native cylinders draw both rings and a side line at every fourth segment. */
++    private static void cylinder(final Lines lines, final float radiusX, final float radiusZ, final float height, final int segments) {
++        final float half = height / 2F;
++        for (int i = 0; i < segments; i++) {
++            final float a = (float) i / segments * TWO_PI;
++            final float b = (float) (i + 1) / segments * TWO_PI;
++            final float x0 = (float) Math.cos(a) * radiusX;
++            final float z0 = (float) Math.sin(a) * radiusZ;
++            final float x1 = (float) Math.cos(b) * radiusX;
++            final float z1 = (float) Math.sin(b) * radiusZ;
++            lines.add(x0, half, z0, x1, half, z1);
++            lines.add(x0, -half, z0, x1, -half, z1);
++        }
++        for (int i = 0; i < segments; i += 4) {
++            final float a = (float) i / segments * TWO_PI;
++            final float x = (float) Math.cos(a) * radiusX;
++            final float z = (float) Math.sin(a) * radiusZ;
++            lines.add(x, half, z, x, -half, z);
++        }
++    }
++
++    private static void pyramid(final Lines lines, final float width, final float depth, final float height) {
++        final float x = width / 2F;
++        final float z = depth / 2F;
++        final float y = -height / 2F;
++        final float[][] corners = {{-x, -z}, {x, -z}, {x, z}, {-x, z}};
++        for (int i = 0; i < 4; i++) {
++            final float[] from = corners[i];
++            final float[] to = corners[(i + 1) % 4];
++            lines.add(from[0], y, from[1], to[0], y, to[1]);
++        }
++        for (float[] corner : corners) {
++            lines.add(0F, -y, 0F, corner[0], y, corner[1]);
++        }
++    }
++
++    /**
++     * Native ellipsoids walk segments latitude bands and twice as many longitude steps. They draw a latitude line on
++     * every fourth band and a longitude line on every fourth step.
++     */
++    private static void ellipsoid(final Lines lines, final float radiusX, final float radiusY, final float radiusZ, final int segments) {
++        final int longitudes = segments * 2;
++        for (int i = 0; i < segments; i++) {
++            final float theta0 = (float) i / segments * (float) Math.PI;
++            final float theta1 = (float) (i + 1) / segments * (float) Math.PI;
++            for (int j = 0; j < longitudes; j++) {
++                final float phi0 = (float) j / longitudes * (float) Math.PI * 2F;
++                final float phi1 = (float) (j + 1) / longitudes * (float) Math.PI * 2F;
++                if ((i & 3) == 0) {
++                    lines.add(ellipsoidPoint(theta0, phi0, radiusX, radiusY, radiusZ), ellipsoidPoint(theta0, phi1, radiusX, radiusY, radiusZ));
++                }
++                if ((j & 3) == 0) {
++                    lines.add(ellipsoidPoint(theta0, phi0, radiusX, radiusY, radiusZ), ellipsoidPoint(theta1, phi0, radiusX, radiusY, radiusZ));
++                }
++            }
++        }
++    }
++
++    private static float[] ellipsoidPoint(final float theta, final float phi, final float radiusX, final float radiusY, final float radiusZ) {
++        final float sin = (float) Math.sin(theta);
++        return new float[]{radiusX * sin * (float) Math.cos(phi), radiusY * (float) Math.cos(theta), radiusZ * sin * (float) Math.sin(phi)};
++    }
++
++    private static void cone(final Lines lines, final float radiusX, final float radiusZ, final float height, final int segments) {
++        final float half = height / 2F;
++        for (int i = 0; i < segments; i++) {
++            final float a = (float) i / segments * TWO_PI;
++            final float b = (float) (i + 1) / segments * TWO_PI;
++            final float x0 = (float) Math.cos(a) * radiusX;
++            final float z0 = (float) Math.sin(a) * radiusZ;
++            lines.add(0F, half, 0F, x0, -half, z0);
++            lines.add(x0, -half, z0, (float) Math.cos(b) * radiusX, -half, (float) Math.sin(b) * radiusZ);
++        }
++    }
++
++    /** Native rotation at 0x141a75290: degrees, right-handed, applied around Z, then Y, then X. */
++    private static void rotate(final float[] points, final Position3f degrees) {
++        final double x = Math.toRadians(degrees.x());
++        final double y = Math.toRadians(degrees.y());
++        final double z = Math.toRadians(degrees.z());
++        final double cx = Math.cos(x);
++        final double sx = Math.sin(x);
++        final double cy = Math.cos(y);
++        final double sy = Math.sin(y);
++        final double cz = Math.cos(z);
++        final double sz = Math.sin(z);
++        for (int i = 0; i < points.length; i += 3) {
++            // Z
++            final double zx = points[i] * cz - points[i + 1] * sz;
++            final double zy = points[i] * sz + points[i + 1] * cz;
++            final double zz = points[i + 2];
++            // Y
++            final double yx = zx * cy + zz * sy;
++            final double yz = -zx * sy + zz * cy;
++            // X
++            final double xy = zy * cx - yz * sx;
++            final double xz = zy * sx + yz * cx;
++            points[i] = (float) yx;
++            points[i + 1] = (float) xy;
++            points[i + 2] = (float) xz;
++        }
++    }
++
++    private static float sine(final float radians) {
++        return SINE[(int) (radians * 10430.378F) & 65535];
++    }
++
++    private static float cosine(final float radians) {
++        return SINE[(int) (radians * 10430.378F + 16384F) & 65535];
++    }
++
++    private static final class Lines {
++
++        private float[] points = new float[48];
++        private int size;
++
++        private void add(final float x0, final float y0, final float z0, final float x1, final float y1, final float z1) {
++            if (this.size + 6 > this.points.length) {
++                this.points = Arrays.copyOf(this.points, this.points.length * 2);
++            }
++            this.points[this.size++] = x0;
++            this.points[this.size++] = y0;
++            this.points[this.size++] = z0;
++            this.points[this.size++] = x1;
++            this.points[this.size++] = y1;
++            this.points[this.size++] = z1;
++        }
++
++        private void add(final float[] from, final float[] to) {
++            this.add(from[0], from[1], from[2], to[0], to[1], to[2]);
++        }
++
++        /**
++         * Counts the lines so far.
++         *
++         * @return the line count
++         */
++        private int size() {
++            return this.size / 6;
++        }
++
++        /**
++         * Reads the start of a line.
++         *
++         * @return the start point
++         */
++        private float[] start(final int line) {
++            return new float[]{this.points[line * 6], this.points[line * 6 + 1], this.points[line * 6 + 2]};
++        }
++
++        private float[] toArray() {
++            return Arrays.copyOf(this.points, this.size);
++        }
++
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShapesMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShapesMessage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0485d19335801577ab2f6254fb250be04cb65f0d
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShapesMessage.java
+@@ -0,0 +1,112 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Script debug shapes other than text for a client that draws native line geometry. Shapes listed in {@code removed}
++ * disappear first, then each shape in {@code shown} replaces the shape with the same id. {@code clear} removes every
++ * shape before both lists apply.
++ */
++public record PrimitiveShapesMessage(boolean clear, long[] removed, List<Shape> shown) {
++
++    public static final String CHANNEL = "viabedrock:primitive_shapes_v1";
++    /** The largest native line list: an ellipsoid with 255 segments draws 255 * 510 * 2 points at most. */
++    private static final int MAX_POINTS = 255 * 510 * 2 * 3;
++    public static final Type<PrimitiveShapesMessage> TYPE = new Type<>(PrimitiveShapesMessage.class) {
++        @Override
++        public PrimitiveShapesMessage read(final ByteBuf buffer) {
++            final boolean clear = buffer.readBoolean();
++            final int removedCount = count(buffer, 8);
++            final long[] removed = new long[removedCount];
++            for (int i = 0; i < removedCount; i++) {
++                removed[i] = buffer.readLong();
++            }
++            final int shownCount = count(buffer, 33);
++            final List<Shape> shown = new ArrayList<>(shownCount);
++            for (int i = 0; i < shownCount; i++) {
++                final long id = buffer.readLong();
++                final int attachedJavaId = Types.VAR_INT.readPrimitive(buffer);
++                final double x = buffer.readDouble();
++                final double y = buffer.readDouble();
++                final double z = buffer.readDouble();
++                final int argb = buffer.readInt();
++                final float maxRenderDistance = buffer.readFloat();
++                final int pointCount = Types.VAR_INT.readPrimitive(buffer);
++                if (pointCount < 0 || pointCount > MAX_POINTS || pointCount % 6 != 0 || pointCount > buffer.readableBytes() / Float.BYTES) {
++                    throw new IllegalArgumentException("Primitive shape lines exceed the payload boundary");
++                }
++                final float[] lines = new float[pointCount];
++                for (int j = 0; j < pointCount; j++) {
++                    lines[j] = buffer.readFloat();
++                }
++                shown.add(new Shape(id, attachedJavaId, x, y, z, argb, maxRenderDistance, lines));
++            }
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Unexpected primitive shape fields");
++            }
++            return new PrimitiveShapesMessage(clear, removed, shown);
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final PrimitiveShapesMessage message) {
++            buffer.writeBoolean(message.clear);
++            Types.VAR_INT.writePrimitive(buffer, message.removed.length);
++            for (long id : message.removed) {
++                buffer.writeLong(id);
++            }
++            Types.VAR_INT.writePrimitive(buffer, message.shown.size());
++            for (Shape shape : message.shown) {
++                buffer.writeLong(shape.id());
++                Types.VAR_INT.writePrimitive(buffer, shape.attachedJavaId());
++                buffer.writeDouble(shape.x());
++                buffer.writeDouble(shape.y());
++                buffer.writeDouble(shape.z());
++                buffer.writeInt(shape.argb());
++                buffer.writeFloat(shape.maxRenderDistance());
++                Types.VAR_INT.writePrimitive(buffer, shape.lines().length);
++                for (float value : shape.lines()) {
++                    buffer.writeFloat(value);
++                }
++            }
++        }
++    };
++
++    public PrimitiveShapesMessage {
++        removed = removed.clone();
++        shown = List.copyOf(shown);
++    }
++
++    private static int count(final ByteBuf buffer, final int minimumEntryBytes) {
++        final int count = Types.VAR_INT.readPrimitive(buffer);
++        if (count < 0 || count > buffer.readableBytes() / minimumEntryBytes) {
++            throw new IllegalArgumentException("Primitive shapes exceed the payload boundary");
++        }
++        return count;
++    }
++
++    /**
++     * @param attachedJavaId    the Java entity whose feet the position is relative to, or -1 for a world position
++     * @param x                 the world position, or the offset from the attached entity's feet
++     * @param argb              the shape color; native lines ignore its alpha
++     * @param maxRenderDistance the largest camera distance that draws the shape, or 0 for no limit
++     * @param lines             x, y, z triples relative to the position, two points per line
++     */
++    public record Shape(long id, int attachedJavaId, double x, double y, double z, int argb, float maxRenderDistance, float[] lines) {
++
++        public Shape {
++            lines = lines.clone();
++        }
++
 +    }
 +
 +}
@@ -264,10 +768,10 @@ index e4e2a3eb2e9f0203a5093123171f00b8319a9d2c..586477aeffcbab382db2200510de1e23
      public Entity getEntityByRid(final long runtimeId) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..26d05d1f64d780d3bbe34f72de381fa8f06e1fd8
+index 0000000000000000000000000000000000000000..45aa8892fd649eb5dee96a186e6ac8f4e7763c33
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTracker.java
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,367 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -287,12 +791,15 @@ index 0000000000000000000000000000000000000000..26d05d1f64d780d3bbe34f72de381fa8
 +import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
 +import com.viaversion.viaversion.libs.fastutil.longs.Long2ObjectOpenHashMap;
 +import com.viaversion.viaversion.libs.fastutil.longs.Long2ObjectMap;
++import com.viaversion.viaversion.libs.fastutil.longs.LongArrayList;
 +import com.viaversion.viaversion.libs.mcstructs.text.Style;
 +import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
 +import com.viaversion.viaversion.libs.mcstructs.text.TextFormatting;
 +import com.viaversion.viaversion.libs.mcstructs.text.components.StringComponent;
 +import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
 +import net.raphimc.viabedrock.api.model.PrimitiveShape;
++import net.raphimc.viabedrock.api.model.PrimitiveShapeGeometry;
++import net.raphimc.viabedrock.api.model.PrimitiveShapesMessage;
 +import net.raphimc.viabedrock.api.model.entity.Entity;
 +import net.raphimc.viabedrock.api.util.TextUtil;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
@@ -307,7 +814,8 @@ index 0000000000000000000000000000000000000000..26d05d1f64d780d3bbe34f72de381fa8
 +import java.util.concurrent.TimeUnit;
 +
 +/**
-+ * Shows script debug text shapes as Java text displays. Other shape types have no Java counterpart and are ignored.
++ * Shows script debug text shapes as Java text displays. Other shape types become native line lists for a client
++ * that registers {@link PrimitiveShapesMessage#CHANNEL}; without it they stay hidden.
 + */
 +public class PrimitiveShapeTracker extends StoredObject {
 +
@@ -322,6 +830,10 @@ index 0000000000000000000000000000000000000000..26d05d1f64d780d3bbe34f72de381fa8
 +    private static final int FULL_BRIGHTNESS = 15 << 4 | 15 << 20;
 +
 +    private final Long2ObjectMap<ShownText> texts = new Long2ObjectOpenHashMap<>();
++    private final Long2ObjectMap<LineShape> lineShapes = new Long2ObjectOpenHashMap<>();
++    private final LongArrayList removedLines = new LongArrayList();
++    private final List<PrimitiveShapesMessage.Shape> shownLines = new ArrayList<>();
++    private boolean clearLines;
 +
 +    public PrimitiveShapeTracker(final UserConnection user) {
 +        super(user);
@@ -329,6 +841,7 @@ index 0000000000000000000000000000000000000000..26d05d1f64d780d3bbe34f72de381fa8
 +
 +    public void apply(final List<PrimitiveShape> shapes) {
 +        for (PrimitiveShape shape : shapes) {
++            this.applyLines(shape);
 +            if (shape.removal() || shape.type() != ScriptModuleMinecraft_ScriptPrimitiveShapeType.Text || shape.text() == null) {
 +                final ShownText removed = this.texts.remove(shape.networkId());
 +                if (removed != null) {
@@ -341,14 +854,84 @@ index 0000000000000000000000000000000000000000..26d05d1f64d780d3bbe34f72de381fa8
 +            final boolean moved = shown.shape == null || !shown.shape.location().equals(shape.location())
 +                    || !Objects.equals(shown.shape.attachedEntity(), shape.attachedEntity());
 +            shown.shape = shape;
-+            shown.expiresAt = shape.timeLeft() != null && shape.timeLeft() > 0F
-+                    ? System.nanoTime() + (long) (shape.timeLeft() * TimeUnit.SECONDS.toNanos(1))
-+                    : Long.MAX_VALUE;
++            shown.expiresAt = expiry(shape);
 +            if (shown.javaId != -1 && moved) {
 +                this.despawn(shown);
 +            }
 +            this.refresh(shown, true);
 +        }
++        this.sendLines();
++    }
++
++    private void applyLines(final PrimitiveShape shape) {
++        final boolean lines = !shape.removal() && shape.type() != ScriptModuleMinecraft_ScriptPrimitiveShapeType.Text && shape.data() != null;
++        if (!lines) {
++            final LineShape removed = this.lineShapes.remove(shape.networkId());
++            if (removed != null && removed.sent) {
++                this.removedLines.add(shape.networkId());
++            }
++            return;
++        }
++        final LineShape lineShape = this.lineShapes.computeIfAbsent(shape.networkId(), id -> new LineShape());
++        lineShape.shape = shape;
++        lineShape.lines = PrimitiveShapeGeometry.lines(shape);
++        lineShape.expiresAt = expiry(shape);
++        lineShape.sent = false;
++        this.refreshLines(shape.networkId(), lineShape);
++    }
++
++    /** Sends the shape when it becomes visible and withdraws it when it stops being visible. */
++    private void refreshLines(final long id, final LineShape lineShape) {
++        final ChannelStorage channels = this.user().get(ChannelStorage.class);
++        final EntityTracker entityTracker = this.user().get(EntityTracker.class);
++        final ChunkTracker chunkTracker = this.user().get(ChunkTracker.class);
++        final PrimitiveShape shape = lineShape.shape;
++        Entity attached = null;
++        boolean visible = channels != null && channels.hasChannel(PrimitiveShapesMessage.CHANNEL)
++                && entityTracker != null && chunkTracker != null && shape.visibleIn(chunkTracker.getDimension().ordinal());
++        if (visible && shape.attachedEntity() != null) {
++            attached = entityTracker.getEntityByUid(shape.attachedEntity());
++            visible = attached != null;
++        }
++        final int attachedJavaId = attached == null ? -1 : attached.javaId();
++        if (visible && (!lineShape.sent || lineShape.attachedJavaId != attachedJavaId)) {
++            lineShape.sent = true;
++            lineShape.attachedJavaId = attachedJavaId;
++            this.shownLines.add(lineMessage(id, shape, attachedJavaId, lineShape.lines));
++        } else if (!visible && lineShape.sent) {
++            lineShape.sent = false;
++            this.removedLines.add(id);
++        }
++    }
++
++    static PrimitiveShapesMessage.Shape lineMessage(final long id, final PrimitiveShape shape, final int attachedJavaId, final float[] lines) {
++        final Position3f location = shape.location() == null ? new Position3f(0F, 0F, 0F) : shape.location();
++        // Native fills a missing color with white; the line material ignores alpha.
++        final int color = shape.color() == null ? 0xFFFFFFFF : shape.color();
++        final float maxRenderDistance = shape.maxRenderDistance() != null && shape.maxRenderDistance() > 0F ? shape.maxRenderDistance() : 0F;
++        return new PrimitiveShapesMessage.Shape(id, attachedJavaId, location.x(), location.y(), location.z(), color, maxRenderDistance, lines);
++    }
++
++    private void sendLines() {
++        if (!this.clearLines && this.removedLines.isEmpty() && this.shownLines.isEmpty()) {
++            return;
++        }
++        final ChannelStorage channels = this.user().get(ChannelStorage.class);
++        if (channels != null && channels.hasChannel(PrimitiveShapesMessage.CHANNEL)) {
++            final PacketWrapper message = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, this.user());
++            message.write(Types.STRING, PrimitiveShapesMessage.CHANNEL);
++            message.write(PrimitiveShapesMessage.TYPE, new PrimitiveShapesMessage(this.clearLines, this.removedLines.toLongArray(), this.shownLines));
++            message.send(BedrockProtocol.class);
++        }
++        this.clearLines = false;
++        this.removedLines.clear();
++        this.shownLines.clear();
++    }
++
++    private static long expiry(final PrimitiveShape shape) {
++        return shape.timeLeft() != null && shape.timeLeft() > 0F
++                ? System.nanoTime() + (long) (shape.timeLeft() * TimeUnit.SECONDS.toNanos(1))
++                : Long.MAX_VALUE;
 +    }
 +
 +    public void tick() {
@@ -363,6 +946,19 @@ index 0000000000000000000000000000000000000000..26d05d1f64d780d3bbe34f72de381fa8
 +                this.refresh(shown, false);
 +            }
 +        }
++        final var lineIterator = this.lineShapes.long2ObjectEntrySet().iterator();
++        while (lineIterator.hasNext()) {
++            final var entry = lineIterator.next();
++            if (now >= entry.getValue().expiresAt) {
++                lineIterator.remove();
++                if (entry.getValue().sent) {
++                    this.removedLines.add(entry.getLongKey());
++                }
++            } else {
++                this.refreshLines(entry.getLongKey(), entry.getValue());
++            }
++        }
++        this.sendLines();
 +    }
 +
 +    /** Removes the text entities before a dimension change. The next tick spawns the texts of the new dimension. */
@@ -370,6 +966,13 @@ index 0000000000000000000000000000000000000000..26d05d1f64d780d3bbe34f72de381fa8
 +        for (ShownText shown : this.texts.values()) {
 +            this.despawn(shown);
 +        }
++        for (LineShape lineShape : this.lineShapes.values()) {
++            lineShape.sent = false;
++        }
++        this.clearLines = true;
++        this.removedLines.clear();
++        this.shownLines.clear();
++        this.sendLines();
 +    }
 +
 +    private void refresh(final ShownText shown, final boolean changed) {
@@ -516,6 +1119,16 @@ index 0000000000000000000000000000000000000000..26d05d1f64d780d3bbe34f72de381fa8
 +        shown.javaId = -1;
 +    }
 +
++    private static final class LineShape {
++
++        private PrimitiveShape shape;
++        private float[] lines;
++        private long expiresAt;
++        private boolean sent;
++        private int attachedJavaId = -1;
++
++    }
++
 +    private static final class ShownText {
 +
 +        private PrimitiveShape shape;
@@ -526,12 +1139,145 @@ index 0000000000000000000000000000000000000000..26d05d1f64d780d3bbe34f72de381fa8
 +    }
 +
 +}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/PrimitiveShapeGeometryTest.java b/src/test/java/net/raphimc/viabedrock/api/model/PrimitiveShapeGeometryTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bda6a09e93df044d158022874f80bfb2885004f4
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/PrimitiveShapeGeometryTest.java
+@@ -0,0 +1,127 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ScriptModuleMinecraft_ScriptPrimitiveShapeType;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import java.util.HashSet;
++import java.util.Set;
++
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++/**
++ * Expected points come from the native 1.26.60.5 builders (vtable slot 7 of each shape renderer) run under
++ * emulation with the same inputs, relative to the shape location.
++ */
++class PrimitiveShapeGeometryTest {
++
++    private static final float EPSILON = 1.0E-4F;
++
++    @Test
++    void rotatesTheLineEndAroundItsStartInDegrees() {
++        final float[] lines = PrimitiveShapeGeometry.lines(shape(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Line, new Position3f(0F, 0F, 0F),
++                1F, new Position3f(30F, 40F, 50F), new PrimitiveShape.Line(new Position3f(1F, 2F, 3F))));
++
++        assertArrayEquals(new float[]{0F, 0F, 0F, 1.24712F, .34187F, 3.5111F}, lines, EPSILON);
++    }
++
++    @Test
++    void centersTheBoxOnItsLocationAndTurnsItThere() {
++        final float[] lines = PrimitiveShapeGeometry.lines(shape(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Box, new Position3f(5F, 6F, 7F),
++                1F, new Position3f(0F, 90F, 0F), new PrimitiveShape.Box(new Position3f(1F, 2F, 3F))));
++
++        assertEquals(12 * 6, lines.length);
++        final Set<String> corners = new HashSet<>();
++        for (int i = 0; i < lines.length; i += 3) {
++            corners.add(Math.round(lines[i] * 2) + "," + Math.round(lines[i + 1] * 2) + "," + Math.round(lines[i + 2] * 2));
++        }
++        // The corners (+-0.5, +-1, +-1.5) turned right-handed around Y swap x and z, in half blocks here.
++        assertEquals(Set.of("-3,-2,-1", "-3,-2,1", "3,-2,-1", "3,-2,1", "-3,2,-1", "-3,2,1", "3,2,-1", "3,2,1"), corners);
++    }
++
++    @Test
++    void drawsSphereAsThreeTableCircles() {
++        final float[] lines = PrimitiveShapeGeometry.lines(shape(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Sphere, null,
++                2F, null, new PrimitiveShape.Segments(4)));
++
++        assertArrayEquals(new float[]{
++            2, 0, 0, 0, 0, 2, 0, 0, 2, -2, 0, 0, -2, 0, 0, 0, 0, -2, 0, 0, -2, 2, 0, 0,
++            -2, 0, 0, 0, 2, 0, 0, 2, 0, 2, 0, 0, 2, 0, 0, 0, -2, 0, 0, -2, 0, -2, 0, 0,
++            0, -2, 0, 0, 0, 2, 0, 0, 2, 0, 2, 0, 0, 2, 0, 0, 0, -2, 0, 0, -2, 0, -2, 0
++        }, lines, EPSILON);
++    }
++
++    @Test
++    void drawsTheArrowHeadWithAnUnnormalizedBasis() {
++        final float[] lines = PrimitiveShapeGeometry.lines(shape(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Arrow, new Position3f(1F, 1F, 1F),
++                3F, null, new PrimitiveShape.Arrow(new Position3f(2F, 3F, 4F), .5F, 1F, (short) 4)));
++
++        assertEquals(13 * 6, lines.length);
++        // Base circle, then tip and base-center spokes, then the shaft. The arrow ignores the shape scale.
++        assertArrayEquals(new float[]{.86637F, 2.53452F, 2.06459F, 1.79494F, 1.58988F, 2.38482F}, slice(lines, 0), EPSILON);
++        assertArrayEquals(new float[]{.86637F, 2.53452F, 2.06459F, 1F, 2F, 3F}, slice(lines, 4), EPSILON);
++        assertArrayEquals(new float[]{.86637F, 2.53452F, 2.06459F, .86637F, 1.73274F, 2.59911F}, slice(lines, 5), EPSILON);
++        assertArrayEquals(new float[]{0F, 0F, 0F, 1F, 2F, 3F}, slice(lines, 12), EPSILON);
++    }
++
++    @Test
++    void addsCylinderSideLinesAtEveryFourthSegment() {
++        final float[] lines = PrimitiveShapeGeometry.lines(shape(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Cylinder, null,
++                1F, null, new PrimitiveShape.Cylinder(1F, 1F, 2F, 8)));
++
++        assertEquals(18 * 6, lines.length);
++        assertArrayEquals(new float[]{1F, 1F, 0F, .70711F, 1F, .70711F}, slice(lines, 0), EPSILON);
++        assertArrayEquals(new float[]{1F, 1F, 0F, 1F, -1F, 0F}, slice(lines, 16), EPSILON);
++        assertArrayEquals(new float[]{-1F, 1F, 0F, -1F, -1F, 0F}, slice(lines, 17), EPSILON);
++    }
++
++    @Test
++    void leavesThePyramidDepthUnscaled() {
++        final float[] lines = PrimitiveShapeGeometry.lines(shape(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Pyramid, null,
++                2F, null, new PrimitiveShape.Pyramid(1F, 4F, 1.5F)));
++
++        assertEquals(8 * 6, lines.length);
++        assertArrayEquals(new float[]{-1F, -1.5F, -2F, 1F, -1.5F, -2F}, slice(lines, 0), EPSILON);
++        assertArrayEquals(new float[]{0F, 1.5F, 0F, -1F, -1.5F, -2F}, slice(lines, 4), EPSILON);
++    }
++
++    @Test
++    void drawsEllipsoidLinesOnEveryFourthBandAndStep() {
++        final float[] lines = PrimitiveShapeGeometry.lines(shape(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Ellipsoid, null,
++                1F, null, new PrimitiveShape.Ellipsoid(new Position3f(1F, 2F, 3F), 8)));
++
++        assertEquals(64 * 6, lines.length);
++        assertArrayEquals(new float[]{0F, 2F, 0F, 0F, 2F, 0F}, slice(lines, 0), EPSILON);
++        assertArrayEquals(new float[]{0F, 2F, 0F, .38268F, 1.84776F, 0F}, slice(lines, 1), EPSILON);
++        assertArrayEquals(new float[]{0F, 1.84776F, 1.14805F, 0F, 1.41421F, 2.12132F}, slice(lines, 21), EPSILON);
++    }
++
++    @Test
++    void connectsEveryConeBasePointToTheApex() {
++        final float[] lines = PrimitiveShapeGeometry.lines(shape(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Cone, null,
++                1F, null, new PrimitiveShape.Cone(1F, .5F, 2F, 2)));
++
++        assertArrayEquals(new float[]{
++            0, 1, 0, 1, -1, 0, 1, -1, 0, -1, -1, 0,
++            0, 1, 0, -1, -1, 0, -1, -1, 0, 1, -1, 0
++        }, lines, EPSILON);
++    }
++
++    private static float[] slice(final float[] lines, final int line) {
++        final float[] slice = new float[6];
++        System.arraycopy(lines, line * 6, slice, 0, 6);
++        return slice;
++    }
++
++    private static PrimitiveShape shape(final ScriptModuleMinecraft_ScriptPrimitiveShapeType type, final Position3f location, final float scale,
++                                        final Position3f rotation, final PrimitiveShape.Data data) {
++        return new PrimitiveShape(1L, type, location, scale, rotation, null, null, null, null, null, data);
++    }
++
++}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTrackerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..87ce2eabdfa710107b2303fd0ec77a46e86a454f
+index 0000000000000000000000000000000000000000..79244484b412c25ac9b7664359a213c07e3e36a0
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTrackerTest.java
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,155 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -548,6 +1294,8 @@ index 0000000000000000000000000000000000000000..87ce2eabdfa710107b2303fd0ec77a46
 +import io.netty.buffer.ByteBufUtil;
 +import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.api.model.PrimitiveShape;
++import net.raphimc.viabedrock.api.model.PrimitiveShapeGeometry;
++import net.raphimc.viabedrock.api.model.PrimitiveShapesMessage;
 +import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ScriptModuleMinecraft_ScriptPrimitiveShapeType;
 +import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
@@ -594,8 +1342,27 @@ index 0000000000000000000000000000000000000000..87ce2eabdfa710107b2303fd0ec77a46
 +        assertNull(text.text().backgroundColor());
 +        assertTrue(text.visibleIn(1));
 +        assertEquals(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Box, shapes.get(2).type());
++        assertEquals(new PrimitiveShape.Box(new Position3f(1F, 1F, 1F)), shapes.get(2).data());
 +        assertEquals(ScriptModuleMinecraft_ScriptPrimitiveShapeType.Arrow, shapes.get(3).type());
 +        assertNull(shapes.get(3).text());
++        assertEquals(new PrimitiveShape.Arrow(new Position3f(-6F, -57F, 8F), 1F, .5F, (short) 4), shapes.get(3).data());
++    }
++
++    @Test
++    void sendsLineShapesAtTheirLocationWithWhiteAsTheMissingColor() {
++        final PrimitiveShape box = new PrimitiveShape(7L, ScriptModuleMinecraft_ScriptPrimitiveShapeType.Box, new Position3f(1F, 2F, 3F),
++                null, null, null, -1F, null, null, null, new PrimitiveShape.Box(new Position3f(2F, 2F, 2F)));
++        final float[] lines = PrimitiveShapeGeometry.lines(box);
++        final PrimitiveShapesMessage.Shape shape = PrimitiveShapeTracker.lineMessage(7L, box, -1, lines);
++
++        assertEquals(0xFFFFFFFF, shape.argb());
++        assertEquals(0F, shape.maxRenderDistance(), "a negative distance means no extra limit");
++        final ByteBuf buffer = Unpooled.buffer();
++        PrimitiveShapesMessage.TYPE.write(buffer, new PrimitiveShapesMessage(false, new long[]{3L}, List.of(shape)));
++        final PrimitiveShapesMessage read = PrimitiveShapesMessage.TYPE.read(buffer);
++        assertArrayEquals(new long[]{3L}, read.removed());
++        assertEquals(3D, read.shown().get(0).z());
++        assertArrayEquals(lines, read.shown().get(0).lines());
 +    }
 +
 +    @Test

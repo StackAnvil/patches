@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 02:06:42 +0100
+Subject: [PATCH] feat(render): reproduce the native Bedrock End flash schedule
+
+Java 26.3 flashes the End sky on a shared 600-tick clock: one flash of
+100 to 380 ticks per interval, eased by the partial tick. The official
+Windows Bedrock 1.26.60.5 executable (SHA-256
+988f6a61403b4381aa41e6c66d64cce441b14e561a9b10f647c2758ef3f2672a) runs
+its own schedule on each client, so Bedrock End skies and the End
+lightmap flashed with the wrong rhythm and brightness.
+
+REA analysis of that build establishes:
+
+- The End dimension constructor (0x14717cb40) allocates a 0x38-byte
+  flash state. It draws a pause length lerp(3, 10, r) seconds, then a
+  flash length lerp(1, 5, r) seconds, both from the level random.
+- The End dimension tick (0x14716c8b0, after the base Dimension tick)
+  advances it once per tick (0x14716d66c). While no pause runs, a tick
+  counter rises by one. Intensity is sin(pi * ticks / (seconds * 20))
+  through the native sine table (0x14716db3d). When the counter reaches
+  seconds * 20, intensity drops to 0, a new flash length is drawn and
+  the pause starts. The pause counter then rises each tick. When it
+  reaches its seconds * 20, both counters reset, two new angles are
+  drawn and a new pause length follows (0x14716d714).
+- A second curve, 1 - (8t - 1)^2 up to t = 0.2 and
+  0.64 - 0.7155418 * sqrt(t - 0.2) after it, applies when render
+  service 0x1528c3048 slot +0x230 reports true. That slot gates
+  Vibrant Visuals editor features elsewhere (0x141286f59), so the
+  classic renderer uses the sine curve.
+- Each tick clears a flag and sets it again when an actor of the
+  dimension has ActorOwnerComponent and ActorDefinitionIdentifierComponent
+  (FNV-1a 0x85b93800 and 0xdeb6534f) with actor type 0xb35, the Ender
+  Dragon, and is not removed (0x14716dd1b..0x14716defe).
+- The getter (vfunc 0x14716ff20) divides the intensity by 3.0
+  (0x14ef3e020) when that flag is set and the render mode is below 2.
+  It does not interpolate between ticks.
+
+Drive Java's EndFlashState with this schedule in Bedrock End sessions,
+direct and through an accepted converted server pack. The End lightmap
+from the classic lighting patch and Java's sky flash quad then read the
+native intensity. Java's flash sound still starts with the first lit
+tick and keeps its 30-tick delay.
+
+The native tick stores two angles per flash, a pitch of r * 180 - 90
+degrees and r * pi - pi / 2 radians, but how its sky builder orients
+the flash texture is not traced. Java's angle ranges remain. A client
+option read through vtable +0x568 and +0x200 forces intensity 0 while
+the counters keep running; it is not mapped to a Java option.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockEndFlash.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockEndFlash.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bcf5244feaf427c575408ccc39487da8cd2380eb
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockEndFlash.java
+@@ -0,0 +1,81 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockEndFlash;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockLightmapExtractor;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.renderer.EndFlashState;
++import net.minecraft.util.Mth;
++import net.minecraft.util.RandomSource;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.entity.boss.enderdragon.EnderDragon;
++import net.raphimc.viabedrock.protocol.data.enums.Dimension;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.Unique;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
++
++@Mixin(EndFlashState.class)
++public abstract class MixinBedrockEndFlash {
++    @Shadow
++    private float intensity;
++    @Shadow
++    private float oldIntensity;
++    @Shadow
++    private float xAngle;
++    @Shadow
++    private float yAngle;
++
++    @Unique
++    private final RandomSource viaFabricPlusBedrock$random = RandomSource.create();
++    @Unique
++    private BedrockEndFlash viaFabricPlusBedrock$schedule;
++    @Unique
++    private boolean viaFabricPlusBedrock$native;
++
++    @Inject(method = "tick", at = @At("HEAD"), cancellable = true)
++    private void nativeSchedule(final long clockTime, final CallbackInfo ci) {
++        final Minecraft minecraft = Minecraft.getInstance();
++        this.viaFabricPlusBedrock$native = BedrockLightmapExtractor.dimension(minecraft) == Dimension.END;
++        if (!this.viaFabricPlusBedrock$native) {
++            this.viaFabricPlusBedrock$schedule = null;
++            return;
++        }
++        if (this.viaFabricPlusBedrock$schedule == null) {
++            this.viaFabricPlusBedrock$schedule = new BedrockEndFlash(this.viaFabricPlusBedrock$random::nextFloat);
++            this.viaFabricPlusBedrock$newAngles();
++        }
++        if (this.viaFabricPlusBedrock$schedule.tick()) this.viaFabricPlusBedrock$newAngles();
++        this.oldIntensity = this.intensity;
++        this.intensity = this.viaFabricPlusBedrock$schedule.intensity(viaFabricPlusBedrock$dragon(minecraft));
++        ci.cancel();
++    }
++
++    @Inject(method = "getIntensity", at = @At("HEAD"), cancellable = true)
++    private void currentIntensity(final float partialTicks, final CallbackInfoReturnable<Float> cir) {
++        if (this.viaFabricPlusBedrock$native) cir.setReturnValue(this.intensity);
++    }
++
++    @Unique
++    private void viaFabricPlusBedrock$newAngles() {
++        // Native flash orientation is not mapped to Java's flash quad yet; keep Java's angle ranges.
++        this.xAngle = Mth.randomBetween(this.viaFabricPlusBedrock$random, -60F, 10F);
++        this.yAngle = Mth.randomBetween(this.viaFabricPlusBedrock$random, -180F, 180F);
++    }
++
++    @Unique
++    private static boolean viaFabricPlusBedrock$dragon(final Minecraft minecraft) {
++        if (minecraft.level == null) return false;
++        for (final Entity entity : minecraft.level.entitiesForRendering()) {
++            if (entity instanceof EnderDragon && !entity.isRemoved()) return true;
++        }
++        return false;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockEndFlash.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockEndFlash.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..63629a77112ae9e28779b536d077d4654a3a0e4e
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockEndFlash.java
+@@ -0,0 +1,72 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.light;
++
++import java.util.function.DoubleSupplier;
++
++/**
++ * The classic End flash schedule of Bedrock 1.26.60.5. The End dimension tick (0x14716c8b0) advances the state
++ * that the End dimension constructor (0x14717cb40) allocates; the intensity getter is vfunc 0x14716ff20.
++ */
++public final class BedrockEndFlash {
++    static final float MIN_FLASH_SECONDS = 1F;
++    static final float MAX_FLASH_SECONDS = 5F;
++    static final float MIN_PAUSE_SECONDS = 3F;
++    static final float MAX_PAUSE_SECONDS = 10F;
++    static final float DRAGON_DIVISOR = 3F;
++    private static final float TICKS_PER_SECOND = 20F;
++
++    private final DoubleSupplier random;
++    private float flashTicks;
++    private float flashSeconds;
++    private float pauseTicks;
++    private float pauseSeconds;
++    private float intensity;
++
++    public BedrockEndFlash(final DoubleSupplier random) {
++        this.random = random;
++        // The constructor draws the first pause length before the first flash length.
++        this.pauseSeconds = this.between(MIN_PAUSE_SECONDS, MAX_PAUSE_SECONDS);
++        this.flashSeconds = this.between(MIN_FLASH_SECONDS, MAX_FLASH_SECONDS);
++    }
++
++    /**
++     * Advances one dimension tick.
++     *
++     * @return true when this tick ended a pause, so the next flash needs new angles
++     */
++    public boolean tick() {
++        if (this.pauseTicks == 0F) {
++            this.flashTicks++;
++            // The classic renderer uses the sine branch; the other curve belongs to Vibrant Visuals (service +0x230).
++            this.intensity = (float) Math.sin(Math.PI * (this.flashTicks / (this.flashSeconds * TICKS_PER_SECOND)));
++            if (this.flashTicks >= this.flashSeconds * TICKS_PER_SECOND) {
++                this.intensity = 0F;
++                this.flashSeconds = this.between(MIN_FLASH_SECONDS, MAX_FLASH_SECONDS);
++                this.pauseTicks++;
++            }
++            return false;
++        }
++        this.pauseTicks++;
++        if (this.pauseTicks < this.pauseSeconds * TICKS_PER_SECOND) return false;
++        this.pauseTicks = 0F;
++        this.flashTicks = 0F;
++        this.pauseSeconds = this.between(MIN_PAUSE_SECONDS, MAX_PAUSE_SECONDS);
++        return true;
++    }
++
++    /**
++     * Returns the current intensity. The getter divides it by three while a living Ender Dragon is in the
++     * dimension, and it does not interpolate between ticks.
++     */
++    public float intensity(final boolean dragon) {
++        return dragon ? this.intensity / DRAGON_DIVISOR : this.intensity;
++    }
++
++    private float between(final float min, final float max) {
++        return (float) ((max - min) * this.random.getAsDouble() + min);
++    }
++}
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index 9fbb8b9d3248e193a1958a3b92894593311cdd79..cd8c803960f36595aaacace88b974e6d4ed6dbcf 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -162,6 +162,7 @@
+     "features.render.MixinBedrockVisionFog",
+     "features.render.MixinBedrockFog",
+     "features.render.MixinBedrockFontDefinitions",
++    "features.render.MixinBedrockEndFlash",
+     "features.render.MixinBedrockEndSky",
+     "features.render.MixinBedrockEndSkyPipeline",
+     "features.render.MixinBedrockRidingMetadata",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockEndFlashTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockEndFlashTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..439a82b28f68cf2a3a757bcae7aee1f81f33dc64
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockEndFlashTest.java
+@@ -0,0 +1,48 @@
++package com.viaversion.viafabricplus.bedrock.render.light;
++
++import java.util.ArrayDeque;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class BedrockEndFlashTest {
++    @Test
++    void flashesWithANativeSineCurveThenPausesForTheDrawnLength() {
++        final BedrockEndFlash flash = new BedrockEndFlash(() -> 0.5);
++        // A midpoint draw gives a 3 s flash and a 6.5 s pause.
++        for (int tick = 1; tick <= 15; tick++) assertFalse(flash.tick());
++        assertEquals(0.70710677F, flash.intensity(false), 1.0E-6F);
++        for (int tick = 16; tick <= 30; tick++) flash.tick();
++        assertEquals(1F, flash.intensity(false), 1.0E-6F);
++        assertEquals(1F / 3F, flash.intensity(true), 1.0E-6F);
++        for (int tick = 31; tick <= 60; tick++) flash.tick();
++        assertEquals(0F, flash.intensity(false));
++        for (int tick = 61; tick < 189; tick++) {
++            assertFalse(flash.tick());
++            assertEquals(0F, flash.intensity(false));
++        }
++        assertTrue(flash.tick());
++        flash.tick();
++        assertEquals((float) Math.sin(Math.PI / 60.0), flash.intensity(false), 1.0E-6F);
++    }
++
++    @Test
++    void drawsThePauseBeforeTheFlashAndUsesTheNativeBounds() {
++        final var draws = new ArrayDeque<>(List.of(0.0, 1.0, 0.0, 1.0));
++        final BedrockEndFlash flash = new BedrockEndFlash(draws::removeFirst);
++        int flashTicks = 0;
++        while (flash.tick() || flash.intensity(false) > 0F) flashTicks++;
++        // The final flash tick resets the intensity, so a 5 s flash shows 99 lit ticks.
++        assertEquals(99, flashTicks);
++        // The 3 s pause counts the dark final flash tick, so the next flash lights 60 ticks after it.
++        int ticksUntilLit = 0;
++        do {
++            flash.tick();
++            ticksUntilLit++;
++        } while (flash.intensity(false) == 0F);
++        assertEquals(60, ticksUntilLit);
++    }
++}

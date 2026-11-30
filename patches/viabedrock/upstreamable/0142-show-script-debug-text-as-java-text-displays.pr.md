@@ -4,9 +4,9 @@ Servers that draw holograms with the `@minecraft/debug-utilities` script module 
 
 ## Change
 
-Text shapes become Java text displays. Other shape types have no Java counterpart. The reader still parses their payloads so it reaches the next entry in the list.
+Text shapes become Java text displays. The other shape types become native line lists on `viabedrock:primitive_shapes_v1`. Core sends them only to a client that registers that channel; otherwise they stay hidden.
 
-The display copies native 1.26.60 behavior:
+The text display copies native 1.26.60 behavior:
 
 - **Position:** the text block's center sits half a line below the shape location.
 - **Color:** the shape color applies to unformatted text and to text after `§r`.
@@ -16,14 +16,27 @@ The display copies native 1.26.60 behavior:
 
 Attached shapes follow their entity. Shapes with a lifetime expire on their own. Dimension 3 means the script gave no dimension, so the shape shows in every dimension.
 
+Line geometry follows the native 1.26.60.5 builders, established with REA and listed in the commit body:
+
+- **Lines and arrows** ignore scale. An arrow draws a head ring before the tip, spokes to the tip and ring center, and the shaft.
+- **Boxes** are centered on the location. **Circles** are horizontal rings, and **spheres** add rings around Z and X.
+- **Cylinders, pyramids, ellipsoids and cones** draw wireframes only. The fill path exists, but the packet never enables it.
+- **Rotation** is in degrees around the location: Z first, then Y, then X.
+- **Lines** are one pixel wide, depth tested and opaque.
+
 ## Validation
 
-- `PrimitiveShapeTrackerTest` parses four entries that BDS sent to the native client: a removal, a text, a box and an arrow. It also checks the anchor offset, the colors, the see-through flag and the yaw direction.
+- `PrimitiveShapeGeometryTest` compares every shape type with the output of its native builder, run under emulation with the same inputs.
+- `PrimitiveShapeTrackerTest` parses four entries that BDS sent to the native client: a removal, a text, a box and an arrow. It checks the parsed box bound and arrow head fields, the line message round trip, the anchor offset, the colors, the see-through flag and the yaw direction.
 - I compared native Bedrock 1.26.60 with the patched Java client on a BDS 1.26.66 world that has the Beta APIs experiment. Both drew the same scene: one-line and multi-line text, scale 2, a red shape color with `§a` and `§r` codes, the default and a transparent background, text behind a wall, and single-axis yaw, pitch and roll.
 - That server draws each hologram line twice: a dark copy, then a white copy about 0.04 blocks away. I recreated that pair on the probe world. Native and Java both kept the white copy on top, whether viewed from the north or the south.
 - The public server's spawn hologram now appears on Java.
 
 ## Limits
+
+- Native line shapes were not compared on screen. Their geometry comes from emulating the native builders.
+- The arrow head length and radius use their field names. A native arrow with unequal values would confirm the order.
+- The cylinder reader keeps the values that the native reader keeps. No BDS cylinder capture confirms the wire order.
 
 - Native hides the text when the HUD is hidden. Java text displays stay visible.
 - Native was compared only for single-axis rotations. Combined angles assume the order yaw, then pitch, then roll.

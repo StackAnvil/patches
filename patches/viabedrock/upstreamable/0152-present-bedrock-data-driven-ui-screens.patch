@@ -75,12 +75,312 @@ the enum names; the close callback target is not recoverable from the
 static code. Form.Image and per-keystroke updates have no dialog
 equivalent: inputs report when an action or close is sent.
 
+Native frontend. A frontend that registers viabedrock:data_driven_ui_v1
+receives the evaluated screen instead of a dialog. Form.Panel keeps its
+colorMode, Form.ScrollView and Form.HorizontalStack keep their children,
+and Form.Image, button images (imageSrc with imagePackId) and the slider's
+fixedFormatDigits are carried. The frontend reports every edit at once
+on viabedrock:ddui/<screen> with an increasing edit number; ViaBedrock
+stores it and sends one ServerboundDataStore update per edit, then
+re-evaluates the screen and returns it with the last applied edit
+number. The frontend keeps local input that a returned screen does not
+acknowledge yet, so a server update to other paths keeps typing. Only
+setters and actions of the shown form are accepted.
+
+This follows the native flow. The OreUI TextField (Hp) calls onChange
+for each input event, and the setters map to setDataStorePathString,
+setDataStorePathNumber and setDataStorePathBool. The path setter
+0x1468f7010 stores the value locally and queues one update; the queue
+at +0x108 is a vector, so edits are not coalesced. 0x1468fb4d0 moves it
+out and 0x146901880 sends one packet per entry. Its callers are the
+close press 0x1474569f0 and the LocalPlayer tick at vtable 0x14f2def10
+slot 24 (0x146da1f40), which flushes at its end. Native edits therefore
+leave at the next client tick; ViaBedrock sends each one on receipt, in
+the same order. Button images follow the OreUI rule that both the image
+path and imagePackId are non-empty.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/DataDrivenScreenMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/DataDrivenScreenMessage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2c4aca24430a261da463dcccb6ef8008aec2454
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/DataDrivenScreenMessage.java
+@@ -0,0 +1,270 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.libs.gson.JsonArray;
++import com.viaversion.viaversion.libs.gson.JsonElement;
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import io.netty.buffer.ByteBuf;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.List;
++import net.raphimc.viabedrock.api.resourcepack.ui.DataDrivenScreenUi;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++/**
++ * A data-driven UI screen for a frontend that draws it natively. {@code screen} is the open screen's sequence number, and a
++ * null {@code form} closes that screen. {@code acknowledged} is the last frontend edit that the backend applied before it
++ * evaluated this form, so the frontend can keep newer local input. The frontend answers on
++ * {@code viabedrock:ddui/<screen>} with an {@link #EDIT} payload for each edit.
++ */
++public record DataDrivenScreenMessage(int screen, long acknowledged, DataDrivenScreenUi.Form form) {
++
++    public static final String CHANNEL = "viabedrock:data_driven_ui_v1";
++    /** Payload key holding the frontend's increasing edit number. */
++    public static final String EDIT = "edit";
++    public static final String OPERATION = "op";
++    public static final String SET = "set";
++    public static final String PRESS = "press";
++    public static final String CLOSE = "close";
++    private static final int FORMAT = 1;
++    private static final int MAX_BYTES = 1024 * 1024;
++    public static final Type<DataDrivenScreenMessage> TYPE = new Type<>(DataDrivenScreenMessage.class) {
++        @Override
++        public DataDrivenScreenMessage read(final ByteBuf buffer) {
++            if (buffer.readableBytes() > MAX_BYTES + 32 || Types.VAR_INT.readPrimitive(buffer) != FORMAT
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported data-driven screen message");
++            }
++            final int screen = Types.VAR_INT.readPrimitive(buffer);
++            final long acknowledged = Types.VAR_LONG.readPrimitive(buffer);
++            if (!buffer.readBoolean()) {
++                return new DataDrivenScreenMessage(screen, acknowledged, null);
++            }
++            final int length = Types.VAR_INT.readPrimitive(buffer);
++            if (length < 0 || length > MAX_BYTES || length != buffer.readableBytes()) {
++                throw new IllegalArgumentException("Invalid data-driven screen length");
++            }
++            return new DataDrivenScreenMessage(screen, acknowledged,
++                    form(JsonParser.parseString(buffer.readCharSequence(length, StandardCharsets.UTF_8).toString()).getAsJsonObject()));
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final DataDrivenScreenMessage value) {
++            Types.VAR_INT.writePrimitive(buffer, FORMAT);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_INT.writePrimitive(buffer, value.screen);
++            Types.VAR_LONG.writePrimitive(buffer, value.acknowledged);
++            buffer.writeBoolean(value.form != null);
++            if (value.form != null) {
++                final byte[] bytes = json(value.form).toString().getBytes(StandardCharsets.UTF_8);
++                if (bytes.length > MAX_BYTES) {
++                    throw new IllegalArgumentException("Data-driven screen exceeds the payload limit");
++                }
++                Types.VAR_INT.writePrimitive(buffer, bytes.length);
++                buffer.writeBytes(bytes);
++            }
++        }
++    };
++
++    public DataDrivenScreenMessage {
++        if (screen < 0 || acknowledged < 0) {
++            throw new IllegalArgumentException("Invalid data-driven screen message");
++        }
++    }
++
++    static JsonObject json(final DataDrivenScreenUi.Form form) {
++        final JsonObject object = new JsonObject();
++        object.addProperty("title", form.title());
++        object.addProperty("color_mode", form.colorMode());
++        object.add("close", binding(form.close()));
++        object.add("elements", elements(form.elements()));
++        return object;
++    }
++
++    static DataDrivenScreenUi.Form form(final JsonObject object) {
++        return new DataDrivenScreenUi.Form(string(object, "title"), elements(object.getAsJsonArray("elements"), 0),
++                binding(object.get("close")), string(object, "color_mode"));
++    }
++
++    private static JsonArray elements(final List<DataDrivenScreenUi.Element> elements) {
++        final JsonArray array = new JsonArray();
++        for (final DataDrivenScreenUi.Element element : elements) {
++            final JsonObject object = new JsonObject();
++            switch (element) {
++                case DataDrivenScreenUi.Text text -> {
++                    object.addProperty("type", "text");
++                    object.addProperty("text", text.text());
++                    object.addProperty("header", text.header());
++                    object.addProperty("style_id", text.styleId());
++                }
++                case DataDrivenScreenUi.Divider _ -> object.addProperty("type", "divider");
++                case DataDrivenScreenUi.Spacing _ -> object.addProperty("type", "spacing");
++                case DataDrivenScreenUi.Button button -> {
++                    object.addProperty("type", "button");
++                    object.addProperty("label", button.label());
++                    object.addProperty("tooltip", button.tooltip());
++                    object.add("action", binding(button.action()));
++                    object.addProperty("closes", button.closes());
++                    object.addProperty("disabled", button.disabled());
++                    object.addProperty("image_src", button.imageSrc());
++                    object.addProperty("image_pack", button.imagePack());
++                    object.addProperty("horizontal", button.horizontal());
++                }
++                case DataDrivenScreenUi.Toggle toggle -> {
++                    object.addProperty("type", "toggle");
++                    object.addProperty("label", toggle.label());
++                    object.addProperty("description", toggle.description());
++                    object.add("binding", binding(toggle.binding()));
++                    object.addProperty("value", toggle.value());
++                    object.addProperty("disabled", toggle.disabled());
++                }
++                case DataDrivenScreenUi.Slider slider -> {
++                    object.addProperty("type", "slider");
++                    object.addProperty("label", slider.label());
++                    object.addProperty("description", slider.description());
++                    object.add("binding", binding(slider.binding()));
++                    object.addProperty("value", slider.value());
++                    object.addProperty("min", slider.min());
++                    object.addProperty("max", slider.max());
++                    object.addProperty("step", slider.step());
++                    object.addProperty("disabled", slider.disabled());
++                    object.addProperty("fixed_format_digits", slider.fixedFormatDigits());
++                }
++                case DataDrivenScreenUi.Dropdown dropdown -> {
++                    object.addProperty("type", "dropdown");
++                    object.addProperty("label", dropdown.label());
++                    object.addProperty("description", dropdown.description());
++                    object.add("binding", binding(dropdown.binding()));
++                    object.addProperty("value", dropdown.value());
++                    final JsonArray options = new JsonArray();
++                    for (final DataDrivenScreenUi.Option option : dropdown.options()) {
++                        final JsonObject entry = new JsonObject();
++                        entry.addProperty("label", option.label());
++                        entry.addProperty("value", option.value());
++                        options.add(entry);
++                    }
++                    object.add("options", options);
++                    object.addProperty("disabled", dropdown.disabled());
++                }
++                case DataDrivenScreenUi.TextField field -> {
++                    object.addProperty("type", "text_field");
++                    object.addProperty("label", field.label());
++                    object.addProperty("description", field.description());
++                    object.add("binding", binding(field.binding()));
++                    object.addProperty("value", field.value());
++                    object.addProperty("disabled", field.disabled());
++                }
++                case DataDrivenScreenUi.Image image -> {
++                    object.addProperty("type", "image");
++                    object.addProperty("src", image.src());
++                    object.addProperty("pack", image.pack());
++                    object.addProperty("width", image.width());
++                    object.addProperty("tooltip", image.tooltip());
++                    object.add("action", binding(image.action()));
++                    object.addProperty("clickable", image.clickable());
++                }
++                case DataDrivenScreenUi.Row row -> {
++                    object.addProperty("type", "row");
++                    object.add("children", elements(row.children()));
++                }
++                case DataDrivenScreenUi.Scroll scroll -> {
++                    object.addProperty("type", "scroll");
++                    object.add("children", elements(scroll.children()));
++                }
++            }
++            array.add(object);
++        }
++        return array;
++    }
++
++    private static List<DataDrivenScreenUi.Element> elements(final JsonArray array, final int depth) {
++        if (array == null) {
++            return List.of();
++        }
++        if (depth > 16 || array.size() > 512) {
++            throw new IllegalArgumentException("Data-driven screen is too large");
++        }
++        final List<DataDrivenScreenUi.Element> elements = new ArrayList<>(array.size());
++        for (final JsonElement entry : array) {
++            final JsonObject object = entry.getAsJsonObject();
++            elements.add(switch (string(object, "type")) {
++                case "text" -> new DataDrivenScreenUi.Text(string(object, "text"), bool(object, "header"), string(object, "style_id"));
++                case "divider" -> new DataDrivenScreenUi.Divider();
++                case "spacing" -> new DataDrivenScreenUi.Spacing();
++                case "button" -> new DataDrivenScreenUi.Button(string(object, "label"), string(object, "tooltip"),
++                        binding(object.get("action")), bool(object, "closes"), bool(object, "disabled"), string(object, "image_src"),
++                        string(object, "image_pack"), bool(object, "horizontal"));
++                case "toggle" -> new DataDrivenScreenUi.Toggle(string(object, "label"), string(object, "description"),
++                        binding(object.get("binding")), bool(object, "value"), bool(object, "disabled"));
++                case "slider" -> new DataDrivenScreenUi.Slider(string(object, "label"), string(object, "description"),
++                        binding(object.get("binding")), number(object, "value"), number(object, "min"), number(object, "max"),
++                        number(object, "step"), bool(object, "disabled"), (int) number(object, "fixed_format_digits"));
++                case "dropdown" -> {
++                    final List<DataDrivenScreenUi.Option> options = new ArrayList<>();
++                    final JsonArray entries = object.getAsJsonArray("options");
++                    if (entries != null) {
++                        if (entries.size() > 1024) {
++                            throw new IllegalArgumentException("Too many dropdown options");
++                        }
++                        for (final JsonElement option : entries) {
++                            options.add(new DataDrivenScreenUi.Option(string(option.getAsJsonObject(), "label"),
++                                    number(option.getAsJsonObject(), "value")));
++                        }
++                    }
++                    yield new DataDrivenScreenUi.Dropdown(string(object, "label"), string(object, "description"),
++                            binding(object.get("binding")), number(object, "value"), List.copyOf(options), bool(object, "disabled"));
++                }
++                case "text_field" -> new DataDrivenScreenUi.TextField(string(object, "label"), string(object, "description"),
++                        binding(object.get("binding")), string(object, "value"), bool(object, "disabled"));
++                case "image" -> new DataDrivenScreenUi.Image(string(object, "src"), string(object, "pack"), number(object, "width"),
++                        string(object, "tooltip"), binding(object.get("action")), bool(object, "clickable"));
++                case "row" -> new DataDrivenScreenUi.Row(elements(object.getAsJsonArray("children"), depth + 1));
++                case "scroll" -> new DataDrivenScreenUi.Scroll(elements(object.getAsJsonArray("children"), depth + 1));
++                default -> throw new IllegalArgumentException("Unknown data-driven screen element");
++            });
++        }
++        return List.copyOf(elements);
++    }
++
++    private static JsonElement binding(final DataDrivenScreenUi.Binding binding) {
++        if (binding == null) {
++            return null;
++        }
++        final JsonObject object = new JsonObject();
++        object.addProperty("store", binding.dataStore());
++        object.addProperty("property", binding.property());
++        object.addProperty("path", binding.path());
++        return object;
++    }
++
++    private static DataDrivenScreenUi.Binding binding(final JsonElement element) {
++        if (element == null || !element.isJsonObject()) {
++            return null;
++        }
++        final JsonObject object = element.getAsJsonObject();
++        return new DataDrivenScreenUi.Binding(string(object, "store"), string(object, "property"), string(object, "path"));
++    }
++
++    private static String string(final JsonObject object, final String key) {
++        final JsonElement value = object.get(key);
++        return value == null || !value.isJsonPrimitive() ? "" : value.getAsString();
++    }
++
++    private static boolean bool(final JsonObject object, final String key) {
++        final JsonElement value = object.get(key);
++        return value != null && value.isJsonPrimitive() && value.getAsBoolean();
++    }
++
++    private static double number(final JsonObject object, final String key) {
++        final JsonElement value = object.get(key);
++        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber() ? value.getAsDouble() : 0;
++    }
++
++}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUi.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab99c2bb25
+index 0000000000000000000000000000000000000000..432cbd7577acbd6bf511eca5420f47923ea95637
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUi.java
-@@ -0,0 +1,323 @@
+@@ -0,0 +1,427 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -115,7 +415,7 @@ index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab
 +    public static final String ROOT = "ddui/root/";
 +    private static final int MAX_DEPTH = 64;
 +    private static final int MAX_ELEMENTS = 512;
-+    private static final Set<String> CONTAINERS = Set.of("Form.Panel", "Form.ScrollView", "Form.HorizontalStack", "Panel");
++    private static final Set<String> CONTAINERS = Set.of("Panel");
 +    private static final Set<String> OPERATIONS = Set.of("getString", "getBoolean", "getNumber", "getObjectArray", "getObject",
 +            "setString", "setBoolean", "setNumber", "action", "closeAction");
 +
@@ -171,7 +471,7 @@ index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab
 +        for (final JsonElement node : markup) {
 +            evaluation.node(node, "$", 0);
 +        }
-+        return new Form(evaluation.title, List.copyOf(evaluation.elements), evaluation.close);
++        return new Form(evaluation.title, List.copyOf(evaluation.root), evaluation.close, evaluation.colorMode);
 +    }
 +
 +    public interface Values {
@@ -182,13 +482,45 @@ index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab
 +    public record Binding(String dataStore, String property, String path) {
 +    }
 +
-+    public record Form(String title, List<Element> elements, Binding close) {
++    /**
++     * The evaluated screen. {@code colorMode} is the Form.Panel theme class, empty for the default theme. Rows and scroll
++     * views keep their children so a native frontend can lay them out; {@link #controls()} lists them in reading order.
++     */
++    public record Form(String title, List<Element> elements, Binding close, String colorMode) {
++
++        public Form(final String title, final List<Element> elements, final Binding close) {
++            this(title, elements, close, "");
++        }
++
++        /** Every element in reading order, with rows and scroll views replaced by their children. */
++        public List<Element> controls() {
++            final List<Element> controls = new ArrayList<>();
++            flatten(this.elements, controls);
++            return controls;
++        }
++
++        private static void flatten(final List<Element> elements, final List<Element> controls) {
++            for (final Element element : elements) {
++                switch (element) {
++                    case Row row -> flatten(row.children(), controls);
++                    case Scroll scroll -> flatten(scroll.children(), controls);
++                    default -> controls.add(element);
++                }
++            }
++        }
++
 +    }
 +
-+    public sealed interface Element permits Text, Divider, Spacing, Button, Toggle, Slider, Dropdown, TextField {
++    public sealed interface Element permits Text, Divider, Spacing, Button, Toggle, Slider, Dropdown, TextField, Image, Row, Scroll {
 +    }
 +
-+    public record Text(String text, boolean header) implements Element {
++    /** {@code styleId} selects a theme class for this text only. */
++    public record Text(String text, boolean header, String styleId) implements Element {
++
++        public Text(final String text, final boolean header) {
++            this(text, header, "");
++        }
++
 +    }
 +
 +    public record Divider() implements Element {
@@ -197,14 +529,31 @@ index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab
 +    public record Spacing() implements Element {
 +    }
 +
-+    public record Button(String label, String tooltip, Binding action, boolean closes, boolean disabled) implements Element {
++    /**
++     * OreUI draws {@code imageSrc} only when the definition also names a non-empty {@code imagePack}. A horizontal button
++     * shares its row with its neighbors.
++     */
++    public record Button(String label, String tooltip, Binding action, boolean closes, boolean disabled, String imageSrc,
++                         String imagePack, boolean horizontal) implements Element {
++
++        public Button(final String label, final String tooltip, final Binding action, final boolean closes, final boolean disabled) {
++            this(label, tooltip, action, closes, disabled, "", "", false);
++        }
++
 +    }
 +
 +    public record Toggle(String label, String description, Binding binding, boolean value, boolean disabled) implements Element {
 +    }
 +
++    /** {@code fixedFormatDigits} is negative when the value text uses JavaScript number formatting. */
 +    public record Slider(String label, String description, Binding binding, double value, double min, double max, double step,
-+                         boolean disabled) implements Element {
++                         boolean disabled, int fixedFormatDigits) implements Element {
++
++        public Slider(final String label, final String description, final Binding binding, final double value, final double min,
++                      final double max, final double step, final boolean disabled) {
++            this(label, description, binding, value, min, max, step, disabled, -1);
++        }
++
 +    }
 +
 +    public record Dropdown(String label, String description, Binding binding, double value, List<Option> options,
@@ -217,6 +566,21 @@ index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab
 +    public record TextField(String label, String description, Binding binding, String value, boolean disabled) implements Element {
 +    }
 +
++    /**
++     * Form.Image. A width in (0, 1] is a fraction of the row; other widths fill it. A click presses {@code action} only
++     * while the image is clickable.
++     */
++    public record Image(String src, String pack, double width, String tooltip, Binding action, boolean clickable) implements Element {
++    }
++
++    /** Form.HorizontalStack: children share one centered row. */
++    public record Row(List<Element> children) implements Element {
++    }
++
++    /** Form.ScrollView: children scroll inside the panel. */
++    public record Scroll(List<Element> children) implements Element {
++    }
++
 +    private record Reference(String dataStore, String property, String path, String operation) {
 +    }
 +
@@ -225,8 +589,11 @@ index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab
 +        private final Long instanceId;
 +        private final Values values;
 +        private final UnaryOperator<String> text;
-+        private final List<Element> elements = new ArrayList<>();
++        private final List<Element> root = new ArrayList<>();
++        private List<Element> elements = this.root;
++        private int count;
 +        private String title = "";
++        private String colorMode = "";
 +        private Binding close;
 +
 +        private Evaluation(final Long instanceId, final Values values, final UnaryOperator<String> text) {
@@ -236,7 +603,7 @@ index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab
 +        }
 +
 +        private void node(final JsonElement element, final String context, final int depth) {
-+            if (depth > MAX_DEPTH || this.elements.size() >= MAX_ELEMENTS || !element.isJsonObject()) {
++            if (depth > MAX_DEPTH || this.count >= MAX_ELEMENTS || !element.isJsonObject()) {
 +                return;
 +            }
 +            final JsonObject node = element.getAsJsonObject();
@@ -265,31 +632,46 @@ index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab
 +                case "Form.Text" -> {
 +                    final String value = this.string(attribs, "text", context);
 +                    final boolean header = "header".equals(this.value(attribs, "type", context));
-+                    if (header && this.title.isEmpty() && this.elements.isEmpty()) {
++                    if (header && this.title.isEmpty() && this.root.isEmpty() && this.elements == this.root) {
 +                        this.title = value;
 +                    } else {
-+                        this.elements.add(new Text(value, header));
++                        this.add(new Text(value, header, this.raw(attribs, "styleId", context)));
 +                    }
 +                }
 +                case "Form.CloseButton" -> this.close = this.binding(attribs, "onClick", context);
-+                case "Form.Spacing", "Panel.Spacing" -> this.elements.add(new Spacing());
-+                case "Form.Divider" -> this.elements.add(new Divider());
++                case "Form.Panel" -> {
++                    if (this.colorMode.isEmpty()) {
++                        this.colorMode = this.raw(attribs, "colorMode", context);
++                    }
++                    this.children(children, context, depth);
++                }
++                case "Form.ScrollView" -> this.add(new Scroll(this.nested(children, context, depth)));
++                case "Form.HorizontalStack" -> this.add(new Row(this.nested(children, context, depth)));
++                case "Form.Spacing", "Panel.Spacing" -> this.add(new Spacing());
++                case "Form.Divider" -> this.add(new Divider());
 +                case "Form.Button" -> {
 +                    final Reference action = this.reference(attribs, "onClick", context);
-+                    this.elements.add(new Button(this.string(attribs, "label", context), this.string(attribs, "tooltip", context),
++                    this.add(new Button(this.string(attribs, "label", context), this.string(attribs, "tooltip", context),
 +                            action == null ? null : new Binding(action.dataStore(), action.property(), action.path()),
-+                            action != null && action.operation().equals("closeAction"), truth(this.value(attribs, "disabled", context))));
++                            action != null && action.operation().equals("closeAction"), truth(this.value(attribs, "disabled", context)),
++                            this.raw(attribs, "imageSrc", context), this.raw(attribs, "imagePackId", context),
++                            "horizontal".equals(this.value(attribs, "type", context))));
 +                }
-+                case "Form.Switch" -> this.elements.add(new Toggle(this.string(attribs, "title", context),
++                case "Form.Image" -> this.add(new Image(this.raw(attribs, "src", context), this.raw(attribs, "pack", context),
++                        number(this.value(attribs, "width", context), 0), this.string(attribs, "tooltip", context),
++                        this.binding(attribs, "onClick", context), truth(this.value(attribs, "clickable", context))));
++                case "Form.Switch" -> this.add(new Toggle(this.string(attribs, "title", context),
 +                        this.string(attribs, "description", context), this.binding(attribs, "onChange", context),
 +                        truth(this.value(attribs, "value", context)), truth(this.value(attribs, "disabled", context))));
 +                case "Form.Slider" -> {
 +                    // OreUI defaults a missing range to 0..100 and a missing or zero step to 1.
 +                    final double step = number(this.value(attribs, "step", context), 1);
-+                    this.elements.add(new Slider(this.string(attribs, "title", context), this.string(attribs, "description", context),
++                    final Object digits = this.value(attribs, "fixedFormatDigits", context);
++                    this.add(new Slider(this.string(attribs, "title", context), this.string(attribs, "description", context),
 +                            this.binding(attribs, "onChange", context), number(this.value(attribs, "value", context), 0),
 +                            number(this.value(attribs, "minValue", context), 0), number(this.value(attribs, "maxValue", context), 100),
-+                            step == 0 ? 1 : step, truth(this.value(attribs, "disabled", context))));
++                            step == 0 ? 1 : step, truth(this.value(attribs, "disabled", context)),
++                            digits instanceof Number number ? (int) Math.clamp(number.doubleValue(), 0, 100) : -1));
 +                }
 +                case "Form.Dropdown" -> {
 +                    final List<Option> options = new ArrayList<>();
@@ -301,11 +683,11 @@ index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab
 +                            }
 +                        }
 +                    }
-+                    this.elements.add(new Dropdown(this.string(attribs, "label", context), this.string(attribs, "description", context),
++                    this.add(new Dropdown(this.string(attribs, "label", context), this.string(attribs, "description", context),
 +                            this.binding(attribs, "onChange", context), number(this.value(attribs, "value", context), 0),
 +                            List.copyOf(options), truth(this.value(attribs, "disabled", context))));
 +                }
-+                case "Form.TextField" -> this.elements.add(new TextField(this.string(attribs, "label", context),
++                case "Form.TextField" -> this.add(new TextField(this.string(attribs, "label", context),
 +                        this.string(attribs, "description", context), this.binding(attribs, "onChange", context),
 +                        this.string(attribs, "value", context), truth(this.value(attribs, "disabled", context))));
 +                default -> {
@@ -314,6 +696,23 @@ index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab
 +                    }
 +                }
 +            }
++        }
++
++        private void add(final Element element) {
++            this.elements.add(element);
++            this.count++;
++        }
++
++        private List<Element> nested(final JsonArray children, final String context, final int depth) {
++            final List<Element> parent = this.elements;
++            final List<Element> nested = new ArrayList<>();
++            this.elements = nested;
++            try {
++                this.children(children, context, depth);
++            } finally {
++                this.elements = parent;
++            }
++            return List.copyOf(nested);
 +        }
 +
 +        private void children(final JsonArray children, final String context, final int depth) {
@@ -361,6 +760,11 @@ index 0000000000000000000000000000000000000000..7eb7d5a69bf68610c193970e6b1f23ab
 +                return null;
 +            }
 +            return this.values.get(reference.dataStore(), reference.property(), reference.path());
++        }
++
++        /** An untranslated string attribute, such as an image path, pack identifier or theme class. */
++        private String raw(final JsonObject attribs, final String name, final String context) {
++            return this.value(attribs, name, context) instanceof String value ? value : "";
 +        }
 +
 +        private String string(final JsonObject attribs, final String name, final String context) {
@@ -514,10 +918,10 @@ index 0000000000000000000000000000000000000000..2512f2e00ba0e8b4e181da24dfd3887a
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..dfe6e5397b9324e570a318b4b51272db643abbc9
+index 0000000000000000000000000000000000000000..7c7ae91cb16cd30ac7ddcd4386ebb88762668a12
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPackets.java
-@@ -0,0 +1,332 @@
+@@ -0,0 +1,450 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -525,8 +929,11 @@ index 0000000000000000000000000000000000000000..dfe6e5397b9324e570a318b4b51272db
 + */
 +package net.raphimc.viabedrock.protocol.packet;
 +
++import com.viaversion.nbt.tag.ByteTag;
 +import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.nbt.tag.NumberTag;
++import com.viaversion.nbt.tag.StringTag;
++import com.viaversion.nbt.tag.Tag;
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.minecraft.Holder;
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
@@ -547,7 +954,9 @@ index 0000000000000000000000000000000000000000..dfe6e5397b9324e570a318b4b51272db
 +import com.viaversion.viaversion.libs.mcstructs.dialog.serializer.DialogSerializer;
 +import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
 +import java.util.ArrayList;
++import java.util.List;
 +import java.util.Locale;
++import net.raphimc.viabedrock.api.model.DataDrivenScreenMessage;
 +import net.raphimc.viabedrock.api.resourcepack.ui.DataDrivenScreenUi;
 +import net.raphimc.viabedrock.api.util.TextUtil;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
@@ -555,6 +964,7 @@ index 0000000000000000000000000000000000000000..dfe6e5397b9324e570a318b4b51272db
 +import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.DataDrivenScreenClosedReason;
 +import net.raphimc.viabedrock.protocol.model.DataStoreAction;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
 +import net.raphimc.viabedrock.protocol.storage.DataDrivenUiStorage;
 +import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
 +import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
@@ -563,7 +973,8 @@ index 0000000000000000000000000000000000000000..dfe6e5397b9324e570a318b4b51272db
 +/**
 + * Data-driven UI (DDUI) screens and their data stores. A server shows a screen by identifier, and the client resolves
 + * that identifier to a {@code ddui/root} definition from its packs. The definition binds controls to data store paths.
-+ * The Java presentation reuses the dialog path of server forms; the screen stays open after an action button.
++ * The Java presentation reuses the dialog path of server forms; the screen stays open after an action button. A frontend
++ * that registers {@link DataDrivenScreenMessage#CHANNEL} draws the screen itself and reports each edit as it happens.
 + */
 +public final class DataDrivenUiPackets {
 +
@@ -637,7 +1048,13 @@ index 0000000000000000000000000000000000000000..dfe6e5397b9324e570a318b4b51272db
 +        if (payload == null || screen == null || screen.presented() == null || !id.equals(screen.responseIdentifier())) {
 +            return true;
 +        }
-+        final var elements = screen.presented().elements();
++        if (payload.contains(DataDrivenScreenMessage.EDIT)) {
++            if (screen.nativeFrontend()) {
++                handleEdit(user, storage, screen, payload);
++            }
++            return true;
++        }
++        final var elements = screen.presented().controls();
 +        for (int index = 0; index < elements.size(); index++) {
 +            final String key = "e" + index;
 +            if (!payload.contains(key)) {
@@ -694,6 +1111,94 @@ index 0000000000000000000000000000000000000000..dfe6e5397b9324e570a318b4b51272db
 +        return true;
 +    }
 +
++    /**
++     * Applies one frontend edit. Like the native OreUI setters, a change is stored locally and reported at once with its
++     * path update count, and a press adds 1.0 to the action's number. Only bindings of the shown form are accepted.
++     */
++    private static void handleEdit(final UserConnection user, final DataDrivenUiStorage storage, final DataDrivenUiStorage.Screen screen,
++                                   final CompoundTag payload) {
++        if (!(payload.get(DataDrivenScreenMessage.EDIT) instanceof NumberTag edit) || !screen.acknowledge(edit.asLong())) {
++            return;
++        }
++        final DataDrivenScreenUi.Form form = screen.presented();
++        final DataDrivenScreenUi.Binding binding = new DataDrivenScreenUi.Binding(payload.getString("store", ""),
++                payload.getString("property", ""), payload.getString("path", ""));
++        switch (payload.getString(DataDrivenScreenMessage.OPERATION, "")) {
++            case DataDrivenScreenMessage.SET -> {
++                final Object value = value(payload.get("value"));
++                if (value == null || !accepts(form.controls(), binding, value)) {
++                    return;
++                }
++                set(user, binding, value);
++            }
++            case DataDrivenScreenMessage.PRESS -> {
++                final Boolean closes = action(form, binding);
++                if (closes == null) {
++                    return;
++                }
++                final Object current = storage.get(binding.dataStore(), binding.property(), binding.path());
++                set(user, binding, (current instanceof Number number ? number.doubleValue() : 0D) + 1D);
++                if (closes) {
++                    close(user, DataDrivenScreenClosedReason.ClientCanceled);
++                    return;
++                }
++            }
++            case DataDrivenScreenMessage.CLOSE -> {
++                close(user, DataDrivenScreenClosedReason.ClientCanceled);
++                return;
++            }
++            default -> {
++                return;
++            }
++        }
++        present(user, false);
++    }
++
++    private static Object value(final Tag tag) {
++        return switch (tag) {
++            case StringTag string -> string.getValue();
++            case ByteTag bool -> bool.asByte() != 0;
++            case NumberTag number when Double.isFinite(number.asDouble()) -> number.asDouble();
++            case null, default -> null;
++        };
++    }
++
++    /** OreUI text fields hold at most 5000 characters. */
++    private static boolean accepts(final List<DataDrivenScreenUi.Element> controls, final DataDrivenScreenUi.Binding binding,
++                                   final Object value) {
++        for (final DataDrivenScreenUi.Element element : controls) {
++            final boolean match = switch (element) {
++                case DataDrivenScreenUi.Toggle toggle -> !toggle.disabled() && binding.equals(toggle.binding()) && value instanceof Boolean;
++                case DataDrivenScreenUi.Slider slider -> !slider.disabled() && binding.equals(slider.binding()) && value instanceof Double;
++                case DataDrivenScreenUi.Dropdown dropdown -> !dropdown.disabled() && binding.equals(dropdown.binding())
++                        && value instanceof Double;
++                case DataDrivenScreenUi.TextField field -> !field.disabled() && binding.equals(field.binding())
++                        && value instanceof String text && text.length() <= 5000;
++                default -> false;
++            };
++            if (match) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /** Returns whether a pressed binding closes the screen, or null when the shown form has no such action. */
++    private static Boolean action(final DataDrivenScreenUi.Form form, final DataDrivenScreenUi.Binding binding) {
++        if (binding.equals(form.close())) {
++            return true;
++        }
++        for (final DataDrivenScreenUi.Element element : form.controls()) {
++            if (element instanceof DataDrivenScreenUi.Button button && !button.disabled() && binding.equals(button.action())) {
++                return button.closes();
++            }
++            if (element instanceof DataDrivenScreenUi.Image image && image.clickable() && binding.equals(image.action())) {
++                return false;
++            }
++        }
++        return null;
++    }
++
 +    private static int parseIndex(final String value) {
 +        try {
 +            return Integer.parseInt(value);
@@ -717,7 +1222,11 @@ index 0000000000000000000000000000000000000000..dfe6e5397b9324e570a318b4b51272db
 +        if (screen == null) {
 +            return;
 +        }
-+        PacketWrapper.create(ClientboundPackets26_3.CLEAR_DIALOG, user).send(BedrockProtocol.class);
++        if (screen.nativeFrontend()) {
++            sendNative(user, new DataDrivenScreenMessage(screen.sequence(), screen.acknowledged(), null));
++        } else {
++            PacketWrapper.create(ClientboundPackets26_3.CLEAR_DIALOG, user).send(BedrockProtocol.class);
++        }
 +        sendClosed(user, screen.formId(), reason);
 +    }
 +
@@ -748,10 +1257,23 @@ index 0000000000000000000000000000000000000000..dfe6e5397b9324e570a318b4b51272db
 +            return;
 +        }
 +        screen.present(form);
++        final ChannelStorage channels = user.get(ChannelStorage.class);
++        if (channels != null && channels.hasChannel(DataDrivenScreenMessage.CHANNEL)) {
++            screen.nativeFrontend(true);
++            sendNative(user, new DataDrivenScreenMessage(screen.sequence(), screen.acknowledged(), form));
++            return;
++        }
 +        final Dialog dialog = dialog(user, screen.responseIdentifier(), form, resources.getTexts().get("gui.close"));
 +        final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_3.SHOW_DIALOG, user);
 +        packet.write(Types.TRUSTED_COMPOUND_TAG_HOLDER, Holder.of((CompoundTag) DialogSerializer.V1_21_6.getDirectCodec()
 +                .serialize(NbtConverter_v1_21_5.INSTANCE, dialog).get()));
++        packet.send(BedrockProtocol.class);
++    }
++
++    private static void sendNative(final UserConnection user, final DataDrivenScreenMessage message) {
++        final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, user);
++        packet.write(Types.STRING, DataDrivenScreenMessage.CHANNEL);
++        packet.write(DataDrivenScreenMessage.TYPE, message);
 +        packet.send(BedrockProtocol.class);
 +    }
 +
@@ -764,7 +1286,7 @@ index 0000000000000000000000000000000000000000..dfe6e5397b9324e570a318b4b51272db
 +                AfterAction.WAIT_FOR_RESPONSE, new ArrayList<>(), new ArrayList<>(), new ArrayList<>(),
 +                new ActionButton(TextUtil.stringToTextComponent(closeLabel), InventoryPackets.DIALOG_BUTTON_WIDTH,
 +                        new CustomAllAction(response, exit)), 1);
-+        final var elements = form.elements();
++        final var elements = form.controls();
 +        for (int index = 0; index < elements.size(); index++) {
 +            final String key = "e" + index;
 +            switch (elements.get(index)) {
@@ -893,10 +1415,10 @@ index e434dca1e0375788da5e59a7418e203e63fa8f09..34a7dd4e12ddab4f9c49b1db4079ee6e
              // One message keeps that spacing, and Java breaks its lines at each newline.
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ee1f59a4cbc595289ee65d76cc4230e5a91f5fa5
+index 0000000000000000000000000000000000000000..3f5bb0e83246baf942cc8702da8f5943e0833562
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorage.java
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,233 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -969,7 +1491,8 @@ index 0000000000000000000000000000000000000000..ee1f59a4cbc595289ee65d76cc4230e5
 +    }
 +
 +    public Screen open(final String screenId, final long formId, final Long dataInstanceId) {
-+        return this.screen = new Screen(screenId, formId, dataInstanceId, "viabedrock:ddui/" + ++this.sequence);
++        final int sequence = (int) (++this.sequence & Integer.MAX_VALUE);
++        return this.screen = new Screen(screenId, formId, dataInstanceId, sequence, "viabedrock:ddui/" + sequence);
 +    }
 +
 +    public Screen screen() {
@@ -1054,14 +1577,46 @@ index 0000000000000000000000000000000000000000..ee1f59a4cbc595289ee65d76cc4230e5
 +        private final String screenId;
 +        private final long formId;
 +        private final Long dataInstanceId;
++        private final int sequence;
 +        private final String responseIdentifier;
 +        private DataDrivenScreenUi.Form presented;
++        private boolean nativeFrontend;
++        private long acknowledged;
 +
-+        private Screen(final String screenId, final long formId, final Long dataInstanceId, final String responseIdentifier) {
++        private Screen(final String screenId, final long formId, final Long dataInstanceId, final int sequence,
++                       final String responseIdentifier) {
 +            this.screenId = screenId;
 +            this.formId = formId;
 +            this.dataInstanceId = dataInstanceId;
++            this.sequence = sequence;
 +            this.responseIdentifier = responseIdentifier;
++        }
++
++        public int sequence() {
++            return this.sequence;
++        }
++
++        /** True when a frontend draws this screen itself instead of a Java dialog. */
++        public boolean nativeFrontend() {
++            return this.nativeFrontend;
++        }
++
++        public void nativeFrontend(final boolean nativeFrontend) {
++            this.nativeFrontend = nativeFrontend;
++        }
++
++        /** The last frontend edit applied to the data stores. */
++        public long acknowledged() {
++            return this.acknowledged;
++        }
++
++        /** Returns false for an edit that is not newer than the last one. */
++        public boolean acknowledge(final long edit) {
++            if (edit <= this.acknowledged) {
++                return false;
++            }
++            this.acknowledged = edit;
++            return true;
 +        }
 +
 +        public String screenId() {
@@ -1377,10 +1932,10 @@ index 0000000000000000000000000000000000000000..ad9de0cc9ae8dfca8fd14014a39cd32a
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUiTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUiTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2f0e3c87a00c832f908ab867e8d1f7b5d6f8ef2b
+index 0000000000000000000000000000000000000000..8b299e9a4511db10f8f7a8e40769bef9f74551c7
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUiTest.java
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,78 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -1405,6 +1960,7 @@ index 0000000000000000000000000000000000000000..2f0e3c87a00c832f908ab867e8d1f7b5
 +        final DataDrivenUiStorage values = new DataDrivenUiStorage();
 +        values.apply(new DataStoreAction.Change("minecraft", "custom_form_data_7", 1, Map.of(
 +                "title", "Settings",
++                "style_id", "modalForm",
 +                "closeButton", Map.of("visible", false, "onClick", 0D),
 +                "layout", List.of(
 +                        Map.of("visible", true, "slider_visible", true, "label", "Volume", "value", 3D,
@@ -1412,13 +1968,21 @@ index 0000000000000000000000000000000000000000..2f0e3c87a00c832f908ab867e8d1f7b5
 +                        Map.of("visible", false, "button_visible", true, "label", "Hidden"),
 +                        Map.of("visible", true, "button_visible", true, "label", "Apply", "onClick", 0D),
 +                        Map.of("visible", true, "row_visible", true, "layout", List.of(
-+                                Map.of("visible", true, "label", "Left", "onClick", 0D)))))));
++                                Map.of("visible", true, "label", "Left", "onClick", 0D, "image_src", "textures/ui/left",
++                                        "image_pack_id", "pack"))),
++                        Map.of("visible", true, "image_visible", true, "image_src", "textures/ui/banner", "image_pack", "pack",
++                                "image_width", 0.5D, "image_clickable", true, "image_onClick", 0D)))));
 +        final var form = DataDrivenScreenUi.of(List.of())
 +                .resolve("minecraft:custom_form", 7L, values::get, UnaryOperator.identity());
 +
 +        assertEquals("Settings", form.title());
++        assertEquals("modalForm", form.colorMode());
 +        assertEquals(new DataDrivenScreenUi.Binding("minecraft", "custom_form_data_7", "closeButton.onClick"), form.close());
-+        final var controls = form.elements().stream()
++        // The scroll view and the button row keep their children for a native frontend.
++        final var scroll = (DataDrivenScreenUi.Scroll) form.elements().stream()
++                .filter(DataDrivenScreenUi.Scroll.class::isInstance).findFirst().orElseThrow();
++        assertInstanceOf(DataDrivenScreenUi.Row.class, scroll.children().get(2));
++        final var controls = form.controls().stream()
 +                .filter(element -> !(element instanceof DataDrivenScreenUi.Spacing)).toList();
 +        assertEquals(List.of(
 +                new DataDrivenScreenUi.Slider("Volume", "", new DataDrivenScreenUi.Binding("minecraft", "custom_form_data_7",
@@ -1426,7 +1990,9 @@ index 0000000000000000000000000000000000000000..2f0e3c87a00c832f908ab867e8d1f7b5
 +                new DataDrivenScreenUi.Button("Apply", "", new DataDrivenScreenUi.Binding("minecraft", "custom_form_data_7",
 +                        "layout[2].onClick"), false, false),
 +                new DataDrivenScreenUi.Button("Left", "", new DataDrivenScreenUi.Binding("minecraft", "custom_form_data_7",
-+                        "layout[3].layout[0].onClick"), false, false)), controls);
++                        "layout[3].layout[0].onClick"), false, false, "textures/ui/left", "pack", true),
++                new DataDrivenScreenUi.Image("textures/ui/banner", "pack", 0.5, "", new DataDrivenScreenUi.Binding("minecraft",
++                        "custom_form_data_7", "layout[4].image_onClick"), true)), controls);
 +    }
 +
 +    @Test
@@ -1450,10 +2016,10 @@ index 0000000000000000000000000000000000000000..2f0e3c87a00c832f908ab867e8d1f7b5
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..bb7cb40f82743d3ef5b462265e74eee4f8420dd5
+index 0000000000000000000000000000000000000000..1204910ea3fed8c1bb69b14b1b24cebcacdb907d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPacketsTest.java
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,291 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -1478,6 +2044,7 @@ index 0000000000000000000000000000000000000000..bb7cb40f82743d3ef5b462265e74eee4
 +import java.util.LinkedHashMap;
 +import java.util.List;
 +import java.util.Map;
++import net.raphimc.viabedrock.api.model.DataDrivenScreenMessage;
 +import net.raphimc.viabedrock.api.resourcepack.ui.DataDrivenScreenUi;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
@@ -1514,7 +2081,7 @@ index 0000000000000000000000000000000000000000..bb7cb40f82743d3ef5b462265e74eee4
 +    void anActionReportsChangedInputsThenIncrementsItsButtonAndKeepsTheScreenOpen() {
 +        final Fixture fixture = new Fixture();
 +        fixture.show("minecraft:custom_form", 4, 7L);
-+        final var elements = fixture.storage.screen().presented().elements();
++        final var elements = fixture.storage.screen().presented().controls();
 +        final int slider = index(elements, DataDrivenScreenUi.Slider.class);
 +        final int button = index(elements, DataDrivenScreenUi.Button.class);
 +        final CompoundTag payload = new CompoundTag();
@@ -1546,6 +2113,68 @@ index 0000000000000000000000000000000000000000..bb7cb40f82743d3ef5b462265e74eee4
 +        assertEquals(List.of("343:04000000" + name("clientcanceled"), "343:06000000" + name("programmaticcloseall")),
 +                fixture.serverbound);
 +        assertEquals(List.of("SHOW_DIALOG", "CLEAR_DIALOG", "SHOW_DIALOG", "CLEAR_DIALOG"), fixture.clientbound);
++    }
++
++    @Test
++    void nativeFrontendReportsEachEditAtOnceAndKeepsTheScreenOpenUntilClosePress() {
++        final Fixture fixture = new Fixture();
++        fixture.user.get(ChannelStorage.class).addChannels(List.of(DataDrivenScreenMessage.CHANNEL));
++        fixture.show("minecraft:custom_form", 4, 7L);
++        final DataDrivenScreenUi.Binding volume = new DataDrivenScreenUi.Binding("minecraft", "custom_form_data_7", "layout[0].value");
++        fixture.respond(edit(1, DataDrivenScreenMessage.SET, volume, 5D));
++        fixture.respond(edit(2, DataDrivenScreenMessage.SET, volume, 6D));
++        // A repeated edit number and a path the form does not bind are ignored.
++        fixture.respond(edit(2, DataDrivenScreenMessage.SET, volume, 9D));
++        fixture.respond(edit(3, DataDrivenScreenMessage.SET, new DataDrivenScreenUi.Binding("minecraft", "custom_form_data_7",
++                "title"), "Changed"));
++        fixture.respond(edit(4, DataDrivenScreenMessage.PRESS, new DataDrivenScreenUi.Binding("minecraft", "custom_form_data_7",
++                "closeButton.onClick"), null));
++
++        assertEquals(List.of(
++                "332:" + update("layout[0].value", "00" + HexFormat.of().formatHex(doubleLe(5)), 1),
++                "332:" + update("layout[0].value", "00" + HexFormat.of().formatHex(doubleLe(6)), 2),
++                "332:" + update("closeButton.onClick", "00" + HexFormat.of().formatHex(doubleLe(1)), 1),
++                "343:04000000" + name("clientcanceled")), fixture.serverbound);
++        assertNull(fixture.storage.screen());
++        // The frontend receives the screen, each edit's result with its acknowledgement, then the close.
++        assertEquals(List.of(0L, 1L, 2L, 4L), fixture.messages.stream().map(DataDrivenScreenMessage::acknowledged).toList());
++        assertEquals(6D, fixture.messages.get(2).form().controls().stream().filter(DataDrivenScreenUi.Slider.class::isInstance)
++                .map(DataDrivenScreenUi.Slider.class::cast).findFirst().orElseThrow().value());
++        assertNull(fixture.messages.getLast().form());
++        assertTrue(fixture.clientbound.stream().noneMatch(type -> type.endsWith("DIALOG")));
++    }
++
++    @Test
++    void theNativeScreenMessageKeepsRowsScrollViewsAndImages() {
++        final var form = new DataDrivenScreenUi.Form("Title", List.of(new DataDrivenScreenUi.Scroll(List.of(
++                new DataDrivenScreenUi.Text("Body", false, "minecraft:quiet"),
++                new DataDrivenScreenUi.Image("textures/ui/a", "pack", 0.25, "Tip", null, false),
++                new DataDrivenScreenUi.Row(List.of(new DataDrivenScreenUi.Button("Go", "", new DataDrivenScreenUi.Binding("s", "p", "go"),
++                        false, false, "textures/ui/b", "pack", true))),
++                new DataDrivenScreenUi.Slider("Level", "", new DataDrivenScreenUi.Binding("s", "p", "level"), 2, 0, 4, 0.5, false, 1)))),
++                new DataDrivenScreenUi.Binding("s", "p", "close"), "modalForm");
++        final var buffer = Unpooled.buffer();
++        try {
++            DataDrivenScreenMessage.TYPE.write(buffer, new DataDrivenScreenMessage(3, 8, form));
++            assertEquals(new DataDrivenScreenMessage(3, 8, form), DataDrivenScreenMessage.TYPE.read(buffer));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    private static CompoundTag edit(final long number, final String operation, final DataDrivenScreenUi.Binding binding, final Object value) {
++        final CompoundTag payload = new CompoundTag();
++        payload.putLong(DataDrivenScreenMessage.EDIT, number);
++        payload.putString(DataDrivenScreenMessage.OPERATION, operation);
++        payload.putString("store", binding.dataStore());
++        payload.putString("property", binding.property());
++        payload.putString("path", binding.path());
++        if (value instanceof Double decimal) {
++            payload.putDouble("value", decimal);
++        } else if (value instanceof String text) {
++            payload.putString("value", text);
++        }
++        return payload;
 +    }
 +
 +    private static int index(final List<DataDrivenScreenUi.Element> elements, final Class<?> type) {
@@ -1583,6 +2212,7 @@ index 0000000000000000000000000000000000000000..bb7cb40f82743d3ef5b462265e74eee4
 +        private final DataDrivenUiStorage storage = new DataDrivenUiStorage();
 +        private final List<String> serverbound = new ArrayList<>();
 +        private final List<String> clientbound = new ArrayList<>();
++        private final List<DataDrivenScreenMessage> messages = new ArrayList<>();
 +        private final UserConnection user = mock(UserConnection.class);
 +
 +        private Fixture() {
@@ -1659,6 +2289,17 @@ index 0000000000000000000000000000000000000000..bb7cb40f82743d3ef5b462265e74eee4
 +                    }).when(packet).sendToServer(BedrockProtocol.class);
 +                    doAnswer(send -> {
 +                        this.clientbound.add(((ClientboundPackets26_3) type).name());
++                        if (type == ClientboundPackets26_3.CUSTOM_PAYLOAD) {
++                            final var buffer = Unpooled.buffer();
++                            try {
++                                packet.writeToBuffer(buffer);
++                                Types.VAR_INT.readPrimitive(buffer);
++                                assertEquals(DataDrivenScreenMessage.CHANNEL, Types.STRING.read(buffer));
++                                this.messages.add(DataDrivenScreenMessage.TYPE.read(buffer));
++                            } finally {
++                                buffer.release();
++                            }
++                        }
 +                        return null;
 +                    }).when(packet).send(BedrockProtocol.class);
 +                    return packet;

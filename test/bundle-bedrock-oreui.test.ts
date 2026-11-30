@@ -32,6 +32,10 @@ async function fixture() {
   await mkdir(join(hbui, "fonts"), { recursive: true });
   await mkdir(join(hbui, "assets"));
   await writeFile(join(hbui, "assets/animation-ab.gif"), Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64"));
+  await writeFile(join(hbui, "assets/pressable_neutral_default-cd.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAfbLI3wAAAABJRU5ErkJggg==", "base64"));
+  await writeFile(join(hbui, "assets/pressable_neutral_hovered-ef.png"), Buffer.from("not used"));
+  await writeFile(join(hbui, "menus-theme-ab.css"), ".menus{--colorsText:#fff}");
+  await writeFile(join(hbui, "gameplay-theme-cd.css"), ".gameplay{--typographyColor:#353535}");
   await mkdir(join(oreui, "__brarchive"), { recursive: true });
   await mkdir(join(oreui, "texts"));
   const font = Buffer.from([0x4f, 0x54, 0x54, 0x4f, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -45,8 +49,8 @@ async function fixture() {
 
 test("acquires exact OreUI bytes, font variants and language precedence deterministically", async () => {
   const { game, font, output } = await fixture();
-  const plan = await planBedrockOreUi(game, "1.26.60.5", output);
-  expect(plan.bytes).toEqual((await planBedrockOreUi(game, "1.26.60.5", output)).bytes);
+  const plan = await planBedrockOreUi(game, "1.26.60.5", output, ["pressable_neutral_default"]);
+  expect(plan.bytes).toEqual((await planBedrockOreUi(game, "1.26.60.5", output, ["pressable_neutral_default"])).bytes);
   expect(await Bun.file(output).exists()).toBeFalse();
   const entries = zipEntries(plan.bytes), descriptor = JSON.parse(entries.get("oreui.json")!().toString());
   expect(descriptor.fonts).toEqual([
@@ -54,7 +58,9 @@ test("acquires exact OreUI bytes, font variants and language precedence determin
     { family: "Minecraft Seven Pixel Perfect", file: "hbui/fonts/Ten-ab.otf", weight: 700, style: "italic", sdf: "off" },
   ]);
   expect(entries.get("hbui/fonts/Ten-ab.otf")!()).toEqual(font);
-  expect(descriptor.images).toEqual(["hbui/assets/animation-ab.gif"]);
+  // Only the named theme image joins the animations, and the theme sheets keep the page's load order.
+  expect(descriptor.images).toEqual(["hbui/assets/animation-ab.gif", "hbui/assets/pressable_neutral_default-cd.png"]);
+  expect(descriptor.themes).toEqual(["hbui/menus-theme-ab.css", "hbui/gameplay-theme-cd.css"]);
   expect(entries.get("hbui/assets/animation-ab.gif")!()).toEqual(await readFile(join(game, "data/gui/dist/hbui/assets/animation-ab.gif")));
   expect(entries.get("texts/en_US.lang")!().toString()).toBe("gameplay.DeathScreen.title=Loose title\n");
   expect(entries.get("texts/ja_JP.lang")!().toString()).toBe("gameplay.DeathScreen.title=死亡しました\n");
@@ -68,21 +74,21 @@ test("uses the original archive and refuses a missing face, ambiguous stylesheet
   const { game, hbui, oreui, font, output } = await fixture();
   await unlink(join(oreui, "texts/en_US.lang"));
   await writeFile(join(oreui, "__brarchive/texts.brarchive.bol-orig"), archive("en_US.lang", "Original text"));
-  const plan = await planBedrockOreUi(game, "1.26.60.5", output);
+  const plan = await planBedrockOreUi(game, "1.26.60.5", output, []);
   expect(zipEntries(plan.bytes).get("texts/en_US.lang")!().toString()).toBe("Original text");
   await unlink(join(hbui, "fonts/Ten-ab.otf"));
-  await expect(planBedrockOreUi(game, "1.26.60.5", output)).rejects.toThrow("font registration");
+  await expect(planBedrockOreUi(game, "1.26.60.5", output, [])).rejects.toThrow("font registration");
   await writeFile(join(game, "external.otf"), font);
   await symlink(join(game, "external.otf"), join(hbui, "fonts/Ten-ab.otf"));
-  await expect(planBedrockOreUi(game, "1.26.60.5", output)).rejects.toThrow("source file");
+  await expect(planBedrockOreUi(game, "1.26.60.5", output, [])).rejects.toThrow("source file");
   await unlink(join(hbui, "fonts/Ten-ab.otf")); await writeFile(join(hbui, "fonts/Ten-ab.otf"), font);
   await writeFile(join(hbui, "gameplay-cd.css"), "duplicate");
-  await expect(planBedrockOreUi(game, "1.26.60.5", output)).rejects.toThrow("one active");
+  await expect(planBedrockOreUi(game, "1.26.60.5", output, [])).rejects.toThrow("one active");
 });
 
 test("rejects incomplete or mismatched resources even with a valid outer checksum", async () => {
   const { game, output } = await fixture();
-  const plan = await planBedrockOreUi(game, "1.26.60.5", output);
+  const plan = await planBedrockOreUi(game, "1.26.60.5", output, []);
   const original = new Map([...zipEntries(plan.bytes)].map(([name, read]) => [name, read()]));
   for (const missing of ["hbui/fonts/Ten-ab.otf", "hbui/gameplay-ab.css", "texts/en_US.lang", "NOTICE.txt", "hbui/assets/animation-ab.gif"]) {
     const entries = new Map(original); entries.delete(missing);
@@ -101,7 +107,7 @@ test("rejects incomplete or mismatched resources even with a valid outer checksu
 
 test("verifies the exact OreUI bundle in the addon distributable", async () => {
   const { game, output } = await fixture();
-  const plan = await planBedrockOreUi(game, "1.26.60.5", output); await applyBedrockUi(plan);
+  const plan = await planBedrockOreUi(game, "1.26.60.5", output, []); await applyBedrockUi(plan);
   const artifact = join(game, "addon.jar"), manifest = await readFile(`${output}.manifest.json`);
   await writeFile(artifact, assetZip(new Map<string, Uint8Array>([[builtinOreUiResource, plan.bytes], [`${builtinOreUiResource}.manifest.json`, manifest]])));
   await verifyEmbeddedBuiltinOreUi(artifact, output, "1.26.60.5");
@@ -115,7 +121,7 @@ test("verifies the exact OreUI bundle in the addon distributable", async () => {
 
 test("rejects unregistered images and invalid GIF dimensions inside a checksummed bundle", async () => {
   const { game, output } = await fixture();
-  const plan = await planBedrockOreUi(game, "1.26.60.5", output);
+  const plan = await planBedrockOreUi(game, "1.26.60.5", output, []);
   const entries = new Map([...zipEntries(plan.bytes)].map(([name, read]) => [name, read()]));
   const descriptor = JSON.parse(entries.get("oreui.json")!.toString());
   descriptor.images = []; entries.set("oreui.json", Buffer.from(JSON.stringify(descriptor)));

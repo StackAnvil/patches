@@ -22,6 +22,7 @@ export interface OreUiDescriptor {
   fonts: OreUiFont[];
   languages: string[];
   images?: string[];
+  themes?: string[];
 }
 
 const isOreUiDescriptor = Schema.is(
@@ -40,6 +41,7 @@ const isOreUiDescriptor = Schema.is(
     ),
     languages: Schema.Array(Schema.String),
     images: Schema.optionalKey(Schema.Array(Schema.String)),
+    themes: Schema.optionalKey(Schema.Array(Schema.String)),
   }),
 );
 
@@ -72,6 +74,27 @@ export function oreUiFonts(css: string): OreUiFont[] {
   return fonts;
 }
 
+/** Animation GIFs and theme PNGs, at most 2048 pixels on each side. */
+function validOreUiImage(path: string, image: Buffer): boolean {
+  let height: number, width: number;
+  if (path.endsWith(".png")) {
+    if (
+      image.length < 24 ||
+      !image.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) ||
+      image.subarray(12, 16).toString("ascii") !== "IHDR"
+    )
+      return false;
+    width = image.readUInt32BE(16);
+    height = image.readUInt32BE(20);
+  } else {
+    if (image.length < 13 || !["GIF87a", "GIF89a"].includes(image.subarray(0, 6).toString("ascii")))
+      return false;
+    width = image.readUInt16LE(6);
+    height = image.readUInt16LE(8);
+  }
+  return width > 0 && height > 0 && width <= 2048 && height <= 2048;
+}
+
 /** Keep OreUI faces separate from the classic JSON UI font registrations and display transform. */
 export function verifyBuiltinOreUiContents(bytes: Buffer, version: string): void {
   const entries = zipEntries(bytes);
@@ -81,7 +104,7 @@ export function verifyBuiltinOreUiContents(bytes: Buffer, version: string): void
     if (
       /[\\:\0]/u.test(path) ||
       path.split("/").includes("..") ||
-      !/^(?:oreui\.json|NOTICE\.txt|hbui\/gameplay-[0-9a-f]+\.css|hbui\/fonts\/[^/]+\.(?:otf|ttf)|hbui\/assets\/animation-[0-9a-f]+\.gif|texts\/[a-z]{2}_[A-Z]{2}\.lang)$/u.test(
+      !/^(?:oreui\.json|NOTICE\.txt|hbui\/gameplay-[0-9a-f]+\.css|hbui\/(?:menus|gameplay)-theme-[0-9a-f]+\.css|hbui\/fonts\/[^/]+\.(?:otf|ttf)|hbui\/assets\/animation-[0-9a-f]+\.gif|hbui\/assets\/[A-Za-z0-9_.@-]+-[0-9a-f]+\.png|texts\/[a-z]{2}_[A-Z]{2}\.lang)$/u.test(
         path,
       )
     )
@@ -99,16 +122,7 @@ export function verifyBuiltinOreUiContents(bytes: Buffer, version: string): void
   const images = [...entries.keys()].filter((path) => path.startsWith("hbui/assets/")).toSorted();
   for (const path of images) {
     const image = entries.get(path)?.();
-    if (
-      !image ||
-      image.length < 13 ||
-      !["GIF87a", "GIF89a"].includes(image.subarray(0, 6).toString("ascii")) ||
-      image.readUInt16LE(6) === 0 ||
-      image.readUInt16LE(8) === 0 ||
-      image.readUInt16LE(6) > 2048 ||
-      image.readUInt16LE(8) > 2048
-    )
-      throw new Error("Invalid bundled OreUI image");
+    if (!image || !validOreUiImage(path, image)) throw new Error("Invalid bundled OreUI image");
   }
   const parsed: unknown = JSON.parse(entries.get("oreui.json")?.().toString("utf8") ?? "null");
   const descriptor = isOreUiDescriptor(parsed) ? parsed : undefined;
@@ -130,6 +144,13 @@ export function verifyBuiltinOreUiContents(bytes: Buffer, version: string): void
     throw new Error("Bundled OreUI font registrations do not match the stylesheet");
   if (JSON.stringify(descriptor.images ?? []) !== JSON.stringify(images))
     throw new Error("Bundled OreUI images do not match the descriptor");
+  const themes = [...entries.keys()]
+    .filter((path) => /^hbui\/(?:menus|gameplay)-theme-/u.test(path))
+    .toSorted(
+      (a, b) => Number(a.includes("/gameplay-theme")) - Number(b.includes("/gameplay-theme")),
+    );
+  if (JSON.stringify(descriptor.themes ?? []) !== JSON.stringify(themes))
+    throw new Error("Bundled OreUI themes do not match the descriptor");
   for (const font of descriptor.fonts) {
     if (
       typeof font.family !== "string" ||

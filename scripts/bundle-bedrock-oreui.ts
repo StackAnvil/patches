@@ -16,8 +16,29 @@ import {
 import { parseJson, required, errorCode } from "../src/guards.ts";
 import { print } from "../src/output.ts";
 
+/**
+ * Theme images that the data-driven form port draws. The shipped JavaScript names them; the bundle keeps the original
+ * hashed files. Each name must match exactly one PNG.
+ */
+const oreUiFormImages = [
+  "baseTextField_disabled",
+  "baseTextField_neutral80",
+  "checkWhite",
+  "chevron-down@0.5x.icon",
+  "container_dark",
+  "container_default",
+  "neutral-elevated-control-panel",
+  "offImage",
+  "onImage",
+] as const;
+
 /** Acquire original Gameface resources; do not execute or translate the shipped JavaScript. */
-export async function planBedrockOreUi(game: string, version: string, output: string) {
+export async function planBedrockOreUi(
+  game: string,
+  version: string,
+  output: string,
+  formImages: readonly string[] = oreUiFormImages,
+) {
   if (!/^\d+\.\d+\.\d+\.\d+$/u.test(version))
     throw new Error("Expected a four-part Bedrock version");
   const protocol = version.split(".").slice(0, 3).join(".");
@@ -63,10 +84,30 @@ export async function planBedrockOreUi(game: string, version: string, output: st
     if (/\.(otf|ttf)$/u.test(name))
       add(`hbui/fonts/${name}`, await read(join(fontDirectory, name)));
   }
+  const themes: string[] = [];
+  for (const kind of ["menus", "gameplay"]) {
+    const matches = (await readdir(hbui)).filter((name) =>
+      new RegExp(`^${kind}-theme-[0-9a-f]+\\.css$`, "u").test(name),
+    );
+    const [theme] = matches;
+    if (theme === undefined || matches.length !== 1)
+      throw new Error(`Expected one active OreUI ${kind} theme stylesheet`);
+    add(`hbui/${theme}`, await read(join(hbui, theme)));
+    themes.push(`hbui/${theme}`);
+  }
   const imageDirectory = join(hbui, "assets");
-  const images = (await readdir(imageDirectory))
-    .filter((name) => /^animation-[0-9a-f]+\.gif$/u.test(name))
-    .toSorted();
+  const available = await readdir(imageDirectory);
+  const images = available.filter((name) => /^animation-[0-9a-f]+\.gif$/u.test(name));
+  for (const image of formImages) {
+    const matches = available.filter(
+      (name) => name.startsWith(`${image}-`) && /^-[0-9a-f]+\.png$/u.test(name.slice(image.length)),
+    );
+    const [match] = matches;
+    if (match === undefined || matches.length !== 1)
+      throw new Error(`Expected one OreUI theme image named ${image}`);
+    images.push(match);
+  }
+  images.sort();
   for (const name of images) add(`hbui/assets/${name}`, await read(join(imageDirectory, name)));
   const textRoot = join(game, "data", "resource_packs", "oreui");
   const archive = join(textRoot, "__brarchive", "texts.brarchive");
@@ -94,6 +135,7 @@ export async function planBedrockOreUi(game: string, version: string, output: st
     stylesheet,
     fonts,
     images: images.map((name) => `hbui/assets/${name}`),
+    themes,
     languages: [...files.keys()]
       .filter((name) => name.startsWith("texts/"))
       .map((name) => name.slice(6, -5))
