@@ -1075,10 +1075,10 @@ index 0000000000000000000000000000000000000000..d2848cccae8b14ca255782ba5d44b86e
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ResourcePackHttpServer.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ResourcePackHttpServer.java
-index c769f6781bbe5bbaaba65cd766d95ebc3d38c590..7d7e895fccf35af0496df629733f1b01ab4249af 100644
+index c769f6781bbe5bbaaba65cd766d95ebc3d38c590..6b57ac925d2f125255a48f811510a6c3a2eb4110 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ResourcePackHttpServer.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ResourcePackHttpServer.java
-@@ -23,111 +23,114 @@ import io.netty.channel.*;
+@@ -23,111 +23,121 @@ import io.netty.channel.*;
  import io.netty.channel.nio.NioEventLoopGroup;
  import io.netty.channel.socket.nio.NioServerSocketChannel;
  import io.netty.handler.codec.http.*;
@@ -1088,6 +1088,7 @@ index c769f6781bbe5bbaaba65cd766d95ebc3d38c590..7d7e895fccf35af0496df629733f1b01
  import net.raphimc.viabedrock.ViaBedrock;
 -import net.raphimc.viabedrock.api.resourcepack.content.Content;
 -import net.raphimc.viabedrock.protocol.rewriter.ResourcePackRewriter;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
 +import net.raphimc.viabedrock.api.resourcepack.ResourcePackExecutor;
  import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
  
@@ -1108,6 +1109,7 @@ index c769f6781bbe5bbaaba65cd766d95ebc3d38c590..7d7e895fccf35af0496df629733f1b01
      private final ChannelFuture channelFuture;
 -    private final Map<UUID, UserConnection> connections = new HashMap<>();
 +    private final ConcurrentHashMap<UUID, ConvertedResourcePackCache.Pack> connections = new ConcurrentHashMap<>();
++    private final ResourcePackExecutor downloads = new ResourcePackExecutor(2, 32, "ViaBedrock Resource Pack Download Preparation");
 +    private final ResourcePackExecutor preparations = new ResourcePackExecutor(2, 32, "ViaBedrock Resource Pack Preparation");
 +    private final ConvertedResourcePackCache convertedPacks = new ConvertedResourcePackCache(ViaBedrock.getPlatform().getServerPacksFolder().toPath().resolve("converted"), ViaBedrock.getConfig().getPackCacheMode());
  
@@ -1256,6 +1258,10 @@ index c769f6781bbe5bbaaba65cd766d95ebc3d38c590..7d7e895fccf35af0496df629733f1b01
 +        return this.convertedPacks.prepare(storage);
 +    }
 +
++    public CompletableFuture<ResourcePack> prepareDownload(final Supplier<ResourcePack> work) {
++        return this.downloads.submit(work);
++    }
++
 +    public <T> CompletableFuture<T> prepareResources(final Supplier<T> work) {
 +        return this.preparations.submit(work);
 +    }
@@ -1265,6 +1271,7 @@ index c769f6781bbe5bbaaba65cd766d95ebc3d38c590..7d7e895fccf35af0496df629733f1b01
 +    }
 +
      public void stop() {
++        this.downloads.stop();
 +        this.preparations.stop();
 +        this.convertedPacks.stop();
          if (this.channelFuture != null) {
@@ -1404,7 +1411,7 @@ index 0000000000000000000000000000000000000000..a6f6e14a23bb00692b96ae248ed4d78f
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
-index 35b7902bc0b9340575049110dd8900c7d1b707ae..c0ef855a881771a579179b680123b9f031785854 100644
+index 35b7902bc0b9340575049110dd8900c7d1b707ae..ae79056670b037084ae631ba4a259b5e1495e852 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
 @@ -19,13 +19,13 @@ package net.raphimc.viabedrock.protocol.packet;
@@ -1431,7 +1438,7 @@ index 35b7902bc0b9340575049110dd8900c7d1b707ae..c0ef855a881771a579179b680123b9f0
  import net.raphimc.viabedrock.protocol.storage.ResourcePackDownloadTracker;
  import net.raphimc.viabedrock.protocol.storage.ResourcePackLoadStateTracker;
  import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
-@@ -47,116 +48,126 @@ import java.util.ArrayList;
+@@ -47,120 +48,136 @@ import java.util.ArrayList;
  import java.util.List;
  import java.util.UUID;
  import java.util.logging.Level;
@@ -1549,7 +1556,8 @@ index 35b7902bc0b9340575049110dd8900c7d1b707ae..c0ef855a881771a579179b680123b9f0
 +                    });
 +                }).exceptionally(e -> {
 +                    user.getChannel().eventLoop().execute(() -> {
-+                        if (user.getChannel().isActive() && user.get(ResourcePackLoadStateTracker.class) == loadStateTracker) {
++                        if (user.getChannel().isActive() && user.get(ResourcePackLoadStateTracker.class) == loadStateTracker
++                                && !loadStateTracker.hasReceivedStack()) {
 +                            BedrockProtocol.kickForIllegalState(user, "One of the server resource packs failed to load. Try again later.", e);
 +                        }
 +                    });
@@ -1634,8 +1642,9 @@ index 35b7902bc0b9340575049110dd8900c7d1b707ae..c0ef855a881771a579179b680123b9f0
 +                ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received duplicate RESOURCE_PACK_STACK");
 +                return;
 +            }
-+            loadStateTracker.markStackReceived();
-+            if (shouldTranslate(user)) {
++            loadStateTracker.markStackReceived(keys.length != 0);
++            // STACK is authoritative. Optional INFO packs cannot hold up an empty selection.
++            if (keys.length != 0 && shouldTranslate(user)) {
 +                loadStateTracker.loadedFuture().whenCompleteAsync((ignored, error) -> {
 +                    if (!user.getChannel().isActive() || user.get(ResourcePackLoadStateTracker.class) != loadStateTracker) {
 +                        return;
@@ -1655,7 +1664,26 @@ index 35b7902bc0b9340575049110dd8900c7d1b707ae..c0ef855a881771a579179b680123b9f0
              }
          });
          protocol.registerClientbound(ClientboundBedrockPackets.RESOURCE_PACK_DATA_INFO, null, wrapper -> {
-@@ -186,26 +197,31 @@ public final class ResourcePackPackets {
+             wrapper.cancel();
++            final ResourcePackLoadStateTracker loadStateTracker = wrapper.user().get(ResourcePackLoadStateTracker.class);
++            if (loadStateTracker == null || loadStateTracker.hasEmptyStack()) {
++                return;
++            }
+             final String key = wrapper.read(BedrockTypes.STRING); // resource name
+             final long chunkSize = wrapper.read(BedrockTypes.UNSIGNED_INT_LE); // chunk size
+             wrapper.read(BedrockTypes.UNSIGNED_INT_LE); // number of chunks (Ignored by the Bedrock client)
+@@ -179,6 +196,10 @@ public final class ResourcePackPackets {
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.RESOURCE_PACK_CHUNK_DATA, null, wrapper -> {
+             wrapper.cancel();
++            final ResourcePackLoadStateTracker loadStateTracker = wrapper.user().get(ResourcePackLoadStateTracker.class);
++            if (loadStateTracker == null || loadStateTracker.hasEmptyStack()) {
++                return;
++            }
+             final String key = wrapper.read(BedrockTypes.STRING); // resource name
+             final long chunk = wrapper.read(BedrockTypes.UNSIGNED_INT_LE); // chunk id
+             wrapper.read(BedrockTypes.UNSIGNED_LONG_LE); // byte offset
+@@ -186,26 +207,31 @@ public final class ResourcePackPackets {
  
              final ResourcePackDownloadTracker downloadTracker = wrapper.user().get(ResourcePackDownloadTracker.class);
              final ResourcePackDownloadTracker.Download download = downloadTracker.get(key);
@@ -1698,7 +1726,7 @@ index 35b7902bc0b9340575049110dd8900c7d1b707ae..c0ef855a881771a579179b680123b9f0
              switch (action) {
                  case SUCCESSFULLY_LOADED -> {
                      final ResourcePackStorage resourcePackStorage = wrapper.user().get(ResourcePackStorage.class);
-@@ -214,37 +230,131 @@ public final class ResourcePackPackets {
+@@ -214,37 +240,134 @@ public final class ResourcePackPackets {
                      }
                      ResourcePackClientResponse.write(wrapper, ResourcePackResponse.ResourcePackStackFinished);
                  }
@@ -1734,7 +1762,7 @@ index 35b7902bc0b9340575049110dd8900c7d1b707ae..c0ef855a881771a579179b680123b9f0
 +                                       final String key, final ResourcePackDownloadTracker.Download download) {
 +        final ResourcePackLoadStateTracker loadStateTracker = user.get(ResourcePackLoadStateTracker.class);
 +        final Function<Supplier<ResourcePack>, CompletableFuture<ResourcePack>> preparation = ViaBedrock.getResourcePackServer() != null
-+                ? ViaBedrock.getResourcePackServer()::prepareResources : loadStateTracker != null ? loadStateTracker::prepareStack : null;
++                ? ViaBedrock.getResourcePackServer()::prepareDownload : loadStateTracker != null ? loadStateTracker::prepareDownload : null;
 +        if (preparation == null) {
 +            throw new IllegalStateException("Received resource pack data without a load tracker");
 +        }
@@ -1750,6 +1778,9 @@ index 35b7902bc0b9340575049110dd8900c7d1b707ae..c0ef855a881771a579179b680123b9f0
 +
 +    private static void failDownload(final UserConnection user, final ResourcePackLoadStateTracker loadStateTracker, final Throwable error) {
 +        if (loadStateTracker != null) {
++            if (loadStateTracker.hasEmptyStack()) {
++                return;
++            }
 +            loadStateTracker.failLoading(error);
 +        }
 +        BedrockProtocol.kickForIllegalState(user, "One of the server resource packs failed to load. Try again later.", error);
@@ -2272,7 +2303,7 @@ index 199d10fd283cc7edebe7dd58ccb9b33f3a2be1d0..62030195fdb659bd6dc25b2306c7714d
  
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
-index fc9bec7368c05f82373db61d2c5a3017b2b18183..5bc485dc8109c2547027b5db39d00d0982c4aa24 100644
+index fc9bec7368c05f82373db61d2c5a3017b2b18183..e14a4e5f56cb57fd11a65983d52a6404defc1d21 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
 @@ -23,6 +23,7 @@ import com.viaversion.viaversion.api.connection.UserConnection;
@@ -2304,17 +2335,18 @@ index fc9bec7368c05f82373db61d2c5a3017b2b18183..5bc485dc8109c2547027b5db39d00d09
      private final AtomicInteger remainingResourcePackCount = new AtomicInteger();
      private final ExecutorService executor = new ForkJoinPool(Runtime.getRuntime().availableProcessors(), pool -> {
          final ForkJoinWorkerThread thread = ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(pool);
-@@ -47,7 +53,8 @@ public class ResourcePackLoadStateTracker extends StoredObject {
+@@ -47,7 +53,9 @@ public class ResourcePackLoadStateTracker extends StoredObject {
          return thread;
      }, null, true);
      private final CompletableFuture<Void> loadFuture = new CompletableFuture<>();
 -    private boolean javaClientAccepted;
-+    private volatile boolean stackReceived;
++    private volatile StackState stackState = StackState.PENDING;
++    private ResourcePackExecutor downloadPreparationExecutor;
 +    private ResourcePackExecutor preparationExecutor;
  
      public ResourcePackLoadStateTracker(final UserConnection user, final ResourcePackLoadStateTracker.Info[] infos) {
          super(user);
-@@ -62,14 +69,30 @@ public class ResourcePackLoadStateTracker extends StoredObject {
+@@ -62,14 +70,30 @@ public class ResourcePackLoadStateTracker extends StoredObject {
      }
  
      public void addRemoteResourcePack(final ResourcePack resourcePack) {
@@ -2350,7 +2382,7 @@ index fc9bec7368c05f82373db61d2c5a3017b2b18183..5bc485dc8109c2547027b5db39d00d09
      public void addLocalResourcePack(final ResourcePack resourcePack) {
          this.resourcePacks.put(resourcePack.key(), resourcePack);
          if (this.remainingResourcePackCount.decrementAndGet() == 0) {
-@@ -83,15 +106,19 @@ public class ResourcePackLoadStateTracker extends StoredObject {
+@@ -83,15 +107,19 @@ public class ResourcePackLoadStateTracker extends StoredObject {
      }
  
      public CompletableFuture<Void> loadRequestedResourcePacks() {
@@ -2372,7 +2404,17 @@ index fc9bec7368c05f82373db61d2c5a3017b2b18183..5bc485dc8109c2547027b5db39d00d09
                      } catch (final Throwable e) {
                          if (!(e.getCause() instanceof InterruptedException)) {
                              ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to load resource pack: " + info.key(), e);
-@@ -145,32 +172,67 @@ public class ResourcePackLoadStateTracker extends StoredObject {
+@@ -128,6 +156,9 @@ public class ResourcePackLoadStateTracker extends StoredObject {
+                 throw new RuntimeException(e);
+             }
+         }, this.executor).thenRun(() -> {
++            if (this.hasEmptyStack()) {
++                return;
++            }
+             if (!downloadList.isEmpty()) {
+                 ViaBedrock.getPlatform().getLogger().log(Level.INFO, "Downloading " + downloadList.size() + " resource packs over the game protocol");
+                 final PacketWrapper resourcePackClientResponse = PacketWrapper.create(ServerboundBedrockPackets.RESOURCE_PACK_CLIENT_RESPONSE, this.user());
+@@ -145,32 +176,88 @@ public class ResourcePackLoadStateTracker extends StoredObject {
  
      public void loadUnrequestedResourcePacks(final ResourcePack.Key[] keys) {
          for (ResourcePack.Key key : keys) {
@@ -2399,35 +2441,56 @@ index fc9bec7368c05f82373db61d2c5a3017b2b18183..5bc485dc8109c2547027b5db39d00d09
 -        this.executor.shutdownNow();
 +    public void failLoading(final Throwable error) {
 +        this.loadFuture.completeExceptionally(error);
++    }
++
++    public CompletableFuture<Void> loadedFuture() {
++        return this.loadFuture;
++    }
++
++    public void markStackReceived(final boolean hasSelectedPacks) {
++        this.stackState = hasSelectedPacks ? StackState.SELECTED : StackState.EMPTY;
++        if (!hasSelectedPacks) {
++            this.loadFuture.complete(null);
++        }
++    }
++
++    public boolean hasReceivedStack() {
++        return this.stackState != StackState.PENDING;
      }
  
 -    public boolean hasJavaClientAccepted() {
 -        return this.javaClientAccepted;
-+    public CompletableFuture<Void> loadedFuture() {
-+        return this.loadFuture;
-     }
- 
--    public void setJavaClientAccepted() {
--        this.javaClientAccepted = true;
-+    public void markStackReceived() {
-+        this.stackReceived = true;
++    public boolean hasEmptyStack() {
++        return this.stackState == StackState.EMPTY;
 +    }
 +
-+    public boolean hasReceivedStack() {
-+        return this.stackReceived;
++    private enum StackState {
++        PENDING, SELECTED, EMPTY
 +    }
 +
 +    /** Used when resource-pack translation has no HTTP server to own preparation workers. */
++    public CompletableFuture<ResourcePack> prepareDownload(final Supplier<ResourcePack> work) {
++        if (this.downloadPreparationExecutor == null) {
++            this.downloadPreparationExecutor = new ResourcePackExecutor(1, 1, "ViaBedrock Resource Pack Download Preparation");
++        }
++        return this.downloadPreparationExecutor.submit(work);
++    }
++
 +    public <T> CompletableFuture<T> prepareStack(final Supplier<T> work) {
 +        if (this.preparationExecutor == null) {
 +            this.preparationExecutor = new ResourcePackExecutor(1, 1, "ViaBedrock Resource Pack Preparation");
 +        }
 +        return this.preparationExecutor.submit(work);
-+    }
-+
+     }
+ 
+-    public void setJavaClientAccepted() {
+-        this.javaClientAccepted = true;
 +    @Override
 +    public void onRemove() {
 +        this.executor.shutdownNow();
++        if (this.downloadPreparationExecutor != null) {
++            this.downloadPreparationExecutor.stop();
++        }
 +        if (this.preparationExecutor != null) {
 +            this.preparationExecutor.stop();
 +        }
@@ -3401,6 +3464,140 @@ index 0000000000000000000000000000000000000000..7a1f20fe1aed5c2c649f164348a91f6a
 +        content.putString("manifest.json", "{\"format_version\":3,\"header\":{\"uuid\":\"" + id + "\",\"version\":\"1.0.0\",\"name\":\"test\"}}");
 +        content.put("assets/example", data);
 +        return new ResourcePack(content);
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/EmptyResourcePackStackTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/EmptyResourcePackStackTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..03822e55228890bb4e08bda16afe930b20718aae
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/EmptyResourcePackStackTest.java
+@@ -0,0 +1,128 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
++import io.netty.channel.embedded.EmbeddedChannel;
++import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.api.resourcepack.http.ResourcePackHttpServer;
++import net.raphimc.viabedrock.platform.ViaBedrockConfig;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.model.Experiment;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackLoadStateTracker;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import java.util.UUID;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.any;
++import static org.mockito.Mockito.eq;
++import static org.mockito.Mockito.isNull;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++
++class EmptyResourcePackStackTest {
++
++    @Test
++    void completesAnEmptySelectionWhileAnAdvertisedPackIsStillPending() throws Exception {
++        this.receiveStack(false);
++    }
++
++    @Test
++    void keepsWaitingWhenTheServerSelectsThePendingPack() throws Exception {
++        this.receiveStack(true);
++    }
++
++    @Test
++    void preparesTheStackWhileDownloadPreparationIsBlocked() throws Exception {
++        final var tracker = new ResourcePackLoadStateTracker(mock(UserConnection.class), new ResourcePackLoadStateTracker.Info[0]);
++        final var downloadStarted = new CountDownLatch(1);
++        final var releaseDownload = new CompletableFuture<ResourcePack>();
++        try {
++            final var download = tracker.prepareDownload(() -> {
++                downloadStarted.countDown();
++                return releaseDownload.join();
++            });
++            assertTrue(downloadStarted.await(5, TimeUnit.SECONDS));
++
++            assertEquals("ready", tracker.prepareStack(() -> "ready").get(5, TimeUnit.SECONDS));
++            assertFalse(download.isDone());
++        } finally {
++            releaseDownload.complete(null);
++            tracker.onRemove();
++        }
++    }
++
++    private void receiveStack(final boolean selected) throws Exception {
++        final UUID packId = UUID.randomUUID();
++        final UserConnection user = mock(UserConnection.class);
++        final ProtocolInfo info = mock(ProtocolInfo.class);
++        final ViaBedrockConfig config = mock(ViaBedrockConfig.class);
++        final ResourcePackHttpServer server = mock(ResourcePackHttpServer.class);
++        final BedrockProtocol protocol = mock(BedrockProtocol.class);
++        final EmbeddedChannel channel = new EmbeddedChannel();
++        final var pack = new ResourcePackLoadStateTracker.Info(new ResourcePack.Key(packId, "1.0.0"), new byte[0], "", null);
++        final var tracker = new ResourcePackLoadStateTracker(user, new ResourcePackLoadStateTracker.Info[]{pack});
++        when(user.getChannel()).thenReturn(channel);
++        when(user.getProtocolInfo()).thenReturn(info);
++        when(info.protocolVersion()).thenReturn(ProtocolConstants.JAVA_VERSION);
++        when(config.shouldTranslateResourcePacks()).thenReturn(true);
++        when(user.get(ResourcePackLoadStateTracker.class)).thenReturn(tracker);
++        when(server.prepareStorage(any())).thenReturn(new CompletableFuture<>());
++        final var input = Unpooled.buffer();
++        try (var via = mockStatic(ViaBedrock.class)) {
++            via.when(ViaBedrock::getConfig).thenReturn(config);
++            via.when(ViaBedrock::getResourcePackServer).thenReturn(server);
++            ResourcePackPackets.register(protocol);
++            final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++            verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.RESOURCE_PACK_STACK), isNull(), handler.capture());
++
++            input.writeBoolean(false);
++            BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(input, selected ? 1 : 0);
++            if (selected) {
++                BedrockTypes.STRING.write(input, packId.toString());
++                BedrockTypes.STRING.write(input, "1.0.0");
++                BedrockTypes.STRING.write(input, "");
++            }
++            BedrockTypes.STRING.write(input, "1.26.60");
++            BedrockTypes.EXPERIMENT_ARRAY.write(input, new Experiment[0]);
++            input.writeBoolean(false);
++            input.writeBoolean(false);
++
++            handler.getValue().handle(new PacketWrapperImpl(ClientboundBedrockPackets.RESOURCE_PACK_STACK, input, user));
++            assertFalse(input.isReadable());
++            assertTrue(tracker.hasReceivedStack());
++            assertEquals(!selected, tracker.loadedFuture().isDone());
++            if (selected) {
++                verify(server, never()).prepareStorage(any());
++            } else {
++                verify(server).prepareStorage(any());
++            }
++        } finally {
++            input.release();
++            tracker.onRemove();
++            channel.finishAndReleaseAll();
++        }
 +    }
 +
 +}
