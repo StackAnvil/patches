@@ -91,7 +91,7 @@ These rows already implement the behavior and have focused tests, but no paired 
 
 - World resources: broader pose and audio comparisons, and the native pack-size limit.
 - Held block placement: moving repeats and height retries.
-- Fonts and UI: complete screens, pack-specific faces, OreUI layout fallback, mixed or scaled aliases and broader viewports.
+- Fonts and UI: complete screens, pack-specific faces, OreUI layout fallback and broader viewports (mixed/scaled aliases are in the blocked list).
 - Death screen: native screen captures.
 - Signs: in-game text wrapping.
 - Containers: the subchunk drop control.
