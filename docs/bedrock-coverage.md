@@ -61,7 +61,7 @@ These limits cannot be closed from the current checkout without new native evide
 - End sky fog sampling and End flash sky direction: REA found the End sky texture load at `0x1453484d0-0x14534d318` (`textures/environment/end_sky` at `0x145348fd1`), but the fog reader `0x145372970` has no reference to that texture and no fog-color sample function was identified. The End flash sky consumer also remains unidentified. Needs the sky sample or flash consumer, or a native capture.
 - Powder-snow climbing: the Bedrock entity and equipment component sets are not retained.
 - Bundle controller input: no device or polling source exists in the client.
-- Death camera activation: the per-entity activation body and counter seed are unrecovered.
+- Death camera activation: native registers `TickDeathCameraActivation` in `0x140970060-0x1409732a2`. The registration stores a callback object at `0x14f2e5ac0` whose first pointer is `0x140128e20`, a tiny destructor-like helper, and the per-entity activation body is behind the entt registration call `0x146f6bb10`. The counter seed and attach/detach timing remain unrecovered. Needs the system body or a native capture.
 - Boats, complete inventory and workbench UI, skin profile and LOD changes, and lighting ambient occlusion, Vibrant Visuals and clouds remain larger features without native controls.
 
 ## Reported regressions
