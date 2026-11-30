@@ -167,6 +167,20 @@ describe("shared add-on resources", () => {
     await expect(verifyEmbeddedBuiltinAssets(artifact, library, "1.26.51.1")).rejects.toThrow();
   });
 
+  test("replaces the prepared copy when an add-on resource such as the OreUI bundle changes", async () => {
+    const { root, imagesPath } = await source();
+    const output = join(root, "prepared");
+    const oreUi = join(output, "assets", "viafabricplus-bedrock", "builtin_oreui.zip");
+    await prepareSharedAddOnAssets(root, "1.26.51.1", imagesPath, output);
+    await writeFile(oreUi, "edited in place");
+    await prepareSharedAddOnAssets(root, "1.26.51.1", imagesPath, output);
+    expect(await readFile(oreUi, "utf8")).toBe("edited in place");
+
+    await writeFile(join(root, "assets", "viafabricplus-bedrock", "builtin_oreui.zip"), "oreui v2");
+    await prepareSharedAddOnAssets(root, "1.26.51.1", imagesPath, output);
+    expect(await readFile(oreUi, "utf8")).toBe("oreui v2");
+  });
+
   test("refuses a core image bundle that differs from the add-on textures", async () => {
     const { root, imagesPath } = await source();
     const other = builtinImageBundle(new Map([[texture, Buffer.from("cow")]]), "1.26.51.1");

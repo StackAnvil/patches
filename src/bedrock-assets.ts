@@ -159,7 +159,24 @@ export async function prepareSharedAddOnAssets(
   const sourceLibrary = join(source, builtinAssetsResource);
   const sourceManifest = await readFile(join(sourceLibrary, "manifest.json"));
   const coreImages = await readFile(coreImagesPath);
-  const identity = { source: sha256(sourceManifest), images: sha256(coreImages) };
+  // The prepared root also carries the add-on's other resources, such as the OreUI bundle, so a
+  // change to any of them must replace the prepared copy.
+  const addOnResources = join(source, "assets", "viafabricplus-bedrock");
+  const addOnFiles = (await readdir(addOnResources, { withFileTypes: true }))
+    .filter((entry) => entry.name !== "builtin")
+    .toSorted((a, b) => a.name.localeCompare(b.name, "en"));
+  const resourceDigests: string[] = [];
+  for (const entry of addOnFiles) {
+    if (!entry.isFile()) throw new Error(`Unexpected add-on resource directory: ${entry.name}`);
+    resourceDigests.push(
+      `${entry.name}:${sha256(await readFile(join(addOnResources, entry.name)))}`,
+    );
+  }
+  const identity = {
+    source: sha256(sourceManifest),
+    images: sha256(coreImages),
+    resources: sha256(Buffer.from(resourceDigests.join("\n"))),
+  };
   const library = join(output, builtinAssetsResource);
   const previous = await readFile(join(library, "manifest.json"), "utf8").catch(() => undefined);
   if (previous) {
@@ -168,6 +185,7 @@ export async function prepareSharedAddOnAssets(
       isPreparedManifest(prepared) &&
       prepared.source === identity.source &&
       prepared.images.sha256 === identity.images &&
+      prepared.resources === identity.resources &&
       (await verifyBuiltinAssets(library, version, coreImages)
         .then(() => true)
         .catch(() => false))
@@ -211,6 +229,7 @@ export async function prepareSharedAddOnAssets(
         archives,
         images: { sha256: identity.images, files: imageFiles, expandedBytes: imageBytes },
         source: identity.source,
+        resources: identity.resources,
       },
       null,
       2,
@@ -218,10 +237,7 @@ export async function prepareSharedAddOnAssets(
   );
   await copyFile(join(sourceLibrary, "NOTICE.txt"), join(stagedLibrary, "NOTICE.txt"));
   // Keep the add-on's other resources, such as the OreUI bundle, beside the repacked library.
-  const addOnResources = join(source, "assets", "viafabricplus-bedrock");
-  for (const entry of await readdir(addOnResources, { withFileTypes: true })) {
-    if (entry.name === "builtin") continue;
-    if (!entry.isFile()) throw new Error(`Unexpected add-on resource directory: ${entry.name}`);
+  for (const entry of addOnFiles) {
     await copyFile(
       join(addOnResources, entry.name),
       join(staging, "assets", "viafabricplus-bedrock", entry.name),
@@ -234,5 +250,9 @@ export async function prepareSharedAddOnAssets(
 }
 
 const isPreparedManifest = Schema.is(
-  Schema.Struct({ source: Schema.String, images: Schema.Struct({ sha256: Schema.String }) }),
+  Schema.Struct({
+    source: Schema.String,
+    images: Schema.Struct({ sha256: Schema.String }),
+    resources: Schema.String,
+  }),
 );
