@@ -22,5 +22,6 @@ Regression coverage includes `BedrockCatAnimationTest`, `BedrockEntityResourcesT
 
 Current/older/current cat controls verify selected resources. Exact head timing, shadows, natural resting poses, sleeping lookup, and complete native animal appearance remain open.
 Held items sample the native 7-cell block and sky maxima around the item pose origin; `BedrockHeldItemLightingTest` covers the maxima, default cells, and packing. Armor and first-person hand anchors remain unported.
+Under an Iris shader pack, multitexture and multiplicative-tint layers are baked into one texture in the native mix order, so those actors no longer fall back to Java. `BedrockWorldActorAppearanceTest` covers the mix. Baked pixel parity and layers with mismatched dimensions remain unverified.
 
 The [owning patch](0030-use-supported-native-world-actor-definitions.patch) retains implementation rationale and versioned evidence.
