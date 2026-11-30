@@ -73,6 +73,7 @@ export const allGameplayCaseIds = [
   ...geyserCaseIds,
   "offhand-block-place",
   "native-actor-sweep",
+  "native-equipment-variants",
 ] as const;
 export type GameplayCaseId = (typeof allGameplayCaseIds)[number];
 export type GameplayPhase = "prepare" | "start" | "verify" | "invalidate";
@@ -1280,6 +1281,21 @@ async function driveGameplay(
         join(root, ".stackanvil", "integration"),
       ]);
       await Bun.sleep(5000);
+      return;
+    }
+    case "native-equipment-variants": {
+      // The fixtures stand side-on; capture their armor and carpet before the case ends.
+      await Bun.sleep(3500);
+      await ui([
+        "ui",
+        "screenshot",
+        `native-equipment-variants-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
+      await Bun.sleep(1500);
       return;
     }
     case "armored-zombie-render": {

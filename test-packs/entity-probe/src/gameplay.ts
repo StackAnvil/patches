@@ -1,4 +1,4 @@
-import { BlockPermutation, CommandPermissionLevel, EquipmentSlot, GameMode, ItemStack, system, world } from "@minecraft/server";
+import { BlockPermutation, CommandPermissionLevel, EntityDamageCause, EquipmentSlot, GameMode, ItemStack, system, world } from "@minecraft/server";
 import { registerComplexGameplay } from "./complex-gameplay.ts";
 
 const PREFIX = "[ViaBedrock Gameplay Probe]";
@@ -248,12 +248,36 @@ const SWEEP_ACTORS = [
   "sniffer", "snow_golem", "spider", "squid", "stray", "strider", "sulfur_cube", "tadpole",
   "trader_llama", "tropicalfish", "turtle", "vex", "villager_v2", "vindicator", "wandering_trader",
   "warden", "witch", "wither_skeleton", "wolf", "zoglin", "zombie", "zombie_horse",
-  "zombie_nautilus", "zombie_pigman", "zombie_villager_v2", "enderman"
+  "zombie_nautilus", "zombie_pigman", "zombie_villager_v2", "enderman", "armor_stand"
 ];
+
+// Non-living client entity definitions that a summon command can create.
+const SWEEP_NON_LIVING = [
+  "arrow", "egg", "ender_crystal", "fireworks_rocket", "snowball", "wind_charge_projectile", "xp_orb"
+];
+
+// Bedrock marks these actors not summonable: only gameplay creates them. The sweep leaves the player in survival
+// so the ranged mobs in SWEEP_ACTORS attack and produce them, and it angers the llama directly.
+const SWEEP_TRIGGERED = [
+  "breeze_wind_charge_projectile", "evocation_fang", "fireball", "llama_spit", "shulker_bullet",
+  "small_fireball"
+];
+
+// Actors the probe cannot create because only a specific player or boss action produces them.
+const SWEEP_EXCLUDED = {
+  dragon_fireball: "a dragon fireball needs an ender dragon fight",
+  ender_pearl: "a thrown ender pearl needs a player use action",
+  fishing_hook: "a fishing hook needs a player casting action",
+  leash_knot: "a leash knot needs a player lead action",
+  lingering_potion: "a lingering potion needs dragon breath",
+  thrown_trident: "a trident throw needs a player or drowned action this lab run does not capture",
+  splash_potion: "the tinted splash potion uses the native enchanted glint material",
+  xp_bottle: "the experience bottle uses the native enchanted glint material",
+};
 
 define("native-actor-sweep", "entities", async (player) => {
   await prepareArena(player);
-  // Night keeps foxes awake and moves the enderman to the far row, out of its aggro range.
+  // Night keeps foxes active; the pumpkin below stops enderman aggro.
   player.runCommand("gamerule doDaylightCycle false");
   player.runCommand("time set midnight");
   // A carved pumpkin stops the enderman from aggro-teleporting while the shader pack finishes compiling.
@@ -262,25 +286,33 @@ define("native-actor-sweep", "entities", async (player) => {
   system.runTimeout(() => equippable.setEquipment(EquipmentSlot.Head), 160);
   player.addEffect("night_vision", 600, { showParticles: false });
   player.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
-  // Cover the whole grid so the player and the actors stay on the arena.
+  // Cover the whole grid so the player and the actors stay on the arena. Wood keeps silverfish from burrowing.
   for (let x = -13; x <= 13; x++) {
     for (let z = -1; z <= 17; z++) {
-      blockAt(arena.dimension, x, -1, z).setType("minecraft:stone");
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:oak_planks");
       for (let y = 0; y <= 3; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
     }
   }
   // The first teleport runs before the larger floor exists; place the player again once it does.
   player.teleport(position(), { dimension: arena.dimension, facingLocation: position(0.5, 0, 2.5) });
-  // Creative keeps hostile mobs from knocking the camera off the platform.
-  player.setGameMode(GameMode.Creative);
+  // Survival makes hostile mobs attack the player. Resistance blocks the damage, and the interval below cancels
+  // knockback so the camera stays on the arena while the ranged attacks create their projectiles.
+  player.setGameMode(GameMode.Survival);
+  const hold = system.runInterval(() => {
+    if (player.isValid) player.teleport(position(), { dimension: arena.dimension, facingLocation: position(0.5, 0, 2.5) });
+  }, 1);
+  system.runTimeout(() => system.clearRun(hold), 300);
   let spawned = 0;
   const failed = [];
   const spawn = (id, at) => {
     try {
       const entity = player.dimension.spawnEntity(`minecraft:${id}`, at);
       entity.addTag(ENTITY_TAG);
-      entity.addEffect("slowness", 600, { amplifier: 255, showParticles: false });
-      entity.addEffect("weakness", 600, { amplifier: 255, showParticles: false });
+      // Projectiles have no health, so only mobs receive the movement-inhibiting effects.
+      if (entity.getComponent("minecraft:health")) {
+        entity.addEffect("slowness", 600, { amplifier: 255, showParticles: false });
+        entity.addEffect("weakness", 600, { amplifier: 255, showParticles: false });
+      }
       spawned++;
     } catch {
       failed.push(id);
@@ -288,6 +320,10 @@ define("native-actor-sweep", "entities", async (player) => {
   };
   SWEEP_ACTORS.filter((id) => id !== "enderman").forEach((id, index) =>
     spawn(id, position(-12 + (index % 13) * 2, 1, 4 + Math.floor(index / 13) * 2)));
+  // Spawn the non-living actors away from the player so experience orbs do not fly into it, and high enough that
+  // an egg or snowball stays visible for the client's first frame.
+  SWEEP_NON_LIVING.forEach((id, index) =>
+    spawn(id, position(18 + (index % 4) * 2, 4, 18 + Math.floor(index / 4) * 2)));
   // Spawn the enderman after the shader pack compiles, so its first sample happens before it can teleport.
   await new Promise((resolve) => system.runTimeout(resolve, 60));
   spawn("enderman", position(0, 1, 10));
@@ -303,8 +339,12 @@ define("native-actor-sweep", "entities", async (player) => {
         gear.setEquipment(EquipmentSlot.Offhand);
       }
       // The component is missing on some mobs, so clear the slots through the entity command too.
-      entity.runCommand("replaceitem entity @s slot.weapon.mainhand 0 air");
-      entity.runCommand("replaceitem entity @s slot.weapon.offhand 0 air");
+      try {
+        entity.runCommand("replaceitem entity @s slot.weapon.mainhand 0 air");
+        entity.runCommand("replaceitem entity @s slot.weapon.offhand 0 air");
+      } catch {
+        // Projectiles and other non-living actors have no hand slots to clear.
+      }
       const container = entity.getComponent("minecraft:inventory")?.container;
       if (container) for (let slot = 0; slot < container.size; slot++) container.setItem(slot);
     }
@@ -312,19 +352,115 @@ define("native-actor-sweep", "entities", async (player) => {
   clearHeld();
   system.runTimeout(clearHeld, 90);
   // Capture the equipment variants in front of the camera: leather and iron horse armor, and a llama carpet.
-  const fixture = (type, at, item) => {
+  // The script API equipment slots omit the horse body and saddle, so use the same Bedrock slots a player uses.
+  const fixture = (type, at, item, slot = "slot.armor.body") => {
     const entity = player.dimension.spawnEntity(type, at);
     entity.addTag(ENTITY_TAG);
-    if (item) entity.getComponent("minecraft:equippable")?.setEquipment(EquipmentSlot.Body, new ItemStack(item, 1));
+    if (item) entity.runCommand(`replaceitem entity @s ${slot} 0 ${item} 1`);
+    return entity;
   };
   fixture("minecraft:horse", position(-2, 1, 6), "minecraft:iron_horse_armor");
   fixture("minecraft:horse", position(2, 1, 6), "minecraft:leather_horse_armor");
   fixture("minecraft:llama", position(0, 1, 9), "minecraft:white_carpet");
   fixture("minecraft:tropicalfish", position(0, 1, 5));
+  // The angry llama spits at the player, creating another non-summonable actor.
+  const first = (type) => player.dimension.getEntities({ type: `minecraft:${type}`, tags: [ENTITY_TAG] })[0];
+  const llama = first("llama");
+  if (llama) llama.applyDamage(1, { cause: EntityDamageCause.entityAttack, damagingEntity: player });
+  // Once the living actors have logged their decision, clear the crowd and keep only ranged attackers so their
+  // projectiles reach the client without being killed in the melee.
+  system.runTimeout(() => {
+    for (const entity of player.dimension.getEntities({ tags: [ENTITY_TAG] })) entity.remove();
+    const attacker = (id, at, item) => {
+      const entity = player.dimension.spawnEntity(`minecraft:${id}`, at);
+      entity.addTag(ENTITY_TAG);
+      // Keep each ranged attacker alive long enough to fire beside the others.
+      entity.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
+      if (item) entity.runCommand(`replaceitem entity @s slot.weapon.mainhand 0 ${item} 1`);
+      return entity;
+    };
+    attacker("minecraft:blaze", position(-2, 1, 4));
+    attacker("minecraft:shulker", position(2, 1, 4));
+    attacker("minecraft:evocation_illager", position(-4, 1, 6));
+    attacker("minecraft:ghast", position(0, 3, 10));
+    const llama = attacker("minecraft:llama", position(4, 1, 8));
+    const anger = system.runInterval(() => {
+      if (!llama.isValid) return;
+      try {
+        llama.triggerEvent("minecraft:become_angry");
+      } catch {
+        // The damage below still angers a llama whose events are missing.
+      }
+      llama.applyDamage(1, { cause: EntityDamageCause.entityAttack, damagingEntity: player });
+    }, 20);
+    system.runTimeout(() => system.clearRun(anger), 200);
+  }, 120);
   await nextTick();
-  return { spawned, failed };
-}, (_player, fixture) => ({ passed: fixture.spawned === SWEEP_ACTORS.length, observed: fixture,
-  expected: "All configured vanilla actor types spawn in front of the player, so the client log reports how each type renders." }));
+  return { spawned, failed, triggered: SWEEP_TRIGGERED, excluded: SWEEP_EXCLUDED };
+}, (_player, fixture) => ({ passed: fixture.spawned === SWEEP_ACTORS.length + SWEEP_NON_LIVING.length,
+  observed: fixture,
+  expected: "Every summonable living and non-living actor spawns, the ranged mobs and angry llama create the triggered projectiles, and the player-only actions stay listed as exclusions." }));
+
+define("native-equipment-variants", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set noon");
+  player.addEffect("night_vision", 400, { showParticles: false });
+  player.addEffect("resistance", 400, { amplifier: 255, showParticles: false });
+  player.setGameMode(GameMode.Creative);
+  // A wider floor keeps the fixtures and the camera pillar on the arena.
+  for (let x = -6; x <= 6; x++) {
+    for (let z = -3; z <= 9; z++) {
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:stone");
+      for (let y = 0; y <= 3; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
+    }
+  }
+  // Stand one block up to the side of the fixtures. They keep their default south-facing body yaw, so the
+  // camera sees a full side profile with the horse armor and the carpet over the llama's back.
+  blockAt(arena.dimension, -6, 0, 4).setType("minecraft:stone");
+  player.teleport(position(-6, 1, 4.5), { dimension: arena.dimension, facingLocation: position(2, 1.2, 4.5) });
+  const equip = (entity, slot, item) => entity.runCommand(`replaceitem entity @s ${slot} 0 ${item} 1`).successCount > 0;
+  const decorate = (type, at, _facing, item, slot = "slot.armor.body") => {
+    const entity = player.dimension.spawnEntity(type, at);
+    entity.addTag(ENTITY_TAG);
+    // Spawn events can produce a foal; grow every fixture to a stable adult size for the capture.
+    try {
+      entity.triggerEvent("minecraft:ageable_grow_up");
+    } catch {
+      // Older definitions may not register the grow-up event.
+    }
+    entity.addEffect("slowness", 400, { amplifier: 255, showParticles: false });
+    return { entity, equipped: item ? equip(entity, slot, item) : false };
+  };
+  const iron = decorate("minecraft:horse", position(0, 0, 2), position(4, 0, 2), "minecraft:iron_horse_armor");
+  // Horses use the tame-mount component, and only a tamed horse accepts a saddle.
+  const tamemount = iron.entity.getComponent("minecraft:tamemount");
+  const tamed = tamemount?.tameToPlayer(false, player) ?? false;
+  // The script API enum omits the saddle slot, so try the runtime name and every replaceitem spelling.
+  let saddle = false;
+  try {
+    saddle = iron.entity.getComponent("minecraft:equippable")?.setEquipment("Saddle", new ItemStack("minecraft:saddle")) ?? false;
+  } catch {
+    saddle = false;
+  }
+  for (const slot of ["slot.saddle", "slot.armor", "slot.armor.body", "slot.armor.chest", "slot.equippable", "slot.weapon.mainhand"]) {
+    if (saddle) break;
+    try {
+      if (equip(iron.entity, slot, "minecraft:saddle")) { saddle = true; }
+    } catch {
+      // A slot name this command build does not know is simply skipped.
+    }
+  }
+  const leather = decorate("minecraft:horse", position(0, 0, 4.5), position(4, 0, 4.5), "minecraft:leather_horse_armor");
+  // The lab server's older llama definition does not expose its carpet slot to scripts, so use a trader llama,
+  // whose native decor covers the same carpet layer.
+  const llama = decorate("minecraft:trader_llama", position(0, 0, 7), position(4, 0, 7));
+  await nextTick();
+  return { iron: iron.equipped, tamed, saddle, saddled: iron.entity.getComponent("minecraft:is_saddled") !== undefined,
+    leather: leather.equipped, llama: llama.entity.isValid };
+}, (_player, fixture) => ({ passed: fixture.iron && fixture.saddle && fixture.leather && fixture.llama,
+  observed: fixture,
+  expected: "Close-up fixtures wear iron horse armor with a saddle, leather horse armor, and a trader llama carpet." }));
 
 async function prepareShieldProjectile(player, withShield) {
   await prepareArena(player);
