@@ -28,9 +28,11 @@ One disposition for every remaining limit in [the coverage table](bedrock-covera
 | Mounts and vehicles | Adverse networks, live server-driven mounts | Capture | Join with 150 ms latency and 5% loss; ride a boat and a horse; record correction/replay counts and visual snaps. |
 | Camera | Death activation timing, angles, postures, fluids, portrait, transitions | Capture | Die in lava, on land and in the End; record 3 s at 60 fps; compare activation time, tilt, portrait scale and respawn transition. |
 | Movement and effects | Full trajectories, pose, readiness, ground state, timing | Capture | Run, jump, fall and swim a fixed 10 s route; log server position and compare interpolation and ground state. |
-| Lighting | End flash sky direction and sound, lightmap builder inputs | Capture | Kill the dragon; record the flash frames and audio; compare sky direction and sound start/stop. |
+| Lighting | End flash sky direction and sound timing | Capture | Kill the dragon; record the flash frames and audio; compare sky direction and sound start/stop. |
+| Lighting | Lightmap remap flag and brightening term | Blocked | Builder `0x145aee4c0-0x145aeeba2`, vtable `0x14f2d0fe0`/`0x14f2ec7f0`; the dispatcher supplying the flag and stack term is unidentified. |
 | Fonts and UI | Complete screens, pack faces, OreUI fallback, viewports | Capture | Open the same screen at 1280×720, 1920×1080 and 2560×1440; compare layout and glyph faces. |
-| World resources | Pose/audio comparisons, pack size limit | Capture | Play each cat/sound control; capture the pose and audio start; measure the native pack-size limit from the client log. |
+| World resources | Pose and audio behavior | Capture | Play each cat/sound control; capture the pose and audio start. |
+| World resources | Pack-size guard | Blocked | Java/proxy caps: 1 GiB expanded archive, 1 GiB downloads, 4096×4096 images, 1 GiB LRU cache; native has no matching limit and removing the guard risks the heap. |
 | Held block placement | Moving repeats and height retries | Capture | Place while moving and at the build limit; record request/retry timing on both routes. |
 | Death screen | Native screen captures | Capture | Capture the native death screen at 1280×720 and compare the OreUI route rendering. |
 | Signs | In-game wrapping | Capture | Place a sign with text that wraps; compare line breaks and glyph advances. |
