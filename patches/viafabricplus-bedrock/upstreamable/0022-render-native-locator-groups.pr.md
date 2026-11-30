@@ -50,7 +50,7 @@ Before it draws any group, the same draw resolves the four dot images and both a
 
 `LocatorBarProjectionTest` and `LocatorBarMotionTest` cover the height-dependent extent, the spectator width, the path limit and the restart after hiding.
 
-Pack overrides of the `locator_bar` control geometry are not resolved, and the control alpha that scales native draws is not modeled. These limits need an override fixture and a native capture.
+The [locator geometry patch](0093-honor-authored-locator-bar-geometry.pr.md) resolves the control rectangle from supported HUD overrides.
 
 Requires the [HUD visibility hooks](0021-apply-server-element-visibility-restrictions.pr.md).
 
