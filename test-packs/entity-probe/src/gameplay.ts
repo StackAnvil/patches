@@ -216,6 +216,27 @@ define("offhand-shield-use", "equipment", async (player) => {
     expected: "Bedrock sees the sneak input used to raise the shield." };
 });
 
+define("armored-zombie-render", "equipment", async (player) => {
+  await prepareArena(player);
+  const zombie = player.dimension.spawnEntity("minecraft:zombie", position(0.5, 1, 3.5));
+  zombie.addTag(ENTITY_TAG);
+  zombie.addEffect("slowness", 400, { amplifier: 255, showParticles: false });
+  zombie.addEffect("weakness", 400, { amplifier: 255, showParticles: false });
+  zombie.runCommand("replaceitem entity @s slot.armor.head 0 iron_helmet");
+  zombie.runCommand("replaceitem entity @s slot.armor.chest 0 iron_chestplate");
+  zombie.runCommand("replaceitem entity @s slot.armor.feet 0 diamond_boots");
+  zombie.runCommand("replaceitem entity @s slot.weapon.mainhand 0 air");
+  await nextTick();
+  return { zombieId: zombie.id };
+}, (player, fixture) => {
+  const zombie = player.dimension.getEntities({ tags: [ENTITY_TAG] }).find((entity) => entity.id === fixture.zombieId);
+  const gear = zombie?.getComponent("minecraft:equippable");
+  const worn = gear ? ["Head", "Chest", "Feet"].map((slot) => gear.getEquipment(EquipmentSlot[slot])?.typeId ?? null) : [];
+  return { passed: zombie !== undefined && (!gear || worn.join() === "minecraft:iron_helmet,minecraft:iron_chestplate,minecraft:diamond_boots"),
+    observed: { worn, equipmentReadable: gear !== undefined },
+    expected: "A zombie wears an iron helmet, an iron chestplate and diamond boots for the render screenshot." };
+});
+
 async function prepareShieldProjectile(player, withShield) {
   await prepareArena(player);
   for (let z = 0; z <= 5; z++) {

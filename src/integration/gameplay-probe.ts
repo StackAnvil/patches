@@ -61,6 +61,7 @@ const gameplayCaseIds = [
   "minecart-dismount",
   "shield-projectile-baseline",
   "shield-projectile-block",
+  "armored-zombie-render",
   "crafting-manual-sticks",
   "crafting-book-sticks",
   "crafting-bulk-sticks",
@@ -1256,13 +1257,27 @@ async function driveGameplay(
       await ui([
         "ui",
         "screenshot",
-        "skeleton-held-bow",
+        `skeleton-held-bow-${Date.now()}`,
         "--client",
         "java",
         "--output-dir",
         join(root, ".stackanvil", "integration"),
       ]);
       await Bun.sleep(7500);
+      return;
+    }
+    case "armored-zombie-render": {
+      // The client log and this screenshot show how the armored zombie renders.
+      await Bun.sleep(3000);
+      await ui([
+        "ui",
+        "screenshot",
+        `armored-zombie-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
       return;
     }
     case "shield-projectile-block": {
