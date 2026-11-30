@@ -1946,10 +1946,10 @@ index 0000000000000000000000000000000000000000..127306076ac2c16701dd05dde5a4dd49
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6ea161dd1cd690438f9863c67900659cd87e04ee
+index 0000000000000000000000000000000000000000..52d722c1893f4f31d9ed4fd94852f020af2eeb8d
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
-@@ -0,0 +1,450 @@
+@@ -0,0 +1,473 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2014,29 +2014,7 @@ index 0000000000000000000000000000000000000000..6ea161dd1cd690438f9863c67900659c
 +        // Native state now adds only set flags, so flags from the rendered frame must not outlive it.
 +        NativeActorFlagQueries.FLAGS.keySet().forEach(queries::remove);
 +        queries.putAll(nativeState(state));
-+        // The native panda tick (0x149a88eb0) adds 1 each tick to the sneeze counter (0x28d4de72) while SNEEZING is set
-+        // and to the roll counter (0x17f5049d) while ROLLING is set, and resets each to 0 otherwise.
-+        // query.sneeze_counter (0x142cb4be0) and query.roll_counter (0x142cb4d20) return those counters.
-+        final Set<ActorFlags> counted = state == null ? Set.of() : state.flags();
-+        final long gameTime = actor.level() == null ? 0L : actor.level().getGameTime();
-+        queries.put("sneeze_counter", FlagCounters.SNEEZE.count(actor.getUUID(), counted.contains(ActorFlags.SNEEZING), gameTime));
-+        queries.put("roll_counter", FlagCounters.ROLL.count(actor.getUUID(), counted.contains(ActorFlags.ROLLING), gameTime));
-+        // query.heartbeat_phase (0x142cbb010) reads the heartbeat component that 0x146d27200 updates each tick: a beat
-+        // starts once the level tick passes the last beat by HEARTBEAT_INTERVAL_TICKS, and the phase is the ticks since
-+        // the beat over the interval, clamped to [0, 1]. A zero interval keeps the phase at 0.
-+        final int interval = state == null || state.integerMetadata() == null ? 0
-+                : state.integerMetadata().getOrDefault(ActorDataIds.HEARTBEAT_INTERVAL_TICKS, 0);
-+        queries.put("heartbeat_phase", Heartbeats.phase(actor.getUUID(), interval, gameTime));
-+        // query.time_since_last_vibration_detection (0x142cbac30) is the seconds since the vibration listener last
-+        // detected something. Java's warden keeps the same moment as a 10 tick tendril countdown, which also matches the
-+        // vanilla 0.5 second tendril animation, so the countdown gives the elapsed ticks until it ends.
-+        if (actor instanceof Warden warden) {
-+            final int tendril = Math.round(warden.getTendrilAnimation(1F) * 10F);
-+            queries.put("time_since_last_vibration_detection", tendril > 0 ? (10 - tendril) * .05F : .5F);
-+        }
-+        // query.tail_angle (0x142cb9480) answers only for the wolf: 1.5393804 while ANGRY (25), the tamed health curve
-+        // while TAMED (28) and pi / 5 otherwise. Java's own tail angle uses a different tamed curve.
-+        queries.put("tail_angle", actor instanceof Wolf wolf ? wolfTailAngle(counted, wolf.getHealth(), wolf.getMaxHealth()) : 0F);
++        queries.putAll(actorState(actor, state));
 +        queries.put("is_alive", actor.isAlive());
 +        queries.put("is_on_ground", actor.onGround());
 +        queries.put("is_in_water", actor.isInWater());
@@ -2307,6 +2285,19 @@ index 0000000000000000000000000000000000000000..6ea161dd1cd690438f9863c67900659c
 +        final Map<String, Object> queries = new HashMap<>();
 +        if (actor instanceof LivingEntity living) {
 +            queries.put("has_head_gear", !living.getItemBySlot(EquipmentSlot.HEAD).isEmpty());
++            // query.is_item_equipped reads the carried main-hand item without an argument; 'main_hand' or 0 and
++            // 'off_hand' or 1 pick a hand, and any other argument answers 0. Players answer it from their item animation.
++            final ItemStack mainHand = living.getItemBySlot(EquipmentSlot.MAINHAND);
++            final ItemStack offHand = living.getItemBySlot(EquipmentSlot.OFFHAND);
++            final boolean main = mainHand != null && !mainHand.isEmpty();
++            final boolean off = offHand != null && !offHand.isEmpty();
++            queries.put("is_item_equipped", (BedrockActorAnimation.Query) arguments -> {
++                if (arguments.isEmpty() || "main_hand".equals(arguments.getFirst())) return main;
++                if ("off_hand".equals(arguments.getFirst())) return off;
++                if (arguments.size() == 1 && arguments.getFirst() instanceof Number number && Float.isFinite(number.floatValue()))
++                    return switch ((int) number.floatValue()) { case 0 -> main; case 1 -> off; default -> false; };
++                return false;
++            });
 +            final ItemStack[] armor = new ItemStack[ARMOR_SLOTS.length];
 +            for (int slot = 0; slot < armor.length; slot++) armor[slot] = living.getItemBySlot(ARMOR_SLOTS[slot]).copy();
 +            final ArmorOwner owner = equine(actor) ? ArmorOwner.EQUINE
@@ -2351,6 +2342,38 @@ index 0000000000000000000000000000000000000000..6ea161dd1cd690438f9863c67900659c
 +                .filter(state -> state != null && !state.identifier().isEmpty())
 +                .map(NativeActorMessage.Snapshot::identifier)
 +                .toList();
++    }
++
++    /**
++     * Queries that need both the Java actor and its native snapshot, and that native keeps as client-side actor state.
++     * Natively drawn world actors and particle attachments both read them.
++     */
++    public static Map<String, Object> actorState(final Entity actor, final NativeActorMessage.Snapshot state) {
++        final Map<String, Object> queries = new HashMap<>();
++        // The native panda tick (0x149a88eb0) adds 1 each tick to the sneeze counter (0x28d4de72) while SNEEZING is set
++        // and to the roll counter (0x17f5049d) while ROLLING is set, and resets each to 0 otherwise.
++        // query.sneeze_counter (0x142cb4be0) and query.roll_counter (0x142cb4d20) return those counters.
++        final Set<ActorFlags> counted = state == null ? Set.of() : state.flags();
++        final long gameTime = actor.level() == null ? 0L : actor.level().getGameTime();
++        queries.put("sneeze_counter", FlagCounters.SNEEZE.count(actor.getUUID(), counted.contains(ActorFlags.SNEEZING), gameTime));
++        queries.put("roll_counter", FlagCounters.ROLL.count(actor.getUUID(), counted.contains(ActorFlags.ROLLING), gameTime));
++        // query.heartbeat_phase (0x142cbb010) reads the heartbeat component that 0x146d27200 updates each tick: a beat
++        // starts once the level tick passes the last beat by HEARTBEAT_INTERVAL_TICKS, and the phase is the ticks since
++        // the beat over the interval, clamped to [0, 1]. A zero interval keeps the phase at 0.
++        final int interval = state == null || state.integerMetadata() == null ? 0
++                : state.integerMetadata().getOrDefault(ActorDataIds.HEARTBEAT_INTERVAL_TICKS, 0);
++        queries.put("heartbeat_phase", Heartbeats.phase(actor.getUUID(), interval, gameTime));
++        // query.time_since_last_vibration_detection (0x142cbac30) is the seconds since the vibration listener last
++        // detected something. Java's warden keeps the same moment as a 10 tick tendril countdown, which also matches the
++        // vanilla 0.5 second tendril animation, so the countdown gives the elapsed ticks until it ends.
++        if (actor instanceof Warden warden) {
++            final int tendril = Math.round(warden.getTendrilAnimation(1F) * 10F);
++            queries.put("time_since_last_vibration_detection", tendril > 0 ? (10 - tendril) * .05F : .5F);
++        }
++        // query.tail_angle (0x142cb9480) answers only for the wolf: 1.5393804 while ANGRY (25), the tamed health curve
++        // while TAMED (28) and pi / 5 otherwise. Java's own tail angle uses a different tamed curve.
++        queries.put("tail_angle", actor instanceof Wolf wolf ? wolfTailAngle(counted, wolf.getHealth(), wolf.getMaxHealth()) : 0F);
++        return queries;
 +    }
 +
 +    /** Refresh native metadata even when the actor has not produced another render frame. */
