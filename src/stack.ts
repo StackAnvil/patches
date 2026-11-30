@@ -690,6 +690,8 @@ export const addPatch = Effect.fn("addPatch")(function* (
     });
   if (group === "upstreamable") series.upstreamable.push({ file, title });
   else series.deferred.push({ file, reason: required(reason, "The deferred patch reason").trim() });
+  // A project's first upstreamable or deferred patch also creates its group directory.
+  yield* Effect.promise(() => mkdir(join(root, "patches", id, group), { recursive: true }));
   yield* Effect.promise(() => writeFile(path, patch, { flag: "wx" }));
   yield* Effect.promise(() =>
     writeFile(join(root, "patches", id, "series.json"), `${encodeIndentedJson(series)}\n`),
