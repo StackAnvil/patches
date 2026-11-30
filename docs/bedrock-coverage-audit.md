@@ -34,7 +34,7 @@ One disposition for every remaining limit in [the coverage table](bedrock-covera
 | World resources | Pose and audio behavior | Blocked (capture) | Play each cat/sound control; capture the pose and audio start. |
 | World resources | Pack-size guard | Blocked | Java/proxy caps: 1 GiB expanded archive, 1 GiB downloads, 4096×4096 images, 1 GiB LRU cache; native has no matching limit and removing the guard risks the heap. |
 | Held block placement | Moving repeats and height retries | Blocked (capture) | Place while moving and at the build limit; record request/retry timing on both routes. |
-| Death screen | Native screen captures | Blocked (capture) | Capture the native death screen at 1280×720 and compare the OreUI route rendering. |
+| Death screen | Glyph pixels, gradient, HUD scale, death camera | Blocked (capture) | Button size and placement match a paired 1280x720 capture in the native scale-2 viewport. Compare glyph and gradient pixels, the HUD behind the route (Java GUI scale) and the death camera pose. |
 | Signs | In-game wrapping | Blocked (capture) | Place a sign with text that wraps; compare line breaks and glyph advances. |
 | Containers | Subchunk drop control | Blocked (capture) | Fill a chest past the row boundary, close and reopen; record the item drop in both clients. |
 | Food use | Broader movement timing | Blocked (capture) | Eat while walking and switching slots; record 5 s at 60 fps and compare animation end and hunger update. |

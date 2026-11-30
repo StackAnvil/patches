@@ -12,15 +12,15 @@ Earlier REA findings in 0111 and 0048 already settle when the route opens: the l
 
 - `BedrockDeathScreenTextTest`: palette colors and shadows, reset, literal unknown codes, obfuscation, bold and italic removal, whitespace collapsing, and non-breaking boundary spaces.
 - `BedrockDeathScreenMotionTest`: overlay fade and background shrink, the 400 ms secondary delay, return from the game menu, and respawn progress.
-- `BedrockDeathScreenViewTest`: the 3:5:2 layout, button hit boxes and gradient colors.
+- `BedrockDeathScreenViewTest`: the 3:5:2 layout, button hit boxes, gradient colors, and the native scale-2 viewport for a 1280x720 window.
 - `OreUiAssetsTest`: OreUI language lookup with the `en_US` fallback.
 - The existing `BedrockDeathScreenUpdatesTest` and `BedrockDataDrivenStyleTest` still pass.
 
-No live client, capture lab or native client was used.
+A paired 1280x720 capture compared the native 1.26.60.5 client and the add-on in the same world after `/kill`. The native buttons measure 316x42 pixels (158x21 GuiData units at scale 2). The add-on first drew them in Java's scale-3 units, 1.5 times larger and higher on screen. It now draws them at the same 316-pixel width, and Respawn sits where the 3:5:2 layout puts it for each client area. Clicking Respawn at the native position respawns the player.
 
 ## Remaining limits
 
-- Native pixels have not been compared. Gradient interpolation uses premultiplied alpha, as the CSS specification requires. Gameface's own interpolation has not been checked.
+- Only button size and placement were compared. Glyph pixels, the gradient and the death camera behind the route have not been compared. Gradient interpolation uses premultiplied alpha, as the CSS specification requires. Gameface's own interpolation has not been checked.
 - The default of the screen animations option is not established, and the animations-off schedule is not drawn.
-- The gamepad layout, input legend, narration, the HUD behind the route and the immediate-respawn wrapper are not reproduced.
+- The gamepad layout, input legend, narration, the HUD behind the route (it keeps Java's GUI scale) and the immediate-respawn wrapper are not reproduced.
 - Behind Java's game menu, the death background is not drawn.
