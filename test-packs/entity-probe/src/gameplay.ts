@@ -284,7 +284,7 @@ define("native-actor-sweep", "entities", async (player) => {
   // A carved pumpkin stops the enderman from aggro-teleporting while the shader pack finishes compiling.
   const equippable = equipment(player);
   equippable.setEquipment(EquipmentSlot.Head, new ItemStack("minecraft:carved_pumpkin", 1));
-  system.runTimeout(() => equippable.setEquipment(EquipmentSlot.Head), 160);
+  system.runTimeout(() => equippable.setEquipment(EquipmentSlot.Head), 120);
   player.addEffect("night_vision", 600, { showParticles: false });
   player.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
   // Cover the whole grid so the player and the actors stay on the arena. Wood keeps silverfish from burrowing.
@@ -325,8 +325,9 @@ define("native-actor-sweep", "entities", async (player) => {
   // an egg or snowball stays visible for the client's first frame.
   SWEEP_NON_LIVING.forEach((id, index) =>
     spawn(id, position(18 + (index % 4) * 2, 4, 18 + Math.floor(index / 4) * 2)));
-  // Spawn the enderman after the shader pack compiles, so its first sample happens before it can teleport.
-  await new Promise((resolve) => system.runTimeout(resolve, 60));
+  // Spawn the enderman after the screenshot and the shader compile, so its first sample happens before it can
+  // teleport once the pumpkin comes off.
+  await new Promise((resolve) => system.runTimeout(resolve, 140));
   spawn("enderman", position(0, 1, 10));
   // The sweep measures actor models, so clear incidental held items that need arm bones.
   const clearHeld = () => {
