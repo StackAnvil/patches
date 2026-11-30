@@ -72,6 +72,7 @@ export const allGameplayCaseIds = [
   ...complexGameplayCaseIds,
   ...geyserCaseIds,
   "offhand-block-place",
+  "native-actor-sweep",
 ] as const;
 export type GameplayCaseId = (typeof allGameplayCaseIds)[number];
 export type GameplayPhase = "prepare" | "start" | "verify" | "invalidate";
@@ -1264,6 +1265,11 @@ async function driveGameplay(
         join(root, ".stackanvil", "integration"),
       ]);
       await Bun.sleep(7500);
+      return;
+    }
+    case "native-actor-sweep": {
+      // Give the client time to select renderers before the runner captures the after screenshot.
+      await Bun.sleep(10_000);
       return;
     }
     case "armored-zombie-render": {

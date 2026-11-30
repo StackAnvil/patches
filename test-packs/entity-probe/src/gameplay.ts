@@ -237,6 +237,41 @@ define("armored-zombie-render", "equipment", async (player) => {
     expected: "A zombie wears an iron helmet, an iron chestplate and diamond boots for the render screenshot." };
 });
 
+const SWEEP_ACTORS = [
+  "allay", "armadillo", "axolotl", "bat", "bee", "blaze", "bogged", "breeze", "camel", "camel_husk",
+  "cat", "cave_spider", "chicken", "cod", "copper_golem", "cow", "creaking", "creeper", "dolphin",
+  "donkey", "drowned", "elder_guardian", "enderman", "endermite", "evocation_illager", "fox", "frog",
+  "ghast", "glow_squid", "goat", "guardian", "happy_ghast", "hoglin", "horse", "husk", "iron_golem",
+  "llama", "magma_cube", "mooshroom", "mule", "nautilus", "ocelot", "panda", "parched", "parrot",
+  "phantom", "pig", "piglin", "piglin_brute", "pillager", "polar_bear", "pufferfish", "rabbit",
+  "ravager", "salmon", "sheep", "shulker", "silverfish", "skeleton", "skeleton_horse", "slime",
+  "sniffer", "snow_golem", "spider", "squid", "stray", "strider", "sulfur_cube", "tadpole",
+  "trader_llama", "tropicalfish", "turtle", "vex", "villager_v2", "vindicator", "wandering_trader",
+  "warden", "witch", "wither_skeleton", "wolf", "zoglin", "zombie", "zombie_horse",
+  "zombie_nautilus", "zombie_pigman", "zombie_villager_v2"
+];
+
+define("native-actor-sweep", "entities", async (player) => {
+  await prepareArena(player);
+  player.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
+  let spawned = 0;
+  const failed = [];
+  SWEEP_ACTORS.forEach((id, index) => {
+    try {
+      const entity = player.dimension.spawnEntity(`minecraft:${id}`, position(-12 + (index % 13) * 2, 1, 4 + Math.floor(index / 13) * 2));
+      entity.addTag(ENTITY_TAG);
+      entity.addEffect("slowness", 600, { amplifier: 255, showParticles: false });
+      entity.addEffect("weakness", 600, { amplifier: 255, showParticles: false });
+      spawned++;
+    } catch {
+      failed.push(id);
+    }
+  });
+  await nextTick();
+  return { spawned, failed };
+}, (_player, fixture) => ({ passed: fixture.spawned === SWEEP_ACTORS.length, observed: fixture,
+  expected: "All configured vanilla actor types spawn in front of the player, so the client log reports how each type renders." }));
+
 async function prepareShieldProjectile(player, withShield) {
   await prepareArena(player);
   for (let z = 0; z <= 5; z++) {
