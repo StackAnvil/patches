@@ -253,7 +253,8 @@ const SWEEP_ACTORS = [
 
 // Non-living client entity definitions that a summon command can create.
 const SWEEP_NON_LIVING = [
-  "arrow", "egg", "ender_crystal", "fireworks_rocket", "snowball", "wind_charge_projectile", "xp_orb"
+  "arrow", "egg", "ender_crystal", "fireworks_rocket", "snowball", "splash_potion",
+  "wind_charge_projectile", "xp_bottle", "xp_orb"
 ];
 
 // Bedrock marks these actors not summonable: only gameplay creates them. The sweep leaves the player in survival
@@ -272,8 +273,6 @@ const SWEEP_EXCLUDED = {
   leash_knot: "a leash knot needs a player lead action",
   lingering_potion: "a lingering potion needs dragon breath",
   thrown_trident: "a trident throw needs a player or drowned action this lab run does not capture",
-  splash_potion: "the tinted splash potion uses the native enchanted glint material",
-  xp_bottle: "the experience bottle uses the native enchanted glint material",
 };
 
 define("native-actor-sweep", "entities", async (player) => {
