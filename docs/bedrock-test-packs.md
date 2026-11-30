@@ -75,7 +75,7 @@ That list also contains the [complex gameplay](#complex-gameplay) cases and the 
 | `minecart-dismount` | Ride a minecart along powered rails, then press Shift | The player dismounts after the minecart travels more than two blocks and stays within three blocks of the dismount point. |
 | `shield-projectile-baseline` | Stand without a shield in front of a skeleton | An arrow hits the player and causes damage. |
 | `armored-zombie-render` | Spawn a slowed zombie in iron helmet, iron chestplate and diamond boots and take a Java screenshot | The zombie exists, and Bedrock reports the three armor pieces when its equipment is readable from scripts. |
-| `native-actor-sweep` | Run explicitly with `--gameplay-cases native-actor-sweep` to spawn 86 configured vanilla actor types | All 86 types spawn. Check the Java client log for renderer selections and fallback reasons. |
+| `native-actor-sweep` | Run explicitly with `--gameplay-cases native-actor-sweep` to spawn 86 configured vanilla actor types | All 86 types spawn and log a native decision on the plain and shader clients. The capture includes iron and leather horse armor and a llama carpet. |
 | `shield-projectile-block` | Hold the offhand shield up in front of a skeleton | An arrow hits while the shield is raised and causes no damage. |
 | `crafting-manual-sticks` | Place two planks in a crafting table grid and take the output | The player has four sticks and no planks. |
 | `crafting-book-sticks` | Choose the stick recipe from the recipe book and take the output | The player has four sticks and no planks. |

@@ -240,7 +240,7 @@ define("armored-zombie-render", "equipment", async (player) => {
 const SWEEP_ACTORS = [
   "allay", "armadillo", "axolotl", "bat", "bee", "blaze", "bogged", "breeze", "camel", "camel_husk",
   "cat", "cave_spider", "chicken", "cod", "copper_golem", "cow", "creaking", "creeper", "dolphin",
-  "donkey", "drowned", "elder_guardian", "enderman", "endermite", "evocation_illager", "fox", "frog",
+  "donkey", "drowned", "elder_guardian", "endermite", "evocation_illager", "fox", "frog",
   "ghast", "glow_squid", "goat", "guardian", "happy_ghast", "hoglin", "horse", "husk", "iron_golem",
   "llama", "magma_cube", "mooshroom", "mule", "nautilus", "ocelot", "panda", "parched", "parrot",
   "phantom", "pig", "piglin", "piglin_brute", "pillager", "polar_bear", "pufferfish", "rabbit",
@@ -248,17 +248,25 @@ const SWEEP_ACTORS = [
   "sniffer", "snow_golem", "spider", "squid", "stray", "strider", "sulfur_cube", "tadpole",
   "trader_llama", "tropicalfish", "turtle", "vex", "villager_v2", "vindicator", "wandering_trader",
   "warden", "witch", "wither_skeleton", "wolf", "zoglin", "zombie", "zombie_horse",
-  "zombie_nautilus", "zombie_pigman", "zombie_villager_v2"
+  "zombie_nautilus", "zombie_pigman", "zombie_villager_v2", "enderman"
 ];
 
 define("native-actor-sweep", "entities", async (player) => {
   await prepareArena(player);
+  // Night keeps foxes awake and moves the enderman to the far row, out of its aggro range.
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set midnight");
+  // A carved pumpkin stops the enderman from aggro-teleporting while the shader pack finishes compiling.
+  const equippable = equipment(player);
+  equippable.setEquipment(EquipmentSlot.Head, new ItemStack("minecraft:carved_pumpkin", 1));
+  system.runTimeout(() => equippable.setEquipment(EquipmentSlot.Head), 160);
+  player.addEffect("night_vision", 600, { showParticles: false });
   player.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
   let spawned = 0;
   const failed = [];
-  SWEEP_ACTORS.forEach((id, index) => {
+  const spawn = (id, at) => {
     try {
-      const entity = player.dimension.spawnEntity(`minecraft:${id}`, position(-12 + (index % 13) * 2, 1, 4 + Math.floor(index / 13) * 2));
+      const entity = player.dimension.spawnEntity(`minecraft:${id}`, at);
       entity.addTag(ENTITY_TAG);
       entity.addEffect("slowness", 600, { amplifier: 255, showParticles: false });
       entity.addEffect("weakness", 600, { amplifier: 255, showParticles: false });
@@ -266,7 +274,34 @@ define("native-actor-sweep", "entities", async (player) => {
     } catch {
       failed.push(id);
     }
-  });
+  };
+  SWEEP_ACTORS.filter((id) => id !== "enderman").forEach((id, index) =>
+    spawn(id, position(-12 + (index % 13) * 2, 1, 4 + Math.floor(index / 13) * 2)));
+  // Spawn the enderman after the shader pack compiles, so its first sample happens before it can teleport.
+  await new Promise((resolve) => system.runTimeout(resolve, 60));
+  spawn("enderman", position(0, 1, 10));
+  // The sweep measures actor models, so clear incidental held items that need arm bones.
+  for (const entity of player.dimension.getEntities({ tags: [ENTITY_TAG] })) {
+    const gear = entity.getComponent("minecraft:equippable");
+    if (gear) {
+      gear.setEquipment(EquipmentSlot.Mainhand);
+      gear.setEquipment(EquipmentSlot.Offhand);
+    }
+    const container = entity.getComponent("minecraft:inventory")?.container;
+    if (container) for (let slot = 0; slot < container.size; slot++) container.setItem(slot);
+  }
+  // Capture the equipment variants: leather and iron horse armor, and a llama carpet.
+  const equip = (type, item) => {
+    const [entity] = player.dimension.getEntities({ type, tags: [ENTITY_TAG], maxDistance: 32 });
+    entity?.getComponent("minecraft:equippable")?.setEquipment(EquipmentSlot.Body, new ItemStack(item, 1));
+  };
+  equip("minecraft:horse", "minecraft:iron_horse_armor");
+  equip("minecraft:llama", "minecraft:white_carpet");
+  // The extra leather-armored horse is a capture fixture, not one of the configured actor types.
+  const leather = player.dimension.spawnEntity("minecraft:horse", position(-8, 1, 6));
+  leather.addTag(ENTITY_TAG);
+  leather.getComponent("minecraft:equippable")?.setEquipment(EquipmentSlot.Body,
+      new ItemStack("minecraft:leather_horse_armor", 1));
   await nextTick();
   return { spawned, failed };
 }, (_player, fixture) => ({ passed: fixture.spawned === SWEEP_ACTORS.length, observed: fixture,

@@ -971,7 +971,11 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
       "main",
       new Error("Gameplay cases require java-bedrock or java-geyser."),
     );
-  if ((entityProbe || gameplayCases.length > 0 || resourceProbe) && modpackOnly)
+  if (
+    (entityProbe || gameplayCases.length > 0 || resourceProbe) &&
+    modpackOnly &&
+    !(shaders && gameplayCases.length > 0)
+  )
     return yield* labError("main", new Error("Probe cases require the plain Java client run."));
   if ((yield* optionalEnv("STACKANVIL_USE_DESKTOP")) === "1")
     return yield* labError(
@@ -1042,6 +1046,7 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
       let modpackProxy = proxy;
       let modpackBedrock = proxyBedrock;
       const proxyLogStart = (yield* textFileEffect(proxy.log)).length;
+      const shaderGameplay = modpackOnly && shaders && gameplayCases.length > 0;
       const firstClientLog = !modpackOnly
         ? yield* javaJoinEffect(
             route,
@@ -1054,7 +1059,19 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
             resourceProbe ? { variant: "a", label: "a-first" } : undefined,
             probeFailures,
           )
-        : "";
+        : shaderGameplay
+          ? yield* javaJoinEffect(
+              route,
+              "shaders",
+              dir,
+              { ...proxy, log: proxyBedrock.log, proxyLog: proxy.log },
+              proxyBedrock,
+              false,
+              gameplayCases,
+              undefined,
+              probeFailures,
+            )
+          : "";
       if (
         resourceProbe &&
         (yield* textFileEffect(proxy.log)).includes(
@@ -1149,7 +1166,7 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
         print("PASS resource pack cache: changed content produced a new conversion.");
         modpackProxy = changedProxy;
         modpackBedrock = changedServer;
-      } else if (gameplayCases.length > 0) {
+      } else if (gameplayCases.length > 0 && !modpackOnly) {
         yield* javaJoinEffect(route, "plain", dir, {
           ...proxy,
           log: proxyBedrock.log,
@@ -1157,7 +1174,7 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
         });
         print("PASS gameplay reconnect: the Java client rejoined the same Bedrock world.");
       }
-      if (!plainOnly)
+      if (!plainOnly && !shaderGameplay)
         yield* javaJoinEffect(route, shaders ? "shaders" : "optimized", dir, {
           ...modpackProxy,
           log: modpackBedrock.log,
