@@ -266,6 +266,7 @@ const SWEEP_TRIGGERED = [
 // Actors the probe cannot create because only a specific player or boss action produces them.
 const SWEEP_EXCLUDED = {
   dragon_fireball: "a dragon fireball needs an ender dragon fight",
+  item: "Bedrock item entities have no client entity definition and use the Java item renderer",
   ender_pearl: "a thrown ender pearl needs a player use action",
   fishing_hook: "a fishing hook needs a player casting action",
   leash_knot: "a leash knot needs a player lead action",
