@@ -67,6 +67,18 @@ emission products with those private native results. Resource simulation,
 rendered output, later physics and additional block materials remain
 separate verification requirements.
 
+DEATH starts a 20-tick death counter on living actors, and POOF follows
+when it ends. The Bedrock client draws the death cloud when the death
+animation ends and the body disappears, not when DEATH arrives. Paired
+1.26.60.5 captures at 30 fps show a /kill'ed pig tipping over with the
+red hurt tint and its white cloud replacing the body 1.0 s later. The
+local player shows the same sequence behind the death camera. It
+previously got no cloud at all, because POOF skipped the client player.
+The client player ticks on CLIENT_TICK_END, so it follows the same rule.
+Health above zero (respawn or heal) cancels a pending cloud. If the
+server removes a dying actor first, the cloud is sent just before the
+removal. Non-living actors keep the immediate POOF.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeFishingEvent.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeFishingEvent.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..30e00a25db14e52a3ec3194170e1efa4612d9324
@@ -318,8 +330,89 @@ index fa627e203674a226a8f86f4e141e5a22b3a62b11..a7d03dc923b250b7031c3dd424e370f9
          levelSoundEvent.write(BedrockTypes.OPTIONAL_POSITION_3F, null); // fire at position
          levelSoundEvent.send(BedrockProtocol.class, false);
      }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
+index 78f5d211b5117bf2e9b846ad031c487418fa9e4d..badaf6f7d7a2c63104d55e4d91c06e9e878725ad 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
+@@ -27,8 +27,10 @@ import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
+ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.UnderwaterMovementAttribute;
++import net.raphimc.viabedrock.api.util.PacketFactory;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
++import net.raphimc.viabedrock.protocol.data.enums.java.EntityEvent;
+ import net.raphimc.viabedrock.protocol.data.enums.java.UpdateMobEffectFlag;
+ import net.raphimc.viabedrock.protocol.data.generated.java.Attributes;
+ import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
+@@ -43,7 +45,12 @@ import java.util.logging.Level;
+ 
+ public class LivingEntity extends Entity {
+ 
++    /** The Bedrock death animation lasts 20 ticks; the white death cloud replaces the body when it ends. */
++    static final int DEATH_CLOUD_TICKS = 20;
++
+     protected final Map<String, EntityAttribute> attributes = new HashMap<>();
++    /** Ticks since the Bedrock death event while the death cloud is pending, otherwise -1. */
++    private int deathTicks = -1;
+     protected final Map<String, EntityEffect> effects = new HashMap<>();
+ 
+     public LivingEntity(final UserConnection user, final long uniqueId, final long runtimeId, final String type, final int javaId, final UUID javaUuid, final EntityTypes26_3 javaType) {
+@@ -55,6 +62,10 @@ public class LivingEntity extends Entity {
+     public void tick() {
+         super.tick();
+ 
++        if (this.tickDeathCloud()) {
++            this.spawnDeathCloud();
++        }
++
+         final Set<String> effectsToRemove = new HashSet<>();
+         for (EntityEffect effect : this.effects.values()) {
+             if (effect.duration().get() != -1 && effect.duration().decrementAndGet() <= 0) {
+@@ -168,11 +179,41 @@ public class LivingEntity extends Entity {
+         this.effects.clear();
+     }
+ 
++    /** Starts the death animation. The death cloud follows when it ends, as on the Bedrock client. */
++    public void startDeath() {
++        this.deathTicks = 0;
++    }
++
++    /** Advances the death animation and returns true once, on the tick its cloud is due. */
++    boolean tickDeathCloud() {
++        if (this.deathTicks < 0 || ++this.deathTicks < DEATH_CLOUD_TICKS) {
++            return false;
++        }
++        this.deathTicks = -1;
++        return true;
++    }
++
++    /** Spawns a still pending death cloud now, before the server removes the body. */
++    public void flushDeathCloud() {
++        if (this.deathTicks >= 0) {
++            this.deathTicks = -1;
++            this.spawnDeathCloud();
++        }
++    }
++
++    private void spawnDeathCloud() {
++        PacketFactory.sendJavaEntityEvent(this.user, this, EntityEvent.POOF);
++    }
++
+     public boolean isDead() {
+         return this.attributes.get("minecraft:health").computeClampedValue() <= 0F;
+     }
+ 
+     public void setHealth(final float health) {
++        if (health > 0F) {
++            // A respawned or healed actor has no pending death animation.
++            this.deathTicks = -1;
++        }
+         this.attributes.put("minecraft:health", this.attributes.get("minecraft:health").withValue(health));
+         this.refreshVehiclePrediction();
+     }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index 9aeba5406fa31b10961caf6acce6145f7600ca0b..2603221d1483d1e42a49e2153dddd173a065a999 100644
+index 9aeba5406fa31b10961caf6acce6145f7600ca0b..50038b35309ab1a8d54631996085bbb14f1a4174 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 @@ -43,6 +43,7 @@ import net.raphimc.viabedrock.api.model.RemotePlayerMovement;
@@ -347,7 +440,18 @@ index 9aeba5406fa31b10961caf6acce6145f7600ca0b..2603221d1483d1e42a49e2153dddd173
  import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
  import net.raphimc.viabedrock.protocol.storage.EntityTracker;
  import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
-@@ -552,6 +556,43 @@ public final class EntityPackets {
+@@ -461,6 +465,10 @@ public final class EntityPackets {
+             }
+             final ClientPlayerEntity clientPlayer = entityTracker.getClientPlayer();
+             final boolean dismountingPlayer = clientPlayer != null && clientPlayer.mountEntityRuntimeId() == entity.runtimeId();
++            if (entity instanceof LivingEntity livingEntity) {
++                // The server can remove a dying actor before this client's animation ends; keep its cloud.
++                livingEntity.flushDeathCloud();
++            }
+             entityTracker.removeEntity(entity);
+ 
+             wrapper.write(Types.VAR_INT_ARRAY_PRIMITIVE, new int[]{entity.javaId()}); // entity ids
+@@ -552,6 +560,43 @@ public final class EntityPackets {
                  hurt.send(BedrockProtocol.class);
              }
              switch (event) {
@@ -391,15 +495,27 @@ index 9aeba5406fa31b10961caf6acce6145f7600ca0b..2603221d1483d1e42a49e2153dddd173
                  case HURT -> {
                      final CompoundTag damageTypeRegistry = gameSession.getJavaRegistries().getCompoundTag(RegistryKeys.DAMAGE_TYPE);
                      final SharedTypes_Legacy_ActorDamageCause damageCause = SharedTypes_Legacy_ActorDamageCause.getByValue(data, SharedTypes_Legacy_ActorDamageCause.Override);
-@@ -579,6 +620,7 @@ public final class EntityPackets {
+@@ -573,12 +618,19 @@ public final class EntityPackets {
+                     if (entity instanceof LivingEntity livingEntity) {
+                         livingEntity.setHealth(0F);
+                         livingEntity.sendAttribute("minecraft:health");
++                        if (wasAlive) {
++                            // Native spawns the death cloud when the 20-tick death animation ends, for the local player too.
++                            livingEntity.startDeath();
++                        }
+                     }
+                     if (entity == entityTracker.getClientPlayer()) {
+                         PacketFactory.sendJavaLocalDeath(wrapper.user(), wasAlive);
                      }
                      if (entity != entityTracker.getClientPlayer()) {
                          entity.playSound("death");
-+                        PacketFactory.sendJavaEntityEvent(wrapper.user(), entity, EntityEvent.POOF);
++                        if (!(entity instanceof LivingEntity)) {
++                            PacketFactory.sendJavaEntityEvent(wrapper.user(), entity, EntityEvent.POOF);
++                        }
                      }
                  }
                  case SQUID_FLEEING -> {
-@@ -688,9 +730,13 @@ public final class EntityPackets {
+@@ -688,9 +740,13 @@ public final class EntityPackets {
                      dropLeash(wrapper.user(), entity);
                  }
                  default -> {
@@ -416,7 +532,7 @@ index 9aeba5406fa31b10961caf6acce6145f7600ca0b..2603221d1483d1e42a49e2153dddd173
                  }
              }
          });
-@@ -1081,6 +1127,34 @@ public final class EntityPackets {
+@@ -1081,6 +1137,34 @@ public final class EntityPackets {
          return new Position3f(feet.x(), feet.y() + actorBoxDimension(entity, ActorDataIds.RESERVED_054, 0F) * 0.85F, feet.z());
      }
  
@@ -799,6 +915,51 @@ index 0000000000000000000000000000000000000000..864c2bd28e943907c0e59b67c3c9255e
 +
 +    private static <T> T proxy(final Class<T> type, final InvocationHandler handler) {
 +        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/LivingEntityDeathCloudTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/LivingEntityDeathCloudTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7063bb7aaacd452abaf907f09591d64917df8dda
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/LivingEntityDeathCloudTest.java
+@@ -0,0 +1,39 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model.entity;
++
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_3;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class LivingEntityDeathCloudTest {
++
++    @Test
++    void deathCloudIsDueOnceWhenTheTwentyTickDeathAnimationEnds() {
++        final var entity = new LivingEntity(null, 1, 2, "minecraft:pig", 3, null, EntityTypes26_3.PIG);
++        assertFalse(entity.tickDeathCloud());
++        entity.startDeath();
++        for (int tick = 1; tick < LivingEntity.DEATH_CLOUD_TICKS; tick++) {
++            assertFalse(entity.tickDeathCloud(), "tick " + tick);
++        }
++        assertTrue(entity.tickDeathCloud());
++        assertFalse(entity.tickDeathCloud());
++    }
++
++    @Test
++    void respawningBeforeTheAnimationEndsCancelsTheCloud() {
++        final var entity = new LivingEntity(null, 1, 2, "minecraft:player", 3, null, EntityTypes26_3.PLAYER);
++        entity.startDeath();
++        entity.tickDeathCloud();
++        entity.setHealth(20F);
++        for (int tick = 0; tick < LivingEntity.DEATH_CLOUD_TICKS * 2; tick++) {
++            assertFalse(entity.tickDeathCloud());
++        }
 +    }
 +
 +}
