@@ -19,7 +19,7 @@ One disposition for every remaining limit in [the coverage table](bedrock-covera
 | Player inventory and crafting | Search across transfers | Blocked | Search text is a screen-controller field; no transfer reset/retain function identified. |
 | Fog and picking | Fluid-fog underwater appearance | Capture | Submerge in water, lava and powder snow; record 3 s each in native and add-on; compare color, start/end distance and entry timing. |
 | Fog and picking | Eye precision, picking order and shapes | Blocked + capture | Transport and 256-box parsing are implemented; capture an armor stand, zombie, boat and multi-box actor pick from the same eye position. |
-| Fog and picking | Volumetric and lava-resistance modes | Blocked | `volumetric` `0x14f605434`, `lava_resistance` `0x14f5e6009`; Java has no volumetric fog path. |
+| Fog and picking | Volumetric and lava-resistance modes | Blocked | `volumetric` `0x14f605434`, `lava_resistance` `0x14f5e6009`; medium selector `0x145383570` returns water/lava/powder/air/weather only, and Java has no volumetric fog path. |
 | Fog and picking | End sky sampling | Blocked | End sky load `0x1453484d0-0x14534d318`; fog color sample and flash consumer unidentified. |
 | Locator bar | Full HUD replacement | Blocked | The add-on resolves `hud.exp_progress_bar_and_hotbar`; no full HUD scene host. |
 | Locator bar | Pixel comparison | Capture | Capture the native and add-on locator at 1280×720 with two waypoints; compare background slices, marker pixels and alpha. |
@@ -29,7 +29,7 @@ One disposition for every remaining limit in [the coverage table](bedrock-covera
 | Camera | Death activation timing, angles, postures, fluids, portrait, transitions | Capture | Die in lava, on land and in the End; record 3 s at 60 fps; compare activation time, tilt, portrait scale and respawn transition. |
 | Movement and effects | Full trajectories, pose, readiness, ground state, timing | Capture | Run, jump, fall and swim a fixed 10 s route; log server position and compare interpolation and ground state. |
 | Lighting | End flash sky direction and sound timing | Capture | Kill the dragon; record the flash frames and audio; compare sky direction and sound start/stop. |
-| Lighting | Lightmap remap flag and brightening term | Blocked | Builder `0x145aee4c0-0x145aeeba2`, vtable `0x14f2d0fe0`/`0x14f2ec7f0`; the dispatcher supplying the flag and stack term is unidentified. |
+| Lighting | Lightmap remap flag and brightening term | Blocked + capture | Builder `0x145aee4c0-0x145aeeba2`, factory `0x146bf1d50-0x146bf1da8`, vtables `0x14f2d0fe0`/`0x14f2ec7f0`; virtual dispatch prevents a static call-site xref. Capture with brightness 0/50/100 and fancy graphics on/off and compare lightmap corners. |
 | Fonts and UI | Complete screens, pack faces, OreUI fallback, viewports | Capture | Open the same screen at 1280×720, 1920×1080 and 2560×1440; compare layout and glyph faces. |
 | World resources | Pose and audio behavior | Capture | Play each cat/sound control; capture the pose and audio start. |
 | World resources | Pack-size guard | Blocked | Java/proxy caps: 1 GiB expanded archive, 1 GiB downloads, 4096×4096 images, 1 GiB LRU cache; native has no matching limit and removing the guard risks the heap. |
