@@ -1251,7 +1251,18 @@ async function driveGameplay(
       return;
     }
     case "shield-projectile-baseline": {
-      await Bun.sleep(11_000);
+      // The skeleton spawns after two seconds; capture its held bow before it starts shooting.
+      await Bun.sleep(3500);
+      await ui([
+        "ui",
+        "screenshot",
+        "skeleton-held-bow",
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
+      await Bun.sleep(7500);
       return;
     }
     case "shield-projectile-block": {
