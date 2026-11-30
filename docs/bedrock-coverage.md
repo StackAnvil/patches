@@ -45,7 +45,7 @@ No complete area has verified Bedrock parity.
 
 ## Blocked gaps
 
-These limits cannot be closed from the current checkout without new native evidence or a platform capability. Rows also name verification-only gaps that need a capture; the entries below record the behavior or data limits that cannot be implemented from the checkout:
+These limits cannot be closed from the current checkout without new native evidence or a platform capability. Rows also name verification-only gaps that need a capture; the entries below record the behavior or data limits that cannot be implemented from the checkout, and the verification-only section lists every capture-bound row:
 
 - Held-block air and entity dispatch: REA analyzed the air-use caller at `0x146586248` in `0x146584810-0x14658636e`. The function calls air use `0x14376e0c0` behind component and block/entity predicates, and `0x141ace1f0` is an untyped component predicate. No function in this slice returns a typed block/entity/air target, so the entity target order is still unidentified and needs the use-item target query or a native capture.
 - Ground dust: `GROUND_DUST` is `ActorEvent` value 38 (`ActorEvent.java`). The name string at `0x14f7c761d` is only the enum member; the function `0x143a97950-0x143a97adc` builds the `ActorEventPacketPayload` schema fields `Target Runtime ID` (`0x14f7cc850`), `Event ID` (`0x14f7cc604`), `Data` (`0x14f60c1e7`) and `Fire At Position` (`0x14f58760b`), not a particle spawn. Core `EntityPackets` drops the event: `GROUND_DUST` falls to the default branch and `javaEntityEvent` returns null. The native actor-event spawn site, particle parameters and remote-actor gate are unidentified. The current “native likely shows none for remote actors” note is unconfirmed; needs the native handler or a capture.
@@ -84,6 +84,27 @@ These limits cannot be closed from the current checkout without new native evide
 - Boats: the core `BoatEntity` maps only the native eye offset and rotation, and the add-on predicts with Java boat physics (`MixinBoatPhysicsState`, `BedrockBoatInput`). Native `minecraft:boat` (`0x14f54069c`), `BuoyancyComponent`, and `SharedTypes::v1_26_60::BuoyancyComponentDefinition` carry the buoyancy and impulse behavior. The native motion components are not translated and no trajectory capture exists. Needs the native motion components or a water-boat capture.
 - Complete inventory and workbench UI: the core resolves `crafting.crafting_screen` (`0x14f595da4`) and the pocket variants through `PlayerInventoryUi`, but recipe families beyond the captured controls and complete workbench presentation still need native captures. Needs the remaining recipe-family controls or a native capture.
 - Lighting ambient occlusion, Vibrant Visuals and clouds: the core cancels `GRAPHICS_OVERRIDE_PARAMETER` at `UnhandledPackets.java:31` because the native Vibrant Visuals parameters have no Java renderer. Java owns ambient occlusion and cloud rendering, and no native AO or cloud parameters are transported. Needs a Java renderer for the native graphics parameters or a native render pass.
+
+### Verification-only gaps
+
+These rows already implement the behavior and have focused tests, but no paired native/add-on capture exists in the repository to confirm the rendered result:
+
+- World resources: broader pose and audio comparisons, and the native pack-size limit.
+- Held block placement: moving repeats and height retries.
+- Fonts and UI: complete screens, pack-specific faces, OreUI layout fallback, mixed or scaled aliases and broader viewports.
+- Death screen: native screen captures.
+- Signs: in-game text wrapping.
+- Containers: the subchunk drop control.
+- Food use: broader movement timing.
+- Cooking: unsupported-binding fallback scenes.
+- Skins and appearance: broader wardrobe masking, profile/LOD and remote appearances, plus account/platform flows.
+- Camera: death activation timing, varied angles and postures, other fluid effects, portrait scaling and transitions.
+- Movement and effects: full trajectories, pose parity, readiness, ground state and exact timing.
+- Mounts and vehicles: adverse networks and live server-driven mounts (horse/other-seat trajectories are in the blocked list).
+- Lighting: End flash sky direction and sound timing, and the two lightmap builder inputs.
+- Platforms: Windows and macOS launcher, account and rendering paths.
+
+Each needs a native capture compared against the add-on. No code change can close them from the checkout.
 
 ## Reported regressions
 
