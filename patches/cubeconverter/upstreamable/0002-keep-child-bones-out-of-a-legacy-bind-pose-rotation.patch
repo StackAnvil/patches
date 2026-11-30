@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:44:42 +0100
+Subject: [PATCH] fix(geometry): keep child bones out of a legacy bind pose
+ rotation
+
+Legacy Bedrock geometry (format 1.8.0) stores some bone orientations
+only in bind_pose_rotation. Since #9 the parser read it as the bone's
+rest rotation, so every child bone inherited it. The vanilla llama,
+cat, ocelot, fox, panda, polar bear, sheep, turtle, rabbit and parrot
+bodies carry a bind pose of [90, 0, 0] (or -20 and 28.287 for the
+rabbit and parrot), and their legs and heads are child bones authored
+in model space. Those legs stuck straight out sideways instead of
+hanging down.
+
+Apply the bind pose to the bone's own cubes about the bone pivot
+instead. The bone's rest rotation stays zero, so the body cube keeps
+the orientation from #9, "-this" in the v1.8 setup animations still
+evaluates to zero, and child bones keep their authored orientation.
+Native Bedrock 1.26.60.5 draws llama legs hanging down from the same
+geometry.llama.v1.8 bones, which only this reading produces.
+
+Format 1.8.0 has no cube rotation, so a bind pose only meets unrotated
+cubes. A cube's own rotation keeps precedence, and an explicit bone
+"rotation" still overrides the bind pose as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/org/cube/converter/parser/bedrock/geometry/BedrockGeometryParser.java b/src/main/java/org/cube/converter/parser/bedrock/geometry/BedrockGeometryParser.java
+index f90d1d7fd20bf7c1301f2666a1b9c38a44b1c9b4..dc4bfdcfefe26bc149782675306c6199ed484215 100644
+--- a/src/main/java/org/cube/converter/parser/bedrock/geometry/BedrockGeometryParser.java
++++ b/src/main/java/org/cube/converter/parser/bedrock/geometry/BedrockGeometryParser.java
+@@ -65,13 +65,17 @@ public class BedrockGeometryParser {
+         return geometries;
+     }
+ 
+-    // Older geometry stores a bone's rest orientation only as bind_pose_rotation. Native animations
+-    // place it beneath their channels like rotation: the v1.8 cow body sets bind_pose_rotation [90, 0, 0]
+-    // and its setup animation resets the body with "-this", while the v1.0 body without a bind pose
+-    // uses "90 - this". Without it, the villager and zombie villager hat brims stand upright.
+-    private static JsonArray restRotation(final JsonObject bone) {
+-        if (bone.get("rotation") instanceof JsonArray rotation) {
+-            return rotation;
++    // Older geometry (format 1.8.0) stores some bone orientations only as bind_pose_rotation. Bedrock
++    // applies it to the bone's own cubes about the bone pivot, and child bones keep their authored
++    // model-space orientation. Native animations place it beneath their channels: the v1.8 llama body
++    // sets bind_pose_rotation [90, 0, 0] and its setup animation resets the body with "-this", while
++    // the v1.0 body without a bind pose uses "90 - this". The llama legs are children of that body and
++    // hang straight down, so the bind pose must not rotate them. Without the bind pose, the villager
++    // and zombie villager hat brims stand upright. Format 1.8.0 has no cube rotation, so a bind pose
++    // only meets unrotated cubes; a cube's own rotation keeps precedence.
++    private static JsonArray bindPoseRotation(final JsonObject bone) {
++        if (bone.get("rotation") instanceof JsonArray) {
++            return null;
+         }
+         return bone.get("bind_pose_rotation") instanceof JsonArray rotation ? rotation : null;
+     }
+@@ -92,7 +96,8 @@ public class BedrockGeometryParser {
+             final String name = boneObject.get("name").getAsString();
+ 
+             final Position3V parentPivot = new Position3V(boneObject.getAsJsonArray("pivot"));
+-            final Position3V boneRotation = new Position3V(restRotation(boneObject));
++            final Position3V boneRotation = new Position3V(boneObject.get("rotation") instanceof JsonArray rotation ? rotation : null);
++            final JsonArray bindPoseRotation = bindPoseRotation(boneObject);
+ 
+             // parentPivot.setX(-parentPivot.getX());
+             // boneRotation.setX(-boneRotation.getX());
+@@ -115,8 +120,9 @@ public class BedrockGeometryParser {
+                 JsonObject cubeObject = cubeElement.getAsJsonObject();
+                 final Position3V position = new Position3V(cubeObject.getAsJsonArray("origin"));
+                 final Position3V size = new Position3V(cubeObject.getAsJsonArray("size"));
+-                final Position3V pivot = new Position3V(cubeObject.getAsJsonArray("pivot"));
+-                final Position3V rotation = new Position3V(cubeObject.getAsJsonArray("rotation"));
++                final boolean bindPose = bindPoseRotation != null && !(cubeObject.get("rotation") instanceof JsonArray);
++                final Position3V pivot = bindPose ? parentPivot.clone() : new Position3V(cubeObject.getAsJsonArray("pivot"));
++                final Position3V rotation = new Position3V(bindPose ? bindPoseRotation : cubeObject.getAsJsonArray("rotation"));
+                 // pivot.setX(-pivot.getX());
+ 
+                 // rotation.setX(-rotation.getX());
+diff --git a/src/test/java/org/cube/converter/parser/bedrock/geometry/BedrockGeometryBindPoseTest.java b/src/test/java/org/cube/converter/parser/bedrock/geometry/BedrockGeometryBindPoseTest.java
+index d4e9cae8940373e4388d5c6c09d90e28d422914a..fd1094937ceb52e4f6e1800db1fdef233c88c875 100644
+--- a/src/test/java/org/cube/converter/parser/bedrock/geometry/BedrockGeometryBindPoseTest.java
++++ b/src/test/java/org/cube/converter/parser/bedrock/geometry/BedrockGeometryBindPoseTest.java
+@@ -15,17 +15,39 @@ class BedrockGeometryBindPoseTest {
+                   {"name":"brim","parent":"head","pivot":[0.0,24.0,0.0],"bind_pose_rotation":[-90.0,0.0,0.0],
+                    "cubes":[{"origin":[-8.0,16.0,-6.0],"size":[16.0,16.0,1.0],"uv":[30.0,47.0],"inflate":0.1}]}]}}
+                 """).get(0);
+-        assertRotation(0, 0, 0, model.getParents().get(0).getRotation());
+-        assertRotation(-90, 0, 0, model.getParents().get(1).getRotation());
++        final var brim = model.getParents().get(1).getCubes().get(0);
++        assertRotation(-90, 0, 0, brim.getRotation());
++        assertRotation(0, 24, 0, brim.getPivot());
++    }
++
++    @Test
++    void legacyBindPoseRotationLeavesChildBonesUpright() {
++        // geometry.llama.v1.8 from the vanilla resource pack, reduced to the body and one leg.
++        final var model = BedrockGeometryParser.parse("""
++                {"format_version":"1.8.0","geometry.llama.v1.8":{"texturewidth":128,"textureheight":64,"bones":[
++                  {"name":"body","pivot":[0.0,19.0,2.0],"bind_pose_rotation":[90.0,0.0,0.0],
++                   "cubes":[{"origin":[-6.0,11.0,-5.0],"size":[12,18,10],"uv":[29,0]}]},
++                  {"name":"leg0","parent":"body","pivot":[-3.5,14.0,6.0],
++                   "cubes":[{"origin":[-5.5,0.0,4.0],"size":[4,14,4],"uv":[29,29]}]}]}}
++                """).get(0);
++        final var body = model.getParents().get(0);
++        final var leg = model.getParents().get(1);
++        assertRotation(0, 0, 0, body.getRotation());
++        assertRotation(90, 0, 0, body.getCubes().get(0).getRotation());
++        assertRotation(0, 0, 0, leg.getRotation());
++        assertRotation(0, 0, 0, leg.getCubes().get(0).getRotation());
+     }
+ 
+     @Test
+     void explicitRotationTakesPrecedenceOverTheBindPose() {
+         final var model = BedrockGeometryParser.parse("""
+                 {"format_version":"1.12.0","minecraft:geometry":[{"description":{"identifier":"geometry.cape"},"bones":[
+-                  {"name":"cape","pivot":[0.0,24.0,3.0],"rotation":[0.0,180.0,0.0],"bind_pose_rotation":[0.0,90.0,0.0]}]}]}
++                  {"name":"cape","pivot":[0.0,24.0,3.0],"rotation":[0.0,180.0,0.0],"bind_pose_rotation":[0.0,90.0,0.0],
++                   "cubes":[{"origin":[-5.0,8.0,3.0],"size":[10,16,1],"uv":[0,0]}]}]}]}
+                 """).get(0);
+-        assertRotation(0, 180, 0, model.getParents().get(0).getRotation());
++        final var cape = model.getParents().get(0);
++        assertRotation(0, 180, 0, cape.getRotation());
++        assertRotation(0, 0, 0, cape.getCubes().get(0).getRotation());
+     }
+ 
+     private static void assertRotation(final float x, final float y, final float z, final Position3V rotation) {
