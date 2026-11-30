@@ -287,6 +287,7 @@ define("native-actor-sweep", "entities", async (player) => {
   system.runTimeout(() => equippable.setEquipment(EquipmentSlot.Head), 120);
   player.addEffect("night_vision", 600, { showParticles: false });
   player.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
+  player.addEffect("fire_resistance", 600, { amplifier: 255, showParticles: false });
   // Cover the whole grid so the player and the actors stay on the arena. Wood keeps silverfish from burrowing.
   for (let x = -13; x <= 13; x++) {
     for (let z = -1; z <= 17; z++) {
