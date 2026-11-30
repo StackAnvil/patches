@@ -38,7 +38,17 @@ Removing that waypoint preserves the player marker.
 After a dimension change, BDS explicitly hides a scripted waypoint from the other dimension.
 
 These controls do not reproduce the reported missing locator bar.
-Legacy-only player updates, full HUD definition overrides, custom textures, and the original reported server remain unverified.
+The original reported server remains unverified.
+
+## Layout, arrows and actor positions
+
+Bedrock 1.26.60.5 draw `0x145745690` derives the layout from the `locator_bar` control rect. The icon extent is `size * 5 + max(0, height - 3)`, which is `size * 5 + 2` for the vanilla 5-unit bar. Arrows measure `(height + 2) x (height - 1)` and sit `height + 0.5` or `height + 1.5` from the bar center. The up arrow draws above the bar and the down arrow below it. Vanilla `hud_screen.json` makes the control 180 units wide in spectator mode and 182 otherwise.
+
+The draw smooths only visible groups and clears the smoothed position of hidden ones, so a group that is shown again starts at its target. A texture path of 1024 bytes or more is skipped. Actor update `0x1425147e0` places a bound marker at the actor's Bedrock position, which is above the Java position for players, boats, falling blocks and TNT. It never reads `PlayerLocation` data, so legacy-only player updates show no marker on native or Java clients.
+
+`LocatorBarProjectionTest` and `LocatorBarMotionTest` cover the height-dependent extent, the spectator width, the path limit and the restart after hiding.
+
+Pack overrides of the `locator_bar` control geometry are not resolved, and the control alpha that scales native draws is not modeled. These limits need an override fixture and a native capture.
 
 Requires the [HUD visibility hooks](0021-apply-server-element-visibility-restrictions.pr.md).
 
