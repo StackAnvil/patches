@@ -46,6 +46,8 @@ Bedrock 1.26.60.5 draw `0x145745690` derives the layout from the `locator_bar` c
 
 The draw smooths only visible groups and clears the smoothed position of hidden ones, so a group that is shown again starts at its target. A texture path of 1024 bytes or more is skipped. Actor update `0x1425147e0` places a bound marker at the actor's Bedrock position, which is above the Java position for players, boats, falling blocks and TNT. It never reads `PlayerLocation` data, so legacy-only player updates show no marker on native or Java clients.
 
+Before it draws any group, the same draw resolves the four dot images and both arrows at `0x1457457bc..0x14574598e` and returns at `0x145745991` when one stays unresolved. A partial image set therefore leaves the bar background without markers. `LocatorBarImagesTest` covers this gate.
+
 `LocatorBarProjectionTest` and `LocatorBarMotionTest` cover the height-dependent extent, the spectator width, the path limit and the restart after hiding.
 
 Pack overrides of the `locator_bar` control geometry are not resolved, and the control alpha that scales native draws is not modeled. These limits need an override fixture and a native capture.
