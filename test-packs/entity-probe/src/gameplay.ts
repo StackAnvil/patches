@@ -403,6 +403,79 @@ define("native-actor-sweep", "entities", async (player) => {
   observed: fixture,
   expected: "Every summonable living and non-living actor spawns, the ranged mobs and angry llama create the triggered projectiles, and the player-only actions stay listed as exclusions." }));
 
+define("native-llama-carpet", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set noon");
+  player.addEffect("resistance", 400, { amplifier: 255, showParticles: false });
+  player.setGameMode(GameMode.Creative);
+  // A one-block pedestal puts the llama's body at the camera's horizontal crosshair.
+  blockAt(arena.dimension, 0, 0, 4).setType("minecraft:stone");
+  const llama = player.dimension.spawnEntity("minecraft:llama", position(0.5, 1, 4));
+  llama.addTag(ENTITY_TAG);
+  // Spawn events can produce a cria; grow it before the taming and carpet interactions.
+  try {
+    llama.triggerEvent("minecraft:ageable_grow_up");
+  } catch {
+    // Older definitions may not register the grow-up event on the entity.
+  }
+  try {
+    player.runCommand(`event entity @e[tag=${ENTITY_TAG}] minecraft:ageable_grow_up`);
+  } catch {
+    // The player command path is a fallback for entities without script event access.
+  }
+  llama.addEffect("slowness", 400, { amplifier: 255, showParticles: false });
+  // Taming through the player is slow and random, so tame through the script API. A freshly spawned llama can
+  // refuse the call, so retry for a few ticks. The lab server's llama definition does not expose its carpet slot
+  // to scripts, so the driver equips the carpet with a player use.
+  for (let attempt = 0; attempt < 20 && llama.getComponent("minecraft:is_tamed") === undefined; attempt++) {
+    await nextTick();
+    llama.getComponent("minecraft:tamemount")?.tameToPlayer(false, player);
+  }
+  player.teleport(position(0.5, 0, 0.5), { dimension: arena.dimension, facingLocation: position(0.5, 1, 4) });
+  const inv = inventory(player);
+  inv.setItem(0, new ItemStack("minecraft:red_carpet", 1));
+  await nextTick();
+  return { llamaId: llama.id };
+}, (player, fixture) => {
+  const llama = player.dimension.getEntities({ tags: [ENTITY_TAG] }).find((entity) => entity.id === fixture.llamaId);
+  const tamed = llama?.getComponent("minecraft:is_tamed") !== undefined;
+  return { passed: llama !== undefined && tamed,
+    observed: { exists: llama !== undefined, tamed, baby: llama?.getComponent("minecraft:is_baby") !== undefined },
+    expected: "A tamed llama waits in front of the player for the carpet use action." };
+});
+
+define("native-player-projectiles", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set noon");
+  player.addEffect("resistance", 400, { amplifier: 255, showParticles: false });
+  player.setGameMode(GameMode.Creative);
+  // A long flat runway keeps each thrown projectile in view until the client draws it.
+  for (let x = -8; x <= 8; x++) {
+    for (let z = -1; z <= 24; z++) {
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:oak_planks");
+      for (let y = 0; y <= 4; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
+    }
+  }
+  player.teleport(position(0.5, 0, 0.5), { dimension: arena.dimension, facingLocation: position(0.5, 1.5, 12) });
+  // A close wall stops the ender pearl on the platform; otherwise it falls to the real terrain and moves the
+  // player away from the following cases.
+  for (let x = -3; x <= 3; x++) {
+    for (let y = 0; y <= 3; y++) blockAt(arena.dimension, x, y, 3).setType("minecraft:stone");
+  }
+  const inv = inventory(player);
+  inv.setItem(0, new ItemStack("minecraft:fishing_rod", 1));
+  inv.setItem(1, new ItemStack("minecraft:lingering_potion", 1));
+  inv.setItem(2, new ItemStack("minecraft:trident", 1));
+  inv.setItem(3, new ItemStack("minecraft:ender_pearl", 16));
+  await nextTick();
+  return { items: [0, 1, 2, 3].map((slot) => inv.getItem(slot)?.typeId ?? null) };
+}, (_player, fixture) => ({
+  passed: fixture.items.every((id) => id !== null),
+  observed: fixture,
+  expected: "The player holds a fishing rod, lingering potion, trident and ender pearl for the use actions." }));
+
 define("native-equipment-variants", "entities", async (player) => {
   await prepareArena(player);
   player.runCommand("gamerule doDaylightCycle false");

@@ -62,6 +62,8 @@ const gameplayCaseIds = [
   "shield-projectile-baseline",
   "shield-projectile-block",
   "armored-zombie-render",
+  "native-player-projectiles",
+  "native-llama-carpet",
   "crafting-manual-sticks",
   "crafting-book-sticks",
   "crafting-bulk-sticks",
@@ -1281,6 +1283,49 @@ async function driveGameplay(
         join(root, ".stackanvil", "integration"),
       ]);
       await Bun.sleep(5000);
+      return;
+    }
+    case "native-llama-carpet": {
+      // The probe tames the llama; using the selected carpet on it equips the carpet.
+      await Bun.sleep(2500);
+      await uiMouse(ui, "right", 300);
+      // Equipping the carpet makes the llama rear; wait until it stands again.
+      await Bun.sleep(5000);
+      await ui([
+        "ui",
+        "screenshot",
+        `native-llama-carpet-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
+      return;
+    }
+    case "native-player-projectiles": {
+      // Use each item in the hotbar so the server creates a fishing hook, lingering potion, thrown trident and
+      // ender pearl. The pearl goes last because its teleport moves the camera.
+      await Bun.sleep(1500);
+      for (const [slot, hold, delay] of [
+        ["1", 400, 1000],
+        ["2", 400, 1000],
+        ["3", 1500, 1500],
+        ["4", 400, 2500],
+      ] as const) {
+        await uiKey(ui, slot);
+        await Bun.sleep(300);
+        await uiMouse(ui, "right", hold);
+        await Bun.sleep(delay);
+      }
+      await ui([
+        "ui",
+        "screenshot",
+        `native-player-projectiles-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
       return;
     }
     case "native-equipment-variants": {
