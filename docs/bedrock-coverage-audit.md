@@ -35,7 +35,7 @@ One disposition for every remaining limit in [the coverage table](bedrock-covera
 | World resources | Pack-size guard | Blocked | Java/proxy caps: 1 GiB expanded archive, 1 GiB downloads, 4096×4096 images, 1 GiB LRU cache; native has no matching limit and removing the guard risks the heap. |
 | Held block placement | Moving repeats and height retries | Blocked (capture) | Place while moving and at the build limit; record request/retry timing on both routes. |
 | Death screen | Glyph pixels, gradient, HUD scale, death camera | Blocked (capture) | Button size and placement match a paired 1280x720 capture in the native scale-2 viewport. Compare glyph and gradient pixels, the HUD behind the route (Java GUI scale) and the death camera pose. |
-| Signs | In-game wrapping | Blocked (capture) | Place a sign with text that wraps; compare line breaks and glyph advances. |
+| Signs | Hanging-sign and CJK wrapping | Blocked (capture) | A standing oak sign matched native line breaks in a paired 1280x720 capture (text written in the native editor, world copied to the server). Repeat on a hanging sign and with Japanese text to confirm the 60-unit row and the no-hyphen rule. |
 | Containers | Subchunk drop control | Blocked (capture) | Fill a chest past the row boundary, close and reopen; record the item drop in both clients. |
 | Food use | Broader movement timing | Blocked (capture) | Eat while walking and switching slots; record 5 s at 60 fps and compare animation end and hunger update. |
 | Cooking | Unsupported-binding fallback | Blocked (capture) | Open a furnace with an unsupported binding; compare the fallback row layout and item positions. |
