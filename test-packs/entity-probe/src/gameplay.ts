@@ -262,6 +262,17 @@ define("native-actor-sweep", "entities", async (player) => {
   system.runTimeout(() => equippable.setEquipment(EquipmentSlot.Head), 160);
   player.addEffect("night_vision", 600, { showParticles: false });
   player.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
+  // Cover the whole grid so the player and the actors stay on the arena.
+  for (let x = -13; x <= 13; x++) {
+    for (let z = -1; z <= 17; z++) {
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:stone");
+      for (let y = 0; y <= 3; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
+    }
+  }
+  // The first teleport runs before the larger floor exists; place the player again once it does.
+  player.teleport(position(), { dimension: arena.dimension, facingLocation: position(0.5, 0, 2.5) });
+  // Creative keeps hostile mobs from knocking the camera off the platform.
+  player.setGameMode(GameMode.Creative);
   let spawned = 0;
   const failed = [];
   const spawn = (id, at) => {
@@ -281,27 +292,35 @@ define("native-actor-sweep", "entities", async (player) => {
   await new Promise((resolve) => system.runTimeout(resolve, 60));
   spawn("enderman", position(0, 1, 10));
   // The sweep measures actor models, so clear incidental held items that need arm bones.
-  for (const entity of player.dimension.getEntities({ tags: [ENTITY_TAG] })) {
-    const gear = entity.getComponent("minecraft:equippable");
-    if (gear) {
-      gear.setEquipment(EquipmentSlot.Mainhand);
-      gear.setEquipment(EquipmentSlot.Offhand);
+  const clearHeld = () => {
+    // The player has command permission, unlike the mobs; clear the same slots from the server side.
+    player.runCommand(`replaceitem entity @e[tag=${ENTITY_TAG}] slot.weapon.mainhand 0 air`);
+    player.runCommand(`replaceitem entity @e[tag=${ENTITY_TAG}] slot.weapon.offhand 0 air`);
+    for (const entity of player.dimension.getEntities({ tags: [ENTITY_TAG] })) {
+      const gear = entity.getComponent("minecraft:equippable");
+      if (gear) {
+        gear.setEquipment(EquipmentSlot.Mainhand);
+        gear.setEquipment(EquipmentSlot.Offhand);
+      }
+      // The component is missing on some mobs, so clear the slots through the entity command too.
+      entity.runCommand("replaceitem entity @s slot.weapon.mainhand 0 air");
+      entity.runCommand("replaceitem entity @s slot.weapon.offhand 0 air");
+      const container = entity.getComponent("minecraft:inventory")?.container;
+      if (container) for (let slot = 0; slot < container.size; slot++) container.setItem(slot);
     }
-    const container = entity.getComponent("minecraft:inventory")?.container;
-    if (container) for (let slot = 0; slot < container.size; slot++) container.setItem(slot);
-  }
-  // Capture the equipment variants: leather and iron horse armor, and a llama carpet.
-  const equip = (type, item) => {
-    const [entity] = player.dimension.getEntities({ type, tags: [ENTITY_TAG], maxDistance: 32 });
-    entity?.getComponent("minecraft:equippable")?.setEquipment(EquipmentSlot.Body, new ItemStack(item, 1));
   };
-  equip("minecraft:horse", "minecraft:iron_horse_armor");
-  equip("minecraft:llama", "minecraft:white_carpet");
-  // The extra leather-armored horse is a capture fixture, not one of the configured actor types.
-  const leather = player.dimension.spawnEntity("minecraft:horse", position(-8, 1, 6));
-  leather.addTag(ENTITY_TAG);
-  leather.getComponent("minecraft:equippable")?.setEquipment(EquipmentSlot.Body,
-      new ItemStack("minecraft:leather_horse_armor", 1));
+  clearHeld();
+  system.runTimeout(clearHeld, 90);
+  // Capture the equipment variants in front of the camera: leather and iron horse armor, and a llama carpet.
+  const fixture = (type, at, item) => {
+    const entity = player.dimension.spawnEntity(type, at);
+    entity.addTag(ENTITY_TAG);
+    if (item) entity.getComponent("minecraft:equippable")?.setEquipment(EquipmentSlot.Body, new ItemStack(item, 1));
+  };
+  fixture("minecraft:horse", position(-2, 1, 6), "minecraft:iron_horse_armor");
+  fixture("minecraft:horse", position(2, 1, 6), "minecraft:leather_horse_armor");
+  fixture("minecraft:llama", position(0, 1, 9), "minecraft:white_carpet");
+  fixture("minecraft:tropicalfish", position(0, 1, 5));
   await nextTick();
   return { spawned, failed };
 }, (_player, fixture) => ({ passed: fixture.spawned === SWEEP_ACTORS.length, observed: fixture,

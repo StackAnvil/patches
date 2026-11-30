@@ -1268,8 +1268,18 @@ async function driveGameplay(
       return;
     }
     case "native-actor-sweep": {
-      // Give the client time to select renderers before the runner captures the after screenshot.
-      await Bun.sleep(10_000);
+      // Capture the arena before the case ends, with the equipment variants in front of the camera.
+      await Bun.sleep(5000);
+      await ui([
+        "ui",
+        "screenshot",
+        `native-actor-sweep-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
+      await Bun.sleep(5000);
       return;
     }
     case "armored-zombie-render": {
