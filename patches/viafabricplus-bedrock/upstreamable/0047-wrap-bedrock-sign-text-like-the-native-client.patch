@@ -25,6 +25,11 @@ Native 1.26.60.5 evidence from the Windows client:
   U+2329-232A, U+2E80-A4CF, U+AC00-D7FF, U+F900-FAFF, U+FE10-FE6F,
   U+FF01-FFEF, U+1B000-1B16F and U+20000-323AF). If the hyphenated
   break does not need a hyphen, the plain break is used.
+- 0x140e6b010 reads the hyphen switch from the localization object
+  (vtable slot 0xd0, 0x1404a28f0, byte +0xe8). Its constructor
+  (0x140498340) sets it, and the language setter (0x14049f470) clears
+  it only for the codes ja_JP, ko_KR, zh_CN and zh_TW. Those languages
+  break long words without a hyphen.
 - Rows are 89 units wide on standing signs and 60 on hanging signs.
   Java uses 90 and 60.
 
@@ -43,7 +48,14 @@ flag, the callback prefixes the codes that 0x1407f8260 collects until
 a reset code. ViaBedrock marks faces without the flag with
 "viabedrock:persist_formatting": false, which the add-on keeps on the
 loaded SignText. Rows that continue a wrapped line on such faces start
-from the line's base style until the next styled part.
+from the line's base style. 0x1407f8260 also shows that a color code
+does not end a bold or other decoration code, only a reset does. Each
+styled part in a continuation row therefore applies only the change its
+code made, so a bold code in an earlier row no longer reaches a later
+color code. A repeated code that changes nothing cannot be seen in the
+Java components and is lost.
+
+The add-on reads the Java language setting as the game language.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockSignText.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockSignText.java
 new file mode 100644
@@ -144,10 +156,10 @@ index 0000000000000000000000000000000000000000..138d73ff67ebba1262ae87fd38d75530
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinAbstractSignRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinAbstractSignRenderer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1adc4805de4582be7417ed90fe39e99d2cfe804f
+index 0000000000000000000000000000000000000000..5836677cf4362421e917140bd2037291b8ae5ef9
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinAbstractSignRenderer.java
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,46 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -162,6 +174,7 @@ index 0000000000000000000000000000000000000000..1adc4805de4582be7417ed90fe39e99d
 +import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
 +import com.viaversion.viafabricplus.bedrock.render.BedrockSignText;
 +import java.util.function.Function;
++import net.minecraft.client.Minecraft;
 +import net.minecraft.client.gui.Font;
 +import net.minecraft.client.renderer.blockentity.AbstractSignRenderer;
 +import net.minecraft.client.renderer.blockentity.state.HangingSignRenderState;
@@ -189,15 +202,16 @@ index 0000000000000000000000000000000000000000..1adc4805de4582be7417ed90fe39e99d
 +        if (!BedrockInputPermissions.isBedrockConnection()) return original.call(text, filtered, prepare);
 +        final int width = state instanceof HangingSignRenderState ? BedrockSignText.HANGING_WIDTH : BedrockSignText.STANDING_WIDTH;
 +        final boolean persistFormatting = ((IBedrockSignText) text).viaFabricPlusBedrock$persistFormatting();
-+        return original.call(text, filtered, BedrockSignText.rows(this.font, text.getMessages(filtered), width, persistFormatting));
++        final boolean hyphenate = BedrockSignText.hyphenatesLanguage(Minecraft.getInstance().options.languageCode);
++        return original.call(text, filtered, BedrockSignText.rows(this.font, text.getMessages(filtered), width, persistFormatting, hyphenate));
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSignText.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSignText.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1c61f99f92473d491792711aac73939609551156
+index 0000000000000000000000000000000000000000..832f69a0c576e4cae3ef4ba6665d3b70ea81e9af
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSignText.java
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,226 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -208,7 +222,10 @@ index 0000000000000000000000000000000000000000..1c61f99f92473d491792711aac739396
 +import java.util.ArrayList;
 +import java.util.Arrays;
 +import java.util.List;
++import java.util.Locale;
++import java.util.Objects;
 +import java.util.Optional;
++import java.util.Set;
 +import java.util.function.Function;
 +import java.util.function.ToIntFunction;
 +import net.minecraft.client.gui.Font;
@@ -220,32 +237,40 @@ index 0000000000000000000000000000000000000000..1c61f99f92473d491792711aac739396
 +/**
 + * Wraps sign text into rows like the Bedrock 1.26.60.5 client. The native layout (0x140e69dd0) breaks lines at spaces
 + * and line breaks, and all lines share one budget of four rows. A word wider than the row is broken with a hyphen
-+ * (0x140e6b010). Java clips each line at the row width instead. Without PersistFormatting, the native client draws each
-+ * row without the formatting of the rows before it, including the rows of a wrapped line (0x146a94fe0).
++ * (0x140e6b010) unless the game language turns hyphens off. Java clips each line at the row width instead. Without
++ * PersistFormatting, the native client draws each row without the formatting of the rows before it, including the rows
++ * of a wrapped line (0x146a94fe0).
 + */
 +public final class BedrockSignText {
 +    public static final int STANDING_WIDTH = 89;
 +    public static final int HANGING_WIDTH = 60;
 +    static final int ROWS = 4;
++    /** Native 0x14049f470 turns hyphenation off for exactly these language codes. */
++    private static final Set<String> UNHYPHENATED_LANGUAGES = Set.of("ja_jp", "ko_kr", "zh_cn", "zh_tw");
 +
 +    private BedrockSignText() {}
++
++    /** Whether the native client breaks long words with a hyphen in this language. */
++    public static boolean hyphenatesLanguage(final String languageCode) {
++        return !UNHYPHENATED_LANGUAGES.contains(languageCode.toLowerCase(Locale.ROOT));
++    }
 +
 +    /**
 +     * Prepares the messages of one sign face for {@code SignText.getRenderMessages}, which caches the result. The
 +     * first message lays out the whole face. Each call then returns the next row.
 +     */
 +    public static Function<Component, FormattedCharSequence> rows(final Font font, final List<Component> messages, final int width,
-+                                                                  final boolean persistFormatting) {
++                                                                  final boolean persistFormatting, final boolean hyphenate) {
 +        final FormattedCharSequence[][] rows = {null};
 +        final int[] next = {0};
 +        return message -> {
-+            if (rows[0] == null) rows[0] = rows(messages, width, persistFormatting, glyphs -> font.width(sequence(glyphs)));
++            if (rows[0] == null) rows[0] = rows(messages, width, persistFormatting, hyphenate, glyphs -> font.width(sequence(glyphs)));
 +            return next[0] < rows[0].length ? rows[0][next[0]++] : FormattedCharSequence.EMPTY;
 +        };
 +    }
 +
 +    static FormattedCharSequence[] rows(final List<Component> messages, final int width, final boolean persistFormatting,
-+                                        final ToIntFunction<List<Glyph>> measure) {
++                                        final boolean hyphenate, final ToIntFunction<List<Glyph>> measure) {
 +        final List<List<Glyph>> lines = new ArrayList<>(messages.size());
 +        final List<Style> bases = new ArrayList<>(messages.size());
 +        for (final Component message : messages) {
@@ -261,7 +286,7 @@ index 0000000000000000000000000000000000000000..1c61f99f92473d491792711aac739396
 +        }
 +        final FormattedCharSequence[] result = new FormattedCharSequence[messages.size()];
 +        Arrays.fill(result, FormattedCharSequence.EMPTY);
-+        final List<List<Glyph>> rows = layout(lines, persistFormatting ? null : bases, width, measure);
++        final List<List<Glyph>> rows = layout(lines, persistFormatting ? null : bases, width, hyphenate, measure);
 +        for (int i = 0; i < Math.min(result.length, rows.size()); i++) result[i] = sequence(rows.get(i));
 +        return result;
 +    }
@@ -271,29 +296,51 @@ index 0000000000000000000000000000000000000000..1c61f99f92473d491792711aac739396
 +     * continue a wrapped line start again from the base style of their line.
 +     */
 +    static List<List<Glyph>> layout(final List<List<Glyph>> lines, final List<Style> bases, final int width,
-+                                    final ToIntFunction<List<Glyph>> measure) {
++                                    final boolean hyphenate, final ToIntFunction<List<Glyph>> measure) {
 +        final List<List<Glyph>> rows = new ArrayList<>(ROWS);
-+        final int hyphenWidth = measure.applyAsInt(List.of(new Glyph('-', Style.EMPTY, false)));
++        final int hyphenWidth = hyphenate ? measure.applyAsInt(List.of(new Glyph('-', Style.EMPTY, false))) : -1;
 +        for (int i = 0; i < lines.size() && rows.size() < ROWS; i++) {
 +            final List<Glyph> line = lines.get(i);
 +            final int first = rows.size();
 +            if (line.isEmpty()) rows.add(line);
 +            else wrap(line, width, hyphenWidth, measure, rows);
 +            if (bases == null) continue;
-+            for (int row = first + 1; row < rows.size(); row++) rows.set(row, restart(rows.get(row), bases.get(i)));
++            Style previous = first < rows.size() && !rows.get(first).isEmpty() ? rows.get(first).getLast().style() : bases.get(i);
++            for (int row = first + 1; row < rows.size(); row++) {
++                final List<Glyph> original = rows.get(row);
++                rows.set(row, restart(original, bases.get(i), previous));
++                if (!original.isEmpty()) previous = original.getLast().style();
++            }
 +        }
 +        return rows;
 +    }
 +
-+    /** Drops the formatting carried in from the previous row. Formatting that starts within the row still applies. */
-+    private static List<Glyph> restart(final List<Glyph> row, final Style base) {
++    /**
++     * Draws a continuation row from the line's base style, as the native row text holds only its own formatting codes.
++     * Each code in the row changes only what it sets. A bold code in an earlier row does not reach a later color code.
++     * {@code previous} is the style before the row's first glyph.
++     */
++    private static List<Glyph> restart(final List<Glyph> row, final Style base, final Style previous) {
 +        final List<Glyph> result = new ArrayList<>(row.size());
-+        boolean carried = true;
++        Style before = previous;
++        Style current = base;
 +        for (final Glyph glyph : row) {
-+            carried &= !glyph.styleStart();
-+            result.add(carried ? new Glyph(glyph.codePoint(), base, false) : glyph);
++            if (glyph.styleStart()) current = applyCode(current, before, glyph.style());
++            result.add(new Glyph(glyph.codePoint(), current, glyph.styleStart()));
++            before = glyph.style();
 +        }
 +        return result;
++    }
++
++    /** Applies the style change between two adjacent parts, which is the effect of the code that separates them. */
++    private static Style applyCode(Style current, final Style before, final Style after) {
++        if (!Objects.equals(before.getColor(), after.getColor())) current = current.withColor(after.getColor());
++        if (before.isBold() != after.isBold()) current = current.withBold(after.isBold());
++        if (before.isItalic() != after.isItalic()) current = current.withItalic(after.isItalic());
++        if (before.isUnderlined() != after.isUnderlined()) current = current.withUnderlined(after.isUnderlined());
++        if (before.isStrikethrough() != after.isStrikethrough()) current = current.withStrikethrough(after.isStrikethrough());
++        if (before.isObfuscated() != after.isObfuscated()) current = current.withObfuscated(after.isObfuscated());
++        return current;
 +    }
 +
 +    private static void wrap(final List<Glyph> line, final int width, final int hyphenWidth,
@@ -332,10 +379,10 @@ index 0000000000000000000000000000000000000000..1c61f99f92473d491792711aac739396
 +        if (!current.isEmpty()) rows.add(current);
 +    }
 +
-+    /** Splits the longest fitting head from the text. A hyphen marks a break inside a word. */
++    /** Splits the longest fitting head from the text. A hyphen marks a break inside a word. A negative hyphen width turns hyphens off. */
 +    private static Split split(final List<Glyph> text, final int width, final int hyphenWidth, final ToIntFunction<List<Glyph>> measure) {
 +        final int plain = fit(text, width, 0, measure);
-+        if (!hyphenates(text, plain)) return new Split(text.subList(0, plain), text.size() - plain);
++        if (hyphenWidth < 0 || !hyphenates(text, plain)) return new Split(text.subList(0, plain), text.size() - plain);
 +        final int hyphenated = fit(text, width, hyphenWidth, measure);
 +        if (!hyphenates(text, hyphenated)) return new Split(text.subList(0, plain), text.size() - plain);
 +        final List<Glyph> head = new ArrayList<>(text.subList(0, hyphenated));
@@ -414,10 +461,10 @@ index 02f6cccce51246327da3ff05ca01101d26f9eedf..c4d9545cbb36b7997b6db4abbff4aeab
      "features.block.MixinBedrockPistonMovingBlockEntity",
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockSignTextTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockSignTextTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2074fb855b4a160ab3289a77c00122de75fbd7b4
+index 0000000000000000000000000000000000000000..e62cb3333b4a1870ea2f102d89a37d2c84cc2e89
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockSignTextTest.java
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,151 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -437,6 +484,8 @@ index 0000000000000000000000000000000000000000..2074fb855b4a160ab3289a77c00122de
 +import org.junit.jupiter.api.Test;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
 +
 +final class BedrockSignTextTest {
 +    @Test
@@ -451,7 +500,7 @@ index 0000000000000000000000000000000000000000..2074fb855b4a160ab3289a77c00122de
 +        final var red = Style.EMPTY.withColor(ChatFormatting.RED);
 +        final FormattedCharSequence[] rows = BedrockSignText.rows(
 +            List.of(Component.literal("abcdefghijkl").setStyle(red), Component.empty(), Component.empty(), Component.empty()),
-+            30, true, BedrockSignTextTest::width);
++            30, true, true, BedrockSignTextTest::width);
 +        assertEquals(List.of("abcd-", "efgh-", "ijkl", ""), text(rows));
 +        final Set<TextColor> colors = new HashSet<>();
 +        for (final FormattedCharSequence row : rows) colors.addAll(colors(row));
@@ -467,15 +516,43 @@ index 0000000000000000000000000000000000000000..2074fb855b4a160ab3289a77c00122de
 +            Component.empty().setStyle(black).append(Component.literal("abcdefgh").setStyle(red)),
 +            Component.empty().setStyle(black).append(Component.literal("aa ")).append(Component.literal("bbbb").setStyle(red)),
 +            Component.empty(), Component.empty());
-+        final FormattedCharSequence[] reset = BedrockSignText.rows(messages, 30, false, BedrockSignTextTest::width);
++        final FormattedCharSequence[] reset = BedrockSignText.rows(messages, 30, false, true, BedrockSignTextTest::width);
 +        assertEquals(List.of("abcd-", "efgh", "aa ", "bbbb"), text(reset));
 +        assertEquals(Set.of(red.getColor()), colors(reset[0]));
 +        assertEquals(Set.of(black.getColor()), colors(reset[1]));
 +        // A code inside a continuation row still applies, as the native row keeps that code.
 +        assertEquals(Set.of(red.getColor()), colors(reset[3]));
 +
-+        final FormattedCharSequence[] persisted = BedrockSignText.rows(messages, 30, true, BedrockSignTextTest::width);
++        final FormattedCharSequence[] persisted = BedrockSignText.rows(messages, 30, true, true, BedrockSignTextTest::width);
 +        assertEquals(Set.of(red.getColor()), colors(persisted[1]));
++    }
++
++    @Test
++    void withoutPersistFormattingAColorCodeInAContinuationRowDropsEarlierDecorations() {
++        // "§laaaa §cbb": the bold code stays in the first row, so the native second row draws only the color code.
++        final Style black = Style.EMPTY.withColor(0x000000);
++        final Style bold = black.withBold(true);
++        final List<Component> messages = List.of(
++            Component.empty().setStyle(black).append(Component.literal("aaaa ").setStyle(bold))
++                .append(Component.literal("bb").setStyle(bold.withColor(ChatFormatting.RED))),
++            Component.empty(), Component.empty(), Component.empty());
++        final FormattedCharSequence[] reset = BedrockSignText.rows(messages, 30, false, true, BedrockSignTextTest::width);
++        assertEquals(List.of("aaaa ", "bb", "", ""), text(reset));
++        assertEquals(Set.of(black.withColor(ChatFormatting.RED)), styles(reset[1]));
++
++        final FormattedCharSequence[] persisted = BedrockSignText.rows(messages, 30, true, true, BedrockSignTextTest::width);
++        assertEquals(Set.of(bold.withColor(ChatFormatting.RED)), styles(persisted[1]));
++    }
++
++    @Test
++    void languagesWithoutHyphenationBreakLongWordsWithoutAHyphen() {
++        final List<Component> messages = List.of(Component.literal("abcdefghijkl"), Component.empty(), Component.empty(), Component.empty());
++        assertEquals(List.of("abcde", "fghij", "kl", ""), text(BedrockSignText.rows(messages, 30, true, false, BedrockSignTextTest::width)));
++        for (final String language : List.of("ja_jp", "ko_kr", "zh_cn", "zh_tw")) {
++            assertFalse(BedrockSignText.hyphenatesLanguage(language), language);
++        }
++        assertTrue(BedrockSignText.hyphenatesLanguage("en_us"));
++        assertTrue(BedrockSignText.hyphenatesLanguage("de_de"));
 +    }
 +
 +    @Test
@@ -498,7 +575,7 @@ index 0000000000000000000000000000000000000000..2074fb855b4a160ab3289a77c00122de
 +        final List<Component> messages = new ArrayList<>();
 +        for (final String line : lines) messages.add(Component.literal(line));
 +        while (messages.size() < 4) messages.add(Component.empty());
-+        return text(BedrockSignText.rows(messages, width, true, BedrockSignTextTest::width));
++        return text(BedrockSignText.rows(messages, width, true, true, BedrockSignTextTest::width));
 +    }
 +
 +    private static List<String> text(final FormattedCharSequence[] rows) {
@@ -521,6 +598,15 @@ index 0000000000000000000000000000000000000000..2074fb855b4a160ab3289a77c00122de
 +            return true;
 +        });
 +        return colors;
++    }
++
++    private static Set<Style> styles(final FormattedCharSequence row) {
++        final Set<Style> styles = new HashSet<>();
++        row.accept((index, style, codePoint) -> {
++            styles.add(style);
++            return true;
++        });
++        return styles;
 +    }
 +
 +    /** Spaces are 4 units, wide characters 9 and other glyphs 6, as in the Bedrock bitmap font. */

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Use native classic lighting for accepted Bedrock Overworld and Nether sessions on direct and ViaProxy routes.
+Use native classic lighting for accepted Bedrock Overworld, Nether and End sessions on direct and ViaProxy routes.
 Remove Java's extra low-light vignette and preserve gradual blindness expiry with night vision.
 
 ## Design constraints
@@ -17,7 +17,8 @@ Other dimensions, fog media, and the Darkness effect retain their existing paths
 
 ## Validation and remaining limits
 
-The native 1.26.51.1 scalar builder supplies the light-image calculation and its input rules.
+REA analysis of the native 1.26.60.5 scalar builders supplies the light-image calculations and their input rules. The commit body lists the addresses.
+The End light image uses Java's End flash schedule, because the native schedule is not established.
 Private GPU fixtures cover supplied light combinations, gamma, weather, and native float vectors.
 Synchronized native 1.26.60.5 Fancy color and distance controls establish 19 expiry steps at noon and midnight.
 Native updates remain tick-based. The combined blend creates fractional color values; these do not establish interpolation between ticks.
@@ -27,5 +28,5 @@ The complete add-on build and its core dependencies pass.
 Fresh direct and ViaProxy renderer samples match the native expiry curve within 0.00001 RGBA, including low-brightness gain limits.
 The recordings verify cancellation after 20 server ticks and restoration of the pack's ordinary fog range. Both exit normally.
 
-End light-image inputs, enhanced lighting, resource-pack lighting overrides, other effect combinations, and full sky sampling remain open.
+The builders' caller-supplied remap flag and brightening term, enhanced lighting, resource-pack lighting overrides, other effect combinations, and full sky sampling remain open.
 The [owning patch](0014-reproduce-the-native-bedrock-classic-lightmap.patch) retains implementation rationale and versioned evidence.

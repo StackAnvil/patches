@@ -976,7 +976,9 @@ disconnected the player after a shift-click craft.
 
 Keep an open menu when the server reopens it with the same type and id, and send no close. The 1.26.60.5 ContainerOpen lambda (0x146bf0450) rebinds an open manager of the same type to the new id and sends nothing. The ContainerClose handler (0x146bd7130) keeps the screen open on a close without serverInitiated and sends no reply. Mystrick's layout menu sends that close followed by a reopen. Our ContainerClose(-1) reply made the server repeat the cycle about 20 times per second until it closed the menu. Other reopens while a screen is open keep the previous close reply, because a different id or type needs a new Java window.
 
-Ignore a block-position CONTAINER open when the loaded block is not a storage block. For actor id -1, the 1.26.60.5 ContainerOpen lambda (CONTAINER case 0x146bf0835, block path 0x146bf0c89..0x146bf0d06) gets the chunk and its block actor, and returns at 0x146bf0f1d without a screen or packet when either is missing or the actor type is not Chest(2), EnderChest(23), ShulkerBox(25) or Barrel(42). This check runs before the open-screen handling at 0x146bf049f. Known air and other blocks in a complete chunk therefore no longer open a 27-slot chest. A missing or pending chunk still opens the menu and resolves its binding later, because native defers the open by chunk (0x146b94140, 0x146b952c0) and those rules are not resolved.
+Ignore a block-position CONTAINER open when the loaded block is not a storage block. For actor id -1, the 1.26.60.5 ContainerOpen lambda (CONTAINER case 0x146bf0835, block path 0x146bf0c89..0x146bf0d06) gets the chunk and its block actor, and returns at 0x146bf0f1d without a screen or packet when either is missing or the actor type is not Chest(2), EnderChest(23), ShulkerBox(25) or Barrel(42). This check runs before the open-screen handling at 0x146bf049f. Known air and other blocks in a complete chunk therefore no longer open a 27-slot chest. A missing chunk also opens nothing, because the lambda then finds no block actor.
+
+Hold every ContainerOpen until the subchunk at its position arrives. The 1.26.60.5 handler (0x146bd6df0) wraps the packet in a closure and passes the packet position to 0x146b94140. If the chunk is in the pending-chunk table at ClientNetworkHandler+0x100, the closure waits for that chunk. Otherwise 0x146b952c0 runs it at once when the chunk is missing, not yet complete (state below 0xb), outside the height range, or not using subchunk requests, or when its subchunk state is 0 or 7. Any other subchunk queues the closure with a timestamp. The subchunk load callback (0x146b8e0f0) runs the queued closures that still belong to the same chunk when the subchunk state is 0 or 7, and erases the queue entry either way (0x146be9ac0). ViaBedrock holds the raw packet while the section at its position has pending block updates, replays it when that section completes, and drops it when the chunk unloads or is replaced. The replay then reads the complete block, so ChestContainer no longer resolves a late block binding.
 
 Compare request snapshots through each container's storage slots. Anvil,
 grindstone, enchanting, beacon, smithing and other menus store named
@@ -992,31 +994,17 @@ crafting tables with the player UI's id 124, so a remapped crafting-grid
 response read the cursor snapshot's slot instead of the table's
 prediction and dropped the redirected stack.
 
-Bound the wait for an unanswered player-inventory open. A server that
-never answered OpenInventory left the open in flight forever, so later
-player screens, inventory clicks and the queue stayed blocked until
-reconnect. After the 10 s inventory recovery bound, later screens send
-their own open. An answer that still arrives with no newer open in
-flight closes as the old opening's temporary inventory. If a newer open
-is already in flight, the two answers cannot be told apart and the first
-opens the newer screen. Native handling of an unanswered open is not
-established.
-
-Read a request's predicted cursor only for the player UI container it
-captured, not for any menu with the same window id. CubeCraft opens
-crafting tables with the player UI's id 124, so a remapped crafting-grid
-response read the cursor snapshot's slot instead of the table's
-prediction and dropped the redirected stack.
-
-Bound the wait for an unanswered player-inventory open. A server that
-never answered OpenInventory left the open in flight forever, so later
-player screens, inventory clicks and the queue stayed blocked until
-reconnect. After the 10 s inventory recovery bound, later screens send
-their own open. An answer that still arrives with no newer open in
-flight closes as the old opening's temporary inventory. If a newer open
-is already in flight, the two answers cannot be told apart and the first
-opens the newer screen. Native handling of an unanswered open is not
-established.
+Let a newer player-inventory open supersede one that got no answer.
+The 1.26.60.5 request (0x14657d810) keeps no pending open. It sends
+Interact OpenInventory when no container is open and stores
+now + 0xbebc200 ns (200 ms), and it ignores the inventory key until then.
+A newer opening therefore sends its own open while an older one is
+unanswered, and whichever answer arrives first opens the newer screen. A
+key press within 200 ms of the last open sends nothing, including a
+repeated press for the same deferred opening. Queued inventory work still
+waits for an open in flight up to the 10 s inventory recovery bound,
+because native has no such queue. A late answer with no newer open in
+flight closes as the old opening's temporary inventory.
 
 Name only real Bedrock slots in storageSlots. The crafting table, stonecutter
 and grindstone also map unnamed numbers onto their storage, such as Java
@@ -1208,15 +1196,14 @@ index 0000000000000000000000000000000000000000..0ebbfc0a6a283c93db70130aadf4c124
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/ChestContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/ChestContainer.java
-index 913255f8f0451862d082539487ce31301a38a36b..72a000a2ef6f17ee9803a12d94ce84ef55cc2ef0 100644
+index 913255f8f0451862d082539487ce31301a38a36b..af99c2d8df08b49af64065e1f2f9db0c24d3d78d 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/ChestContainer.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/ChestContainer.java
-@@ -20,14 +20,188 @@ package net.raphimc.viabedrock.api.model.container;
+@@ -20,14 +20,176 @@ package net.raphimc.viabedrock.api.model.container;
  import com.viaversion.viaversion.api.connection.UserConnection;
  import com.viaversion.viaversion.api.minecraft.BlockPosition;
  import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
 +
-+import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
 +import net.raphimc.viabedrock.api.resourcepack.ui.ContainerUi;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
@@ -1240,7 +1227,7 @@ index 913255f8f0451862d082539487ce31301a38a36b..72a000a2ef6f17ee9803a12d94ce84ef
 +    private static final Set<String> BLOCK_TAGS = Set.of(CustomBlockTags.CHEST, CustomBlockTags.TRAPPED_CHEST,
 +            CustomBlockTags.BARREL, CustomBlockTags.SHULKER_BOX, CustomBlockTags.ENDER_CHEST);
 +
-+    private ContainerEnumName requestName;
++    private final ContainerEnumName requestName;
 +    private final int javaSlots;
 +    private final boolean logical;
 +
@@ -1291,14 +1278,13 @@ index 913255f8f0451862d082539487ce31301a38a36b..72a000a2ef6f17ee9803a12d94ce84ef
 +
 +    /**
 +     * Whether a block-position container open can show a menu at this position.
-+     * Bedrock 1.26.60.5 ignores the open when the loaded chunk has no Chest, EnderChest, ShulkerBox or Barrel
-+     * block actor there. An incomplete chunk cannot rule the block out yet, so binding resolves after it arrives.
++     * Bedrock 1.26.60.5 ignores the open when the chunk is missing or has no Chest, EnderChest, ShulkerBox or
++     * Barrel block actor there. The packet handler already waited for a pending subchunk.
 +     */
 +    public static boolean opensAt(final UserConnection user, final BlockPosition position) {
 +        final ChunkTracker chunks = user.get(ChunkTracker.class);
-+        final BedrockChunkSection section = chunks.getChunkSection(position);
-+        if (section == null || section.hasPendingBlockUpdates()) {
-+            return true;
++        if (chunks.getChunkSection(position) == null) {
++            return false;
 +        }
 +        final String tag = user.get(BlockStateRewriter.class).tag(chunks.getBlockState(position));
 +        return tag != null && BLOCK_TAGS.contains(tag);
@@ -1316,16 +1302,6 @@ index 913255f8f0451862d082539487ce31301a38a36b..72a000a2ef6f17ee9803a12d94ce84ef
 +        ContainerUi.Kind.LOGICAL_CHEST.validateContainerSlots(size);
 +        return new ChestContainer(user, containerId, ContainerType.CONTAINER, title, null, size,
 +                ContainerUi.Kind.LOGICAL_CHEST.javaContainerSlots(size), true);
-+    }
-+
-+    @Override
-+    public void resolveBlockBinding() {
-+        final boolean wasBlockBound = this.isBlockBound();
-+        super.resolveBlockBinding();
-+        if (!wasBlockBound && this.isBlockBound()) {
-+            this.requestName = requestName(this.user.get(BlockStateRewriter.class)
-+                    .tag(this.user.get(ChunkTracker.class).getBlockState(this.position)));
-+        }
 +    }
 +
 +    @Override
@@ -6965,18 +6941,18 @@ index f8282f25a9f4dbc54b6447329fb55d8b0a141985..c0b6e452580756961be7bbdbc510b561
  
          public ItemUseModifiers useModifiers() {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
-index 82144e7d8101bcd8e10a61e92df105ad4c6c3a84..2821dfe7075aa4ba941653e27efe7bb6dc89bb33 100644
+index 1ec1068658686d3feaaf8a100564d92caea53d40..5166834a9fbbbc967da172097e76ab797f04d21e 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
-@@ -21,6 +21,7 @@ import com.viaversion.nbt.tag.Tag;
- import com.viaversion.viaversion.api.connection.UserConnection;
+@@ -22,6 +22,7 @@ import com.viaversion.viaversion.api.connection.UserConnection;
  import com.viaversion.viaversion.api.minecraft.BlockPosition;
+ import com.viaversion.viaversion.api.minecraft.Vector3d;
  import com.viaversion.viaversion.api.minecraft.blockentity.BlockEntity;
 +import com.viaversion.viaversion.api.minecraft.item.Item;
  import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
  import com.viaversion.viaversion.api.protocol.packet.Direction;
  import com.viaversion.viaversion.exception.CancelException;
-@@ -28,9 +29,13 @@ import com.viaversion.viaversion.api.type.Types;
+@@ -29,9 +30,13 @@ import com.viaversion.viaversion.api.type.Types;
  import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
  import com.viaversion.viaversion.libs.gson.JsonNull;
  import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
@@ -6990,7 +6966,7 @@ index 82144e7d8101bcd8e10a61e92df105ad4c6c3a84..2821dfe7075aa4ba941653e27efe7bb6
  import net.raphimc.viabedrock.api.model.entity.Entity;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
-@@ -41,12 +46,21 @@ import net.raphimc.viabedrock.protocol.data.enums.java.EntityEvent;
+@@ -42,12 +47,21 @@ import net.raphimc.viabedrock.protocol.data.enums.java.EntityEvent;
  import net.raphimc.viabedrock.protocol.data.enums.java.GameEventType;
  import net.raphimc.viabedrock.protocol.data.enums.java.generated.CustomChatCompletionsAction;
  import net.raphimc.viabedrock.protocol.model.Position3f;
@@ -7012,7 +6988,7 @@ index 82144e7d8101bcd8e10a61e92df105ad4c6c3a84..2821dfe7075aa4ba941653e27efe7bb6
  
  public final class PacketFactory {
  
-@@ -85,8 +99,13 @@ public final class PacketFactory {
+@@ -86,8 +100,13 @@ public final class PacketFactory {
          }
      }
  
@@ -7028,7 +7004,7 @@ index 82144e7d8101bcd8e10a61e92df105ad4c6c3a84..2821dfe7075aa4ba941653e27efe7bb6
          blockDestruction.write(Types.VAR_INT, id); // id
          blockDestruction.write(Types.BLOCK_POSITION1_14, position); // position
          blockDestruction.write(Types.BYTE, (byte) stage); // destroy stage
-@@ -94,89 +113,201 @@ public final class PacketFactory {
+@@ -95,55 +114,141 @@ public final class PacketFactory {
      }
  
      public static void sendJavaSystemChat(final UserConnection user, final Tag message) {
@@ -7184,6 +7160,7 @@ index 82144e7d8101bcd8e10a61e92df105ad4c6c3a84..2821dfe7075aa4ba941653e27efe7bb6
          rotateHead.write(Types.VAR_INT, entity.javaId()); // entity id
          rotateHead.write(Types.BYTE, MathUtil.float2Byte(entity.javaRotation().z())); // head yaw
          rotateHead.send(BedrockProtocol.class);
+@@ -157,34 +262,60 @@ public final class PacketFactory {
      }
  
      public static void sendJavaBlockChangedAck(final UserConnection user, final int sequence) {
@@ -7253,7 +7230,7 @@ index 82144e7d8101bcd8e10a61e92df105ad4c6c3a84..2821dfe7075aa4ba941653e27efe7bb6
          loadingScreen.write(BedrockTypes.VAR_INT, type.getValue()); // type
          loadingScreen.write(Types.BOOLEAN, loadingScreenId != null); // has loading screen id
          if (loadingScreenId != null) {
-@@ -187,20 +318,54 @@ public final class PacketFactory {
+@@ -195,20 +326,54 @@ public final class PacketFactory {
  
      public static void writeJavaDisconnect(final PacketWrapper wrapper, final String reason) {
          switch (wrapper.getPacketType().state()) {
@@ -7317,7 +7294,7 @@ index 82144e7d8101bcd8e10a61e92df105ad4c6c3a84..2821dfe7075aa4ba941653e27efe7bb6
          wrapper.write(Types.BOOLEAN, false); // override limiter
          wrapper.write(Types.BOOLEAN, false); // always show
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
-index ce813beb8c8ac477af69ce793d5ef7eb0dd4a9d3..024da684af62014485cbef8cee8c2d77494f760f 100644
+index 99d85689a533ef4083d14d5930ecd6450db6badf..fe9f4dc07950a052280149575d0b47fa1b6a0398 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 @@ -32,16 +32,18 @@ import com.viaversion.viaversion.protocols.base.ClientboundLoginPackets;
@@ -7402,7 +7379,7 @@ index ce813beb8c8ac477af69ce793d5ef7eb0dd4a9d3..024da684af62014485cbef8cee8c2d77
      }
  
      @Override
-@@ -146,13 +152,20 @@ public class BedrockProtocol
+@@ -147,13 +153,20 @@ public class BedrockProtocol
      @Override
      public void register(final ViaProviders providers) {
          providers.require(NettyPipelineProvider.class);
@@ -7426,7 +7403,7 @@ index ce813beb8c8ac477af69ce793d5ef7eb0dd4a9d3..024da684af62014485cbef8cee8c2d77
              providers.get(BlobCacheProvider.class).addBlob(0L, new byte[0]);
          }
  
-@@ -163,7 +176,6 @@ public class BedrockProtocol
+@@ -164,7 +177,6 @@ public class BedrockProtocol
          Via.getPlatform().runRepeatingSync(new EntityTrackerTickTask(), 1L);
          Via.getPlatform().runRepeatingSync(new InventoryTrackerTickTask(), 1L);
          Via.getPlatform().runRepeatingSync(new NativeToastTickTask(), 1L);
@@ -7434,7 +7411,7 @@ index ce813beb8c8ac477af69ce793d5ef7eb0dd4a9d3..024da684af62014485cbef8cee8c2d77
      }
  
      @Override
-@@ -199,6 +211,9 @@ public class BedrockProtocol
+@@ -200,6 +212,9 @@ public class BedrockProtocol
          user.put(new InventoryTracker(user));
          user.put(new NpcDialogueStorage());
          user.put(new DataDrivenUiStorage());
@@ -7444,7 +7421,7 @@ index ce813beb8c8ac477af69ce793d5ef7eb0dd4a9d3..024da684af62014485cbef8cee8c2d77
          user.put(new BreakingTracker(user));
  
          user.put(new InventoryTransactionRewriter(user));
-@@ -214,13 +229,23 @@ public class BedrockProtocol
+@@ -215,13 +230,23 @@ public class BedrockProtocol
      }
  
      @Override
@@ -7471,7 +7448,7 @@ index ce813beb8c8ac477af69ce793d5ef7eb0dd4a9d3..024da684af62014485cbef8cee8c2d77
                  throw CancelException.generate();
              }
              final WorldPacketBuffer worldPackets = wrapper.user().get(WorldPacketBuffer.class);
-@@ -243,14 +268,22 @@ public class BedrockProtocol
+@@ -244,14 +269,22 @@ public class BedrockProtocol
                      && BEFORE_PLAY_STATE_WHITELIST.contains(
                              packet)) { // Bedrock client can skip the login state
                  ViaBedrock.getPlatform().getLogger().warning("Skipping LOGIN state");
@@ -7497,7 +7474,7 @@ index ce813beb8c8ac477af69ce793d5ef7eb0dd4a9d3..024da684af62014485cbef8cee8c2d77
                  throw CancelException.generate();
              }
          }
-@@ -272,18 +305,26 @@ public class BedrockProtocol
+@@ -273,18 +306,26 @@ public class BedrockProtocol
          kickForIllegalState(user, reason, null);
      }
  
@@ -10254,18 +10231,18 @@ index 0000000000000000000000000000000000000000..7aa6cb26b0d499809eb21ac24fc6047b
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index 1dfa1849d3a2fb3e611be1e0ec43e8d46ac6d665..9c1a7c9eb85625995180f31d23310a5ca19516da 100644
+index d1952a2a83762f6cf717b562483f4317a32fddee..a6f5e7cc2bc1c46435b17072528832dac10aa161 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-@@ -35,6 +35,7 @@ import net.raphimc.viabedrock.api.model.BedrockBlockState;
- import net.raphimc.viabedrock.api.model.BlockState;
+@@ -36,6 +36,7 @@ import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.api.model.BorderBlockAnimation;
  import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
  import net.raphimc.viabedrock.api.model.NativeActorAttack;
 +import net.raphimc.viabedrock.api.model.container.player.OffhandContainer;
  import net.raphimc.viabedrock.api.model.entity.AbstractHorseEntity;
  import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
  import net.raphimc.viabedrock.api.model.entity.Entity;
-@@ -72,9 +73,15 @@ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+@@ -74,9 +75,15 @@ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
  import net.raphimc.viabedrock.protocol.rewriter.GameTypeRewriter;
  import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
  import net.raphimc.viabedrock.protocol.rewriter.item.AdventureModeBlocks;
@@ -10280,8 +10257,8 @@ index 1dfa1849d3a2fb3e611be1e0ec43e8d46ac6d665..9c1a7c9eb85625995180f31d23310a5c
 +import java.util.List;
  import java.util.Set;
  import java.util.UUID;
- import java.util.logging.Level;
-@@ -205,6 +212,18 @@ public final class ClientPlayerPackets {
+ import java.util.concurrent.ThreadLocalRandom;
+@@ -226,6 +233,18 @@ public final class ClientPlayerPackets {
          entityTracker.getClientPlayer().cancelNextSwingPacket();
      }
  
@@ -10300,7 +10277,7 @@ index 1dfa1849d3a2fb3e611be1e0ec43e8d46ac6d665..9c1a7c9eb85625995180f31d23310a5c
      public static void register(final BedrockProtocol protocol) {
          protocol.registerClientbound(ClientboundBedrockPackets.RESPAWN, ClientboundPackets26_3.RESPAWN, wrapper -> {
              final Position3f position = wrapper.read(BedrockTypes.POSITION_3F); // position
-@@ -540,6 +559,11 @@ public final class ClientPlayerPackets {
+@@ -561,6 +580,11 @@ public final class ClientPlayerPackets {
                  case START_RIDING_JUMP, STOP_RIDING_JUMP -> {
                      // Native riding jumps send only the held jump input flags, which PLAYER_INPUT already carries.
                  }
@@ -10312,7 +10289,7 @@ index 1dfa1849d3a2fb3e611be1e0ec43e8d46ac6d665..9c1a7c9eb85625995180f31d23310a5c
                  default -> throw new IllegalStateException("Unhandled PlayerCommandAction: " + action);
              }
          });
-@@ -603,8 +627,7 @@ public final class ClientPlayerPackets {
+@@ -624,8 +648,7 @@ public final class ClientPlayerPackets {
                      chunkTracker.handleBlockChange(position, 0, chunkTracker.bedrockAirId());
                      PacketFactory.sendJavaBlockUpdate(wrapper.user(), position, ProtocolConstants.JAVA_AIR_ID);
                  }
@@ -10322,7 +10299,7 @@ index 1dfa1849d3a2fb3e611be1e0ec43e8d46ac6d665..9c1a7c9eb85625995180f31d23310a5c
                  case STAB -> {
                      final InventoryContainer inventory = wrapper.user().get(InventoryTracker.class).getInventoryContainer();
                      final PacketWrapper jab = PacketWrapper.create(ServerboundBedrockPackets.INVENTORY_TRANSACTION, wrapper.user());
-@@ -1023,6 +1046,39 @@ public final class ClientPlayerPackets {
+@@ -1047,6 +1070,39 @@ public final class ClientPlayerPackets {
          return new CompletedPredictions(player, mounted, vehicle == null ? player : mounted != null ? frame : null);
      }
  
@@ -10442,7 +10419,7 @@ index 223db3d9c3319342213924f8029e19f4aa6de0d5..d8e307df87c32391df91560ad819e21c
              }
              chunkTracker.trackBlockPrediction(sequence, position, placedPosition);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e2863b71828 100644
+index 825aa34c439f56a5879754b2f78652c1689b6767..3e11c6ae7921773c9001143e1eab65cafc067ab4 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -17,7 +17,7 @@
@@ -10483,17 +10460,18 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
  import com.viaversion.viaversion.libs.fastutil.ints.IntObjectPair;
  import com.viaversion.viaversion.libs.mcstructs.converter.impl.v1_21_5.NbtConverter_v1_21_5;
  import com.viaversion.viaversion.libs.mcstructs.core.Identifier;
-@@ -65,6 +71,9 @@ import com.viaversion.viaversion.libs.mcstructs.text.components.StringComponent;
+@@ -65,6 +71,10 @@ import com.viaversion.viaversion.libs.mcstructs.text.components.StringComponent;
  import com.viaversion.viaversion.libs.mcstructs.text.components.TranslationComponent;
  import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
  import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.Unpooled;
 +
  import net.lenni0451.mcstructs_bedrock.forms.Form;
  import net.lenni0451.mcstructs_bedrock.forms.elements.*;
  import net.lenni0451.mcstructs_bedrock.forms.serializer.FormSerializer;
-@@ -73,14 +82,16 @@ import net.lenni0451.mcstructs_bedrock.forms.types.CustomForm;
+@@ -73,14 +83,16 @@ import net.lenni0451.mcstructs_bedrock.forms.types.CustomForm;
  import net.lenni0451.mcstructs_bedrock.forms.types.ModalForm;
  import net.lenni0451.mcstructs_bedrock.text.utils.BedrockTextUtils;
  import net.raphimc.viabedrock.ViaBedrock;
@@ -10513,7 +10491,7 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
  import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
  import net.raphimc.viabedrock.api.model.entity.Entity;
  import net.raphimc.viabedrock.api.util.PacketFactory;
-@@ -88,18 +99,28 @@ import net.raphimc.viabedrock.api.util.TextUtil;
+@@ -88,18 +100,28 @@ import net.raphimc.viabedrock.api.util.TextUtil;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
@@ -10543,7 +10521,7 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
  
  import java.util.ArrayList;
  import java.util.List;
-@@ -109,11 +130,95 @@ public final class InventoryPackets {
+@@ -109,11 +131,95 @@ public final class InventoryPackets {
  
      static final int DIALOG_BUTTON_WIDTH = 200;
      private static final int DIALOG_FAKE_BUTTON_WIDTH = 300;
@@ -10642,7 +10620,7 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
  
          final CommandBlockSession command = wrapper.user().get(CommandBlockSession.class);
          if (command != null && command.matches((byte) (int) wrapper.get(Types.VAR_INT, 0))) {
-@@ -123,20 +228,33 @@ public final class InventoryPackets {
+@@ -123,20 +229,33 @@ public final class InventoryPackets {
              return;
          }
  
@@ -10680,7 +10658,7 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
              wrapper.cancel();
          }
      }
-@@ -256,359 +374,916 @@ public final class InventoryPackets {
+@@ -256,359 +375,925 @@ public final class InventoryPackets {
      }
  
      public static void register(final BedrockProtocol protocol) {
@@ -10836,6 +10814,8 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
 +                            wrapper.user().get(BlockStateRewriter.class);
 +                    final InventoryTracker inventoryTracker =
 +                            wrapper.user().get(InventoryTracker.class);
++                    final ByteBuf input = ((PacketWrapperImpl) wrapper).getInputBuffer();
++                    final int packetStart = input.readerIndex();
 +                    final byte containerId = wrapper.read(Types.BYTE); // container id
 +                    final byte rawType = wrapper.read(Types.BYTE); // type
 +                    final ContainerType type = ContainerType.getByValue(rawType);
@@ -10850,6 +10830,13 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
 +                            wrapper.read(BedrockTypes.BLOCK_POSITION); // position
 +                    final long entityUniqueId =
 +                            wrapper.read(BedrockTypes.VAR_LONG); // entity unique id
++                    final byte[] packet = new byte[input.writerIndex() - packetStart];
++                    input.getBytes(packetStart, packet);
++                    if (chunkTracker.deferContainerOpen(position, packet)) {
++                        // Native waits for the subchunk at the packet position before it handles any open type.
++                        wrapper.cancel();
++                        return;
++                    }
 +                    final ContainerOpenContext openContext = new ContainerOpenContext(rawType, position, entityUniqueId);
 +                    final Entity containerEntity =
 +                            wrapper.user()
@@ -11917,7 +11904,7 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
          protocol.registerServerbound(
                  ServerboundPackets26_3.EDIT_BOOK,
                  null,
-@@ -659,34 +1334,57 @@ public final class InventoryPackets {
+@@ -659,34 +1344,57 @@ public final class InventoryPackets {
                      updatedTag.put("pages", updatedPages);
                      book.setTag(updatedTag);
                  });
@@ -11998,7 +11985,7 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
              final String filtered = actorTitle(actor, ActorDataIds.FILTERED_NAME);
              final String name = filtered.isEmpty() ? actorTitle(actor, ActorDataIds.NAME) : filtered;
              if (!name.isEmpty()) {
-@@ -697,7 +1395,20 @@ public final class InventoryPackets {
+@@ -697,7 +1405,20 @@ public final class InventoryPackets {
              final String raw = customName.getValue();
              return new ContainerTitle(TextUtil.stringToTextComponent(user.get(ResourcePackStorage.class).getTexts().translate(raw)), raw, false);
          }
@@ -12020,7 +12007,7 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
      }
  
      private static String actorTitle(final Entity actor, final ActorDataIds field) {
-@@ -723,21 +1434,28 @@ public final class InventoryPackets {
+@@ -723,21 +1444,28 @@ public final class InventoryPackets {
              case HOPPER, MINECART_HOPPER -> size == 5 ? ContainerUi.Kind.HOPPER : null;
              case DISPENSER -> size == 9 ? ContainerUi.Kind.DISPENSER : null;
              case DROPPER -> size == 9 ? ContainerUi.Kind.DROPPER : null;
@@ -12053,7 +12040,7 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
              return;
          }
          final var resources = wrapper.user().get(ResourcePackStorage.class);
-@@ -748,20 +1466,36 @@ public final class InventoryPackets {
+@@ -748,20 +1476,36 @@ public final class InventoryPackets {
          }
          final var state = wrapper.user().get(NativeContainerUiState.class);
          final var ui = resources.getContainerUi();
@@ -12095,7 +12082,7 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
      }
  
      /**
-@@ -1062,13 +1796,148 @@ public final class InventoryPackets {
+@@ -1062,13 +1806,148 @@ public final class InventoryPackets {
          }
      }
  
@@ -12246,7 +12233,7 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
                  for (String line : BedrockTextUtils.split(text, "\n")) {
                      final TextInput textInput = new TextInput(TextUtil.stringToTextComponent(line));
                      textInput.setMaxLength(Integer.MAX_VALUE);
-@@ -1076,11 +1945,51 @@ public final class InventoryPackets {
+@@ -1076,11 +1955,51 @@ public final class InventoryPackets {
                      dialog.getInputs().add(new Input("dummy", textInput));
                  }
              } else { // VB compatibility
@@ -12299,7 +12286,7 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
      /**
       * The native settings screen shows a server settings response only while it waits for one, and only as a custom
       * form. A frontend without a confirmed UI program still receives the form and asks for the ordinary controls.
-@@ -1224,8 +2133,7 @@ public final class InventoryPackets {
+@@ -1224,8 +2143,7 @@ public final class InventoryPackets {
          return response.toString();
      }
  
@@ -12310,10 +12297,10 @@ index 825aa34c439f56a5879754b2f78652c1689b6767..54590d549f4060636c6935fc1e3c5e28
      private record ContainerTitle(TextComponent caption, String source, boolean localize) {
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
-index 1c260a533e063720c8e7ca39a4bf3b6629c00417..005fff46bc362867bc1275a5ba6941ba204facc8 100644
+index 89292174240d3fc5c3d4d3728c68e11ccc08911c..cc81e65ef4ecf9c0b783b4a3dd651f997810a5bd 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
-@@ -444,7 +444,7 @@ public final class JoinPackets {
+@@ -443,7 +443,7 @@ public final class JoinPackets {
                      itemDefinitions.remove(entry.identifier());
                  }
              }
@@ -12322,7 +12309,7 @@ index 1c260a533e063720c8e7ca39a4bf3b6629c00417..005fff46bc362867bc1275a5ba6941ba
                  if (itemEntry.componentData() != null && itemEntry.version() == ItemVersion.DataDriven && itemRewriter.getComponentItems().contains(itemEntry.identifier())) {
                      itemDefinitions.addFromNetworkTag(itemEntry.identifier(), itemEntry.componentData());
                  }
-@@ -633,6 +633,7 @@ public final class JoinPackets {
+@@ -632,6 +632,7 @@ public final class JoinPackets {
          user.get(CameraEffectsStorage.class).sendSnapshot();
  
          WorldPackets.sendNativeCommandCapability(user);
@@ -12331,7 +12318,7 @@ index 1c260a533e063720c8e7ca39a4bf3b6629c00417..005fff46bc362867bc1275a5ba6941ba
  
          clientPlayer.createTeam();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
-index 4fd3451c281d6ae8ab3ba75b1f65bb7c1164ef49..8b47ebb9645576831e34da95135bbc60fb3bf802 100644
+index f57c838d95a20150b1f852241d37111f012cbc1c..eadfdcf42556c9d7ffdeecba67c931923deed2ee 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
 @@ -17,18 +17,17 @@
@@ -12361,7 +12348,7 @@ index 4fd3451c281d6ae8ab3ba75b1f65bb7c1164ef49..8b47ebb9645576831e34da95135bbc60
  import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
  import com.viaversion.viaversion.api.type.Types;
  import com.viaversion.viaversion.protocols.base.ClientboundLoginPackets;
-@@ -217,6 +216,17 @@ public final class MultiStatePackets {
+@@ -218,6 +217,17 @@ public final class MultiStatePackets {
              }
              return;
          }
@@ -12379,7 +12366,7 @@ index 4fd3451c281d6ae8ab3ba75b1f65bb7c1164ef49..8b47ebb9645576831e34da95135bbc60
          if (channel.equals(CameraAimAssistActivation.Control.CHANNEL)) {
              if (wrapper.user().getProtocolInfo().getClientState() == State.PLAY) {
                  final var input = io.netty.buffer.Unpooled.wrappedBuffer(wrapper.read(Types.REMAINING_BYTES));
-@@ -275,6 +285,9 @@ public final class MultiStatePackets {
+@@ -286,6 +296,9 @@ public final class MultiStatePackets {
          if (channel.equals("minecraft:unregister")) {
              final List<String> channels = Arrays.asList(new String(wrapper.read(Types.SERVERBOUND_CUSTOM_PAYLOAD_DATA), StandardCharsets.UTF_8).split("\0"));
              wrapper.user().get(ChannelStorage.class).removeChannels(channels);
@@ -12389,7 +12376,7 @@ index 4fd3451c281d6ae8ab3ba75b1f65bb7c1164ef49..8b47ebb9645576831e34da95135bbc60
              if (channels.contains(PlayerBlockUse.CHANNEL) || channels.contains(BlockUsePrediction.CHANNEL)
                      || channels.contains(BlockUsePrediction.AIR_CHANNEL)
                      || channels.contains(PlayerInputPermissions.CHANNEL)) {
-@@ -289,6 +302,10 @@ public final class MultiStatePackets {
+@@ -300,6 +313,10 @@ public final class MultiStatePackets {
              if (channels.contains(EmoteProvider.CHANNEL) || channels.contains(EmoteAction.Policy.CHANNEL)) {
                  EmoteProvider.refreshActionCapability(wrapper.user());
              }
@@ -12400,7 +12387,7 @@ index 4fd3451c281d6ae8ab3ba75b1f65bb7c1164ef49..8b47ebb9645576831e34da95135bbc60
              if (channels.contains(PlayerInputPermissions.CHANNEL) && wrapper.user().has(PlayerInputStorage.class)) {
                  wrapper.user().get(PlayerInputStorage.class).withdrawRawInput();
              }
-@@ -391,7 +408,12 @@ public final class MultiStatePackets {
+@@ -402,7 +419,12 @@ public final class MultiStatePackets {
              if (channels.contains(EmoteProvider.CHANNEL) || channels.contains(EmoteAction.Policy.CHANNEL)) {
                  EmoteProvider.refreshActionCapability(wrapper.user());
              }
@@ -12414,10 +12401,10 @@ index 4fd3451c281d6ae8ab3ba75b1f65bb7c1164ef49..8b47ebb9645576831e34da95135bbc60
                  wrapper.user().get(PlayerWaypointTracker.class).sendSnapshot();
              }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-index 37cdff2341202e7bcadeadda0eb8dff3a6e96a8d..5b32722138fb5e951437733524e2317eda65a14a 100644
+index a56cfe964388fb3c70f2a0d8affd0f5bfa035268..1096ff1b775a135c8d98fb592baf9906a239003c 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-@@ -50,6 +50,8 @@ import net.raphimc.viabedrock.api.chunk.datapalette.BedrockDataPalette;
+@@ -51,6 +51,8 @@ import net.raphimc.viabedrock.api.chunk.datapalette.BedrockDataPalette;
  import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
  import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSectionImpl;
  import net.raphimc.viabedrock.api.model.BlockState;
@@ -12426,7 +12413,7 @@ index 37cdff2341202e7bcadeadda0eb8dff3a6e96a8d..5b32722138fb5e951437733524e2317e
  import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
  import net.raphimc.viabedrock.api.util.PacketFactory;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
-@@ -534,6 +536,16 @@ public final class WorldPackets {
+@@ -535,6 +537,16 @@ public final class WorldPackets {
                      final BedrockBlockEntity bedrockBlockEntity = new BedrockBlockEntity(wrapper.get(Types.BLOCK_POSITION1_14, 0), (CompoundTag) tag);
                      final BedrockBlockEntity previousBlockEntity = chunkTracker.getBlockEntity(bedrockBlockEntity.position());
                      chunkTracker.addBlockEntity(bedrockBlockEntity);
@@ -12444,7 +12431,7 @@ index 37cdff2341202e7bcadeadda0eb8dff3a6e96a8d..5b32722138fb5e951437733524e2317e
  
                      final BlockEntity javaBlockEntity = BlockEntityRewriter.toJava(wrapper.user(), chunkTracker.getBlockState(bedrockBlockEntity.position()), bedrockBlockEntity);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
-index 5ef4ffb5915a0ae22fd8394d7d8edcd3173095d6..236963ba6e6b696960f138e72dac14b1e33cc0dd 100644
+index 5ef4ffb5915a0ae22fd8394d7d8edcd3173095d6..82d4f5fd7863ddd7be2718cbd77e366c70527096 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
 @@ -37,13 +37,16 @@ import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectMap;
@@ -12700,7 +12687,7 @@ index 5ef4ffb5915a0ae22fd8394d7d8edcd3173095d6..236963ba6e6b696960f138e72dac14b1
                  ItemDataRewriter.withBedrockItemData(javaItem.dataContainer().get(StructuredDataKey.CUSTOM_DATA),
 -                        identifier, this.animationData.getOrDefault(identifier, ItemAnimationData.EMPTY), nativeStack,
 +                        identifier, new ItemAnimationData(animation.useDurationTicks(), this.registry.tags(bedrockItem),
-+                                animation.swingDurationTicks(), animation.kineticWeapon()), nativeStack,
++                                animation.swingDurationTicks(), animation.kineticWeapon(), animation.wearableArmor()), nativeStack,
                          this.registry.airUseProperties(bedrockItem).retainsAirUse(),
                          this.registry.airUseProperties(bedrockItem).releaseOnStop()));
          javaItem.dataContainer().get(StructuredDataKey.CUSTOM_DATA).remove(NativeItemHoverText.RETAINED_TEXT_TAG);
@@ -13031,6 +13018,63 @@ index 2b7212e919fd1106e4346c144e8d8ddfeadcefb6..a34da403352f02ddc8690b945daae520
 +    }
 +
  }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+index aaeffd1f164880eb7af65dfa84e3143c212f7374..95fa89921548aeb928140c0f45e6bb64de0b9b46 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+@@ -122,6 +122,7 @@ public class ChunkTracker extends StoredObject {
+     private final Set<SubChunkPosition> queuedSubChunkRequests = new HashSet<>();
+     private final Set<SubChunkPosition> pendingSubChunks = new HashSet<>();
+     private final BlockPredictionQueue blockPredictions = new BlockPredictionQueue();
++    private final DeferredContainerOpens deferredContainerOpens = new DeferredContainerOpens();
+ 
+     private int centerX = 0;
+     private int centerZ = 0;
+@@ -217,6 +218,7 @@ public class ChunkTracker extends StoredObject {
+             && position.chunkZ == chunkPos.chunkZ());
+         this.pendingSubChunks.removeIf(position -> position.chunkX == chunkPos.chunkX()
+             && position.chunkZ == chunkPos.chunkZ());
++        this.deferredContainerOpens.forgetChunk(chunkPos.chunkX(), chunkPos.chunkZ());
+         this.dirtyChunks.remove(chunkKey);
+         this.javaBlockStateCache.remove(chunkKey);
+         this.secondaryWaterCache.remove(chunkKey);
+@@ -821,7 +823,36 @@ public class ChunkTracker extends StoredObject {
+         return NativeBlockSection.create(index -> palette.idAt(index & 15, index >> 8, index >> 4 & 15));
+     }
+ 
++    /**
++     * Holds a ContainerOpen packet until the subchunk at its position arrives.
++     * Bedrock 1.26.60.5 passes every open to 0x146b94140 with the packet position. It runs the open at once when
++     * the chunk is missing or its subchunk is loaded, and otherwise queues it until that subchunk loads
++     * (0x146b952c0, 0x146b8e0f0).
++     *
++     * @return whether the open waits for its subchunk
++     */
++    public boolean deferContainerOpen(final BlockPosition position, final byte[] packet) {
++        final BedrockChunkSection section = this.getChunkSection(position);
++        if (section == null || !section.hasPendingBlockUpdates()) {
++            return false;
++        }
++        this.deferredContainerOpens.defer(position.x() >> 4, position.y() >> 4, position.z() >> 4, packet);
++        return true;
++    }
++
++    private void replayDeferredContainerOpens(final int chunkX, final int chunkZ) {
++        final List<byte[]> loaded = this.deferredContainerOpens.takeLoaded(chunkX, chunkZ, subChunkY -> {
++            final BedrockChunkSection section = this.getChunkSection(chunkX, subChunkY, chunkZ);
++            return section != null && !section.hasPendingBlockUpdates();
++        });
++        for (final byte[] packet : loaded) {
++            PacketFactory.replayClientbound(PacketWrapper.create(ClientboundBedrockPackets.CONTAINER_OPEN, Unpooled.wrappedBuffer(packet), this.user()));
++        }
++    }
++
+     public void sendChunkInNextTick(final int chunkX, final int chunkZ) {
++        // Every path that completes Bedrock sections ends here.
++        this.replayDeferredContainerOpens(chunkX, chunkZ);
+         final BedrockChunk chunk = this.getChunk(chunkX, chunkZ);
+         if (chunk == null || !isChunkFullyLoaded(chunk)) {
+             return;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftedItemSynchronization.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftedItemSynchronization.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..792ee7ccb75365038f3e38b83232eb71d99e4968
@@ -13372,6 +13416,61 @@ index 0000000000000000000000000000000000000000..73165b0067d246b4e1e9ace42a9520dd
 +    }
 +
 +    private record StonecutterEntry(int inputId, Item output) { }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpens.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpens.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3c42df29d68c6198b1a3e156a164faf023defb3
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpens.java
+@@ -0,0 +1,49 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.function.IntPredicate;
++
++/** ContainerOpen packets that wait for the subchunk at their position, in arrival order. */
++final class DeferredContainerOpens {
++
++    private final Map<SubChunk, List<byte[]>> opens = new LinkedHashMap<>();
++
++    void defer(final int chunkX, final int subChunkY, final int chunkZ, final byte[] packet) {
++        this.opens.computeIfAbsent(new SubChunk(chunkX, subChunkY, chunkZ), key -> new ArrayList<>()).add(packet);
++    }
++
++    /** Removes and returns the opens of this chunk whose subchunk has loaded. */
++    List<byte[]> takeLoaded(final int chunkX, final int chunkZ, final IntPredicate loadedSubChunk) {
++        if (this.opens.isEmpty()) {
++            return List.of();
++        }
++        final List<byte[]> loaded = new ArrayList<>();
++        final var iterator = this.opens.entrySet().iterator();
++        while (iterator.hasNext()) {
++            final var entry = iterator.next();
++            final SubChunk subChunk = entry.getKey();
++            if (subChunk.chunkX == chunkX && subChunk.chunkZ == chunkZ && loadedSubChunk.test(subChunk.subChunkY)) {
++                loaded.addAll(entry.getValue());
++                iterator.remove();
++            }
++        }
++        return loaded;
++    }
++
++    /** Native drops a deferred open when its chunk is no longer the one it waited for. */
++    void forgetChunk(final int chunkX, final int chunkZ) {
++        this.opens.keySet().removeIf(subChunk -> subChunk.chunkX == chunkX && subChunk.chunkZ == chunkZ);
++    }
++
++    private record SubChunk(int chunkX, int subChunkY, int chunkZ) {
++    }
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
@@ -15152,10 +15251,10 @@ index bfdd93188b16705ac77301b49175409387a51153..7fbbfde0c4d05c6ca4ac475eb08e71b4
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerInventoryScreenTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerInventoryScreenTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..32c81d298aaa6aacae6071d2ac29d2f32c642810
+index 0000000000000000000000000000000000000000..a97d317657d20078a8bcbbe1290fb376436472bf
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerInventoryScreenTracker.java
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,311 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -15171,6 +15270,7 @@ index 0000000000000000000000000000000000000000..32c81d298aaa6aacae6071d2ac29d2f3
 +import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
 +import java.nio.charset.StandardCharsets;
 +import java.util.concurrent.TimeUnit;
++import java.util.function.LongSupplier;
 +import net.raphimc.viabedrock.api.model.PlayerInventoryScreenClose;
 +import net.raphimc.viabedrock.api.model.PlayerInventoryScreenRequest;
 +import net.raphimc.viabedrock.api.model.PlayerInventoryScreenReady;
@@ -15180,18 +15280,29 @@ index 0000000000000000000000000000000000000000..32c81d298aaa6aacae6071d2ac29d2f3
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InteractPacketPayload_Action;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +
-+/** Serializes uncorrelated Bedrock opens and retains retired openings until their acknowledgments arrive. */
++/** Binds uncorrelated Bedrock open answers to the latest opening and retains retired openings until their answers arrive. */
 +public final class PlayerInventoryScreenTracker extends StoredObject {
 +
 +    private static final long OPEN_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(5);
-+    /** Matches the inventory recovery bound, after which ViaBedrock treats the server as not answering. */
++    /**
++     * Bedrock 1.26.60.5 keeps no pending inventory open. Its request (0x14657d810) sends OpenInventory and then
++     * ignores the inventory key until 0xbebc200 ns have passed.
++     */
++    private static final long OPEN_REPEAT_NANOS = TimeUnit.MILLISECONDS.toNanos(200);
++    /**
++     * Matches the inventory recovery bound. Queued inventory work waits for an open in flight until then.
++     * Native has no such queue, and a newer opening sends its own open without waiting for this bound.
++     */
 +    private static final long UNANSWERED_OPEN_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(10);
++    private final LongSupplier clock;
 +    private long latestOpening;
 +    private boolean requested;
 +    private long inFlight;
 +    private long requestedSince;
 +    private long inFlightSince;
 +    private long unansweredOpening;
++    private long openSentAt;
++    private boolean openSent;
 +    private long nativeOpening;
 +    private boolean advertised;
 +    private boolean deferredAdvertised;
@@ -15199,7 +15310,13 @@ index 0000000000000000000000000000000000000000..32c81d298aaa6aacae6071d2ac29d2f3
 +    private long readyOpening;
 +
 +    public PlayerInventoryScreenTracker(final UserConnection user) {
++        this(user, System::nanoTime);
++    }
++
++    /** Reads the native inventory key interval and open timeouts from a {@link System#nanoTime()} compatible clock. */
++    public PlayerInventoryScreenTracker(final UserConnection user, final LongSupplier clock) {
 +        super(user);
++        this.clock = clock;
 +    }
 +
 +    public boolean enabled() {
@@ -15256,7 +15373,7 @@ index 0000000000000000000000000000000000000000..32c81d298aaa6aacae6071d2ac29d2f3
 +        if (request.open()) {
 +            if (request.opening() <= this.latestOpening) {
 +                if (deferred && this.deferred && this.requested && request.opening() == this.latestOpening
-+                        && this.inFlight == this.latestOpening) {
++                        && this.inFlight == this.latestOpening && this.acceptsInventoryKey()) {
 +                    this.sendOpen();
 +                }
 +                return;
@@ -15275,7 +15392,11 @@ index 0000000000000000000000000000000000000000..32c81d298aaa6aacae6071d2ac29d2f3
 +                this.retire();
 +                return;
 +            }
-+            this.requestedSince = System.nanoTime();
++            if (!(this.inventory().getCurrentContainer() instanceof InventoryContainer) && !this.acceptsInventoryKey()) {
++                this.retire();
++                return;
++            }
++            this.requestedSince = this.clock.getAsLong();
 +        } else {
 +            if (request.opening() != this.latestOpening || !this.requested) {
 +                return;
@@ -15352,7 +15473,7 @@ index 0000000000000000000000000000000000000000..32c81d298aaa6aacae6071d2ac29d2f3
 +
 +    public void tick(final long now) {
 +        if (this.inFlight != 0 && now - this.inFlightSince >= UNANSWERED_OPEN_TIMEOUT_NANOS) {
-+            // The server ignored the open. Let later screens send their own, and close a late answer as temporary.
++            // The server ignored the open. Stop holding queued work, and close a late answer as temporary.
 +            this.unansweredOpening = this.inFlight;
 +            this.inFlight = 0;
 +        }
@@ -15382,7 +15503,7 @@ index 0000000000000000000000000000000000000000..32c81d298aaa6aacae6071d2ac29d2f3
 +            this.requests().closeTemporaryInventoryIfIdle();
 +            return;
 +        }
-+        if (!this.requested || this.inFlight != 0 || inventory.getPendingCloseContainer() != null) {
++        if (!this.requested || this.inFlight == this.latestOpening || inventory.getPendingCloseContainer() != null) {
 +            return;
 +        }
 +        if (!this.enabled() || this.requests().isRecovering()) {
@@ -15401,16 +15522,23 @@ index 0000000000000000000000000000000000000000..32c81d298aaa6aacae6071d2ac29d2f3
 +            this.ready();
 +            return;
 +        }
-+        final boolean send = this.requests().beginInventoryOpen();
++        // An earlier open that got no answer does not hold back a newer one. Whichever answer arrives first opens it.
++        final boolean send = this.inFlight != 0 || this.requests().beginInventoryOpen();
 +        this.inFlight = this.latestOpening;
-+        this.inFlightSince = System.nanoTime();
++        this.inFlightSince = this.clock.getAsLong();
 +        if (!send) {
 +            return;
 +        }
 +        this.sendOpen();
 +    }
 +
++    private boolean acceptsInventoryKey() {
++        return !this.openSent || this.clock.getAsLong() - this.openSentAt >= OPEN_REPEAT_NANOS;
++    }
++
 +    private void sendOpen() {
++        this.openSent = true;
++        this.openSentAt = this.clock.getAsLong();
 +        final var packet = PacketWrapper.create(ServerboundBedrockPackets.INTERACT, this.user());
 +        packet.write(Types.UNSIGNED_BYTE, (short) InteractPacketPayload_Action.OpenInventory.getValue());
 +        packet.write(BedrockTypes.UNSIGNED_VAR_LONG, this.user().get(EntityTracker.class).getClientPlayer().runtimeId());
@@ -35662,10 +35790,10 @@ index 0000000000000000000000000000000000000000..2a2bc650b4bd2b46f8d5f9ed200c5719
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b12216494b707eb6f67f73cb7d3c01db2777b119
+index 0000000000000000000000000000000000000000..5d08851a04d3661c85ae868c288050423d67f172
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,432 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -35684,6 +35812,7 @@ index 0000000000000000000000000000000000000000..b12216494b707eb6f67f73cb7d3c01db
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 +import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
 +import io.netty.buffer.ByteBuf;
++import io.netty.buffer.ByteBufUtil;
 +import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.ViaBedrock;
 +import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
@@ -35814,30 +35943,6 @@ index 0000000000000000000000000000000000000000..b12216494b707eb6f67f73cb7d3c01db
 +    }
 +
 +    @Test
-+    void lateKnownAirMenuRetainsContentsAndDoesNotInheritPhysicalDistanceChecks() throws Exception {
-+        try (var f = new Fixture()) {
-+            f.section = null;
-+            f.open(-1, "container.chest");
-+            f.section = new BedrockChunkSectionImpl(true);
-+            final Container menu = f.inventory.getCurrentContainer();
-+            final BedrockItem item = new BedrockItem(1);
-+            item.setNetId(47);
-+            menu.setItem(3, item);
-+            f.player.setPosition(new Position3f(500, 64, 500));
-+            f.inventory.tick();
-+            assertSame(menu, f.inventory.getCurrentContainer());
-+            assertEquals(47, menu.getItem(3).netId());
-+            assertFalse(menu.isBlockBound());
-+            f.packets.verifyNoInteractions();
-+
-+            f.tag = CustomBlockTags.CHEST;
-+            final Container snapshot = menu.copy();
-+            snapshot.resolveBlockBinding();
-+            assertFalse(snapshot.isBlockBound());
-+        }
-+    }
-+
-+    @Test
 +    void actorOwnedMenuIgnoresChestAtPlaceholderPosition() throws Exception {
 +        try (var f = new Fixture()) {
 +            f.tag = CustomBlockTags.CHEST;
@@ -35908,42 +36013,38 @@ index 0000000000000000000000000000000000000000..b12216494b707eb6f67f73cb7d3c01db
 +    }
 +
 +    @Test
-+    void missingOrPendingChunkDefersBindingUntilCompleteBlockArrives() throws Exception {
-+        for (final boolean pending : new boolean[]{false, true}) {
-+            try (var f = new Fixture()) {
-+                f.section = pending ? new BedrockChunkSectionImpl() : null;
-+                f.open(-1, "container.chest");
-+                final Container original = f.inventory.getCurrentContainer();
-+                final var origin = f.inventory.currentContainerOpenContext();
-+                assertEquals(Container.BlockBinding.UNRESOLVED, original.blockBinding());
-+                f.inventory.tick();
-+                assertSame(original, f.inventory.getCurrentContainer());
-+                assertFalse(original.isBlockBound());
-+                f.packets.verifyNoInteractions();
-+                f.section = new BedrockChunkSectionImpl(true);
-+                f.tag = CustomBlockTags.CHEST;
-+                f.inventory.tick();
-+                assertTrue(original.isBlockBound());
-+                assertEquals(Container.BlockBinding.BLOCK, original.blockBinding());
-+                assertSame(origin, f.inventory.currentContainerOpenContext());
-+                assertEquals(1, f.inventory.currentContainerGeneration());
-+                f.tag = null;
-+                f.inventory.tick();
-+                f.assertClosed(original);
-+            }
++    void containerOpenInMissingChunkOpensNothing() throws Exception {
++        try (var f = new Fixture()) {
++            f.section = null;
++            f.tag = CustomBlockTags.CHEST;
++            assertTrue(f.translate(ClientboundBedrockPackets.CONTAINER_OPEN, input -> openAtPosition(input, 8)));
++            assertNull(f.inventory.getCurrentContainer());
++            assertTrue(f.deferred.isEmpty());
++            f.packets.verifyNoInteractions();
 +        }
 +    }
 +
 +    @Test
-+    void lateBarrelAndShulkerBindingUpdateTheActualPickupRequestAddress() throws Exception {
++    void openInPendingSubchunkWaitsAndThenBindsTheArrivedStorageBlock() throws Exception {
 +        for (final String tag : new String[]{CustomBlockTags.BARREL, CustomBlockTags.SHULKER_BOX}) {
 +            try (var f = new Fixture()) {
-+                f.section = null;
-+                f.open(-1, "container.chest");
++                f.section = new BedrockChunkSectionImpl();
++                assertTrue(f.translate(ClientboundBedrockPackets.CONTAINER_OPEN, input -> openAtPosition(input, 8)));
++                assertNull(f.inventory.getCurrentContainer());
++                final ByteBuf expected = Unpooled.buffer();
++                try {
++                    openAtPosition(expected, 8);
++                    assertArrayEquals(ByteBufUtil.getBytes(expected), f.deferred.getFirst());
++                } finally {
++                    expected.release();
++                }
++                f.packets.verifyNoInteractions();
++
++                // The chunk tracker replays the held packet once its subchunk loads.
 +                f.section = new BedrockChunkSectionImpl(true);
 +                f.tag = tag;
-+                f.inventory.tick();
-+                assertTrue(f.inventory.getCurrentContainer().isBlockBound());
++                f.open(-1, tag.equals(CustomBlockTags.BARREL) ? "container.barrel" : "container.shulkerbox");
++                assertEquals(Container.BlockBinding.BLOCK, f.inventory.getCurrentContainer().blockBinding());
 +                f.take(tag.equals(CustomBlockTags.BARREL)
 +                        ? ContainerEnumName.BarrelContainer : ContainerEnumName.ShulkerBoxContainer);
 +            }
@@ -35993,6 +36094,7 @@ index 0000000000000000000000000000000000000000..b12216494b707eb6f67f73cb7d3c01db
 +        private BedrockChunkSection section = new BedrockChunkSectionImpl(true);
 +        private BedrockBlockEntity blockEntity;
 +        private String tag;
++        private final List<byte[]> deferred = new ArrayList<>();
 +
 +        private Fixture() {
 +            when(this.user.get(any())).thenAnswer(call -> this.storage.get(call.getArgument(0)));
@@ -36004,6 +36106,13 @@ index 0000000000000000000000000000000000000000..b12216494b707eb6f67f73cb7d3c01db
 +            final ChunkTracker chunks = mock(ChunkTracker.class);
 +            when(chunks.getChunkSection(POSITION)).thenAnswer(call -> this.section);
 +            when(chunks.getBlockEntity(POSITION)).thenAnswer(call -> this.blockEntity);
++            when(chunks.deferContainerOpen(eq(POSITION), any())).thenAnswer(call -> {
++                if (this.section == null || !this.section.hasPendingBlockUpdates()) {
++                    return false;
++                }
++                this.deferred.add(call.getArgument(1));
++                return true;
++            });
 +            this.storage.put(ChunkTracker.class, chunks);
 +            final BlockStateRewriter blocks = mock(BlockStateRewriter.class);
 +            when(blocks.tag(anyInt())).thenAnswer(call -> this.tag);
@@ -36628,10 +36737,10 @@ index 0000000000000000000000000000000000000000..d00218b75aae7c0f7ce6516de18cd752
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MountInventoryPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MountInventoryPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..30faf553bb32194a35066e85ef541b0d1c1ee319
+index 0000000000000000000000000000000000000000..bf2d6d2c05702502cb024d4bfbbe10468d6af3b9
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MountInventoryPacketTest.java
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,166 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -36657,6 +36766,7 @@ index 0000000000000000000000000000000000000000..30faf553bb32194a35066e85ef541b0d
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
 +import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
@@ -36669,6 +36779,7 @@ index 0000000000000000000000000000000000000000..30faf553bb32194a35066e85ef541b0d
 +import java.util.UUID;
 +
 +import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.mock;
 +
 +class MountInventoryPacketTest {
 +
@@ -36748,6 +36859,7 @@ index 0000000000000000000000000000000000000000..30faf553bb32194a35066e85ef541b0d
 +            this.mule.entityData().put(ActorDataIds.RESERVED_0,
 +                    new EntityData(0, EntityDataTypesBedrock.LONG, 1L << ActorFlags.CHESTED.getValue()));
 +            this.storage.put(InventoryTracker.class, this.inventory);
++            this.storage.put(ChunkTracker.class, mock(ChunkTracker.class));
 +            this.storage.put(EntityTracker.class, new EntityTracker(this.user) {
 +                @Override
 +                public Entity getEntityByUid(final long uniqueId) {
@@ -39651,6 +39763,59 @@ index 0000000000000000000000000000000000000000..628f6cedac51e18c432695a7da82a9e4
 +            request.capturePrediction(this.inventory);
 +            return request;
 +        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpensTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpensTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3b77eb8d8f05255363f52375994ec223899fc75
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpensTest.java
+@@ -0,0 +1,47 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class DeferredContainerOpensTest {
++
++    @Test
++    void releasesOnlyOpensWhoseSubchunkLoadedInArrivalOrder() {
++        final DeferredContainerOpens opens = new DeferredContainerOpens();
++        final byte[] first = {1};
++        final byte[] waiting = {2};
++        final byte[] second = {3};
++        final byte[] otherChunk = {4};
++        opens.defer(0, 4, 0, first);
++        opens.defer(0, 5, 0, waiting);
++        opens.defer(0, 4, 0, second);
++        opens.defer(1, 4, 0, otherChunk);
++
++        final List<byte[]> loaded = opens.takeLoaded(0, 0, subChunkY -> subChunkY == 4);
++        assertEquals(2, loaded.size());
++        assertSame(first, loaded.get(0));
++        assertSame(second, loaded.get(1));
++        assertTrue(opens.takeLoaded(0, 0, subChunkY -> subChunkY == 4).isEmpty());
++        assertSame(waiting, opens.takeLoaded(0, 0, subChunkY -> true).getFirst());
++        assertSame(otherChunk, opens.takeLoaded(1, 0, subChunkY -> true).getFirst());
++    }
++
++    @Test
++    void unloadingTheChunkDropsItsWaitingOpens() {
++        final DeferredContainerOpens opens = new DeferredContainerOpens();
++        opens.defer(0, 4, 0, new byte[]{1});
++        opens.forgetChunk(0, 0);
++        assertTrue(opens.takeLoaded(0, 0, subChunkY -> true).isEmpty());
 +    }
 +
 +}
@@ -43323,10 +43488,10 @@ index 0000000000000000000000000000000000000000..66e78fc9671c018b3370d2e2e97edddd
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/PlayerInventoryScreenTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/PlayerInventoryScreenTrackerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7bc2fb914f6a029430c0037c66d6d3a771b17995
+index 0000000000000000000000000000000000000000..ef75633ac693d32d62aa5bf065a4145684fac55b
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/PlayerInventoryScreenTrackerTest.java
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,421 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -43406,6 +43571,9 @@ index 0000000000000000000000000000000000000000..7bc2fb914f6a029430c0037c66d6d3a7
 +            assertTrue(f.readyScreens().isEmpty());
 +            assertEquals(1, f.opens());
 +            f.screens.request(new PlayerInventoryScreenRequest(1, true), true);
++            assertEquals(1, f.opens());
++            f.now += TimeUnit.MILLISECONDS.toNanos(200);
++            f.screens.request(new PlayerInventoryScreenRequest(1, true), true);
 +            assertEquals(2, f.opens());
 +            assertTrue(f.readyScreens().isEmpty());
 +            f.acknowledge();
@@ -43441,17 +43609,11 @@ index 0000000000000000000000000000000000000000..7bc2fb914f6a029430c0037c66d6d3a7
 +    }
 +
 +    @Test
-+    void retiresAnEarlyCloseBeforeOpeningTheNewScreen() throws Exception {
++    void anEarlyCloseLetsTheNextOpeningClaimTheFirstAnswer() throws Exception {
 +        try (var f = new Fixture()) {
 +            f.request(1, true);
 +            f.request(1, false);
 +            f.request(2, true);
-+            assertEquals(1, f.opens());
-+            assertFalse(f.screens.acceptsClicks());
-+            f.acknowledge();
-+            assertNotNull(f.inventory.getPendingCloseContainer());
-+            assertEquals(1, f.opens());
-+            f.inventory.setCurrentContainerClosed(false);
 +            assertEquals(2, f.opens());
 +            f.acknowledge();
 +            f.request(1, false);
@@ -43502,17 +43664,31 @@ index 0000000000000000000000000000000000000000..7bc2fb914f6a029430c0037c66d6d3a7
 +    }
 +
 +    @Test
-+    void timeoutRetainsTheUncorrelatedAcknowledgmentTombstone() throws Exception {
++    void aNewerOpeningSendsItsOwnOpenWhileAnEarlierOneIsUnanswered() throws Exception {
 +        try (var f = new Fixture()) {
 +            f.request(1, true);
 +            f.screens.tick(System.nanoTime() + TimeUnit.SECONDS.toNanos(6));
 +            assertEquals(List.of(1L), f.closedScreens());
 +            f.request(2, true);
-+            assertEquals(1, f.opens());
-+            f.acknowledge();
-+            f.inventory.setCurrentContainerClosed(false);
 +            assertEquals(2, f.opens());
++            // The first answer cannot be told apart, so it opens the newer screen.
 +            f.acknowledge();
++            assertTrue(f.screens.acceptsClicks());
++        }
++    }
++
++    @Test
++    void inventoryKeyWithinTheNativeIntervalAfterAnOpenSendsNothing() throws Exception {
++        try (var f = new Fixture()) {
++            f.request(1, true);
++            f.screens.tick(System.nanoTime() + TimeUnit.SECONDS.toNanos(6));
++            // The next key press comes 199 ms after the open.
++            f.now -= TimeUnit.MILLISECONDS.toNanos(51);
++            f.request(2, true);
++            assertEquals(List.of(1L, 2L), f.closedScreens());
++            assertEquals(1, f.opens());
++            f.request(3, true);
++            assertEquals(2, f.opens());
 +        }
 +    }
 +
@@ -43649,10 +43825,9 @@ index 0000000000000000000000000000000000000000..7bc2fb914f6a029430c0037c66d6d3a7
 +            when(f.user.getProtocolInfo().getClientState()).thenReturn(State.PLAY);
 +            f.screens.refreshCapability();
 +            f.request(2, true);
-+            assertEquals(1, f.opens());
-+            f.acknowledge();
-+            f.inventory.setCurrentContainerClosed(false);
 +            assertEquals(2, f.opens());
++            f.acknowledge();
++            assertTrue(f.screens.acceptsClicks());
 +        }
 +    }
 +
@@ -43664,6 +43839,7 @@ index 0000000000000000000000000000000000000000..7bc2fb914f6a029430c0037c66d6d3a7
 +        private final PlayerInventoryScreenTracker screens;
 +        private final List<PacketWrapper> sent = new ArrayList<>();
 +        private final MockedStatic<PacketWrapper> packets = mockStatic(PacketWrapper.class);
++        private long now = System.nanoTime();
 +
 +        private Fixture() throws Exception {
 +            when(this.user.get(any())).thenAnswer(call -> this.storage.get(call.getArgument(0)));
@@ -43673,7 +43849,7 @@ index 0000000000000000000000000000000000000000..7bc2fb914f6a029430c0037c66d6d3a7
 +            this.storage.put(ChannelStorage.class, channels);
 +            this.inventory = new InventoryTracker(this.user);
 +            this.requests = spy(new InventoryRequestTracker(this.user));
-+            this.screens = new PlayerInventoryScreenTracker(this.user);
++            this.screens = new PlayerInventoryScreenTracker(this.user, () -> this.now);
 +            this.storage.put(InventoryTracker.class, this.inventory);
 +            this.storage.put(InventoryRequestTracker.class, this.requests);
 +            this.storage.put(PlayerInventoryScreenTracker.class, this.screens);
@@ -43697,6 +43873,8 @@ index 0000000000000000000000000000000000000000..7bc2fb914f6a029430c0037c66d6d3a7
 +        }
 +
 +        private void request(final long opening, final boolean open) {
++            // Each key press comes after the native 200 ms inventory key interval unless a test says otherwise.
++            this.now += TimeUnit.MILLISECONDS.toNanos(250);
 +            this.screens.request(new PlayerInventoryScreenRequest(opening, open));
 +        }
 +

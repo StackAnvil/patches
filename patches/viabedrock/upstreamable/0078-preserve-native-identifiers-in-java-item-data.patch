@@ -29,6 +29,12 @@ condition flags, unsigned delay, signed condition durations, tag matching,
 and swing tick conversion. Render metadata travels in standard custom
 data so direct connections and ViaProxy share the same contract.
 
+Mark component items whose minecraft:wearable slot is an armor slot.
+Attachable admission treats them as armor, so hide_armor removes them.
+Bedrock 1.26.60.5 virtual 0x14483c8e0 reads the wearable component and
+returns slot - 2 < 5, which covers head, chest, legs, feet and body.
+Java item data does not otherwise keep the wearable slot.
+
 Capture immutable decoded stack context before Java rewriting. Carry the
 native item ID, auxiliary value, block runtime ID, shield blocking ticks,
 ordered restriction lists, and original typed user data in a versioned
@@ -483,10 +489,10 @@ index 0000000000000000000000000000000000000000..0720f7ef791416523ed36b38bdc96a50
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/ItemAnimationData.java b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemAnimationData.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..acdb84c58002a13f2c0310a727e18af88104b053
+index 0000000000000000000000000000000000000000..05c9784b04ad02f11e677196d0c28113d4f91357
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemAnimationData.java
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,106 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -506,9 +512,9 @@ index 0000000000000000000000000000000000000000..acdb84c58002a13f2c0310a727e18af8
 +
 +/** Immutable native item context needed by client animation queries. */
 +public record ItemAnimationData(Integer useDurationTicks, List<String> tags, Integer swingDurationTicks,
-+                                KineticWeapon kineticWeapon) {
++                                KineticWeapon kineticWeapon, boolean wearableArmor) {
 +
-+    public static final ItemAnimationData EMPTY = new ItemAnimationData(null, List.of(), null, null);
++    public static final ItemAnimationData EMPTY = new ItemAnimationData(null, List.of(), null, null, false);
 +
 +    public ItemAnimationData {
 +        tags = List.copyOf(new LinkedHashSet<>(tags));
@@ -533,7 +539,22 @@ index 0000000000000000000000000000000000000000..acdb84c58002a13f2c0310a727e18af8
 +                    duration(weapon, "damage_conditions"), duration(weapon, "knockback_conditions"),
 +                    duration(weapon, "dismount_conditions"));
 +        }
-+        return new ItemAnimationData(ItemUseDuration.fromNetworkComponents(components), tags, swingTicks, kinetic);
++        return new ItemAnimationData(ItemUseDuration.fromNetworkComponents(components), tags, swingTicks, kinetic, wearableArmor(components));
++    }
++
++    /**
++     * Bedrock 1.26.60.5 component items count as armor for attachable admission when their wearable slot is an armor
++     * slot: 0x14483c8e0 reads the minecraft:wearable component and returns slot - 2 < 5, which covers head, chest,
++     * legs, feet and body.
++     */
++    private static boolean wearableArmor(final CompoundTag components) {
++        if (!(components.get("minecraft:wearable") instanceof CompoundTag wearable) || !(wearable.get("slot") instanceof StringTag slot)) {
++            return false;
++        }
++        return switch (slot.getValue().toLowerCase(java.util.Locale.ROOT)) {
++            case "slot.armor.head", "slot.armor.chest", "slot.armor.legs", "slot.armor.feet", "slot.armor.body" -> true;
++            default -> false;
++        };
 +    }
 +
 +    private static int duration(final CompoundTag weapon, final String condition) {
@@ -567,6 +588,9 @@ index 0000000000000000000000000000000000000000..acdb84c58002a13f2c0310a727e18af8
 +            kinetic.putInt("knockback_duration", this.kineticWeapon.knockbackDuration());
 +            kinetic.putInt("dismount_duration", this.kineticWeapon.dismountDuration());
 +            data.put("kinetic_weapon", kinetic);
++        }
++        if (this.wearableArmor) {
++            data.putBoolean("wearable_armor", true);
 +        }
 +        return data;
 +    }
@@ -1036,10 +1060,10 @@ index 0000000000000000000000000000000000000000..404a0db73d39255f2550b01f77b36b66
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/model/ItemAnimationDataTest.java b/src/test/java/net/raphimc/viabedrock/protocol/model/ItemAnimationDataTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0e65ce98114b7db59e3bf9959cd5eac01ef82e8d
+index 0000000000000000000000000000000000000000..b3458e67a9cbc8eb065911b463bf6ea9eb9c56ff
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/model/ItemAnimationDataTest.java
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,106 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -1093,10 +1117,26 @@ index 0000000000000000000000000000000000000000..0e65ce98114b7db59e3bf9959cd5eac0
 +        wire.getCompoundTag("kinetic_weapon").putInt("delay", 0);
 +        assertEquals(15, data.kineticWeapon().delay());
 +        final List<String> mutable = new ArrayList<>(data.tags());
-+        final var copy = new ItemAnimationData(null, mutable, null, null);
++        final var copy = new ItemAnimationData(null, mutable, null, null, false);
 +        mutable.clear();
 +        assertEquals(data.tags(), copy.tags());
 +        assertThrows(UnsupportedOperationException.class, () -> copy.tags().clear());
++    }
++
++    @Test
++    void marksOnlyWearablesInNativeArmorSlotsAsArmor() {
++        for (final String slot : List.of("slot.armor.head", "slot.armor.chest", "slot.armor.legs", "slot.armor.feet", "slot.armor.body",
++                "slot.weapon.mainhand", "slot.weapon.offhand", "slot.hotbar")) {
++            final CompoundTag wearable = new CompoundTag();
++            wearable.putString("slot", slot);
++            final CompoundTag components = new CompoundTag();
++            components.put("minecraft:wearable", wearable);
++            final boolean armor = slot.startsWith("slot.armor.");
++            final var data = ItemAnimationData.fromNetworkComponents(components);
++            assertEquals(armor, data.wearableArmor(), slot);
++            assertEquals(armor, data.renderTag().getBoolean("wearable_armor"), slot);
++        }
++        assertFalse(ItemAnimationData.fromNetworkComponents(new CompoundTag()).wearableArmor());
 +    }
 +
 +    @Test
@@ -1220,7 +1260,7 @@ index 0000000000000000000000000000000000000000..8390e3fe6b3848fd891f1d26e240e040
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemIdentityTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemIdentityTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..aa3bcdd111c2a9eacc258e13875fe305a7c1acd6
+index 0000000000000000000000000000000000000000..d3fc73f2001394a8dec1556b11386f71ed6a7621
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemIdentityTest.java
 @@ -0,0 +1,71 @@
@@ -1253,7 +1293,7 @@ index 0000000000000000000000000000000000000000..aa3bcdd111c2a9eacc258e13875fe305
 +        original.putInt("viabedrock:creative_entry", 23);
 +        original.putString(ItemDataRewriter.BEDROCK_IDENTIFIER_TAG, "old");
 +        final String identifier = "probe:custom_item";
-+        final CompoundTag result = ItemDataRewriter.withBedrockItemData(original, identifier, new ItemAnimationData(1440000, List.of("probe:tag"), 13, null), STACK);
++        final CompoundTag result = ItemDataRewriter.withBedrockItemData(original, identifier, new ItemAnimationData(1440000, List.of("probe:tag"), 13, null, false), STACK);
 +        assertEquals(identifier, result.getString(ItemDataRewriter.BEDROCK_IDENTIFIER_TAG));
 +        assertEquals(1440000, result.getInt(ItemDataRewriter.BEDROCK_USE_DURATION_TAG));
 +        assertFalse(original.contains(ItemDataRewriter.BEDROCK_USE_DURATION_TAG));

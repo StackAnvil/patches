@@ -3,10 +3,41 @@ From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Sun, 18 Oct 2026 16:55:35 +0200
 Subject: [PATCH] feat(render): reproduce native Bedrock classic lighting
 
-Reconstruct the classic light-image calculation recovered locally from the
-official Windows 1.26.51.1 executable with PistonDecompiler and Ghidra.
-Preserve its brightness tables, weather and sunrise inputs, Nether offset,
-per-channel gamma, and byte truncation in a reload-managed GPU pipeline.
+Reproduce the classic light-image builders of the official Windows
+Bedrock 1.26.60.5 executable (protocol 2225, SHA-256
+988f6a61403b4381aa41e6c66d64cce441b14e561a9b10f647c2758ef3f2672a) in a
+reload-managed GPU pipeline. REA analysis of that build establishes:
+
+- LightTextureImageBuilderFactory registers three builders. Overworld and
+  custom dimensions share vtable 0x14f2d0fe0, the Nether uses 0x14f2ec7f0,
+  and the End uses 0x14f2ef270.
+- Each brightness ramp is clamp(table + offset, 0, 1) (0x142940e00). The
+  table at 0x14f1517f0 holds the 16 values used here. Only the Nether ramp
+  (vtable 0x14f2f08d0, sea level 32) returns offset 0.1 (0x14efd2410); the
+  Overworld and End ramp returns 0.
+- Overworld and Nether share the per-pixel builder 0x145aee4c0. Its inputs
+  come from 0x145aeca80 (Overworld and End) and 0x1470ffc70 (Nether):
+  sunrise color and sky factor at partial tick 1, gamma minus the darkness
+  factor, lightning-flash neutral sky, and night vision or conduit power
+  (effects 16 and 26) with the longest duration. The pulse is
+  max(cos((tick - partial) * pi / 40) * 0.45 * darkness, 0).
+- The builder truncates each channel to a byte after the 0.96/0.03 remaps.
+
+The End builder 0x14096f8e0 does not use daylight or weather. It adds
+flash-scaled sky light tinted (0.8941177, 0.3647059, 1.0), stored in the
+builder at construction, to the same block color. The sum is multiplied
+by 0.75 and lifted by (0.22, 0.28, 0.25), without the first 0.96/0.03
+remap. Its darkness pulse uses 0.2 instead of 0.45. The flash intensity
+is End dimension vfunc 0x108 (0x14716ff20), read without partial-tick
+interpolation. Java's EndFlashState supplies that intensity; Bedrock's
+flash schedule and its reduced-flash accessibility divisor (3.0) are not
+established, so Java's timing remains.
+
+Both builders also take a caller-supplied flag that enables the
+0.96/0.03 remaps, and a brightening term (color * (1 - 0.6 * x) + x). The
+port keeps the remaps on and the term at zero; their caller is not
+resolved. A second normalization from two client option fields and an
+override that forces full night vision are also not ported.
 
 Activate the same pipeline for ViaProxy clients through versioned appearance
 metadata in an accepted converted server pack. Local packs and unsupported
@@ -21,7 +52,7 @@ This overlay incorrectly darkened the world and held items toward edges.
 
 Use immutable frame inputs to preserve Java refresh behavior while updating
 changed native inputs. Ordinary Java sessions retain their original renderer;
-End light-image inputs and enhanced native lighting remain outside this port.
+enhanced native lighting remains outside this port.
 
 Attenuate both Overworld air-fog RGB and night-vision strength by the
 squared tick-based blindness visibility. Cap reciprocal brightness at 255.
@@ -463,10 +494,10 @@ index 0000000000000000000000000000000000000000..3eff7e20302bc558ce3beda127a8067f
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapExtractor.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapExtractor.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d40570b840123f015fe361d730a9c64b62454ad5
+index 0000000000000000000000000000000000000000..58687d8616bf25f92a9ac47ecb797a7a668f1e0d
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapExtractor.java
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,68 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -494,9 +525,8 @@ index 0000000000000000000000000000000000000000..d40570b840123f015fe361d730a9c64b
 +        final var player = minecraft.player;
 +        final Dimension dimension = dimension(minecraft);
 +        if (dimension == null) return null;
-+        // The End uses a separate animated sky producer, rather than this classic daylight calculation.
-+        if (dimension != Dimension.OVERWORLD && dimension != Dimension.NETHER) return null;
 +        final boolean nether = dimension == Dimension.NETHER;
++        final boolean end = dimension == Dimension.END;
 +        final var weather = (IBedrockLightmapWeather) level;
 +        // Native sky contribution extraction samples its dimension at partial tick 1.
 +        final var sky = BedrockLightmapMath.sky(nether, level.getOverworldClockTime(), level.getRainLevel(1F), weather.viaFabricPlusBedrock$thunder());
@@ -507,9 +537,12 @@ index 0000000000000000000000000000000000000000..d40570b840123f015fe361d730a9c64b
 +        final MobEffectInstance conduit = player.getEffect(MobEffects.CONDUIT_POWER);
 +        final int duration = longestDuration(nightVision, conduit);
 +        final float vision = nightVision != null || conduit != null ? BedrockLightmapMath.nightVision(duration) : 0F;
++        // The End builder reads the current flash intensity without partial-tick interpolation.
++        final float endFlash = end && level.endFlashState() != null ? level.endFlashState().getIntensity(1F) : 0F;
 +        return new BedrockLightmapParameters(BedrockLightmapMath.levels(nether), sky.color(),
-+            sky.factor(), gamma, BedrockLightmapMath.darknessPulse(level.getLevelData().getGameTime(), partialTick, darkness),
-+            vision, !nether && !minecraft.options.hideLightningFlash().get() && weather.viaFabricPlusBedrock$skyFlash() > 0);
++            sky.factor(), gamma, BedrockLightmapMath.darknessPulse(level.getLevelData().getGameTime(), partialTick, darkness, end),
++            vision, !nether && !end && !minecraft.options.hideLightningFlash().get() && weather.viaFabricPlusBedrock$skyFlash() > 0,
++            end, endFlash);
 +    }
 +
 +    public static @Nullable Dimension dimension(final Minecraft minecraft) {
@@ -535,10 +568,10 @@ index 0000000000000000000000000000000000000000..d40570b840123f015fe361d730a9c64b
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapMath.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapMath.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..76d5b1af0bcb093e7b68b3de2ab8c4557a257940
+index 0000000000000000000000000000000000000000..0f249556a62b46be14b5f1818007da7d2739bb60
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapMath.java
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,80 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -548,7 +581,7 @@ index 0000000000000000000000000000000000000000..76d5b1af0bcb093e7b68b3de2ab8c455
 +
 +import net.minecraft.util.Mth;
 +
-+/** Inputs to the classic Bedrock 1.26.51 light-image builder. */
++/** Inputs to the classic Bedrock 1.26.60 light-image builders. */
 +public final class BedrockLightmapMath {
 +    private static final float[] BRIGHTNESS = {
 +        0F, 0.017543857917189598F, 0.03703703731298447F, 0.05882352590560913F,
@@ -610,12 +643,18 @@ index 0000000000000000000000000000000000000000..76d5b1af0bcb093e7b68b3de2ab8c455
 +    }
 +
 +    public static float darknessPulse(final long worldTick, final float partialTick, final float intensity) {
-+        return Math.max((float) Math.cos((worldTick - partialTick) * 0.07853981852531433F) * 0.45F * intensity, 0F);
++        return darknessPulse(worldTick, partialTick, intensity, false);
++    }
++
++    /** The End image builder scales the same cosine pulse by 0.2 instead of 0.45. */
++    public static float darknessPulse(final long worldTick, final float partialTick, final float intensity, final boolean end) {
++        final float scale = end ? 0.2F : 0.45F;
++        return Math.max((float) Math.cos((worldTick - partialTick) * 0.07853981852531433F) * scale * intensity, 0F);
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapParameters.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapParameters.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f7257da3a7cbba2e8c1babb3c258162cf78ca0d5
+index 0000000000000000000000000000000000000000..ba1772d8c921c250f31e679d83d784b5e00f2d5e
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapParameters.java
 @@ -0,0 +1,60 @@
@@ -635,7 +674,7 @@ index 0000000000000000000000000000000000000000..f7257da3a7cbba2e8c1babb3c258162c
 +/** A render-thread snapshot of the native light-image builder inputs. */
 +public record BedrockLightmapParameters(
 +    Levels levels, Color skyColor, float skyFactor, float gammaFactor, float darknessPulse,
-+    float nightVision, boolean neutralSky
++    float nightVision, boolean neutralSky, boolean end, float endFlash
 +) {
 +    public static final int UNIFORM_SIZE = new Std140SizeCalculator()
 +        .putVec4().putVec4().putVec4().putVec4().putVec4()
@@ -646,7 +685,7 @@ index 0000000000000000000000000000000000000000..f7257da3a7cbba2e8c1babb3c258162c
 +        putColor(builder, this.skyColor);
 +        for (int index = 0; index < 16; index++) builder.putFloat(this.levels.at(index));
 +        builder.putFloat(this.skyFactor).putFloat(this.gammaFactor).putFloat(this.darknessPulse).putFloat(this.nightVision);
-+        builder.putFloat(this.neutralSky ? 1F : 0F).putFloat(0F).putFloat(0F).putFloat(0F);
++        builder.putFloat(this.neutralSky ? 1F : 0F).putFloat(this.end ? 1F : 0F).putFloat(this.endFlash).putFloat(0F);
 +    }
 +
 +    private static void putColor(final Std140Builder builder, final Color color) {
@@ -742,10 +781,10 @@ index 0000000000000000000000000000000000000000..87d80cf1dc1b75e48dae08fdb222d1df
 +}
 diff --git a/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_lightmap.fsh b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_lightmap.fsh
 new file mode 100644
-index 0000000000000000000000000000000000000000..2a2ae69c254e690950fdf69ae04cc35182fc054d
+index 0000000000000000000000000000000000000000..31e92b2014ffc46e4d88117ea015989e52b5ae07
 --- /dev/null
 +++ b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_lightmap.fsh
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,56 @@
 +#version 330
 +#extension GL_ARB_separate_shader_objects : require
 +
@@ -753,7 +792,7 @@ index 0000000000000000000000000000000000000000..2a2ae69c254e690950fdf69ae04cc351
 +    vec4 SkyColor;
 +    vec4 LightLevels[4];
 +    vec4 Factors; // sky factor, gamma factor, darkness pulse, night vision
-+    vec4 State; // lightning flash, padding
++    vec4 State; // lightning flash, End builder, End flash intensity, padding
 +} lightmapInfo;
 +
 +layout(location = 0) in vec2 texCoord;
@@ -771,15 +810,22 @@ index 0000000000000000000000000000000000000000..2a2ae69c254e690950fdf69ae04cc351
 +        ((block * 0.6 + 0.4) * 0.6 + 0.4) * block,
 +        (block * block * 0.6 + 0.4) * block);
 +    float sky = brightness(skyLevel);
-+    float skyFactor = lightmapInfo.Factors.x;
-+    vec3 skyColor = vec3(sky);
-+    if (lightmapInfo.State.x == 0.0) {
-+        float tint = lightmapInfo.SkyColor.a * 0.3;
-+        skyColor = lightmapInfo.SkyColor.rgb * sky * tint
-+            + vec3((1.0 - tint) * (skyFactor * 0.95 + 0.05) * sky);
++    vec3 color;
++    if (lightmapInfo.State.y != 0.0) {
++        // The End adds flash-scaled sky light in a fixed purple tint, then lifts the sum.
++        vec3 endSky = vec3(0.8941176533699036, 0.364705890417099, 1.0) * sky * lightmapInfo.State.z;
++        color = (blockColor + endSky) * 0.75 + vec3(0.22, 0.28, 0.25);
++    } else {
++        float skyFactor = lightmapInfo.Factors.x;
++        vec3 skyColor = vec3(sky);
++        if (lightmapInfo.State.x == 0.0) {
++            float tint = lightmapInfo.SkyColor.a * 0.3;
++            skyColor = lightmapInfo.SkyColor.rgb * sky * tint
++                + vec3((1.0 - tint) * (skyFactor * 0.95 + 0.05) * sky);
++        }
++        skyColor.rg *= skyFactor * 0.65 + 0.35;
++        color = (blockColor + skyColor) * 0.96 + vec3(0.03);
 +    }
-+    skyColor.rg *= skyFactor * 0.65 + 0.35;
-+    vec3 color = (blockColor + skyColor) * 0.96 + vec3(0.03);
 +    float vision = lightmapInfo.Factors.w;
 +    if (vision > 0.0) {
 +        float maximum = max(max(color.r, color.g), color.b);
@@ -818,10 +864,10 @@ index 5a014a8761e0c3c570988187eac5aea282d6d6a7..1d061372062edcb2511e3ed3ef771d56
      "features.render.MixinEntityRenderDispatcher",
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapMathTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapMathTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8e35ca1379a9b2f34afc5d2f344216bce3d9066b
+index 0000000000000000000000000000000000000000..12a3023b61e938ac7fb9efe5fad554c3ec6c58a2
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapMathTest.java
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,84 @@
 +package com.viaversion.viafabricplus.bedrock.render.light;
 +
 +import org.junit.jupiter.api.Test;
@@ -898,13 +944,20 @@ index 0000000000000000000000000000000000000000..8e35ca1379a9b2f34afc5d2f344216bc
 +        assertEquals(0F, BedrockLightmapMath.darknessPulse(40L, 0F, 1F));
 +        assertEquals(0F, BedrockLightmapMath.darknessPulse(0L, 0F, 0F));
 +    }
++
++    @Test
++    void endDarknessPulseUsesTheSmallerNativeEndScale() {
++        assertEquals(0.2F, BedrockLightmapMath.darknessPulse(0L, 0F, 1F, true));
++        assertEquals(0.45F, BedrockLightmapMath.darknessPulse(0L, 0F, 1F, false));
++        assertEquals(0F, BedrockLightmapMath.darknessPulse(40L, 0F, 1F, true));
++    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapParametersTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapParametersTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..841e19f3729202f3f5040bb4587e945409336863
+index 0000000000000000000000000000000000000000..417e7671468c510dc30ef959a2d119f32ce5c7b9
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapParametersTest.java
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,40 @@
 +package com.viaversion.viafabricplus.bedrock.render.light;
 +
 +import org.junit.jupiter.api.Test;
@@ -920,12 +973,14 @@ index 0000000000000000000000000000000000000000..841e19f3729202f3f5040bb4587e9454
 +        final float[] levels = new float[16];
 +        for (int index = 0; index < 16; index++) levels[index] = index / 15F;
 +        final var parameters = new BedrockLightmapParameters(new BedrockLightmapParameters.Levels(levels),
-+            new BedrockLightmapParameters.Color(0.7F, 0.2F, 0.1F, 0.8F), 0.9F, 0.6F, 0.3F, 0.4F, true);
++            new BedrockLightmapParameters.Color(0.7F, 0.2F, 0.1F, 0.8F), 0.9F, 0.6F, 0.3F, 0.4F, true, true, 0.25F);
 +        final var sameInputs = new BedrockLightmapParameters(new BedrockLightmapParameters.Levels(levels.clone()),
-+            parameters.skyColor(), parameters.skyFactor(), parameters.gammaFactor(), parameters.darknessPulse(), parameters.nightVision(), parameters.neutralSky());
++            parameters.skyColor(), parameters.skyFactor(), parameters.gammaFactor(), parameters.darknessPulse(), parameters.nightVision(), parameters.neutralSky(),
++            parameters.end(), parameters.endFlash());
 +        assertEquals(parameters, sameInputs);
 +        assertNotEquals(parameters, new BedrockLightmapParameters(parameters.levels(), parameters.skyColor(),
-+            parameters.skyFactor(), parameters.gammaFactor(), parameters.darknessPulse() + 0.01F, parameters.nightVision(), parameters.neutralSky()));
++            parameters.skyFactor(), parameters.gammaFactor(), parameters.darknessPulse() + 0.01F, parameters.nightVision(), parameters.neutralSky(),
++            parameters.end(), parameters.endFlash()));
 +        levels[12] = 0F;
 +        final ByteBuffer buffer = ByteBuffer.allocateDirect(BedrockLightmapParameters.UNIFORM_SIZE).order(ByteOrder.nativeOrder());
 +        parameters.write(buffer);
@@ -938,8 +993,8 @@ index 0000000000000000000000000000000000000000..841e19f3729202f3f5040bb4587e9454
 +        assertEquals(0.3F, buffer.getFloat(88));
 +        assertEquals(0.4F, buffer.getFloat(92));
 +        assertEquals(1F, buffer.getFloat(96));
-+        assertEquals(0F, buffer.getFloat(100));
-+        assertEquals(0F, buffer.getFloat(104));
++        assertEquals(1F, buffer.getFloat(100));
++        assertEquals(0.25F, buffer.getFloat(104));
 +        assertEquals(0F, buffer.getFloat(108));
 +    }
 +}

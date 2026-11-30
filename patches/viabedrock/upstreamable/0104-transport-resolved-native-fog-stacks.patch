@@ -5,7 +5,7 @@ Subject: [PATCH] feat(fog): transport resolved native fog settings
 
 Retain complete PLAYER_FOG snapshots and resolve commands, biome bindings,
 and data defaults against the connection-selected packs. Publish immutable
-version-2 snapshots after join and channel negotiation, including empty
+version-3 snapshots after join and channel negotiation, including empty
 command resets and late registrations. Preserve distance units and colors
 without inferring partial-field inheritance.
 
@@ -32,14 +32,21 @@ resolver. Native 1.26.60.5 blends commands, biome samples and defaults by
 weight (0x142148a80), so a first-match lookup here would disagree with the
 client. Consumers resolve the weighted stack themselves.
 
-BREAKING CHANGE: FogDefinition includes distances; FogState requires biome/default settings and the negotiated fog payload uses version 2.
+Each complete distance setting also carries its transition_fog entry:
+the initial setting, min_percent, mid_seconds, mid_percent and
+max_seconds. Native 1.26.60.5 resolves that entry through its own weighted
+stack walk (0x142149e30) and uses it when the camera enters water
+(0x145372970). Vanilla ocean and river fogs define it. An entry without a
+complete initial setting or timing is dropped, as is a color-only setting.
+
+BREAKING CHANGE: FogDefinition includes distances; FogState requires biome/default settings and the negotiated fog payload uses version 3, which adds optional transitions to each distance setting.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/FogState.java b/src/main/java/net/raphimc/viabedrock/api/model/FogState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1f7d2dcb67d3773e98df94d73e3896bd4547a86a
+index 0000000000000000000000000000000000000000..4fb49af91be965d47bd50a2fbc067e9395964d23
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/FogState.java
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,199 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -61,6 +68,7 @@ index 0000000000000000000000000000000000000000..1f7d2dcb67d3773e98df94d73e3896bd
 +public record FogState(List<Layer> layers, Map<String, Layer> biomes, Map<String, Distance> defaults) {
 +
 +    public static final String CHANNEL = "viabedrock:fog";
++    public static final int VERSION = 3;
 +    public static final int MAX_LAYERS = 16;
 +    public static final int MAX_BIOMES = 1024;
 +    private static final int MAX_SETTINGS = 16;
@@ -68,7 +76,7 @@ index 0000000000000000000000000000000000000000..1f7d2dcb67d3773e98df94d73e3896bd
 +    public static final Type<FogState> TYPE = new Type<>(FogState.class) {
 +        @Override
 +        public FogState read(final ByteBuf buffer) {
-+            if (Types.VAR_INT.readPrimitive(buffer) != 2) {
++            if (Types.VAR_INT.readPrimitive(buffer) != VERSION) {
 +                throw new IllegalArgumentException("Unsupported fog payload version");
 +            }
 +            final int count = boundedCount(buffer, MAX_LAYERS);
@@ -93,7 +101,7 @@ index 0000000000000000000000000000000000000000..1f7d2dcb67d3773e98df94d73e3896bd
 +
 +        @Override
 +        public void write(final ByteBuf buffer, final FogState state) {
-+            Types.VAR_INT.writePrimitive(buffer, 2);
++            Types.VAR_INT.writePrimitive(buffer, VERSION);
 +            Types.VAR_INT.writePrimitive(buffer, state.layers.size());
 +            for (final Layer layer : state.layers) {
 +                writeLayer(buffer, layer);
@@ -120,7 +128,13 @@ index 0000000000000000000000000000000000000000..1f7d2dcb67d3773e98df94d73e3896bd
 +            final Map<String, Distance> distances = new LinkedHashMap<>();
 +            for (int i = 0; i < count; i++) {
 +                final String medium = Types.STRING.read(buffer);
-+                final Distance distance = new Distance(buffer.readFloat(), buffer.readFloat(), buffer.readInt(), buffer.readBoolean());
++                final float start = buffer.readFloat();
++                final float end = buffer.readFloat();
++                final int color = buffer.readInt();
++                final boolean renderRelative = buffer.readBoolean();
++                final Transition transition = buffer.readBoolean() ? new Transition(new Distance(buffer.readFloat(), buffer.readFloat(),
++                        buffer.readInt(), buffer.readBoolean()), buffer.readFloat(), buffer.readFloat(), buffer.readFloat(), buffer.readFloat()) : null;
++                final Distance distance = new Distance(start, end, color, renderRelative, transition);
 +                if (distances.put(medium, distance) != null) {
 +                    throw new IllegalArgumentException("Duplicate fog medium");
 +                }
@@ -134,6 +148,14 @@ index 0000000000000000000000000000000000000000..1f7d2dcb67d3773e98df94d73e3896bd
 +                Types.STRING.write(buffer, entry.getKey());
 +                final Distance distance = entry.getValue();
 +                buffer.writeFloat(distance.start).writeFloat(distance.end).writeInt(distance.color).writeBoolean(distance.renderRelative);
++                final Transition transition = distance.transition;
++                buffer.writeBoolean(transition != null);
++                if (transition != null) {
++                    final Distance initial = transition.initial;
++                    buffer.writeFloat(initial.start).writeFloat(initial.end).writeInt(initial.color).writeBoolean(initial.renderRelative);
++                    buffer.writeFloat(transition.minPercent).writeFloat(transition.midSeconds).writeFloat(transition.midPercent)
++                            .writeFloat(transition.maxSeconds);
++                }
 +            }
 +        }
 +
@@ -185,12 +207,21 @@ index 0000000000000000000000000000000000000000..1f7d2dcb67d3773e98df94d73e3896bd
 +        }
 +    }
 +
-+    public record Distance(float start, float end, int color, boolean renderRelative) {
++    /**
++     * A fog setting in blocks, or as a fraction of the render distance. Water settings may carry the timed
++     * {@code transition_fog} that native clients blend from when the camera enters water.
++     */
++    public record Distance(float start, float end, int color, boolean renderRelative, Transition transition) {
 +        public Distance {
 +            if (!Float.isFinite(start) || !Float.isFinite(end) || end < 0 || start > end || (color & 0xFF000000) != 0
-+                    || (renderRelative ? start < -1 || end > 1 : start < 0)) {
++                    || (renderRelative ? start < -1 || end > 1 : start < 0)
++                    || transition != null && transition.initial.transition != null) {
 +                throw new IllegalArgumentException("Invalid fog distance");
 +            }
++        }
++
++        public Distance(final float start, final float end, final int color, final boolean renderRelative) {
++            this(start, end, color, renderRelative, null);
 +        }
 +
 +        public float start(final float renderDistance) {
@@ -202,9 +233,21 @@ index 0000000000000000000000000000000000000000..1f7d2dcb67d3773e98df94d73e3896bd
 +        }
 +    }
 +
++    /**
++     * A {@code transition_fog} entry: the initial setting and its timing in seconds and fractions of the full setting.
++     */
++    public record Transition(Distance initial, float minPercent, float midSeconds, float midPercent, float maxSeconds) {
++        public Transition {
++            if (initial == null || !Float.isFinite(minPercent) || !Float.isFinite(midSeconds) || !Float.isFinite(midPercent)
++                    || !Float.isFinite(maxSeconds)) {
++                throw new IllegalArgumentException("Invalid fog transition");
++            }
++        }
++    }
++
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java
-index 00e7f86d3ce0e4c594ea2d714e92c2b35708ff85..b3d7c14ed9c6f57005d567657f665f75b70e4e3d 100644
+index 00e7f86d3ce0e4c594ea2d714e92c2b35708ff85..3ad4c9b80910bda8ac0873de6bb2f68a47d81c67 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java
 @@ -21,6 +21,7 @@ import com.viaversion.viaversion.libs.gson.JsonElement;
@@ -234,7 +277,7 @@ index 00e7f86d3ce0e4c594ea2d714e92c2b35708ff85..b3d7c14ed9c6f57005d567657f665f75
                  } catch (final Throwable e) {
                      ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse fog definition " + fogPath + " in pack " + pack.key(), e);
                  }
-@@ -61,18 +54,49 @@ public class FogDefinitions {
+@@ -61,18 +54,75 @@ public class FogDefinitions {
  
      public FogDefinition resolve(final List<String> identifiers) {
          final Map<String, Integer> colors = new HashMap<>();
@@ -264,18 +307,44 @@ index 00e7f86d3ce0e4c594ea2d714e92c2b35708ff85..b3d7c14ed9c6f57005d567657f665f75
 +                if (value.has("fog_color")) {
 +                    final int color = Integer.parseInt(value.get("fog_color").getAsString().substring(1), 16);
 +                    colors.put(entry.getKey(), color);
-+                    if (value.has("fog_start") && value.has("fog_end") && value.has("render_distance_type")) {
-+                        final String type = value.get("render_distance_type").getAsString();
-+                        if (!type.equals("fixed") && !type.equals("render")) {
-+                            throw new IllegalArgumentException("Unknown fog distance type: " + type);
-+                        }
-+                        distances.put(entry.getKey(), new FogState.Distance(value.get("fog_start").getAsFloat(),
-+                                value.get("fog_end").getAsFloat(), color, type.equals("render")));
++                    final FogState.Distance setting = distance(value, transition(value.getAsJsonObject("transition_fog")));
++                    if (setting != null) {
++                        distances.put(entry.getKey(), setting);
 +                    }
 +                }
 +            }
 +        }
 +        return new FogDefinition(identifier, colors, distances);
++    }
++
++    private static FogState.Distance distance(final JsonObject value, final FogState.Transition transition) {
++        if (!value.has("fog_color") || !value.has("fog_start") || !value.has("fog_end") || !value.has("render_distance_type")) {
++            return null;
++        }
++        final String type = value.get("render_distance_type").getAsString();
++        if (!type.equals("fixed") && !type.equals("render")) {
++            throw new IllegalArgumentException("Unknown fog distance type: " + type);
++        }
++        final int color = Integer.parseInt(value.get("fog_color").getAsString().substring(1), 16);
++        return new FogState.Distance(value.get("fog_start").getAsFloat(), value.get("fog_end").getAsFloat(), color,
++                type.equals("render"), transition);
++    }
++
++    /**
++     * Reads a {@code transition_fog} entry. An entry without a complete initial setting or timing is ignored, like a
++     * color-only distance setting.
++     */
++    private static FogState.Transition transition(final JsonObject transition) {
++        if (transition == null || !transition.has("init_fog") || !transition.has("min_percent") || !transition.has("mid_seconds")
++                || !transition.has("mid_percent") || !transition.has("max_seconds")) {
++            return null;
++        }
++        final FogState.Distance initial = distance(transition.getAsJsonObject("init_fog"), null);
++        if (initial == null) {
++            return null;
++        }
++        return new FogState.Transition(initial, transition.get("min_percent").getAsFloat(), transition.get("mid_seconds").getAsFloat(),
++                transition.get("mid_percent").getAsFloat(), transition.get("max_seconds").getAsFloat());
 +    }
 +
 +    public record FogDefinition(String identifier, Map<String, Integer> colors, Map<String, FogState.Distance> distances) {
@@ -468,10 +537,10 @@ index 0000000000000000000000000000000000000000..13a918f75f79e68adabd68b4c5890549
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/FogStateTest.java b/src/test/java/net/raphimc/viabedrock/api/model/FogStateTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2bf0b902a8be95dee514177bfb04fc1327e74aa4
+index 0000000000000000000000000000000000000000..1314057d8fa9f2e2b8812ab0ee923be802d24fa5
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/FogStateTest.java
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,110 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -514,7 +583,8 @@ index 0000000000000000000000000000000000000000..2bf0b902a8be95dee514177bfb04fc13
 +    void roundTripsAllFieldsAndRejectsTrailingAndInvalidCounts() {
 +        final var state = new FogState(List.of(new FogState.Layer("test:both", Map.of(
 +                "air", new FogState.Distance(-0.125F, 0.9375F, 0xABCDEF, true),
-+                "water", new FogState.Distance(2, 14.5F, 0x123456, false)))), Map.of(), Map.of());
++                "water", new FogState.Distance(2, 14.5F, 0x123456, false, new FogState.Transition(
++                        new FogState.Distance(0, 0.01F, 0x14559B, false), 0.25F, 5, 0.6F, 30))))), Map.of(), Map.of());
 +        final var buffer = Unpooled.buffer();
 +        try {
 +            FogState.TYPE.write(buffer, state);
@@ -523,7 +593,7 @@ index 0000000000000000000000000000000000000000..2bf0b902a8be95dee514177bfb04fc13
 +            assertThrows(IllegalArgumentException.class, () -> FogState.TYPE.read(buffer.duplicate()));
 +            for (final int count : new int[]{-1, 17}) {
 +                buffer.clear();
-+                Types.VAR_INT.writePrimitive(buffer, 2);
++                Types.VAR_INT.writePrimitive(buffer, FogState.VERSION);
 +                Types.VAR_INT.writePrimitive(buffer, count);
 +                assertThrows(IllegalArgumentException.class, () -> FogState.TYPE.read(buffer.duplicate()));
 +            }
@@ -554,13 +624,13 @@ index 0000000000000000000000000000000000000000..2bf0b902a8be95dee514177bfb04fc13
 +            assertThrows(IllegalArgumentException.class, () -> new FogState(List.of(), biomes, Map.of()));
 +            for (final int count : new int[]{-1, FogState.MAX_BIOMES + 1}) {
 +                buffer.clear();
-+                Types.VAR_INT.writePrimitive(buffer, 2);
++                Types.VAR_INT.writePrimitive(buffer, FogState.VERSION);
 +                Types.VAR_INT.writePrimitive(buffer, 0);
 +                Types.VAR_INT.writePrimitive(buffer, count);
 +                assertThrows(IllegalArgumentException.class, () -> FogState.TYPE.read(buffer.duplicate()));
 +            }
 +            buffer.clear();
-+            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, FogState.VERSION - 1);
 +            assertThrows(IllegalArgumentException.class, () -> FogState.TYPE.read(buffer));
 +        } finally {
 +            buffer.release();
@@ -583,10 +653,10 @@ index 0000000000000000000000000000000000000000..2bf0b902a8be95dee514177bfb04fc13
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitionsTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitionsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..543686d958c32647a71f72bc4754670f20b59fe9
+index 0000000000000000000000000000000000000000..dec675d3ec1a51afcecf211f0d7d1619ec3a0333
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitionsTest.java
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,99 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -640,6 +710,32 @@ index 0000000000000000000000000000000000000000..543686d958c32647a71f72bc4754670f
 +        assertThrows(IllegalArgumentException.class, () -> FogDefinitions.parse(fog));
 +        settings.add("air", distance(0, 16, 0, "unknown"));
 +        assertThrows(IllegalArgumentException.class, () -> FogDefinitions.parse(fog));
++    }
++
++    @Test
++    void carriesCompleteWaterTransitionsAndIgnoresIncompleteOnes() {
++        final JsonObject fog = fog();
++        final JsonObject water = distance(0, 60, 0x14559B, "fixed");
++        final JsonObject transition = new JsonObject();
++        transition.add("init_fog", distance(0, 0.01F, 0x14559B, "fixed"));
++        transition.addProperty("min_percent", 0.25F);
++        transition.addProperty("mid_seconds", 5);
++        transition.addProperty("mid_percent", 0.6F);
++        transition.addProperty("max_seconds", 30);
++        water.add("transition_fog", transition);
++        final JsonObject settings = new JsonObject();
++        settings.add("water", water);
++        fog.add("distance", settings);
++        final var parsed = FogDefinitions.parse(fog).distances().get("water").transition();
++        assertEquals(0.01F, parsed.initial().end(192));
++        assertEquals(0x14559B, parsed.initial().color());
++        assertEquals(0.25F, parsed.minPercent());
++        assertEquals(5, parsed.midSeconds());
++        assertEquals(0.6F, parsed.midPercent());
++        assertEquals(30, parsed.maxSeconds());
++        transition.remove("max_seconds");
++        assertNull(FogDefinitions.parse(fog).distances().get("water").transition());
++        assertEquals(60, FogDefinitions.parse(fog).distances().get("water").end(192));
 +    }
 +
 +    private static JsonObject fog() {

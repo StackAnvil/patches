@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:40:50 +0100
+Subject: [PATCH] feat(world): show Border Block dust for showBorderEffect
+
+The native client animates Border Blocks itself. Java renders the block
+as a red nether brick wall and never adds the dust, so the proxy now runs
+the native animation pass on each Java client tick.
+
+Native behavior in 1.26.60.5, established with REA:
+- 0x142333770 is the client block animation pass. It runs 667 samples per
+  tick. Only the first 100 samples call the block's animate tick
+  (vtable +0x360, BorderBlock slot at 0x14f19b2e0). Each sample offsets
+  the player position by `rand % 16 - rand % 16` per axis (0x142333950)
+  and truncates the float sum to a block position.
+- 0x1435b1d10 is the BorderBlock animate tick. It reads game rule 34
+  (showBorderEffect, level rule byte +0x2534). When on, it adds
+  `nextInt() % 5 + 1` pairs through level vtable +0x7e8:
+  RisingBorderDust (13) at (x + 0.4 + 0.2r, y + 0.7 + 0.3r, z + 0.4 + 0.2r)
+  with direction (0, 1, 0), and FallingBorderDust (67) one block lower with
+  direction (0, -1, 0).
+
+Java receives the particles through the existing legacy particle
+mappings, so they look like the server-sent level event particles.
+0x142333330 selects another pass (0x142333dd0) with a configurable range
+in one mode. This change follows the default 16-block pass.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/BorderBlockAnimation.java b/src/main/java/net/raphimc/viabedrock/api/model/BorderBlockAnimation.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0581c459dcf5b7f993da900880a8153f822ba2b
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/BorderBlockAnimation.java
+@@ -0,0 +1,71 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ParticleType;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Random;
++
++/**
++ * The client's Border Block animation. Each client tick, the native block animation pass picks
++ * {@value #SAMPLES} random blocks near the player and animates each one. A Border Block then adds
++ * one to five pairs of border dust particles while the showBorderEffect game rule is on.
++ */
++public final class BorderBlockAnimation {
++
++    /** The native pass animates only its first 100 samples. */
++    public static final int SAMPLES = 100;
++    /** Each axis offset is {@code random % RANGE - random % RANGE}. */
++    public static final int RANGE = 16;
++
++    private BorderBlockAnimation() {
++    }
++
++    /** Returns the particles that one client tick adds around {@code center}. */
++    public static List<Particle> tick(final Position3f center, final Random random, final BorderBlocks blocks) {
++        final List<Particle> particles = new ArrayList<>();
++        for (int i = 0; i < SAMPLES; i++) {
++            // The native sample adds the integer offsets to the float position and truncates toward zero.
++            final int x = (int) (center.x() + offset(random));
++            final int y = (int) (center.y() + offset(random));
++            final int z = (int) (center.z() + offset(random));
++            if (blocks.isBorderBlock(x, y, z)) {
++                animate(x, y, z, random, particles);
++            }
++        }
++        return particles;
++    }
++
++    static void animate(final int x, final int y, final int z, final Random random, final List<Particle> particles) {
++        final int pairs = random.nextInt(5) + 1;
++        for (int i = 0; i < pairs; i++) {
++            final float px = x + 0.4F + random.nextFloat() * 0.2F;
++            final float py = y + 0.7F + random.nextFloat() * 0.3F;
++            final float pz = z + 0.4F + random.nextFloat() * 0.2F;
++            particles.add(new Particle(ParticleType.RisingBorderDust, new Position3f(px, py, pz)));
++            particles.add(new Particle(ParticleType.FallingBorderDust, new Position3f(px, py - 1F, pz)));
++        }
++    }
++
++    private static int offset(final Random random) {
++        return random.nextInt(RANGE) - random.nextInt(RANGE);
++    }
++
++    @FunctionalInterface
++    public interface BorderBlocks {
++
++        boolean isBorderBlock(int x, int y, int z);
++
++    }
++
++    /** A native legacy particle. Rising dust moves up and falling dust moves down from one block lower. */
++    public record Particle(ParticleType type, Position3f position) {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 1dfa1849d3a2fb3e611be1e0ec43e8d46ac6d665..d1952a2a83762f6cf717b562483f4317a32fddee 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -33,6 +33,7 @@ import com.viaversion.viaversion.util.Pair;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.BedrockBlockState;
+ import net.raphimc.viabedrock.api.model.BlockState;
++import net.raphimc.viabedrock.api.model.BorderBlockAnimation;
+ import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
+ import net.raphimc.viabedrock.api.model.NativeActorAttack;
+ import net.raphimc.viabedrock.api.model.entity.AbstractHorseEntity;
+@@ -54,6 +55,7 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Enchant_Type
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SharedTypes_Legacy_ArmorSlot;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
+ import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ import net.raphimc.viabedrock.protocol.data.enums.Direction;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
+@@ -77,6 +79,7 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+ import java.util.Set;
+ import java.util.UUID;
++import java.util.concurrent.ThreadLocalRandom;
+ import java.util.logging.Level;
+ 
+ public final class ClientPlayerPackets {
+@@ -119,6 +122,24 @@ public final class ClientPlayerPackets {
+                 blocks::restrictionBlocks);
+     }
+ 
++    /** Adds the Border Block dust of one native client block animation pass. */
++    static void animateBorderBlocks(final UserConnection user, final ClientPlayerEntity clientPlayer) {
++        final GameRulesStorage gameRules = user.get(GameRulesStorage.class);
++        final ChunkTracker chunkTracker = user.get(ChunkTracker.class);
++        if (gameRules == null || chunkTracker == null || !Boolean.TRUE.equals(gameRules.getGameRule("showBorderEffect"))) {
++            return;
++        }
++        final BlockStateRewriter blocks = user.get(BlockStateRewriter.class);
++        for (BorderBlockAnimation.Particle particle : BorderBlockAnimation.tick(clientPlayer.position(), ThreadLocalRandom.current(), (x, y, z) ->
++                blocks.blockState(chunkTracker.getBlockState(new BlockPosition(x, y, z))) instanceof BedrockBlockState state
++                        && "minecraft:border_block".equals(state.namespacedIdentifier()))) {
++            final BedrockMappingData.JavaParticle javaParticle = BedrockProtocol.MAPPINGS.getBedrockToJavaLevelEventParticles().get(particle.type());
++            if (javaParticle != null) {
++                PacketFactory.sendJavaLevelParticles(user, particle.position(), javaParticle);
++            }
++        }
++    }
++
+     static void updateDestroyDirection(final ClientPlayerEntity clientPlayer, final BlockPosition position,
+                                        final Direction direction, final boolean serverAuthoritative) {
+         final ClientPlayerEntity.BlockBreakingInfo breakingInfo = clientPlayer.blockBreakingInfo();
+@@ -761,6 +782,9 @@ public final class ClientPlayerPackets {
+                     && clientPlayer.isInitiallySpawned() && !clientPlayer.isDead() && clientPlayer.dimensionChangeInfo() == null
+                     && clientPlayer.updatePredictionPosition(prediction.position());
+             clientPlayer.tick();
++            if (clientPlayer.isInitiallySpawned()) {
++                animateBorderBlocks(wrapper.user(), clientPlayer);
++            }
+ 
+             if (completedPrediction ? prediction.groundJump() : prevOnGround && clientPlayer.inputFlags().contains(InputFlag.JUMP)) {
+                 clientPlayer.addAuthInputData(PlayerAuthInputData.StartJumping);
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/BorderBlockAnimationTest.java b/src/test/java/net/raphimc/viabedrock/api/model/BorderBlockAnimationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d8f76321fb81f991c128999bebaf39e60d084b1
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/BorderBlockAnimationTest.java
+@@ -0,0 +1,59 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ParticleType;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Random;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class BorderBlockAnimationTest {
++
++    @Test
++    void borderBlockAddsRisingDustInItsTopAndFallingDustOneBlockLower() {
++        final List<BorderBlockAnimation.Particle> particles = new ArrayList<>();
++        BorderBlockAnimation.animate(3, -5, 7, new Random(1), particles);
++
++        final int pairs = particles.size() / 2;
++        assertTrue(pairs >= 1 && pairs <= 5, "pairs " + pairs);
++        for (int i = 0; i < particles.size(); i += 2) {
++            final BorderBlockAnimation.Particle rising = particles.get(i);
++            final BorderBlockAnimation.Particle falling = particles.get(i + 1);
++            assertEquals(ParticleType.RisingBorderDust, rising.type());
++            assertEquals(ParticleType.FallingBorderDust, falling.type());
++            final Position3f position = rising.position();
++            assertTrue(position.x() >= 3.4F && position.x() <= 3.6F, "x " + position.x());
++            assertTrue(position.y() >= -4.3F && position.y() <= -4F, "y " + position.y());
++            assertTrue(position.z() >= 7.4F && position.z() <= 7.6F, "z " + position.z());
++            assertEquals(new Position3f(position.x(), position.y() - 1F, position.z()), falling.position());
++        }
++    }
++
++    @Test
++    void tickSamplesOneHundredBlocksWithinFifteenOfThePlayer() {
++        final List<int[]> samples = new ArrayList<>();
++        final List<BorderBlockAnimation.Particle> particles = BorderBlockAnimation.tick(new Position3f(10.5F, 64.62F, -20.5F), new Random(7), (x, y, z) -> {
++            samples.add(new int[]{x, y, z});
++            return false;
++        });
++
++        assertTrue(particles.isEmpty());
++        assertEquals(BorderBlockAnimation.SAMPLES, samples.size());
++        for (int[] sample : samples) {
++            // Truncation keeps -20.5 + offset toward zero, so z spans -35 to -5.
++            assertTrue(sample[0] >= -4 && sample[0] <= 25, "x " + sample[0]);
++            assertTrue(sample[1] >= 49 && sample[1] <= 79, "y " + sample[1]);
++            assertTrue(sample[2] >= -35 && sample[2] <= -5, "z " + sample[2]);
++        }
++    }
++
++}

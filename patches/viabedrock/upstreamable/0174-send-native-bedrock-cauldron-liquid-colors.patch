@@ -7,7 +7,7 @@ Subject: [PATCH] feat(block-entities): send native Bedrock cauldron liquid
 Bedrock colors a water cauldron from its block actor data, but the
 cauldron block entity had no translation, so potions and dye never
 showed on Java. Java cauldrons have no block entity and no liquid color,
-so a client that registers viabedrock:cauldron_liquid_v1 receives the
+so a client that registers viabedrock:cauldron_liquid_v2 receives the
 native color for each cauldron position instead. Other clients keep the
 Java water color.
 
@@ -32,16 +32,25 @@ The rewriter sends the message whenever chunk data, block updates or
 block entity data translate a cauldron, so each refresh replaces the
 color at that position.
 
-The native client contains both the current and the older Java effect
-color constants, and this change does not establish which set it uses at
-runtime. Clients mix with their own Java 26.3 effect colors.
+Native MobEffect setup at 0x1435541b0 (called from 0x147012327 in the
+world registry setup 0x147011910) assigns each effect color once. It
+selects the current colors when the global 0x1528da4d8 and the version's
+byte +0x18 are clear, and the version is a wildcard or not below the
+threshold 0x1528da4c0, which 0x140d3c110 sets to SemVersion 1.20.0
+(compare 0x1403a2750). Otherwise 13 effects get their older colors
+through cmovne pairs, for example speed 7CAFC6 instead of 33EBFF at
+0x143554361. The current set equals the Java 26.3 effect colors. The
+message therefore marks a potion for a base game version below 1.20.0,
+and the add-on substitutes the older colors. That the version argument
+is the world's base game version is inferred from the caller, and the
+meaning of byte +0x18 and the global flag is not established.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CauldronLiquidMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/CauldronLiquidMessage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fe851b2a59bfe362b69b0245480ac12788c04cf5
+index 0000000000000000000000000000000000000000..66a32846e66b2c8db438929ee6efeb210487f238
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/CauldronLiquidMessage.java
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,74 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -60,10 +69,12 @@ index 0000000000000000000000000000000000000000..fe851b2a59bfe362b69b0245480ac127
 + *
 + * @param argb  dye color in ARGB order, used by {@link Kind#DYE}
 + * @param potion Java potion identifier whose effect colors Bedrock mixes, used by {@link Kind#POTION}
++ * @param legacyEffectColors whether the world's base game version selects the older native effect colors, used by
++ *                           {@link Kind#POTION}
 + */
-+public record CauldronLiquidMessage(BlockPosition position, Kind kind, int argb, String potion) {
++public record CauldronLiquidMessage(BlockPosition position, Kind kind, int argb, String potion, boolean legacyEffectColors) {
 +
-+    public static final String CHANNEL = "viabedrock:cauldron_liquid_v1";
++    public static final String CHANNEL = "viabedrock:cauldron_liquid_v2";
 +    public static final Type<CauldronLiquidMessage> TYPE = new Type<>(CauldronLiquidMessage.class) {
 +        @Override
 +        public CauldronLiquidMessage read(final ByteBuf buffer) {
@@ -71,8 +82,8 @@ index 0000000000000000000000000000000000000000..fe851b2a59bfe362b69b0245480ac127
 +            final int kind = buffer.readUnsignedByte();
 +            final CauldronLiquidMessage message = switch (kind) {
 +                case 0 -> water(position);
-+                case 1 -> new CauldronLiquidMessage(position, Kind.DYE, buffer.readInt(), null);
-+                case 2 -> new CauldronLiquidMessage(position, Kind.POTION, 0, Types.STRING.read(buffer));
++                case 1 -> dye(position, buffer.readInt());
++                case 2 -> potion(position, Types.STRING.read(buffer), buffer.readBoolean());
 +                default -> throw new IllegalArgumentException("Unknown cauldron liquid " + kind);
 +            };
 +            if (buffer.isReadable()) {
@@ -87,7 +98,10 @@ index 0000000000000000000000000000000000000000..fe851b2a59bfe362b69b0245480ac127
 +            buffer.writeByte(message.kind.ordinal());
 +            switch (message.kind) {
 +                case DYE -> buffer.writeInt(message.argb);
-+                case POTION -> Types.STRING.write(buffer, message.potion);
++                case POTION -> {
++                    Types.STRING.write(buffer, message.potion);
++                    buffer.writeBoolean(message.legacyEffectColors);
++                }
 +                case WATER -> {
 +                }
 +            }
@@ -95,7 +109,15 @@ index 0000000000000000000000000000000000000000..fe851b2a59bfe362b69b0245480ac127
 +    };
 +
 +    public static CauldronLiquidMessage water(final BlockPosition position) {
-+        return new CauldronLiquidMessage(position, Kind.WATER, 0, null);
++        return new CauldronLiquidMessage(position, Kind.WATER, 0, null, false);
++    }
++
++    public static CauldronLiquidMessage dye(final BlockPosition position, final int argb) {
++        return new CauldronLiquidMessage(position, Kind.DYE, argb, null, false);
++    }
++
++    public static CauldronLiquidMessage potion(final BlockPosition position, final String potion, final boolean legacyEffectColors) {
++        return new CauldronLiquidMessage(position, Kind.POTION, 0, potion, legacyEffectColors);
 +    }
 +
 +    public enum Kind {
@@ -118,10 +140,10 @@ index 9cd6c0bafa9e3d9bc9ab829336f18919b7b407d0..276925e13822b2d8a48fe0bca6b29149
          BLOCK_ENTITY_REWRITERS.put(CustomBlockTags.COMMAND_BLOCK, new CommandBlockBlockEntityRewriter());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/CauldronBlockEntityRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/CauldronBlockEntityRewriter.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0a1f7c396676fb16a3a38d02f8294bed07587da2
+index 0000000000000000000000000000000000000000..a7030855e741131fc3f5ea78bedd44c99316e807
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/CauldronBlockEntityRewriter.java
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,79 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -143,8 +165,10 @@ index 0000000000000000000000000000000000000000..0a1f7c396676fb16a3a38d02f8294bed
 +import net.raphimc.viabedrock.api.model.CauldronLiquidMessage;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
++import net.raphimc.viabedrock.protocol.model.BaseGameVersion;
 +import net.raphimc.viabedrock.protocol.rewriter.BlockEntityRewriter;
 +import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
 +
 +import java.util.Map;
 +
@@ -154,6 +178,9 @@ index 0000000000000000000000000000000000000000..0a1f7c396676fb16a3a38d02f8294bed
 + */
 +public class CauldronBlockEntityRewriter implements BlockEntityRewriter.Rewriter {
 +
++    /** Native MobEffect setup selects the current effect colors from this base game version on. */
++    private static final BaseGameVersion CURRENT_EFFECT_COLORS = BaseGameVersion.parse("1.20.0");
++
 +    @Override
 +    public BlockEntity toJava(final UserConnection user, final BedrockBlockEntity bedrockBlockEntity) {
 +        final ChannelStorage channels = user.get(ChannelStorage.class);
@@ -161,7 +188,9 @@ index 0000000000000000000000000000000000000000..0a1f7c396676fb16a3a38d02f8294bed
 +                && user.getProtocolInfo().getServerState() == State.PLAY) {
 +            final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, user);
 +            packet.write(Types.STRING, CauldronLiquidMessage.CHANNEL);
-+            packet.write(CauldronLiquidMessage.TYPE, liquid(bedrockBlockEntity.position(), bedrockBlockEntity.tag()));
++            final GameSessionStorage gameSession = user.get(GameSessionStorage.class);
++            final BaseGameVersion version = gameSession == null ? null : gameSession.getBedrockBaseGameVersion();
++            packet.write(CauldronLiquidMessage.TYPE, liquid(bedrockBlockEntity.position(), bedrockBlockEntity.tag(), version));
 +            packet.send(BedrockProtocol.class);
 +        }
 +        return null;
@@ -169,17 +198,19 @@ index 0000000000000000000000000000000000000000..0a1f7c396676fb16a3a38d02f8294bed
 +
 +    /**
 +     * Follows the native cauldron color selection: a potion (PotionId 0 to 63) wins, then a "CustomColor" dye,
-+     * and otherwise the cauldron keeps its liquid color.
++     * and otherwise the cauldron keeps its liquid color. A world whose base game version is below 1.20.0 mixes the
++     * older native effect colors.
 +     */
-+    static CauldronLiquidMessage liquid(final BlockPosition position, final CompoundTag tag) {
++    static CauldronLiquidMessage liquid(final BlockPosition position, final CompoundTag tag, final BaseGameVersion baseGameVersion) {
 +        final int potionId = tag.get("PotionId") instanceof NumberTag id ? id.asShort() : -1;
 +        if (potionId >= 0) {
 +            final String potion = javaPotion(potionId);
 +            // The native table has 64 slots; an id it leaves empty mixes no effects.
-+            return new CauldronLiquidMessage(position, CauldronLiquidMessage.Kind.POTION, 0, potion == null ? "minecraft:water" : potion);
++            return CauldronLiquidMessage.potion(position, potion == null ? "minecraft:water" : potion,
++                    baseGameVersion != null && baseGameVersion.isLowerThan(CURRENT_EFFECT_COLORS));
 +        }
 +        if (tag.get("CustomColor") instanceof NumberTag color) {
-+            return new CauldronLiquidMessage(position, CauldronLiquidMessage.Kind.DYE, color.asInt() | 0xFF000000, null);
++            return CauldronLiquidMessage.dye(position, color.asInt() | 0xFF000000);
 +        }
 +        return CauldronLiquidMessage.water(position);
 +    }
@@ -194,10 +225,10 @@ index 0000000000000000000000000000000000000000..0a1f7c396676fb16a3a38d02f8294bed
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/CauldronBlockEntityRewriterTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/CauldronBlockEntityRewriterTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c6d5673e51df6a093a6eff33142a9657a7f8c6d2
+index 0000000000000000000000000000000000000000..140fa5e0bd96b38c4c27dd0524beef4b9d291dbc
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/CauldronBlockEntityRewriterTest.java
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,98 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -212,15 +243,19 @@ index 0000000000000000000000000000000000000000..c6d5673e51df6a093a6eff33142a9657
 +import net.raphimc.viabedrock.api.model.CauldronLiquidMessage;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
++import net.raphimc.viabedrock.protocol.model.BaseGameVersion;
 +import org.junit.jupiter.api.Test;
 +
 +import java.util.Map;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
 +
 +final class CauldronBlockEntityRewriterTest {
 +
 +    private static final BlockPosition POSITION = new BlockPosition(-3, 64, 17);
++    private static final BaseGameVersion CURRENT = BaseGameVersion.parse("1.21.0");
 +
 +    @Test
 +    void aPotionColorsTheLiquidEvenWhenTheCauldronWasDyed() throws Exception {
@@ -229,10 +264,10 @@ index 0000000000000000000000000000000000000000..c6d5673e51df6a093a6eff33142a9657
 +        withPotions(Map.of(14, new BedrockMappingData.JavaItemMapping(0, "minecraft:potion", null, swiftness)), () -> {
 +            final CompoundTag tag = cauldron(14);
 +            tag.putInt("CustomColor", 0x123456);
-+            assertEquals(new CauldronLiquidMessage(POSITION, CauldronLiquidMessage.Kind.POTION, 0, "minecraft:swiftness"),
-+                    CauldronBlockEntityRewriter.liquid(POSITION, tag));
++            assertEquals(CauldronLiquidMessage.potion(POSITION, "minecraft:swiftness", false),
++                    CauldronBlockEntityRewriter.liquid(POSITION, tag, CURRENT));
 +            // An id without a native potion mixes no effects, which is the water bottle color.
-+            assertEquals("minecraft:water", CauldronBlockEntityRewriter.liquid(POSITION, cauldron(63)).potion());
++            assertEquals("minecraft:water", CauldronBlockEntityRewriter.liquid(POSITION, cauldron(63), CURRENT).potion());
 +        });
 +    }
 +
@@ -240,9 +275,9 @@ index 0000000000000000000000000000000000000000..c6d5673e51df6a093a6eff33142a9657
 +    void dyedWaterUsesItsCustomColorAndPlainWaterRestoresTheJavaColor() {
 +        final CompoundTag dyed = cauldron(-1);
 +        dyed.putInt("CustomColor", 0xB02E26);
-+        final CauldronLiquidMessage message = CauldronBlockEntityRewriter.liquid(POSITION, dyed);
-+        assertEquals(new CauldronLiquidMessage(POSITION, CauldronLiquidMessage.Kind.DYE, 0xFFB02E26, null), message);
-+        assertEquals(CauldronLiquidMessage.water(POSITION), CauldronBlockEntityRewriter.liquid(POSITION, cauldron(-1)));
++        final CauldronLiquidMessage message = CauldronBlockEntityRewriter.liquid(POSITION, dyed, CURRENT);
++        assertEquals(CauldronLiquidMessage.dye(POSITION, 0xFFB02E26), message);
++        assertEquals(CauldronLiquidMessage.water(POSITION), CauldronBlockEntityRewriter.liquid(POSITION, cauldron(-1), CURRENT));
 +
 +        final ByteBuf buffer = Unpooled.buffer();
 +        try {
@@ -251,6 +286,24 @@ index 0000000000000000000000000000000000000000..c6d5673e51df6a093a6eff33142a9657
 +        } finally {
 +            buffer.release();
 +        }
++    }
++
++    @Test
++    void worldsBeforeOneTwentyAskForTheOlderEffectColors() throws Exception {
++        withPotions(Map.of(), () -> {
++            final CauldronLiquidMessage legacy = CauldronBlockEntityRewriter.liquid(POSITION, cauldron(63), BaseGameVersion.parse("1.19.80"));
++            assertTrue(legacy.legacyEffectColors());
++            assertFalse(CauldronBlockEntityRewriter.liquid(POSITION, cauldron(63), BaseGameVersion.parse("1.20.0")).legacyEffectColors());
++            assertFalse(CauldronBlockEntityRewriter.liquid(POSITION, cauldron(63), BaseGameVersion.parse("*")).legacyEffectColors());
++
++            final ByteBuf buffer = Unpooled.buffer();
++            try {
++                CauldronLiquidMessage.TYPE.write(buffer, legacy);
++                assertEquals(legacy, CauldronLiquidMessage.TYPE.read(buffer));
++            } finally {
++                buffer.release();
++            }
++        });
 +    }
 +
 +    private static CompoundTag cauldron(final int potionId) {

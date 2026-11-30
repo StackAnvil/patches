@@ -51,7 +51,11 @@ Palette regressions read the bundled definitions and retain the native BDS and L
 A fresh full-stack replay and the four-project build pass.
 Core, add-on, and proxy packages retain the original NBT bytes and its license.
 
-Shape, state, culling, and conversion tests cover supported definitions. Carrier capacity, unsupported materials, and complete native appearance remain limits.
+Shape, state, culling, and conversion tests cover supported definitions. Carrier capacity and complete native appearance remain limits.
+
+## Native render methods and transforms
+
+All eight Bedrock 1.26.60.5 render methods convert: the enum registration at 0x14993ab70 and the schema text at 0x14f800acc define them. `double_sided` exports opaque pixels, and each `_to_opaque` method uses its base method near the camera. Java block models cannot switch to opaque in the distance. `alpha_test`, `alpha_test_to_opaque` and `double_sided` disable back-face culling, so solid cube faces gain an inner side as a flat element on the same plane. Rotated cubes under nonuniform scale convert when their scaled local axes stay perpendicular; sheared results are still rejected. A platform carrier block with a `waterlogged` property keeps second-layer water on custom blocks. `CustomBlockPlaneGeometryTest`, `CustomBlockModelSelectionTest` and `CustomBlockStateDefinitionsTest` cover these cases. No native screenshot comparison covers them.
 
 Camera bounds combine local component boxes before translating them with native float arithmetic. Retain flat bounds through metadata and cache identity; camera queries discard volumes that collapse after world translation.
 

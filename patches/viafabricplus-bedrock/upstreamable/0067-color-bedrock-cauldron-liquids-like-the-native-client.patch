@@ -7,14 +7,30 @@ Subject: [PATCH] feat(blocks): color Bedrock cauldron liquids like the native
 Bedrock shows a potion or dye in a water cauldron with its own color.
 Java water cauldrons have no block entity and always use the biome water
 tint. ViaBedrock sends the native liquid of each cauldron on
-viabedrock:cauldron_liquid_v1.
+viabedrock:cauldron_liquid_v2.
 
 Keep that color per position and wrap the Java water cauldron tint
-source. A dyed cauldron uses its dye color. A potion uses the color that
-Java's PotionContents gives the mapped potion, which is the native mixing
-rule (visible effect colors weighted by amplifier + 1, 0x385DC6 without
-effects; 0x14355ee20 in 1.26.60.5). Plain water removes the entry and
-keeps the Java tint. A changed color rebuilds the cauldron's section.
+source. A dyed cauldron uses its dye color. A potion mixes the effects
+of the mapped Java potion with Java's PotionContents rule, which is the
+native rule (visible effect colors weighted by amplifier + 1, 0x385DC6
+without effects; 0x14355ee20 in 1.26.60.5). Plain water removes the
+entry and keeps the Java tint. A changed color rebuilds the cauldron's
+section.
+
+Native MobEffect setup (0x1435541b0, Minecraft.Windows.exe 1.26.60.5,
+REA) picks each effect color once per world. A base game version below
+1.20.0 selects the older color of 13 effects: speed 7CAFC6, slowness
+5A6C81, strength 932423, instant_damage 430A09, jump_boost 22FF4C,
+resistance 99453A, fire_resistance E49A3A, water_breathing 2E5299,
+invisibility 7F8392, night_vision 1F1FA1, poison 4E9331, wither 352A27
+and slow_falling FFEFD1. Every other effect has a single native color
+that matches Java. When the message marks the older colors, the mix
+substitutes these values. The version rule lives in ViaBedrock.
+
+Native averages floats and gives transparent black when a non-empty
+effect list has no visible effect. This keeps Java's integer average
+and base color, which differ only by rounding and for potions without
+visible effects, which vanilla does not have.
 
 Section builds read the colors off the render thread, so they live in a
 concurrent map. The wrapper stays the same for the same Java tint list,
@@ -22,7 +38,7 @@ so a caller may cache it. Colors clear on disconnect. Lava and powder
 snow cauldrons are not water cauldrons and keep their Java look.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
-index 0c66fc7dfaeed3bdff1e54e63819e2498929280a..b121c673bddd6db30f80d0fa4f9ed68d7934c8d2 100644
+index f02ac92cc7ec027b789947671a02af18dd59d6c5..d1dd12f0f00e4688d6c4e6c5d3adbd53223b3a67 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 @@ -22,6 +22,8 @@
@@ -34,7 +50,7 @@ index 0c66fc7dfaeed3bdff1e54e63819e2498929280a..b121c673bddd6db30f80d0fa4f9ed68d
  import com.viaversion.viafabricplus.bedrock.appearance.MapDecorationsPayload;
  import com.viaversion.viafabricplus.bedrock.appearance.BedrockSkinChange;
  
-@@ -264,6 +266,10 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+@@ -266,6 +268,10 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
          ClientPlayNetworking.registerGlobalReceiver(MapDecorationsPayload.TYPE,
              (payload, context) -> BedrockMapIcons.accept(payload.message()));
          ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> client.execute(BedrockMapIcons::clear));
@@ -47,10 +63,10 @@ index 0c66fc7dfaeed3bdff1e54e63819e2498929280a..b121c673bddd6db30f80d0fa4f9ed68d
              ClientPlayNetworking.registerReceiver(LocatorBarPayload.TYPE,
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCauldronLiquids.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCauldronLiquids.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a5e492a50453c3673e3d648b1bf05f63a14b8703
+index 0000000000000000000000000000000000000000..00098f4a32637cf9a6e98e2d3ba6dbbd0b123d71
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCauldronLiquids.java
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,157 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -66,6 +82,8 @@ index 0000000000000000000000000000000000000000..a5e492a50453c3673e3d648b1bf05f63
 +import net.minecraft.core.registries.Registries;
 +import net.minecraft.resources.Identifier;
 +import net.minecraft.resources.ResourceKey;
++import net.minecraft.util.ARGB;
++import net.minecraft.world.effect.MobEffectInstance;
 +import net.minecraft.world.item.alchemy.PotionContents;
 +import net.minecraft.world.level.block.state.BlockState;
 +import net.minecraft.world.level.block.state.properties.Property;
@@ -84,6 +102,24 @@ index 0000000000000000000000000000000000000000..a5e492a50453c3673e3d648b1bf05f63
 +public final class BedrockCauldronLiquids {
 +    // Section builds read the colors off the render thread.
 +    private static final Map<Long, Integer> COLORS = new ConcurrentHashMap<>();
++    /**
++     * Effect colors that native MobEffect setup (0x1435541b0) selects for a base game version below 1.20.0. Every
++     * other effect keeps one color, which matches Java.
++     */
++    private static final Map<String, Integer> LEGACY_EFFECT_COLORS = Map.ofEntries(
++        Map.entry("minecraft:speed", 0x7CAFC6),
++        Map.entry("minecraft:slowness", 0x5A6C81),
++        Map.entry("minecraft:strength", 0x932423),
++        Map.entry("minecraft:instant_damage", 0x430A09),
++        Map.entry("minecraft:jump_boost", 0x22FF4C),
++        Map.entry("minecraft:resistance", 0x99453A),
++        Map.entry("minecraft:fire_resistance", 0xE49A3A),
++        Map.entry("minecraft:water_breathing", 0x2E5299),
++        Map.entry("minecraft:invisibility", 0x7F8392),
++        Map.entry("minecraft:night_vision", 0x1F1FA1),
++        Map.entry("minecraft:poison", 0x4E9331),
++        Map.entry("minecraft:wither", 0x352A27),
++        Map.entry("minecraft:slow_falling", 0xFFEFD1));
 +    private static volatile Wrapped wrapped;
 +
 +    private BedrockCauldronLiquids() {}
@@ -108,18 +144,39 @@ index 0000000000000000000000000000000000000000..a5e492a50453c3673e3d648b1bf05f63
 +        return switch (message.kind()) {
 +            case WATER -> OptionalInt.empty();
 +            case DYE -> OptionalInt.of(message.argb());
-+            case POTION -> potionColor(message.potion());
++            case POTION -> potionColor(message.potion(), message.legacyEffectColors());
 +        };
 +    }
 +
 +    /** Bedrock mixes visible effect colors by amplifier + 1, the same rule as Java potion contents. */
-+    private static OptionalInt potionColor(final String potion) {
++    private static OptionalInt potionColor(final String potion, final boolean legacyEffectColors) {
 +        final var level = Minecraft.getInstance().level;
 +        final Identifier id = Identifier.tryParse(potion);
 +        if (level == null || id == null) return OptionalInt.empty();
 +        return level.registryAccess().lookupOrThrow(Registries.POTION).get(ResourceKey.create(Registries.POTION, id))
-+            .map(holder -> OptionalInt.of(new PotionContents(holder).getColor()))
++            .map(holder -> OptionalInt.of(mix(new PotionContents(holder).getAllEffects(), legacyEffectColors)))
 +            .orElse(OptionalInt.empty());
++    }
++
++    /** Java's PotionContents mix with the effect colors that the world's base game version selects. */
++    static int mix(final Iterable<MobEffectInstance> effects, final boolean legacyEffectColors) {
++        if (!legacyEffectColors) return PotionContents.getColorOptional(effects).orElse(PotionContents.BASE_POTION_COLOR);
++        int red = 0;
++        int green = 0;
++        int blue = 0;
++        int total = 0;
++        for (final MobEffectInstance effect : effects) {
++            if (!effect.isVisible()) continue;
++            final int color = effect.getEffect().unwrapKey()
++                .map(key -> LEGACY_EFFECT_COLORS.get(key.identifier().toString()))
++                .orElse(effect.getEffect().value().getColor());
++            final int weight = effect.getAmplifier() + 1;
++            red += weight * ARGB.red(color);
++            green += weight * ARGB.green(color);
++            blue += weight * ARGB.blue(color);
++            total += weight;
++        }
++        return total == 0 ? PotionContents.BASE_POTION_COLOR : ARGB.color(red / total, green / total, blue / total);
 +    }
 +
 +    /**
@@ -249,10 +306,10 @@ index 1b9b11d6033cdde67d5971555924c71395d80dee..23894c49cf7bd38e1aca73ef1c5f3406
      "defaultRequire": 1
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCauldronLiquidsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCauldronLiquidsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..de67d771f0c3cf42a4c5c466f8d6d49a300a803b
+index 0000000000000000000000000000000000000000..33de7687874b4fd6adf712c6bfd4bbb083656af3
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCauldronLiquidsTest.java
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,79 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -260,9 +317,13 @@ index 0000000000000000000000000000000000000000..de67d771f0c3cf42a4c5c466f8d6d49a
 + */
 +package com.viaversion.viafabricplus.bedrock.block;
 +
++import net.minecraft.SharedConstants;
 +import net.minecraft.client.color.block.BlockTintSource;
 +import net.minecraft.client.renderer.block.BlockAndTintGetter;
 +import net.minecraft.core.BlockPos;
++import net.minecraft.server.Bootstrap;
++import net.minecraft.world.effect.MobEffectInstance;
++import net.minecraft.world.effect.MobEffects;
 +import net.minecraft.world.level.block.state.BlockState;
 +import org.junit.jupiter.api.AfterEach;
 +import org.junit.jupiter.api.Test;
@@ -313,5 +374,18 @@ index 0000000000000000000000000000000000000000..de67d771f0c3cf42a4c5c466f8d6d49a
 +        assertFalse(BedrockCauldronLiquids.store(key, OptionalInt.of(0xFF385DC6)));
 +        assertTrue(BedrockCauldronLiquids.store(key, OptionalInt.empty()));
 +        assertEquals(JAVA_WATER, BedrockCauldronLiquids.tint(JAVA).getFirst().colorInWorld(null, null, BlockPos.of(key)));
++    }
++
++    @Test
++    void worldsBeforeOneTwentyMixTheOlderNativeEffectColors() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++        final List<MobEffectInstance> swiftness = List.of(new MobEffectInstance(MobEffects.SPEED, 3600));
++        assertEquals(0xFF33EBFF, BedrockCauldronLiquids.mix(swiftness, false));
++        assertEquals(0xFF7CAFC6, BedrockCauldronLiquids.mix(swiftness, true));
++        // Haste has one native color, and strength II counts twice.
++        final List<MobEffectInstance> mixed = List.of(new MobEffectInstance(MobEffects.HASTE, 3600),
++            new MobEffectInstance(MobEffects.STRENGTH, 3600, 1));
++        assertEquals(0xFFAA582D, BedrockCauldronLiquids.mix(mixed, true));
 +    }
 +}

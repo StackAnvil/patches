@@ -1,0 +1,471 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 00:48:16 +0100
+Subject: [PATCH] feat(entities): seat actors on blocks like the native client
+
+SetPassengerOfBlockPacket (357) was cancelled, and AddActor and
+AddPlayer dropped their optional passenger-of-block data. Seated
+actors therefore kept their old position, rotation and motion on Java.
+
+The packet now applies the state that the native 1.26.60.5 client
+sets when an actor starts riding a block:
+
+- The actor moves to the block position plus the seat offset. The
+  native client converts the BlockPos with cvtdq2ps and adds the
+  offset without centering it on the block (0x142c47667), then calls
+  Actor setPos (0x147b3a4f0, log label "Actor setPos").
+- Yaw and previous yaw, ActorHeadRotationComponent and
+  MobBodyRotationComponent all take the seat rotation in degrees.
+  Pitch keeps its value.
+- MovementInterpolatorComponent and the state vector's position delta
+  are cleared, so the actor snaps to the seat and stops moving. Java
+  receives a cleared interpolation command, a position sync and zero
+  velocity. The local player receives an absolute client-side teleport
+  with zero velocity.
+- A packet without seat data only removes PassengerOfBlockComponent.
+  The actor stays where it is until the server moves it.
+
+AddActor (0x146bcfe30) and AddPlayer (0x146bd0eb0) call the same seat
+function (0x142c47350) right after they create the actor, so the Java
+spawn packet already carries the seated position, rotation and zero
+velocity.
+
+Evidence, Minecraft.Windows.exe 1.26.60.5 (sha256 988f6a61...):
+SetPassengerOfBlock dispatches through NetEventCallback slot 90. The
+ClientNetworkHandler vtable (0x14f2cf5b0) keeps the default there, and
+the derived handler (0x14f2cfe40) uses 0x146bd6810. It checks the
+optional data flag at packet+0x5c. Component names come from entt type
+hashes, which are FNV-1a hashes of the type name
+(PassengerOfBlockComponent = 0x3ea9ff2e).
+
+Limits: the native client stores the rotation limit and emote type
+(standing, riding, laying), but no client system that reads them for
+rotation clamping or pose was identified, so they stay unused. The
+seat function also calls 0x140bab930 first, which was not identified.
+It also resets fall distance and the local replay history, which have
+no Java client state.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
+index 82144e7d8101bcd8e10a61e92df105ad4c6c3a84..1ec1068658686d3feaaf8a100564d92caea53d40 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
++++ b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
+@@ -20,6 +20,7 @@ package net.raphimc.viabedrock.api.util;
+ import com.viaversion.nbt.tag.Tag;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.minecraft.Vector3d;
+ import com.viaversion.viaversion.api.minecraft.blockentity.BlockEntity;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.protocol.packet.Direction;
+@@ -148,6 +149,13 @@ public final class PacketFactory {
+         rotateHead.send(BedrockProtocol.class);
+     }
+ 
++    public static void sendJavaEntityMotion(final UserConnection user, final Entity entity, final Position3f motion) {
++        final PacketWrapper entityMotion = PacketWrapper.create(ClientboundPackets26_3.SET_ENTITY_MOTION, user);
++        entityMotion.write(Types.VAR_INT, entity.javaId()); // entity id
++        entityMotion.write(Types.LOW_PRECISION_VECTOR, new Vector3d(motion.x(), motion.y(), motion.z())); // velocity
++        entityMotion.send(BedrockProtocol.class);
++    }
++
+     public static void sendJavaBlockChangedAck(final UserConnection user, final int sequence) {
+         final PacketWrapper blockChangedAck = PacketWrapper.create(ClientboundPackets26_3.BLOCK_CHANGED_ACK, user);
+         blockChangedAck.write(Types.VAR_INT, sequence); // sequence number
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index ce813beb8c8ac477af69ce793d5ef7eb0dd4a9d3..99d85689a533ef4083d14d5930ecd6450db6badf 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -114,6 +114,7 @@ public class BedrockProtocol
+         MapPackets.register(this);
+         PositionTrackingPackets.register(this);
+         EntityPackets.register(this);
++        PassengerOfBlockPackets.register(this);
+         HudPackets.register(this);
+         HudVisibilityPackets.register(this);
+         FogPackets.register(this);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 4dff6c8939ac46ab0b9ca9d12323d0b59e868e30..9aeba5406fa31b10961caf6acce6145f7600ca0b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -187,7 +187,7 @@ public final class EntityPackets {
+             final EntityData[] entityData = wrapper.read(BedrockTypes.ENTITY_DATA_ARRAY); // entity data
+             final EntityProperties entityProperties = wrapper.read(BedrockTypes.ENTITY_PROPERTIES); // entity properties
+             final EntityLink[] links = wrapper.read(BedrockTypes.ENTITY_LINK_ARRAY); // entity links
+-            wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of blocks
++            final PassengerOfBlocks seat = wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of blocks
+ 
+             final Entity entity;
+             final EntityTypes26_3 javaEntityType = BedrockProtocol.MAPPINGS.getBedrockToJavaEntities().get(type);
+@@ -215,14 +215,22 @@ public final class EntityPackets {
+             }
+             entity.setPosition(position);
+             entity.setRotation(rotation);
++            final Position3f velocity;
++            if (seat != null) {
++                // The native client seats the actor right after creating it, which also stops its motion.
++                PassengerOfBlockPackets.seat(entity, seat);
++                velocity = Position3f.ZERO;
++            } else {
++                velocity = motion;
++            }
+ 
+             wrapper.write(Types.VAR_INT, entity.javaId()); // entity id
+             wrapper.write(Types.UUID, entity.javaUuid()); // uuid
+             wrapper.write(Types.VAR_INT, entity.javaType().getId()); // type id
+-            wrapper.write(Types.DOUBLE, (double) position.x()); // x
++            wrapper.write(Types.DOUBLE, (double) entity.javaPosition().x()); // x
+             wrapper.write(Types.DOUBLE, (double) entity.javaPosition().y()); // y
+-            wrapper.write(Types.DOUBLE, (double) position.z()); // z
+-            wrapper.write(Types.LOW_PRECISION_VECTOR, new Vector3d(motion.x(), motion.y(), motion.z())); // velocity
++            wrapper.write(Types.DOUBLE, (double) entity.javaPosition().z()); // z
++            wrapper.write(Types.LOW_PRECISION_VECTOR, new Vector3d(velocity.x(), velocity.y(), velocity.z())); // velocity
+             wrapper.write(Types.BYTE, MathUtil.float2Byte(entity.javaRotation().x())); // pitch
+             wrapper.write(Types.BYTE, MathUtil.float2Byte(entity.javaRotation().y())); // yaw
+             wrapper.write(Types.BYTE, MathUtil.float2Byte(entity.javaRotation().z())); // head yaw
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
+index d71321fc7b4e6f5259d854a16ecde0970e695cac..101cebaf5ed7484975a7ab599b9a0e5c4f8f359b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
+@@ -48,6 +48,7 @@ import net.raphimc.viabedrock.protocol.model.BedrockItem;
+ import net.raphimc.viabedrock.protocol.model.EntityLink;
+ import net.raphimc.viabedrock.protocol.model.EntityProperties;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.model.PassengerOfBlocks;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.model.SkinData;
+ import net.raphimc.viabedrock.protocol.provider.SkinProvider;
+@@ -108,7 +109,7 @@ public final class OtherPlayerPackets {
+             final EntityProperties entityProperties = wrapper.read(BedrockTypes.ENTITY_PROPERTIES); // entity properties
+             final PlayerAbilities abilities = wrapper.read(BedrockTypes.PLAYER_ABILITIES); // abilities
+             final EntityLink[] links = wrapper.read(BedrockTypes.ENTITY_LINK_ARRAY); // entity links
+-            wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of blocks
++            final PassengerOfBlocks seat = wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of blocks
+             final String deviceId = wrapper.read(BedrockTypes.STRING); // device id
+             final int buildPlatform = wrapper.read(BedrockTypes.INT_LE); // build platform
+ 
+@@ -119,6 +120,17 @@ public final class OtherPlayerPackets {
+             // AddPlayer does not seed the separate absolute/delta actor movement cache.
+             entity.retainSpatialUpdate(Position3f.ZERO, Position3f.ZERO,
+                     entity.lastReceivedMovementFlags(), entity.lastReceivedInterpolationTicks());
++            final Position3f javaPosition;
++            final Position3f velocity;
++            if (seat != null) {
++                // The native client seats the player right after creating it, which also stops its motion.
++                PassengerOfBlockPackets.seat(entity, seat);
++                javaPosition = entity.javaPosition();
++                velocity = Position3f.ZERO;
++            } else {
++                javaPosition = position;
++                velocity = motion;
++            }
+             entity.updateName(username);
+             wrapper.user().get(PlayerListStorage.class).setGameType(uuid, abilities.entityUniqueId(), gameType);
+ 
+@@ -138,13 +150,13 @@ public final class OtherPlayerPackets {
+             wrapper.write(Types.VAR_INT, entity.javaId()); // entity id
+             wrapper.write(Types.UUID, uuid); // uuid
+             wrapper.write(Types.VAR_INT, EntityTypes26_3.PLAYER.getId()); // type id
+-            wrapper.write(Types.DOUBLE, (double) position.x()); // x
+-            wrapper.write(Types.DOUBLE, (double) position.y()); // y
+-            wrapper.write(Types.DOUBLE, (double) position.z()); // z
+-            wrapper.write(Types.LOW_PRECISION_VECTOR, new Vector3d(motion.x(), motion.y(), motion.z())); // velocity
+-            wrapper.write(Types.BYTE, MathUtil.float2Byte(rotation.x())); // pitch
+-            wrapper.write(Types.BYTE, MathUtil.float2Byte(rotation.y())); // yaw
+-            wrapper.write(Types.BYTE, MathUtil.float2Byte(rotation.z())); // head yaw
++            wrapper.write(Types.DOUBLE, (double) javaPosition.x()); // x
++            wrapper.write(Types.DOUBLE, (double) javaPosition.y()); // y
++            wrapper.write(Types.DOUBLE, (double) javaPosition.z()); // z
++            wrapper.write(Types.LOW_PRECISION_VECTOR, new Vector3d(velocity.x(), velocity.y(), velocity.z())); // velocity
++            wrapper.write(Types.BYTE, MathUtil.float2Byte(entity.rotation().x())); // pitch
++            wrapper.write(Types.BYTE, MathUtil.float2Byte(entity.rotation().y())); // yaw
++            wrapper.write(Types.BYTE, MathUtil.float2Byte(entity.rotation().z())); // head yaw
+             wrapper.write(Types.VAR_INT, 0); // data
+             wrapper.send(BedrockProtocol.class);
+             wrapper.cancel();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d904b457985fdbf3f0378ec7ab968d1a57f894c5
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java
+@@ -0,0 +1,96 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.java.Relative;
++import net.raphimc.viabedrock.protocol.model.PassengerOfBlocks;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++/**
++ * Seats actors on blocks like the native client. Starting a seat moves the actor to the block position plus the seat
++ * offset, turns its yaw, head and body to the seat rotation, and stops its motion and interpolation. Leaving the seat
++ * only forgets it, so the actor stays where the seat put it until the server moves it.
++ */
++public final class PassengerOfBlockPackets {
++
++    private static final int INTERPOLATION_STEP_TICKS = 3;
++
++    private PassengerOfBlockPackets() {
++    }
++
++    public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.SET_PASSENGER_OF_BLOCK, ClientboundPackets26_3.ENTITY_POSITION_SYNC, wrapper -> {
++            final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
++            final long passengerUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // passenger
++            final PassengerOfBlocks seat = wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of block data
++
++            final Entity entity = entityTracker.getEntityByUid(passengerUniqueId);
++            if (seat == null || entity == null) {
++                wrapper.cancel();
++                return;
++            }
++            seat(entity, seat);
++
++            if (entity == entityTracker.getClientPlayer()) {
++                wrapper.setPacketType(ClientboundPackets26_3.PLAYER_POSITION);
++                entityTracker.getClientPlayer().writePlayerPositionPacketToClient(wrapper, Relative.NONE, true);
++                return;
++            }
++
++            entity.clearSpatialInterpolation();
++            final Position3f position = entity.javaPosition();
++            wrapper.write(Types.VAR_INT, entity.javaId()); // entity id
++            wrapper.write(Types.VAR_INT, 1); // Stepped
++            wrapper.write(Types.VAR_INT, 1); // 1 step
++            wrapper.write(Types.DOUBLE, (double) position.x()); // x
++            wrapper.write(Types.DOUBLE, (double) position.y()); // y
++            wrapper.write(Types.DOUBLE, (double) position.z()); // z
++            wrapper.write(Types.VAR_INT, INTERPOLATION_STEP_TICKS);
++            wrapper.write(Types.FLOAT, entity.javaRotation().y()); // yaw
++            wrapper.write(Types.FLOAT, entity.javaRotation().x()); // pitch
++            wrapper.write(Types.BOOLEAN, entity.isOnGround()); // on ground
++            PacketFactory.sendJavaRotateHead(wrapper.user(), entity);
++            PacketFactory.sendJavaEntityMotion(wrapper.user(), entity, Position3f.ZERO);
++        });
++    }
++
++    /** Applies the actor state that the native client sets when the actor starts riding the block. */
++    public static void seat(final Entity entity, final PassengerOfBlocks seat) {
++        entity.setRotation(rotation(entity.rotation(), seat));
++        entity.setPosition(position(seat));
++    }
++
++    /** The native client adds the offset to the block's minimum corner. It does not center the position on the block. */
++    public static Position3f position(final PassengerOfBlocks seat) {
++        return new Position3f(seat.position().x() + seat.offset().x(), seat.position().y() + seat.offset().y(), seat.position().z() + seat.offset().z());
++    }
++
++    /** Pitch stays unchanged. Yaw, head yaw and body yaw all take the seat rotation in degrees. */
++    public static Position3f rotation(final Position3f current, final PassengerOfBlocks seat) {
++        return new Position3f(current == null ? 0F : current.x(), seat.rotation(), seat.rotation());
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
+index 06514dfb03ca4b6658ca99dc8c331168b9057764..557a3b6be7346d552fc84f7cae029b3e66c7bf8e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
+@@ -26,7 +26,6 @@ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ public final class UnhandledPackets {
+ 
+     public static void register(final BedrockProtocol protocol) {
+-        protocol.cancelClientbound(ClientboundBedrockPackets.SET_PASSENGER_OF_BLOCK); // Block seating has no Java counterpart yet
+         protocol.cancelClientbound(ClientboundBedrockPackets.PLAY_AUDIO_CONTENT); // Signed audio content requires the Bedrock content service
+         protocol.cancelClientbound(ClientboundBedrockPackets.SET_HEALTH); // Seems to do nothing meaningful
+         protocol.cancelClientbound(ClientboundBedrockPackets.GUI_DATA_PICK_ITEM); // Java shows the selected item name when the hotbar slot changes
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fdc76f256af310d2e76b46f030327cf3cd2391d
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
+@@ -0,0 +1,165 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_3;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.ByteBufUtil;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PassengerOfBlockArguments_EmoteType;
++import net.raphimc.viabedrock.protocol.data.enums.java.Relative;
++import net.raphimc.viabedrock.protocol.model.PassengerOfBlocks;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.anyBoolean;
++import static org.mockito.ArgumentMatchers.eq;
++import static org.mockito.ArgumentMatchers.same;
++import static org.mockito.Mockito.*;
++
++final class PassengerOfBlockPacketsTest {
++
++    private static final long UNIQUE_ID = -7;
++    private static final PassengerOfBlocks SEAT = new PassengerOfBlocks(new BlockPosition(10, 64, -3),
++            new Position3f(0.5F, 0.25F, 0.5F), 270F, 45F, PassengerOfBlockArguments_EmoteType.Riding);
++
++    @Test
++    void seatedActorMovesToTheBlockCornerPlusOffsetAndFacesTheSeat() throws Exception {
++        final var context = new Context();
++        final Entity actor = new Entity(context.user, UNIQUE_ID, 3, "minecraft:pig", 41, UUID.randomUUID(), EntityTypes26_3.PIG);
++        actor.setPosition(new Position3f(1, 2, 3));
++        actor.setRotation(new Position3f(-20F, 10F, 30F));
++        when(context.tracker.getEntityByUid(UNIQUE_ID)).thenReturn(actor);
++
++        try (var packets = mockStatic(PacketFactory.class)) {
++            final ByteBuf output = context.translate(SEAT);
++            try {
++                assertEquals(ClientboundPackets26_3.ENTITY_POSITION_SYNC.getId(), Types.VAR_INT.read(output));
++                assertEquals(41, Types.VAR_INT.read(output));
++                assertEquals(1, Types.VAR_INT.read(output));
++                assertEquals(1, Types.VAR_INT.read(output));
++                assertEquals(10.5D, Types.DOUBLE.read(output));
++                assertEquals(64.25D, Types.DOUBLE.read(output));
++                assertEquals(-2.5D, Types.DOUBLE.read(output));
++                assertEquals(3, Types.VAR_INT.read(output));
++                assertEquals(270F, Types.FLOAT.read(output));
++                assertEquals(-20F, Types.FLOAT.read(output));
++            } finally {
++                output.release();
++            }
++            assertEquals(new Position3f(-20F, 270F, 270F), actor.rotation());
++            packets.verify(() -> PacketFactory.sendJavaRotateHead(context.user, actor));
++            packets.verify(() -> PacketFactory.sendJavaEntityMotion(context.user, actor, Position3f.ZERO));
++        }
++    }
++
++    @Test
++    void leavingTheSeatKeepsTheActorInPlace() throws Exception {
++        final var context = new Context();
++        final Entity actor = new Entity(context.user, UNIQUE_ID, 3, "minecraft:pig", 41, UUID.randomUUID(), EntityTypes26_3.PIG);
++        actor.setPosition(new Position3f(10.5F, 64.25F, -2.5F));
++        when(context.tracker.getEntityByUid(UNIQUE_ID)).thenReturn(actor);
++
++        assertNull(context.translate(null));
++        assertEquals(new Position3f(10.5F, 64.25F, -2.5F), actor.position());
++    }
++
++    @Test
++    void seatedLocalPlayerIsTeleportedWithAbsoluteRotationAndNoVelocity() throws Exception {
++        final var context = new Context();
++        final var player = mock(ClientPlayerEntity.class, CALLS_REAL_METHODS);
++        doReturn(new Position3f(15F, 25F, 35F)).when(player).rotation();
++        doNothing().when(player).setPosition(any());
++        doNothing().when(player).setRotation(any());
++        doNothing().when(player).writePlayerPositionPacketToClient(any(), any(), anyBoolean());
++        when(context.tracker.getEntityByUid(UNIQUE_ID)).thenReturn(player);
++        when(context.tracker.getClientPlayer()).thenReturn(player);
++
++        final ByteBuf output = context.translate(SEAT);
++        try {
++            assertEquals(ClientboundPackets26_3.PLAYER_POSITION.getId(), Types.VAR_INT.read(output));
++        } finally {
++            output.release();
++        }
++        verify(player).setPosition(new Position3f(10.5F, 64.25F, -2.5F));
++        verify(player).setRotation(new Position3f(15F, 270F, 270F));
++        verify(player).writePlayerPositionPacketToClient(any(), same(Relative.NONE), eq(true));
++    }
++
++    private static final class Context {
++        private final UserConnection user = mock(UserConnection.class);
++        private final EntityTracker tracker = mock(EntityTracker.class);
++        private final TestProtocol protocol = new TestProtocol();
++
++        private Context() {
++            when(this.user.get(EntityTracker.class)).thenReturn(this.tracker);
++        }
++
++        /** Returns the Java packet bytes, or null when the packet is cancelled. */
++        private ByteBuf translate(final PassengerOfBlocks seat) throws Exception {
++            final ByteBuf input = Unpooled.buffer();
++            final ByteBuf output = Unpooled.buffer();
++            try {
++                BedrockTypes.VAR_LONG.write(input, UNIQUE_ID);
++                BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS.write(input, seat);
++                final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.SET_PASSENGER_OF_BLOCK, input, this.user);
++                this.protocol.translate(packet);
++                assertEquals(0, input.readableBytes());
++                if (packet.isCancelled()) {
++                    return null;
++                }
++                packet.writeToBuffer(output);
++                return Unpooled.wrappedBuffer(ByteBufUtil.getBytes(output));
++            } finally {
++                input.release();
++                output.release();
++            }
++        }
++    }
++
++    private static final class TestProtocol extends BedrockProtocol {
++        private TestProtocol() {
++            PassengerOfBlockPackets.register(this);
++        }
++
++        private void translate(final PacketWrapper packet) throws Exception {
++            final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
++            mapping.applyType(packet);
++            mapping.handler().handle(packet);
++        }
++    }
++
++}

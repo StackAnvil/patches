@@ -12,7 +12,7 @@ Select attachables using the rendered owner, slot, item binding, world-version c
 
 Regression coverage includes `BedrockAttachableBindingsTest`, `BedrockAttachableScopeTest`, `BedrockAttachableSelectionTest`, `BedrockEquipmentResourcesTest`.
 
-`BedrockEquippedAttachableTest` covers the native admission rules for disabled attachables, spectators, hidden and held armor, the first-person view, and the native armor item set. Custom component items with an armor `minecraft:wearable` slot still count as non-armor, because the Java item data does not keep that slot. A native owner flag that limits admission to the head slot is not mapped.
+`BedrockEquippedAttachableTest` covers the native admission rules for disabled attachables, spectators, hidden and held armor, the first-person view, and the native armor item set. Custom component items with an armor `minecraft:wearable` slot count as armor through ViaBedrock's `wearable_armor` item data flag, matching Bedrock 1.26.60.5 check 0x14483c8e0 (`slot - 2 < 5`), so `hide_armor` removes them. A native owner flag that limits admission to the head slot is not mapped.
 
 Native authored wings and equipment controls cover selected binding paths. Broader equipment lifecycles and complete native appearance remain incomplete.
 

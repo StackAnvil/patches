@@ -34,8 +34,9 @@ Daylight and twilight vectors protect the clock phase and channel factors;
 other dimensions keep their existing color path.
 
 Focused regressions cover resource/session retirement, empty commands,
-medium boundaries and the observed dragon cap. Directional sunrise tint, engine-specific vanilla rules, exact transitions,
-End sky motion/sampling, fluids and weather still need native comparisons.
+medium selection, the observed dragon cap, water transitions, depth and
+the submerged cap. Directional sunrise tint, engine-specific vanilla rules,
+End sky motion/sampling and weather still need native comparisons.
 
 Native 1.26.60.5 caps final fog by a distance D = R - margin, where R is
 the render distance in blocks (chunks << 4 at 0x144e097c3 and 0x1453ba2ff)
@@ -45,8 +46,6 @@ and the margin is R/16 up to 64 blocks, 8 up to 80 and 16 above
 is clamped to 0..D and the start to D - clamp((D - 40) / 2, 4, 96)
 (0x1453714a0, applied at 0x1453743c7). The End dragon's 0..100 override
 (0x145390137) passes the same clamp, so a 5-chunk view ends at 72 blocks.
-A stricter end cap at 0x1453714a0 depends on a camera-block flag set at
-0x1453762e4, likely a submerged camera, and remains unmodeled.
 
 Native 1.26.60.5 resolves air fog per frame (0x145372970). It samples the
 biome at 27 positions around the floored camera: the center, 12 blocks
@@ -65,18 +64,53 @@ arrived. The clock-modulated result
 then moves 1% toward the target each frame (0.01 at 0x14f0b7770, used at
 0x145373dd8), before the distance cap and the dragon override. The first
 frame and a medium change snap (0x145373cd6). We also snap after any frame
-that used Java fog, such as fluid or rain frames.
+that used Java fog, such as rain frames.
 
-Rain and thunder frames still use Java fog. Native picks the medium per
-frame (0x145383570): water 2, lava 3, powder snow 5, otherwise weather 1,
-or air 0 when the dimension byte +0x1a7 is set. For weather it resolves
+Native picks the medium per frame (0x145383570): water 2, lava 3, powder
+snow 5, otherwise weather 1, or air 0 when the dimension byte +0x1a7 is
+set. Spectators skip lava and powder snow, but not water. Water, lava and
+powder snow now resolve through the same weighted stack as air, with the
+clock modulation, and Java's water-vision brightening no longer applies to
+native water fog. Blindness and darkness keep Java's distance rules.
+
+The smoothing rate depends on the camera's fluid flags (0x145373dbd): air
+and weather move 1% per frame, lava and powder snow take each target at
+once, and water moves by 1 - 0.3^seconds (powf at 0x145373e03). Any flag
+change snaps (0x145373cd6).
+
+Entering water starts the timed transition_fog from the core payload
+(0x145373648, resolved by the weighted walk 0x142149e30; a missing
+transition is the zeroed default 0x152945780 that ends at once). The timer
+adds each frame time (0x1453737f9) and ends at max_seconds (0x1453738fa).
+The share of the full setting rises to mid_percent at mid_seconds and to 1
+at max_seconds, never below min_percent (0x14537381a..0x145373a6c). The
+first water frame shows the initial setting; later frames blend
+initial-to-target by that share before smoothing.
+
+Water fog also shortens with depth below a surface reference taken on the
+first water frame: max(dimension short +0xcc, camera y), which we read as
+the sea level. Distances scale linearly from 1 at the surface to 1/3 at 40
+blocks down (0x145373a79..0x145373b22). A further factor applies when a
+float from a client service (+0x998, +0x480, vtable +0x100) is negative;
+its source is unknown, so we assume it is not.
+
+The stricter submerged cap is the camera-in-water flag +0x968 at
+0x14537157a: the fog distance becomes D - (clamp(D / 2, 48, 160) - 36),
+which also scales render-relative water settings. Native skips it when a
+render-mode service (0x1528c3048, vtable +0x228) reports true. The same
+check selects the alternate fog registry 0x152946200 in 0x145372970, so we
+take it as the non-classic path.
+
+Rain and thunder frames still use Java fog. For weather native resolves
 the air and weather stacks and blends them by the Weather float at +0x4c
 (Dimension+0x1e8, 0x145373218). That float is not the rain level, which
 moves 0.01 per tick at +0x34/+0x38 (0x145e27530). It also darkens the sky
-by 1 - 6.1/16 per unit (0x142938180). Its writer and the meaning of
-+0x1a7 are not yet established.
+by 1 - 6.1/16 per unit (0x142938180). No writer was found in the Weather
+listener (0x145e274d0 only handles level events 3001..3004) or in a scan of
+float stores to +0x4c next to Weather field reads, so its value needs a
+native capture.
 
-BREAKING CHANGE: The fog receiver requires the matching core payload version 2.
+BREAKING CHANGE: The fog receiver requires the matching core payload version 3.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 3a926401ba9b1c257af67284f7188eead47f0003..e45b247812edf97de5c5551c0f0bdde9d9346f33 100644
@@ -271,10 +305,10 @@ index 0000000000000000000000000000000000000000..4a06cb860e15cdb93f76dfc6339255c3
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockFog.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockFog.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b8fa5e0c7cb6f7d15038bdf4728e40549bb6bfaa
+index 0000000000000000000000000000000000000000..a1c9575c9b75d154854d40c3827e7e28d0d9ed02
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockFog.java
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,49 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -284,14 +318,16 @@ index 0000000000000000000000000000000000000000..b8fa5e0c7cb6f7d15038bdf4728e4054
 +
 +import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 +import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
++import com.llamalad7.mixinextras.sugar.Local;
 +import com.viaversion.viafabricplus.bedrock.render.fog.BedrockFog;
 +import net.minecraft.client.Camera;
 +import net.minecraft.client.DeltaTracker;
 +import net.minecraft.client.multiplayer.ClientLevel;
++import net.minecraft.client.player.LocalPlayer;
 +import net.minecraft.client.renderer.fog.FogData;
 +import net.minecraft.client.renderer.fog.FogRenderer;
-+import net.minecraft.client.renderer.fog.environment.AtmosphericFogEnvironment;
 +import net.minecraft.client.renderer.fog.environment.FogEnvironment;
++import net.minecraft.client.renderer.fog.environment.MobEffectFogEnvironment;
 +import org.joml.Vector3fc;
 +import org.spongepowered.asm.mixin.Mixin;
 +import org.spongepowered.asm.mixin.injection.At;
@@ -312,8 +348,14 @@ index 0000000000000000000000000000000000000000..b8fa5e0c7cb6f7d15038bdf4728e4054
 +                                 final ClientLevel level, final float distance, final DeltaTracker delta,
 +                                 final Operation<Void> original) {
 +        original.call(environment, fog, camera, level, distance, delta);
-+        // Fluid and status-effect environments retain their own distance rules.
-+        if (environment instanceof AtmosphericFogEnvironment) BedrockFog.applyDistance(fog, camera, level, distance);
++        // Blindness and darkness keep their own distance rules.
++        if (!(environment instanceof MobEffectFogEnvironment)) BedrockFog.applyDistance(fog, camera, level, distance);
++    }
++
++    @WrapOperation(method = "computeFogColor", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;getWaterVision()F"))
++    private float nativeWaterVision(final LocalPlayer player, final Operation<Float> original, @Local(argsOnly = true) final Camera camera) {
++        // Native water fog has its own transition and depth rules and no Java water-vision brightening.
++        return BedrockFog.nativeWater(camera) ? 0F : original.call(player);
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockEndSkyPipeline.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockEndSkyPipeline.java
@@ -362,10 +404,10 @@ index 0000000000000000000000000000000000000000..09d62f3ed404ff047bfef746a6e22559
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5319bb3362c54871a3e4511e94c15c312ee12a8a
+index 0000000000000000000000000000000000000000..959a957cd907e4821af892f5c22bf57464ae5aa5
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,220 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -390,6 +432,7 @@ index 0000000000000000000000000000000000000000..5319bb3362c54871a3e4511e94c15c31
 +import net.minecraft.core.BlockPos;
 +import net.minecraft.util.Mth;
 +import net.minecraft.world.entity.EntityTypes;
++import net.minecraft.world.entity.player.Player;
 +import net.minecraft.world.level.material.FogType;
 +import net.raphimc.viabedrock.protocol.data.enums.Dimension;
 +import org.jetbrains.annotations.Nullable;
@@ -397,9 +440,14 @@ index 0000000000000000000000000000000000000000..5319bb3362c54871a3e4511e94c15c31
 +
 +public final class BedrockFog {
 +    private static final FogSession SESSION = new FogSession();
++    private static final FogFrame STATE = new FogFrame();
 +    private static @Nullable ClientPacketListener owner;
-+    /** Dry-air fog after the latest frame's blend, or null when that frame used Java fog. */
++    /** Native fog after the latest frame's blend, or null when that frame used Java fog. */
 +    private static @Nullable FogSetting frame;
++    /** The fog distance that caps the latest frame, shorter while the camera is in water. */
++    private static float frameDistance;
++    private static boolean frameAir;
++    private static long frameNanos;
 +
 +    private BedrockFog() {
 +    }
@@ -412,7 +460,7 @@ index 0000000000000000000000000000000000000000..5319bb3362c54871a3e4511e94c15c31
 +        ClientPlayConnectionEvents.INIT.register((listener, client) -> {
 +            BedrockEndSkyTexture.clear();
 +            owner = listener;
-+            frame = null;
++            clearFrame();
 +            final long generation = SESSION.begin();
 +            ClientPlayNetworking.registerReceiver(FogPayload.TYPE, (payload, context) -> {
 +                if (client.getConnection() == listener) SESSION.accept(generation, payload.state());
@@ -422,7 +470,7 @@ index 0000000000000000000000000000000000000000..5319bb3362c54871a3e4511e94c15c31
 +            // Disconnect can run on Netty; retire GPU resources on the client thread, for this listener only.
 +            if (owner == listener) {
 +                owner = null;
-+                frame = null;
++                clearFrame();
 +                SESSION.clear();
 +                BedrockEndSkyTexture.clear();
 +            }
@@ -430,32 +478,54 @@ index 0000000000000000000000000000000000000000..5319bb3362c54871a3e4511e94c15c31
 +    }
 +
 +    /**
-+     * Advances the dry-air fog once per frame, before vision and camera modifiers, and returns its color.
++     * Advances the native fog once per frame, before vision and camera modifiers, and returns its color.
 +     *
 +     * @return the blended color, or null to keep Java's fog for this frame
 +     */
 +    public static @Nullable Vector3f frameColor(final Camera camera, final ClientLevel level, final int renderChunks) {
 +        final Dimension dimension = BedrockLightmapExtractor.dimension(Minecraft.getInstance());
-+        FogSetting target = null;
-+        if (active(dimension, camera, level)) {
-+            target = FogStack.resolve(SESSION.snapshot(), "air", biomes(camera, level), fogDistance(renderChunks * 16F));
++        final FogType fluid = camera.getFluidInCamera();
++        final boolean spectator = camera.entity() instanceof Player player && player.isSpectator();
++        final String medium = owner != null && owner == Minecraft.getInstance().getConnection()
++            ? medium(dimension, fluid, spectator, level.getRainLevel(1F), level.getThunderLevel(1F)) : null;
++        final long now = System.nanoTime();
++        final float seconds = frameNanos == 0L ? 0F : (now - frameNanos) / 1.0E9F;
++        frameNanos = now;
++        final boolean water = fluid == FogType.WATER;
++        final float distance = water ? submergedDistance(fogDistance(renderChunks * 16F)) : fogDistance(renderChunks * 16F);
++        final List<@Nullable String> biomes = medium == null ? List.of() : biomes(camera, level);
++        final FogSetting target = medium == null ? null : FogStack.resolve(SESSION.snapshot(), medium, biomes, distance);
++        if (target == null) {
++            clearFrame();
++            return null;
 +        }
-+        if (target != null) {
-+            // Native blends the clock-modulated color (0x145373c82 precedes the blend at 0x145373e20).
-+            final Vector3f rgb = color(new Vector3f(target.red(), target.green(), target.blue()), dimension, level.getOverworldClockTime());
-+            target = target.withColor(rgb.x, rgb.y, rgb.z);
++        final long time = level.getOverworldClockTime();
++        FogTransition transition = FogTransition.NONE;
++        if (water) {
++            transition = FogStack.resolveTransition(SESSION.snapshot(), medium, biomes, distance);
++            transition = transition.withInitial(modulate(transition.initial(), dimension, time));
 +        }
-+        frame = advance(frame, target);
-+        return frame == null ? null : new Vector3f(frame.red(), frame.green(), frame.blue());
++        // Native modulates the clock color before the blend (0x145373c82 precedes the blend at 0x145373e20).
++        frame = STATE.advance(water, fluid == FogType.LAVA, fluid == FogType.POWDER_SNOW, modulate(target, dimension, time),
++            transition, seconds, (float) camera.position().y, level.getSeaLevel());
++        frameDistance = distance;
++        frameAir = medium.equals("air");
++        return new Vector3f(frame.red(), frame.green(), frame.blue());
 +    }
 +
-+    /**
-+     * Native 1.26.60.5 keeps the previous frame's air fog and moves it toward each new target. The first frame and a
-+     * frame after a camera medium change take the target directly (0x145373cd6..0x145373d0f).
-+     */
-+    static @Nullable FogSetting advance(final @Nullable FogSetting previous, final @Nullable FogSetting target) {
-+        if (target == null) return null;
-+        return previous == null ? target : previous.toward(target, FogSetting.AIR_RATE);
++    /** Whether the latest frame rendered native water fog instead of Java's water vision ramp. */
++    public static boolean nativeWater(final Camera camera) {
++        return frame != null && camera.getFluidInCamera() == FogType.WATER;
++    }
++
++    private static FogSetting modulate(final FogSetting setting, final @Nullable Dimension dimension, final long time) {
++        final Vector3f rgb = color(new Vector3f(setting.red(), setting.green(), setting.blue()), dimension, time);
++        return setting.withColor(rgb.x, rgb.y, rgb.z);
++    }
++
++    private static void clearFrame() {
++        frame = null;
++        STATE.reset();
 +    }
 +
 +    /** The camera biome at each native sample position around the floored camera position. */
@@ -470,21 +540,28 @@ index 0000000000000000000000000000000000000000..5319bb3362c54871a3e4511e94c15c31
 +        return biomes;
 +    }
 +
-+    private static boolean active(final @Nullable Dimension dimension, final Camera camera, final ClientLevel level) {
-+        return owner != null && owner == Minecraft.getInstance().getConnection()
-+            && supported(dimension, camera.getFluidInCamera(), level.getRainLevel(1F), level.getThunderLevel(1F));
-+    }
-+
 +    public static boolean endSky() {
 +        final var minecraft = Minecraft.getInstance();
-+        return minecraft.level != null && BedrockLightmapExtractor.dimension(minecraft) == Dimension.END && frame != null;
++        return minecraft.level != null && BedrockLightmapExtractor.dimension(minecraft) == Dimension.END && frame != null && frameAir;
 +    }
 +
-+    static boolean supported(final @Nullable Dimension dimension, final FogType medium, final float rain, final float thunder) {
-+        return dimension != null && medium == FogType.NONE && rain <= 0 && thunder <= 0;
++    /**
++     * Native selects the medium per frame (0x145383570): water, then lava and powder snow unless the camera's player
++     * is a spectator, then weather or air. Rain and thunder still keep Java's air fog here, because the native weather
++     * weight (Weather+0x4c, read at 0x145373218) has no established writer.
++     *
++     * @return the fog medium, or null to keep Java's fog
++     */
++    static @Nullable String medium(final @Nullable Dimension dimension, final FogType fluid, final boolean spectator,
++                                   final float rain, final float thunder) {
++        if (dimension == null) return null;
++        if (fluid == FogType.WATER) return "water";
++        if (fluid == FogType.LAVA && !spectator) return "lava";
++        if (fluid == FogType.POWDER_SNOW && !spectator) return "powder_snow";
++        return rain <= 0 && thunder <= 0 ? "air" : null;
 +    }
 +
-+    public static Vector3f color(final Vector3f rgb, final Dimension dimension, final long time) {
++    public static Vector3f color(final Vector3f rgb, final @Nullable Dimension dimension, final long time) {
 +        if (dimension == Dimension.OVERWORLD) {
 +            final float angle = BedrockLightmapMath.overworldAngle(time, 0F);
 +            final float daylight = Mth.clamp((float) Math.cos(angle * ((float) Math.PI * 2F)) * 2F + 0.5F, 0F, 1F);
@@ -495,9 +572,9 @@ index 0000000000000000000000000000000000000000..5319bb3362c54871a3e4511e94c15c31
 +
 +    public static void applyDistance(final FogData fog, final Camera camera, final ClientLevel level, final float renderDistance) {
 +        final Dimension dimension = BedrockLightmapExtractor.dimension(Minecraft.getInstance());
-+        if (!active(dimension, camera, level)) return;
++        if (frame == null || dimension == null) return;
 +        boolean livingDragon = false;
-+        if (dimension == Dimension.END) {
++        if (dimension == Dimension.END && frameAir) {
 +            // Native retains an admitted dragon across a distant teleport, until its actor lifetime ends.
 +            for (final var entity : level.entitiesForRendering()) {
 +                if (entity.getType() == EntityTypes.ENDER_DRAGON && entity.isAlive()) {
@@ -506,7 +583,7 @@ index 0000000000000000000000000000000000000000..5319bb3362c54871a3e4511e94c15c31
 +                }
 +            }
 +        }
-+        final Range range = range(dimension, livingDragon, frame, renderDistance);
++        final Range range = range(dimension, livingDragon, frame, frameDistance);
 +        if (range == null) return;
 +        fog.environmentalStart = range.start;
 +        fog.environmentalEnd = range.end;
@@ -514,10 +591,12 @@ index 0000000000000000000000000000000000000000..5319bb3362c54871a3e4511e94c15c31
 +        fog.cloudEnd = Math.min(fog.cloudEnd, range.end);
 +    }
 +
++    /**
++     * @param distance the native fog distance for this frame, from {@link #fogDistance} or {@link #submergedDistance}
++     */
 +    static @Nullable Range range(final @Nullable Dimension dimension, final boolean livingDragon,
-+                                 final @Nullable FogSetting setting, final float renderDistance) {
++                                 final @Nullable FogSetting setting, final float distance) {
 +        if (dimension == null) return null;
-+        final float distance = fogDistance(renderDistance);
 +        // The dragon replaces distances with 0..100 even without a command, before the render distance cap.
 +        // The ordinary color path remains intact.
 +        if (dimension == Dimension.END && livingDragon) return cap(0, 100, distance);
@@ -530,6 +609,16 @@ index 0000000000000000000000000000000000000000..5319bb3362c54871a3e4511e94c15c31
 +        return renderDistance - margin;
 +    }
 +
++    /**
++     * In water, native shortens the fog distance by clamp(distance / 2, 48, 160) - 36 blocks (0x14537157a..0x14537159d,
++     * written to the fog distance at +0x40c). That distance scales render-relative settings and caps the final fog.
++     * Native skips this when a render-mode service reports true (0x1453716d8, vtable +0x228); the same check selects the
++     * alternate fog registry 0x152946200 in 0x145372970. The classic renderer modeled here takes the shorter distance.
++     */
++    static float submergedDistance(final float distance) {
++        return distance - (Mth.clamp(distance * 0.5F, 48F, 160F) - 36F);
++    }
++
 +    /** Native final fog keeps the end within 0..distance and starts at least 4 to 96 blocks before it. */
 +    private static Range cap(final float start, final float end, final float distance) {
 +        final float startLimit = distance - Mth.clamp((distance - 40F) * 0.5F, 4F, 96F);
@@ -537,6 +626,128 @@ index 0000000000000000000000000000000000000000..5319bb3362c54871a3e4511e94c15c31
 +    }
 +
 +    record Range(float start, float end) {
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogFrame.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogFrame.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f215e5e02e48fa9c92b51efdfae7ae2f60acc59
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogFrame.java
+@@ -0,0 +1,116 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.fog;
++
++import org.jetbrains.annotations.Nullable;
++
++/**
++ * The per-frame fog state that native 1.26.60.5 keeps between frames (0x145372970): the previous result, the camera
++ * medium flags, the water transition timer and the water surface reference.
++ */
++final class FogFrame {
++    /** Water fog keeps 0.3^seconds of the previous frame (0x145373dfb, powf with 0.3 at 0x14f07b9c4). */
++    private static final float WATER_KEEP = 0.3F;
++
++    private boolean initialized;
++    private boolean water;
++    private boolean lava;
++    private boolean powderSnow;
++    private @Nullable FogSetting previous;
++    private boolean transitioning;
++    private float elapsed;
++    private float surface;
++
++    /** Forgets the previous frame, so the next target applies at once and a water camera starts a new transition. */
++    void reset() {
++        this.initialized = false;
++        this.water = false;
++        this.lava = false;
++        this.powderSnow = false;
++        this.previous = null;
++        this.transitioning = false;
++    }
++
++    /**
++     * Advances one frame.
++     *
++     * @param target the resolved, clock-modulated setting for the selected medium
++     * @param transition the resolved, clock-modulated water transition, used only while the camera is in water
++     * @param seconds the time since the previous frame
++     * @param cameraY the camera height
++     * @param seaLevel the dimension's sea level
++     * @return the fog to render this frame, before the final distance cap
++     */
++    FogSetting advance(final boolean water, final boolean lava, final boolean powderSnow, FogSetting target,
++                       final FogTransition transition, final float seconds, final float cameraY, final int seaLevel) {
++        final boolean entering = water && !this.water;
++        if (water != this.water) {
++            // A camera that enters water restarts the transition and one that leaves water ends it (0x145373648).
++            // The timer adds each frame time (0x1453737f9) and the transition ends at max_seconds (0x1453738fa).
++            this.transitioning = water;
++            this.elapsed = 0F;
++        }
++        FogSetting initial = null;
++        float share = 0F;
++        if (this.transitioning) {
++            this.elapsed += seconds;
++            if (transition.maxSeconds() <= this.elapsed) {
++                this.transitioning = false;
++            } else {
++                initial = transition.initial();
++                share = transition.share(this.elapsed);
++            }
++        }
++        if (water) {
++            // The surface reference is taken on the first frame in water (0x145373a79..0x145373acf).
++            if (!this.water) this.surface = Math.max(seaLevel, cameraY);
++            final float depth = depthScale(this.surface - (float) Math.floor(cameraY));
++            target = target.scaleDistance(depth);
++            if (initial != null) initial = initial.scaleDistance(depth);
++        }
++
++        final boolean changed = !this.initialized || water != this.water || lava != this.lava || powderSnow != this.powderSnow;
++        final FogSetting blended = initial == null ? target : initial.toward(target, share);
++        final FogSetting result;
++        if (changed || this.previous == null) {
++            // A medium change snaps (0x145373cd6..0x145373d0f): the first water frame shows the initial setting, while
++            // the next frame blends from the transition's current mix (0x145373fef).
++            result = initial == null ? target : initial;
++            this.previous = entering ? blended : result;
++        } else {
++            result = this.previous.toward(blended, rate(water, lava || powderSnow, seconds));
++            this.previous = result;
++        }
++        this.initialized = true;
++        this.water = water;
++        this.lava = lava;
++        this.powderSnow = powderSnow;
++        return result;
++    }
++
++    /**
++     * Native moves air and weather fog 1% per frame (0.01 at 0x14f0b7770), takes lava and powder snow fog at once and
++     * moves water fog by 1 - 0.3^seconds (0x145373dbd..0x145373e1d).
++     */
++    static float rate(final boolean water, final boolean otherFluid, final float seconds) {
++        if (water) {
++            if (seconds < 0F) return 0F;
++            final float rate = 1F - (float) Math.pow(WATER_KEEP, seconds);
++            return Float.isNaN(rate) ? 0F : rate;
++        }
++        return otherFluid ? 1F : FogSetting.AIR_RATE;
++    }
++
++    /**
++     * Native shortens water fog by depth below the surface reference (0x145373ad8..0x145373b22): linearly from the
++     * full distance at the surface to a third of it 40 blocks down.
++     */
++    static float depthScale(final float depth) {
++        if (depth >= 40F) return 1F / 3F;
++        if (depth > 0F) return depth / -40F * 0.6666666F + 1F; // 0x3f2aaaaa at 0x14f245e48
++        return 1F;
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogPayload.java
@@ -610,10 +821,10 @@ index 0000000000000000000000000000000000000000..966423789487df9679d34a572baa0df3
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogSetting.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogSetting.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ba95fe486e94724b7e4a3e0b01d3e6b6559eb69d
+index 0000000000000000000000000000000000000000..cec0e643214179f1ff261fb58c1ba9dbeb915b64
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogSetting.java
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,28 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -630,6 +841,10 @@ index 0000000000000000000000000000000000000000..ba95fe486e94724b7e4a3e0b01d3e6b6
 +        return new FogSetting(red, green, blue, this.start, this.end);
 +    }
 +
++    FogSetting scaleDistance(final float scale) {
++        return new FogSetting(this.red, this.green, this.blue, this.start * scale, this.end * scale);
++    }
++
 +    /** Matches the native operand order: colors use target * f + previous * (1 - f), distances previous + (target - previous) * f. */
 +    FogSetting toward(final FogSetting target, final float rate) {
 +        final float keep = 1F - rate;
@@ -640,10 +855,10 @@ index 0000000000000000000000000000000000000000..ba95fe486e94724b7e4a3e0b01d3e6b6
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogStack.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogStack.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..02928c7545e3573fd88e52193c4e5d7dfe7afc7e
+index 0000000000000000000000000000000000000000..b538b640dc93c2f47fc20f5da4621eb21af1afc8
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogStack.java
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,120 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -686,6 +901,27 @@ index 0000000000000000000000000000000000000000..02928c7545e3573fd88e52193c4e5d7d
 +     */
 +    static @Nullable FogSetting resolve(final FogState state, final String medium, final List<@Nullable String> biomes,
 +                                        final float distance) {
++        final float[] mixed = walk(state, medium, biomes, false, distance);
++        return mixed == null ? null : setting(mixed);
++    }
++
++    /**
++     * Native resolves the water transition through the same weighted walk (0x142149e30). A setting without
++     * {@code transition_fog} counts as undefined, and the remaining weight adds a zeroed transition (0x152945780,
++     * copied from the zeroed setting by 0x1421ccd30): black initial fog at distance 0 that ends after 0 seconds.
++     *
++     * @return the blended transition in blocks, which ends at once when no layer defines one
++     */
++    static FogTransition resolveTransition(final FogState state, final String medium, final List<@Nullable String> biomes,
++                                           final float distance) {
++        final float[] mixed = walk(state, medium, biomes, true, distance);
++        if (mixed == null) return FogTransition.NONE;
++        return new FogTransition(setting(mixed), mixed[5], mixed[6], mixed[7], mixed[8]);
++    }
++
++    /** Mixes color, start and end, and for transitions also min_percent, mid_seconds, mid_percent and max_seconds. */
++    private static float @Nullable [] walk(final FogState state, final String medium, final List<@Nullable String> biomes,
++                                           final boolean transitions, final float distance) {
 +        final List<List<FogState.@Nullable Distance>> layers = new ArrayList<>();
 +        for (int i = state.layers().size() - 1; i >= 0; i--) {
 +            layers.add(Collections.singletonList(state.layers().get(i).distances().get(medium)));
@@ -699,34 +935,92 @@ index 0000000000000000000000000000000000000000..02928c7545e3573fd88e52193c4e5d7d
 +        layers.add(Collections.singletonList(state.defaults().get(medium)));
 +
 +        float weight = 1F;
-+        float red = 0, green = 0, blue = 0, start = 0, end = 0;
++        final float[] mixed = new float[9];
 +        for (final var layer : layers) {
 +            if (layer.isEmpty()) continue;
 +            int defined = 0;
-+            float layerRed = 0, layerGreen = 0, layerBlue = 0, layerStart = 0, layerEnd = 0;
++            final float[] sum = new float[mixed.length];
 +            for (final FogState.Distance sample : layer) {
-+                if (sample == null) continue;
++                if (sample == null || transitions && sample.transition() == null) continue;
 +                defined++;
-+                layerRed += (sample.color() >> 16 & 255) / 255F;
-+                layerGreen += (sample.color() >> 8 & 255) / 255F;
-+                layerBlue += (sample.color() & 255) / 255F;
-+                layerStart += sample.start(distance);
-+                layerEnd += sample.end(distance);
++                add(sum, sample, transitions, distance);
 +            }
 +            final float share = weight / layer.size();
-+            red += layerRed * share;
-+            green += layerGreen * share;
-+            blue += layerBlue * share;
-+            start += layerStart * share;
-+            end += layerEnd * share;
-+            if (defined == layer.size()) return new FogSetting(red, green, blue, start, end);
++            for (int i = 0; i < mixed.length; i++) {
++                mixed[i] += sum[i] * share;
++            }
++            if (defined == layer.size()) return mixed;
 +            weight *= 1F - (float) defined / layer.size();
 +        }
 +        // Native would resolve black fog at distance 0 here. No defined layer usually means the world's fog data has
 +        // not arrived, so keep Java fog instead.
 +        if (weight >= 1F) return null;
 +        // Native fills the rest with a zeroed setting: black, start and end 0 (0x152945670, set by 0x1421ccd30).
-+        return new FogSetting(red, green, blue, start, end);
++        return mixed;
++    }
++
++    private static void add(final float[] sum, final FogState.Distance sample, final boolean transitions, final float distance) {
++        final FogState.Transition transition = transitions ? sample.transition() : null;
++        final FogState.Distance setting = transition == null ? sample : transition.initial();
++        sum[0] += (setting.color() >> 16 & 255) / 255F;
++        sum[1] += (setting.color() >> 8 & 255) / 255F;
++        sum[2] += (setting.color() & 255) / 255F;
++        sum[3] += setting.start(distance);
++        sum[4] += setting.end(distance);
++        if (transition != null) {
++            sum[5] += transition.minPercent();
++            sum[6] += transition.midSeconds();
++            sum[7] += transition.midPercent();
++            sum[8] += transition.maxSeconds();
++        }
++    }
++
++    private static FogSetting setting(final float[] mixed) {
++        return new FogSetting(mixed[0], mixed[1], mixed[2], mixed[3], mixed[4]);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogTransition.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogTransition.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c8d42521c46d23c55dd63dcedfa137b2fe71e50
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/FogTransition.java
+@@ -0,0 +1,38 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.fog;
++
++/** A resolved {@code transition_fog}: the initial setting in blocks and its timing. */
++record FogTransition(FogSetting initial, float minPercent, float midSeconds, float midPercent, float maxSeconds) {
++    /** The zeroed native default (0x152945780), which ends on the first frame. */
++    static final FogTransition NONE = new FogTransition(new FogSetting(0, 0, 0, 0, 0), 0, 0, 0, 0);
++
++    FogTransition withInitial(final FogSetting initial) {
++        return new FogTransition(initial, this.minPercent, this.midSeconds, this.midPercent, this.maxSeconds);
++    }
++
++    /**
++     * The share of the full setting after {@code elapsed} seconds (0x14537381a..0x145373a6c). Without a positive
++     * mid point the share rises linearly to max_seconds, or stays 1 for a negative mid point. Otherwise it rises to
++     * mid_percent at mid_seconds and then to 1 at max_seconds. The share never drops below min_percent.
++     */
++    float share(final float elapsed) {
++        float share = 1F;
++        if (this.midSeconds < this.maxSeconds) {
++            if (this.midSeconds == 0F) {
++                share = clamp(elapsed / this.maxSeconds);
++            } else if (this.midSeconds > 0F) {
++                final float late = elapsed >= this.midSeconds ? clamp((elapsed - this.midSeconds) / (this.maxSeconds - this.midSeconds)) : 0F;
++                share = this.midPercent * (clamp(elapsed / this.midSeconds) - late) + late;
++            }
++        }
++        return Math.max(share, this.minPercent);
++    }
++
++    private static float clamp(final float value) {
++        return value > 1F ? 1F : Math.max(value, 0F);
 +    }
 +}
 diff --git a/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_end_sky.fsh b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_end_sky.fsh
@@ -783,10 +1077,10 @@ index 713c1e6146ec84355113f30cf4a564d8e30e8a08..84810b3b3bdb332c1a975057960ffde3
      "features.render.MixinEntityRenderDispatcher",
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFogTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFogTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..acb475b152fa3b718285bc026e3d940d12d05447
+index 0000000000000000000000000000000000000000..eb440340a28d490564e8844bb1ff5f53bbd2a958
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFogTest.java
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,130 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -825,16 +1119,36 @@ index 0000000000000000000000000000000000000000..acb475b152fa3b718285bc026e3d940d
 +    }
 +
 +    @Test
-+    void dryAirCommandsDoNotReplaceUnverifiedFluidOrWeatherDistanceRules() {
++    void cameraMediumFollowsNativeFluidOrderAndKeepsJavaWeatherFog() {
 +        for (final Dimension dimension : Dimension.values()) {
-+            assertTrue(BedrockFog.supported(dimension, FogType.NONE, 0, 0));
-+            assertFalse(BedrockFog.supported(dimension, FogType.NONE, 0.5F, 0));
-+            assertFalse(BedrockFog.supported(dimension, FogType.NONE, 0, 0.5F));
-+            for (final FogType fluid : new FogType[]{FogType.WATER, FogType.LAVA, FogType.POWDER_SNOW}) {
-+                assertFalse(BedrockFog.supported(dimension, fluid, 0, 0));
-+            }
++            assertEquals("air", BedrockFog.medium(dimension, FogType.NONE, false, 0, 0));
++            assertNull(BedrockFog.medium(dimension, FogType.NONE, false, 0.5F, 0));
++            assertNull(BedrockFog.medium(dimension, FogType.NONE, false, 0, 0.5F));
++            assertEquals("water", BedrockFog.medium(dimension, FogType.WATER, true, 1, 1));
++            assertEquals("lava", BedrockFog.medium(dimension, FogType.LAVA, false, 1, 1));
++            assertEquals("powder_snow", BedrockFog.medium(dimension, FogType.POWDER_SNOW, false, 1, 1));
++            // Spectators see through lava and powder snow, but not water.
++            assertEquals("air", BedrockFog.medium(dimension, FogType.LAVA, true, 0, 0));
++            assertEquals("air", BedrockFog.medium(dimension, FogType.POWDER_SNOW, true, 0, 0));
 +        }
-+        assertFalse(BedrockFog.supported(null, FogType.NONE, 0, 0));
++        assertNull(BedrockFog.medium(null, FogType.WATER, false, 0, 0));
++    }
++
++    @Test
++    void submergedCameraShortensTheFogDistanceThatScalesAndCapsFog() {
++        // Fog distance -> submerged distance: distance - (clamp(distance / 2, 48, 160) - 36).
++        final Map<Float, Float> observed = Map.of(30F, 18F, 72F, 60F, 176F, 124F, 496F, 372F);
++        for (final var entry : observed.entrySet()) {
++            assertEquals(entry.getValue(), BedrockFog.submergedDistance(entry.getKey()));
++        }
++        final var state = new FogState(List.of(), Map.of(), Map.of("water", new FogState.Distance(0, 1, 0x44AFF5, true)));
++        final float submerged = BedrockFog.submergedDistance(BedrockFog.fogDistance(192));
++        final var water = FogStack.resolve(state, "water", List.of(), submerged);
++        assertEquals(new BedrockFog.Range(0, 124), BedrockFog.range(Dimension.OVERWORLD, false, water, submerged));
++        final var fixed = FogStack.resolve(new FogState(List.of(), Map.of(),
++            Map.of("water", new FogState.Distance(100, 200, 0, false))), "water", List.of(), submerged);
++        // The start limit is 124 - clamp((124 - 40) / 2, 4, 96) = 82.
++        assertEquals(new BedrockFog.Range(82, 124), BedrockFog.range(Dimension.OVERWORLD, false, fixed, submerged));
 +    }
 +
 +    @Test
@@ -843,15 +1157,15 @@ index 0000000000000000000000000000000000000000..acb475b152fa3b718285bc026e3d940d
 +        for (final var observed : Map.of(80F, 72F, 192F, 100F).entrySet()) {
 +            final float renderDistance = observed.getKey();
 +            final var expected = new BedrockFog.Range(0, observed.getValue());
-+            assertEquals(expected, BedrockFog.range(Dimension.END, true, null, renderDistance));
++            assertEquals(expected, BedrockFog.range(Dimension.END, true, null, BedrockFog.fogDistance(renderDistance)));
 +            for (final var command : new FogState.Distance[]{
 +                new FogState.Distance(0, 16, 0xFFFFFF, false),
 +                new FogState.Distance(0, 128, 0xFF0000, false),
 +                new FogState.Distance(-0.25F, 0.75F, 0, true)
 +            }) {
-+                assertEquals(expected, BedrockFog.range(Dimension.END, true, setting(command, renderDistance), renderDistance));
++                assertEquals(expected, BedrockFog.range(Dimension.END, true, setting(command, renderDistance), BedrockFog.fogDistance(renderDistance)));
 +            }
-+            assertNull(BedrockFog.range(Dimension.END, false, null, renderDistance));
++            assertNull(BedrockFog.range(Dimension.END, false, null, BedrockFog.fogDistance(renderDistance)));
 +        }
 +    }
 +
@@ -869,39 +1183,23 @@ index 0000000000000000000000000000000000000000..acb475b152fa3b718285bc026e3d940d
 +            512F, new BedrockFog.Range[]{new BedrockFog.Range(248, 496), new BedrockFog.Range(300, 496)});
 +        for (final var entry : observed.entrySet()) {
 +            final float renderDistance = entry.getKey();
-+            assertEquals(entry.getValue()[0], BedrockFog.range(Dimension.OVERWORLD, false, setting(relative, renderDistance), renderDistance));
-+            assertEquals(entry.getValue()[1], BedrockFog.range(Dimension.OVERWORLD, false, setting(farFixed, renderDistance), renderDistance));
++            final float distance = BedrockFog.fogDistance(renderDistance);
++            assertEquals(entry.getValue()[0], BedrockFog.range(Dimension.OVERWORLD, false, setting(relative, renderDistance), distance));
++            assertEquals(entry.getValue()[1], BedrockFog.range(Dimension.OVERWORLD, false, setting(farFixed, renderDistance), distance));
 +            assertEquals(new BedrockFog.Range(0, Math.min(32, entry.getValue()[1].end())),
-+                BedrockFog.range(Dimension.END, false, setting(nearFixed, renderDistance), renderDistance));
++                BedrockFog.range(Dimension.END, false, setting(nearFixed, renderDistance), distance));
 +        }
 +    }
 +
 +    @Test
 +    void dragonOverrideDoesNotEscapeTheEndOrAnAcceptedNativeContext() {
 +        final var command = setting(new FogState.Distance(0, 16, 0, false), 192);
-+        assertNull(BedrockFog.range(null, true, command, 192));
++        final float distance = BedrockFog.fogDistance(192);
++        assertNull(BedrockFog.range(null, true, command, distance));
 +        for (final Dimension dimension : new Dimension[]{Dimension.OVERWORLD, Dimension.NETHER}) {
-+            assertNull(BedrockFog.range(dimension, true, null, 192));
-+            assertEquals(new BedrockFog.Range(0, 16), BedrockFog.range(dimension, true, command, 192));
++            assertNull(BedrockFog.range(dimension, true, null, distance));
++            assertEquals(new BedrockFog.Range(0, 16), BedrockFog.range(dimension, true, command, distance));
 +        }
-+    }
-+
-+    @Test
-+    void airFogSnapsToItsFirstTargetThenMovesOnePercentPerFrame() {
-+        final var clear = new FogSetting(1, 1, 1, 0, 200);
-+        final var red = new FogSetting(1, 0, 0, 0, 100);
-+        assertEquals(clear, BedrockFog.advance(null, clear));
-+        FogSetting frame = clear;
-+        for (int i = 0; i < 100; i++) {
-+            frame = BedrockFog.advance(frame, red);
-+        }
-+        // After 100 frames the remaining difference is 0.99^100 = 36.6% of the step.
-+        assertEquals(1F, frame.red(), 0.00001F);
-+        assertEquals(0.36603F, frame.green(), 0.0001F);
-+        assertEquals(136.603F, frame.end(), 0.01F);
-+        // A frame without native air fog, such as one in a fluid, makes the next target apply at once.
-+        assertNull(BedrockFog.advance(frame, null));
-+        assertEquals(clear, BedrockFog.advance(BedrockFog.advance(frame, null), clear));
 +    }
 +
 +    private static FogSetting setting(final FogState.Distance air, final float renderDistance) {
@@ -911,6 +1209,123 @@ index 0000000000000000000000000000000000000000..acb475b152fa3b718285bc026e3d940d
 +
 +    private static Vector3f rgb(final int color) {
 +        return new Vector3f((color >> 16 & 255) / 255F, (color >> 8 & 255) / 255F, (color & 255) / 255F);
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/FogFrameTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/FogFrameTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dab25a6bf5cd70d5f3b579c4fe7c73df88bf07c8
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/FogFrameTest.java
+@@ -0,0 +1,111 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.fog;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class FogFrameTest {
++    private static final FogSetting WATER = new FogSetting(0, 0, 1, 0, 60);
++    private static final FogTransition FADE_IN = new FogTransition(new FogSetting(0, 0, 1, 0, 0.01F), 0, 5, 0.6F, 30);
++
++    @Test
++    void airFogSnapsToItsFirstTargetThenMovesOnePercentPerFrame() {
++        final var frame = new FogFrame();
++        final var clear = new FogSetting(1, 1, 1, 0, 200);
++        final var red = new FogSetting(1, 0, 0, 0, 100);
++        assertEquals(clear, air(frame, clear));
++        FogSetting result = clear;
++        for (int i = 0; i < 100; i++) {
++            result = air(frame, red);
++        }
++        // After 100 frames the remaining difference is 0.99^100 = 36.6% of the step.
++        assertEquals(1F, result.red(), 0.00001F);
++        assertEquals(0.36603F, result.green(), 0.0001F);
++        assertEquals(136.603F, result.end(), 0.01F);
++        // A frame that used Java fog makes the next target apply at once.
++        frame.reset();
++        assertEquals(clear, air(frame, clear));
++    }
++
++    @Test
++    void enteringWaterShowsTheInitialFogThenFollowsTheTimedTransition() {
++        final var frame = new FogFrame();
++        air(frame, new FogSetting(1, 1, 1, 0, 200));
++        // The first water frame snaps to the initial setting.
++        assertEquals(0.01F, water(frame, 0.5F, 70).end(), 0.00001F);
++        // The next frame moves by 1 - 0.3^0.5 from the 0.5 s mix (share 0.06) toward the 1 s mix (share 0.12).
++        assertEquals(5.2373F, water(frame, 0.5F, 70).end(), 0.001F);
++        // Leaving water ends the transition; re-entering restarts it at the initial setting.
++        air(frame, new FogSetting(1, 1, 1, 0, 200));
++        assertEquals(0.01F, water(frame, 0.5F, 70).end(), 0.00001F);
++    }
++
++    @Test
++    void transitionEndsAtMaxSecondsAndWaterThenApproachesItsTarget() {
++        final var frame = new FogFrame();
++        water(frame, 0F, 70);
++        FogSetting result = null;
++        for (int i = 0; i < 31; i++) {
++            result = water(frame, 1F, 70);
++        }
++        // The transition ended at 30 s; each later second keeps 30% of the remaining gap.
++        final float gap = WATER.end() - result.end();
++        final float next = water(frame, 1F, 70).end();
++        assertEquals(gap * 0.3F, WATER.end() - next, 0.001F);
++    }
++
++    @Test
++    void waterFogShortensWithDepthBelowTheEntrySurface() {
++        assertEquals(1F, FogFrame.depthScale(0));
++        assertEquals(0.6666667F, FogFrame.depthScale(20), 0.000001F);
++        assertEquals(1F / 3F, FogFrame.depthScale(40));
++        assertEquals(1F / 3F, FogFrame.depthScale(90));
++        final var frame = new FogFrame();
++        // Entering at y = 70.4 above sea level 63 takes 70.4 as the surface; y = 50.4 floors to 50, 20.4 blocks down.
++        frame.advance(true, false, false, WATER, FogTransition.NONE, 0F, 70.4F, 63);
++        final var deep = frame.advance(true, false, false, WATER, FogTransition.NONE, 100F, 50.4F, 63);
++        assertEquals(60 * FogFrame.depthScale(20.4F), deep.end(), 0.001F);
++        // Entering below sea level measures depth from sea level.
++        final var ocean = new FogFrame();
++        assertEquals(60 * FogFrame.depthScale(13), ocean.advance(true, false, false, WATER, FogTransition.NONE, 0F, 50.4F, 63).end(), 0.001F);
++    }
++
++    @Test
++    void lavaAndPowderSnowTakeEachTargetAtOnce() {
++        assertEquals(1F, FogFrame.rate(false, true, 0.016F));
++        assertEquals(0.01F, FogFrame.rate(false, false, 0.016F));
++        assertEquals(0F, FogFrame.rate(true, false, -1F));
++        final var frame = new FogFrame();
++        final var lava = new FogSetting(0.6F, 0.1F, 0, 0, 0.64F);
++        frame.advance(false, true, false, lava, FogTransition.NONE, 0F, 70, 63);
++        final var brighter = new FogSetting(0.8F, 0.2F, 0, 0, 2F);
++        final var result = frame.advance(false, true, false, brighter, FogTransition.NONE, 0.016F, 70, 63);
++        assertEquals(0.8F, result.red(), 0.000001F);
++        assertEquals(2F, result.end(), 0.000001F);
++    }
++
++    @Test
++    void transitionShareFollowsMinimumMidpointAndMaximum() {
++        final var ocean = new FogTransition(FADE_IN.initial(), 0.25F, 5, 0.6F, 30);
++        assertEquals(0.25F, ocean.share(0));
++        assertEquals(0.3F, ocean.share(2.5F), 0.000001F);
++        assertEquals(0.6F, ocean.share(5), 0.000001F);
++        assertEquals(0.8F, ocean.share(17.5F), 0.000001F);
++        assertEquals(0.5F, new FogTransition(FADE_IN.initial(), 0, 0, 0, 30).share(15));
++        assertEquals(1F, new FogTransition(FADE_IN.initial(), 0, -1, 0, 30).share(15));
++        assertEquals(1F, new FogTransition(FADE_IN.initial(), 0, 40, 0.5F, 30).share(15));
++    }
++
++    private static FogSetting air(final FogFrame frame, final FogSetting target) {
++        return frame.advance(false, false, false, target, FogTransition.NONE, 0.016F, 70, 63);
++    }
++
++    private static FogSetting water(final FogFrame frame, final float seconds, final float cameraY) {
++        return frame.advance(true, false, false, WATER, FADE_IN, seconds, cameraY, 63);
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/FogSessionTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/FogSessionTest.java
@@ -988,10 +1403,10 @@ index 0000000000000000000000000000000000000000..7a5675972d49ba824fd0075ab97a36b7
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/FogStackTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/FogStackTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b5dd08dc1836140433a8c45aa06e55e8fd1dd56c
+index 0000000000000000000000000000000000000000..73d163e64cddb62fffbde29f18f2ba0cced1289a
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/FogStackTest.java
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,102 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1037,6 +1452,32 @@ index 0000000000000000000000000000000000000000..b5dd08dc1836140433a8c45aa06e55e8
 +        }
 +        // The undefined two thirds take native's zeroed setting instead of repeating the red End fog.
 +        assertEquals(new FogSetting(1F / 3F, 0, 0, 0, 32F / 3F), FogStack.resolve(state, "air", samples, 176));
++    }
++
++    @Test
++    void waterTransitionsWeighSamplesWithoutPassingSettingsThatLackOne() {
++        // Vanilla cold ocean water fog, with its transition_fog.
++        final var ocean = new FogState.Distance(0, 60, 0x14559B, false, new FogState.Transition(
++            new FogState.Distance(0, 0.01F, 0x14559B, false), 0.25F, 5, 0.6F, 30));
++        final var plain = new FogState.Distance(0, 60, 0x44AFF5, false);
++        final var state = new FogState(List.of(new FogState.Layer("test:no_transition", Map.of("water", plain))),
++            Map.of("minecraft:cold_ocean", new FogState.Layer("test:ocean", Map.of("water", ocean))), Map.of("water", plain));
++        final List<String> samples = new ArrayList<>();
++        for (int i = 0; i < FogStack.BIOME_SAMPLES.length; i++) {
++            samples.add(i % 3 == 0 ? "minecraft:cold_ocean" : "minecraft:plains");
++        }
++        // The command defines water fog but no transition, so a third of the transition weight reaches the ocean
++        // samples and the rest takes the zeroed default.
++        final var transition = FogStack.resolveTransition(state, "water", samples, 176);
++        assertEquals(10F, transition.maxSeconds(), 0.0001F);
++        assertEquals(5F / 3F, transition.midSeconds(), 0.0001F);
++        assertEquals(0.2F, transition.midPercent(), 0.0001F);
++        assertEquals(0.25F / 3F, transition.minPercent(), 0.0001F);
++        assertEquals(0.01F / 3F, transition.initial().end(), 0.000001F);
++        assertEquals(0x9B / 255F / 3F, transition.initial().blue(), 0.000001F);
++        // The command still takes all distance weight.
++        assertEquals(new FogSetting(0x44 / 255F, 0xAF / 255F, 0xF5 / 255F, 0, 60), FogStack.resolve(state, "water", samples, 176));
++        assertSame(FogTransition.NONE, FogStack.resolveTransition(state, "lava", samples, 176));
 +    }
 +
 +    @Test

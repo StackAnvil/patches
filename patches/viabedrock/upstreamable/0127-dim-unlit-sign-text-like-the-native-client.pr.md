@@ -10,3 +10,5 @@ This halves every text color on faces that do not ignore lighting. Java's text s
 Validation: a unit test converts an unlit undyed sign with `§c` and `§r` and an unlit blue sign, and checks the halved Java colors. Faces that ignore lighting keep the colors in the existing tests. No in-game capture was taken.
 
 Remaining limits: the renderer also checks two global render flags (`0x1528da498`, `0x1528da486`) before it applies the tint, and in one graphics mode it uses white instead of the light color. Static analysis did not resolve either case.
+
+The light color differs from Java's light map even with the halved color. The renderer passes each light level times 1/16 (`0x14f0a3000`). `0x146bf7610` scales that by 16, subtracts 0.5, clamps at 15 to 14, and blends the two nearest light-table entries. Level L therefore draws halfway between levels L - 1 and L, while Java's text shader reads level L. Unlit text is slightly brighter on Java for that reason. ViaBedrock cannot correct it in the sign colors, because the light level and table are only known to the client renderer.

@@ -18,7 +18,12 @@ mappings before joining.
 Saved Bedrock 1.26.51 scenes resolve all 276 CubeCraft states, all 1,795
 Minehut states and all 199 Geyser states. Geyser mushroom faces use Java's corresponding vanilla
 sprites when the server omits those vanilla Bedrock textures. Conversion
-rejects ambiguous geometry and nonuniform scaling of rotated cubes. Legacy texture-array variation selection remains unimplemented.
+rejects ambiguous geometry. Native transforms every vertex, so a rotated
+cube under nonuniform scale stays a box only while its scaled local axes
+stay perpendicular, as for quarter turns or a turn about an axis whose
+other two scales match. Convert those cubes with their scaled extents;
+Java elements cannot shear, so other combinations remain rejected.
+Legacy texture-array variation selection remains unimplemented.
 
 Targeted tests cover permutations, transforms, face materials, lighting,
 pack identity, rejection, queue bounds and one-shot completion.
@@ -74,6 +79,26 @@ planes with alpha_test and disabled face dimming. Its broad plane faces
 away from the matched camera; Java culled the native-visible blossoms.
 Semantic tests cover every face axis, signed UVs and quarter-turn UV
 rotations, material partitions and immutable source geometry.
+
+Accept every render method of Bedrock 1.26.60.5. The "Block Render Layer"
+enum registration 0x14993ab70 lists double_sided, blend, blend_to_opaque,
+opaque, alpha_test_to_opaque, alpha_test, alpha_test_single_sided and
+alpha_test_single_sided_to_opaque. The material instance schema
+0x14b28dfb0 describes them in its format string 0x14f800acc: opaque has
+no alpha, double_sided disables back-face culling, blend is translucent,
+alpha_test is a cutout that disables back-face culling,
+alpha_test_single_sided keeps it, and each "_to_opaque" method matches
+its base method but turns opaque in the distance. Export double_sided
+pixels as opaque and each "_to_opaque" method with its base pixels;
+Java block models have no distance switch. Unknown methods still keep
+the vanilla mapping.
+
+Without back-face culling, the inner side of each solid cube face is also
+visible, for example through transparent pixels of the opposite face.
+Give each double-sided face of a solid or inflated cube a flat element
+on its own plane that faces the other way and keeps the texel at each
+corner, face lighting, culling rules and rotation. Faces without
+authored UVs use Java's default UVs from the element bounds.
 
 Recognize minecraft:geometry.full_block_v1 and preserve its bottom face UV
 rotation. The pinned Bedrock 1.26.51.1 server (build 51061372, protocol
@@ -616,6 +641,10 @@ platform's empty model for unused states. Reserved states join the
 Java state table so state lookups, light tables and the chunk palette
 width include them; light-only states move after them. A reservation
 that overlaps known ids is ignored, and vanilla carriers still work.
+A reserved block can declare a waterlogged property. Its waterlogged
+states are never carriers; they show the dry twin's custom model, so a
+second-layer water block on a custom block can use the existing
+waterlog path instead of dropping the water.
 
 The custom block properties and culling files have no state count or
 byte cap. Their former 4,096-state caps predated the reserved carrier
@@ -4461,10 +4490,10 @@ index 0000000000000000000000000000000000000000..5a7981fc98fb6ab348d917e4afb58009
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockModel.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockModel.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3c536e8aa0cc950eb8eb201b46a2f07bd8bf5f7c
+index 0000000000000000000000000000000000000000..ba600af0bd17e30ea78e53792a917729d6f0a009
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockModel.java
-@@ -0,0 +1,641 @@
+@@ -0,0 +1,763 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -4484,6 +4513,7 @@ index 0000000000000000000000000000000000000000..3c536e8aa0cc950eb8eb201b46a2f07b
 +import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
 +import org.cube.converter.model.impl.java.JavaItemModel;
 +
++import java.util.ArrayList;
 +import java.util.List;
 +import java.util.IdentityHashMap;
 +import java.util.Comparator;
@@ -4563,7 +4593,8 @@ index 0000000000000000000000000000000000000000..3c536e8aa0cc950eb8eb201b46a2f07b
 +                return null;
 +            }
 +            final String method = material.get("render_method") instanceof StringTag value ? value.getValue() : "opaque";
-+            if (!List.of("opaque", "alpha_test", "alpha_test_single_sided", "blend").contains(method)) {
++            final String pixels = pixelMethod(method);
++            if (pixels == null) {
 +                return null;
 +            }
 +            final var image = textures.get(texture.getValue());
@@ -4573,19 +4604,19 @@ index 0000000000000000000000000000000000000000..3c536e8aa0cc950eb8eb201b46a2f07b
 +            }
 +            final String binding = key.equals("*") ? "all" : key;
 +            textureBindings.put(binding, texture.getValue());
-+            textureMethods.put(binding, method);
++            textureMethods.put(binding, pixels);
 +            textureIds.put(direction, image == null ? vanillaTexture : "viabedrock:block/custom/slot_" + javaState + '/' + binding);
-+            visibleSprites.put(textureIds.get(direction), textures.hasVisiblePixels(image, method));
++            visibleSprites.put(textureIds.get(direction), textures.hasVisiblePixels(image, pixels));
 +            directionMethods.put(direction, method);
 +            final float exponent = material.get("ambient_occlusion") instanceof NumberTag value ? value.asFloat() : 1F;
 +            if (!Float.isFinite(exponent) || exponent < 0F || exponent > 10F) {
 +                return null;
 +            }
 +            faceLighting.put(face, new CustomBlockLighting(exponent, faceDimming(material)));
-+            opaque &= method.equals("opaque") || !method.equals("blend") && textures.hasOpaquePixels(image);
++            opaque &= pixels.equals("opaque") || !pixels.equals("blend") && textures.hasOpaquePixels(image);
 +            ao |= exponent != 0F;
-+            if (method.equals("blend") || renderMethod.equals("opaque")) {
-+                renderMethod = method;
++            if (pixels.equals("blend") || renderMethod.equals("opaque")) {
++                renderMethod = pixels;
 +            }
 +        }
 +        final boolean legacyFullCube = geometry.equals("minecraft:geometry.full_block_v1") || geometry.equals("geometry.full_block_v1");
@@ -4611,7 +4642,7 @@ index 0000000000000000000000000000000000000000..3c536e8aa0cc950eb8eb201b46a2f07b
 +        for (String key : List.copyOf(modelTextures.keySet())) {
 +            final String sprite = modelTextures.get(key).getAsString();
 +            final Direction direction = Direction.valueOf(key.toUpperCase(java.util.Locale.ROOT));
-+            if (directionMethods.get(direction).equals("blend")) {
++            if (pixelMethod(directionMethods.get(direction)).equals("blend")) {
 +                final JsonObject reference = new JsonObject();
 +                reference.addProperty("sprite", sprite);
 +                reference.addProperty("force_translucent", true);
@@ -4685,38 +4716,96 @@ index 0000000000000000000000000000000000000000..3c536e8aa0cc950eb8eb201b46a2f07b
 +        final JsonObject faces = element.getAsJsonObject("faces");
 +        for (String name : List.copyOf(faces.keySet())) {
 +            final Direction direction = Direction.valueOf(name.toUpperCase(java.util.Locale.ROOT));
-+            final int axis = switch (direction) {
-+                case EAST, WEST -> 0;
-+                case UP, DOWN -> 1;
-+                case NORTH, SOUTH -> 2;
-+            };
-+            if (from[axis] != to[axis] || !methods.get(direction).equals("alpha_test")) {
++            final int axis = axis(direction);
++            if (from[axis] != to[axis] || !doubleSided(methods.get(direction))) {
 +                continue;
 +            }
-+            final String opposite = switch (direction) {
-+                case EAST -> "west";
-+                case WEST -> "east";
-+                case UP -> "down";
-+                case DOWN -> "up";
-+                case NORTH -> "south";
-+                case SOUTH -> "north";
-+            };
++            final String opposite = opposite(direction);
 +            if (authoredFaces.contains(opposite)) {
 +                continue;
 +            }
-+            final JsonObject back = faces.getAsJsonObject(name).deepCopy();
-+            final JsonArray uv = back.getAsJsonArray("uv");
-+            // Opposite Java faces traverse a plane in reverse. Keep the same
-+            // texel at each point instead of mirroring the authored image.
-+            final int coordinate = axis == 1 ? 1 : 0;
-+            final JsonElement start = uv.get(coordinate);
-+            uv.set(coordinate, uv.get(coordinate + 2));
-+            uv.set(coordinate + 2, start);
-+            if (back.has("rotation")) {
-+                back.addProperty("rotation", (360 - back.get("rotation").getAsInt()) % 360);
-+            }
-+            faces.add(opposite, back);
++            faces.add(opposite, backFace(faces.getAsJsonObject(name), direction, from, to));
 +        }
++    }
++
++    /**
++     * Without back-face culling, each native quad of a solid cube is also visible from inside the cube, for example
++     * through transparent pixels of the opposite face. Java draws one side per face, so each such face gains a flat
++     * element on its own plane that faces the other way and keeps the face's lighting and culling data.
++     */
++    private static List<JsonObject> volumeBackFaces(final JsonObject element, final Map<Direction, String> methods) {
++        final double[] from = point(element.getAsJsonArray("from"));
++        final double[] to = point(element.getAsJsonArray("to"));
++        final List<JsonObject> result = new ArrayList<>();
++        for (Map.Entry<String, JsonElement> face : element.getAsJsonObject("faces").entrySet()) {
++            final Direction direction = Direction.valueOf(face.getKey().toUpperCase(java.util.Locale.ROOT));
++            final int axis = axis(direction);
++            if (from[axis] == to[axis] || !doubleSided(methods.get(direction))) {
++                continue;
++            }
++            final JsonObject back = element.deepCopy();
++            final double plane = positive(direction) ? to[axis] : from[axis];
++            back.getAsJsonArray("from").set(axis, new JsonPrimitive(plane));
++            back.getAsJsonArray("to").set(axis, new JsonPrimitive(plane));
++            final JsonObject faces = new JsonObject();
++            faces.add(opposite(direction), backFace(face.getValue().getAsJsonObject(), direction, from, to));
++            back.add("faces", faces);
++            result.add(back);
++        }
++        return result;
++    }
++
++    private static JsonObject backFace(final JsonObject front, final Direction direction, final double[] from, final double[] to) {
++        final JsonObject back = front.deepCopy();
++        if (!back.has("uv")) {
++            back.add("uv", defaultUv(direction, from, to));
++        }
++        final JsonArray uv = back.getAsJsonArray("uv");
++        // Opposite Java faces traverse a plane in reverse. Keep the same
++        // texel at each point instead of mirroring the authored image.
++        final int coordinate = axis(direction) == 1 ? 1 : 0;
++        final JsonElement start = uv.get(coordinate);
++        uv.set(coordinate, uv.get(coordinate + 2));
++        uv.set(coordinate + 2, start);
++        if (back.has("rotation")) {
++            back.addProperty("rotation", (360 - back.get("rotation").getAsInt()) % 360);
++        }
++        return back;
++    }
++
++    /** Java 26.3 derives these UVs from the element bounds when a face omits them. */
++    private static JsonArray defaultUv(final Direction direction, final double[] from, final double[] to) {
++        return switch (direction) {
++            case DOWN -> vector(from[0], 16 - to[2], to[0], 16 - from[2]);
++            case UP -> vector(from[0], from[2], to[0], to[2]);
++            case NORTH -> vector(16 - to[0], 16 - to[1], 16 - from[0], 16 - from[1]);
++            case SOUTH -> vector(from[0], 16 - to[1], to[0], 16 - from[1]);
++            case WEST -> vector(from[2], 16 - to[1], to[2], 16 - from[1]);
++            case EAST -> vector(16 - to[2], 16 - to[1], 16 - from[2], 16 - from[1]);
++        };
++    }
++
++    private static int axis(final Direction direction) {
++        return switch (direction) {
++            case EAST, WEST -> 0;
++            case UP, DOWN -> 1;
++            case NORTH, SOUTH -> 2;
++        };
++    }
++
++    private static boolean positive(final Direction direction) {
++        return direction == Direction.EAST || direction == Direction.UP || direction == Direction.SOUTH;
++    }
++
++    private static String opposite(final Direction direction) {
++        return switch (direction) {
++            case EAST -> "west";
++            case WEST -> "east";
++            case UP -> "down";
++            case DOWN -> "up";
++            case NORTH -> "south";
++            case SOUTH -> "north";
++        };
 +    }
 +
 +    /**
@@ -4728,6 +4817,27 @@ index 0000000000000000000000000000000000000000..3c536e8aa0cc950eb8eb201b46a2f07b
 +            return (packed.asInt() & 1) != 0;
 +        }
 +        return !(material.get("face_dimming") instanceof NumberTag value) || value.asInt() != 0;
++    }
++
++    /**
++     * Returns the pixel treatment of a native render method, or null for an unknown method. The 1.26.60.5 schema
++     * (0x14b28dfb0, text 0x14f800acc) registers eight methods (0x14993ab70). Double-sided draws opaque pixels without
++     * back-face culling. The three "_to_opaque" methods match their base method near the camera and only turn opaque
++     * in the distance, which Java block models cannot express.
++     */
++    static String pixelMethod(final String method) {
++        return switch (method) {
++            case "opaque", "double_sided" -> "opaque";
++            case "blend", "blend_to_opaque" -> "blend";
++            case "alpha_test", "alpha_test_to_opaque" -> "alpha_test";
++            case "alpha_test_single_sided", "alpha_test_single_sided_to_opaque" -> "alpha_test_single_sided";
++            default -> null;
++        };
++    }
++
++    /** The native schema describes alpha_test and double_sided as disabling back-face culling; the others keep it. */
++    static boolean doubleSided(final String method) {
++        return method.equals("double_sided") || method.equals("alpha_test") || method.equals("alpha_test_to_opaque");
 +    }
 +
 +    private static void applyFaceMaterials(final JsonObject model, final Map<String, CustomBlockLighting> faceLighting, final Map<Direction, String> methods) {
@@ -4744,8 +4854,10 @@ index 0000000000000000000000000000000000000000..3c536e8aa0cc950eb8eb201b46a2f07b
 +            }
 +            if (!shadedFaces.isEmpty()) {
 +                element.add("faces", shadedFaces);
++                final List<JsonObject> volumeBackFaces = volumeBackFaces(element, methods);
 +                addPlaneBackFaces(element, methods, authoredFaces);
 +                elements.add(element);
++                volumeBackFaces.forEach(elements::add);
 +            }
 +            if (!unshadedFaces.isEmpty()) {
 +                final JsonObject unshaded = element.deepCopy();
@@ -4753,8 +4865,10 @@ index 0000000000000000000000000000000000000000..3c536e8aa0cc950eb8eb201b46a2f07b
 +                // Java 26.3 replaces the old shade flag with a direction override.
 +                // Upward faces have no directional attenuation, without making them emissive.
 +                unshaded.addProperty("shade_direction_override", "up");
++                final List<JsonObject> volumeBackFaces = volumeBackFaces(unshaded, methods);
 +                addPlaneBackFaces(unshaded, methods, authoredFaces);
 +                elements.add(unshaded);
++                volumeBackFaces.forEach(elements::add);
 +            }
 +        }
 +        model.add("elements", elements);
@@ -4939,16 +5053,38 @@ index 0000000000000000000000000000000000000000..3c536e8aa0cc950eb8eb201b46a2f07b
 +                for (int i = 0; i < 3; i++) {
 +                    center[i] = pivot[i] + rotated[i];
 +                }
-+                if (!transform.uniformScale() && (x != 0 || y != 0 || z != 0)) {
-+                    throw new IllegalArgumentException("Nonuniform scaling of a rotated cube requires mesh baking");
-+                }
 +            }
 +            final double[] positioned = transform.point(center);
 +            final double[] half = new double[]{(to[0] - from[0]) * transform.scale[0] / 2,
 +                (to[1] - from[1]) * transform.scale[1] / 2, (to[2] - from[2]) * transform.scale[2] / 2};
++            double[][] shape = local;
++            if (!transform.uniformScale() && !identity(local)) {
++                // Native transforms every vertex. A box stays a box when the scaled local axes stay perpendicular,
++                // for example a quarter turn or a turn about an axis whose two other scales match. Java elements
++                // cannot shear, so other combinations still require mesh baking.
++                shape = multiply(diagonal(transform.scale), local);
++                for (int axis = 0; axis < 3; axis++) {
++                    final double length = Math.sqrt(shape[0][axis] * shape[0][axis] + shape[1][axis] * shape[1][axis] + shape[2][axis] * shape[2][axis]);
++                    if (!(length > 1E-12) || transform.scale[axis] <= 0) {
++                        throw new IllegalArgumentException("Nonuniform scaling of a rotated cube requires mesh baking");
++                    }
++                    half[axis] = (to[axis] - from[axis]) * length / 2;
++                    for (int row = 0; row < 3; row++) {
++                        shape[row][axis] /= length;
++                    }
++                }
++                for (int first = 0; first < 3; first++) {
++                    for (int second = first + 1; second < 3; second++) {
++                        final double dot = shape[0][first] * shape[0][second] + shape[1][first] * shape[1][second] + shape[2][first] * shape[2][second];
++                        if (Math.abs(dot) > 1E-8) {
++                            throw new IllegalArgumentException("Nonuniform scaling of a rotated cube requires mesh baking");
++                        }
++                    }
++                }
++            }
 +            element.add("from", vector(positioned[0] - half[0], positioned[1] - half[1], positioned[2] - half[2]));
 +            element.add("to", vector(positioned[0] + half[0], positioned[1] + half[1], positioned[2] + half[2]));
-+            final double[][] orientation = multiply(transform.rotation, local);
++            final double[][] orientation = multiply(transform.rotation, shape);
 +            final JsonObject rotation = new JsonObject();
 +            rotation.add("origin", vector(positioned));
 +            final double y = Math.asin(Math.max(-1, Math.min(1, -orientation[2][0])));
@@ -5004,6 +5140,21 @@ index 0000000000000000000000000000000000000000..3c536e8aa0cc950eb8eb201b46a2f07b
 +        final double sz = Math.sin(z);
 +        return new double[][]{{cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx},
 +            {sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx}, {-sy, cy * sx, cy * cx}};
++    }
++
++    private static boolean identity(final double[][] matrix) {
++        for (int row = 0; row < 3; row++) {
++            for (int column = 0; column < 3; column++) {
++                if (Math.abs(matrix[row][column] - (row == column ? 1 : 0)) > 1E-12) {
++                    return false;
++                }
++            }
++        }
++        return true;
++    }
++
++    private static double[][] diagonal(final double[] values) {
++        return new double[][]{{values[0], 0, 0}, {0, values[1], 0}, {0, 0, values[2]}};
 +    }
 +
 +    private static double[][] multiply(final double[][] a, final double[][] b) {
@@ -5304,10 +5455,10 @@ index 0000000000000000000000000000000000000000..469a52b50aea28aa6c3f2a2cd055490f
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockStateDefinitions.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockStateDefinitions.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1c231665da84858e3faefed86f8315befcd8df82
+index 0000000000000000000000000000000000000000..d4e7bc4f4390015f8c6d6c55c9fbd01e4fbd7f40
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockStateDefinitions.java
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,260 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -5334,7 +5485,7 @@ index 0000000000000000000000000000000000000000..1c231665da84858e3faefed86f8315be
 +    }
 +
 +    static boolean carrier(final BlockState state) {
-+        return reserved(state) || state.namespacedIdentifier().equals("minecraft:note_block") || state.namespacedIdentifier().equals("minecraft:redstone_wire")
++        return reserved(state) && !state.hasProperty("waterlogged", "true") || state.namespacedIdentifier().equals("minecraft:note_block") || state.namespacedIdentifier().equals("minecraft:redstone_wire")
 +                || state.identifier().endsWith("_door") && state.hasProperty("powered", "true")
 +                || mushroom(state);
 +    }
@@ -5376,8 +5527,11 @@ index 0000000000000000000000000000000000000000..1c231665da84858e3faefed86f8315be
 +            if (assignedReserved.contains(state.getKey().namespacedIdentifier())) {
 +                final String serialized = state.getKey().toBlockStateString();
 +                final String selector = serialized.contains("[") ? serialized.substring(serialized.indexOf('[') + 1, serialized.length() - 1) : "";
++                // A waterlogged twin shows its dry state's custom block; Java draws the water from its fluid state.
++                final Integer dry = state.getKey().hasProperty("waterlogged", "true")
++                        ? states.get(state.getKey().withProperty("waterlogged", "false")) : state.getValue();
 +                reservedVariants.computeIfAbsent(state.getKey().namespacedIdentifier(), ignored -> new JsonObject())
-+                        .add(selector, model(assignments.getOrDefault(state.getValue(), reservedEmptyModel), 0));
++                        .add(selector, model(dry == null ? reservedEmptyModel : assignments.getOrDefault(dry, reservedEmptyModel), 0));
 +            } else if (state.getKey().namespacedIdentifier().equals("minecraft:note_block")) {
 +                final String serialized = state.getKey().toBlockStateString();
 +                final String variant = serialized.substring(serialized.indexOf('[') + 1, serialized.length() - 1);
@@ -12049,10 +12203,10 @@ index 0000000000000000000000000000000000000000..61c3a60cb08c2464018f0fae08e70b58
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/CustomBlockModelSelectionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/CustomBlockModelSelectionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e77679a5ed52e047e7196403ff86f736870c5c77
+index 0000000000000000000000000000000000000000..c128f664f091b2a8cc38c31c1a584c92da13d09b
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/CustomBlockModelSelectionTest.java
-@@ -0,0 +1,770 @@
+@@ -0,0 +1,793 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -12552,7 +12706,7 @@ index 0000000000000000000000000000000000000000..e77679a5ed52e047e7196403ff86f736
 +    @Test
 +    void convertsBlockGeometryAndTransformsPhysicalBoundsInBlockUnits() {
 +        final ResourcePackStorage storage = new ResourcePackStorage(List.of(pack(new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB))));
-+        final CompoundTag components = components("geometry.test", "ruby", "alpha_test");
++        final CompoundTag components = components("geometry.test", "ruby", "alpha_test_single_sided");
 +        final CompoundTag collision = new CompoundTag();
 +        final CompoundTag box = new CompoundTag();
 +        box.putFloat("minX", 0);
@@ -12584,6 +12738,29 @@ index 0000000000000000000000000000000000000000..e77679a5ed52e047e7196403ff86f736
 +        assertFalse(visual.occluding());
 +        assertParticleTexture(model);
 +        assertThrows(UnsupportedOperationException.class, () -> visual.collisionBoxes().clear());
++    }
++
++    @Test
++    void scalesQuarterTurnedCubesAlongTheirTurnedAxesAndRejectsShear() {
++        final ResourcePackStorage storage = new ResourcePackStorage(List.of(pack(new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB))));
++        final var geometry = storage.getModels().blockModels().get("geometry.test").getParents().get(0);
++        geometry.getRotation().set(0, 90, 0);
++        final CompoundTag components = components("geometry.test", "ruby", "opaque");
++        final CompoundTag transform = unitScale();
++        transform.putFloat("SX", 0.5F);
++        components.put("minecraft:transformation", transform);
++        final var visual = CustomBlockModel.compile(storage, "test:bench", 1, components);
++        assertNotNull(visual);
++        final JsonObject element = JsonParser.parseString(visual.modelJson()).getAsJsonObject().getAsJsonArray("elements").get(0).getAsJsonObject();
++        // The 16x8x16 cube turned a quarter about Y stays 16 wide along its local X, which now lies on world Z.
++        // World X scaling therefore shrinks its local Z extent to 8.
++        assertEquals(16, element.getAsJsonArray("to").get(0).getAsDouble() - element.getAsJsonArray("from").get(0).getAsDouble(), 1E-6);
++        assertEquals(8, element.getAsJsonArray("to").get(1).getAsDouble() - element.getAsJsonArray("from").get(1).getAsDouble(), 1E-6);
++        assertEquals(8, element.getAsJsonArray("to").get(2).getAsDouble() - element.getAsJsonArray("from").get(2).getAsDouble(), 1E-6);
++        geometry.getRotation().set(0, 30, 0);
++        assertThrows(IllegalArgumentException.class, () -> CustomBlockModel.compile(storage, "test:bench", 1, components));
++        transform.putFloat("SZ", 0.5F);
++        assertNotNull(CustomBlockModel.compile(storage, "test:bench", 1, components));
 +    }
 +
 +    @Test
@@ -12825,10 +13002,10 @@ index 0000000000000000000000000000000000000000..e77679a5ed52e047e7196403ff86f736
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/CustomBlockPlaneGeometryTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/CustomBlockPlaneGeometryTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..dfcb667a9a0aa98d3c8ab18bb29d67cc25f77a8e
+index 0000000000000000000000000000000000000000..ed682e5a07a26d8a9b4cf281d9847cc87164f4ea
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/CustomBlockPlaneGeometryTest.java
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,234 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -12849,6 +13026,7 @@ index 0000000000000000000000000000000000000000..dfcb667a9a0aa98d3c8ab18bb29d67cc
 +import java.awt.image.BufferedImage;
 +import java.util.List;
 +import java.util.Locale;
++import java.util.Map;
 +import java.util.UUID;
 +
 +import static org.junit.jupiter.api.Assertions.*;
@@ -12898,16 +13076,79 @@ index 0000000000000000000000000000000000000000..dfcb667a9a0aa98d3c8ab18bb29d67cc
 +    }
 +
 +    @Test
-+    void leavesSingleSidedOpaqueBlendedAndSolidGeometryUnchanged() {
++    void leavesSingleSidedOpaqueAndBlendedGeometryUnchanged() {
 +        final ResourcePackStorage plane = storage("[0,10,12]", "\"west\":{\"uv\":[12,2],\"uv_size\":[-8,10]}");
-+        for (final String method : List.of("alpha_test_single_sided", "opaque", "blend")) {
-+            assertEquals(1, compile(plane, components(method)).getAsJsonArray("elements").get(0).getAsJsonObject().getAsJsonObject("faces").size());
-+        }
 +        final ResourcePackStorage solid = storage("[2,10,12]", "\"west\":{\"uv\":[12,2],\"uv_size\":[-8,10]}");
-+        assertEquals(1, compile(solid, components("alpha_test")).getAsJsonArray("elements").get(0).getAsJsonObject().getAsJsonObject("faces").size());
-+        final var cube = plane.getModels().blockModels().get("geometry.test").getParents().get(0).getCubes().get(0);
-+        cube.setInflate(0.25F);
-+        assertEquals(1, compile(plane, components("alpha_test")).getAsJsonArray("elements").get(0).getAsJsonObject().getAsJsonObject("faces").size());
++        for (final String method : List.of("alpha_test_single_sided", "alpha_test_single_sided_to_opaque", "opaque", "blend", "blend_to_opaque")) {
++            for (final ResourcePackStorage storage : List.of(plane, solid)) {
++                final var elements = compile(storage, components(method)).getAsJsonArray("elements");
++                assertEquals(1, elements.size(), method);
++                assertEquals(1, elements.get(0).getAsJsonObject().getAsJsonObject("faces").size(), method);
++            }
++        }
++    }
++
++    @Test
++    void drawsTheInnerSideOfEachDoubleSidedSolidCubeFace() {
++        for (final String method : List.of("alpha_test", "alpha_test_to_opaque", "double_sided")) {
++            for (final Direction direction : Direction.values()) {
++                final int axis = axis(direction);
++                final String name = direction.name().toLowerCase(Locale.ROOT);
++                final ResourcePackStorage storage = storage("[2,10,12]", "\"" + name + "\":{\"uv\":[12,2],\"uv_size\":[-8,10]}");
++                final var elements = compile(storage, components(method)).getAsJsonArray("elements");
++                assertEquals(2, elements.size(), method);
++                final JsonObject solid = elements.get(0).getAsJsonObject();
++                final JsonObject inner = elements.get(1).getAsJsonObject();
++                final JsonObject front = solid.getAsJsonObject("faces").getAsJsonObject(name);
++                final JsonObject back = inner.getAsJsonObject("faces").getAsJsonObject(opposite(direction));
++                assertEquals(1, inner.getAsJsonObject("faces").size());
++                assertEquals(front.get("texture"), back.get("texture"));
++                assertEquals(solid.get("rotation"), inner.get("rotation"));
++                final boolean positive = direction == Direction.EAST || direction == Direction.UP || direction == Direction.SOUTH;
++                final double plane = solid.getAsJsonArray(positive ? "to" : "from").get(axis).getAsDouble();
++                assertEquals(plane, inner.getAsJsonArray("from").get(axis).getAsDouble(), 1E-8);
++                assertEquals(plane, inner.getAsJsonArray("to").get(axis).getAsDouble(), 1E-8);
++                for (int corner = 0; corner < 4; corner++) {
++                    final int corresponding = Math.floorMod((axis == 1 ? 1 : 3) - corner, 4);
++                    assertArrayEquals(uv(front, corner), uv(back, corresponding), 1E-8);
++                }
++            }
++        }
++        final ResourcePackStorage inflated = storage("[0,10,12]", "\"west\":{\"uv\":[12,2],\"uv_size\":[-8,10]}");
++        inflated.getModels().blockModels().get("geometry.test").getParents().get(0).getCubes().get(0).setInflate(0.25F);
++        final var elements = compile(inflated, components("alpha_test")).getAsJsonArray("elements");
++        assertEquals(2, elements.size());
++        assertTrue(elements.get(1).getAsJsonObject().getAsJsonObject("faces").has("east"));
++    }
++
++    @Test
++    void addsBackFacesWithTheDefaultFullBlockTexels() {
++        final ResourcePackStorage storage = storage("[16,16,16]", "\"west\":{\"uv\":[0,0]}");
++        final CompoundTag components = components("double_sided");
++        components.putString("minecraft:geometry", "minecraft:geometry.full_block");
++        final var elements = compile(storage, components).getAsJsonArray("elements");
++        assertEquals(7, elements.size());
++        for (int index = 1; index < elements.size(); index++) {
++            final JsonObject faces = elements.get(index).getAsJsonObject().getAsJsonObject("faces");
++            final String name = faces.keySet().iterator().next();
++            // Java maps the full face to [0,0,16,16]; the inner side reverses U on vertical faces and V on horizontal ones.
++            final String expected = name.equals("up") || name.equals("down") ? "[0,16,16,0]" : "[16,0,0,16]";
++            assertEquals(JsonParser.parseString(expected), faces.getAsJsonObject(name).get("uv"));
++        }
++    }
++
++    @Test
++    void acceptsEveryNativeRenderMethodAndRejectsOthers() {
++        final ResourcePackStorage storage = storage("[2,10,12]", "\"west\":{\"uv\":[12,2],\"uv_size\":[-8,10]}");
++        final var pixels = Map.of("opaque", "opaque", "double_sided", "opaque", "blend", "blend", "blend_to_opaque", "blend",
++                "alpha_test", "alpha_test", "alpha_test_to_opaque", "alpha_test",
++                "alpha_test_single_sided", "alpha_test_single_sided", "alpha_test_single_sided_to_opaque", "alpha_test_single_sided");
++        pixels.forEach((method, expected) -> {
++            final var visual = CustomBlockModel.compile(storage, "test:plant", 1, components(method));
++            assertNotNull(visual, method);
++            assertEquals(expected, visual.textureRenderMethods().get("all"), method);
++        });
++        assertNull(CustomBlockModel.compile(storage, "test:plant", 1, components("alpha_blend")));
 +    }
 +
 +    @Test
@@ -13482,10 +13723,10 @@ index 0000000000000000000000000000000000000000..d7f6a4e42ed8de5569f74435f647d244
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockStateDefinitionsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockStateDefinitionsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..82a2caf4d6e78dd4e0de4828f7f42e8045d49899
+index 0000000000000000000000000000000000000000..8f8eb0f9b3e04dc51aa3635182ef5a98814d5cab
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockStateDefinitionsTest.java
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,347 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -13583,6 +13824,34 @@ index 0000000000000000000000000000000000000000..82a2caf4d6e78dd4e0de4828f7f42e80
 +            for (int slot = 0; slot < 4; slot++) {
 +                final String expected = slot == 2 ? "viabedrock:block/custom/slot_40002" : "test:block/empty";
 +                assertEquals(new AppliedModel(expected, 0), applied(variants.getAsJsonObject("slot=" + slot)));
++            }
++        } finally {
++            field.set(BedrockProtocol.MAPPINGS, previous);
++        }
++    }
++
++    @Test
++    void waterloggedReservedStatesShowTheirDryCustomBlockWithoutBecomingCarriers() throws Exception {
++        final Map<BlockState, Integer> states = new LinkedHashMap<>();
++        for (int slot = 0; slot < 2; slot++) {
++            for (final String water : List.of("false", "true")) {
++                states.put(new BlockState("test", "carrier", Map.of("slot", Integer.toString(slot), "waterlogged", water)), 40000 + slot * 2 + (water.equals("true") ? 1 : 0));
++            }
++        }
++        final var field = BedrockMappingData.class.getDeclaredField("reservedJavaBlocks");
++        field.setAccessible(true);
++        final Object previous = field.get(BedrockProtocol.MAPPINGS);
++        try {
++            field.set(BedrockProtocol.MAPPINGS, new ReservedJavaBlocks(Map.of("test:carrier", 2000), states, "test:block/empty"));
++            states.keySet().forEach(state -> assertEquals(state.hasProperty("waterlogged", "false"), CustomBlockStateDefinitions.carrier(state)));
++            final JsonObject variants = CustomBlockStateDefinitions.create(states, Map.of(40002, "viabedrock:block/custom/slot_40002"))
++                    .get("test:carrier").getAsJsonObject("variants");
++            assertEquals(4, variants.size());
++            for (final BlockState state : states.keySet()) {
++                final var selected = variants.entrySet().stream().filter(entry -> matchesVariant(entry.getKey(), state)).toList();
++                assertEquals(1, selected.size());
++                final String expected = state.hasProperty("slot", "1") ? "viabedrock:block/custom/slot_40002" : "test:block/empty";
++                assertEquals(new AppliedModel(expected, 0), applied(selected.get(0).getValue().getAsJsonObject()));
 +            }
 +        } finally {
 +            field.set(BedrockProtocol.MAPPINGS, previous);
