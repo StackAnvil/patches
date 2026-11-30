@@ -21,5 +21,6 @@ Prerequisites:
 Regression coverage includes `BedrockCatAnimationTest`, `BedrockEntityResourcesTest`, `BedrockWorldActorAppearanceTest`, `BedrockActorOcclusionTest`.
 
 Current/older/current cat controls verify selected resources. Exact head timing, shadows, natural resting poses, sleeping lookup, and complete native animal appearance remain open.
+Held items sample the native 7-cell block and sky maxima around the item pose origin; `BedrockHeldItemLightingTest` covers the maxima, default cells, and packing. Armor and first-person hand anchors remain unported.
 
 The [owning patch](0030-use-supported-native-world-actor-definitions.patch) retains implementation rationale and versioned evidence.
