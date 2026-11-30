@@ -1018,6 +1018,13 @@ The registry defines air as item -158, which is not an empty item ID, so
 the Hive's chiseled bookshelves turned each empty slot into an air item
 that the Java chunk rejected.
 
+Drop a deferred container open when its subchunk request fails and retries.
+Native's subchunk load callback erases the queued closure whenever the
+subchunk does not report a loaded state (0 or 7), while ViaBedrock kept
+waiting and could still open the container after the retry succeeded.
+DeferredContainerOpensTest covers dropping only the failed subchunk and
+leaving other subchunks and chunks queued.
+
 diff --git a/build.gradle b/build.gradle
 index 9cf7dcc496fa24ae884741438388c8c7faff798c..6a9e3c59ae0af462b6c0d811533324f73b3822c5 100644
 --- a/build.gradle
@@ -13019,7 +13026,7 @@ index 2b7212e919fd1106e4346c144e8d8ddfeadcefb6..a34da403352f02ddc8690b945daae520
 +
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-index aaeffd1f164880eb7af65dfa84e3143c212f7374..95fa89921548aeb928140c0f45e6bb64de0b9b46 100644
+index aaeffd1f164880eb7af65dfa84e3143c212f7374..dcf73aa9d0318fce0558dafddad2c68f9adb966c 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 @@ -122,6 +122,7 @@ public class ChunkTracker extends StoredObject {
@@ -13038,7 +13045,16 @@ index aaeffd1f164880eb7af65dfa84e3143c212f7374..95fa89921548aeb928140c0f45e6bb64
          this.dirtyChunks.remove(chunkKey);
          this.javaBlockStateCache.remove(chunkKey);
          this.secondaryWaterCache.remove(chunkKey);
-@@ -821,7 +823,36 @@ public class ChunkTracker extends StoredObject {
+@@ -499,6 +501,8 @@ public class ChunkTracker extends StoredObject {
+     }
+ 
+     public void retrySubChunk(final int chunkX, final int subChunkY, final int chunkZ) {
++        // Native's subchunk callback erases a queued open whenever that subchunk is not loaded.
++        this.deferredContainerOpens.forgetSubChunk(chunkX, subChunkY, chunkZ);
+         this.pendingSubChunks.remove(new SubChunkPosition(chunkX, subChunkY, chunkZ));
+         this.requestSubChunk(chunkX, subChunkY, chunkZ);
+     }
+@@ -821,7 +825,36 @@ public class ChunkTracker extends StoredObject {
          return NativeBlockSection.create(index -> palette.idAt(index & 15, index >> 8, index >> 4 & 15));
      }
  
@@ -13420,10 +13436,10 @@ index 0000000000000000000000000000000000000000..73165b0067d246b4e1e9ace42a9520dd
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpens.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpens.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a3c42df29d68c6198b1a3e156a164faf023defb3
+index 0000000000000000000000000000000000000000..7c47653bbe4bba225066c6fc10bc27e429d0b2ab
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpens.java
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,54 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -13467,6 +13483,11 @@ index 0000000000000000000000000000000000000000..a3c42df29d68c6198b1a3e156a164faf
 +    /** Native drops a deferred open when its chunk is no longer the one it waited for. */
 +    void forgetChunk(final int chunkX, final int chunkZ) {
 +        this.opens.keySet().removeIf(subChunk -> subChunk.chunkX == chunkX && subChunk.chunkZ == chunkZ);
++    }
++
++    /** Native erases a queued open when its subchunk reports an unloaded state. */
++    void forgetSubChunk(final int chunkX, final int subChunkY, final int chunkZ) {
++        this.opens.remove(new SubChunk(chunkX, subChunkY, chunkZ));
 +    }
 +
 +    private record SubChunk(int chunkX, int subChunkY, int chunkZ) {
@@ -39768,10 +39789,10 @@ index 0000000000000000000000000000000000000000..628f6cedac51e18c432695a7da82a9e4
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpensTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpensTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d3b77eb8d8f05255363f52375994ec223899fc75
+index 0000000000000000000000000000000000000000..6092a2bc95d0805c25e2fafa9702871f6d14de3c
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpensTest.java
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,60 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -39816,6 +39837,19 @@ index 0000000000000000000000000000000000000000..d3b77eb8d8f05255363f52375994ec22
 +        opens.defer(0, 4, 0, new byte[]{1});
 +        opens.forgetChunk(0, 0);
 +        assertTrue(opens.takeLoaded(0, 0, subChunkY -> true).isEmpty());
++    }
++
++    @Test
++    void anUnloadedSubchunkDropsOnlyItsWaitingOpens() {
++        final DeferredContainerOpens opens = new DeferredContainerOpens();
++        opens.defer(0, 4, 0, new byte[]{1});
++        opens.defer(0, 5, 0, new byte[]{2});
++        opens.defer(1, 4, 0, new byte[]{3});
++
++        opens.forgetSubChunk(0, 4, 0);
++        assertTrue(opens.takeLoaded(0, 0, subChunkY -> subChunkY == 4).isEmpty());
++        assertEquals(1, opens.takeLoaded(0, 0, subChunkY -> subChunkY == 5).size());
++        assertEquals(1, opens.takeLoaded(1, 0, subChunkY -> subChunkY == 4).size());
 +    }
 +
 +}
