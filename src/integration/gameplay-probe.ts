@@ -64,6 +64,7 @@ const gameplayCaseIds = [
   "armored-zombie-render",
   "native-player-projectiles",
   "native-llama-carpet",
+  "native-horse-saddle",
   "crafting-manual-sticks",
   "crafting-book-sticks",
   "crafting-bulk-sticks",
@@ -1284,6 +1285,22 @@ async function driveGameplay(
         join(root, ".stackanvil", "integration"),
       ]);
       await Bun.sleep(5000);
+      return;
+    }
+    case "native-horse-saddle": {
+      // The probe tames the horse; using the selected saddle on it equips the saddle.
+      await Bun.sleep(2500);
+      await uiMouse(ui, "right", 300);
+      await Bun.sleep(5000);
+      await ui([
+        "ui",
+        "screenshot",
+        `native-horse-saddle-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
       return;
     }
     case "native-llama-carpet": {

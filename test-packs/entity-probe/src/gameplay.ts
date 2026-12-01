@@ -445,6 +445,46 @@ define("native-llama-carpet", "entities", async (player) => {
     expected: "A tamed llama waits in front of the player for the carpet use action." };
 });
 
+define("native-horse-saddle", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set noon");
+  player.addEffect("resistance", 400, { amplifier: 255, showParticles: false });
+  player.setGameMode(GameMode.Creative);
+  // A one-block pedestal puts the horse's body at the camera's horizontal crosshair.
+  blockAt(arena.dimension, 0, 0, 4).setType("minecraft:stone");
+  const horse = player.dimension.spawnEntity("minecraft:horse", position(0.5, 1, 4));
+  horse.addTag(ENTITY_TAG);
+  try {
+    horse.triggerEvent("minecraft:ageable_grow_up");
+  } catch {
+    // Older definitions may not register the grow-up event.
+  }
+  horse.addEffect("slowness", 400, { amplifier: 255, showParticles: false });
+  // Only a tamed horse accepts a saddle; the driver saddles it with a player use like a native player would.
+  for (let attempt = 0; attempt < 20 && horse.getComponent("minecraft:is_tamed") === undefined; attempt++) {
+    await nextTick();
+    horse.getComponent("minecraft:tamemount")?.tameToPlayer(false, player);
+  }
+  player.teleport(position(0.5, 0, 0.5), { dimension: arena.dimension, facingLocation: position(0.5, 1, 4) });
+  // After the saddle use, turn the horse south and move the camera to its west for a side profile.
+  blockAt(arena.dimension, -4, 0, 4).setType("minecraft:stone");
+  system.runTimeout(() => {
+    if (!horse.isValid || !player.isValid) return;
+    horse.teleport(position(0.5, 1, 4), { facingLocation: position(0.5, 1, 12) });
+    player.teleport(position(-3.5, 1, 4.5), { dimension: arena.dimension, facingLocation: position(0.5, 1.8, 4.5) });
+  }, 110);
+  inventory(player).setItem(0, new ItemStack("minecraft:saddle", 1));
+  await nextTick();
+  return { horseId: horse.id };
+}, (player, fixture) => {
+  const horse = player.dimension.getEntities({ tags: [ENTITY_TAG] }).find((entity) => entity.id === fixture.horseId);
+  const saddled = horse?.getComponent("minecraft:is_saddled") !== undefined;
+  return { passed: horse !== undefined && saddled,
+    observed: { exists: horse !== undefined, tamed: horse?.getComponent("minecraft:is_tamed") !== undefined, saddled },
+    expected: "A tamed horse wears the saddle the player used on it." };
+});
+
 define("native-player-projectiles", "entities", async (player) => {
   await prepareArena(player);
   player.runCommand("gamerule doDaylightCycle false");
