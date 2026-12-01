@@ -195,6 +195,10 @@ bun run capture ui record clapping-native 12 --fps 30 --client bedrock --output-
 
 The command records for 1 to 120 seconds, then stops the recorder. It refuses to replace an existing file and refuses to run on your desktop. Screenshot and recording names use lowercase letters, digits, and hyphens.
 
+## Match the native graphics mode
+
+The add-on reproduces Bedrock's classic renderer. Before you compare fog, water, sky, or lighting, set the official client to Fancy graphics. Vibrant Visuals draws volumetric water and sky, so its frames do not show the classic values. The mode is `graphics_mode` in the client's `minecraftpe/options.txt`: 0 is Simple, 1 is Fancy, 2 is Vibrant Visuals, and 3 is Ray Traced. Close the client before you edit the file. In-game mode switching is off by default.
+
 ## Compare an emote with the official client
 
 Use the same account in both clients, one after the other. Two sessions on one account disconnect each other. The account's active character and emote wheel apply to both clients, so slot `1` plays the same emote.

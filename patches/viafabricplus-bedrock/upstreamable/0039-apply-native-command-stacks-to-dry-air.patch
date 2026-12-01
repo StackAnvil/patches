@@ -73,6 +73,29 @@ powder snow now resolve through the same weighted stack as air, with the
 clock modulation, and Java's water-vision brightening no longer applies to
 native water fog. Blindness and darkness keep Java's distance rules.
 
+Native brightens the rendered underwater fog color by the light at the
+camera instead (0x14538ffe0, writing the shader color at +0x424 after the
+fog state). Each underwater frame it samples the camera's raw light,
+floors it at 2, scales it by 1 - (darken + 1) / 13 when the sky darkening
+is above 1, and smooths it twice: s = 0.1 light + 0.9 s, then
+v += (s / 15 - v) * 0.167446. The color is multiplied by
+1 + (1 / max(r, g, b, 1/255) - 1) * v * 0.55 and clamped to 0..1. A gdb
+trace of the running client underwater at noon read light 15, sky
+darkening 0, s = 15, v = 1 and the taiga water color #287082 brightened
+to (0.2398, 0.6715, 0.7794); at midnight it read darkening 11 and
+v = 0.0769. A later factor from vtable +0x100 read 1.0 in both scenes and
+is not modeled.
+
+The fog reader also multiplies the target color by a submerged dim before
+the blend (0x145373c6e, lerping +0x41c and +0x420). The tick updater
+0x145366450 moves it 10% per tick toward 0.5 + 0.5 * brightness while the
+camera is in water, where brightness is the dimension ramp at the
+camera's light after sky darkening, and toward 1 elsewhere and in the
+End. In Fancy mode the client read 0.6364 at light 9, 0.7037 at light 11,
+then 0.7333 and 0.76 on the first ticks above water, and 0.5 at midnight.
+These traces need Fancy graphics: in Vibrant Visuals the native frame is
+volumetric and these classic values are not what it draws.
+
 The smoothing rate depends on the camera's fluid flags (0x145373dbd): air
 and weather move 1% per frame, lava and powder snow take each target at
 once, and water moves by 1 - 0.3^seconds (powf at 0x145373e03). Any flag
@@ -307,7 +330,7 @@ index 0000000000000000000000000000000000000000..4a06cb860e15cdb93f76dfc6339255c3
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockFog.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockFog.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a1c9575c9b75d154854d40c3827e7e28d0d9ed02
+index 0000000000000000000000000000000000000000..492b048e0874b214136985152fb185ffcc5f893c
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockFog.java
 @@ -0,0 +1,49 @@
@@ -356,7 +379,7 @@ index 0000000000000000000000000000000000000000..a1c9575c9b75d154854d40c3827e7e28
 +
 +    @WrapOperation(method = "computeFogColor", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;getWaterVision()F"))
 +    private float nativeWaterVision(final LocalPlayer player, final Operation<Float> original, @Local(argsOnly = true) final Camera camera) {
-+        // Native water fog has its own transition and depth rules and no Java water-vision brightening.
++        // Native water fog has its own transition, depth and camera-light brightening rules (UnderwaterLight).
 +        return BedrockFog.nativeWater(camera) ? 0F : original.call(player);
 +    }
 +}
@@ -406,10 +429,10 @@ index 0000000000000000000000000000000000000000..09d62f3ed404ff047bfef746a6e22559
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..509c8000ff8e430c35d008d464b7842b5d8c0623
+index 0000000000000000000000000000000000000000..42923f951d750088cbafae68196514ebbfbef0b1
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,310 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -443,6 +466,8 @@ index 0000000000000000000000000000000000000000..509c8000ff8e430c35d008d464b7842b
 +public final class BedrockFog {
 +    private static final FogSession SESSION = new FogSession();
 +    private static final FogFrame STATE = new FogFrame();
++    private static final UnderwaterLight UNDERWATER = new UnderwaterLight();
++    private static final SubmergedDim SUBMERGED = new SubmergedDim();
 +    private static @Nullable ClientPacketListener owner;
 +    /** Native fog after the latest frame's blend, or null when that frame used Java fog. */
 +    private static @Nullable FogSetting frame;
@@ -458,7 +483,15 @@ index 0000000000000000000000000000000000000000..509c8000ff8e430c35d008d464b7842b
 +
 +    public static void register() {
 +        ClientTickEvents.END_CLIENT_TICK.register(client -> {
-+            if (BedrockLightmapExtractor.dimension(client) == Dimension.END) BedrockEndSkyTexture.tick();
++            final Dimension dimension = BedrockLightmapExtractor.dimension(client);
++            if (dimension == Dimension.END) BedrockEndSkyTexture.tick();
++            final ClientLevel level = client.level;
++            if (level != null && dimension != null && owner != null && owner == client.getConnection()) {
++                final Camera camera = client.gameRenderer.mainCamera();
++                final int light = level.getRawBrightness(camera.blockPosition(), level.getSkyDarken());
++                SUBMERGED.tick(camera.getFluidInCamera() == FogType.WATER, dimension == Dimension.END,
++                    BedrockLightmapMath.levels(dimension == Dimension.NETHER).at(light));
++            }
 +        });
 +        PayloadTypeRegistry.clientboundPlay().register(FogPayload.TYPE, FogPayload.CODEC);
 +        ClientPlayConnectionEvents.INIT.register((listener, client) -> {
@@ -515,12 +548,19 @@ index 0000000000000000000000000000000000000000..509c8000ff8e430c35d008d464b7842b
 +            transition = FogStack.resolveTransition(SESSION.snapshot(), medium, biomeKeys, distance);
 +            transition = transition.withInitial(modulate(transition.initial(), dimension, time));
 +        }
-+        // Native modulates the clock color before the blend (0x145373c82 precedes the blend at 0x145373e20).
-+        frame = STATE.advance(water, fluid == FogType.LAVA, fluid == FogType.POWDER_SNOW, modulate(target, dimension, time),
++        // Native multiplies the target color by the submerged dim (0x145373c82) before the blend at 0x145373e20.
++        final float dim = SUBMERGED.factor(Minecraft.getInstance().getDeltaTracker().getGameTimeDeltaPartialTick(false));
++        final FogSetting modulated = modulate(target, dimension, time);
++        frame = STATE.advance(water, fluid == FogType.LAVA, fluid == FogType.POWDER_SNOW,
++            modulated.withColor(modulated.red() * dim, modulated.green() * dim, modulated.blue() * dim),
 +            transition, seconds, (float) camera.position().y, level.getSeaLevel());
 +        frameDistance = distance;
 +        frameAir = medium.equals("air");
 +        final var color = new Vector3f(frame.red(), frame.green(), frame.blue());
++        if (water) {
++            UNDERWATER.advance(level.getRawBrightness(camera.blockPosition(), 0), level.getSkyDarken());
++            UNDERWATER.brighten(color);
++        }
 +        if (dimension == Dimension.OVERWORLD && fluid == FogType.NONE) {
 +            final var forward = camera.forwardVector();
 +            applySunrise(color, BedrockLightmapMath.overworldAngle(time, 0F), forward.x(), forward.y(), weatherWeight);
@@ -566,6 +606,8 @@ index 0000000000000000000000000000000000000000..509c8000ff8e430c35d008d464b7842b
 +        frame = null;
 +        weatherWeight = 0F;
 +        STATE.reset();
++        UNDERWATER.reset();
++        SUBMERGED.reset();
 +    }
 +
 +    /**
@@ -1094,6 +1136,102 @@ index 0000000000000000000000000000000000000000..8c8d42521c46d23c55dd63dcedfa137b
 +
 +    private static float clamp(final float value) {
 +        return value > 1F ? 1F : Math.max(value, 0F);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/SubmergedDim.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/SubmergedDim.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8ab2b1e6f095bcb5a7061966d3bf31860111136
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/SubmergedDim.java
+@@ -0,0 +1,39 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.fog;
++
++import net.minecraft.util.Mth;
++
++/**
++ * Native dims the fog color by the camera brightness while the camera is in water. The tick updater 0x145366450 moves
++ * the factor 10% per tick toward 0.5 + 0.5 * brightness in water and toward 1 elsewhere and in the End, keeping the
++ * previous tick's value at +0x420 beside the current one at +0x41c. The fog reader multiplies the target color by it
++ * (0x145373c6e..0x145373ca4) before the blend.
++ */
++final class SubmergedDim {
++    private float current = 1F;
++    private float previous = 1F;
++
++    void reset() {
++        this.current = 1F;
++        this.previous = 1F;
++    }
++
++    /**
++     * @param water whether the camera is in water
++     * @param end whether the camera is in the End
++     * @param brightness the dimension brightness ramp at the camera's light level, after sky darkening
++     */
++    void tick(final boolean water, final boolean end, final float brightness) {
++        this.previous = this.current;
++        final float target = water && !end ? 0.5F + 0.5F * brightness : 1F;
++        this.current += (target - this.current) * 0.1F;
++    }
++
++    float factor(final float partialTick) {
++        return Mth.lerp(partialTick, this.previous, this.current);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/UnderwaterLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/UnderwaterLight.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9330e8d80e16f0ce788855f1332ccc355d659077
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/UnderwaterLight.java
+@@ -0,0 +1,45 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.fog;
++
++import net.minecraft.util.Mth;
++import org.joml.Vector3f;
++
++/**
++ * Native brightens the rendered underwater fog color toward its brightest channel by the smoothed light at the
++ * camera (0x14538ffe0, after the fog state at 0x145372970). The two smoothing steps run once per frame while the
++ * camera is in water and keep their values between dives.
++ */
++final class UnderwaterLight {
++    private float smoothed;
++    private float vision;
++
++    void reset() {
++        this.smoothed = 0F;
++        this.vision = 0F;
++    }
++
++    /**
++     * Advances one frame.
++     *
++     * @param light the camera's raw light level, 0 to 15
++     * @param skyDarken the level's sky darkening, 0 at noon and 11 at night
++     */
++    void advance(final int light, final int skyDarken) {
++        float sample = Math.max(light, 2F);
++        if (skyDarken > 1) sample *= (skyDarken + 1F) / -13F + 1F;
++        this.smoothed = sample * 0.1F + this.smoothed * 0.9F;
++        this.vision += (this.smoothed / 15F - this.vision) * 0.167446F;
++    }
++
++    /** Scales the color by {@code 1 + (1 / max(r, g, b, 1/255) - 1) * vision * 0.55}, clamped to 0..1. */
++    Vector3f brighten(final Vector3f color) {
++        final float brightest = Math.max(Math.max(Math.max(color.y, color.x), color.z), 1F / 255F);
++        final float gain = (1F / brightest - 1F) * this.vision * 0.55F + 1F;
++        return color.set(Mth.clamp(color.x * gain, 0F, 1F), Mth.clamp(color.y * gain, 0F, 1F),
++            Mth.clamp(color.z * gain, 0F, 1F));
 +    }
 +}
 diff --git a/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_end_sky.fsh b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_end_sky.fsh
@@ -1634,5 +1772,102 @@ index 0000000000000000000000000000000000000000..73d163e64cddb62fffbde29f18f2ba0c
 +        final var state = new FogState(List.of(), Map.of("minecraft:the_end", RED_BIOME), Map.of());
 +        assertNull(FogStack.resolve(state, "air", List.of("minecraft:plains"), 176));
 +        assertNull(FogStack.resolve(state, "water", List.of("minecraft:the_end"), 176));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/SubmergedDimTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/SubmergedDimTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c637cb61a56db671fdc9eebf60abbdec5e44f18
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/SubmergedDimTest.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.fog;
++
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockLightmapMath;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class SubmergedDimTest {
++
++    @Test
++    void waterAtLightNineSettlesAtTheNativeFactor() {
++        final var dim = new SubmergedDim();
++        for (int tick = 0; tick < 200; tick++) dim.tick(true, false, BedrockLightmapMath.levels(false).at(9));
++        // A gdb trace of the 1.26.60.5 client read 0.6364 at +0x41c and +0x420 at light 9.
++        assertEquals(0.6364F, dim.factor(1F), 0.0001F);
++    }
++
++    @Test
++    void surfacingRecoversTenPercentPerTick() {
++        final var dim = new SubmergedDim();
++        for (int tick = 0; tick < 200; tick++) dim.tick(true, false, BedrockLightmapMath.levels(false).at(11));
++        dim.tick(false, false, 1F);
++        // The client read 0.7037 settled at light 11, then 0.7333 and 0.76 on the next ticks above water.
++        assertEquals(0.7333F, dim.factor(1F), 0.0001F);
++        dim.tick(false, false, 1F);
++        assertEquals(0.76F, dim.factor(1F), 0.0001F);
++    }
++
++    @Test
++    void theEndNeverDims() {
++        final var dim = new SubmergedDim();
++        for (int tick = 0; tick < 50; tick++) dim.tick(true, true, 0F);
++        assertEquals(1F, dim.factor(0.5F), 0F);
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/UnderwaterLightTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/UnderwaterLightTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..70b200f3ca8c90ab059883df21f28a00c78ce44f
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/UnderwaterLightTest.java
+@@ -0,0 +1,45 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.fog;
++
++import org.joml.Vector3f;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class UnderwaterLightTest {
++    private static final Vector3f TAIGA_WATER = new Vector3f(0x28 / 255F, 0x70 / 255F, 0x82 / 255F);
++
++    @Test
++    void settledDaylightBrightensTaigaWaterLikeTheNativeShaderColor() {
++        final var light = settle(15, 0);
++        // A gdb trace of the 1.26.60.5 client at noon underwater read (0.2398, 0.6715, 0.7794) at +0x424.
++        final var color = light.brighten(new Vector3f(TAIGA_WATER));
++        assertEquals(0.2398F, color.x, 0.0005F);
++        assertEquals(0.6715F, color.y, 0.0005F);
++        assertEquals(0.7794F, color.z, 0.0005F);
++    }
++
++    @Test
++    void nightSkyDarkeningLeavesTheColorNearlyUnchanged() {
++        // At midnight the client read sky darkening 11 and settled at vision 0.0769.
++        final var color = settle(15, 11).brighten(new Vector3f(TAIGA_WATER));
++        assertEquals(0.1569F * 1.0407F, color.x, 0.0005F);
++    }
++
++    @Test
++    void theFirstUnderwaterFrameBarelyBrightens() {
++        final var light = new UnderwaterLight();
++        light.advance(15, 0);
++        assertEquals(TAIGA_WATER.x * 1.00888F, light.brighten(new Vector3f(TAIGA_WATER)).x, 0.0002F);
++    }
++
++    private static UnderwaterLight settle(final int light, final int skyDarken) {
++        final var underwater = new UnderwaterLight();
++        for (int frame = 0; frame < 400; frame++) underwater.advance(light, skyDarken);
++        return underwater;
 +    }
 +}
