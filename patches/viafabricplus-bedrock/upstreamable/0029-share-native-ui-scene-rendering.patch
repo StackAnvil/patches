@@ -1559,6 +1559,13 @@ Match render controller part_visibility patterns without case. ViaBedrock
 loads geometry bone names in lower case, so the vanilla horse "Bag*" rule
 never matched "bagl" and GUI actors drew bones the controller hides.
 
+Performance: layout reads the same authored dimension strings on every
+pass. Parsed dimensions are immutable and shared through a bounded cache
+keyed by the authored text; invalid expressions are not cached and still
+fail on each read. Integer flags of up to 18 digits are tested for zero
+directly, since they always fit the signed 64-bit range. Longer values
+keep the exact BigInteger range check.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 797e78c5826b6157da9f90acc52329f7c296d774..e5d781552aac2bcfa52f26bd68d8af569a36ec44 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -8558,10 +8565,10 @@ index 0000000000000000000000000000000000000000..165c9f3e71eb3f16884126f30b2e6ad5
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiDimension.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiDimension.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..499d92dcac4d740b9d3fea80024b19a26ad9981b
+index 0000000000000000000000000000000000000000..c5fc26f46b7f1d356c87f89f46517bf7298310ba
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiDimension.java
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,122 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -8573,18 +8580,35 @@ index 0000000000000000000000000000000000000000..499d92dcac4d740b9d3fea80024b19a2
 +import java.util.ArrayList;
 +import java.util.EnumMap;
 +import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
 +import java.util.regex.Pattern;
 +
 +/** Authored dimension coefficients, resolved against the current layout after animation sampling. */
 +record NativeUiDimension(List<Term> terms) {
 +    private static final Pattern EXPRESSION = Pattern.compile("([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+))(%sm|%cm|%c|%x|%y|%|px)?");
 +
++    private static final int MAX_PARSED = 4096;
++    private static final Map<String, NativeUiDimension> PARSED = new ConcurrentHashMap<>();
++
 +    NativeUiDimension { terms = List.copyOf(terms); }
 +
 +    static NativeUiDimension parse(final JsonElement value) {
 +        if (!value.isJsonPrimitive()) throw new IllegalArgumentException("Unsupported native UI dimension");
 +        if (value.getAsJsonPrimitive().isNumber()) return new NativeUiDimension(List.of(new Term(Unit.PIXELS, finite(value.getAsFloat()))));
-+        final String expression = value.getAsString().replace(" ", "");
++        // Layout reads the same authored strings on every pass. A parsed dimension is immutable, so it is shared;
++        // invalid expressions are not cached and fail again on each read.
++        final String text = value.getAsString();
++        final NativeUiDimension cached = PARSED.get(text);
++        if (cached != null) return cached;
++        final NativeUiDimension parsed = parse(text);
++        if (PARSED.size() >= MAX_PARSED) PARSED.clear();
++        PARSED.put(text, parsed);
++        return parsed;
++    }
++
++    private static NativeUiDimension parse(final String text) {
++        final String expression = text.replace(" ", "");
 +        if (expression.equals("default")) return new NativeUiDimension(List.of(new Term(Unit.DEFAULT, 1)));
 +        if (expression.equals("fill")) return new NativeUiDimension(List.of(new Term(Unit.FILL, 1)));
 +        final var matcher = EXPRESSION.matcher(expression);
@@ -11923,10 +11947,10 @@ index 0000000000000000000000000000000000000000..bebc5934d59951da73206fd393f4c5c6
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiScene.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiScene.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..51acb31d4682490e2847a5206645e806888ef1d1
+index 0000000000000000000000000000000000000000..d44ced3afa343ffea46ed966639e5e8200764312
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiScene.java
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,124 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -12002,6 +12026,18 @@ index 0000000000000000000000000000000000000000..51acb31d4682490e2847a5206645e806
 +        // Native component readers accept JsonCpp signed/unsigned integers, but not real values.
 +        final String encoded = primitive.getAsString();
 +        if (encoded.indexOf('.') >= 0 || encoded.indexOf('e') >= 0 || encoded.indexOf('E') >= 0) return fallback;
++        // Up to 18 digits always fit the signed 64-bit range, so only the zero test remains. Longer or unusual text
++        // takes the exact BigInteger path.
++        final int start = !encoded.isEmpty() && (encoded.charAt(0) == '-' || encoded.charAt(0) == '+') ? 1 : 0;
++        if (encoded.length() > start && encoded.length() - start <= 18) {
++            boolean nonzero = false, digits = true;
++            for (int index = start; index < encoded.length() && digits; index++) {
++                final char character = encoded.charAt(index);
++                digits = character >= '0' && character <= '9';
++                nonzero |= character != '0';
++            }
++            if (digits) return nonzero;
++        }
 +        try {
 +            final BigInteger integer = new BigInteger(encoded);
 +            if (integer.bitLength() > (integer.signum() < 0 ? 63 : 64)) return fallback;
@@ -23298,7 +23334,7 @@ index 0000000000000000000000000000000000000000..5daec9ab56e67728fec6125d9a110e5a
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c7b4bc4e4f2876e44439874a6d773a0f5a30dea1
+index 0000000000000000000000000000000000000000..9d8275e8b0dbbdcdc217d025288ca725bcea4bae
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneTest.java
 @@ -0,0 +1,40 @@
@@ -23315,7 +23351,7 @@ index 0000000000000000000000000000000000000000..c7b4bc4e4f2876e44439874a6d773a0f
 +final class NativeUiSceneTest {
 +    @Test
 +    void preservesNativeIntegerTypesAndPropertyDefaults() {
-+        for (final String encoded : List.of("true", "-1", "1", "9223372036854775807", "9223372036854775808", "18446744073709551615")) {
++        for (final String encoded : List.of("true", "-1", "1", "100000000000000000", "-100000000000000000", "9223372036854775807", "9223372036854775808", "18446744073709551615")) {
 +            assertTrue(node(encoded).flag("enabled", false));
 +        }
 +        for (final String encoded : List.of("false", "0", "-0")) {
