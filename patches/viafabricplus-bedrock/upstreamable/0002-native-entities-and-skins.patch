@@ -866,6 +866,13 @@ thread-safe, so the hide can throw ConcurrentModificationException and
 the finished download then counts as failed. A player log showed this on
 The Hive when the converted pack was offered a second time.
 
+Performance: servers republish player-list entries, and each entry carries
+the complete skin again. Keep an installed appearance when the new transport
+has the same pixels and values (BedrockSkinImages.sameSkin), so its textures,
+models and animation state are not rebuilt. Any changed pixel or skin value
+still installs the new skin. Texture registration reads pixels in one bulk
+getRGB call instead of allocating a temporary array for each pixel.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index ad76e54c243c537c3ebc73203041e5bae3e5d6c1..ab61121a07f43d92d92cfc7b557dceefe53e3835 100644
 --- a/build.gradle.kts
@@ -4976,10 +4983,10 @@ index 0000000000000000000000000000000000000000..4797e13413a10e02e51786bcb3835dcf
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3b9d641c367139b6751f4503c5f3042d36a44f87
+index 0000000000000000000000000000000000000000..b07bda95b068b6341eac4b1bc6bfa6eb4eb3f87c
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,293 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -5099,6 +5106,10 @@ index 0000000000000000000000000000000000000000..3b9d641c367139b6751f4503c5f3042d
 +    }
 +
 +    private static PlayerSkin install(final UUID playerUuid, final SkinData skin) {
++        // Servers republish player-list entries, and each entry carries the full skin again. An identical skin keeps
++        // its installed textures, models and animation state instead of rebuilding them.
++        final Appearance installed = APPEARANCES.get(playerUuid);
++        if (installed != null && BedrockSkinImages.sameSkin(installed.source, skin)) return installed.skin;
 +        final Appearance previous = APPEARANCES.remove(playerUuid);
 +        if (previous != null) {
 +            PLAYER_BY_TEXTURE.remove(previous.bodyId);
@@ -5118,8 +5129,10 @@ index 0000000000000000000000000000000000000000..3b9d641c367139b6751f4503c5f3042d
 +        final PlayerModelType modelType = slim ? PlayerModelType.SLIM : PlayerModelType.WIDE;
 +        final PlayerSkin playerSkin = PlayerSkin.insecure(new ClientAsset.ResourceTexture(bodyId, bodyId),
 +            capeId == null ? null : new ClientAsset.ResourceTexture(capeId, capeId), null, modelType);
-+        APPEARANCES.put(playerUuid, new Appearance(playerSkin, headId.equals(bodyId) ? playerSkin : PlayerSkin.insecure(
-+                new ClientAsset.ResourceTexture(headId, headId), null, null, modelType), headId, geometry, slim, bodyId, capeId));
++        final Appearance appearance = new Appearance(playerSkin, headId.equals(bodyId) ? playerSkin : PlayerSkin.insecure(
++                new ClientAsset.ResourceTexture(headId, headId), null, null, modelType), headId, geometry, slim, bodyId, capeId);
++        appearance.source = skin;
++        APPEARANCES.put(playerUuid, appearance);
 +        PLAYER_BY_TEXTURE.put(bodyId, playerUuid);
 +        return playerSkin;
 +    }
@@ -5204,14 +5217,11 @@ index 0000000000000000000000000000000000000000..3b9d641c367139b6751f4503c5f3042d
 +    }
 +
 +    private static void register(final Identifier id, final BufferedImage image) {
-+        final NativeImage nativeImage = new NativeImage(image.getWidth(), image.getHeight(), false);
-+        for (int y = 0; y < image.getHeight(); y++) {
-+            for (int x = 0; x < image.getWidth(); x++) {
-+                final int argb = image.getRGB(x, y);
-+                final int abgr = (argb & 0xFF00FF00) | ((argb & 0xFF) << 16) | ((argb >>> 16) & 0xFF);
-+                nativeImage.setPixelABGR(x, y, abgr);
-+            }
-+        }
++        final int width = image.getWidth();
++        final NativeImage nativeImage = new NativeImage(width, image.getHeight(), false);
++        // One bulk read avoids a temporary pixel array for every getRGB(x, y) call.
++        final int[] pixels = BedrockSkinImages.abgrPixels(image);
++        for (int index = 0; index < pixels.length; index++) nativeImage.setPixelABGR(index % width, index / width, pixels[index]);
 +        Minecraft.getInstance().getTextureManager().register(id, new DynamicTexture(id::toString, nativeImage));
 +    }
 +
@@ -5252,6 +5262,7 @@ index 0000000000000000000000000000000000000000..3b9d641c367139b6751f4503c5f3042d
 +        private final boolean slim;
 +        private final Identifier bodyId;
 +        private final Identifier capeId;
++        private SkinData source;
 +        private AvatarRenderer<?> renderer;
 +        private Model.Simple previewModel;
 +        private long rendererEpoch;
@@ -5801,10 +5812,10 @@ index 0000000000000000000000000000000000000000..642bbc3b7456b34f23eab5588bf6a0d1
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSkinImages.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSkinImages.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a06cf65a95817f4cc78bab9b15ab9e37a627e223
+index 0000000000000000000000000000000000000000..0644cdf5065dd3c32d3613b19deb750b700adf69
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSkinImages.java
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,166 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -5813,9 +5824,12 @@ index 0000000000000000000000000000000000000000..a06cf65a95817f4cc78bab9b15ab9e37
 +package com.viaversion.viafabricplus.bedrock.render;
 +
 +import java.awt.image.BufferedImage;
++import java.lang.reflect.InvocationTargetException;
++import java.lang.reflect.RecordComponent;
 +import java.util.List;
 +import java.util.Map;
 +import java.util.Arrays;
++import java.util.Objects;
 +import org.cube.converter.model.element.Cube;
 +import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
 +import org.cube.converter.util.element.Direction;
@@ -5916,6 +5930,56 @@ index 0000000000000000000000000000000000000000..a06cf65a95817f4cc78bab9b15ab9e37
 +        final BufferedImage square = new BufferedImage(width, width, BufferedImage.TYPE_INT_ARGB);
 +        square.setRGB(0, 0, width, height, source.getRGB(0, 0, width, height, null, 0, width), 0, width);
 +        return square;
++    }
++
++    /** Converts pixels to NativeImage ABGR order with one bulk sRGB read, the same values as per-pixel getRGB. */
++    static int[] abgrPixels(final BufferedImage image) {
++        final int width = image.getWidth();
++        final int[] pixels = image.getRGB(0, 0, width, image.getHeight(), null, 0, width);
++        for (int index = 0; index < pixels.length; index++) {
++            final int argb = pixels[index];
++            pixels[index] = (argb & 0xFF00FF00) | ((argb & 0xFF) << 16) | ((argb >>> 16) & 0xFF);
++        }
++        return pixels;
++    }
++
++    /**
++     * Whether two skin transports carry the same appearance. Images compare by their sRGB pixels, since every
++     * received transport decodes new image objects; every other record component compares by value.
++     */
++    static boolean sameSkin(final Object first, final Object second) {
++        if (first == second) return true;
++        if (first == null || second == null || first.getClass() != second.getClass()) return false;
++        if (first instanceof BufferedImage image) return samePixels(image, (BufferedImage) second);
++        if (first instanceof List<?> list) {
++            final List<?> other = (List<?>) second;
++            if (list.size() != other.size()) return false;
++            for (int index = 0; index < list.size(); index++) if (!sameSkin(list.get(index), other.get(index))) return false;
++            return true;
++        }
++        if (first instanceof Record) {
++            for (final RecordComponent component : first.getClass().getRecordComponents()) {
++                try {
++                    if (!sameSkin(component.getAccessor().invoke(first), component.getAccessor().invoke(second))) return false;
++                } catch (final IllegalAccessException | InvocationTargetException e) {
++                    return false;
++                }
++            }
++            return true;
++        }
++        return Objects.equals(first, second);
++    }
++
++    private static boolean samePixels(final BufferedImage first, final BufferedImage second) {
++        if (first.getWidth() != second.getWidth() || first.getHeight() != second.getHeight()) return false;
++        final int width = first.getWidth();
++        final int[] firstRow = new int[width], secondRow = new int[width];
++        for (int y = 0; y < first.getHeight(); y++) {
++            first.getRGB(0, y, width, 1, firstRow, 0, width);
++            second.getRGB(0, y, width, 1, secondRow, 0, width);
++            if (!Arrays.equals(firstRow, secondRow)) return false;
++        }
++        return true;
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/CustomEntityRenderStore.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/CustomEntityRenderStore.java
@@ -10278,10 +10342,10 @@ index 0000000000000000000000000000000000000000..71f59366b39fef5eaced7f1f7a7636cb
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockSkinImagesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockSkinImagesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..354e25d305fed3e8581b78d42a9dee30b9b52938
+index 0000000000000000000000000000000000000000..9311b461d224a64136bd47b6279ebafbdeccf020
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockSkinImagesTest.java
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,120 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -10290,6 +10354,8 @@ index 0000000000000000000000000000000000000000..354e25d305fed3e8581b78d42a9dee30
 +package com.viaversion.viafabricplus.bedrock.render;
 +
 +import java.awt.image.BufferedImage;
++import java.util.List;
++import net.raphimc.viabedrock.protocol.model.SkinData;
 +import org.cube.converter.model.element.Cube;
 +import org.cube.converter.model.element.Parent;
 +import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
@@ -10362,6 +10428,42 @@ index 0000000000000000000000000000000000000000..354e25d305fed3e8581b78d42a9dee30
 +            final BufferedImage source = new BufferedImage(size[0], size[1], BufferedImage.TYPE_INT_ARGB);
 +            assertSame(source, BedrockSkinImages.javaHeadTexture(source));
 +        }
++    }
++
++    @Test
++    void bulkPixelsKeepStraightAlphaAndSwapRedAndBlueForEveryImageLayout() {
++        for (final int type : new int[]{BufferedImage.TYPE_INT_ARGB, BufferedImage.TYPE_4BYTE_ABGR}) {
++            final BufferedImage image = new BufferedImage(2, 2, type);
++            image.setRGB(0, 0, 0x80FF0000);
++            image.setRGB(1, 0, 0x0000FF00);
++            image.setRGB(0, 1, 0xFF123456);
++            image.setRGB(1, 1, 0x40000080);
++            assertArrayEquals(new int[]{0x800000FF, 0x0000FF00, 0xFF563412, 0x40800000}, BedrockSkinImages.abgrPixels(image));
++        }
++    }
++
++    @Test
++    void repeatedSkinTransportsMatchByPixelsAndEveryOtherSkinValue() {
++        final SkinData skin = skin(0xFF336699, 0x80FFFFFF, 2F, "{}");
++        assertTrue(BedrockSkinImages.sameSkin(skin, skin(0xFF336699, 0x80FFFFFF, 2F, "{}")),
++                "A republished transport decodes new images with the same pixels");
++        assertFalse(BedrockSkinImages.sameSkin(skin, skin(0xFF336699, 0x81FFFFFF, 2F, "{}")), "A cape alpha change is a new skin");
++        assertFalse(BedrockSkinImages.sameSkin(skin, skin(0xFF336698, 0x80FFFFFF, 2F, "{}")), "A body pixel change is a new skin");
++        assertFalse(BedrockSkinImages.sameSkin(skin, skin(0xFF336699, 0x80FFFFFF, 3F, "{}")), "An animation frame count change is a new skin");
++        assertFalse(BedrockSkinImages.sameSkin(skin, skin(0xFF336699, 0x80FFFFFF, 2F, "{\"format_version\":\"1.12.0\"}")),
++                "A geometry change is a new skin");
++    }
++
++    private static SkinData skin(final int body, final int cape, final float frames, final String geometry) {
++        return new SkinData("skin", "{\"geometry\":{\"default\":\"geometry.humanoid.custom\"}}", image(64, body),
++                List.of(new SkinData.AnimationData(image(32, body), 1, frames, 0)), image(16, cape), geometry, "1.21.0", "",
++                false, false, false, false, "cape", "skin-full", "wide", "#0", List.of(), List.of(), false, "", "");
++    }
++
++    private static BufferedImage image(final int size, final int argb) {
++        final BufferedImage image = new BufferedImage(size, size / 2, BufferedImage.TYPE_INT_ARGB);
++        for (int y = 0; y < image.getHeight(); y++) for (int x = 0; x < size; x++) image.setRGB(x, y, argb);
++        return image;
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/CustomEntityRenderStoreTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/CustomEntityRenderStoreTest.java
