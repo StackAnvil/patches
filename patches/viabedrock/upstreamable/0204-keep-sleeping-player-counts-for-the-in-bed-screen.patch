@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 01:02:39 +0100
+Subject: [PATCH] fix(world): keep sleeping player counts for the in-bed screen
+
+The Bedrock client does not post a message for the SleepingPlayers level
+event (9801). Its handler at 0x146ba10e0 only reads sleepingPlayerCount,
+overworldPlayerCount and ableToSleep into client state. The formatter
+0x144bd5b90 turns that state into text for one std::function binding
+registered by the in-bed screen controller 0x144b7a0c0 under the hash
+0x6a9abaae, which is FNV-1a of "#wake_up_label_panel", the in_bed_screen
+label in the vanilla UI (Minecraft.Windows.exe 1.26.60.5, SHA-256
+988f6a61403b4381aa41e6c66d64cce441b14e561a9b10f647c2758ef3f2672a).
+
+ViaBedrock sent every event as an overlay chat message. A paired death
+capture showed the result: the Java route printed "0/1 players sleeping"
+over the death screen while the native client showed nothing. Now the
+event shows only while the local player has the SLEEPING flag, where
+Java's overlay stands in for the in-bed label.
+
+The formatter's branch order also differs. Native picks
+playersSkippingNight when fewer than two players count, before it checks
+ableToSleep; then playersSleepingNotPossible; then skipping when every
+player sleeps; otherwise playersSleeping with the two counts.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index 6d4d6e740739ddfae18be87606e975b9a7f797c7..1689d156237b3c8bb141950ae6963aff8834dd2a 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -47,6 +47,7 @@ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
+ import net.raphimc.viabedrock.protocol.data.enums.Dimension;
+ import net.raphimc.viabedrock.protocol.data.enums.Direction;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.LevelEvent;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.NoteBlockInstrument;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ParticleType;
+@@ -679,20 +680,22 @@ public final class WorldEffectPackets {
+                     }
+                 }
+                 case SleepingPlayers -> {
+-                    wrapper.setPacketType(ClientboundPackets26_3.SYSTEM_CHAT);
+-                    final TextDefinitions textDefinitions = wrapper.user().get(ResourcePackStorage.class).getTexts();
+-                    if (data.getInt("ableToSleep") != 0) {
+-                        final int playerCount = data.getInt("overworldPlayerCount");
+-                        final int sleepingPlayerCount = data.getInt("sleepingPlayerCount");
+-                        if (sleepingPlayerCount < playerCount) {
+-                            wrapper.write(Types.TAG, TextUtil.stringToNbt(textDefinitions.translate("multiplayer.playersSleeping", sleepingPlayerCount, playerCount))); // message
+-                        } else {
+-                            wrapper.write(Types.TAG, TextUtil.stringToNbt(textDefinitions.get("multiplayer.playersSkippingNight"))); // message
+-                        }
++                    // The native client only stores these counts for the in-bed screen's #wake_up_label_panel label
++                    // and posts no message, so a death or a player joining shows nothing outside a bed.
++                    final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
++                    if (clientPlayer == null || !clientPlayer.entityFlags().contains(ActorFlags.SLEEPING)) {
++                        wrapper.cancel();
+                     } else {
+-                        wrapper.write(Types.TAG, TextUtil.stringToNbt(textDefinitions.get("multiplayer.playersSleepingNotPossible"))); // message
++                        wrapper.setPacketType(ClientboundPackets26_3.SYSTEM_CHAT);
++                        final TextDefinitions textDefinitions = wrapper.user().get(ResourcePackStorage.class).getTexts();
++                        final int sleepingPlayerCount = data.getInt("sleepingPlayerCount");
++                        final int playerCount = data.getInt("overworldPlayerCount");
++                        final String key = sleepingPlayersKey(sleepingPlayerCount, playerCount, data.getInt("ableToSleep") != 0);
++                        final String message = key.equals("multiplayer.playersSleeping")
++                                ? textDefinitions.translate(key, sleepingPlayerCount, playerCount) : textDefinitions.get(key);
++                        wrapper.write(Types.TAG, TextUtil.stringToNbt(message)); // message
++                        wrapper.write(Types.BOOLEAN, true); // overlay
+                     }
+-                    wrapper.write(Types.BOOLEAN, true); // overlay
+                 }
+                 case ParticleCreakingHeartTrail -> {
+                     wrapper.cancel();
+@@ -958,6 +961,17 @@ public final class WorldEffectPackets {
+         PacketFactory.sendJavaLevelParticles(user, position, new BedrockMappingData.JavaParticle(particle, 0.25F, 0.25F, 0.25F, 0F, count));
+     }
+ 
++    /** The in-bed label's text key, in the native order: a lone player or a full bed count skips the night first. */
++    static String sleepingPlayersKey(final int sleepingPlayerCount, final int playerCount, final boolean ableToSleep) {
++        if (playerCount < 2) {
++            return "multiplayer.playersSkippingNight";
++        }
++        if (!ableToSleep) {
++            return "multiplayer.playersSleepingNotPossible";
++        }
++        return sleepingPlayerCount >= playerCount ? "multiplayer.playersSkippingNight" : "multiplayer.playersSleeping";
++    }
++
+     record PointCloudParticle(Position3f position, Position3f direction) {
+     }
+ 
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SleepingPlayersTextTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SleepingPlayersTextTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..abf30e065c49185af0b6f9e2cc8c9f9330d038c7
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SleepingPlayersTextTest.java
+@@ -0,0 +1,27 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class SleepingPlayersTextTest {
++
++    @Test
++    void aLonePlayerSkipsTheNightEvenWhenSleepingIsNotPossible() {
++        assertEquals("multiplayer.playersSkippingNight", WorldEffectPackets.sleepingPlayersKey(0, 1, false));
++        assertEquals("multiplayer.playersSkippingNight", WorldEffectPackets.sleepingPlayersKey(1, 1, true));
++    }
++
++    @Test
++    void sharedWorldsReportBlockedSleepThenProgressThenSkipping() {
++        assertEquals("multiplayer.playersSleepingNotPossible", WorldEffectPackets.sleepingPlayersKey(1, 3, false));
++        assertEquals("multiplayer.playersSleeping", WorldEffectPackets.sleepingPlayersKey(1, 3, true));
++        assertEquals("multiplayer.playersSkippingNight", WorldEffectPackets.sleepingPlayersKey(3, 3, true));
++    }
++
++}
