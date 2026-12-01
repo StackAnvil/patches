@@ -252,8 +252,10 @@ white until a damage tint is implemented.
 
 Horse armor and saddles now render natively for non-leather armor. The
 controller reads the armor index from the body slot, and the saddle is
-painted into the horse's base texture. Leather armor stays on Java until
-the third-layer tint reaches the shader.
+painted into the horse's base texture. Leather armor is native too: the
+horse material (entity_multitexture_alpha_test_color_mask) defines
+COLOR_SECOND_TEXTURE, so the layer bake tints the third texture by the
+controller color with the native lerp(layer, layer * color, alpha).
 
 Hide an actor while its client entity definition still resolves. The
 definitions load asynchronously on first sight, and the renderer used to
@@ -264,6 +266,10 @@ that resolves to nothing still keeps Java rendering.
 Resolution now starts when the server adds the actor rather than when it
 is first drawn, so a short-lived projectile is not hidden for its whole
 life.
+
+Filter world actor bones through the shared case-insensitive surface
+visibility. Native horses drew their donkey bags and unsaddled tack because
+"Bag*" and "Saddle" never matched the lower-case bones "bagl" and "saddle".
 
 diff --git a/build.gradle.kts b/build.gradle.kts
 index aaa4948537864b108b8de71216865f4286f1946b..c04535a068d1ae8ee9db4720a802ece151658982 100644
@@ -498,7 +504,7 @@ index eed070b96fac29f5fc814332fede2d59d3de6c62..0d25eccf33950feae1a86cea3ea5ef36
              return this.animation(BedrockClassicOptions.EMPTY);
          }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPlayerControllers.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPlayerControllers.java
-index 962abaf8f98f41e59327bf1535af671241ba9a1f..06742bf3d1e251e88333e2eee3ef0e8b0256eb97 100644
+index dfa7cf4461508d1e73ec773dcbf2be8eb4d8dbeb..acf5202badcbcfc4515b4b194918df8beb298d43 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPlayerControllers.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPlayerControllers.java
 @@ -6,6 +6,7 @@
@@ -566,10 +572,10 @@ index 962abaf8f98f41e59327bf1535af671241ba9a1f..06742bf3d1e251e88333e2eee3ef0e8b
              materials = Collections.unmodifiableMap(new LinkedHashMap<>(materials));
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldActorAppearance.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldActorAppearance.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..80403fa808df668315e294bbc81fd489fb3e9aa8
+index 0000000000000000000000000000000000000000..9f539cee7e4aa1d100835d8ceffdd906c63afd6d
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldActorAppearance.java
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,242 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -698,9 +704,14 @@ index 0000000000000000000000000000000000000000..80403fa808df668315e294bbc81fd489
 +                        textureKeys.add(textureKey);
 +                    }
 +                    if (bakeLayers) {
-+                        final BufferedImage baked = composeLayers(textures);
++                        // COLOR_SECOND_TEXTURE tints the third layer by the controller color, such as dyed leather
++                        // horse armor; the baked image carries that tint, so it keys on it.
++                        final BedrockActorTint layerTint = material.secondTexture() ? tint : null;
++                        final BufferedImage baked = composeLayers(textures, layerTint);
 +                        if (baked == null) return this.unsupported("shader pack layer size mismatch");
-+                        final String bakedKey = "baked:" + String.join("|", textureKeys);
++                        final String bakedKey = "baked:" + String.join("|", textureKeys) + (layerTint == null ? ""
++                                : "#" + Math.round(layerTint.red() * 255F) + "_" + Math.round(layerTint.green() * 255F)
++                                + "_" + Math.round(layerTint.blue() * 255F));
 +                        textures.clear();
 +                        textures.add(baked);
 +                        textureKeys.clear();
@@ -733,16 +744,26 @@ index 0000000000000000000000000000000000000000..80403fa808df668315e294bbc81fd489
 +     * applies here. Returns null when the layers do not share the base dimensions.
 +     */
 +    static BufferedImage composeLayers(final List<BufferedImage> textures) {
++        return composeLayers(textures, null);
++    }
++
++    /**
++     * Composes the layers of a multitexture draw. With a {@code secondTextureTint}, the third texture follows the
++     * native COLOR_SECOND_TEXTURE path: where it has alpha, it replaces the color with lerp(layer, layer * tint, alpha).
++     */
++    static BufferedImage composeLayers(final List<BufferedImage> textures, final BedrockActorTint secondTextureTint) {
 +        if (textures.isEmpty()) return null;
 +        final BufferedImage base = textures.getFirst();
 +        final int width = base.getWidth();
 +        final int height = base.getHeight();
 +        final List<BufferedImage> layers = new ArrayList<>();
++        BufferedImage tinted = null;
 +        for (int i = 1; i < textures.size(); i++) {
 +            final BufferedImage layer = textures.get(i);
 +            // Placeholder layers such as decor_none are fully transparent at a smaller size.
 +            if ((layer.getWidth() != width || layer.getHeight() != height) && transparent(layer)) continue;
 +            layers.add(layer);
++            if (i == 2 && secondTextureTint != null) tinted = layer;
 +        }
 +        final BufferedImage result = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
 +        for (int y = 0; y < height; y++) for (int x = 0; x < width; x++) {
@@ -757,6 +778,15 @@ index 0000000000000000000000000000000000000000..80403fa808df668315e294bbc81fd489
 +                final float layerGreen = ((layerArgb >>> 8) & 0xFF) / 255F;
 +                final float layerBlue = (layerArgb & 0xFF) / 255F;
 +                final float layerAlpha = ((layerArgb >>> 24) & 0xFF) / 255F;
++                if (layer == tinted) {
++                    if (layerAlpha > 0F) {
++                        red = layerRed * (1F + (secondTextureTint.red() - 1F) * layerAlpha);
++                        green = layerGreen * (1F + (secondTextureTint.green() - 1F) * layerAlpha);
++                        blue = layerBlue * (1F + (secondTextureTint.blue() - 1F) * layerAlpha);
++                        alpha += (layerAlpha - alpha) * layerAlpha;
++                    }
++                    continue;
++                }
 +                red += (layerRed - red) * layerAlpha;
 +                green += (layerGreen - green) * layerAlpha;
 +                blue += (layerBlue - blue) * layerAlpha;
@@ -1159,10 +1189,10 @@ index 0000000000000000000000000000000000000000..f496d0a2df372954ba9bf3b7325a1333
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorRenderer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8f082fee3bc80ae459b9cd377fc3904ffdcb569b
+index 0000000000000000000000000000000000000000..507cfa56acbf045ccf691fdf56c14abae8ac18fb
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorRenderer.java
-@@ -0,0 +1,658 @@
+@@ -0,0 +1,654 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1618,11 +1648,7 @@ index 0000000000000000000000000000000000000000..8f082fee3bc80ae459b9cd377fc3904f
 +        final List<Draw> draws = new ArrayList<>();
 +        for (final var draw : actor.frame.draws()) {
 +            final var surface = draw.surface();
-+            final Set<String> bones = draw.bones().stream().filter(name -> {
-+                boolean visible = true;
-+                for (final var rule : surface.visibility()) if (rule.matches(name)) visible = rule.visible();
-+                return visible;
-+            }).collect(java.util.stream.Collectors.toSet());
++            final Set<String> bones = draw.bones().stream().filter(surface::visible).collect(java.util.stream.Collectors.toSet());
 +            final var model = this.models.computeIfAbsent(new ModelKey(actor.packs, surface.geometry(), bones),
 +                    _ -> BedrockGeometry.entityModel(draw.geometry(), bones));
 +            final var uv = surface.uv();
@@ -2038,10 +2064,10 @@ index 9f2dcd6bdbafabe662a1baa6f9dc04473a517adf..1517c7de8aabbbb87df19e7ddf27e4a3
          private int lookups;
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldActorAppearanceTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldActorAppearanceTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7352c35ae651da48d5f484fd3a505cde101ce2ff
+index 0000000000000000000000000000000000000000..95eaef9f0889608d6dfa9854bc0853e43cf5a663
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldActorAppearanceTest.java
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,467 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2051,6 +2077,7 @@ index 0000000000000000000000000000000000000000..7352c35ae651da48d5f484fd3a505cde
 +
 +import java.nio.charset.StandardCharsets;
 +import java.awt.image.BufferedImage;
++import com.viaversion.viafabricplus.bedrock.render.BedrockActorTint;
 +import java.util.HashMap;
 +import java.util.HashSet;
 +import java.util.List;
@@ -2123,6 +2150,33 @@ index 0000000000000000000000000000000000000000..7352c35ae651da48d5f484fd3a505cde
 +            actor.colors(new NativeActorMessage.Colors(14, 0));
 +            assertNotNull(actor.sample(1, input, false));
 +        }
++    }
++
++    @Test
++    void bundledHorseHidesItsBagsAndUnsaddledTackDespiteLowerCaseBoneNames() throws Exception {
++        Assumptions.assumeTrue(BedrockWorldActorAppearance.class.getResource("/assets/viafabricplus-bedrock/builtin/manifest.json") != null);
++        final var resources = BedrockEntityResources.merge(BedrockBuiltinAssets.load().library(), List.of(), "minecraft:horse");
++        final var actor = new BedrockWorldActorAppearance(resources, "minecraft:horse").playback();
++        final var state = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 1,
++                "minecraft:horse", "", 1F, Set.of(), 0, 0, null, Map.of(), 1L, 0L, Map.of());
++        final Map<String, Object> queries = new HashMap<>(BedrockActorQueries.nativeState(state));
++        for (final String query : List.of("life_time", "body_y_rotation", "vertical_speed", "target_x_rotation", "target_y_rotation",
++                "head_x_rotation", "head_y_rotation", "modified_distance_moved", "modified_move_speed", "ground_speed", "delta_time"))
++            queries.put(query, 0F);
++        queries.put("is_alive", true);
++        queries.put("is_on_ground", true);
++        for (final String query : List.of("is_in_water", "is_in_lava", "is_in_ui", "is_first_person", "is_saddled", "has_rider",
++                "is_grazing", "is_baby")) queries.put(query, false);
++        queries.put("armor_texture_slot", (BedrockActorAnimation.Query) _ -> 2F);
++        queries.put("armor_color_slot", (BedrockActorAnimation.Query) _ -> 1F);
++        queries.put("position_delta", (BedrockActorAnimation.Query) _ -> 0F);
++        final var frame = actor.sample(0, new BedrockActorAnimation.Frame(queries, Map.of()), false);
++        assertNotNull(frame, () -> "missing " + actor.missingQueries() + ", unsupported " + actor.unsupported());
++        final var draw = frame.draws().getFirst();
++        // ViaBedrock loads the geometry bones in lower case; the vanilla controller names them "Bag*" and "Saddle".
++        assertTrue(draw.bones().contains("bagl"));
++        for (final String hidden : List.of("bagl", "bagr", "saddle", "bridle", "muleearl")) assertFalse(draw.surface().visible(hidden), hidden);
++        for (final String shown : List.of("body", "head", "legfl")) assertTrue(draw.surface().visible(shown), shown);
 +    }
 +
 +    @Test
@@ -2452,6 +2506,26 @@ index 0000000000000000000000000000000000000000..7352c35ae651da48d5f484fd3a505cde
 +        opaque.setRGB(0, 0, 0x800000FF);
 +        opaque.setRGB(1, 0, 0x800000FF);
 +        assertNotNull(BedrockWorldActorAppearance.composeLayers(List.of(base, opaque)));
++    }
++
++    @Test
++    void leatherHorseArmorBakeTintsOnlyTheThirdLayerLikeColorSecondTexture() {
++        // Undyed leather (#A06540) over a white horse: the armor pixel takes the tinted armor color, an armor-free
++        // pixel keeps the base, and a half-transparent armor pixel lerps between untinted and tinted armor.
++        final var base = new BufferedImage(3, 1, BufferedImage.TYPE_INT_ARGB);
++        final var markings = new BufferedImage(3, 1, BufferedImage.TYPE_INT_ARGB);
++        final var armor = new BufferedImage(3, 1, BufferedImage.TYPE_INT_ARGB);
++        for (int x = 0; x < 3; x++) base.setRGB(x, 0, 0xFFFFFFFF);
++        armor.setRGB(0, 0, 0xFFFFFFFF);
++        armor.setRGB(2, 0, 0x80FFFFFF);
++        final var leather = new BedrockActorTint(0xA0 / 255F, 0x65 / 255F, 0x40 / 255F, 1F);
++        final var baked = BedrockWorldActorAppearance.composeLayers(List.of(base, markings, armor), leather);
++        assertNotNull(baked);
++        assertEquals(0xFFA06540, baked.getRGB(0, 0));
++        assertEquals(0xFFFFFFFF, baked.getRGB(1, 0));
++        final int half = baked.getRGB(2, 0);
++        assertEquals((0xFF + 0xA0) / 2F, (half >>> 16) & 0xFF, 1.5F);
++        assertEquals((0xFF + 0x40) / 2F, half & 0xFF, 1.5F);
 +    }
 +
 +    private static BufferedImage solid(final int argb) {
