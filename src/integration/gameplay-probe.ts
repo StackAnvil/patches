@@ -70,6 +70,7 @@ const gameplayCaseIds = [
   "native-leash-knot",
   "native-boats",
   "native-thrown-trident",
+  "native-dragon-fireball",
   "crafting-manual-sticks",
   "crafting-book-sticks",
   "crafting-bulk-sticks",
@@ -1290,7 +1291,36 @@ async function driveGameplay(
         "--output-dir",
         join(root, ".stackanvil", "integration"),
       ]);
-      await Bun.sleep(5000);
+      // Use the hotbar items, so the server creates the player-only actors: a fishing hook, lingering potion,
+      // thrown trident and ender pearl. The pearl goes last because its teleport moves the camera.
+      await Bun.sleep(1000);
+      for (const [slot, hold, delay] of [
+        ["1", 400, 1000],
+        ["2", 400, 1000],
+        ["3", 1500, 1500],
+        ["4", 400, 2500],
+      ] as const) {
+        await uiKey(ui, slot);
+        await Bun.sleep(300);
+        await uiMouse(ui, "right", hold);
+        await Bun.sleep(delay);
+      }
+      return;
+    }
+    case "native-dragon-fireball": {
+      // The dragon circles and strafes; capture while the camera follows a fireball.
+      for (let shot = 0; shot < 24; shot++) {
+        await Bun.sleep(3000);
+        await ui([
+          "ui",
+          "screenshot",
+          `native-dragon-fireball-${Date.now()}`,
+          "--client",
+          "java",
+          "--output-dir",
+          join(root, ".stackanvil", "integration"),
+        ]);
+      }
       return;
     }
     case "native-leash-knot": {

@@ -261,17 +261,22 @@ const SWEEP_NON_LIVING = [
 // so the ranged mobs in SWEEP_ACTORS attack and produce them, and it angers the llama directly.
 const SWEEP_TRIGGERED = [
   "breeze_wind_charge_projectile", "evocation_fang", "fireball", "llama_spit", "shulker_bullet",
-  "small_fireball", "thrown_trident"
+  "small_fireball"
 ];
 
-// Actors the probe cannot create because only a specific player or boss action produces them.
+// Actors that only a player's item use creates. The probe driver uses these hotbar items during the sweep.
+const SWEEP_PLAYER_ACTIONS = {
+  fishing_hook: "minecraft:fishing_rod",
+  lingering_potion: "minecraft:lingering_potion",
+  thrown_trident: "minecraft:trident",
+  ender_pearl: "minecraft:ender_pearl",
+};
+
+// Actors the sweep cannot create; other cases capture them.
 const SWEEP_EXCLUDED = {
-  dragon_fireball: "a dragon fireball needs an ender dragon fight",
+  dragon_fireball: "only an ender dragon strafing a player creates it; native-dragon-fireball captures it",
   item: "Bedrock item entities have no client entity definition and use the Java item renderer",
-  ender_pearl: "a thrown ender pearl needs a player use action",
-  fishing_hook: "a fishing hook needs a player casting action",
   leash_knot: "a leash knot needs a player lead action; native-leash-knot captures it",
-  lingering_potion: "a lingering potion needs dragon breath",
 };
 
 define("native-actor-sweep", "entities", async (player) => {
@@ -298,6 +303,8 @@ define("native-actor-sweep", "entities", async (player) => {
   // Survival makes hostile mobs attack the player. Resistance blocks the damage, and the interval below cancels
   // knockback so the camera stays on the arena while the ranged attacks create their projectiles.
   player.setGameMode(GameMode.Survival);
+  const hotbar = inventory(player);
+  Object.values(SWEEP_PLAYER_ACTIONS).forEach((item, slot) => hotbar.setItem(slot, new ItemStack(item, 1)));
   const hold = system.runInterval(() => {
     if (player.isValid) player.teleport(position(), { dimension: arena.dimension, facingLocation: position(0.5, 0, 2.5) });
   }, 1);
@@ -377,8 +384,8 @@ define("native-actor-sweep", "entities", async (player) => {
   // projectiles reach the client without being killed in the melee.
   system.runTimeout(() => {
     for (const entity of player.dimension.getEntities({ tags: [ENTITY_TAG] })) entity.remove();
-    const attacker = (id, at, item, spawnEvent) => {
-      const entity = player.dimension.spawnEntity(`minecraft:${id}`, at, spawnEvent ? { spawnEvent } : undefined);
+    const attacker = (id, at, item) => {
+      const entity = player.dimension.spawnEntity(`minecraft:${id}`, at);
       entity.addTag(ENTITY_TAG);
       // Keep each ranged attacker alive long enough to fire beside the others.
       entity.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
@@ -389,8 +396,6 @@ define("native-actor-sweep", "entities", async (player) => {
     attacker("minecraft:shulker", position(2, 1, 4));
     attacker("minecraft:evocation_illager", position(-4, 1, 6));
     attacker("minecraft:ghast", position(0, 3, 10));
-    // A ranged drowned throws tridents.
-    attacker("minecraft:drowned", position(-2, 1, 8), undefined, "minecraft:as_ranged_adult");
     const llama = attacker("minecraft:llama", position(4, 1, 8));
     const anger = system.runInterval(() => {
       if (!llama.isValid) return;
@@ -404,7 +409,7 @@ define("native-actor-sweep", "entities", async (player) => {
     system.runTimeout(() => system.clearRun(anger), 200);
   }, 120);
   await nextTick();
-  return { spawned, failed, triggered: SWEEP_TRIGGERED, excluded: SWEEP_EXCLUDED };
+  return { spawned, failed, triggered: SWEEP_TRIGGERED, playerActions: Object.keys(SWEEP_PLAYER_ACTIONS), excluded: SWEEP_EXCLUDED };
 }, (_player, fixture) => ({ passed: fixture.spawned === SWEEP_ACTORS.length + SWEEP_NON_LIVING.length,
   observed: fixture,
   expected: "Every summonable living and non-living actor spawns, the ranged mobs and angry llama create the triggered projectiles, and the player-only actions stay listed as exclusions." }));
@@ -667,6 +672,51 @@ define("native-thrown-trident", "entities", async (player) => {
     .map((value) => Math.round(value * 10) / 10));
   return { passed: tridents.length > 0, observed: { tridents: tridents.length, at },
     expected: "A ranged drowned throws at least one trident." };
+});
+
+let dragonFireballs = 0;
+
+define("native-dragon-fireball", "entities", async (player) => {
+  await prepareArena(player);
+  // Only a flying dragon strafing a player fires dragon fireballs. It circles the End origin, and without end
+  // crystals it strafes often, so stand a survival player on a platform beside the origin.
+  const end = world.getDimension("the_end");
+  const stand = { x: 0.5, y: 70, z: 30.5 };
+  player.addEffect("resistance", 1600, { amplifier: 255, showParticles: false });
+  player.addEffect("fire_resistance", 1600, { amplifier: 255, showParticles: false });
+  player.addEffect("regeneration", 1600, { amplifier: 255, showParticles: false });
+  player.addEffect("night_vision", 1600, { showParticles: false });
+  player.setGameMode(GameMode.Survival);
+  player.teleport(stand, { dimension: end });
+  dragonFireballs = 0;
+  // Build the platform and spawn the dragon once the player's arrival has loaded the chunks; shader clients load
+  // them more slowly.
+  for (let wait = 0; wait < 30; wait++) {
+    await new Promise((resolve) => system.runTimeout(resolve, 10));
+    if (end.getBlock({ x: 0, y: 69, z: 30 }) && end.getBlock({ x: 0, y: 90, z: 0 })) break;
+  }
+  for (let x = -6; x <= 6; x++) {
+    for (let z = 24; z <= 36; z++) end.getBlock({ x, y: 69, z })?.setType("minecraft:obsidian");
+  }
+  const dragon = end.spawnEntity("minecraft:ender_dragon", { x: 0.5, y: 90, z: 0.5 }, { spawnEvent: "minecraft:start_fly" });
+  dragon.addTag(ENTITY_TAG);
+  const watch = system.runInterval(() => {
+    if (!player.isValid) return;
+    const fireballs = end.getEntities({ type: "minecraft:dragon_fireball" });
+    dragonFireballs = Math.max(dragonFireballs, fireballs.length);
+    // Keep the camera on the first fireball, or on the dragon until one exists.
+    const target = fireballs[0] ?? (dragon.isValid ? dragon : undefined);
+    player.teleport(stand, { dimension: end, facingLocation: target ? target.location : { x: 0.5, y: 80, z: 0.5 } });
+  }, 1);
+  system.runTimeout(() => system.clearRun(watch), 1500);
+  await nextTick();
+  return { dragon: dragon.id };
+}, (player) => {
+  const end = world.getDimension("the_end");
+  for (const dragon of end.getEntities({ type: "minecraft:ender_dragon" })) dragon.remove();
+  player.teleport(position(), { dimension: arena.dimension });
+  return { passed: dragonFireballs > 0, observed: { dragonFireballs },
+    expected: "An ender dragon in the End fires at least one dragon fireball." };
 });
 
 define("native-sleeping-villager", "entities", async (player) => {
