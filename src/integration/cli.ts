@@ -727,7 +727,9 @@ const bedrockJoinEffect = Effect.fn("Integration.bedrockJoin")(function* (
     port: number;
     log: string;
     version: string;
+    child: ChildProcess;
   },
+  gameplayCases: readonly GameplayCaseId[] = [],
 ) {
   // The native client cannot join another release line, and Bedrock reports that only as a
   // generic error after the join times out.
@@ -792,6 +794,25 @@ const bedrockJoinEffect = Effect.fn("Integration.bedrockJoin")(function* (
       });
       yield* labIO("bedrockJoin", () => ui(["screenshot", "native-joined"]));
       print(`PASS bedrock-bedrock: ${player} joined and remained connected for 20s.`);
+      if (gameplayCases.length > 0) {
+        // Native reference captures: the same server-side cases, with the driver's Java client input and screenshots
+        // sent to the native Bedrock client instead.
+        yield* labIO("bedrockJoin", () =>
+          runGameplayCases(gameplayCases, {
+            server: target.child,
+            serverLog: target.log,
+            clientAlive: () => alive(pid),
+            ui: (args) =>
+              capture(
+                args.map((value, index) =>
+                  args[index - 1] === "--client" && value === "java" ? "bedrock" : value,
+                ),
+              ),
+            artifactDir: dir,
+            nativeClient: true,
+          }),
+        );
+      }
     }).pipe(
       Effect.catch((error) =>
         labError("bedrockJoin", new Error(`${String(error)} Private native logs: ${dir}.`)),
@@ -966,10 +987,15 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
   }
   if ((entityProbe || resourceProbe) && !routes.includes("java-bedrock"))
     return yield* labError("main", new Error("Bedrock probes require the java-bedrock route."));
-  if (gameplayCases.length > 0 && !routes.includes("java-bedrock") && !geyserRoute)
+  if (
+    gameplayCases.length > 0 &&
+    !routes.includes("java-bedrock") &&
+    !routes.includes("bedrock-bedrock") &&
+    !geyserRoute
+  )
     return yield* labError(
       "main",
-      new Error("Gameplay cases require java-bedrock or java-geyser."),
+      new Error("Gameplay cases require java-bedrock, bedrock-bedrock or java-geyser."),
     );
   if (
     (entityProbe || gameplayCases.length > 0 || resourceProbe) &&
@@ -1003,7 +1029,7 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
     ? yield* viaProxyEffect(dir, geyser.bedrockPort, geyserBedrockVersion, "viaproxy-geyser")
     : undefined;
   const nativeBedrock = routes.includes("bedrock-bedrock")
-    ? yield* bedrockServerEffect(dir, bdsSource, "bedrock-native-server")
+    ? yield* bedrockServerEffect(dir, bdsSource, "bedrock-native-server", gameplayCases.length > 0)
     : undefined;
   const proxyBedrock = routes.includes("java-bedrock")
     ? yield* bedrockServerEffect(
@@ -1181,7 +1207,7 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
           proxyLog: modpackProxy.log,
         });
     } else if (route === "bedrock-bedrock" && nativeBedrock) {
-      yield* bedrockJoinEffect(dir, nativeBedrock);
+      yield* bedrockJoinEffect(dir, nativeBedrock, gameplayCases);
     }
   }
   if (probeFailures.length > 0) return yield* labError("main", new Error(probeFailures.join("\n")));

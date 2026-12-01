@@ -1679,6 +1679,8 @@ export async function runGameplayCases(
     ui: Ui;
     artifactDir: string;
     negativeControls?: boolean;
+    /** The native Bedrock client draws the cases; skip the Java respawn and HUD checks. */
+    nativeClient?: boolean;
     connectionError?: () => Promise<string | undefined>;
     inspectClient?:
       | ((id: GameplayCaseId, log: () => Promise<string>, event: GameplayEvent) => Promise<void>)
@@ -1726,10 +1728,11 @@ export async function runGameplayCases(
     try {
       const connectionError = await options.connectionError?.();
       if (connectionError) throw new Error(connectionError);
-      await respawnJavaClient(options.ui);
+      if (!options.nativeClient) await respawnJavaClient(options.ui);
       options.server.stdin?.write(`scriptevent vbprobe:prepare ${id} ${run}\n`);
       await waitForGameplayEvent(id, run, "prepare", log, alive);
-      await waitForJavaWorldHud(options.ui, alive);
+      if (options.nativeClient) await Bun.sleep(2000);
+      else await waitForJavaWorldHud(options.ui, alive);
       // Cancellation cases leave another cell selected. Set the input precondition
       // explicitly after the world is visible, rather than treating that as loading.
       await uiKey(options.ui, "1");
