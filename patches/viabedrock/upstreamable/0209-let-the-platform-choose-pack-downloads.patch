@@ -1,0 +1,401 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 21:03:59 +0100
+Subject: [PATCH] feat(resource-packs): let the platform choose pack downloads
+
+The Bedrock client asks before it downloads a server's resource packs.
+ViaBedrock downloaded every offered pack without asking, so a client
+could not decline large optional packs before the transfer started.
+
+RESOURCE_PACKS_INFO now builds an offer from the packs that are neither
+built in nor cached and passes it to ResourcePackDownloadProvider. The
+provider answers with download everything, download required, download
+nothing, or leave. The default downloads everything, so ViaProxy and
+other platforms keep their current behavior. Declined packs are dropped
+from the load tracker before loading starts. When STACK selects them,
+only a cached copy loads, as it already does for unrequested packs.
+
+Required follows the native dialog. The server's required flag makes
+every pack required, so only download everything or leave can join.
+Otherwise a pack is required when it has scripts or belongs to an
+add-on. The native 1.26.60.5 dialog (0x1428d2cd0) sums required sizes
+from two adjacent pack flags. The packet reads has scripts and is addon
+pack as adjacent booleans, and the dialog text calls them "required
+Resource Packs from Add-Ons". A choice that would join without required
+packs still downloads them.
+
+Leave closes the connection without a response. The platform that asked
+the player shows its own disconnect.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index 6fd351cee610542192362e4bf772437bc071f62a..0bd88ebc29e3030e9d3eceb5f62d4956e355172f 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -48,6 +48,7 @@ import net.raphimc.viabedrock.protocol.provider.ResourcePackProvider;
+ import net.raphimc.viabedrock.protocol.provider.BuiltinResourcePackProvider;
+ import net.raphimc.viabedrock.protocol.provider.SkinProvider;
+ import net.raphimc.viabedrock.protocol.provider.EmoteProvider;
++import net.raphimc.viabedrock.protocol.provider.ResourcePackDownloadProvider;
+ import net.raphimc.viabedrock.protocol.rewriter.InventoryTransactionRewriter;
+ import net.raphimc.viabedrock.protocol.storage.*;
+ import net.raphimc.viabedrock.protocol.task.*;
+@@ -153,6 +154,7 @@ public class BedrockProtocol
+         providers.register(BuiltinResourcePackProvider.class, new BuiltinResourcePackProvider());
+         providers.register(SkinProvider.class, new SkinProvider());
+         providers.register(EmoteProvider.class, new EmoteProvider());
++        providers.register(ResourcePackDownloadProvider.class, new ResourcePackDownloadProvider());
+ 
+         if (!ViaBedrock.getConfig().getBlobCacheMode().equals(ViaBedrockConfig.BlobCacheMode.DISABLED) && !providers.get(BlobCacheProvider.class).hasBlob(0L)) {
+             providers.get(BlobCacheProvider.class).addBlob(0L, new byte[0]);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
+index 11db97a747e8598378c2ace456de175413132ccc..e266c3737ed56774ed8bd943731b5aadd48743dc 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
+@@ -42,6 +42,7 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PackType;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ResourcePackResponse;
+ import net.raphimc.viabedrock.protocol.data.enums.java.generated.ResourcePackAction;
+ import net.raphimc.viabedrock.protocol.model.Experiment;
++import net.raphimc.viabedrock.protocol.provider.ResourcePackDownloadProvider;
+ import net.raphimc.viabedrock.protocol.provider.ResourcePackProvider;
+ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.JavaResourcePackRequest;
+@@ -77,22 +78,23 @@ public final class ResourcePackPackets {
+                 ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received RESOURCE_PACKS_INFO after resource pack negotiation was already started/finished");
+                 return;
+             }
+-            wrapper.read(Types.BOOLEAN); // resource pack required
++            final boolean serverRequired = wrapper.read(Types.BOOLEAN); // resource pack required
+             wrapper.read(Types.BOOLEAN); // has addon packs
+             wrapper.read(Types.BOOLEAN); // has scripts
+             wrapper.read(Types.BOOLEAN); // force disable vibrant visuals
+             wrapper.read(BedrockTypes.UUID); // world template uuid
+             wrapper.read(BedrockTypes.STRING); // world template version
+             final ResourcePackLoadStateTracker.Info[] infos = new ResourcePackLoadStateTracker.Info[wrapper.read(BedrockTypes.UNSIGNED_VAR_INT)]; // resource packs size
++            final ResourcePackDownloadProvider.Pack[] offered = new ResourcePackDownloadProvider.Pack[infos.length];
+             for (int i = 0; i < infos.length; i++) {
+                 final UUID id = wrapper.read(BedrockTypes.UUID); // pack id
+                 final String version = wrapper.read(BedrockTypes.STRING); // pack version
+-                wrapper.read(BedrockTypes.UNSIGNED_LONG_LE); // pack size
++                final long size = wrapper.read(BedrockTypes.UNSIGNED_LONG_LE); // pack size
+                 final byte[] contentKey = wrapper.read(BedrockTypes.BYTE_ARRAY); // content key
+                 wrapper.read(BedrockTypes.STRING); // selected subpack name (stack selection is authoritative)
+                 final String contentId = wrapper.read(BedrockTypes.STRING); // content identity
+-                wrapper.read(Types.BOOLEAN); // has scripts
+-                wrapper.read(Types.BOOLEAN); // is addon pack
++                final boolean hasScripts = wrapper.read(Types.BOOLEAN); // has scripts
++                final boolean addon = wrapper.read(Types.BOOLEAN); // is addon pack
+                 wrapper.read(Types.BOOLEAN); // is ray tracing capable
+                 URL cdnUrl = null;
+                 try {
+@@ -103,30 +105,32 @@ public final class ResourcePackPackets {
+                 } catch (final MalformedURLException ignored) {
+                 }
+                 infos[i] = new ResourcePackLoadStateTracker.Info(new ResourcePack.Key(id, version), contentKey, contentId, cdnUrl);
++                offered[i] = new ResourcePackDownloadProvider.Pack(infos[i].key(), size, hasScripts || addon);
+             }
+             final UserConnection user = wrapper.user();
+             final ResourcePackLoadStateTracker loadStateTracker = new ResourcePackLoadStateTracker(user, infos);
+             user.put(loadStateTracker);
+ 
+             if (shouldTranslate(user)) {
+-                loadStateTracker.loadRequestedResourcePacks().thenRun(() -> {
+-                    user.getChannel().eventLoop().execute(() -> {
+-                        if (!user.getChannel().isActive() || user.get(ResourcePackLoadStateTracker.class) != loadStateTracker || loadStateTracker.hasReceivedStack()) {
+-                            return;
+-                        }
+-                        final PacketWrapper response = PacketWrapper.create(ServerboundBedrockPackets.RESOURCE_PACK_CLIENT_RESPONSE, user);
+-                        ResourcePackClientResponse.write(response, ResourcePackResponse.DownloadingFinished);
+-                        response.sendToServer(BedrockProtocol.class);
+-                    });
+-                }).exceptionally(e -> {
+-                    user.getChannel().eventLoop().execute(() -> {
+-                        if (user.getChannel().isActive() && user.get(ResourcePackLoadStateTracker.class) == loadStateTracker
+-                                && !loadStateTracker.hasReceivedStack()) {
+-                            BedrockProtocol.kickForIllegalState(user, "One of the server resource packs failed to load. Try again later.", e);
+-                        }
+-                    });
+-                    return null;
+-                });
++                final ResourcePackDownloadProvider.Offer offer = loadStateTracker.downloadOffer(serverRequired, offered);
++                if (offer.packs().isEmpty()) {
++                    loadRequestedResourcePacks(user, loadStateTracker);
++                    return;
++                }
++                Via.getManager().getProviders().get(ResourcePackDownloadProvider.class).choose(user, offer).whenCompleteAsync((choice, error) -> {
++                    if (!user.getChannel().isActive() || user.get(ResourcePackLoadStateTracker.class) != loadStateTracker) {
++                        return;
++                    }
++                    if (error != null) {
++                        BedrockProtocol.kickForIllegalState(user, "Failed to choose the server resource packs to download.", error);
++                    } else if (choice == ResourcePackDownloadProvider.Choice.LEAVE) {
++                        user.getChannel().close();
++                    } else {
++                        final List<ResourcePackDownloadProvider.Pack> downloads = offer.downloads(choice);
++                        loadStateTracker.skipRequests(offer.packs().stream().filter(pack -> !downloads.contains(pack)).map(ResourcePackDownloadProvider.Pack::key).toList());
++                        loadRequestedResourcePacks(user, loadStateTracker);
++                    }
++                }, user.getChannel().eventLoop());
+             } else {
+                 final PacketWrapper response = PacketWrapper.create(ServerboundBedrockPackets.RESOURCE_PACK_CLIENT_RESPONSE, wrapper.user());
+                 ResourcePackClientResponse.write(response, ResourcePackResponse.DownloadingFinished);
+@@ -315,6 +319,28 @@ public final class ResourcePackPackets {
+         BedrockProtocol.kickForIllegalState(user, "One of the server resource packs failed to load. Try again later.", error);
+     }
+ 
++    /** Loads the requests that remain after the download choice, then tells the waiting server that the client is ready. */
++    private static void loadRequestedResourcePacks(final UserConnection user, final ResourcePackLoadStateTracker loadStateTracker) {
++        loadStateTracker.loadRequestedResourcePacks().thenRun(() -> {
++            user.getChannel().eventLoop().execute(() -> {
++                if (!user.getChannel().isActive() || user.get(ResourcePackLoadStateTracker.class) != loadStateTracker || loadStateTracker.hasReceivedStack()) {
++                    return;
++                }
++                final PacketWrapper response = PacketWrapper.create(ServerboundBedrockPackets.RESOURCE_PACK_CLIENT_RESPONSE, user);
++                ResourcePackClientResponse.write(response, ResourcePackResponse.DownloadingFinished);
++                response.sendToServer(BedrockProtocol.class);
++            });
++        }).exceptionally(e -> {
++            user.getChannel().eventLoop().execute(() -> {
++                if (user.getChannel().isActive() && user.get(ResourcePackLoadStateTracker.class) == loadStateTracker
++                        && !loadStateTracker.hasReceivedStack()) {
++                    BedrockProtocol.kickForIllegalState(user, "One of the server resource packs failed to load. Try again later.", e);
++                }
++            });
++            return null;
++        });
++    }
++
+     private static void finishStack(final UserConnection user, final ResourcePackLoadStateTracker loadStateTracker, final ResourcePack.Key[] keys, final String[] subpackNames, final BaseGameVersion baseGameVersion) {
+         final Function<Supplier<ResourcePackStorage>, CompletableFuture<ResourcePackStorage>> preparation = ViaBedrock.getResourcePackServer() != null
+                 ? ViaBedrock.getResourcePackServer()::prepareStorage : loadStateTracker::prepareStack;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/provider/ResourcePackDownloadProvider.java b/src/main/java/net/raphimc/viabedrock/protocol/provider/ResourcePackDownloadProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf5240be58cf7622c0bb48ca91dd1af9c28e2077
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/provider/ResourcePackDownloadProvider.java
+@@ -0,0 +1,80 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.provider;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.platform.providers.Provider;
++import java.util.List;
++import java.util.concurrent.CompletableFuture;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++
++/**
++ * Chooses which server resource packs to download before ViaBedrock requests them. The Bedrock client asks the
++ * player at this point. The default downloads every pack, so platforms without a prompt keep their behavior.
++ */
++public class ResourcePackDownloadProvider implements Provider {
++
++    /** Called on the connection's event loop only when at least one offered pack is neither built in nor cached. */
++    public CompletableFuture<Choice> choose(final UserConnection user, final Offer offer) {
++        return CompletableFuture.completedFuture(Choice.DOWNLOAD_ALL);
++    }
++
++    public enum Choice {
++        DOWNLOAD_ALL,
++        /** Downloads only the packs that the server or its add-ons require. */
++        DOWNLOAD_REQUIRED,
++        /** Joins without downloading. Only valid when nothing is required. */
++        DOWNLOAD_NONE,
++        /** Leaves the server without downloading. The platform shows its own disconnect. */
++        LEAVE
++    }
++
++    /**
++     * The packs that would be downloaded.
++     *
++     * @param serverRequired the server requires every pack, so only {@link Choice#DOWNLOAD_ALL} or {@link Choice#LEAVE} can join
++     */
++    public record Offer(boolean serverRequired, List<Pack> packs) {
++
++        public Offer {
++            packs = List.copyOf(packs);
++        }
++
++        public boolean hasRequired() {
++            return this.serverRequired || this.packs.stream().anyMatch(Pack::required);
++        }
++
++        public boolean hasOptional() {
++            return !this.serverRequired && this.packs.stream().anyMatch(pack -> !pack.required());
++        }
++
++        public long size() {
++            return this.packs.stream().mapToLong(Pack::size).sum();
++        }
++
++        public long requiredSize() {
++            return this.serverRequired ? this.size() : this.packs.stream().filter(Pack::required).mapToLong(Pack::size).sum();
++        }
++
++        /** Required packs always download unless the player leaves, so a choice can never join without them. */
++        public List<Pack> downloads(final Choice choice) {
++            return switch (choice) {
++                case DOWNLOAD_ALL -> this.packs;
++                case DOWNLOAD_REQUIRED, DOWNLOAD_NONE -> this.serverRequired ? this.packs : this.packs.stream().filter(Pack::required).toList();
++                case LEAVE -> List.of();
++            };
++        }
++    }
++
++    /**
++     * One offered pack.
++     *
++     * @param required the pack belongs to an add-on, so the world needs it to play
++     */
++    public record Pack(ResourcePack.Key key, long size, boolean required) {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
+index 21ee7a07a8ba5f4d30982ac4857bee2eef66e32f..b1e526ba55f7787df7b7cf08b42463206f992393 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
+@@ -31,6 +31,7 @@ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.packet.ResourcePackClientResponse;
+ import net.raphimc.viabedrock.protocol.provider.BuiltinResourcePackProvider;
++import net.raphimc.viabedrock.protocol.provider.ResourcePackDownloadProvider;
+ import net.raphimc.viabedrock.protocol.provider.ResourcePackProvider;
+ 
+ import java.net.URL;
+@@ -105,6 +106,31 @@ public class ResourcePackLoadStateTracker extends StoredObject {
+         }
+     }
+ 
++    /** Lists the offered packs that a download would fetch, leaving out built-in and cached packs. */
++    public ResourcePackDownloadProvider.Offer downloadOffer(final boolean serverRequired, final ResourcePackDownloadProvider.Pack[] offered) {
++        final ResourcePackProvider cache = Via.getManager().getProviders().get(ResourcePackProvider.class);
++        final List<ResourcePackDownloadProvider.Pack> downloads = new ArrayList<>();
++        for (final ResourcePackDownloadProvider.Pack pack : offered) {
++            final Info info = this.requests.get(pack.key());
++            if (info != null && !BedrockProtocol.MAPPINGS.getBedrockResourcePacks().containsKey(pack.key()) && !cache.has(pack.key(), info.cacheIdentity())) {
++                downloads.add(pack);
++            }
++        }
++        return new ResourcePackDownloadProvider.Offer(serverRequired, downloads);
++    }
++
++    /** Drops requests before loading starts. STACK may still select them, which loads only a cached copy. */
++    public void skipRequests(final Collection<ResourcePack.Key> keys) {
++        if (this.builtinRequested) {
++            throw new IllegalStateException("Resource pack loading already started");
++        }
++        for (final ResourcePack.Key key : keys) {
++            if (this.requests.remove(key) != null) {
++                this.remainingResourcePackCount.decrementAndGet();
++            }
++        }
++    }
++
+     public ResourcePack getResourcePack(final ResourcePack.Key key) {
+         return this.resourcePacks.get(key);
+     }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/provider/ResourcePackDownloadProviderTest.java b/src/test/java/net/raphimc/viabedrock/protocol/provider/ResourcePackDownloadProviderTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4bc5d7cec965f53289b43fc9b72b5addddc68927
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/provider/ResourcePackDownloadProviderTest.java
+@@ -0,0 +1,42 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.provider;
++
++import java.util.List;
++import java.util.UUID;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.protocol.provider.ResourcePackDownloadProvider.Choice;
++import net.raphimc.viabedrock.protocol.provider.ResourcePackDownloadProvider.Offer;
++import net.raphimc.viabedrock.protocol.provider.ResourcePackDownloadProvider.Pack;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class ResourcePackDownloadProviderTest {
++
++    private static final Pack ADD_ON = new Pack(new ResourcePack.Key(UUID.randomUUID(), "1.0.0"), 3, true);
++    private static final Pack TEXTURES = new Pack(new ResourcePack.Key(UUID.randomUUID(), "1.0.0"), 5, false);
++
++    @Test
++    void joiningWithoutDownloadsStillFetchesRequiredAddOnPacks() {
++        final Offer offer = new Offer(false, List.of(ADD_ON, TEXTURES));
++        assertEquals(List.of(ADD_ON, TEXTURES), offer.downloads(Choice.DOWNLOAD_ALL));
++        assertEquals(List.of(ADD_ON), offer.downloads(Choice.DOWNLOAD_REQUIRED));
++        assertEquals(List.of(ADD_ON), offer.downloads(Choice.DOWNLOAD_NONE));
++        assertEquals(List.of(), offer.downloads(Choice.LEAVE));
++        assertEquals(3, offer.requiredSize());
++        assertEquals(8, offer.size());
++    }
++
++    @Test
++    void serverRequiredPacksDownloadForEveryJoiningChoice() {
++        final Offer offer = new Offer(true, List.of(TEXTURES));
++        assertEquals(List.of(TEXTURES), offer.downloads(Choice.DOWNLOAD_NONE));
++        assertEquals(List.of(TEXTURES), offer.downloads(Choice.DOWNLOAD_REQUIRED));
++        assertEquals(5, offer.requiredSize());
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTrackerTest.java
+index 87f0e716cb08e6efe69df850812e6d97ebcce073..d5094735d8eceeeef98b09f2ed571ee76c2c0b01 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTrackerTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTrackerTest.java
+@@ -17,7 +17,11 @@
+  */
+ package net.raphimc.viabedrock.protocol.storage;
+ 
++import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
++import org.mockito.MockedStatic;
++import java.util.logging.Logger;
+ import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
+ import net.raphimc.viabedrock.protocol.provider.impl.InMemoryResourcePackProvider;
+ import org.junit.jupiter.api.Test;
+@@ -31,6 +35,9 @@ import java.util.concurrent.ExecutionException;
+ import java.util.concurrent.TimeUnit;
+ 
+ import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.when;
+ 
+ class ResourcePackLoadStateTrackerTest {
+ 
+@@ -105,6 +112,27 @@ class ResourcePackLoadStateTrackerTest {
+         tracker.onRemove();
+     }
+ 
++    @Test
++    void declinedDownloadDoesNotHoldUpTheNegotiation() throws Exception {
++        final ResourcePack kept = pack(new byte[]{1});
++        final ResourcePack.Key declined = new ResourcePack.Key(UUID.randomUUID(), "1.0.0");
++        final ResourcePackLoadStateTracker tracker = new ResourcePackLoadStateTracker(null, new ResourcePackLoadStateTracker.Info[]{
++            new ResourcePackLoadStateTracker.Info(kept.key(), new byte[0], "", null),
++            new ResourcePackLoadStateTracker.Info(declined, new byte[0], "", null)});
++
++        tracker.skipRequests(List.of(declined));
++        try (MockedStatic<ViaBedrock> viaBedrock = mockStatic(ViaBedrock.class)) {
++            final ViaBedrockPlatform platform = mock(ViaBedrockPlatform.class);
++            when(platform.getLogger()).thenReturn(Logger.getAnonymousLogger());
++            viaBedrock.when(ViaBedrock::getPlatform).thenReturn(platform);
++            tracker.addLocalResourcePack(kept);
++        }
++
++        tracker.loadedFuture().get(5, TimeUnit.SECONDS);
++        assertNull(tracker.getRequest(declined));
++        tracker.onRemove();
++    }
++
+     private static ResourcePack pack(final byte[] payload) {
+         final InMemoryContent content = new InMemoryContent();
+         content.putString("manifest.json", "{\"format_version\":3,\"header\":{\"uuid\":\"" + UUID.randomUUID()

@@ -424,6 +424,11 @@ async function launchJava(
     JSON.stringify({
       ...settings,
       selected_protocol_version: client === "addon" ? "Bedrock 1.26.60" : javaTarget.minecraft,
+      // The replay disables the pack cache, so the add-on's default download dialog would wait for input.
+      bedrock: {
+        ...(isRecord(settings["bedrock"]) ? settings["bedrock"] : {}),
+        resource_pack_downloads: "ALL",
+      },
     }),
     { mode: 0o600 },
   );
