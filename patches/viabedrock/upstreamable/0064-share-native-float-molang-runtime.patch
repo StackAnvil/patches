@@ -98,6 +98,10 @@ Performance: in a CubeCraft lobby with 12 to 18 rendered players, the
 mocha interpreter fell from 20% to 9% of render-thread samples. Every
 expression in the bundled vanilla actor packs, 2197 in total, gives the
 interpreter's result and variable state when evaluated twice.
+A caller scope can count its rebindings through RevisionedScope. A reusable
+evaluation over such a scope keeps the bindings that identifiers such as
+query and variable resolved until the next rebinding, which cut Molang in
+that lobby from 19% to 16.5% of render-thread samples.
 
 diff --git a/build.gradle b/build.gradle
 index b433749a1f91b0684cdf3e74022caa33f6be569a..e6e7361d029f94e4371224102817b638c285cdae 100644
@@ -259,10 +263,10 @@ index 0000000000000000000000000000000000000000..cafca05f88d60fdd5b562cbd9da6db32
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ba0c019a0793164acd7f498d7677c5a472fa7694
+index 0000000000000000000000000000000000000000..09032f01c372663fe8fcbfbe6b9fb13c924a0fe3
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java
-@@ -0,0 +1,909 @@
+@@ -0,0 +1,913 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -693,6 +697,10 @@ index 0000000000000000000000000000000000000000..ba0c019a0793164acd7f498d7677c5a4
 +            case IdentifierExpression identifier -> {
 +                final String name = identifier.name();
 +                final int kind = MoLangEngine.Layer.kind(name);
++                if (kind == MoLangEngine.Layer.BASE) {
++                    final int slot = MoLangEngine.Layer.rootSlot(name);
++                    yield frame -> frame.layer != null ? frame.layer.lookupBase(slot, name) : frame.scope.get(name);
++                }
 +                yield frame -> frame.layer != null ? frame.layer.lookup(kind, name) : frame.scope.get(name);
 +            }
 +            case AccessExpression access -> {
@@ -1173,10 +1181,10 @@ index 0000000000000000000000000000000000000000..ba0c019a0793164acd7f498d7677c5a4
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
-index 8f4c4f89453ce16346661d3977b179c9784fcad4..cab9e1c62317ba3a9019d17e4071ffafa2b08fe5 100644
+index 8f4c4f89453ce16346661d3977b179c9784fcad4..38c24e72e1d0d8c875a154b2258ab916f189db13 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
-@@ -17,60 +17,281 @@
+@@ -17,60 +17,341 @@
   */
  package net.raphimc.viabedrock.api.util;
  
@@ -1199,13 +1207,18 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..cab9e1c62317ba3a9019d17e4071ffaf
  import java.io.IOException;
  import java.io.Reader;
 -import java.io.StringReader;
++import java.util.Arrays;
  import java.util.List;
 +import java.util.HashMap;
 +import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
  
  @SuppressWarnings("UnstableApiUsage")
  public final class MoLangEngine {
  
++    private static final int MAX_ROOT_SLOTS = 64;
++    private static final Map<String, Integer> ROOT_SLOTS = new ConcurrentHashMap<>();
++
 +    public static void bindPropertyQueries(final MutableObjectBinding queries, final Map<String, Object> properties) {
 +        queries.set("has_property", (Function<Object>) (context, arguments) -> Value.of(arguments.length() > 0 && properties.containsKey(arguments.next().eval().getAsString())));
 +        queries.set("property", (Function<Object>) (context, arguments) -> arguments.length() == 0 ? NumberValue.zero() : Value.of(properties.getOrDefault(arguments.next().eval().getAsString(), 0)));
@@ -1284,6 +1297,14 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..cab9e1c62317ba3a9019d17e4071ffaf
      private MoLangEngine() {
      }
  
++    /**
++     * A scope that counts changes to its top-level bindings. Reusable evaluations over it keep the bindings that
++     * compiled identifiers resolved, such as {@code query} and {@code variable}, until the next change.
++     */
++    public interface RevisionedScope extends Scope {
++        long revision();
++    }
++
 +    /** Caller-owned compiled source. Evaluation state always belongs to the supplied scope. */
 +    public static final class CompiledExpressions {
 +
@@ -1385,6 +1406,9 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..cab9e1c62317ba3a9019d17e4071ffaf
 +
 +        private final Scope base;
 +        private final Map<String, ObjectProperty> functions;
++        private final RevisionedScope revisioned;
++        private final ObjectProperty[] roots;
++        private long rootsRevision = -1;
 +        // Most expressions never touch temporary variables, so the binding is created on first use.
 +        private ObjectProperty temp;
 +        private final ObjectProperty math;
@@ -1393,6 +1417,8 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..cab9e1c62317ba3a9019d17e4071ffaf
 +        private Layer(final Scope base, final Map<String, ObjectProperty> functions) {
 +            this.base = base;
 +            this.functions = functions;
++            this.revisioned = base instanceof RevisionedScope revisionedBase ? revisionedBase : null;
++            this.roots = this.revisioned != null ? new ObjectProperty[MAX_ROOT_SLOTS] : null;
 +            this.math = base.get("math") instanceof ObjectValue standard ? ObjectProperty.property(MoLangMath.extend(standard), false) : null;
 +        }
 +
@@ -1420,6 +1446,48 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..cab9e1c62317ba3a9019d17e4071ffaf
 +            };
 +            final ObjectProperty property = local != null ? local : this.base.getProperty(name);
 +            return property == null ? Value.nil() : property.value();
++        }
++
++        /** Resolves a caller-scope name through its {@link #rootSlot}, reusing the binding until the scope changes. */
++        Value lookupBase(final int slot, final String name) {
++            if (slot >= 0 && this.revisioned != null) {
++                final long revision = this.revisioned.revision();
++                if (revision != this.rootsRevision) {
++                    Arrays.fill(this.roots, null);
++                    this.rootsRevision = revision;
++                }
++                ObjectProperty property = this.roots[slot];
++                if (property == null) {
++                    property = this.base.getProperty(name);
++                    if (property == null) {
++                        return Value.nil();
++                    }
++                    this.roots[slot] = property;
++                }
++                return property.value();
++            }
++            final ObjectProperty property = this.base.getProperty(name);
++            return property == null ? Value.nil() : property.value();
++        }
++
++        /** A small index for a caller-scope name as written, or -1 once the shared index is full. */
++        static int rootSlot(final String name) {
++            final Integer known = ROOT_SLOTS.get(name);
++            if (known != null) {
++                return known;
++            }
++            synchronized (ROOT_SLOTS) {
++                final Integer existing = ROOT_SLOTS.get(name);
++                if (existing != null) {
++                    return existing;
++                }
++                if (ROOT_SLOTS.size() >= MAX_ROOT_SLOTS) {
++                    return -1;
++                }
++                final int slot = ROOT_SLOTS.size();
++                ROOT_SLOTS.put(name, slot);
++                return slot;
++            }
 +        }
 +
 +        /** The local binding a name selects, decided once for compiled identifiers. */
@@ -2442,10 +2510,10 @@ index 0000000000000000000000000000000000000000..a1378a626168d17011ff745e906b46d6
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/util/MoLangCompiledEvaluationTest.java b/src/test/java/net/raphimc/viabedrock/api/util/MoLangCompiledEvaluationTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b7b04295f3a707ec6e2b7987c27ff475f8217730
+index 0000000000000000000000000000000000000000..a8469141d77b7bbbf3e57b05ddd9e1f9f3549055
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/util/MoLangCompiledEvaluationTest.java
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,208 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2551,6 +2619,23 @@ index 0000000000000000000000000000000000000000..b7b04295f3a707ec6e2b7987c27ff475
 +        return value == null ? "null" : value.getClass().getSimpleName();
 +    }
 +
++    @Test
++    void reusableEvaluationsReadRebindingsOfRevisionedScopes() throws Exception {
++        final Revisioned scope = new Revisioned();
++        final MutableObjectBinding first = new MutableObjectBinding();
++        first.set("x", NumberValue.of(1));
++        scope.set("v", first);
++        final var evaluation = MoLangEngine.createReusableEvaluation(scope);
++        final List<Expression> expression = MoLangEngine.parse("v.x + v.x");
++        assertEquals(2, evaluation.eval(expression).getAsNumber());
++        first.set("x", NumberValue.of(2));
++        assertEquals(4, evaluation.eval(expression).getAsNumber());
++        final MutableObjectBinding second = new MutableObjectBinding();
++        second.set("x", NumberValue.of(5));
++        scope.set("v", second);
++        assertEquals(10, evaluation.eval(expression).getAsNumber());
++    }
++
 +    private static Map<String, String> variables(final Scope scope) {
 +        final Map<String, String> result = new TreeMap<>();
 +        if (scope.get("variable") instanceof MutableObjectBinding variables) {
@@ -2592,6 +2677,48 @@ index 0000000000000000000000000000000000000000..b7b04295f3a707ec6e2b7987c27ff475
 +
 +    private interface Evaluation {
 +        Value run() throws Exception;
++    }
++
++    /** A caller scope that counts its rebindings, as actor scopes do. */
++    private static final class Revisioned implements MoLangEngine.RevisionedScope {
++        private final Scope delegate = Scope.create();
++        private long revision;
++
++        @Override
++        public ObjectProperty getProperty(final String name) {
++            return this.delegate.getProperty(name);
++        }
++
++        @Override
++        public boolean set(final String name, final Value value) {
++            this.revision++;
++            return this.delegate.set(name, value);
++        }
++
++        @Override
++        public Scope copy() {
++            return this.delegate.copy();
++        }
++
++        @Override
++        public void readOnly(final boolean readOnly) {
++            this.delegate.readOnly(readOnly);
++        }
++
++        @Override
++        public boolean readOnly() {
++            return this.delegate.readOnly();
++        }
++
++        @Override
++        public Map<String, ObjectProperty> entries() {
++            return this.delegate.entries();
++        }
++
++        @Override
++        public long revision() {
++            return this.revision;
++        }
 +    }
 +
 +}
