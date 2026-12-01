@@ -592,6 +592,32 @@ define("native-riders", "entities", async (player) => {
     expected: "A baby zombie rides a chicken, a villager a minecart and a pig a boat." };
 });
 
+define("native-sleeping-villager", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  // Villagers claim a bed and lie down at night.
+  player.runCommand("time set 18000");
+  player.addEffect("night_vision", 600, { showParticles: false });
+  player.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
+  player.setGameMode(GameMode.Creative);
+  for (let x = -4; x <= 4; x++) {
+    for (let z = -2; z <= 6; z++) {
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:stone");
+      for (let y = 0; y <= 3; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
+    }
+  }
+  player.runCommand(`setblock ${arena.x} ${arena.y} ${arena.z + 4} minecraft:bed ["direction"=1]`);
+  const villager = player.dimension.spawnEntity("minecraft:villager_v2", position(1.5, 0, 4.5));
+  villager.addTag(ENTITY_TAG);
+  player.teleport(position(-2.5, 0.5, 1.5), { dimension: arena.dimension, facingLocation: position(0.5, 0.3, 4.5) });
+  await nextTick();
+  return { villagerId: villager.id };
+}, (player, fixture) => {
+  const villager = player.dimension.getEntities({ tags: [ENTITY_TAG] }).find((entity) => entity.id === fixture.villagerId);
+  return { passed: villager !== undefined, observed: { exists: villager !== undefined },
+    expected: "A villager claims the bed beside it and lies down at night." };
+});
+
 define("native-player-projectiles", "entities", async (player) => {
   await prepareArena(player);
   player.runCommand("gamerule doDaylightCycle false");

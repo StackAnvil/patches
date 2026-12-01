@@ -66,6 +66,7 @@ const gameplayCaseIds = [
   "native-llama-carpet",
   "native-horse-saddle",
   "native-riders",
+  "native-sleeping-villager",
   "crafting-manual-sticks",
   "crafting-book-sticks",
   "crafting-bulk-sticks",
@@ -1287,6 +1288,20 @@ async function driveGameplay(
         join(root, ".stackanvil", "integration"),
       ]);
       await Bun.sleep(5000);
+      return;
+    }
+    case "native-sleeping-villager": {
+      // Give the villager time to claim the bed and lie down.
+      await Bun.sleep(12_000);
+      await ui([
+        "ui",
+        "screenshot",
+        `native-sleeping-villager-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
       return;
     }
     case "native-riders": {
