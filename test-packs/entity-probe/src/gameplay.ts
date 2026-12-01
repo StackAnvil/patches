@@ -275,7 +275,7 @@ const SWEEP_PLAYER_ACTIONS = {
 // Actors the sweep cannot create; other cases capture them.
 const SWEEP_EXCLUDED = {
   dragon_fireball: "only an ender dragon strafing a player creates it; native-dragon-fireball captures it",
-  item: "Bedrock item entities have no client entity definition and use the Java item renderer",
+  item: "the native client draws item entities with a hardcoded renderer that the add-on has not reproduced yet, so Java draws them",
   leash_knot: "a leash knot needs a player lead action; native-leash-knot captures it",
 };
 
