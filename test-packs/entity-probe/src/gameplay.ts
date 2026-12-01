@@ -272,7 +272,7 @@ const SWEEP_EXCLUDED = {
   fishing_hook: "a fishing hook needs a player casting action",
   leash_knot: "a leash knot needs a player lead action",
   lingering_potion: "a lingering potion needs dragon breath",
-  thrown_trident: "a trident throw needs a player or drowned action this lab run does not capture",
+  thrown_trident: "a trident throw needs a player action; it has no render controllers and keeps Java rendering",
 };
 
 define("native-actor-sweep", "entities", async (player) => {
