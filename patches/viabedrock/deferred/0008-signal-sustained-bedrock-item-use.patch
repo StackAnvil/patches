@@ -146,10 +146,10 @@ index b26e17b122d151f492ac421613e15d5a303e6c7f..78748b099e8ab14c2427a1e1e1e6e531
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..53522b232ec4e3a47caf66f93df027d9a7662270
+index 0000000000000000000000000000000000000000..e29f52d77893dc344e91c084b86892064b706975
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,76 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -168,6 +168,7 @@ index 0000000000000000000000000000000000000000..53522b232ec4e3a47caf66f93df027d9
 +
 +    private int data;
 +    private int ticks = -1;
++    private Runnable restart;
 +
 +    /**
 +     * Starts a food use.
@@ -179,12 +180,44 @@ index 0000000000000000000000000000000000000000..53522b232ec4e3a47caf66f93df027d9
 +        this.ticks = 0;
 +    }
 +
++    /**
++     * Starts the use that follows a server completion. Native begins counting it one input tick later than a fresh
++     * use: its first FEED comes eight ticks after the completion, against seven after a fresh start.
++     */
++    public void restart(final int data) {
++        this.data = data;
++        this.ticks = -2;
++    }
++
++    /** Ends the use without a server completion, dropping a held restart. */
 +    public void stop() {
 +        this.ticks = -1;
++        this.restart = null;
++    }
++
++    /** Whether the server has not yet completed or ended the current use. */
++    public boolean active() {
++        return this.ticks >= 0 || this.ticks == -2;
++    }
++
++    /** Holds a use start until the server completes the current use. */
++    public void holdRestart(final Runnable restart) {
++        this.restart = restart;
++    }
++
++    /** Ends the use on the server's completion and returns the held restart, or null. */
++    public Runnable complete() {
++        final Runnable held = this.restart;
++        this.stop();
++        return held;
 +    }
 +
 +    /** Advances one input tick and returns the FEED data to send on this tick, or null. */
 +    public Integer tick() {
++        if (this.ticks == -2) {
++            this.ticks = 0;
++            return null;
++        }
 +        if (this.ticks < 0) {
 +            return null;
 +        }
@@ -337,7 +370,7 @@ index ee6bf07086f78368e49031af70d68602c3150e6b..e232393a4811c1c45ee92ff18596d182
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index d8e307df87c32391df91560ad819e21c9135890a..a53328cde448dd84a97d91ed08353ffa254a4c22 100644
+index d8e307df87c32391df91560ad819e21c9135890a..79c10c645433639cf969cae7d05dd42f942b7b10 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 @@ -46,23 +46,37 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
@@ -394,7 +427,7 @@ index d8e307df87c32391df91560ad819e21c9135890a..a53328cde448dd84a97d91ed08353ffa
              if (javaHand < 0 || javaHand >= InteractionHand.values().length) {
                  wrapper.cancel();
                  return;
-@@ -278,8 +292,15 @@ public final class InteractionPackets {
+@@ -278,8 +292,42 @@ public final class InteractionPackets {
                  openBook.send(BedrockProtocol.class);
                  return;
              }
@@ -404,6 +437,33 @@ index d8e307df87c32391df91560ad819e21c9135890a..a53328cde448dd84a97d91ed08353ffa
 +                    ? canStartFoodUse(clientPlayer, food, wrapper.user().get(GameSessionStorage.class))
 +                    : isContinuousUseItem(itemIdentifier, itemIdentifier == null ? Set.of()
 +                            : BedrockProtocol.MAPPINGS.getBedrockItemTags().getOrDefault(itemIdentifier, Set.of()));
++            final int feedData = usedItem.identifier() << 16 | usedItem.data() & 0xFFFF;
++            if (food.food() && startUsingItem && clientPlayer.foodUseFeed().active()) {
++                // Java finishes eating locally and restarts in the same tick, before the server's CompletedUsingItem,
++                // and the server ignores that start. Native sends its restart right after the completion, built from
++                // the hand the completion left, so hold this start and build it then.
++                wrapper.cancel();
++                final var transactionType = inventoryTransactionRewriter.getInventoryTransactionType();
++                final var user = wrapper.user();
++                clientPlayer.foodUseFeed().holdRestart(() -> {
++                    final BedrockItem current = hand == InteractionHand.OFF_HAND
++                            ? inventoryTracker.getOffhandContainer().getItem(0)
++                            : inventoryContainer.getSelectedHotbarItem();
++                    if (current.isEmpty() || current.identifier() != usedItem.identifier()) {
++                        return;
++                    }
++                    final BedrockInventoryTransaction restartTransaction = beginItemUse(clientPlayer, hand,
++                            inventoryContainer.getSelectedHotbarSlot(), current, itemIdentifier, true);
++                    if (restartTransaction == null) {
++                        return;
++                    }
++                    clientPlayer.foodUseFeed().restart(feedData);
++                    final PacketWrapper restart = PacketWrapper.create(ServerboundBedrockPackets.INVENTORY_TRANSACTION, user);
++                    restart.write(transactionType, restartTransaction);
++                    restart.sendToServer(BedrockProtocol.class);
++                });
++                return;
++            }
              final BedrockInventoryTransaction transaction = beginItemUse(clientPlayer, hand,
 -                    inventoryContainer.getSelectedHotbarSlot(), usedItem, itemIdentifier);
 +                    inventoryContainer.getSelectedHotbarSlot(), usedItem, itemIdentifier,
@@ -411,17 +471,17 @@ index d8e307df87c32391df91560ad819e21c9135890a..a53328cde448dd84a97d91ed08353ffa
              if (transaction == null) {
                  wrapper.cancel();
                  if (hand == InteractionHand.OFF_HAND && !"minecraft:shield".equals(itemIdentifier)) {
-@@ -287,6 +308,9 @@ public final class InteractionPackets {
+@@ -287,6 +335,9 @@ public final class InteractionPackets {
                  }
                  return;
              }
 +            if (food.food() && startUsingItem) {
-+                clientPlayer.foodUseFeed().start(usedItem.identifier() << 16 | usedItem.data() & 0xFFFF);
++                clientPlayer.foodUseFeed().start(feedData);
 +            }
              wrapper.write(inventoryTransactionRewriter.getInventoryTransactionType(), transaction);
          });
  
-@@ -366,11 +390,40 @@ public final class InteractionPackets {
+@@ -366,11 +417,46 @@ public final class InteractionPackets {
                  case NormalTransaction -> {
                      break; // Nothing to do here for now
                  }
@@ -448,7 +508,13 @@ index d8e307df87c32391df91560ad819e21c9135890a..a53328cde448dd84a97d91ed08353ffa
 +                wrapper.cancel();
 +                return;
 +            }
-+            wrapper.user().get(EntityTracker.class).getClientPlayer().foodUseFeed().stop();
++            final Runnable restart = wrapper.user().get(EntityTracker.class).getClientPlayer().foodUseFeed().complete();
++            if (restart != null) {
++                // Java already completed this use locally and started the next one; this completion must not end it.
++                wrapper.cancel();
++                restart.run();
++                return;
++            }
 +            final InventoryTracker inventory = wrapper.user().get(InventoryTracker.class);
 +            final BedrockItem heldItem = inventory.getInventoryContainer().getSelectedHotbarItem();
 +            if (heldItem.isEmpty() || heldItem.identifier() != usedItemId) {
@@ -462,7 +528,7 @@ index d8e307df87c32391df91560ad819e21c9135890a..a53328cde448dd84a97d91ed08353ffa
          protocol.registerClientbound(ClientboundBedrockPackets.SET_ENTITY_LINK, null, wrapper -> {
              wrapper.cancel();
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
-@@ -380,6 +433,17 @@ public final class InteractionPackets {
+@@ -380,6 +466,17 @@ public final class InteractionPackets {
  
      }
  
@@ -480,7 +546,7 @@ index d8e307df87c32391df91560ad819e21c9135890a..a53328cde448dd84a97d91ed08353ffa
      static void sendPassengerUpdates(final PacketWrapper source, final EntityTracker entityTracker) {
          for (Entity vehicle : entityTracker.drainPassengerUpdates()) {
              final PacketWrapper passengersPacket = PacketWrapper.create(ClientboundPackets26_3.SET_PASSENGERS,
-@@ -401,7 +465,7 @@ public final class InteractionPackets {
+@@ -401,7 +498,7 @@ public final class InteractionPackets {
  
      static BedrockInventoryTransaction beginItemUse(final ClientPlayerEntity player,
              final InteractionHand hand, final int hotbarSlot, final BedrockItem item,
@@ -489,7 +555,7 @@ index d8e307df87c32391df91560ad819e21c9135890a..a53328cde448dd84a97d91ed08353ffa
          if (item.isEmpty()) {
              return null;
          }
-@@ -413,6 +477,9 @@ public final class InteractionPackets {
+@@ -413,6 +510,9 @@ public final class InteractionPackets {
              return null;
          }
          player.setShieldBlockingHand(null);
@@ -578,10 +644,10 @@ index bd1f3ad97ed92b8a6a130fde19dbe3e4d77a28e1..e2564ab341e81e82c9b73ed02e094d0c
                          identifier, new ItemAnimationData(animation.useDurationTicks(), this.registry.tags(bedrockItem),
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeedTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeedTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7897a248f824fc6fdc0c546f4b7ad0c8d908db50
+index 0000000000000000000000000000000000000000..88466a218caef154da1ad5ef54fe4d7bacc51105
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeedTest.java
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,78 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -594,7 +660,9 @@ index 0000000000000000000000000000000000000000..7897a248f824fc6fdc0c546f4b7ad0c8
 +import org.junit.jupiter.api.Test;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
 +import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
 +
 +final class FoodUseFeedTest {
 +
@@ -610,6 +678,40 @@ index 0000000000000000000000000000000000000000..7897a248f824fc6fdc0c546f4b7ad0c8
 +            }
 +        }
 +        assertEquals(List.of(8, 12, 16, 20, 24, 28, 32), ticks);
++    }
++
++    @Test
++    void heldRestartRunsOnlyOnTheServerCompletion() {
++        // Native sends its next bread use right after CompletedUsingItem; Java restarts one completion earlier.
++        final FoodUseFeed feed = new FoodUseFeed();
++        feed.start(0x1050000);
++        final List<String> sent = new ArrayList<>();
++        assertTrue(feed.active());
++        feed.holdRestart(() -> sent.add("restart"));
++        assertEquals(List.of(), sent);
++        final Runnable restart = feed.complete();
++        assertFalse(feed.active());
++        restart.run();
++        assertEquals(List.of("restart"), sent);
++        feed.start(0x1050000);
++        feed.holdRestart(() -> sent.add("dropped"));
++        feed.stop();
++        assertNull(feed.complete());
++    }
++
++    @Test
++    void aUseRestartedOnCompletionFeedsOneTickLater() {
++        // Native's next FEED after a held use completes comes 8 ticks after CompletedUsingItem.
++        final FoodUseFeed feed = new FoodUseFeed();
++        feed.restart(0x1050000);
++        assertTrue(feed.active());
++        int first = -1;
++        for (int tick = 1; tick <= 12 && first < 0; tick++) {
++            if (feed.tick() != null) {
++                first = tick;
++            }
++        }
++        assertEquals(9, first);
 +    }
 +
 +    @Test
@@ -901,10 +1003,10 @@ index 0000000000000000000000000000000000000000..2545fc18fcf767887da64b30c33e65a4
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/FoodUseAdmissionPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/FoodUseAdmissionPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4973971ca59c7c044808fc7475dc4e630927c034
+index 0000000000000000000000000000000000000000..4232a54358d5cee58a275778fb718806caa8d896
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/FoodUseAdmissionPacketTest.java
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,188 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1042,6 +1144,8 @@ index 0000000000000000000000000000000000000000..4973971ca59c7c044808fc7475dc4e63
 +                final Difficulty difficulty = difficulties[index];
 +                final boolean useModifiers = index == 3;
 +                entities.getClientPlayer().authInputData().clear();
++                // Each attempt is a fresh use; a start during an unfinished server use waits for its completion.
++                entities.getClientPlayer().foodUseFeed().stop();
 +                when(items.foodProperties(held)).thenReturn(new ItemFoodProperties(true, false, useModifiers, 0, 0F, "none"));
 +                final var update = Unpooled.buffer();
 +                final var input = Unpooled.buffer();
