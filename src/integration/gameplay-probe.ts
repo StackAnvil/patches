@@ -78,6 +78,7 @@ export const allGameplayCaseIds = [
   "native-actor-sweep",
   "native-equipment-variants",
   "native-horse-armor",
+  "native-tropical-fish",
 ] as const;
 export type GameplayCaseId = (typeof allGameplayCaseIds)[number];
 export type GameplayPhase = "prepare" | "start" | "verify" | "invalidate";
@@ -1344,6 +1345,21 @@ async function driveGameplay(
         "--output-dir",
         join(root, ".stackanvil", "integration"),
       ]);
+      return;
+    }
+    case "native-tropical-fish": {
+      // The named tropical fish variants lie in a row in front of the camera.
+      await Bun.sleep(3500);
+      await ui([
+        "ui",
+        "screenshot",
+        `native-tropical-fish-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
+      await Bun.sleep(1500);
       return;
     }
     case "native-horse-armor": {

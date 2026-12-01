@@ -485,6 +485,50 @@ define("native-horse-saddle", "entities", async (player) => {
     expected: "A tamed horse wears the saddle the player used on it." };
 });
 
+const TROPICAL_FISH = ["clownfish", "blue_dory", "yellow_tang", "black_tang", "red_snapper", "moorish_idol"];
+
+define("native-tropical-fish", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set noon");
+  player.addEffect("night_vision", 400, { showParticles: false });
+  player.addEffect("resistance", 400, { amplifier: 255, showParticles: false });
+  player.setGameMode(GameMode.Creative);
+  // Each fish swims in its own water hole in the floor. The camera looks down through the open surface, so no
+  // glass tints the colors and the fish cannot leave the frame.
+  for (let x = -5; x <= 5; x++) {
+    for (let z = -2; z <= 4; z++) {
+      blockAt(arena.dimension, x, -2, z).setType("minecraft:white_concrete");
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:stone");
+      for (let y = 0; y <= 3; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
+    }
+  }
+  // Stone between the holes keeps each water source and its fish apart, in two rows of three.
+  const fish = TROPICAL_FISH.map((variant, index) => {
+    const x = -2 + (index % 3) * 2;
+    const z = 1 + Math.floor(index / 3) * 2;
+    blockAt(arena.dimension, x, -1, z).setType("minecraft:water");
+    const entity = player.dimension.spawnEntity("minecraft:tropicalfish", position(x + 0.5, -0.8, z + 0.5));
+    entity.addTag(ENTITY_TAG);
+    let applied = true;
+    try {
+      entity.triggerEvent(`minecraft:become_${variant}`);
+    } catch {
+      applied = false;
+    }
+    return { variant, applied };
+  });
+  // Hold the camera straight above the grid; re-teleporting each tick keeps the player from falling.
+  const above = () => player.teleport(position(0.5, 2.4, 2.5), { dimension: arena.dimension, facingLocation: position(0.5, -1, 2.52) });
+  above();
+  const hold = system.runInterval(() => player.isValid ? above() : system.clearRun(hold), 1);
+  system.runTimeout(() => system.clearRun(hold), 220);
+  await nextTick();
+  return { fish };
+}, (_player, fixture) => ({ passed: fixture.fish.every((entry) => entry.applied),
+  observed: fixture,
+  expected: "Six tropical fish show the clownfish, blue dory, yellow tang, black tang, red snapper and moorish idol colors." }));
+
 define("native-player-projectiles", "entities", async (player) => {
   await prepareArena(player);
   player.runCommand("gamerule doDaylightCycle false");
