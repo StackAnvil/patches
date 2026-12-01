@@ -71,6 +71,8 @@ const gameplayCaseIds = [
   "native-boats",
   "native-thrown-trident",
   "native-dragon-fireball",
+  "native-loyalty-trident",
+  "native-boat-paddles",
   "crafting-manual-sticks",
   "crafting-book-sticks",
   "crafting-bulk-sticks",
@@ -1304,6 +1306,48 @@ async function driveGameplay(
         await Bun.sleep(300);
         await uiMouse(ui, "right", hold);
         await Bun.sleep(delay);
+      }
+      return;
+    }
+    case "native-boat-paddles": {
+      // Row forward and capture the paddles at two points of the stroke.
+      await Bun.sleep(1500);
+      // Third person shows both paddles.
+      await uiKey(ui, "F5");
+      await Bun.sleep(300);
+      const rowing = ui(["ui", "key-hold", "w", "3000", "--client", "java"]);
+      for (let shot = 0; shot < 3; shot++) {
+        await Bun.sleep(700);
+        await ui([
+          "ui",
+          "screenshot",
+          `native-boat-paddles-${Date.now()}`,
+          "--client",
+          "java",
+          "--output-dir",
+          join(root, ".stackanvil", "integration"),
+        ]);
+      }
+      await rowing;
+      await uiKey(ui, "F5");
+      await uiKey(ui, "F5");
+      return;
+    }
+    case "native-loyalty-trident": {
+      // Throw the trident at the wall, then capture it returning with its rope.
+      await Bun.sleep(1500);
+      await uiMouse(ui, "right", 1500);
+      for (let shot = 0; shot < 8; shot++) {
+        await Bun.sleep(250);
+        await ui([
+          "ui",
+          "screenshot",
+          `native-loyalty-trident-${Date.now()}`,
+          "--client",
+          "java",
+          "--output-dir",
+          join(root, ".stackanvil", "integration"),
+        ]);
       }
       return;
     }

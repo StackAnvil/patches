@@ -674,6 +674,52 @@ define("native-thrown-trident", "entities", async (player) => {
     expected: "A ranged drowned throws at least one trident." };
 });
 
+define("native-boat-paddles", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set noon");
+  player.setGameMode(GameMode.Creative);
+  for (let x = -8; x <= 8; x++) {
+    for (let z = -4; z <= 24; z++) {
+      blockAt(arena.dimension, x, -2, z).setType("minecraft:stone");
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:water");
+      for (let y = 0; y <= 3; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
+    }
+  }
+  // The player rows a boat forward; the native paddles swing from the boat's ROW_TIME data.
+  player.teleport(position(0.5, 0, 0.5), { dimension: arena.dimension, facingLocation: position(0.5, 0, 10) });
+  const boat = player.dimension.spawnEntity("minecraft:boat", position(0.5, 0, 0.5));
+  boat.addTag(ENTITY_TAG);
+  boat.teleport(position(0.5, 0, 0.5), { facingLocation: position(0.5, 0, 10) });
+  await nextTick();
+  const seated = player.runCommand("ride @s start_riding @e[type=boat,c=1] teleport_ride").successCount > 0;
+  return { seated };
+}, (player, fixture) => ({ passed: fixture.seated, observed: { ...fixture, riding: player.getComponent("minecraft:riding")?.entityRidingOn?.typeId ?? null },
+  expected: "The player sits in a boat to row it." }));
+
+define("native-loyalty-trident", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set noon");
+  player.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
+  player.setGameMode(GameMode.Survival);
+  for (let x = -6; x <= 6; x++) {
+    for (let z = -3; z <= 24; z++) {
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:stone");
+      for (let y = 0; y <= 4; y++) blockAt(arena.dimension, x, y, z).setType(z === 22 ? "minecraft:stone" : "minecraft:air");
+    }
+  }
+  // A loyalty trident thrown at the wall returns to the player and draws its rope while it flies back.
+  const inv = inventory(player);
+  inv.setItem(0, new ItemStack("minecraft:trident", 1));
+  player.selectedSlotIndex = 0;
+  const enchanted = player.runCommand("enchant @s loyalty 3").successCount > 0;
+  player.teleport(position(0.5, 0, 0.5), { dimension: arena.dimension, facingLocation: position(0.5, 1.4, 22) });
+  await nextTick();
+  return { enchanted };
+}, (_player, fixture) => ({ passed: fixture.enchanted, observed: fixture,
+  expected: "The player holds a loyalty III trident to throw at the wall." }));
+
 let dragonFireballs = 0;
 
 define("native-dragon-fireball", "entities", async (player) => {
