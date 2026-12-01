@@ -1426,6 +1426,12 @@ slots, cursor, tag rule and images are unchanged. It rebuilds otherwise,
 including after a resize. Installation fell from about 70 ms to 0.1 ms
 in the scene-timing control.
 
+Pointer motion re-solves the scene only when its layout inputs change.
+A cursor-following bundle tooltip or selected item moves through the
+retained solver's reposition(), and the screen falls back to a full
+layout when the scene, viewport or a scroll offset differs from that
+solve. NativeContainerScroll counts position changes for that check.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 068d7c1943123927aa7b682f02ed2d488f9987f0..a97eed4edc3bddfa7f659869bdcd295116a1c8f6 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -1965,10 +1971,10 @@ index 0000000000000000000000000000000000000000..1583ce03e315d5fac1337faf5c8093b6
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8a07df2b2ce865e889f61719f13cfd9ff43e32f4
+index 0000000000000000000000000000000000000000..b9292e4ddb9885894aa9889893e9f02aabd31038
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
-@@ -0,0 +1,2345 @@
+@@ -0,0 +1,2373 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2097,6 +2103,11 @@ index 0000000000000000000000000000000000000000..8a07df2b2ce865e889f61719f13cfd9f
 +    private long layoutRevision;
 +    private long nativeInputRevision;
 +    private NativeUiLayout.Box root;
++    /** The solver of {@link #root} and the inputs it solved, kept to move cursor-following controls. */
++    private NativeUiLayout solver;
++    private NativeUiScene.Node solvedScene;
++    private int solvedWidth, solvedHeight;
++    private long solvedScroll;
 +    private NativeUiLayout.Box windowRoot;
 +    private NativeUiScene.Node windowFocus;
 +    private NativeContainerGeometry geometry;
@@ -2551,17 +2562,39 @@ index 0000000000000000000000000000000000000000..8a07df2b2ce865e889f61719f13cfd9f
 +        this.cursorPlacement = false;
 +        this.selectedCursorRoots.clear();
 +        this.selectedCursorNodes(this.scene);
-+        final var cursor = new NativeUiCursorPlacement((float) this.pointerX, (float) this.pointerY, true);
-+        this.root = new NativeUiLayout(this.renderer, animations).layout(this.scene, this.width, this.height, this.scroll.offsets(this.scene), node -> {
-+            if (this.selectedCursorRoots.contains(node)) {
-+                this.cursorPlacement = true;
-+                return cursor;
-+            }
-+            if (!node.string("renderer", "").equals("bundle_tooltip_renderer") || node.children().stream()
-+                    .noneMatch(child -> child.flag("visible", true) && !child.flag("ignored", false))) return null;
-+            this.cursorPlacement = true;
-+            return cursor;
-+        });
++        this.solver = new NativeUiLayout(this.renderer, animations);
++        this.root = this.solver.layout(this.scene, this.width, this.height, this.scroll.offsets(this.scene), this::cursorPlacement);
++        this.solvedScene = this.scene;
++        this.solvedWidth = this.width;
++        this.solvedHeight = this.height;
++        this.solvedScroll = this.scroll.revision();
++        this.finishLayout(now, pointerX, pointerY);
++    }
++
++    /**
++     * Moves only the cursor-following controls after pointer motion. Their sizes and every other position stay
++     * those of the last solve, so a full layout runs instead when the scene, viewport, or scroll offsets changed.
++     */
++    private void repositionCursors(final long now, final double pointerX, final double pointerY) {
++        if (this.solver == null || this.solvedScene != this.scene || this.solvedWidth != this.width
++                || this.solvedHeight != this.height || this.solvedScroll != this.scroll.revision()) {
++            this.layout(now, pointerX, pointerY);
++            return;
++        }
++        this.cursorPlacement = false;
++        this.root = this.solver.reposition(this::cursorPlacement);
++        this.finishLayout(now, pointerX, pointerY);
++    }
++
++    private NativeUiCursorPlacement cursorPlacement(final NativeUiScene.Node node) {
++        if (!this.selectedCursorRoots.contains(node) && (!node.string("renderer", "").equals("bundle_tooltip_renderer")
++                || node.children().stream().noneMatch(child -> child.flag("visible", true) && !child.flag("ignored", false)))) return null;
++        this.cursorPlacement = true;
++        return new NativeUiCursorPlacement((float) this.pointerX, (float) this.pointerY, true);
++    }
++
++    private void finishLayout(final long now, final double pointerX, final double pointerY) {
++        final var animations = this.lifecycle.animations();
 +        this.layoutPointerX = this.pointerX;
 +        this.layoutPointerY = this.pointerY;
 +        final var focused = this.nativeInput.focusedForDrawing();
@@ -2985,9 +3018,10 @@ index 0000000000000000000000000000000000000000..8a07df2b2ce865e889f61719f13cfd9f
 +            }
 +            if (this.tooltipSources.revision() != this.tooltipRevision) this.refresh();
 +            if (this.lifecycle.animations().layoutRevision() != this.layoutRevision
-+                    || this.nativeInput.visualRevision() != this.nativeInputRevision
-+                    || this.cursorPlacement && (this.pointerX != this.layoutPointerX || this.pointerY != this.layoutPointerY)) {
++                    || this.nativeInput.visualRevision() != this.nativeInputRevision) {
 +                this.layout(now, mouseX, mouseY);
++            } else if (this.cursorPlacement && (this.pointerX != this.layoutPointerX || this.pointerY != this.layoutPointerY)) {
++                this.repositionCursors(now, mouseX, mouseY);
 +            }
 +            if (!this.closing() && this.updateWindows()) this.refresh();
 +            final var previousDraws = this.draws;
@@ -6819,10 +6853,10 @@ index 0000000000000000000000000000000000000000..edec0d8218e30cb21c3c328603702f90
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerScroll.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerScroll.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..110ebd11597b69e03a0ac0e1dfc732831d7f4ea0
+index 0000000000000000000000000000000000000000..8b0a658813e7793f299072c9520130869f7194d5
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerScroll.java
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,149 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -6844,6 +6878,7 @@ index 0000000000000000000000000000000000000000..110ebd11597b69e03a0ac0e1dfc73283
 +    private String dragging;
 +    private NativeUiScene.Node animationTarget;
 +    private float grab;
++    private long revision;
 +
 +    Map<NativeUiScene.Node, Float> offsets(final NativeUiScene.Node root) {
 +        final String target = this.paths.get(this.animationTarget);
@@ -6856,6 +6891,9 @@ index 0000000000000000000000000000000000000000..110ebd11597b69e03a0ac0e1dfc73283
 +    }
 +
 +    NativeUiScene.Node animationTarget() { return this.animationTarget; }
++
++    /** Changes whenever a stored scroll position changes. */
++    long revision() { return this.revision; }
 +
 +    private void index(final NativeUiScene.Node node, final String parent, final Map<NativeUiScene.Node, Float> result) {
 +        final String path = parent + "/" + node.name()
@@ -6942,7 +6980,9 @@ index 0000000000000000000000000000000000000000..110ebd11597b69e03a0ac0e1dfc73283
 +
 +    private float offset(final NativeUiLayout.Box view) { return this.positions.getOrDefault(this.paths.get(view.node()), 0F); }
 +    private void set(final NativeUiLayout.Box view, final float offset) {
-+        this.positions.put(this.paths.get(view.node()), Math.clamp(offset, 0, NativeUiScroll.maximum(view)));
++        final float clamped = Math.clamp(offset, 0, NativeUiScroll.maximum(view));
++        final Float previous = this.positions.put(this.paths.get(view.node()), clamped);
++        if (previous == null || previous != clamped) this.revision++;
 +    }
 +
 +    private NativeUiLayout.Box find(final NativeUiLayout.Box box, final String path) {
@@ -19789,10 +19829,10 @@ index 0000000000000000000000000000000000000000..083231471c49539913fdc3b8783d80cc
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerScreenTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerScreenTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6faf42d8ffe92aae3c5f16f64994bc3a4c25901e
+index 0000000000000000000000000000000000000000..0c994a7d6e512da53b336a4e1ad5f4b297373c9c
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerScreenTest.java
-@@ -0,0 +1,1268 @@
+@@ -0,0 +1,1356 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -19850,6 +19890,9 @@ index 0000000000000000000000000000000000000000..6faf42d8ffe92aae3c5f16f64994bc3a
 +import net.minecraft.client.multiplayer.ClientPacketListener;
 +import net.minecraft.client.multiplayer.ClientLevel;
 +import net.minecraft.client.multiplayer.MultiPlayerGameMode;
++import com.mojang.blaze3d.platform.Window;
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockGuiItemStyle;
++import org.joml.Matrix3x2fStack;
 +import net.minecraft.client.player.LocalPlayer;
 +import net.minecraft.network.Connection;
 +import net.minecraft.network.chat.Component;
@@ -20713,6 +20756,91 @@ index 0000000000000000000000000000000000000000..6faf42d8ffe92aae3c5f16f64994bc3a
 +        final var bundle = new ItemStack(Items.BUNDLE);
 +        bundle.set(DataComponents.CUSTOM_DATA, CustomData.of(data));
 +        return bundle;
++    }
++
++    @Test
++    void pointerMotionOverAHoveredBundleMovesOnlyItsTooltip() throws Exception {
++        final var game = mock(Minecraft.class);
++        final var player = mock(LocalPlayer.class);
++        final var inventory = new Inventory(player, new EntityEquipment());
++        final var menu = new InventoryMenu(inventory, true, player);
++        menu.getSlot(9).set(bundle());
++        final var owner = mock(ClientPacketListener.class);
++        final var ordinary = mock(AbstractContainerScreen.class);
++        final var options = mock(Options.class);
++        final var font = mock(Font.class);
++        final var clock = new AtomicLong();
++        set(Minecraft.class, game, "gameMode", mock(MultiPlayerGameMode.class));
++        when(ordinary.getMenu()).thenReturn(menu);
++        when(owner.getConnection()).thenReturn(mock(Connection.class));
++        for (final String name : List.of("keyPickItem", "keyDrop", "keyInventory"))
++            set(Options.class, options, name, mock(KeyMapping.class));
++        set(Minecraft.class, game, "options", options);
++        set(Minecraft.class, game, "gui", mock(Gui.class));
++        final var window = mock(Window.class);
++        when(window.getGuiScale()).thenReturn(2);
++        when(game.getWindow()).thenReturn(window);
++        final var logger = mock(Logger.class);
++        final var impl = mock(ViaFabricPlusBedrock.class);
++        when(impl.logger()).thenReturn(logger);
++        doAnswer(call -> { throw new AssertionError("Native bundle hover fell back", call.getArgument(1)); })
++                .when(logger).warn(anyString(), any(Throwable.class));
++        final var graphics = mock(GuiGraphicsExtractor.class, withSettings().extraInterfaces(IBedrockGuiItemStyle.class));
++        when(graphics.pose()).thenReturn(new Matrix3x2fStack(16));
++        try (final var singleton = mockStatic(Minecraft.class);
++             final var platform = mockStatic(ViaFabricPlusBedrock.class);
++             final var scissors = mockStatic(NativeUiScissor.class)) {
++            singleton.when(Minecraft::getInstance).thenReturn(game);
++            platform.when(ViaFabricPlusBedrock::impl).thenReturn(impl);
++            final var state = new PlayerInventoryUi.State(false, false, 2, 2, 4, 2, false, "", "All", "Crafting",
++                    List.of(0, 0, 0, 0), List.of(), "", -1);
++            final var source = new NativePlayerInventoryMessage(UiProgramFixtures.defaultContext(), 0, 1, 8, 1,
++                    GsonUtil.getGson().toJson(state), Map.of());
++            final var presentation = new NativePlayerPresentation(source, Map.of(), Map.of(), clock::get);
++            final var screen = new BedrockNativeContainerScreen(owner, ordinary, inventory, Component.empty(), presentation,
++                    false, 1, clock::get, () -> true);
++            set(Screen.class, screen, "minecraft", game);
++            set(Screen.class, screen, "font", font);
++            try {
++                screen.prepare(font, 640, 360);
++                clock.set(1_000_000_000);
++                screen.prepare(font, 640, 360);
++                // Textures are unavailable here; layout and pointer placement still use the real renderer metrics.
++                final var renderer = spy((NativeUiRenderer) get(screen, "renderer"));
++                doNothing().when(renderer).draw(any(), any(), any());
++                set(BedrockNativeContainerScreen.class, screen, "renderer", renderer);
++                final var target = pointer(screen, draw -> draw.box().node().properties().has("inventory_slot")
++                        && draw.box().node().properties().get("inventory_slot").getAsInt() == 9);
++                final int x = (int) target.x(), y = (int) target.y();
++                screen.mouseMoved(x, y);
++                screen.extractContents(graphics, x, y, 0);
++                final var before = (NativeUiLayout.Box) get(screen, "root");
++                final var tooltip = tooltip(before);
++                assertNotNull(tooltip, "Hovering a bundle shows its cursor-following tooltip");
++                screen.mouseMoved(x + 3, y + 2);
++                screen.extractContents(graphics, x + 3, y + 2, 0);
++                final var after = (NativeUiLayout.Box) get(screen, "root");
++                final var moved = tooltip(after);
++                assertEquals(tooltip.bounds().x() + 3, moved.bounds().x());
++                assertEquals(tooltip.bounds().y() + 2, moved.bounds().y());
++                assertEquals(withoutTooltip(before), withoutTooltip(after), "Pointer motion moves only the tooltip");
++            } finally { screen.discard(); }
++        }
++    }
++
++    private static NativeUiLayout.Box tooltip(final NativeUiLayout.Box box) {
++        if (box.node().string("renderer", "").equals("bundle_tooltip_renderer")) return box;
++        for (final var child : box.children()) {
++            final var found = tooltip(child);
++            if (found != null) return found;
++        }
++        return null;
++    }
++
++    private static NativeUiLayout.Box withoutTooltip(final NativeUiLayout.Box box) {
++        return new NativeUiLayout.Box(box.node(), box.bounds(), box.clip(), box.content(), box.scrollViewport(), box.layer(),
++                box.children().stream().filter(child -> !child.node().string("renderer", "").equals("bundle_tooltip_renderer"))
++                        .map(NativePlayerScreenTest::withoutTooltip).toList());
 +    }
 +
 +    @Test

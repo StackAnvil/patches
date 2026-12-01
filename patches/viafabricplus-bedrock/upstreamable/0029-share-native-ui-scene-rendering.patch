@@ -1559,6 +1559,14 @@ Match render controller part_visibility patterns without case. ViaBedrock
 loads geometry bone names in lower case, so the vanilla horse "Bag*" rule
 never matched "bagl" and GUI actors drew bones the controller hides.
 
+Layout parses each authored dimension once per solve. The measure and
+place passes read the same size, min_size, max_size and offset values
+many times per control, so the solver keys parsed dimensions by their
+immutable Gson axis element. Animated dimensions stay uncached.
+reposition() moves cursor-following controls of the last solve without
+measuring again, which keeps pointer motion over a held bundle tooltip
+from re-solving the whole scene.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 797e78c5826b6157da9f90acc52329f7c296d774..e5d781552aac2bcfa52f26bd68d8af569a36ec44 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -1598,10 +1606,10 @@ index efa31fccc6feeba0393cc3be8f848d273914f439..1d02a84f6090fbe51d09b9f0ecc68872
          public boolean completed() {
              return this.completed;
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java
-index efe81aa752b6222918bd33da97c201f1474795fb..179b95a9b77e738ee9e9cfae5a4f876e4a241a02 100644
+index 9d36cbc5a1f9240b6a3884032925246e37950eed..9bf80d8f52beab030923fcfc1afcd98da7dbc076 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java
-@@ -527,6 +527,25 @@ public final class BedrockEmotePlayback {
+@@ -529,6 +529,25 @@ public final class BedrockEmotePlayback {
          return pose;
      }
  
@@ -8558,10 +8566,10 @@ index 0000000000000000000000000000000000000000..165c9f3e71eb3f16884126f30b2e6ad5
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiDimension.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiDimension.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..499d92dcac4d740b9d3fea80024b19a26ad9981b
+index 0000000000000000000000000000000000000000..e555c18dc2480cfa08053ab2d23e8ca834e342b9
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiDimension.java
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,110 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -8609,14 +8617,19 @@ index 0000000000000000000000000000000000000000..499d92dcac4d740b9d3fea80024b19a2
 +        return new NativeUiDimension(List.copyOf(terms));
 +    }
 +
-+    boolean uses(final Unit unit) { return this.terms.stream().anyMatch(term -> term.unit == unit); }
++    // Layout queries these for every control in every pass, so they avoid stream allocation.
++    boolean uses(final Unit unit) {
++        for (final var term : this.terms) if (term.unit == unit) return true;
++        return false;
++    }
 +
 +    /** Native builds no dependency term for a zero coefficient, so a bound made only of zeros is absent. */
-+    boolean hasTerms() { return this.terms.stream().anyMatch(term -> term.amount != 0); }
++    boolean hasTerms() { return this.leadingUnit() != null; }
 +
 +    /** The unit of the first term that native keeps, or null when every coefficient is zero. */
 +    Unit leadingUnit() {
-+        return this.terms.stream().filter(term -> term.amount != 0).map(Term::unit).findFirst().orElse(null);
++        for (final var term : this.terms) if (term.amount != 0) return term.unit;
++        return null;
 +    }
 +
 +    /**
@@ -10388,10 +10401,10 @@ index 0000000000000000000000000000000000000000..cd387879688b23bb6ecf9099f32f25ec
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiLayout.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiLayout.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..30aa0a286d728df9e81c5afb1a9d7d51ac605e18
+index 0000000000000000000000000000000000000000..fd4c556e4a50c66b44782fab3ec6049a7cfee34c
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiLayout.java
-@@ -0,0 +1,753 @@
+@@ -0,0 +1,793 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -10423,6 +10436,7 @@ index 0000000000000000000000000000000000000000..30aa0a286d728df9e81c5afb1a9d7d51
 +     */
 +    private static final float UNSOLVED = Float.NaN;
 +    private static final Size EMPTY = new Size(0, 0);
++    private static final List<String> SIZE_KEYS = List.of("size", "min_size", "max_size");
 +    private final Metrics metrics;
 +    private final NativeUiAnimations animations;
 +    private final Map<NativeUiScene.Node, Map<Measurement, Size>> measured = new IdentityHashMap<>();
@@ -10430,6 +10444,14 @@ index 0000000000000000000000000000000000000000..30aa0a286d728df9e81c5afb1a9d7d51
 +    private final Map<NativeUiScene.Node, NativeUiCollectionWindow> windows = new IdentityHashMap<>();
 +    private Function<NativeUiScene.Node, NativeUiCursorPlacement> placements;
 +    private final Map<NativeUiScene.Node, CursorOffset> cursorOffsets = new IdentityHashMap<>();
++    /**
++     * Parsed authored dimensions, keyed by the axis element of their property. A solve reads each dimension many
++     * times. Gson primitives are immutable, and replacing a property installs a new element, so a key never refers
++     * to stale text.
++     */
++    private final Map<JsonElement, NativeUiDimension> dimensions = new IdentityHashMap<>();
++    private Box unpositioned;
++    private Rect viewport;
 +    private int work;
 +
 +    public NativeUiLayout(final Metrics metrics) {
@@ -10446,7 +10468,7 @@ index 0000000000000000000000000000000000000000..30aa0a286d728df9e81c5afb1a9d7d51
 +        if (animated != null) return animated;
 +        final JsonElement pair = node.properties().get(key);
 +        if (pair == null || !pair.isJsonArray() || pair.getAsJsonArray().size() != 2) return null;
-+        return NativeUiDimension.parse(pair.getAsJsonArray().get(axis));
++        return this.dimensions.computeIfAbsent(pair.getAsJsonArray().get(axis), NativeUiDimension::parse);
 +    }
 +
 +    public Box layout(final NativeUiScene.Node node, final int width, final int height,
@@ -10459,6 +10481,8 @@ index 0000000000000000000000000000000000000000..30aa0a286d728df9e81c5afb1a9d7d51
 +                      final Function<NativeUiScene.Node, NativeUiCursorPlacement> placements) {
 +        this.placements = placements;
 +        this.work = 0;
++        this.dimensions.clear();
++        this.unpositioned = null;
 +        final Rect viewport = new Rect(0, 0, width, height);
 +        Set<NativeUiScene.Node> hidden = Collections.newSetFromMap(new IdentityHashMap<>());
 +        final List<Set<NativeUiScene.Node>> states = new ArrayList<>();
@@ -10474,14 +10498,37 @@ index 0000000000000000000000000000000000000000..30aa0a286d728df9e81c5afb1a9d7d51
 +            // Keep the declared dimensions intact so resize and content refresh can restore them.
 +            final Set<NativeUiScene.Node> next = Collections.newSetFromMap(new IdentityHashMap<>());
 +            this.scrollVisibility(result, next);
-+            if (sameNodes(hidden, next)) return this.cursorOffsets.isEmpty() ? result
-+                : this.positionCursors(result, viewport, viewport, new IdentityHashMap<>());
++            if (sameNodes(hidden, next)) {
++                this.unpositioned = result;
++                this.viewport = viewport;
++                return this.cursorOffsets.isEmpty() ? result
++                    : this.positionCursors(result, viewport, viewport, new IdentityHashMap<>());
++            }
 +            if (states.stream().anyMatch(state -> sameNodes(state, next))) {
 +                throw new IllegalArgumentException("Native UI scrollbar layout does not settle");
 +            }
 +            states.add(hidden);
 +            hidden = next;
 +        }
++    }
++
++    /**
++     * Places the cursor-following controls of the last {@link #layout} again without solving sizes. Only cursor
++     * placements change between the two calls, so the result matches a new layout with the same placements. A
++     * control whose placement is now null keeps its laid-out position.
++     */
++    public Box reposition(final Function<NativeUiScene.Node, NativeUiCursorPlacement> placements) {
++        if (this.unpositioned == null) throw new IllegalStateException("Native UI layout has not completed");
++        this.placements = placements;
++        final var offsets = this.cursorOffsets.entrySet().iterator();
++        while (offsets.hasNext()) {
++            final var offset = offsets.next();
++            final NativeUiCursorPlacement placement = placements.apply(offset.getKey());
++            if (placement == null) offsets.remove();
++            else offset.setValue(new CursorOffset(placement, offset.getValue().x, offset.getValue().y));
++        }
++        return this.cursorOffsets.isEmpty() ? this.unpositioned
++            : this.positionCursors(this.unpositioned, this.viewport, this.viewport, new IdentityHashMap<>());
 +    }
 +
 +    private static boolean sameNodes(final Set<NativeUiScene.Node> first, final Set<NativeUiScene.Node> second) {
@@ -10549,11 +10596,17 @@ index 0000000000000000000000000000000000000000..30aa0a286d728df9e81c5afb1a9d7d51
 +            final Size content = this.content(node, children, width, height);
 +            // Native %c sums child dimensions independently of their placement and stack axis.
 +            // Keep spatial content extents separate for default sizing and scrolling.
-+            final Size childDimensions = node.type().equals("grid") ? content : new Size(
-+                children.stream().map(Size::width).reduce(0F, Float::sum),
-+                children.stream().map(Size::height).reduce(0F, Float::sum));
-+            final float maximumWidth = children.stream().map(Size::width).max(Float::compare).orElse(0F);
-+            final float maximumHeight = children.stream().map(Size::height).max(Float::compare).orElse(0F);
++            float widthSum = 0, heightSum = 0;
++            float maximumWidth = 0, maximumHeight = 0;
++            for (int i = 0; i < children.size(); i++) {
++                final Size child = children.get(i);
++                widthSum += child.width;
++                heightSum += child.height;
++                // Float.compare order: an unsolved (NaN) child size is the maximum.
++                maximumWidth = i == 0 || Float.compare(child.width, maximumWidth) > 0 ? child.width : maximumWidth;
++                maximumHeight = i == 0 || Float.compare(child.height, maximumHeight) > 0 ? child.height : maximumHeight;
++            }
++            final Size childDimensions = node.type().equals("grid") ? content : new Size(widthSum, heightSum);
 +            final boolean stack = node.type().equals("stack_panel");
 +            final boolean vertical = !node.string("orientation", "vertical").equals("horizontal");
 +            final float defaultWidth = ratioSize && defaultWidthAxis && !defaultHeightAxis && intrinsic.height > 0
@@ -10607,7 +10660,7 @@ index 0000000000000000000000000000000000000000..30aa0a286d728df9e81c5afb1a9d7d51
 +    }
 +
 +    private boolean childDimension(final NativeUiScene.Node node, final int axis) {
-+        for (final String key : List.of("size", "min_size", "max_size")) {
++        for (final String key : SIZE_KEYS) {
 +            final var value = this.dimensionValue(node, key, axis);
 +            if (value != null && (value.uses(NativeUiDimension.Unit.CHILDREN) || value.uses(NativeUiDimension.Unit.MAX_CHILD))) return true;
 +        }
@@ -10727,7 +10780,7 @@ index 0000000000000000000000000000000000000000..30aa0a286d728df9e81c5afb1a9d7d51
 +    }
 +
 +    private boolean siblingDimension(final NativeUiScene.Node node) {
-+        for (final String key : List.of("size", "min_size", "max_size")) for (int axis = 0; axis < 2; axis++) {
++        for (final String key : SIZE_KEYS) for (int axis = 0; axis < 2; axis++) {
 +            final var value = this.dimensionValue(node, key, axis);
 +            if (value != null && value.uses(NativeUiDimension.Unit.SIBLING)) return true;
 +        }
@@ -18796,10 +18849,10 @@ index 0000000000000000000000000000000000000000..a4d6db950f1e6367453b696dc0d84522
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiCursorPlacementTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiCursorPlacementTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f08750aab9ea79f9f1af3cdfa4a495ece585ba5b
+index 0000000000000000000000000000000000000000..1d6aa57050447275cd9fbe46aa97b1ce7c9778af
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiCursorPlacementTest.java
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,170 @@
 +package com.viaversion.viafabricplus.bedrock.screen.ui;
 +
 +import com.google.gson.JsonArray;
@@ -18905,6 +18958,35 @@ index 0000000000000000000000000000000000000000..f08750aab9ea79f9f1af3cdfa4a495ec
 +        final var tooltip = box.children().getFirst().children().getFirst().children().getFirst();
 +        assertEquals(new NativeUiLayout.Rect(60, 60, 40, 30), tooltip.bounds());
 +        assertEquals(new NativeUiLayout.Rect(10, 10, 100, 80), tooltip.clip());
++    }
++
++    @Test
++    void repositioningForANewPointerMatchesAFullLayoutAtThatPointer() {
++        final JsonObject scroll = control("scroll", 200, 100);
++        scroll.addProperty("type", "scroll_view");
++        scroll.addProperty("scroll_content", "content");
++        scroll.addProperty("scroll_view_port", "viewport");
++        final JsonObject viewport = control("viewport", 100, 80);
++        viewport.add("offset", pair(10, 10));
++        final JsonObject content = control("content", 100, 200);
++        final JsonObject tooltip = control("tooltip", 40, 30);
++        tooltip.addProperty("follows_cursor", true);
++        tooltip.addProperty("clips_children", true);
++        children(tooltip, control("child", 80, 60));
++        children(content, tooltip);
++        children(viewport, content);
++        children(scroll, viewport);
++        final var scene = scene(scroll);
++        final var target = scene.children().getFirst().children().getFirst().children().getFirst();
++        final Map<NativeUiScene.Node, Float> offsets = Map.of(scene, 30F);
++        final var solver = new NativeUiLayout(_ -> new NativeUiLayout.Size(0, 0));
++        final var first = solver.layout(scene, 200, 100, offsets, node -> node == target ? new NativeUiCursorPlacement(50, 50, true) : null);
++        final var moved = solver.reposition(node -> node == target ? new NativeUiCursorPlacement(130, 75.5F, true) : null);
++        assertEquals(new NativeUiLayout(_ -> new NativeUiLayout.Size(0, 0)).layout(scene, 200, 100, offsets,
++            node -> node == target ? new NativeUiCursorPlacement(130, 75.5F, true) : null), moved);
++        assertNotEquals(first, moved);
++        assertEquals(new NativeUiLayout(_ -> new NativeUiLayout.Size(0, 0)).layout(scene, 200, 100, offsets),
++            solver.reposition(_ -> null), "A dropped placement keeps the laid-out position");
 +    }
 +
 +    private static NativeUiScene.Node scene(final JsonObject root) {
