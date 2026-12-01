@@ -70,6 +70,8 @@ async function prepareArena(player, gameMode = GameMode.Survival) {
   arena = { dimension: origin.dimension, x: origin.x + arenaSerial++ * 32, y: 250, z: origin.z };
   player.teleport(position(), { dimension: arena.dimension });
   await nextTick();
+  // After a dimension change the arena chunk can take several ticks to load.
+  for (let wait = 0; wait < 100 && !arena.dimension.getBlock(position(0, -1, 0)); wait++) await nextTick();
   livingPlayerHealth(player);
   for (let x = -3; x <= 3; x++) {
     for (let z = -3; z <= 4; z++) {
@@ -734,10 +736,12 @@ define("native-dragon-fireball", "entities", async (player) => {
   player.addEffect("night_vision", 1600, { showParticles: false });
   player.setGameMode(GameMode.Survival);
   player.teleport(stand, { dimension: end });
+  // Keep the origin chunks loaded for the dragon even while the player's own view is still loading.
+  end.runCommand("tickingarea add circle 0 64 0 3 stackanvil_dragon true");
   dragonFireballs = 0;
   // Build the platform and spawn the dragon once the player's arrival has loaded the chunks; shader clients load
   // them more slowly.
-  for (let wait = 0; wait < 30; wait++) {
+  for (let wait = 0; wait < 60; wait++) {
     await new Promise((resolve) => system.runTimeout(resolve, 10));
     if (end.getBlock({ x: 0, y: 69, z: 30 }) && end.getBlock({ x: 0, y: 90, z: 0 })) break;
   }
@@ -760,6 +764,7 @@ define("native-dragon-fireball", "entities", async (player) => {
 }, (player) => {
   const end = world.getDimension("the_end");
   for (const dragon of end.getEntities({ type: "minecraft:ender_dragon" })) dragon.remove();
+  end.runCommand("tickingarea remove stackanvil_dragon");
   player.teleport(position(), { dimension: arena.dimension });
   return { passed: dragonFireballs > 0, observed: { dragonFireballs },
     expected: "An ender dragon in the End fires at least one dragon fireball." };
