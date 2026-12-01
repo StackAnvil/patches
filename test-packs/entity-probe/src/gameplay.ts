@@ -253,7 +253,7 @@ const SWEEP_ACTORS = [
 
 // Non-living client entity definitions that a summon command can create.
 const SWEEP_NON_LIVING = [
-  "arrow", "egg", "ender_crystal", "fireworks_rocket", "snowball", "splash_potion",
+  "arrow", "boat", "chest_boat", "egg", "ender_crystal", "fireworks_rocket", "snowball", "splash_potion",
   "wind_charge_projectile", "xp_bottle", "xp_orb"
 ];
 
@@ -261,7 +261,7 @@ const SWEEP_NON_LIVING = [
 // so the ranged mobs in SWEEP_ACTORS attack and produce them, and it angers the llama directly.
 const SWEEP_TRIGGERED = [
   "breeze_wind_charge_projectile", "evocation_fang", "fireball", "llama_spit", "shulker_bullet",
-  "small_fireball"
+  "small_fireball", "thrown_trident"
 ];
 
 // Actors the probe cannot create because only a specific player or boss action produces them.
@@ -272,7 +272,6 @@ const SWEEP_EXCLUDED = {
   fishing_hook: "a fishing hook needs a player casting action",
   leash_knot: "a leash knot needs a player lead action; native-leash-knot captures it",
   lingering_potion: "a lingering potion needs dragon breath",
-  thrown_trident: "a trident throw needs a player action; it has no render controllers and keeps Java rendering",
 };
 
 define("native-actor-sweep", "entities", async (player) => {
@@ -309,10 +308,15 @@ define("native-actor-sweep", "entities", async (player) => {
     try {
       const entity = player.dimension.spawnEntity(`minecraft:${id}`, at);
       entity.addTag(ENTITY_TAG);
-      // Projectiles have no health, so only mobs receive the movement-inhibiting effects.
+      // Projectiles have no health, so only mobs receive the movement-inhibiting effects. Boats have health but
+      // reject effects.
       if (entity.getComponent("minecraft:health")) {
-        entity.addEffect("slowness", 600, { amplifier: 255, showParticles: false });
-        entity.addEffect("weakness", 600, { amplifier: 255, showParticles: false });
+        try {
+          entity.addEffect("slowness", 600, { amplifier: 255, showParticles: false });
+          entity.addEffect("weakness", 600, { amplifier: 255, showParticles: false });
+        } catch {
+          // Vehicles take no effects.
+        }
       }
       spawned++;
     } catch {
@@ -373,8 +377,8 @@ define("native-actor-sweep", "entities", async (player) => {
   // projectiles reach the client without being killed in the melee.
   system.runTimeout(() => {
     for (const entity of player.dimension.getEntities({ tags: [ENTITY_TAG] })) entity.remove();
-    const attacker = (id, at, item) => {
-      const entity = player.dimension.spawnEntity(`minecraft:${id}`, at);
+    const attacker = (id, at, item, spawnEvent) => {
+      const entity = player.dimension.spawnEntity(`minecraft:${id}`, at, spawnEvent ? { spawnEvent } : undefined);
       entity.addTag(ENTITY_TAG);
       // Keep each ranged attacker alive long enough to fire beside the others.
       entity.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
@@ -385,6 +389,8 @@ define("native-actor-sweep", "entities", async (player) => {
     attacker("minecraft:shulker", position(2, 1, 4));
     attacker("minecraft:evocation_illager", position(-4, 1, 6));
     attacker("minecraft:ghast", position(0, 3, 10));
+    // A ranged drowned throws tridents.
+    attacker("minecraft:drowned", position(-2, 1, 8), undefined, "minecraft:as_ranged_adult");
     const llama = attacker("minecraft:llama", position(4, 1, 8));
     const anger = system.runInterval(() => {
       if (!llama.isValid) return;
@@ -590,6 +596,77 @@ define("native-riders", "entities", async (player) => {
   });
   return { passed: riding.every((entry) => entry.riding), observed: { pairs: fixture.pairs, riding },
     expected: "A baby zombie rides a chicken, a villager a minecart and a pig a boat." };
+});
+
+// Dispensers place each boat item on water, which sets the boat variant that the script API cannot.
+const BOAT_ITEMS = ["minecraft:spruce_boat", "minecraft:bamboo_raft", "minecraft:cherry_chest_boat", "minecraft:bamboo_chest_raft"];
+
+define("native-boats", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set noon");
+  player.addEffect("night_vision", 400, { showParticles: false });
+  player.addEffect("resistance", 400, { amplifier: 255, showParticles: false });
+  player.setGameMode(GameMode.Creative);
+  for (let x = -8; x <= 8; x++) {
+    for (let z = -3; z <= 8; z++) {
+      blockAt(arena.dimension, x, -2, z).setType("minecraft:stone");
+      const pool = z >= 1 && z <= 6;
+      blockAt(arena.dimension, x, -1, z).setType(pool ? "minecraft:water" : "minecraft:stone");
+      for (let y = 0; y <= 3; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
+    }
+  }
+  const dispensed = BOAT_ITEMS.map((item, index) => {
+    const x = -6 + index * 4;
+    const dispenser = blockAt(arena.dimension, x, -1, 0);
+    dispenser.setPermutation(BlockPermutation.resolve("minecraft:dispenser", { facing_direction: 3 }));
+    dispenser.getComponent("minecraft:inventory")?.container?.setItem(0, new ItemStack(item, 1));
+    return { item, x };
+  });
+  // Power every dispenser once from below.
+  system.runTimeout(() => {
+    for (const { x } of dispensed) blockAt(arena.dimension, x, -2, 0).setType("minecraft:redstone_block");
+  }, 10);
+  player.teleport(position(0.5, 1, -2.5), { dimension: arena.dimension, facingLocation: position(0.5, -0.5, 3.5) });
+  await new Promise((resolve) => system.runTimeout(resolve, 40));
+  const boats = ["minecraft:boat", "minecraft:chest_boat"].flatMap((type) => player.dimension.getEntities({ type }));
+  for (const boat of boats) boat.addTag(ENTITY_TAG);
+  return { dispensed, boats: boats.map((boat) => ({ type: boat.typeId, variant: boat.getComponent("minecraft:variant")?.value })) };
+}, (_player, fixture) => ({ passed: fixture.boats.length >= BOAT_ITEMS.length,
+  observed: fixture,
+  expected: "A spruce boat, a bamboo raft, a cherry chest boat and a bamboo chest raft float on the pool." }));
+
+define("native-thrown-trident", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set midnight");
+  player.addEffect("night_vision", 600, { showParticles: false });
+  player.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
+  // The drowned throws at the survival player; the tridents bounce off and land in front of the lowered camera.
+  player.setGameMode(GameMode.Survival);
+  for (let x = -8; x <= 8; x++) {
+    for (let z = -6; z <= 10; z++) {
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:stone");
+      for (let y = 0; y <= 3; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
+    }
+  }
+  const drowned = player.dimension.spawnEntity("minecraft:drowned", position(0.5, 0, 7.5), { spawnEvent: "minecraft:as_ranged_adult" });
+  drowned.addTag(ENTITY_TAG);
+  drowned.addEffect("slowness", 600, { amplifier: 255, showParticles: false });
+  drowned.addEffect("resistance", 600, { amplifier: 255, showParticles: false });
+  const hold = system.runInterval(() => {
+    if (player.isValid) player.teleport(position(0.5, 0, 0.5), { dimension: arena.dimension, facingLocation: position(0.5, -1, 1.7) });
+  }, 1);
+  system.runTimeout(() => system.clearRun(hold), 500);
+  await nextTick();
+  return { drowned: drowned.id };
+}, (player) => {
+  const tridents = player.dimension.getEntities({ type: "minecraft:thrown_trident" });
+  const origin = position();
+  const at = tridents.map((trident) => [trident.location.x - origin.x, trident.location.y - origin.y, trident.location.z - origin.z]
+    .map((value) => Math.round(value * 10) / 10));
+  return { passed: tridents.length > 0, observed: { tridents: tridents.length, at },
+    expected: "A ranged drowned throws at least one trident." };
 });
 
 define("native-sleeping-villager", "entities", async (player) => {

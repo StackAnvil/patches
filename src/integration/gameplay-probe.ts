@@ -68,6 +68,8 @@ const gameplayCaseIds = [
   "native-riders",
   "native-sleeping-villager",
   "native-leash-knot",
+  "native-boats",
+  "native-thrown-trident",
   "crafting-manual-sticks",
   "crafting-book-sticks",
   "crafting-bulk-sticks",
@@ -1305,6 +1307,37 @@ async function driveGameplay(
         "--output-dir",
         join(root, ".stackanvil", "integration"),
       ]);
+      return;
+    }
+    case "native-boats": {
+      // The dispensers place the boats after half a second; let them settle on the pool.
+      await Bun.sleep(4000);
+      await ui([
+        "ui",
+        "screenshot",
+        `native-boats-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
+      return;
+    }
+    case "native-thrown-trident": {
+      // The drowned throws every few seconds; several captures catch tridents in flight and stuck misses.
+      await Bun.sleep(4000);
+      for (let shot = 0; shot < 4; shot++) {
+        await ui([
+          "ui",
+          "screenshot",
+          `native-thrown-trident-${Date.now()}`,
+          "--client",
+          "java",
+          "--output-dir",
+          join(root, ".stackanvil", "integration"),
+        ]);
+        await Bun.sleep(1500);
+      }
       return;
     }
     case "native-sleeping-villager": {
