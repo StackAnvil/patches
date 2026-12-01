@@ -255,6 +255,16 @@ controller reads the armor index from the body slot, and the saddle is
 painted into the horse's base texture. Leather armor stays on Java until
 the third-layer tint reaches the shader.
 
+Hide an actor while its client entity definition still resolves. The
+definitions load asynchronously on first sight, and the renderer used to
+draw the Java model for those frames and log "no client entity
+definition" for nearly every actor. Native Bedrock resolves actor
+resources while joining and never draws a substitute model. A definition
+that resolves to nothing still keeps Java rendering.
+Resolution now starts when the server adds the actor rather than when it
+is first drawn, so a short-lived projectile is not hidden for its whole
+life.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index aaa4948537864b108b8de71216865f4286f1946b..c04535a068d1ae8ee9db4720a802ece151658982 100644
 --- a/build.gradle.kts
@@ -448,10 +458,24 @@ index 0000000000000000000000000000000000000000..fb14b2cdfeb268b9b77c5f323d0b1103
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java
-index eed070b96fac29f5fc814332fede2d59d3de6c62..1bfac843ad398a1142e38a77ad17cd8728f60de9 100644
+index eed070b96fac29f5fc814332fede2d59d3de6c62..0d25eccf33950feae1a86cea3ea5ef36be5879d0 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java
-@@ -106,15 +106,21 @@ public final class BedrockEntityResources {
+@@ -44,6 +44,13 @@ public final class BedrockEntityResources {
+         return result.isCompletedExceptionally() ? null : result.getNow(null);
+     }
+ 
++    /** Whether the actor's definition for these accepted packs is still resolving. */
++    public static synchronized boolean loading(final ResourcePackStorage accepted, final String identifier) {
++        if (accepted == null || source != accepted) return false;
++        final var result = ACTORS.get(identifier);
++        return result != null && !result.isDone();
++    }
++
+     static Definition merge(final BedrockResourceLibrary builtin,
+                                      final List<NativeActorLibrary.Layer> accepted, final String identifier) throws IOException {
+         return merge(BedrockActorDependencies.merge(builtin, accepted), identifier);
+@@ -106,15 +113,21 @@ public final class BedrockEntityResources {
          private final ResourcePackStorage packs;
          private final BedrockResourceLibrary library;
          private final String identifier;
@@ -977,6 +1001,33 @@ index 6b10dbd035550144ea7a517304454347bada5e8d..3d2927ee3a044ef908c949b6a02cf983
          BedrockEquipmentResources.clear();
          com.viaversion.viafabricplus.bedrock.appearance.BedrockEntityResources.clear();
          BedrockShaderEmission.clear();
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java
+index 3574702b381b1a450f70e78a608a0ae408b63bf3..c5ee10bb7ec0916014051fa0721e8ce98d46a833 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java
+@@ -5,6 +5,7 @@
+  */
+ package com.viaversion.viafabricplus.bedrock.render;
+ 
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockEntityResources;
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockMolangColor;
+ import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalReplayContext;
+ import net.minecraft.client.Minecraft;
+@@ -31,7 +32,13 @@ public final class BedrockActorState {
+     private BedrockActorState() {}
+ 
+     public static void accept(final Connection connection, final NativeActorMessage message) {
+-        accept(connection, localPlayer -> apply(message, localPlayer));
++        accept(connection, localPlayer -> {
++            // Start resolving the client entity definition when the server adds the actor, so a short-lived
++            // projectile does not spend its whole life hidden while its definition loads on first sight.
++            if (message instanceof NativeActorMessage.Snapshot snapshot)
++                BedrockEntityResources.get(BedrockActorResources.get(), snapshot.identifier());
++            apply(message, localPlayer);
++        });
+     }
+ 
+     public static void accept(final Connection connection, final NativeActorBoundsMessage message) {
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAnimatedModel.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAnimatedModel.java
 index b72f5ec90f332e9b287a7cfd072d1afbbb088379..b89362bfc2f9f0fecd14601035f4406afe375955 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAnimatedModel.java
@@ -1108,10 +1159,10 @@ index 0000000000000000000000000000000000000000..f496d0a2df372954ba9bf3b7325a1333
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorRenderer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..67662605e00a7ea56ccd2fe9b53c9a051c943670
+index 0000000000000000000000000000000000000000..8f082fee3bc80ae459b9cd377fc3904ffdcb569b
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorRenderer.java
-@@ -0,0 +1,644 @@
+@@ -0,0 +1,658 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1261,7 +1312,15 @@ index 0000000000000000000000000000000000000000..67662605e00a7ea56ccd2fe9b53c9a05
 +            // The Java renderer draws the beam from the crystal to its target; the native graph has no beam.
 +            return this.fallback(snapshot.identifier(), "crystal beam");
 +        final var resources = BedrockEntityResources.get(accepted, snapshot.identifier());
-+        if (resources == null) return this.fallback(snapshot.identifier(), "no client entity definition");
++        if (resources == null) {
++            // Native Bedrock resolves actor resources while joining and never draws a substitute model. Keep the
++            // actor hidden for the few frames its definition takes to resolve instead of flashing the Java model.
++            if (BedrockEntityResources.loading(accepted, snapshot.identifier())) {
++                this.actors.remove(entity);
++                return true;
++            }
++            return this.fallback(snapshot.identifier(), "no client entity definition");
++        }
 +        final var packs = resources.packs();
 +        final var appearance = this.appearances.computeIfAbsent(packs, _ -> {
 +            try { return Optional.of(new BedrockWorldActorAppearance(resources, snapshot.identifier())); }
@@ -1551,6 +1610,8 @@ index 0000000000000000000000000000000000000000..67662605e00a7ea56ccd2fe9b53c9a05
 +    public void extractRenderState(final Entity entity, final State state, final float partial) {
 +        super.extractRenderState(entity, state, partial);
 +        final var actor = this.actors.get(entity);
++        // A pending definition draws nothing; the state keeps its empty draw lists.
++        if (actor == null || actor.frame == null) return;
 +        state.nativeShadowRadius = actor.shadowRadius;
 +        state.pose = actor.frame.pose(); state.yaw = actor.yaw; state.scale = actor.scale; state.scriptScale = actor.frame.scale();
 +        state.overlay = OverlayTexture.pack(0, entity instanceof LivingEntity living && living.hurtTime > 0);
@@ -1672,6 +1733,10 @@ index 0000000000000000000000000000000000000000..67662605e00a7ea56ccd2fe9b53c9a05
 +
 +    @Override
 +    public void submit(final State state, final PoseStack poses, final SubmitNodeCollector nodes, final CameraRenderState camera) {
++        if (state.scriptScale == null) {
++            super.submit(state, poses, nodes, camera);
++            return;
++        }
 +        poses.pushPose();
 +        try {
 +            BedrockEntityRenderer.applyActorTransform(poses, state.yaw, state.scale);
