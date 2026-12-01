@@ -1,84 +1,75 @@
-interface ReleaseDownload {
+export type ReleaseDownloadId =
+  | "modpack"
+  | "addon"
+  | "viafabricplus"
+  | "companion"
+  | "viaproxy"
+  | "viabedrock"
+  | "cubeconverter";
+
+export interface ReleaseDownload {
+  id: ReleaseDownloadId;
   title: string;
-  description: string;
+  file: string;
   url: string;
 }
 
-const downloads = [
+interface DownloadPattern {
+  readonly id: ReleaseDownloadId;
+  readonly title: string;
+  readonly pattern: RegExp;
+}
+
+const downloadPatterns: readonly DownloadPattern[] = [
+  { id: "modpack", title: "Bedrock client modpack", pattern: /^StackAnvil-.+\.mrpack$/u },
+  { id: "addon", title: "Bedrock add-on", pattern: /^viafabricplus-bedrock-.+-StackAnvil\.jar$/u },
+  { id: "viafabricplus", title: "ViaFabricPlus", pattern: /^ViaFabricPlus-.+\.jar$/u },
   {
-    title: "Bedrock client modpack",
-    pattern: /^StackAnvil-.+\.mrpack$/u,
-    description: "Import into a launcher that supports Modrinth modpacks.",
-  },
-  {
-    title: "Bedrock add-on",
-    pattern: /^viafabricplus-bedrock-.+-StackAnvil\.jar$/u,
-    description: "Install in your Fabric client's mods folder alongside ViaFabricPlus.",
-  },
-  {
+    id: "companion",
     title: "Foundry companion",
     pattern: /^stackanvil-foundry-companion-.+\.jar$/u,
-    description:
-      "Optional. Start your Bedrock Foundry servers from the client and join them. Install beside the Bedrock add-on.",
   },
-  {
-    title: "ViaFabricPlus",
-    pattern: /^ViaFabricPlus-.+\.jar$/u,
-    description: "The pinned upstream mod, required by the Bedrock add-on.",
-  },
-  {
-    title: "ViaProxy",
-    pattern: /^ViaProxy-.+-StackAnvil\.jar$/u,
-    description: "Run as a separate proxy for an existing Java client.",
-  },
-  {
-    title: "ViaBedrock",
-    pattern: /^ViaBedrock-.+-StackAnvil\.jar$/u,
-    description: "Library for developers who embed Bedrock protocol translation.",
-  },
-  {
-    title: "CubeConverter",
-    pattern: /^cubeconverter-.+-StackAnvil\.jar$/u,
-    description: "Library for developers who convert Bedrock resource packs.",
-  },
+  { id: "viaproxy", title: "ViaProxy", pattern: /^ViaProxy-.+-StackAnvil\.jar$/u },
+  { id: "viabedrock", title: "ViaBedrock", pattern: /^ViaBedrock-.+-StackAnvil\.jar$/u },
+  { id: "cubeconverter", title: "CubeConverter", pattern: /^cubeconverter-.+-StackAnvil\.jar$/u },
 ];
 
 export function releaseDownloads(
   repository: string,
   tag: string,
   files: readonly string[],
-): ReleaseDownload[] {
+): Record<ReleaseDownloadId, ReleaseDownload> {
   if (!tag) throw new Error("A release tag is required for download links");
-  return downloads.map(({ title, description, pattern }) => {
+  const selected = new Map<ReleaseDownloadId, ReleaseDownload>();
+  for (const { id, title, pattern } of downloadPatterns) {
     const matches = files.filter((file) => pattern.test(file));
     const [match] = matches;
     if (match === undefined || matches.length !== 1)
       throw new Error(`Expected one ${title} download, found ${matches.length}`);
-    return {
+    selected.set(id, {
+      id,
       title,
-      description,
+      file: match,
       url: `https://github.com/${repository}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(match)}`,
-    };
-  });
+    });
+  }
+  const download = (id: ReleaseDownloadId): ReleaseDownload => {
+    const found = selected.get(id);
+    if (found === undefined) throw new Error(`Missing ${id} download`);
+    return found;
+  };
+  return {
+    modpack: download("modpack"),
+    addon: download("addon"),
+    viafabricplus: download("viafabricplus"),
+    companion: download("companion"),
+    viaproxy: download("viaproxy"),
+    viabedrock: download("viabedrock"),
+    cubeconverter: download("cubeconverter"),
+  };
 }
 
-export function releaseDownloadSection(
-  repository: string,
-  tag: string,
-  files: readonly string[],
-): string[] {
-  return [
-    "> [!IMPORTANT]",
-    "> Import the .mrpack for a prepared Fabric client, or install both ViaFabricPlus and the Bedrock add-on manually.",
-    "> ViaProxy runs as a separate program. ViaBedrock and CubeConverter are developer libraries, not standalone Fabric mods.",
-    "",
-    "## Download links",
-    "",
-    "| Download | Use |",
-    "| --- | --- |",
-    ...releaseDownloads(repository, tag, files).map(
-      ({ title, description, url }) => `| [${title}](${url}) | ${description} |`,
-    ),
-    "",
-  ];
+/** A download link labeled with the asset name, so it matches the release asset list. */
+export function fileLink({ file, url }: ReleaseDownload): string {
+  return `[\`${file}\`](${url})`;
 }
