@@ -37,7 +37,7 @@ One disposition for every remaining limit in [the coverage table](bedrock-covera
 | Held block placement | Moving repeats and height retries | Blocked (capture) | Place while moving and at the build limit; record request/retry timing on both routes. |
 | Death screen | Glyph pixels, gradient, HUD scale, death camera | Blocked (capture) | Button size and placement match a paired 1280x720 capture in the native scale-2 viewport. Compare glyph and gradient pixels, the HUD behind the route (Java GUI scale) and the death camera pose. |
 | Containers | Subchunk drop control | Blocked (capture) | Fill a chest past the row boundary, close and reopen; record the item drop in both clients. |
-| Food use | Broader movement timing | Blocked (capture) | Eat while walking and switching slots; record 5 s at 60 fps and compare animation end and hunger update. |
+| Food use | Moving and slot-switch timing | Blocked (capture) | Stationary bread eating matches: in paired 60 fps captures both clients refill the hunger bar about 1.6 s (32 ticks) after the press, within 0.1 s sampling. Eat while walking and switching slots; record 5 s at 60 fps and compare animation end and hunger update. |
 | Cooking | Unsupported-binding fallback | Blocked (capture) | Open a furnace with an unsupported binding; compare the fallback row layout and item positions. |
 | Skins and appearance | Wardrobe/profile/LOD, remote appearances, account flows | Capture + blocked | Persona piece data is absent (blocked); capture a remote persona skin and profile change after the data is supplied. |
 | Platforms | Windows and macOS launcher/account/rendering | Blocked (capture) | Run the launcher and a world on both platforms; capture login, account state and first-frame rendering. |
