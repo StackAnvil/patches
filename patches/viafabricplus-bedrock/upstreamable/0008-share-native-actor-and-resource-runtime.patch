@@ -743,6 +743,25 @@ nodes. The vanilla 1.26.60.5 ender dragon's pre_animation has 176 lines
 and 23,434 characters, so the earlier 16,384-character bound made the
 dragon fall back to Java.
 
+Rendering evaluates every actor's graph on every frame, so the runtime
+avoids repeated copies and parses on that path:
+- An actor's frame queries layer the few per-frame values over a shared
+  immutable map (BedrockQueryLayer) instead of copying hundreds of entries
+  for every frame, attachable slot and controller.
+- A native actor snapshot derives its queries once, since snapshots are
+  immutable and replaced on each server update.
+- Parsed animations and controllers are immutable and shared by every actor
+  that resolves the same pack definition. Each player appearance used to
+  parse the full player graph again.
+- Molang bindings, scope names and variable hashes resolve without case
+  folding or rehashing equal maps on each read, and part visibility skips a
+  repeat of the last applied rules.
+- A model part carries its transform binding instead of a lookup in a
+  synchronized weak map, which every model part in the game paid for.
+
+Performance: in a CubeCraft lobby, player animation fell from 19% to 9% of
+render-thread samples, and allocation from about 3.3 GB/s to about 1.2 GB/s.
+
 diff --git a/.gitignore b/.gitignore
 index d845caa57c02a0321c45fd6ffd10c2e7f1ded60e..e1f9fb539aa782676017e3d5b8ed9fd089281a76 100644
 --- a/.gitignore
@@ -783,7 +802,7 @@ index 2ee5ea8cd03fe97b9365e004a9a795be675b8501..7d9aea1a188944582acffa73a78dca43
 +    sourceSets.main { resources.srcDir(bundledBedrockAssets) }
  }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
-index 02ea291bf2efb176ecd358647ec9e56b40bf6621..cb344492b2bcd6d6f845fefbef9c07b10350e451 100644
+index 7d33013819bfcb96994ec5fbad7bf9f3d185dab6..95fdcd317464280f609aa90469e4596c7c6db011 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 @@ -26,8 +26,25 @@ import com.viaversion.viafabricplus.bedrock.render.BedrockNativeResourceTranspor
@@ -812,7 +831,7 @@ index 02ea291bf2efb176ecd358647ec9e56b40bf6621..cb344492b2bcd6d6f845fefbef9c07b1
  import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
  import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
  import com.viaversion.viafabricplus.ViaFabricPlus;
-@@ -76,6 +93,52 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+@@ -77,6 +94,52 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
                  (payload, context) -> CustomEntityRenderStore.accept(listener.getConnection(), payload.message())));
          ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> CustomEntityRenderStore.clear());
          ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> com.viaversion.viafabricplus.bedrock.render.BedrockActorGlintFrames.clear());
@@ -867,10 +886,10 @@ index 02ea291bf2efb176ecd358647ec9e56b40bf6621..cb344492b2bcd6d6f845fefbef9c07b1
          this.appearances = new BedrockAppearanceStore(ViaFabricPlus.api().path().resolve("bedrock-appearances"));
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..634c58a0cd91f808e9159af7e3e03ff2c932159d
+index 0000000000000000000000000000000000000000..4658229236279bbddfe74b3e2a05bcd9124ff17f
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
-@@ -0,0 +1,1130 @@
+@@ -0,0 +1,1149 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -879,6 +898,7 @@ index 0000000000000000000000000000000000000000..634c58a0cd91f808e9159af7e3e03ff2
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
 +import com.google.common.base.Ascii;
++import com.google.common.collect.MapMaker;
 +import com.google.gson.JsonArray;
 +import com.google.gson.JsonElement;
 +import com.google.gson.JsonObject;
@@ -1009,9 +1029,9 @@ index 0000000000000000000000000000000000000000..634c58a0cd91f808e9159af7e3e03ff2
 +            this(queries, variables, Map.of());
 +        }
 +        public Frame {
-+            queries = Map.copyOf(queries);
++            queries = BedrockQueryLayer.frozen(queries) ? queries : Map.copyOf(queries);
 +            variables = Map.copyOf(variables);
-+            context = Map.copyOf(context);
++            context = BedrockQueryLayer.frozen(context) ? context : Map.copyOf(context);
 +            parentSetup = List.copyOf(parentSetup);
 +        }
 +    }
@@ -1184,8 +1204,8 @@ index 0000000000000000000000000000000000000000..634c58a0cd91f808e9159af7e3e03ff2
 +            if (!this.controllers.containsKey(name)) {
 +                final ControllerResource resource = controllers.get(name);
 +                if (resource != null) {
-+                    final Controller controller =
-+                            Controller.read(resource.definition, resource.deferredEntry);
++                    final Controller controller = parsed(resource.deferredEntry ? DEFERRED_CONTROLLERS : CONTROLLERS,
++                            resource.definition, definition -> Controller.read(definition, resource.deferredEntry));
 +                    for (final State state : controller.states.values())
 +                        for (final Reference reference : state.animations)
 +                            this.resolve(reference.name, animations, controllers, chain, depth + 1, reference.direct);
@@ -1195,7 +1215,7 @@ index 0000000000000000000000000000000000000000..634c58a0cd91f808e9159af7e3e03ff2
 +        } else if (!this.animations.containsKey(name)) {
 +            final JsonObject definition = animations.get(name);
 +            if (definition != null)
-+                this.animations.put(name, BedrockBoneAnimation.parse(definition));
++                this.animations.put(name, parsed(ANIMATIONS, definition, BedrockBoneAnimation::parse));
 +        }
 +        chain.remove(name);
 +    }
@@ -1321,6 +1341,16 @@ index 0000000000000000000000000000000000000000..634c58a0cd91f808e9159af7e3e03ff2
 +        private int allocated;
 +        private Map<String, BedrockBoneAnimation.Transform> pose = Map.of();
 +        private boolean eventsEnabled;
++        /** Queries that read this playback's current state, created once instead of once per frame. */
++        private final Map<String, Object> playbackQueries = Map.of(
++                "state_time", (Query) _ -> this.queryState == null ? 0F : this.queryState.time,
++                "all_animations_finished", (Query) _ -> this.queryState != null && this.queryState.allFinished(),
++                "any_animation_finished", (Query) _ -> this.queryState != null && this.queryState.anyFinished(),
++                "bone_aabb", (Query) arguments -> {
++                    if (arguments.size() != 1 || !(arguments.getFirst() instanceof String bone)) return 0F;
++                    final var bounds = BedrockActorAnimation.this.boneBounds.get(bone.toLowerCase(Locale.ROOT));
++                    return bounds == null ? 0F : bounds;
++                });
 +        private Consumer<SoundCue> soundOutput;
 +        private Consumer<ParticleCue> particleOutput;
 +        private final Map<String, BedrockMolang.Program> expressions = new LinkedHashMap<>(16, 0.75F, true) {
@@ -1487,20 +1517,7 @@ index 0000000000000000000000000000000000000000..634c58a0cd91f808e9159af7e3e03ff2
 +            this.delta = this.active == null ? 0 : Math.max(0, time - this.previousTime);
 +            this.previousTime = time;
 +            this.queryState = null;
-+            final Map<String, Object> queries = new HashMap<>(input.queries);
-+            queries.put(
-+                    "state_time", (Query) _ -> this.queryState == null ? 0F : this.queryState.time);
-+            queries.put(
-+                    "all_animations_finished",
-+                    (Query) _ -> this.queryState != null && this.queryState.allFinished());
-+            queries.put(
-+                    "any_animation_finished",
-+                    (Query) _ -> this.queryState != null && this.queryState.anyFinished());
-+            queries.put("bone_aabb", (Query) arguments -> {
-+                if (arguments.size() != 1 || !(arguments.getFirst() instanceof String bone)) return 0F;
-+                final var bounds = BedrockActorAnimation.this.boneBounds.get(bone.toLowerCase(Locale.ROOT));
-+                return bounds == null ? 0F : bounds;
-+            });
++            final Map<String, Object> queries = BedrockQueryLayer.of(input.queries, this.playbackQueries);
 +            this.molang.resetQueries(queries, 0, time, this.delta);
 +            this.molang.context(input.context());
 +            if (this.active == null) {
@@ -1863,6 +1880,27 @@ index 0000000000000000000000000000000000000000..634c58a0cd91f808e9159af7e3e03ff2
 +
 +    private record ControllerResource(JsonObject definition, boolean deferredEntry) {}
 +
++    /*
++     * Parsed animations and controllers are immutable, so every actor that resolves the same pack definition shares
++     * one parse. Each player appearance used to parse the full player graph again, which kept millions of Molang
++     * programs alive in a busy lobby. Keys are weak and compared by identity, so a replaced pack releases its parses.
++     */
++    private static final Map<JsonObject, BedrockBoneAnimation> ANIMATIONS = new MapMaker().weakKeys().makeMap();
++    private static final Map<JsonObject, Controller> CONTROLLERS = new MapMaker().weakKeys().makeMap();
++    private static final Map<JsonObject, Controller> DEFERRED_CONTROLLERS = new MapMaker().weakKeys().makeMap();
++
++    private interface Parser<T> {
++        T parse(JsonObject definition) throws IOException;
++    }
++
++    private static <T> T parsed(final Map<JsonObject, T> cache, final JsonObject definition, final Parser<T> parser) throws IOException {
++        final T cached = cache.get(definition);
++        if (cached != null) return cached;
++        final T parsed = parser.parse(definition);
++        cache.put(definition, parsed);
++        return parsed;
++    }
++
 +    private record Controller(
 +            String initial,
 +            Map<String, State> states,
@@ -2003,10 +2041,10 @@ index 0000000000000000000000000000000000000000..634c58a0cd91f808e9159af7e3e03ff2
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..66b6d953b3c5802b5122c66de5c2964d26693690
+index 0000000000000000000000000000000000000000..e67b4b875cb470a86b5dd0c71bc50ed3b8090bfc
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,487 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2014,6 +2052,7 @@ index 0000000000000000000000000000000000000000..66b6d953b3c5802b5122c66de5c2964d
 + */
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
++import com.google.common.collect.MapMaker;
 +import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
 +import java.lang.ref.WeakReference;
 +import java.util.HashMap;
@@ -2434,7 +2473,19 @@ index 0000000000000000000000000000000000000000..66b6d953b3c5802b5122c66de5c2964d
 +    }
 +
 +    /** Refresh native metadata even when the actor has not produced another render frame. */
++    /*
++     * Snapshots are immutable and replaced when the server updates the actor, so their queries are derived once.
++     * Every rendered actor reads them on every frame, and the flag queries alone have hundreds of entries.
++     */
++    private static final Map<NativeActorMessage.Snapshot, Map<String, Object>> NATIVE_STATES = new MapMaker().weakKeys().makeMap();
++    private static final Map<String, Object> ABSENT_STATE = nativeQueries(null);
++
 +    public static Map<String, Object> nativeState(final NativeActorMessage.Snapshot state) {
++        if (state == null) return ABSENT_STATE;
++        return NATIVE_STATES.computeIfAbsent(state, BedrockActorQueries::nativeQueries);
++    }
++
++    private static Map<String, Object> nativeQueries(final NativeActorMessage.Snapshot state) {
 +        final Map<String, Object> queries = new HashMap<>();
 +        queries.putAll(state == null ? Map.of() : NativeActorIntegerQueries.values(state.identifier(), state.integerMetadata()));
 +        final Map<ActorDataIds, Number> data = state == null || state.numericMetadata() == null ? Map.of() : state.numericMetadata();
@@ -5002,10 +5053,10 @@ index 0000000000000000000000000000000000000000..b8872508fc4b4303ce75e25379956ba5
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c4c9d46cadf881f041571b9c2d4d9466899fa7bb
+index 0000000000000000000000000000000000000000..ac9bef08347cb707d45dc7ca7c2fa40ce5a49e21
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,377 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -5022,6 +5073,7 @@ index 0000000000000000000000000000000000000000..c4c9d46cadf881f041571b9c2d4d9466
 +
 +import net.raphimc.viabedrock.api.model.MolangVariables;
 +import org.redlance.mocha.runtime.MolangInterpreter;
++import org.redlance.mocha.runtime.Scope;
 +import org.redlance.mocha.parser.ast.AccessExpression;
 +import org.redlance.mocha.parser.ast.ArrayAccessExpression;
 +import org.redlance.mocha.parser.ast.BinaryExpression;
@@ -5053,7 +5105,7 @@ index 0000000000000000000000000000000000000000..c4c9d46cadf881f041571b9c2d4d9466
 +final class BedrockMolang {
 +    /** Queries that read this runtime's clocks when a frame does not supply them. */
 +    private static final Set<String> CLOCK_QUERIES = Set.of("anim_time", "life_time", "delta_time", "spellcolor", "key_frame_lerp_time");
-+    private final MolangInterpreter<?> engine = MolangInterpreter.standard();
++    private final Scope scope = new BedrockMolangScope(MolangInterpreter.standard().scope());
 +    private Map<String, ?> queries = Map.of();
 +    private final BedrockMolangVariables variables = new BedrockMolangVariables();
 +    private float time, elapsed, delta;
@@ -5064,23 +5116,23 @@ index 0000000000000000000000000000000000000000..c4c9d46cadf881f041571b9c2d4d9466
 +    // which made per-frame actor animation the client's largest allocation source.
 +    private final MoLangEngine.Evaluation single;
 +    private final Map<Map<String, ?>, MutableObjectBinding> bindings = new HashMap<>();
++    private final Map<Map<String, ?>, MutableObjectBinding> identityBindings = new java.util.IdentityHashMap<>();
 +    private MutableObjectBinding context;
 +    private Set<String> missingQueries = new java.util.HashSet<>();
 +
 +    BedrockMolang() {
-+        this.engine
-+                .scope()
++        this.scope
 +                .set(
 +                        "math",
-+                        MoLangMath.extend((ObjectValue) this.engine.scope().get("math")));
++                        MoLangMath.extend((ObjectValue) this.scope.get("math")));
 +        // Mocha resolves a property on every read, so each query name keeps one bound function.
 +        final Map<String, ObjectProperty> bound = new HashMap<>();
 +        final ObjectValue query = name -> bound.computeIfAbsent(name, this::queryProperty);
-+        this.engine.scope().set("query", query);
-+        this.engine.scope().set("q", query);
-+        this.engine.scope().set("variable", this.variables);
-+        this.engine.scope().set("v", this.variables);
-+        this.single = MoLangEngine.createReusableEvaluation(this.engine.scope());
++        this.scope.set("query", query);
++        this.scope.set("q", query);
++        this.scope.set("variable", this.variables);
++        this.scope.set("v", this.variables);
++        this.single = MoLangEngine.createReusableEvaluation(this.scope);
 +    }
 +
 +    private ObjectProperty queryProperty(final String name) {
@@ -5177,7 +5229,7 @@ index 0000000000000000000000000000000000000000..c4c9d46cadf881f041571b9c2d4d9466
 +    }
 +
 +    void binding(final String name, final Map<String, ?> values) {
-+        this.engine.scope().set(name, this.cachedBinding(values, values));
++        this.scope.set(name, this.cachedBinding(values, values));
 +    }
 +
 +    /**
@@ -5186,7 +5238,10 @@ index 0000000000000000000000000000000000000000..c4c9d46cadf881f041571b9c2d4d9466
 +     * structs, so a blocked binding behaves like a fresh one.
 +     */
 +    private MutableObjectBinding cachedBinding(final Map<String, ?> key, final Map<String, ?> values) {
-+        MutableObjectBinding binding = this.bindings.get(key);
++        // Definition maps are usually the same instance on every frame; hashing their entries is the slow path.
++        MutableObjectBinding binding = this.identityBindings.get(key);
++        if (binding != null) return binding;
++        binding = this.bindings.get(key);
 +        if (binding == null) {
 +            binding = new MutableObjectBinding();
 +            final MutableObjectBinding target = binding;
@@ -5195,6 +5250,8 @@ index 0000000000000000000000000000000000000000..c4c9d46cadf881f041571b9c2d4d9466
 +            if (this.bindings.size() >= 64) this.bindings.clear();
 +            this.bindings.put(new HashMap<>(key), binding);
 +        }
++        if (this.identityBindings.size() >= 64) this.identityBindings.clear();
++        this.identityBindings.put(key, binding);
 +        return binding;
 +    }
 +
@@ -5202,13 +5259,13 @@ index 0000000000000000000000000000000000000000..c4c9d46cadf881f041571b9c2d4d9466
 +        final MutableObjectBinding binding = this.cachedBinding(values, values);
 +        if (binding == this.context) return;
 +        this.context = binding;
-+        this.engine.scope().set("context", binding);
-+        this.engine.scope().set("c", binding);
++        this.scope.set("context", binding);
++        this.scope.set("c", binding);
 +    }
 +
 +    <T> T evaluateGroup(final Supplier<T> expressions) {
 +        if (this.evaluation != null) return expressions.get();
-+        this.evaluation = MoLangEngine.createEvaluation(this.engine.scope());
++        this.evaluation = MoLangEngine.createEvaluation(this.scope);
 +        try {
 +            return expressions.get();
 +        } finally {
@@ -5423,6 +5480,79 @@ index 0000000000000000000000000000000000000000..8fcf8d14fbffb97538295f20a97c708a
 +                "b", this.getProperty("b"), "a", this.getProperty("a"));
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangScope.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangScope.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..55e93f78fc0eccdb9c81cd7c585f471279b577d8
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangScope.java
+@@ -0,0 +1,67 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import java.util.HashMap;
++import java.util.Locale;
++import java.util.Map;
++import org.redlance.mocha.runtime.Scope;
++import org.redlance.mocha.runtime.value.ObjectProperty;
++import org.redlance.mocha.runtime.value.Value;
++
++/**
++ * A case-insensitive Molang scope that stores names in lowercase. Mocha's scope folds the case of every name it
++ * reads, and actor scripts read their bindings many times per frame. Pack scripts almost always spell names in
++ * lowercase, so a lookup tries the name as written before folding it.
++ */
++final class BedrockMolangScope implements Scope {
++    private final Map<String, ObjectProperty> bindings;
++    private boolean readOnly;
++
++    BedrockMolangScope(final Scope source) {
++        this(new HashMap<>());
++        source.entries().forEach((name, property) -> this.bindings.put(name.toLowerCase(Locale.ROOT), property));
++    }
++
++    private BedrockMolangScope(final Map<String, ObjectProperty> bindings) {
++        this.bindings = bindings;
++    }
++
++    @Override
++    public ObjectProperty getProperty(final String name) {
++        final ObjectProperty exact = this.bindings.get(name);
++        return exact != null ? exact : this.bindings.get(name.toLowerCase(Locale.ROOT));
++    }
++
++    @Override
++    public boolean set(final String name, final Value value) {
++        if (this.readOnly) return false;
++        final String key = name.toLowerCase(Locale.ROOT);
++        if (value == null) this.bindings.remove(key);
++        else this.bindings.put(key, ObjectProperty.property(value, false));
++        return true;
++    }
++
++    @Override
++    public Scope copy() {
++        return new BedrockMolangScope(new HashMap<>(this.bindings));
++    }
++
++    @Override
++    public void readOnly(final boolean readOnly) {
++        this.readOnly = readOnly;
++    }
++
++    @Override
++    public boolean readOnly() {
++        return this.readOnly;
++    }
++
++    @Override
++    public Map<String, ObjectProperty> entries() {
++        return this.bindings;
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangUv.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangUv.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..c339c22d224e2d7b8b31f7f6197458c787a1d8fa
@@ -5463,10 +5593,10 @@ index 0000000000000000000000000000000000000000..c339c22d224e2d7b8b31f7f6197458c7
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangVariables.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangVariables.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1a2880b572894b0fa99d180cdad1bcf59157b097
+index 0000000000000000000000000000000000000000..c30aab14652b08e3738e79da25caf685a7768f36
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangVariables.java
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,156 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -5504,13 +5634,20 @@ index 0000000000000000000000000000000000000000..1a2880b572894b0fa99d180cdad1bcf5
 +    private static final int MAX_CACHED_NAMES = 8192;
 +
 +    private static Long rootHash(final String name) {
-+        if (ROOT_HASHES.size() > MAX_CACHED_NAMES) ROOT_HASHES.clear();
-+        return ROOT_HASHES.computeIfAbsent(name, key -> MolangVariables.hash("variable." + key.toLowerCase(Locale.ROOT)));
++        final Long cached = ROOT_HASHES.get(name);
++        return cached != null ? cached : cache(ROOT_HASHES, name, MolangVariables.hash("variable." + name.toLowerCase(Locale.ROOT)));
 +    }
 +
 +    private static Long memberHash(final String name) {
-+        if (MEMBER_HASHES.size() > MAX_CACHED_NAMES) MEMBER_HASHES.clear();
-+        return MEMBER_HASHES.computeIfAbsent(name, key -> MolangVariables.hash(key.toLowerCase(Locale.ROOT)));
++        final Long cached = MEMBER_HASHES.get(name);
++        return cached != null ? cached : cache(MEMBER_HASHES, name, MolangVariables.hash(name.toLowerCase(Locale.ROOT)));
++    }
++
++    // Counting a concurrent map sums its cells, so only a miss checks the bound.
++    private static Long cache(final Map<String, Long> hashes, final String name, final long hash) {
++        if (hashes.size() > MAX_CACHED_NAMES) hashes.clear();
++        hashes.put(name, hash);
++        return hash;
 +    }
 +
 +    @Override
@@ -10436,6 +10573,92 @@ index 0000000000000000000000000000000000000000..71b1e4c1e852b532e4752eec40588bf8
 +    }
 +    public record Selection(boolean bodyVisible, List<Surface> surfaces) {}
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockQueryLayer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockQueryLayer.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4fa11232d4f430a563c5ce62cf1c8455bd07eff
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockQueryLayer.java
+@@ -0,0 +1,80 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import java.util.AbstractMap;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.Set;
++
++/**
++ * An immutable query map that reads a few frame-specific values before a shared base map.
++ *
++ * <p>Each rendered actor builds many frames per draw, such as one per equipment slot. Those frames differ from the
++ * actor's queries in only a few entries, so copying the full query map for each one dominated render time. Lookups
++ * check the top layer first. Iteration, which Molang evaluation does not need, merges the layers once on demand.
++ */
++public final class BedrockQueryLayer extends AbstractMap<String, Object> {
++    private final Map<String, ?> base;
++    private final Map<String, ?> top;
++    private Map<String, Object> merged;
++
++    private BedrockQueryLayer(final Map<String, ?> base, final Map<String, ?> top) {
++        this.base = base;
++        this.top = top;
++    }
++
++    /** Returns {@code base} with {@code top} entries replacing equal keys. Neither map is retained mutably. */
++    public static Map<String, Object> of(final Map<String, ?> base, final Map<String, ?> top) {
++        final Map<String, ?> frozenBase = immutable(base);
++        if (top.isEmpty()) return frozenBase instanceof BedrockQueryLayer layer ? layer : Map.copyOf(frozenBase);
++        return new BedrockQueryLayer(frozenBase, Map.copyOf(top));
++    }
++
++    /** Whether {@code queries} can be shared without a defensive copy. */
++    static boolean frozen(final Map<String, ?> queries) {
++        return queries instanceof BedrockQueryLayer;
++    }
++
++    private static Map<String, ?> immutable(final Map<String, ?> map) {
++        return map instanceof BedrockQueryLayer ? map : Map.copyOf(map);
++    }
++
++    @Override
++    public Object get(final Object key) {
++        final Object value = this.top.get(key);
++        return value != null ? value : this.base.get(key);
++    }
++
++    @Override
++    public boolean containsKey(final Object key) {
++        return this.top.containsKey(key) || this.base.containsKey(key);
++    }
++
++    @Override
++    public boolean isEmpty() {
++        return false;
++    }
++
++    @Override
++    public int size() {
++        return this.merged().size();
++    }
++
++    @Override
++    public Set<Entry<String, Object>> entrySet() {
++        return this.merged().entrySet();
++    }
++
++    private Map<String, Object> merged() {
++        if (this.merged == null) {
++            final Map<String, Object> merged = new HashMap<>(this.base);
++            merged.putAll(this.top);
++            this.merged = Map.copyOf(merged);
++        }
++        return this.merged;
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..fdfd6d624b41fa1441205456a3db80298864253e
@@ -12789,10 +13012,10 @@ index 0000000000000000000000000000000000000000..a09d242a0ff12b1bc0e673eb990d6bbb
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockModelPartTransforms.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockModelPartTransforms.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..34d743aeb118f8cfc82aeb7bcf0a394bed361a13
+index 0000000000000000000000000000000000000000..720eb83992e3a4ee4abfc5f523f93904e9e275d0
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockModelPartTransforms.java
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,47 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -12807,9 +13030,22 @@ index 0000000000000000000000000000000000000000..34d743aeb118f8cfc82aeb7bcf0a394b
 +import com.viaversion.viafabricplus.bedrock.render.BedrockModelTransforms;
 +import net.minecraft.client.model.geom.ModelPart;
 +import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Unique;
 +
 +@Mixin(ModelPart.class)
-+public abstract class MixinBedrockModelPartTransforms {
++public abstract class MixinBedrockModelPartTransforms implements BedrockModelTransforms.Bound {
++    @Unique private volatile Object stackanvil$transformBinding;
++
++    @Override
++    public Object stackanvil$transformBinding() {
++        return this.stackanvil$transformBinding;
++    }
++
++    @Override
++    public void stackanvil$transformBinding(final Object binding) {
++        this.stackanvil$transformBinding = binding;
++    }
++
 +    @WrapMethod(method = "render(Lcom/mojang/blaze3d/vertex/PoseStack;Lcom/mojang/blaze3d/vertex/VertexConsumer;III)V")
 +    private void nativeDrawing(final PoseStack poses, final VertexConsumer vertices, final int light,
 +                               final int overlay, final int color, final Operation<Void> original) {
@@ -14102,10 +14338,10 @@ index 0000000000000000000000000000000000000000..de0702000edbe83c3a660858e0be9e0e
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAnimatedModel.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAnimatedModel.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a8f0bbe1dbbebaa84266aa6ed0e6f70f2c4e2967
+index 0000000000000000000000000000000000000000..ee06825700e59ee34f60a9bd398e3fb3d6e95d57
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAnimatedModel.java
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,231 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -14133,6 +14369,9 @@ index 0000000000000000000000000000000000000000..a8f0bbe1dbbebaa84266aa6ed0e6f70f
 +import java.util.HashMap;
 +import java.util.HashSet;
 +import java.util.Locale;
++import java.util.List;
++import java.util.IdentityHashMap;
++import java.util.Collections;
 +import java.util.Map;
 +import java.util.Set;
 +
@@ -14144,6 +14383,7 @@ index 0000000000000000000000000000000000000000..a8f0bbe1dbbebaa84266aa6ed0e6f70f
 +    private final Map<ModelPart, String> names = new HashMap<>();
 +    private List<ModelPart> allParts;
 +    private Map<ModelPart, List<ModelPart>> surfaces;
++    private com.viaversion.viafabricplus.bedrock.appearance.BedrockActorAnimation.Visibility appliedVisibility;
 +    private final Map<ModelPart, ModelPart> parents = new HashMap<>();
 +    private final Set<ModelPart> entityRelative = new HashSet<>();
 +
@@ -14222,20 +14462,14 @@ index 0000000000000000000000000000000000000000..a8f0bbe1dbbebaa84266aa6ed0e6f70f
 +    }
 +
 +    void visibility(final com.viaversion.viafabricplus.bedrock.appearance.BedrockActorAnimation.Visibility visibility) {
-+        if (this.surfaces == null) {
-+            final Map<ModelPart, List<ModelPart>> surfaces = new HashMap<>();
-+            this.names.forEach((part, _) -> {
-+                final List<ModelPart> children = new ArrayList<>();
-+                for (int cube = 0; part.hasChild("cube_" + cube); cube++) children.add(part.getChild("cube_" + cube));
-+                if (part.hasChild("mesh")) children.add(part.getChild("mesh"));
-+                surfaces.put(part, List.copyOf(children));
-+            });
-+            this.surfaces = surfaces;
-+        }
++        // Part visibility usually repeats from frame to frame, and matching every bone against every rule is not free.
++        if (visibility.equals(this.appliedVisibility)) return;
++        this.appliedVisibility = visibility;
++        final Map<ModelPart, List<ModelPart>> surfaces = this.surfaces();
 +        this.names.forEach((part, name) -> {
 +            final boolean visible = visibility.visible(name, this.humanoidNames);
 +            // A hidden surface does not hide separately controlled child bones.
-+            for (final ModelPart surface : this.surfaces.get(part)) surface.visible = visible;
++            for (final ModelPart surface : surfaces.get(part)) surface.visible = visible;
 +        });
 +    }
 +
@@ -14294,6 +14528,24 @@ index 0000000000000000000000000000000000000000..a8f0bbe1dbbebaa84266aa6ed0e6f70f
 +        target.jacket.loadPose(target.body.storePose());
 +    }
 +
++    /** Each bone's authored cubes and mesh, which visibility rules hide without hiding child bones. */
++    private Map<ModelPart, List<ModelPart>> surfaces() {
++        if (this.surfaces == null) {
++            final Map<ModelPart, List<ModelPart>> surfaces = new IdentityHashMap<>();
++            final Set<ModelPart> owners = Collections.newSetFromMap(new IdentityHashMap<>());
++            owners.addAll(this.names.keySet());
++            owners.addAll(this.parts.values());
++            for (final ModelPart part : owners) {
++                final List<ModelPart> children = new ArrayList<>();
++                for (int cube = 0; part.hasChild("cube_" + cube); cube++) children.add(part.getChild("cube_" + cube));
++                if (part.hasChild("mesh")) children.add(part.getChild("mesh"));
++                surfaces.put(part, List.copyOf(children));
++            }
++            this.surfaces = surfaces;
++        }
++        return this.surfaces;
++    }
++
 +    private Matrix4f global(final ModelPart part, final Map<ModelPart, Matrix4f> matrices) {
 +        final Matrix4f cached = matrices.get(part);
 +        if (cached != null) return cached;
@@ -14309,9 +14561,16 @@ index 0000000000000000000000000000000000000000..a8f0bbe1dbbebaa84266aa6ed0e6f70f
 +        return this.humanoidNames ? normalize(name) : name;
 +    }
 +
++    // Animation channels name the same bones on every frame.
++    private static final Map<String, String> NORMALIZED = new java.util.concurrent.ConcurrentHashMap<>();
++
 +    private static String normalize(final String name) {
-+        final String normalized = name.toLowerCase(Locale.ROOT).replace("_", "");
-+        return normalized.equals("hip") ? "waist" : normalized;
++        final String cached = NORMALIZED.get(name);
++        if (cached != null) return cached;
++        final String lowered = name.toLowerCase(Locale.ROOT).replace("_", "");
++        final String normalized = lowered.equals("hip") ? "waist" : lowered;
++        if (NORMALIZED.size() < 8192) NORMALIZED.put(name, normalized);
++        return normalized;
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockBoneTransform.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockBoneTransform.java
@@ -14915,10 +15174,10 @@ index 0000000000000000000000000000000000000000..b535639526d1dd012c661509fb8ed334
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockModelTransforms.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockModelTransforms.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..455db2ee720ba40d4b9ca63dd9b1360cb46a46f7
+index 0000000000000000000000000000000000000000..8f48f9c3969e0ef9bad148ac3b5fefd5da0c6bea
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockModelTransforms.java
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,102 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -14937,7 +15196,23 @@ index 0000000000000000000000000000000000000000..455db2ee720ba40d4b9ca63dd9b1360c
 +
 +/** Retains full native matrices during drawing and bounds visits, including singular parent scales. */
 +public final class BedrockModelTransforms {
-+    private static final Map<ModelPart, Binding> BINDINGS = Collections.synchronizedMap(new WeakHashMap<>());
++    /**
++     * Every model part render and transform in the game passes through these hooks, so a part carries its own
++     * binding instead of being looked up in a shared synchronized weak map.
++     */
++    public interface Bound {
++        Object stackanvil$transformBinding();
++
++        void stackanvil$transformBinding(Object binding);
++    }
++
++    /** Parts created without the client mixins, such as in tests. */
++    private static final Map<ModelPart, Binding> UNBOUND = Collections.synchronizedMap(new WeakHashMap<>());
++
++    private static void bind(final ModelPart part, final Binding binding) {
++        if ((Object) part instanceof Bound bound) bound.stackanvil$transformBinding(binding);
++        else UNBOUND.put(part, binding);
++    }
 +    private static final ThreadLocal<Frame> FRAME = new ThreadLocal<>();
 +
 +    private BedrockModelTransforms() {
@@ -14945,12 +15220,12 @@ index 0000000000000000000000000000000000000000..455db2ee720ba40d4b9ca63dd9b1360c
 +
 +    static void register(final BedrockAnimatedModel model, final ModelPart root, final Collection<ModelPart> bones) {
 +        final var owner = new WeakReference<>(model);
-+        BINDINGS.put(root, new Binding(owner, true));
-+        for (final ModelPart bone : bones) BINDINGS.put(bone, new Binding(owner, false));
++        bind(root, new Binding(owner, true));
++        for (final ModelPart bone : bones) bind(bone, new Binding(owner, false));
 +    }
 +
 +    public static void visit(final ModelPart part, final PoseStack poses, final Runnable original) {
-+        final Binding binding = BINDINGS.get(part);
++        final Binding binding = binding(part);
 +        final BedrockAnimatedModel owner = binding == null ? null : binding.owner.get();
 +        if (owner == null || !binding.root || !owner.usesNativeMatrices()) {
 +            original.run();
@@ -14968,7 +15243,7 @@ index 0000000000000000000000000000000000000000..455db2ee720ba40d4b9ca63dd9b1360c
 +
 +    public static void transform(final ModelPart part, final PoseStack poses, final Runnable original) {
 +        final Frame frame = FRAME.get();
-+        final Binding binding = frame == null ? null : BINDINGS.get(part);
++        final Binding binding = frame == null ? null : binding(part);
 +        if (binding == null || binding.owner.get() != frame.owner || poses != frame.poses) {
 +            original.run();
 +            return;
@@ -14983,6 +15258,10 @@ index 0000000000000000000000000000000000000000..455db2ee720ba40d4b9ca63dd9b1360c
 +            pose.setIdentity();
 +            pose.mulPose(new Matrix4f(frame.base).mul(frame.matrices.get(part)));
 +        }
++    }
++
++    private static Binding binding(final ModelPart part) {
++        return (Object) part instanceof Bound bound ? (Binding) bound.stackanvil$transformBinding() : UNBOUND.get(part);
 +    }
 +
 +    private record Binding(WeakReference<BedrockAnimatedModel> owner, boolean root) {

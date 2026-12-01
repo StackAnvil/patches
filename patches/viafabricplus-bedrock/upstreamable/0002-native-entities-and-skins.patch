@@ -873,6 +873,17 @@ models and animation state are not rebuilt. Any changed pixel or skin value
 still installs the new skin. Texture registration reads pixels in one bulk
 getRGB call instead of allocating a temporary array for each pixel.
 
+Appearances end when their player leaves. Servers send a player's skin
+through the player list, but lobby NPCs stay in the level after their list
+entry is removed, so an appearance lives while either still holds its UUID.
+A skin can arrive before its list entry or entity, so only an absence of 30
+seconds releases it. Dressing room previews are never released this way.
+
+Performance: appearances previously lived until disconnect. After about 25
+minutes in a busy CubeCraft lobby, every visitor's textures, models and
+animation graphs filled a 4 GB heap and the client stalled in garbage
+collection.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index ad76e54c243c537c3ebc73203041e5bae3e5d6c1..ab61121a07f43d92d92cfc7b557dceefe53e3835 100644
 --- a/build.gradle.kts
@@ -905,7 +916,7 @@ index c4d1e0efefed97b23a82f74fc7bdf5d772c0ac4a..e1bd73baa2b6496adbaa85164bbe5a6a
          if (stackAnvilMavenRepo.isPresent) {
              exclusiveContent {
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
-index 312ef8d031c2a8c389fa52828c144eace55516e0..bb6ab986866bb7ee304f486b98af119c0cfe6d51 100644
+index 312ef8d031c2a8c389fa52828c144eace55516e0..4be89c1d0920ab23c1f3a217ac91886188275b5d 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 @@ -21,6 +21,15 @@
@@ -924,7 +935,7 @@ index 312ef8d031c2a8c389fa52828c144eace55516e0..bb6ab986866bb7ee304f486b98af119c
  import com.viaversion.viafabricplus.ViaFabricPlus;
  import com.viaversion.viafabricplus.api.entrypoint.ViaFabricPlusEntrypoint;
  import com.viaversion.viafabricplus.bedrock.features.global.BedrockAccount;
-@@ -49,6 +58,22 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+@@ -49,6 +58,23 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
  
      @Override
      public void onPreSettingsLoading() {
@@ -934,6 +945,7 @@ index 312ef8d031c2a8c389fa52828c144eace55516e0..bb6ab986866bb7ee304f486b98af119c
 +        ClientPlayConnectionEvents.INIT.register((listener, client) ->
 +            ClientPlayNetworking.registerReceiver(NativeSkinPayload.TYPE,
 +                (payload, context) -> BedrockPlayerSkins.accept(listener.getConnection(), payload.fragment())));
++        BedrockPlayerSkins.register();
 +        PayloadTypeRegistry.clientboundPlay().register(NativeCustomEntityPayload.TYPE, NativeCustomEntityPayload.CODEC);
 +        ClientPlayConnectionEvents.INIT.register((listener, client) ->
 +            ClientPlayNetworking.registerReceiver(NativeCustomEntityPayload.TYPE,
@@ -4983,10 +4995,10 @@ index 0000000000000000000000000000000000000000..4797e13413a10e02e51786bcb3835dcf
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b07bda95b068b6341eac4b1bc6bfa6eb4eb3f87c
+index 0000000000000000000000000000000000000000..2a91ea7f449d65e904e2ae4830e7e1bacb59b5c1
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,336 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -5017,10 +5029,13 @@ index 0000000000000000000000000000000000000000..b07bda95b068b6341eac4b1bc6bfa6eb
 +import com.viaversion.viaversion.libs.gson.JsonParser;
 +import java.awt.image.BufferedImage;
 +import java.util.HashMap;
++import java.util.HashSet;
 +import java.util.List;
 +import java.util.Locale;
 +import java.util.Map;
++import java.util.Set;
 +import java.util.UUID;
++import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 +import net.minecraft.client.Minecraft;
 +import net.minecraft.client.model.Model;
 +import net.minecraft.client.renderer.rendertype.RenderTypes;
@@ -5039,6 +5054,9 @@ index 0000000000000000000000000000000000000000..b07bda95b068b6341eac4b1bc6bfa6eb
 +
 +    private static final int MAX_TEXTURE_DIMENSION = 1024;
 +    private static final Map<UUID, Appearance> APPEARANCES = new HashMap<>();
++    private static final Set<UUID> PREVIEWS = new HashSet<>();
++    private static final int ABSENT_TICKS = 600;
++    private static int pruneTick;
 +    private static final Map<Identifier, UUID> PLAYER_BY_TEXTURE = new HashMap<>();
 +    private static final NativeSkinAssembler SKIN_ASSEMBLER = new NativeSkinAssembler();
 +    private static Connection skinConnection;
@@ -5091,12 +5109,15 @@ index 0000000000000000000000000000000000000000..b07bda95b068b6341eac4b1bc6bfa6eb
 +            throw new IllegalArgumentException("Invalid skin preview");
 +        }
 +        final UUID id = UUID.randomUUID();
-+        return new Preview(id, install(id, skin));
++        final PlayerSkin installed = install(id, skin);
++        PREVIEWS.add(id);
++        return new Preview(id, installed);
 +    }
 +
 +    public record Preview(UUID id, PlayerSkin skin) implements AutoCloseable {
 +        @Override
 +        public void close() {
++            PREVIEWS.remove(this.id);
 +            final Appearance appearance = APPEARANCES.remove(this.id);
 +            if (appearance != null) {
 +                PLAYER_BY_TEXTURE.remove(appearance.bodyId);
@@ -5189,6 +5210,39 @@ index 0000000000000000000000000000000000000000..b07bda95b068b6341eac4b1bc6bfa6eb
 +        rendererEpoch++;
 +    }
 +
++    /**
++     * Releases appearances whose player left. Servers send a player's skin through the player list, and lobby NPCs
++     * stay in the level after their list entry is removed, so an appearance lives while either holds its UUID. A skin
++     * can arrive before its list entry or entity, so only an absence that lasts {@link #ABSENT_TICKS} releases it.
++     * Without this, every player who passed through a busy lobby kept its textures, models and actor graph.
++     */
++    public static void register() {
++        ClientTickEvents.END_CLIENT_TICK.register(BedrockPlayerSkins::prune);
++    }
++
++    private static void prune(final Minecraft client) {
++        if (APPEARANCES.isEmpty() || ++pruneTick % 20 != 0) return;
++        final var connection = client.getConnection();
++        final var level = client.level;
++        final var iterator = APPEARANCES.entrySet().iterator();
++        while (iterator.hasNext()) {
++            final var entry = iterator.next();
++            final UUID id = entry.getKey();
++            final Appearance appearance = entry.getValue();
++            if (PREVIEWS.contains(id) || connection != null && connection.getPlayerInfo(id) != null
++                    || level != null && level.getPlayerByUUID(id) != null) {
++                appearance.absentSince = -1;
++                continue;
++            }
++            if (appearance.absentSince < 0) appearance.absentSince = pruneTick;
++            else if (pruneTick - appearance.absentSince >= ABSENT_TICKS) {
++                iterator.remove();
++                PLAYER_BY_TEXTURE.remove(appearance.bodyId);
++                release(appearance);
++            }
++        }
++    }
++
 +    public static void clear() {
 +        BedrockActorResources.clear();
 +        APPEARANCES.values().forEach(BedrockPlayerSkins::release);
@@ -5255,6 +5309,7 @@ index 0000000000000000000000000000000000000000..b07bda95b068b6341eac4b1bc6bfa6eb
 +    }
 +
 +    private static final class Appearance {
++        private int absentSince = -1;
 +        private final PlayerSkin skin;
 +        private final PlayerSkin headSkin;
 +        private final Identifier headId;
@@ -9843,6 +9898,127 @@ index 0000000000000000000000000000000000000000..2b2ba6d6de4f46ee01eb2c0a3ee9d495
 +        }
 +        assertSame(BedrockActorRenderTypes.selectPipeline(BedrockActorMaterialDefinitions.Material.CUTOUT, true, false),
 +            BedrockActorRenderTypes.selectPipeline(BedrockActorMaterialDefinitions.Material.CUTOUT, true, true));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkinsPruningTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkinsPruningTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b37221ccfd978d8cf9bf86f7239250d9508dace9
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkinsPruningTest.java
+@@ -0,0 +1,115 @@
++package com.viaversion.viafabricplus.bedrock.render;
++
++import java.lang.reflect.Field;
++import java.lang.reflect.Method;
++import java.lang.reflect.Modifier;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.UUID;
++import net.minecraft.SharedConstants;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.multiplayer.ClientPacketListener;
++import net.minecraft.client.multiplayer.PlayerInfo;
++import net.minecraft.client.renderer.texture.TextureManager;
++import net.minecraft.resources.Identifier;
++import net.minecraft.server.Bootstrap;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++import sun.misc.Unsafe;
++
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.when;
++
++class BedrockPlayerSkinsPruningTest {
++    private static final UUID DEPARTED = UUID.randomUUID();
++    private static final UUID LISTED = UUID.randomUUID();
++    private static final UUID PREVIEW = UUID.randomUUID();
++
++    @BeforeAll
++    static void bootstrap() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++    }
++
++    @AfterEach
++    void forgetAppearances() throws Exception {
++        appearances().clear();
++        previews().clear();
++    }
++
++    @Test
++    void releasesADepartedPlayerOnlyAfterItsAbsenceLastsThirtySecondsAndKeepsListedPlayersAndPreviews() throws Exception {
++        final Minecraft client = mock(Minecraft.class);
++        final TextureManager textures = mock(TextureManager.class);
++        when(client.getTextureManager()).thenReturn(textures);
++        final ClientPacketListener connection = mock(ClientPacketListener.class);
++        when(connection.getPlayerInfo(LISTED)).thenReturn(mock(PlayerInfo.class));
++        when(client.getConnection()).thenReturn(connection);
++        for (final UUID id : new UUID[]{DEPARTED, LISTED, PREVIEW}) appearances().put(id, appearance());
++        previews().add(PREVIEW);
++        try (final var singleton = mockStatic(Minecraft.class)) {
++            singleton.when(Minecraft::getInstance).thenReturn(client);
++            tick(client, 600);
++            // A skin can arrive before its list entry or entity, so a short absence keeps it.
++            assertTrue(appearances().containsKey(DEPARTED));
++            tick(client, 20);
++            assertFalse(appearances().containsKey(DEPARTED));
++            assertTrue(appearances().containsKey(LISTED));
++            assertTrue(appearances().containsKey(PREVIEW));
++        }
++    }
++
++    private static void tick(final Minecraft client, final int ticks) throws Exception {
++        final Method prune = BedrockPlayerSkins.class.getDeclaredMethod("prune", Minecraft.class);
++        prune.setAccessible(true);
++        for (int tick = 0; tick < ticks; tick++) prune.invoke(null, client);
++    }
++
++    private static Object appearance() throws Exception {
++        final Class<?> type = Class.forName(BedrockPlayerSkins.class.getName() + "$Appearance");
++        final Field unsafeField = Unsafe.class.getDeclaredField("theUnsafe");
++        unsafeField.setAccessible(true);
++        final Object appearance = ((Unsafe) unsafeField.get(null)).allocateInstance(type);
++        final Identifier texture = Identifier.fromNamespaceAndPath("test", "skin");
++        for (final String name : new String[]{"bodyId", "headId"}) set(type, appearance, name, texture);
++        set(type, appearance, "absentSince", -1);
++        // Releasing walks the appearance's texture and model collections, which the skipped constructor creates.
++        for (final Field field : type.getDeclaredFields()) {
++            if (Modifier.isStatic(field.getModifiers())) continue;
++            field.setAccessible(true);
++            if (field.get(appearance) != null) continue;
++            if (List.class.isAssignableFrom(field.getType())) field.set(appearance, new ArrayList<>());
++            else if (Map.class.isAssignableFrom(field.getType())) field.set(appearance, new HashMap<>());
++            else if (Set.class.isAssignableFrom(field.getType())) field.set(appearance, new HashSet<>());
++        }
++        return appearance;
++    }
++
++    private static void set(final Class<?> type, final Object target, final String name, final Object value) throws Exception {
++        final Field field = type.getDeclaredField(name);
++        field.setAccessible(true);
++        field.set(target, value);
++    }
++
++    @SuppressWarnings("unchecked")
++    private static Map<UUID, Object> appearances() throws Exception {
++        final Field field = BedrockPlayerSkins.class.getDeclaredField("APPEARANCES");
++        field.setAccessible(true);
++        return (Map<UUID, Object>) field.get(null);
++    }
++
++    @SuppressWarnings("unchecked")
++    private static Set<UUID> previews() throws Exception {
++        final Field field = BedrockPlayerSkins.class.getDeclaredField("PREVIEWS");
++        field.setAccessible(true);
++        return (Set<UUID>) field.get(null);
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockRenderSnapshotCacheTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockRenderSnapshotCacheTest.java
