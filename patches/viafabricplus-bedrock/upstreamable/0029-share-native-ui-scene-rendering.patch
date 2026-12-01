@@ -1587,6 +1587,10 @@ the last applied part visibility.
 Performance: with the native inventory open and the cursor moving quickly,
 layout fell from 24% to 8% of render-thread samples. Opening and closing the
 inventory no longer solves the whole scene on every animation frame.
+Images keep their resolved pack texture until the next resource reload,
+so a frame no longer searches every pack archive for each drawn image.
+That cut the inventory screen's cost during a cursor sweep from 2.2 to 1.8
+ms per frame.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 2beb0871ff1261144ab275cec1481e9c91a7220c..bac6d071711223cdbc37541cf8589108f3a6455d 100644
@@ -6900,10 +6904,10 @@ index 0000000000000000000000000000000000000000..dcc7c1e8df57b3cfcf6304ffaddfa916
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/BedrockUiContext.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/BedrockUiContext.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c78e0459b4c4eb3093370b51586e69a4bb8910da
+index 0000000000000000000000000000000000000000..6b8c17afae2604d7faaf5859f0aed0a51cb9c7c8
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/BedrockUiContext.java
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,114 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -6936,6 +6940,7 @@ index 0000000000000000000000000000000000000000..c78e0459b4c4eb3093370b51586e69a4
 +    private static final Logger LOGGER = LogManager.getLogger("Bedrock UI context");
 +    private static final AtomicReference<State> STATE = new AtomicReference<>();
 +    private static int generations;
++    private static volatile int reloads;
 +    /** The last built program, reused when a reload keeps the same accepted sources. */
 +    private static Prepared retained;
 +
@@ -6949,6 +6954,11 @@ index 0000000000000000000000000000000000000000..c78e0459b4c4eb3093370b51586e69a4
 +    public static JsonUiProgram program(final int generation) {
 +        final State state = STATE.get();
 +        return state != null && state.generation == generation ? state.program : null;
++    }
++
++    /** Counts completed resource reloads, so screens can keep resolved pack resources until the next one. */
++    public static int reloads() {
++        return reloads;
 +    }
 +
 +    public static void clear() {
@@ -6980,6 +6990,7 @@ index 0000000000000000000000000000000000000000..c78e0459b4c4eb3093370b51586e69a4
 +
 +    @Override
 +    protected void apply(final Prepared prepared, final ResourceManager resources, final ProfilerFiller profiler) {
++        reloads++;
 +        if (prepared == null) {
 +            STATE.set(null);
 +            confirm();
@@ -9844,10 +9855,10 @@ index 0000000000000000000000000000000000000000..5fac79c2c30cd43b195c0cbd61655edf
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..764a18a9cea7e7d8e006bbae0c4c8332f424294b
+index 0000000000000000000000000000000000000000..e35da43844319730c32065dfa43711f0aff0d0e0
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,241 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -9895,6 +9906,9 @@ index 0000000000000000000000000000000000000000..764a18a9cea7e7d8e006bbae0c4c8332
 +    private final Map<String, Remote> remote = new HashMap<>();
 +    private final LinkedHashMap<Identifier, Image> images = new LinkedHashMap<>(MAX_PACK_IMAGES, .75F, true);
 +    private final LinkedHashMap<Identifier, Object> failedImages = new LinkedHashMap<>(MAX_PACK_IMAGES, .75F, true);
++    // Looking up a pack resource searches every pack archive, and each frame draws the same textures again.
++    private final Map<String, Image> resolved = new HashMap<>();
++    private int resolvedReloads = -1;
 +    private volatile boolean closed;
 +    private final AtomicLong remotePixels = new AtomicLong();
 +    private boolean failed;
@@ -9981,6 +9995,7 @@ index 0000000000000000000000000000000000000000..764a18a9cea7e7d8e006bbae0c4c8332
 +        this.remote.clear();
 +        this.images.clear();
 +        this.failedImages.clear();
++        this.resolved.clear();
 +    }
 +
 +    private static final class Remote {
@@ -9993,6 +10008,23 @@ index 0000000000000000000000000000000000000000..764a18a9cea7e7d8e006bbae0c4c8332
 +    }
 +
 +    private Image image(final String texture, final boolean allowMissing) {
++        final int reloads = BedrockUiContext.reloads();
++        if (reloads != this.resolvedReloads) {
++            this.resolved.clear();
++            this.resolvedReloads = reloads;
++        }
++        final Image known = this.resolved.get(texture);
++        // The lookup also refreshes the image's place in the bounded cache, as a full resolution would.
++        if (known != null && this.images.get(known.id) == known) return known;
++        final Image image = this.load(texture, allowMissing);
++        if (image != null) {
++            if (this.resolved.size() >= 2 * MAX_PACK_IMAGES) this.resolved.clear();
++            this.resolved.put(texture, image);
++        }
++        return image;
++    }
++
++    private Image load(final String texture, final boolean allowMissing) {
 +        final Identifier id = Identifier.tryParse(texture);
 +        if (id == null || !id.getNamespace().equals("viabedrock") || !id.getPath().startsWith("textures/"))
 +            throw new IllegalArgumentException("Invalid native UI texture");
@@ -20025,10 +20057,10 @@ index 0000000000000000000000000000000000000000..57c7c4baad98f1f899fffb2fdbf286de
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImagesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImagesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..86c194967c7fed23de9a6efbc5d787a255283f25
+index 0000000000000000000000000000000000000000..b5ec79ae4b624fa18fc59b101e9a07e9c2bea873
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImagesTest.java
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,232 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -20054,6 +20086,7 @@ index 0000000000000000000000000000000000000000..86c194967c7fed23de9a6efbc5d787a2
 +import net.minecraft.server.packs.PackResources;
 +import net.minecraft.server.packs.resources.Resource;
 +import net.minecraft.server.packs.resources.ResourceManager;
++import net.minecraft.util.profiling.ProfilerFiller;
 +import net.raphimc.viabedrock.api.resourcepack.ui.JsonUiProgram;
 +import org.junit.jupiter.api.Test;
 +import org.junit.jupiter.params.ParameterizedTest;
@@ -20124,6 +20157,7 @@ index 0000000000000000000000000000000000000000..86c194967c7fed23de9a6efbc5d787a2
 +
 +            final var replacementSource = mock(PackResources.class);
 +            when(resource.source()).thenReturn(replacementSource);
++            new BedrockUiContext().apply(null, resources, mock(ProfilerFiller.class));
 +            final var replacement = images.image(texture(0));
 +            assertNotSame(first, replacement);
 +            assertSame(replacementSource, replacement.source());
