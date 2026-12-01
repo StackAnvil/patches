@@ -476,6 +476,44 @@ define("native-player-projectiles", "entities", async (player) => {
   observed: fixture,
   expected: "The player holds a fishing rod, lingering potion, trident and ender pearl for the use actions." }));
 
+const HORSE_ARMOR = ["leather", "iron", "golden", "diamond", "copper", "netherite"];
+
+define("native-horse-armor", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set noon");
+  player.addEffect("night_vision", 400, { showParticles: false });
+  player.addEffect("resistance", 400, { amplifier: 255, showParticles: false });
+  player.setGameMode(GameMode.Creative);
+  for (let x = -11; x <= 3; x++) {
+    for (let z = -2; z <= 15; z++) {
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:stone");
+      for (let y = 0; y <= 3; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
+    }
+  }
+  // The horses face south in a row along z, so a camera to their west sees each one side-on.
+  const horses = HORSE_ARMOR.map((material, index) => {
+    const at = position(0.5, 0, 0.5 + index * 2.5);
+    const horse = player.dimension.spawnEntity("minecraft:horse", at);
+    horse.addTag(ENTITY_TAG);
+    try {
+      horse.triggerEvent("minecraft:ageable_grow_up");
+    } catch {
+      // Older definitions may not register the grow-up event.
+    }
+    horse.addEffect("slowness", 400, { amplifier: 255, showParticles: false });
+    horse.teleport(at, { facingLocation: position(0.5, 0, 20) });
+    const item = `minecraft:${material}_horse_armor`;
+    return { item, equipped: horse.runCommand(`replaceitem entity @s slot.armor.body 0 ${item} 1`).successCount > 0 };
+  });
+  blockAt(arena.dimension, -9, 0, 7).setType("minecraft:stone");
+  player.teleport(position(-8.5, 1, 7.5), { dimension: arena.dimension, facingLocation: position(0.5, 1.2, 7.5) });
+  await nextTick();
+  return { horses };
+}, (_player, fixture) => ({ passed: fixture.horses.every((horse) => horse.equipped),
+  observed: fixture,
+  expected: "Six horses wear leather, iron, golden, diamond, copper and netherite horse armor." }));
+
 define("native-equipment-variants", "entities", async (player) => {
   await prepareArena(player);
   player.runCommand("gamerule doDaylightCycle false");

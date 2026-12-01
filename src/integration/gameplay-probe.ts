@@ -76,6 +76,7 @@ export const allGameplayCaseIds = [
   "offhand-block-place",
   "native-actor-sweep",
   "native-equipment-variants",
+  "native-horse-armor",
 ] as const;
 export type GameplayCaseId = (typeof allGameplayCaseIds)[number];
 export type GameplayPhase = "prepare" | "start" | "verify" | "invalidate";
@@ -1326,6 +1327,21 @@ async function driveGameplay(
         "--output-dir",
         join(root, ".stackanvil", "integration"),
       ]);
+      return;
+    }
+    case "native-horse-armor": {
+      // Six horses stand side-on in a row, one per horse armor material.
+      await Bun.sleep(3500);
+      await ui([
+        "ui",
+        "screenshot",
+        `native-horse-armor-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
+      await Bun.sleep(1500);
       return;
     }
     case "native-equipment-variants": {
