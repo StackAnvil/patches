@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 10:20:02 +0100
+Subject: [PATCH] feat(hud): draw Bedrock boss bars with their native tints
+
+The Bedrock 1.26.60.5 client draws a boss bar as an untinted gray
+background and the gray progress multiplied by the color's tint from its
+color map (0x144b583f0). Those gray sprites have the same rows as Java's
+white bar sprites: the background is (38, 73, 57, 73, 38) and the
+progress (74, 236, 185, 140, 74). Java's colored bar textures cannot
+reproduce the native tints, so a dragon bar showed Java's pink
+(236, 0, 184) where native shows (236, 0, 236).
+
+Receive the tints that ViaBedrock sends on viabedrock:boss_bar_tints_v1,
+keyed by the Java boss event id. On a Bedrock connection, draw a tinted
+bar's background with the white background sprite and its progress with
+the white progress sprite times the tint. Bars without a tint keep Java's
+colored sprites, and notched overlays are unchanged. A disconnect clears
+the tints.
+
+A native client joined to BDS 1.26.66.1 drew the dragon (purple tint
+FF00FF) as (236, 0, 236) with a (74, 0, 74) edge, and the Wither (rebecca
+purple 663399) as (94, 47, 142) over the gray (73, 73, 73) background.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index 561332d874b23ffc047f1926d3d96fee812a7ea2..126292ba81d15a4213d90ceaebad65c867fc0a64 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -34,7 +34,9 @@ import com.viaversion.viafabricplus.bedrock.appearance.BedrockEmotePlayback;
+ 
+ 
+ import com.viaversion.viafabricplus.bedrock.movement.replay.ActorSpatialPayload;
++import com.viaversion.viafabricplus.bedrock.render.BedrockBossBarTints;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockPlayerSkins;
++import com.viaversion.viafabricplus.bedrock.render.BossBarTintPayload;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockNativeResourceTransport;
+ import com.viaversion.viafabricplus.bedrock.render.NativeSkinPayload;
+ import com.viaversion.viafabricplus.bedrock.render.NativeCustomEntityPayload;
+@@ -293,6 +295,10 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+             ClientPlayNetworking.registerReceiver(LocatorBarPayload.TYPE,
+                 (payload, context) -> BedrockLocatorBar.accept(listener.getConnection(), payload.snapshot())));
+         BedrockFog.register();
++        PayloadTypeRegistry.clientboundPlay().register(BossBarTintPayload.TYPE, BossBarTintPayload.CODEC);
++        ClientPlayNetworking.registerGlobalReceiver(BossBarTintPayload.TYPE,
++            (payload, context) -> BedrockBossBarTints.accept(payload.tints()));
++        ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> client.execute(BedrockBossBarTints::clear));
+         PayloadTypeRegistry.clientboundPlay().register(CameraFadePayload.TYPE, CameraFadePayload.CODEC);
+         ClientPlayNetworking.registerGlobalReceiver(CameraFadePayload.TYPE,
+             (payload, context) -> BedrockCameraFade.accept(payload.state()));
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBossHealthOverlay.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBossHealthOverlay.java
+index bbdb144891036c1c511051897bec1792d53173f1..d97e7f28acdf9187d9b2e23479f02a463b541fd8 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBossHealthOverlay.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBossHealthOverlay.java
+@@ -7,7 +7,10 @@ package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
+ 
+ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
++import com.llamalad7.mixinextras.sugar.Local;
++import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+ import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import com.viaversion.viafabricplus.bedrock.render.BedrockBossBarTints;
+ import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiText;
+ import java.util.List;
+ import net.minecraft.client.Minecraft;
+@@ -15,9 +18,12 @@ import net.minecraft.client.gui.Font;
+ import net.minecraft.client.gui.GuiGraphicsExtractor;
+ import net.minecraft.client.gui.components.BossHealthOverlay;
+ import net.minecraft.network.chat.Component;
++import net.minecraft.resources.Identifier;
+ import net.minecraft.util.FormattedCharSequence;
+ import net.minecraft.world.BossEvent;
++import org.spongepowered.asm.mixin.Final;
+ import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
+ import org.spongepowered.asm.mixin.Unique;
+ import org.spongepowered.asm.mixin.injection.At;
+ 
+@@ -46,6 +52,30 @@ public abstract class MixinBossHealthOverlay {
+         original.call(overlay, graphics, x, y, event);
+     }
+ 
++    @Shadow @Final private static Identifier[] BAR_PROGRESS_SPRITES;
++
++    /**
++     * Bedrock draws a boss bar as an untinted gray background and the gray progress multiplied by the color's tint
++     * (color map 0x144b583f0), which are Java's white bar sprites. Keep Java's colored sprites without a native tint.
++     */
++    @WrapOperation(method = "extractBar(Lnet/minecraft/client/gui/GuiGraphicsExtractor;IILnet/minecraft/world/BossEvent;I[Lnet/minecraft/resources/Identifier;[Lnet/minecraft/resources/Identifier;)V",
++            at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/GuiGraphicsExtractor;blitSprite(Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;Lnet/minecraft/resources/Identifier;IIIIIIII)V",
++                    ordinal = 0), require = 1, allow = 1)
++    private void bedrockTintedBar(final GuiGraphicsExtractor graphics, final RenderPipeline pipeline, final Identifier sprite,
++                                  final int textureWidth, final int textureHeight, final int u, final int v, final int x,
++                                  final int y, final int width, final int height, final Operation<Void> original,
++                                  @Local(argsOnly = true) final BossEvent event,
++                                  @Local(argsOnly = true, ordinal = 0) final Identifier[] sprites) {
++        final Integer tint = BedrockInputPermissions.isBedrockConnection() ? BedrockBossBarTints.argb(event.getId()) : null;
++        if (tint == null) {
++            original.call(graphics, pipeline, sprite, textureWidth, textureHeight, u, v, x, y, width, height);
++        } else if (sprites == BAR_PROGRESS_SPRITES) {
++            graphics.blitSprite(pipeline, BedrockBossBarTints.PROGRESS, textureWidth, textureHeight, u, v, x, y, width, height, tint);
++        } else {
++            original.call(graphics, pipeline, BedrockBossBarTints.BACKGROUND, textureWidth, textureHeight, u, v, x, y, width, height);
++        }
++    }
++
+     @WrapOperation(method = "extractRenderState", at = @At(value = "INVOKE", target =
+             "Lnet/minecraft/client/gui/GuiGraphicsExtractor;text(Lnet/minecraft/client/gui/Font;Lnet/minecraft/network/chat/Component;III)V"),
+             require = 1, allow = 1)
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockBossBarTints.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockBossBarTints.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..23829652d5605828052f4f7a5f1e6bcdf9987afc
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockBossBarTints.java
+@@ -0,0 +1,42 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import java.util.HashMap;
++import java.util.Map;
++import java.util.UUID;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.NativeBossBarTints;
++import org.jetbrains.annotations.Nullable;
++
++/**
++ * The native tint of each shown Bedrock boss bar. The Bedrock client draws the gray bar's progress multiplied by the
++ * tint over an untinted gray background, which matches Java's white bar sprites.
++ */
++public final class BedrockBossBarTints {
++    public static final Identifier BACKGROUND = Identifier.withDefaultNamespace("boss_bar/white_background");
++    public static final Identifier PROGRESS = Identifier.withDefaultNamespace("boss_bar/white_progress");
++    private static final Map<UUID, Integer> TINTS = new HashMap<>();
++
++    private BedrockBossBarTints() {
++    }
++
++    /** Replaces every tint with the server's latest snapshot of shown bars. */
++    public static void accept(final NativeBossBarTints tints) {
++        TINTS.clear();
++        for (final NativeBossBarTints.Bar bar : tints.bars()) TINTS.put(bar.id(), bar.rgb());
++    }
++
++    public static void clear() {
++        TINTS.clear();
++    }
++
++    /** The opaque ARGB tint for a Java boss event, or null to keep Java's colored bar. */
++    public static @Nullable Integer argb(final UUID bar) {
++        final Integer rgb = TINTS.get(bar);
++        return rgb == null ? null : 0xFF000000 | rgb;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BossBarTintPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BossBarTintPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9425be972ffadef9e2e136dcfcd7110ef7dac3e
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BossBarTintPayload.java
+@@ -0,0 +1,24 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.NativeBossBarTints;
++
++public record BossBarTintPayload(NativeBossBarTints tints) implements CustomPacketPayload {
++    public static final Type<BossBarTintPayload> TYPE = new Type<>(Identifier.parse(NativeBossBarTints.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, BossBarTintPayload> CODEC = CustomPacketPayload.codec(
++            (payload, buffer) -> NativeBossBarTints.TYPE.write(buffer, payload.tints),
++            buffer -> new BossBarTintPayload(NativeBossBarTints.TYPE.read(buffer)));
++
++    @Override
++    public Type<BossBarTintPayload> type() {
++        return TYPE;
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockBossBarTintsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockBossBarTintsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7144cdab82951a71379224b4e469556e5fcdec0f
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockBossBarTintsTest.java
+@@ -0,0 +1,43 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import java.util.List;
++import java.util.UUID;
++import net.raphimc.viabedrock.api.model.NativeBossBarTints;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++final class BedrockBossBarTintsTest {
++    private static final UUID DRAGON = new UUID(1, 2);
++    private static final UUID WITHER = new UUID(3, 4);
++
++    @AfterEach
++    void clear() {
++        BedrockBossBarTints.clear();
++    }
++
++    @Test
++    void aSnapshotReplacesBarsTheServerNoLongerShows() {
++        BedrockBossBarTints.accept(new NativeBossBarTints(List.of(
++            new NativeBossBarTints.Bar(DRAGON, 0xFF00FF), new NativeBossBarTints.Bar(WITHER, 0x663399))));
++        BedrockBossBarTints.accept(new NativeBossBarTints(List.of(new NativeBossBarTints.Bar(WITHER, 0x663399))));
++
++        assertNull(BedrockBossBarTints.argb(DRAGON));
++        assertEquals(0xFF663399, BedrockBossBarTints.argb(WITHER));
++    }
++
++    @Test
++    void disconnectReturnsBarsToJavaColors() {
++        BedrockBossBarTints.accept(new NativeBossBarTints(List.of(new NativeBossBarTints.Bar(DRAGON, 0xFF00FF))));
++        BedrockBossBarTints.clear();
++
++        assertNull(BedrockBossBarTints.argb(DRAGON));
++    }
++}
