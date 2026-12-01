@@ -12,7 +12,6 @@ One disposition for every remaining limit in [the coverage table](bedrock-covera
 | Server content | Ground dust | Blocked | `GROUND_DUST` is ActorEvent 38, currently dropped; native spawn parameters are unidentified. |
 | Server content | Leads on non-`Leashable` Java types | Blocked | `EntityReferenceTracker.isLeashable` allows only `MOB`/`ABSTRACT_BOAT`. |
 | Server content | Structure animation/export/include players | Blocked | `StructureBlockPackets.mergeJavaEdit` preserves the Bedrock fields; Java's screen cannot edit them. |
-| Server content | Powder-snow climbing/standing | Blocked | `minecraft:can_stand_on_powder_snow` `0x14f5204f3`; actor components never reach the client. |
 | Server content | style_id, unopened-form submit, name-tag 140/81, strider/camel steps, FEED, empty skin, cauldron gate | Blocked (capture) | Send each value from a native server and capture the client result: data-driven style screen, settings form open/closed, name-tag distance 140/81, strider and camel steps, FEED after eating, empty-skin character, cauldron version. |
 | Player inventory and crafting | Complete workbench/recipe families | Blocked + capture | `crafting.crafting_screen` (`0x14f595da4`) resolves; capture each missing recipe family opening on native and add-on. |
 | Player inventory and crafting | Bundle controller input | Blocked | No device or polling source exists in the client. |
