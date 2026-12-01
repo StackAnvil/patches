@@ -277,7 +277,6 @@ const SWEEP_PLAYER_ACTIONS = {
 // Actors the sweep cannot create; other cases capture them.
 const SWEEP_EXCLUDED = {
   dragon_fireball: "only an ender dragon strafing a player creates it; native-dragon-fireball captures it",
-  item: "the native client draws item entities with a hardcoded renderer that the add-on has not reproduced yet, so Java draws them",
   leash_knot: "a leash knot needs a player lead action; native-leash-knot captures it",
 };
 
@@ -378,6 +377,10 @@ define("native-actor-sweep", "entities", async (player) => {
   fixture("minecraft:horse", position(2, 1, 6), "minecraft:leather_horse_armor");
   fixture("minecraft:llama", position(0, 1, 9), "minecraft:white_carpet");
   fixture("minecraft:tropicalfish", position(0, 1, 5));
+  // Dropped items and a falling block reach the native item and falling block renderers.
+  player.dimension.spawnItem(new ItemStack("minecraft:diamond", 5), position(-4, 1, 3));
+  player.dimension.spawnItem(new ItemStack("minecraft:stone", 1), position(4, 1, 3));
+  blockAt(arena.dimension, 6, 3, 3).setType("minecraft:sand");
   // The angry llama spits at the player, creating another non-summonable actor.
   const first = (type) => player.dimension.getEntities({ type: `minecraft:${type}`, tags: [ENTITY_TAG] })[0];
   const llama = first("llama");
@@ -721,6 +724,29 @@ define("native-loyalty-trident", "entities", async (player) => {
   return { enchanted };
 }, (_player, fixture) => ({ passed: fixture.enchanted, observed: fixture,
   expected: "The player holds a loyalty III trident to throw at the wall." }));
+
+const DROPPED_ITEMS = [["minecraft:diamond", 1], ["minecraft:diamond", 64], ["minecraft:stone", 1], ["minecraft:diamond_sword", 1]];
+
+define("native-items", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set noon");
+  player.setGameMode(GameMode.Creative);
+  for (let x = -6; x <= 6; x++) {
+    for (let z = -3; z <= 8; z++) {
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:stone");
+      for (let y = 0; y <= 6; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
+    }
+  }
+  // A row of dropped items: one sprite, a full sprite stack, a block and a hand-equipped sword, then sand that falls.
+  const items = DROPPED_ITEMS.map(([id, count], index) =>
+    player.dimension.spawnItem(new ItemStack(id, count), position(-2.25 + index * 1.5, 0, 3.5)).id);
+  system.runTimeout(() => blockAt(arena.dimension, 0, 6, 5).setType("minecraft:sand"), 50);
+  player.teleport(position(0.5, 0.6, 0.5), { dimension: arena.dimension, facingLocation: position(0.5, 0, 3.5) });
+  await nextTick();
+  return { items: items.length };
+}, (_player, fixture) => ({ passed: fixture.items === DROPPED_ITEMS.length, observed: fixture,
+  expected: "Four dropped items lie in a row and a sand block falls behind them." }));
 
 let dragonFireballs = 0;
 

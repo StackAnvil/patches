@@ -73,6 +73,7 @@ const gameplayCaseIds = [
   "native-dragon-fireball",
   "native-loyalty-trident",
   "native-boat-paddles",
+  "native-items",
   "crafting-manual-sticks",
   "crafting-book-sticks",
   "crafting-bulk-sticks",
@@ -1348,6 +1349,33 @@ async function driveGameplay(
           "--output-dir",
           join(root, ".stackanvil", "integration"),
         ]);
+      }
+      return;
+    }
+    case "native-items": {
+      // Capture the resting items, then the sand while it falls.
+      await Bun.sleep(2000);
+      await ui([
+        "ui",
+        "screenshot",
+        `native-items-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
+      await Bun.sleep(800);
+      for (let shot = 0; shot < 3; shot++) {
+        await ui([
+          "ui",
+          "screenshot",
+          `native-items-${Date.now()}`,
+          "--client",
+          "java",
+          "--output-dir",
+          join(root, ".stackanvil", "integration"),
+        ]);
+        await Bun.sleep(150);
       }
       return;
     }
