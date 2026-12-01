@@ -65,6 +65,7 @@ const gameplayCaseIds = [
   "native-player-projectiles",
   "native-llama-carpet",
   "native-horse-saddle",
+  "native-riders",
   "crafting-manual-sticks",
   "crafting-book-sticks",
   "crafting-bulk-sticks",
@@ -1286,6 +1287,21 @@ async function driveGameplay(
         join(root, ".stackanvil", "integration"),
       ]);
       await Bun.sleep(5000);
+      return;
+    }
+    case "native-riders": {
+      // Three riders sit on a chicken, a minecart and a boat in front of the camera.
+      await Bun.sleep(3500);
+      await ui([
+        "ui",
+        "screenshot",
+        `native-riders-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
+      await Bun.sleep(1500);
       return;
     }
     case "native-horse-saddle": {

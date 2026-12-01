@@ -529,6 +529,69 @@ define("native-tropical-fish", "entities", async (player) => {
   observed: fixture,
   expected: "Six tropical fish show the clownfish, blue dory, yellow tang, black tang, red snapper and moorish idol colors." }));
 
+// Each pair spawns a vehicle and a rider that the ride command seats on it.
+const RIDERS = [
+  ["minecraft:chicken", "minecraft:zombie"],
+  ["minecraft:minecart", "minecraft:villager_v2"],
+  ["minecraft:boat", "minecraft:pig"],
+];
+
+define("native-riders", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set noon");
+  player.addEffect("night_vision", 400, { showParticles: false });
+  player.addEffect("resistance", 400, { amplifier: 255, showParticles: false });
+  player.setGameMode(GameMode.Creative);
+  for (let x = -6; x <= 6; x++) {
+    for (let z = -2; z <= 6; z++) {
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:stone");
+      for (let y = 0; y <= 3; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
+    }
+  }
+  const pairs = RIDERS.map(([vehicleType, riderType], index) => {
+    const at = position(-3.5 + index * 3.5, 0, 4.5);
+    if (vehicleType === "minecraft:minecart") blockAt(arena.dimension, Math.floor(-3.5 + index * 3.5), 0, 4).setType("minecraft:rail");
+    const vehicle = player.dimension.spawnEntity(vehicleType, at);
+    // A chicken only carries a baby zombie, so spawn the jockey rider through its baby spawn event.
+    const rider = riderType === "minecraft:zombie"
+      ? player.dimension.spawnEntity(riderType, at, { spawnEvent: "minecraft:as_baby" })
+      : player.dimension.spawnEntity(riderType, at);
+    vehicle.addTag(`vehicle_${index}`);
+    rider.addTag(`rider_${index}`);
+    for (const entity of [vehicle, rider]) {
+      entity.addTag(ENTITY_TAG);
+      try {
+        entity.addEffect("slowness", 400, { amplifier: 255, showParticles: false });
+      } catch {
+        // Vehicles without effects ignore the slowness.
+      }
+    }
+    // Undead riders would burn at noon.
+    try {
+      rider.addEffect("fire_resistance", 400, { showParticles: false });
+    } catch {
+      // Riders without effects need no protection.
+    }
+    // The ride command seats riders that the rideable component's family filter would refuse.
+    const seated = player.runCommand(`ride @e[tag=rider_${index}] start_riding @e[tag=vehicle_${index},c=1] teleport_rider`)
+      .successCount > 0;
+    return { vehicle: vehicleType, rider: riderType, vehicleId: vehicle.id, riderId: rider.id, seated };
+  });
+  player.teleport(position(0.5, 0, -1.5), { dimension: arena.dimension, facingLocation: position(0.5, 0.8, 4.5) });
+  await nextTick();
+  return { pairs };
+}, (player, fixture) => {
+  const entities = player.dimension.getEntities({ tags: [ENTITY_TAG] });
+  const riding = fixture.pairs.map((pair) => {
+    const vehicle = entities.find((entity) => entity.id === pair.vehicleId);
+    const riders = vehicle?.getComponent("minecraft:rideable")?.getRiders() ?? [];
+    return { rider: pair.rider, riding: riders.some((rider) => rider.id === pair.riderId) };
+  });
+  return { passed: riding.every((entry) => entry.riding), observed: { pairs: fixture.pairs, riding },
+    expected: "A baby zombie rides a chicken, a villager a minecart and a pig a boat." };
+});
+
 define("native-player-projectiles", "entities", async (player) => {
   await prepareArena(player);
   player.runCommand("gamerule doDaylightCycle false");
