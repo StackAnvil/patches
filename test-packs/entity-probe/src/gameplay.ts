@@ -270,7 +270,7 @@ const SWEEP_EXCLUDED = {
   item: "Bedrock item entities have no client entity definition and use the Java item renderer",
   ender_pearl: "a thrown ender pearl needs a player use action",
   fishing_hook: "a fishing hook needs a player casting action",
-  leash_knot: "a leash knot needs a player lead action",
+  leash_knot: "a leash knot needs a player lead action; native-leash-knot captures it",
   lingering_potion: "a lingering potion needs dragon breath",
   thrown_trident: "a trident throw needs a player action; it has no render controllers and keeps Java rendering",
 };
@@ -616,6 +616,41 @@ define("native-sleeping-villager", "entities", async (player) => {
   const villager = player.dimension.getEntities({ tags: [ENTITY_TAG] }).find((entity) => entity.id === fixture.villagerId);
   return { passed: villager !== undefined, observed: { exists: villager !== undefined },
     expected: "A villager claims the bed beside it and lies down at night." };
+});
+
+define("native-leash-knot", "entities", async (player) => {
+  await prepareArena(player);
+  player.runCommand("gamerule doDaylightCycle false");
+  player.runCommand("time set noon");
+  player.addEffect("resistance", 400, { amplifier: 255, showParticles: false });
+  player.setGameMode(GameMode.Creative);
+  for (let x = -3; x <= 3; x++) {
+    for (let z = -2; z <= 5; z++) {
+      blockAt(arena.dimension, x, -1, z).setType("minecraft:stone");
+      for (let y = 0; y <= 3; y++) blockAt(arena.dimension, x, y, z).setType("minecraft:air");
+    }
+  }
+  // The driver uses the fence at eye height while the pig is leashed to the player, which ties a leash knot. The
+  // probe levels the camera, so the post reaches above eye height.
+  for (let y = 0; y <= 3; y++) blockAt(arena.dimension, 0, y, 2).setType("minecraft:oak_fence");
+  const pig = player.dimension.spawnEntity("minecraft:pig", position(1.5, 0, 3.5));
+  pig.addTag(ENTITY_TAG);
+  pig.addEffect("slowness", 400, { amplifier: 255, showParticles: false });
+  let leashed = false;
+  try {
+    pig.getComponent("minecraft:leashable")?.leashTo(player);
+    leashed = true;
+  } catch {
+    leashed = false;
+  }
+  inventory(player).setItem(0, new ItemStack("minecraft:lead", 1));
+  player.teleport(position(0.5, 0, 0.5), { dimension: arena.dimension, facingLocation: position(0.5, 0.8, 2.5) });
+  await nextTick();
+  return { leashed };
+}, (player, fixture) => {
+  const knots = player.dimension.getEntities({ type: "minecraft:leash_knot", location: position(0.5, 2, 2.5), maxDistance: 4 });
+  return { passed: fixture.leashed && knots.length > 0, observed: { leashed: fixture.leashed, knots: knots.length },
+    expected: "A pig's lead ties to the fence through a native leash knot." };
 });
 
 define("native-player-projectiles", "entities", async (player) => {

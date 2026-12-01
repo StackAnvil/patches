@@ -67,6 +67,7 @@ const gameplayCaseIds = [
   "native-horse-saddle",
   "native-riders",
   "native-sleeping-villager",
+  "native-leash-knot",
   "crafting-manual-sticks",
   "crafting-book-sticks",
   "crafting-bulk-sticks",
@@ -1288,6 +1289,22 @@ async function driveGameplay(
         join(root, ".stackanvil", "integration"),
       ]);
       await Bun.sleep(5000);
+      return;
+    }
+    case "native-leash-knot": {
+      // The pig is leashed to the player; using the fence in view ties the knot.
+      await Bun.sleep(2500);
+      await uiMouse(ui, "right", 300);
+      await Bun.sleep(3000);
+      await ui([
+        "ui",
+        "screenshot",
+        `native-leash-knot-${Date.now()}`,
+        "--client",
+        "java",
+        "--output-dir",
+        join(root, ".stackanvil", "integration"),
+      ]);
       return;
     }
     case "native-sleeping-villager": {
