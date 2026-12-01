@@ -317,6 +317,13 @@ four copies by stack size with the renderer-wide random offsets
 tessellates the block like terrain at the actor position; StackAnvil
 draws terrain with Java block models, so it uses the same block model.
 
+Flat dropped items draw the native extruded icon mesh: the Bedrock item
+icon from item_texture.json (VanillaItemIcons lists the keys that differ
+from the identifier), extruded one texel deep like attachable texture
+meshes, under "entity_alphatest" or "entity_alphatest_glint" with the
+item glint. Block items keep the block model StackAnvil uses for
+terrain, and items without a Bedrock icon keep their Java item model.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index aaa4948537864b108b8de71216865f4286f1946b..c04535a068d1ae8ee9db4720a802ece151658982 100644
 --- a/build.gradle.kts
@@ -686,6 +693,115 @@ index 0000000000000000000000000000000000000000..779a8f90d9014eda0a69ffde760d0430
 +            }
 +        }
 +        return builtinGeometries;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemTextures.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemTextures.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb0b325254037013e157d6fd3bf17961d4abb1f4
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemTextures.java
+@@ -0,0 +1,103 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import java.awt.image.BufferedImage;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CompletionException;
++import java.util.concurrent.ConcurrentHashMap;
++import net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary;
++import net.raphimc.viabedrock.api.resourcepack.definition.TextureDefinitions;
++import net.raphimc.viabedrock.api.resourcepack.definition.VanillaItemIcons;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++
++/**
++ * Bedrock item icons for actors that draw items, such as dropped items. The icons come from the same native actor
++ * layers as actor textures: the vanilla packs of the selected base game version and the server packs above them.
++ */
++public final class BedrockItemTextures {
++    private static ResourcePackStorage source;
++    private static CompletableFuture<BedrockItemTextures> textures;
++
++    private final ResourcePackStorage packs;
++    private final TextureDefinitions definitions;
++    private final Map<String, Icon> icons = new ConcurrentHashMap<>();
++
++    private BedrockItemTextures(final ResourcePackStorage packs) {
++        this.packs = packs;
++        this.definitions = new TextureDefinitions(packs);
++    }
++
++    /** The resolved icons for an accepted resource generation, or null while they load. */
++    public static synchronized BedrockItemTextures get(final ResourcePackStorage accepted) {
++        if (source != accepted) {
++            source = accepted;
++            textures = BedrockActorDependencies.get(accepted).thenApply(resolved -> {
++                try {
++                    return of(resolved);
++                } catch (IOException invalid) {
++                    throw new CompletionException(invalid);
++                }
++            });
++        }
++        // A failed load leaves dropped items on their fallback mesh instead of failing every frame.
++        return textures.isCompletedExceptionally() ? null : textures.getNow(null);
++    }
++
++    /** Item icon packs from the native actor layers: their manifests, materials, item textures and the item glint. */
++    static BedrockItemTextures of(final BedrockActorDependencies.Resolved resolved) throws IOException {
++        final List<NativeActorLibrary.Layer> layers = new ArrayList<>();
++        for (final var layer : resolved.layers()) {
++            final Map<String, byte[]> files = new LinkedHashMap<>();
++            layer.resources().forEach((path, bytes) -> {
++                if (path.equals("manifest.json") || path.startsWith("materials/")
++                        || path.equals("textures/item_texture.json") || path.startsWith("textures/items/")
++                        || path.startsWith("textures/misc/enchanted_item_glint")) files.put(path, bytes);
++            });
++            layers.add(new NativeActorLibrary.Layer(layer.server(), files));
++        }
++        return new BedrockItemTextures(ResourcePackStorage.nativeActors(layers, resolved.library().baseGameVersion()));
++    }
++
++    public ResourcePackStorage packs() { return this.packs; }
++
++    /**
++     * The icon of an item identifier, or null when no pack defines one. Most vanilla icons use the identifier's path
++     * as their item_texture.json key; VanillaItemIcons lists the exceptions.
++     */
++    public Icon icon(final String identifier) {
++        final Icon icon = this.icons.computeIfAbsent(identifier, this::resolve);
++        return icon == Icon.MISSING ? null : icon;
++    }
++
++    /** A texture of these packs by path, such as the item glint, or null when none defines it. */
++    public BufferedImage image(final String path) {
++        for (final var pack : this.packs.getPackStackTopToBottom()) {
++            final var image = pack.content().getShortnameImage(path);
++            if (image != null) return image.getImage();
++        }
++        return null;
++    }
++
++    private Icon resolve(final String identifier) {
++        String key = VanillaItemIcons.icon(identifier);
++        if (key == null) key = identifier.substring(identifier.indexOf(':') + 1);
++        final var entries = this.definitions.itemTextures().get(key);
++        if (entries == null || entries.isEmpty()) return Icon.MISSING;
++        final String path = entries.getFirst().texturePath();
++        final BufferedImage image = this.image(path);
++        return image == null ? Icon.MISSING : new Icon(path, image);
++    }
++
++    public record Icon(String path, BufferedImage image) {
++        private static final Icon MISSING = new Icon("", null);
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPlayerControllers.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPlayerControllers.java
@@ -1362,6 +1478,44 @@ index 0000000000000000000000000000000000000000..95c3f2b47e300df04a4d0d28dcb28825
 +        return LightCoordsUtil.pack(block, sky);
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockItemActorMeshes.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockItemActorMeshes.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..29a081ae01f58b63ad1dcee5959ad7e520bfca8c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockItemActorMeshes.java
+@@ -0,0 +1,32 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockItemTextures;
++import java.util.Map;
++import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
++
++/**
++ * Flat item meshes for actors that draw items. The native in-hand item renderer extrudes the item icon one texel deep,
++ * the same extrusion that attachable texture meshes use, so the icon becomes a 16 by 16 pixel voxel sheet that stands
++ * upright and centered on its origin.
++ */
++final class BedrockItemActorMeshes {
++    private static final String SOURCE = """
++            {"description":{"identifier":"geometry.item_actor","texture_width":16,"texture_height":16},"bones":[
++              {"name":"item","pivot":[0,0,0],"texture_meshes":[
++                {"texture":"default","position":[0,0,0],"local_pivot":[8,0.5,8],"rotation":[90,0,0]}]}]}
++            """;
++
++    private BedrockItemActorMeshes() {}
++
++    /** The extruded mesh of an icon. */
++    static BedrockGeometryModel mesh(final BedrockItemTextures.Icon icon) {
++        return BedrockTextureMeshes.materialize(JsonParser.parseString(SOURCE).getAsJsonObject(), icon.image(), icon.path(),
++                Map.of("default", icon.path()));
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockNativeArmorModel.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockNativeArmorModel.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..f496d0a2df372954ba9bf3b7325a13332c83e776
@@ -1423,10 +1577,10 @@ index 0000000000000000000000000000000000000000..f496d0a2df372954ba9bf3b7325a1333
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorRenderer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4816fcd4a273f01f78b5556950b85251615f77ba
+index 0000000000000000000000000000000000000000..5602fa2908b572ff5de96a5b3698729f2e25ec2e
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorRenderer.java
-@@ -0,0 +1,930 @@
+@@ -0,0 +1,1003 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1442,6 +1596,8 @@ index 0000000000000000000000000000000000000000..4816fcd4a273f01f78b5556950b85251
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockBoneAnimation;
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockEntityResources;
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockHardcodedActor;
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockItemTextures;
++import net.minecraft.core.registries.BuiltInRegistries;
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockWorldActorAppearance;
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockParticleAttachment;
 +import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
@@ -1519,6 +1675,8 @@ index 0000000000000000000000000000000000000000..4816fcd4a273f01f78b5556950b85251
 +    private static final EquipmentSlot[] EQUIPMENT_SLOTS = EquipmentSlot.values();
 +    private static final HumanoidArm[] ARMS = HumanoidArm.values();
 +    private final Map<Entity, Actor> actors = new WeakHashMap<>();
++    private final Map<TextureKey, Model<EntityRenderState>> itemModels = new HashMap<>();
++    private final Map<ResourcePackStorage, BedrockActorMaterialDefinitions> itemMaterials = new HashMap<>();
 +    /** Item entities and falling blocks drawn by the native paths, with their Java renderer for its block state. */
 +    private final Map<Entity, EntityRenderer<Entity, ?>> nativeItems = new WeakHashMap<>();
 +    private final Set<String> reported = new HashSet<>();
@@ -1547,6 +1705,7 @@ index 0000000000000000000000000000000000000000..4816fcd4a273f01f78b5556950b85251
 +    public void clear() {
 +        this.textures.values().forEach(Minecraft.getInstance().getTextureManager()::release);
 +        this.textures.clear(); this.models.clear(); this.renderTypes.clear(); this.actors.clear(); this.appearances.clear(); this.nativeItems.clear();
++        this.itemModels.clear(); this.itemMaterials.clear();
 +        this.reported.clear();
 +        this.locators.clear(); this.effectModels.clear();
 +        this.accepted = null; this.level = null;
@@ -2067,6 +2226,7 @@ index 0000000000000000000000000000000000000000..4816fcd4a273f01f78b5556950b85251
 +        Minecraft.getInstance().getItemModelResolver().updateForTopItem(render, stack, ItemDisplayContext.NONE, item.level(), item, item.getId());
 +        if (render.isEmpty()) return;
 +        state.item = render;
++        state.itemMesh = render.usesBlockLight() ? null : this.itemMesh(stack, item, partial);
 +        final float time = (item.getAge() + partial) * .05F;
 +        // The native renderer skips the 0.2 lift only for items with an untraced flag (Item + 0x131 bit 0); a native
 +        // capture shows swords, sprites and blocks all lifted.
@@ -2075,6 +2235,65 @@ index 0000000000000000000000000000000000000000..4816fcd4a273f01f78b5556950b85251
 +        state.itemScale = render.usesBlockLight() ? .25F : .3F;
 +        final int count = stack.getCount();
 +        state.itemCopies = count < 2 ? 1 : count < 6 ? 2 : count < 21 ? 3 : 4;
++    }
++
++    /**
++     * The native flat item mesh with its Bedrock icon, or null when no Bedrock icon exists for the item, such as a
++     * server's custom item without a vanilla icon. Block items keep the block model that StackAnvil uses for terrain.
++     */
++    private ItemMesh itemMesh(final ItemStack stack, final ItemEntity item, final float partial) {
++        final var accepted = BedrockActorResources.get();
++        if (accepted == null) return null;
++        final var icons = BedrockItemTextures.get(accepted);
++        if (icons == null) return null;
++        final var icon = icons.icon(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
++        if (icon == null) return null;
++        final var key = new TextureKey(icons.packs(), icon.path());
++        final var model = this.itemModels.computeIfAbsent(key, _ -> {
++            try {
++                return BedrockGeometry.entityModel(BedrockItemActorMeshes.mesh(icon), Set.of("item"));
++            } catch (RuntimeException unsupported) {
++                return null;
++            }
++        });
++        if (model == null) return null;
++        final var materials = this.itemMaterials.computeIfAbsent(icons.packs(), BedrockActorMaterialDefinitions::load);
++        final boolean foil = stack.hasFoil();
++        final var material = materials.worldActorMaterial(foil ? "entity_alphatest_glint" : "entity_alphatest", null, null).orElse(null);
++        if (material == null) return null;
++        final List<Identifier> bindings = new ArrayList<>();
++        bindings.add(this.registeredTexture(key, icon.image()));
++        if (material.textureCount() > 1) {
++            final String glint = "textures/misc/enchanted_item_glint";
++            final var glintImage = icons.image(glint);
++            if (glintImage == null) return null;
++            bindings.add(this.registeredTexture(new TextureKey(icons.packs(), glint), glintImage));
++        }
++        final RenderType type;
++        if (material.glint()) {
++            final var frame = BedrockActorGlintFrames.current() != null ? BedrockActorGlintFrames.current()
++                    : new BedrockActorGlintFrames.Frame((item.tickCount + partial) / 20F, .5F, .5F);
++            type = BedrockActorRenderTypes.createFrameGlint(bindings, material, false, 1F, frame, .5F, .5F,
++                    BedrockActorRenderTypes.usesNetherLighting());
++        } else {
++            type = this.renderTypes.computeIfAbsent(new MaterialKey(bindings, material, false, 1F, BedrockActorUvTransform.IDENTITY,
++                    BedrockActorRenderTypes.usesNetherLighting(), null), materialKey -> BedrockActorRenderTypes.create(materialKey.textures(),
++                    materialKey.material(), false, 1F, materialKey.uv(), materialKey.nether(), null));
++        }
++        return new ItemMesh(model, type);
++    }
++
++    private Identifier registeredTexture(final TextureKey key, final java.awt.image.BufferedImage image) {
++        return this.textures.computeIfAbsent(key, _ -> {
++            final var pixels = new NativeImage(image.getWidth(), image.getHeight(), false);
++            for (int y = 0; y < image.getHeight(); y++) for (int x = 0; x < image.getWidth(); x++) {
++                final int argb = image.getRGB(x, y);
++                pixels.setPixelABGR(x, y, (argb & 0xFF00FF00) | ((argb & 0xFF) << 16) | ((argb >>> 16) & 0xFF));
++            }
++            final var id = Identifier.fromNamespaceAndPath("viafabricplus-bedrock", this.textureRoot + "item_" + this.textures.size());
++            Minecraft.getInstance().getTextureManager().register(id, new DynamicTexture(id::toString, pixels));
++            return id;
++        });
 +    }
 +
 +    private static void submitItem(final State state, final PoseStack poses, final SubmitNodeCollector nodes) {
@@ -2090,7 +2309,13 @@ index 0000000000000000000000000000000000000000..4816fcd4a273f01f78b5556950b85251
 +                    final int at = (copy - 1) * 3;
 +                    poses.translate(ITEM_COPY_OFFSETS[at] * spread, ITEM_COPY_OFFSETS[at + 1] * spread, ITEM_COPY_OFFSETS[at + 2] * spread);
 +                }
-+                state.item.submit(poses, nodes, state.lightCoords, OverlayTexture.NO_OVERLAY, state.outlineColor);
++                if (state.itemMesh != null) {
++                    // Native geometry space: the mesh is in pixels with y up, centered on its origin.
++                    poses.scale(-1F, -1F, 1F);
++                    poses.translate(0F, -1.5F, 0F);
++                    nodes.submitModel(state.itemMesh.model(), state, poses, state.itemMesh.type(), state.lightCoords,
++                            OverlayTexture.NO_OVERLAY, state.outlineColor);
++                } else state.item.submit(poses, nodes, state.lightCoords, OverlayTexture.NO_OVERLAY, state.outlineColor);
 +                poses.popPose();
 +            }
 +        } finally { poses.popPose(); }
@@ -2319,6 +2544,7 @@ index 0000000000000000000000000000000000000000..4816fcd4a273f01f78b5556950b85251
 +        private BedrockHardcodedActor hardcoded;
 +        private Rope rope;
 +        private ItemStackRenderState item;
++        private ItemMesh itemMesh;
 +        private MovingBlockRenderState movingBlock;
 +        private float itemBob, itemSpin, itemScale;
 +        private int itemCopies;
@@ -2355,6 +2581,7 @@ index 0000000000000000000000000000000000000000..4816fcd4a273f01f78b5556950b85251
 +    private record Draw(Model<EntityRenderState> model, RenderType type, boolean ignoreLighting, boolean useOverlay) {}
 +    private record WornArmor(EquipmentSlot slot, ItemStack stack) {}
 +    private record Rope(RenderType type, float[] points, int count) {}
++    private record ItemMesh(Model<EntityRenderState> model, RenderType type) {}
 +    private record HeldItem(ItemStackRenderState item, Matrix4f arm, boolean left, boolean baby) {}
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/entityculling/BedrockEntityCulling.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/entityculling/BedrockEntityCulling.java
@@ -2541,6 +2768,40 @@ index 11be60bc8914b98ae723b1e1dc8400a997777ef9..894d88b41ef75db8ad8aa41e9a55c5b1
      private static NativeActorLibrary.Layer layer(final Map<String, byte[]> resources) {
          final var files = new java.util.HashMap<>(resources);
          files.put("manifest.json", bytes("{\"format_version\":2,\"header\":{\"name\":\"test\",\"uuid\":\"" + java.util.UUID.randomUUID()
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemTexturesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemTexturesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8bde9e3395ecdcd0a2437ab7794a830d3ab706b
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemTexturesTest.java
+@@ -0,0 +1,28 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import java.util.List;
++import org.junit.jupiter.api.Assumptions;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class BedrockItemTexturesTest {
++    @Test
++    void bundledItemIconsResolveByIdentifierPathAndListedExceptions() throws Exception {
++        Assumptions.assumeTrue(BedrockItemTextures.class.getResource("/assets/viafabricplus-bedrock/builtin/manifest.json") != null);
++        final var icons = BedrockItemTextures.of(BedrockActorDependencies.merge(BedrockBuiltinAssets.load().library(), List.of()));
++        final var diamond = icons.icon("minecraft:diamond");
++        assertNotNull(diamond);
++        assertEquals("textures/items/diamond", diamond.path());
++        assertEquals(16, diamond.image().getWidth());
++        // The golden spear's icon key differs from its identifier.
++        assertNotNull(icons.icon("minecraft:golden_spear"));
++        assertNull(icons.icon("minecraft:not_an_item"));
++        assertNotNull(icons.image("textures/misc/enchanted_item_glint"));
++    }
++}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPlayerControllersTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPlayerControllersTest.java
 index 9f2dcd6bdbafabe662a1baa6f9dc04473a517adf..1517c7de8aabbbb87df19e7ddf27e4a37318300d 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPlayerControllersTest.java
