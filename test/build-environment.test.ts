@@ -52,7 +52,10 @@ test("the target JDK replaces the host runtime without changing the host environ
   process.env["STACKANVIL_JAVA_17"] = home;
   const environment = await buildEnvironment("17");
   expect(environment["JAVA_HOME"]).toBe(home);
-  expect(environment["PATH"]?.split(delimiter)[0]).toBe(join(home, "bin"));
+  // Windows keeps the host's `Path` spelling, and the child must see exactly one search path.
+  const pathKeys = Object.keys(environment).filter((key) => key.toUpperCase() === "PATH");
+  expect(pathKeys).toHaveLength(1);
+  expect(environment[pathKeys[0] ?? "PATH"]?.split(delimiter)[0]).toBe(join(home, "bin"));
   expect(process.env["JAVA_HOME"]).toBe(hostHome);
   expect(process.env["PATH"]).toBe(hostPath);
 });
