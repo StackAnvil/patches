@@ -34,7 +34,7 @@ boxed-in trials). Without a request Java left the player inside the hull, so it
 fell through the boat. Other vehicles have no capture and send no exit.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 15d74700173832fc808dcc8d0c022aef40a06e15..8bc2019439528f7a4cd22b66e109f0ad30fc0075 100644
+index 15d74700173832fc808dcc8d0c022aef40a06e15..1479cf7b9bb65e9339b0e43df4a7bbc6c02ad8e8 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 @@ -25,6 +25,7 @@ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
@@ -67,10 +67,11 @@ index 15d74700173832fc808dcc8d0c022aef40a06e15..8bc2019439528f7a4cd22b66e109f0ad
  
      private final AtomicInteger teleportId = new AtomicInteger(1);
      private final GameSessionStorage gameSession;
-@@ -101,8 +107,10 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -101,8 +107,11 @@ public class ClientPlayerEntity extends PlayerEntity {
  
      // Riding
      private boolean requestedDismount = false;
++    private boolean dismountSneakHeld;
 +    private Position3f requestedDismountExit;
      private long predictedVehicleRuntimeId = -1;
      private Position3f previousVehiclePosition;
@@ -78,19 +79,46 @@ index 15d74700173832fc808dcc8d0c022aef40a06e15..8bc2019439528f7a4cd22b66e109f0ad
  
      // Misc data
      private GameType gameType;
-@@ -158,8 +166,9 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -155,12 +164,35 @@ public class ClientPlayerEntity extends PlayerEntity {
+         this.prevPosition = this.position;
+         this.prevOnGround = this.onGround;
+         this.prevInputFlags = this.inputFlags;
++    }
  
-         if (this.mountRuntimeId != -1 && this.sneaking && !this.requestedDismount
+-        if (this.mountRuntimeId != -1 && this.sneaking && !this.requestedDismount
++    /**
++     * Native 1.26.60.5 sends the stop-riding interact on the tick of the sneak press, before that tick's input, which
++     * already reports the exit as the player's own position. The press never becomes sneak input: native sent no sneak
++     * or raw sneak flags until the key was released. Paired horse trials on BDS 1.26.66.1 rejected add-on exits that
++     * reported a sneaking rider for a few ticks first.
++     *
++     * @param rawSneaking whether the sneak key is physically held
++     * @return whether this tick's sneak input belongs to a dismount press
++     */
++    public boolean dismountOnSneakPress(final boolean rawSneaking) {
++        if (this.mountRuntimeId != -1 && this.inputFlags.contains(InputFlag.SHIFT) && !this.requestedDismount && !this.dismountSneakHeld
                  && this.user.get(PlayerInputStorage.class).permissions().allows(PlayerInputPermissions.Control.DISMOUNT)) {
 -            PlayerActionPacketFactory.sendBedrockDismount(this.user, this.mountRuntimeId);
 -            this.requestedDismount = true;
 +            final EntityTracker entityTracker = this.user.get(EntityTracker.class);
 +            final Entity vehicle = entityTracker == null ? null : entityTracker.getEntityByRid(this.mountRuntimeId);
 +            this.requestDismount(vehicle == null ? null : this.dismountExit(vehicle));
++            this.dismountSneakHeld = true;
          }
++        final boolean held = this.dismountSneakHeld;
++        if (held && !rawSneaking && !this.inputFlags.contains(InputFlag.SHIFT)) {
++            this.dismountSneakHeld = false;
++        }
++        return held;
++    }
++
++    /** Whether the player asked to leave its vehicle and now reports the exit spot until the server unlinks it. */
++    public boolean isLeavingVehicle() {
++        return this.mountRuntimeId != -1 && this.requestedDismount && this.requestedDismountExit != null;
      }
  
-@@ -541,10 +550,75 @@ public class ClientPlayerEntity extends PlayerEntity {
+     public void sendPlayerPositionPacketToClient(final Set<Relative> relatives) {
+@@ -541,10 +573,78 @@ public class ClientPlayerEntity extends PlayerEntity {
              return;
          }
  
@@ -121,6 +149,9 @@ index 15d74700173832fc808dcc8d0c022aef40a06e15..8bc2019439528f7a4cd22b66e109f0ad
 +        this.sendDismountRequest(exit == null ? null : exit.add(0F, this.eyeOffset(), 0F));
 +        this.requestedDismount = true;
 +        this.requestedDismountExit = exit;
++        if (exit != null) {
++            this.setPosition(exit.add(0F, this.eyeOffset(), 0F));
++        }
 +    }
 +
 +    /** Sends the stop-riding interact with the exit's eye position, or without a position when no exit fits. */
@@ -168,7 +199,7 @@ index 15d74700173832fc808dcc8d0c022aef40a06e15..8bc2019439528f7a4cd22b66e109f0ad
      }
  
      public void scheduleDismountPositionCorrection() {
-@@ -589,12 +663,14 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -589,12 +689,14 @@ public class ClientPlayerEntity extends PlayerEntity {
                  : Position3f.ZERO;
          this.predictedVehicleRuntimeId = vehicle.runtimeId();
          this.previousVehiclePosition = vehicle.position();
@@ -413,6 +444,75 @@ index 9909bd219d2b3e41a7846fdab7a023fda5342c62..5eda0050415268f23579f1902970f1ad
          dismountPacket.sendToServer(BedrockProtocol.class);
      }
  
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 1208a881d2d6e3be5399247f85238c2ab8749e0a..a410567d9fdd81d6975069002715ce9f00b446b5 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -77,6 +77,7 @@ import net.raphimc.viabedrock.protocol.rewriter.item.AdventureModeBlocks;
+ import net.raphimc.viabedrock.protocol.storage.*;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
++import java.util.EnumSet;
+ import java.util.Set;
+ import java.util.UUID;
+ import java.util.concurrent.ThreadLocalRandom;
+@@ -85,6 +86,8 @@ import java.util.logging.Level;
+ public final class ClientPlayerPackets {
+ 
+     private static final float GROUNDED_BOAT_FALL = -0.0392F;
++    private static final Set<PlayerAuthInputData> DISMOUNT_SNEAK_EVENTS = EnumSet.of(PlayerAuthInputData.SneakCurrentRaw,
++            PlayerAuthInputData.SneakPressedRaw, PlayerAuthInputData.SneakReleasedRaw);
+     private static final int CREDITS_START = 0;
+     private static final int CREDITS_END = 1;
+ 
+@@ -762,15 +765,20 @@ public final class ClientPlayerPackets {
+             final Position3f prevPosition = clientPlayer.prevPosition();
+             final boolean prevOnGround = clientPlayer.prevOnGround();
+             final Set<InputFlag> prevInputFlags = clientPlayer.prevInputFlags();
+-            final Entity vehicle = predictedVehicle(entityTracker, clientPlayer);
++            final PlayerInputStorage playerInput = wrapper.user().get(PlayerInputStorage.class);
++            final boolean dismountSneak = clientPlayer.dismountOnSneakPress(playerInput.rawInput().sneaking());
++            final Entity mountedVehicle = predictedVehicle(entityTracker, clientPlayer);
++            // A rider that asked to leave reports its exit spot on foot, as native does, until the server unlinks it.
++            final boolean leavingVehicle = clientPlayer.isLeavingVehicle();
++            final Entity vehicle = leavingVehicle ? null : mountedVehicle;
+             final VehiclePredictionStorage vehicleStorage = wrapper.user().get(VehiclePredictionStorage.class);
+-            final CompletedPredictions predictions = completedPredictions(predictionStorage, vehicleStorage, vehicle, clientPlayer.javaPosition());
++            final CompletedPredictions predictions = completedPredictions(predictionStorage, vehicleStorage, mountedVehicle, clientPlayer.javaPosition());
+             final PlayerPrediction prediction = predictions.player();
+-            final VehiclePrediction vehiclePrediction = predictions.vehicle();
++            final VehiclePrediction vehiclePrediction = leavingVehicle ? null : predictions.vehicle();
+             if (vehiclePrediction != null) {
+                 vehicle.setPredictedJavaPosition(vehiclePrediction.position());
+             }
+-            final boolean completedPrediction = prediction != null && vehicle == null
++            final boolean completedPrediction = prediction != null && mountedVehicle == null
+                     && clientPlayer.isInitiallySpawned() && !clientPlayer.isDead() && clientPlayer.dimensionChangeInfo() == null
+                     && clientPlayer.updatePredictionPosition(prediction.position());
+             clientPlayer.tick();
+@@ -803,8 +811,11 @@ public final class ClientPlayerPackets {
+                 return;
+             }
+ 
+-            final PlayerInputStorage playerInput = wrapper.user().get(PlayerInputStorage.class);
+-            clientPlayer.authInputData().addAll(playerInput.takeButtonEvents());
++            final Set<PlayerAuthInputData> buttonEvents = playerInput.takeButtonEvents();
++            if (dismountSneak) {
++                buttonEvents.removeAll(DISMOUNT_SNEAK_EVENTS);
++            }
++            clientPlayer.authInputData().addAll(buttonEvents);
+             clientPlayer.addAuthInputData(PlayerAuthInputData.BlockBreakingDelayEnabled);
+             if (completedPrediction ? prediction.verticalCollision() : clientPlayer.isOnGround()) {
+                 clientPlayer.addAuthInputData(PlayerAuthInputData.VerticalCollision);
+@@ -830,7 +841,7 @@ public final class ClientPlayerPackets {
+             if (clientPlayer.inputFlags().contains(InputFlag.SPRINT)) {
+                 clientPlayer.addAuthInputData(PlayerAuthInputData.SprintDown, PlayerAuthInputData.Sprinting);
+             }
+-            if (clientPlayer.inputFlags().contains(InputFlag.SHIFT) && !prevInputFlags.contains(InputFlag.SHIFT)) {
++            if (clientPlayer.inputFlags().contains(InputFlag.SHIFT) && !prevInputFlags.contains(InputFlag.SHIFT) && !dismountSneak) {
+                 clientPlayer.setSneaking(true);
+             }
+             if (prevInputFlags.contains(InputFlag.SHIFT) && !clientPlayer.inputFlags().contains(InputFlag.SHIFT)) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
 index f4be3d7db3117ed0821e8b24bf58570155b63667..5994671e9fb2541b6c071de8fb88584a8e905bc6 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
@@ -558,10 +658,33 @@ index 0000000000000000000000000000000000000000..f06475c05f6c8da02fce95cff5a9e1ea
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java
-index 3f21a65bd66aeb9c322a87dc1b0d4f1bd80ab90a..3dccd2e19ffaf7e355fcfb835eae89473d4fe9ec 100644
+index 3f21a65bd66aeb9c322a87dc1b0d4f1bd80ab90a..bee3ea61f8a46929407ac8bfe6ddb6a8613c2d76 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/EntityTrackerTest.java
-@@ -176,6 +176,41 @@ class EntityTrackerTest {
+@@ -15,6 +15,7 @@ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ActorLinkType;
++import net.raphimc.viabedrock.protocol.data.enums.java.InputFlag;
+ import net.raphimc.viabedrock.protocol.model.EntityLink;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+@@ -25,11 +26,14 @@ import java.lang.reflect.Proxy;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.util.ArrayList;
++import java.util.EnumSet;
+ import java.util.List;
+ import java.util.UUID;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
+ import static org.junit.jupiter.api.Assertions.assertSame;
++import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.junit.jupiter.api.Assumptions.assumeTrue;
+ 
+ class EntityTrackerTest {
+@@ -176,6 +180,93 @@ class EntityTrackerTest {
          assertEquals(List.of(), second.passengers());
      }
  
@@ -598,6 +721,58 @@ index 3f21a65bd66aeb9c322a87dc1b0d4f1bd80ab90a..3dccd2e19ffaf7e355fcfb835eae8947
 +        assertEquals(List.of(new Position3f(50.5F, 102.62001F, 52.5F)), requests);
 +        assertEquals(new Position3f(50.5F, 102.62001F, 52.5F), player.position());
 +        assertEquals(-1, player.mountEntityRuntimeId());
++    }
++
++    @Test
++    void sneakPressLeavesOnItsOwnTickWithoutBecomingSneakInput() {
++        final Object[] storages = new Object[2];
++        final UserConnection user = (UserConnection) Proxy.newProxyInstance(UserConnection.class.getClassLoader(),
++                new Class<?>[]{UserConnection.class}, (proxy, method, args) -> method.getName().equals("get")
++                        ? args[0] == PlayerInputStorage.class ? storages[0] : args[0] == EntityTracker.class ? storages[1] : null
++                        : null);
++        storages[0] = new PlayerInputStorage(user);
++        final EntityTracker tracker = new EntityTracker(user);
++        storages[1] = tracker;
++        final Position3f exit = new Position3f(50.3F, 101F, 52.5F);
++        final List<Position3f> requests = new ArrayList<>();
++        final ClientPlayerEntity player = new ClientPlayerEntity(user, 1, UUID.randomUUID(),
++                new PlayerAbilities(1, (byte) 0, (byte) 0)) {
++            @Override
++            protected Position3f dismountExit(final Entity vehicle) {
++                return exit;
++            }
++
++            @Override
++            protected void sendDismountRequest(final Position3f eye) {
++                requests.add(eye);
++            }
++
++            @Override
++            public void scheduleDismountPositionCorrection() {
++            }
++        };
++        tracker.addEntity(player, false);
++        final Entity horse = tracker.addEntity(10, 100, EntityTypes26_3.HORSE.identifier(), EntityTypes26_3.HORSE);
++        horse.setPosition(new Position3f(50.5F, 101F, 53.5F));
++        tracker.applyEntityLink(link(horse.uniqueId(), player.uniqueId(), ActorLinkType.Riding));
++        final Position3f eye = new Position3f(50.3F, 102.62001F, 52.5F);
++
++        // Native 1.26.60.5 sends the interact on the press tick, and that tick's input already stands at the exit.
++        player.setInputFlags(EnumSet.of(InputFlag.SHIFT));
++        assertTrue(player.dismountOnSneakPress(true));
++        assertEquals(List.of(eye), requests);
++        assertTrue(player.isLeavingVehicle());
++        assertEquals(eye, player.position());
++
++        // The held key stays the dismount press after the unlink, through the tick that releases it.
++        tracker.applyEntityLink(link(horse.uniqueId(), player.uniqueId(), ActorLinkType.None));
++        assertFalse(player.isLeavingVehicle());
++        assertTrue(player.dismountOnSneakPress(true));
++        player.setInputFlags(EnumSet.noneOf(InputFlag.class));
++        assertTrue(player.dismountOnSneakPress(false));
++        assertFalse(player.dismountOnSneakPress(false));
++        assertEquals(List.of(eye), requests);
++        assertEquals(eye, player.position());
 +    }
 +
      @Test
