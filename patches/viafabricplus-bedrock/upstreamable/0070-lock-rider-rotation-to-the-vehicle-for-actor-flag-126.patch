@@ -64,6 +64,19 @@ camera function 0x146f31d20 uses the radius override instead of the
 orbit definition's radius. The add-on uses data 134 as the Java
 third-person camera distance while the local player rides.
 
+The relax override feeds camera avoidance. The component access lists
+0x146fe39a0 and 0x146fe8590 of CameraAvoidanceSystem include
+SeatCameraRelaxDistanceSmoothingOverrideComponent beside
+CameraAvoidanceComponent. Avoidance moves a blocked camera in at once and
+moves a free camera out with a damped spring, as ViaBedrock's
+CameraAvoidance does with a spring override. The vanilla camera presets
+use spring 0, so only the happy ghast seat (radius 8, smoothing 6)
+relaxes. The add-on applies that spring, per rendered frame, to the
+distance left after Java's camera collision. In paired BDS recordings of
+mounting a harnessed happy ghast in third person, native and the add-on
+both eased the camera out to the seat radius in under a second and
+snapped it back in on dismount.
+
 Mount rotation
 --------------
 Java's AbstractHorse.addPassenger snaps every new rider to the vehicle's
@@ -77,7 +90,6 @@ they differed by up to 0.4 blocks.
 
 Limits
 ------
-- Java has no camera relax-distance smoothing, so data 135 is not used.
 - When riding starts, 0x140ba8710 snaps the rider's yaw and previous
   yaw to the vehicle yaw plus data 60. It does this only when an actor
   field at +0x238 bit 0 is set, which was not identified. The add-on
@@ -189,10 +201,10 @@ index 523bb5af8490f0bae26fe7f7f8ea0520fdf1d95f..e6c85e752f51c8f7a3b4ad4778e7cfc7
          if (!BedrockInputPermissions.isBedrockConnection()) {
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinSeatCameraRadius.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinSeatCameraRadius.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ec5a2f6b199824c21742f2a2d3b7c7f1f6ceb6bf
+index 0000000000000000000000000000000000000000..590fac54966ceeebc2030415c003c6514d3ebf0f
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinSeatCameraRadius.java
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,57 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -200,42 +212,62 @@ index 0000000000000000000000000000000000000000..ec5a2f6b199824c21742f2a2d3b7c7f1
 + */
 +package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
 +
++import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
++import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 +import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
 +import com.viaversion.viafabricplus.bedrock.input.BedrockRiderRotation;
 +import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
++import com.viaversion.viafabricplus.bedrock.render.BedrockSeatCameraRelax;
++import java.util.Map;
 +import net.minecraft.client.Camera;
 +import net.minecraft.client.player.LocalPlayer;
 +import net.minecraft.world.entity.Entity;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
 +import org.spongepowered.asm.mixin.Mixin;
 +import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.Unique;
 +import org.spongepowered.asm.mixin.injection.At;
-+import org.spongepowered.asm.mixin.injection.ModifyArg;
 +
 +/**
 + * A seated rider's SEAT_THIRD_PERSON_CAMERA_RADIUS replaces the third-person camera distance, as the native orbit camera
-+ * (0x146f31d20) uses the seat's radius override instead of its own radius.
++ * (0x146f31d20) uses the seat's radius override instead of its own radius. The distance left after collisions then follows
++ * the native avoidance spring, which only a seat's SEAT_CAMERA_RELAX_DISTANCE_SMOOTHING makes visible.
 + */
 +@Mixin(Camera.class)
 +public abstract class MixinSeatCameraRadius {
 +    @Shadow
 +    private Entity entity;
 +
-+    @ModifyArg(method = "alignWithEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;getMaxZoom(F)F"))
-+    private float seatCameraRadius(final float distance) {
-+        if (!(this.entity instanceof LocalPlayer player) || player.getVehicle() == null || !BedrockInputPermissions.isBedrockConnection()) {
-+            return distance;
++    @Unique
++    private BedrockSeatCameraRelax.State viaFabricPlusBedrock$seatCamera;
++
++    @Unique
++    private long viaFabricPlusBedrock$seatCameraFrame;
++
++    @WrapOperation(method = "alignWithEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;getMaxZoom(F)F"))
++    private float seatCameraDistance(final Camera camera, final float distance, final Operation<Float> original) {
++        if (!(this.entity instanceof LocalPlayer player) || !BedrockInputPermissions.isBedrockConnection()) {
++            this.viaFabricPlusBedrock$seatCamera = null;
++            return original.call(camera, distance);
 +        }
-+        final var actor = BedrockActorState.state(player.getUUID());
-+        final float radius = actor == null ? 0F : BedrockRiderRotation.cameraRadius(actor.numericMetadata());
-+        return radius > 0F ? radius : distance;
++        final var actor = player.getVehicle() == null ? null : BedrockActorState.state(player.getUUID());
++        final Map<ActorDataIds, Number> data = actor == null ? null : actor.numericMetadata();
++        final float radius = BedrockRiderRotation.cameraRadius(data);
++        final float constrained = original.call(camera, radius > 0F ? radius : distance);
++        final long now = System.nanoTime();
++        final float delta = this.viaFabricPlusBedrock$seatCamera == null ? 0F : Math.max(0F, (now - this.viaFabricPlusBedrock$seatCameraFrame) / 1_000_000_000F);
++        this.viaFabricPlusBedrock$seatCameraFrame = now;
++        this.viaFabricPlusBedrock$seatCamera = BedrockSeatCameraRelax.step(this.viaFabricPlusBedrock$seatCamera, constrained,
++                BedrockRiderRotation.cameraRelaxSpring(data), delta);
++        return this.viaFabricPlusBedrock$seatCamera.distance();
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRiderRotation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRiderRotation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..087b176c01a28b6bac00229c9b91df34c35bb881
+index 0000000000000000000000000000000000000000..f5e9b917a894f4dec81957c65bec682d9b70d2bb
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRiderRotation.java
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,105 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -287,6 +319,11 @@ index 0000000000000000000000000000000000000000..087b176c01a28b6bac00229c9b91df34
 +        return data == null ? 0F : Math.max(0F, floatData(data, ActorDataIds.SEAT_THIRD_PERSON_CAMERA_RADIUS));
 +    }
 +
++    /** The seat's SEAT_CAMERA_RELAX_DISTANCE_SMOOTHING spring, or 0 when the seat does not override the camera's spring. */
++    public static float cameraRelaxSpring(final Map<ActorDataIds, Number> data) {
++        return data == null ? 0F : Math.max(0F, floatData(data, ActorDataIds.SEAT_CAMERA_RELAX_DISTANCE_SMOOTHING));
++    }
++
 +    /**
 +     * Applies the seat lock to the local rider. A tick also turns the body to the lock centre, as the native passenger systems
 +     * do. A mouse turn moves the previous yaw by the same correction, so the interpolated camera does not jump back.
@@ -333,6 +370,52 @@ index 0000000000000000000000000000000000000000..087b176c01a28b6bac00229c9b91df34
 +
 +    /** The lock's limit on each side of the centre and the centre's offset from the vehicle yaw, both in degrees. */
 +    public record SeatLock(float limit, float offset) {
++    }
++
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSeatCameraRelax.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSeatCameraRelax.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf5b058ac81b9ef269af94cedfe2b027f70c4a93
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSeatCameraRelax.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++/**
++ * The third-person camera distance after native camera avoidance. A blocked camera moves in at once. A camera that may move
++ * out follows a damped spring, as ViaBedrock's {@code CameraAvoidance} does. The vanilla camera presets use spring 0, which
++ * jumps straight to the free distance like Java. A seat's SEAT_CAMERA_RELAX_DISTANCE_SMOOTHING replaces the spring; native
++ * CameraAvoidanceSystem reads it through SeatCameraRelaxDistanceSmoothingOverrideComponent.
++ */
++public final class BedrockSeatCameraRelax {
++
++    private BedrockSeatCameraRelax() {
++    }
++
++    /**
++     * @param previous    the last frame's distance and velocity, or null for the first frame
++     * @param constrained this frame's free distance after collisions
++     * @param spring      the spring rate per second
++     * @param delta       the frame time in seconds
++     */
++    public static State step(final State previous, final float constrained, final float spring, final float delta) {
++        if (previous == null || spring <= 0F || constrained < previous.distance()) {
++            return new State(constrained, 0F);
++        }
++        final float error = previous.distance() - constrained;
++        final float scaled = error * spring;
++        final float sum = previous.velocity() + scaled;
++        final float exponent = -spring * delta;
++        final float decay = (float) Math.exp(exponent);
++        return new State((delta * sum + error) * decay + constrained, ((exponent * sum + sum) - scaled) * decay);
++    }
++
++    public record State(float distance, float velocity) {
 +    }
 +
 +}
@@ -456,6 +539,55 @@ index 0000000000000000000000000000000000000000..e1fc96379b20dadf1679e898073e595f
 +        assertEquals(8F, BedrockRiderRotation.cameraRadius(Map.of(ActorDataIds.SEAT_THIRD_PERSON_CAMERA_RADIUS, 8F)));
 +        assertEquals(0F, BedrockRiderRotation.cameraRadius(Map.of(ActorDataIds.SEAT_THIRD_PERSON_CAMERA_RADIUS, -2F)));
 +        assertEquals(0F, BedrockRiderRotation.cameraRadius(Map.of()));
++    }
++
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockSeatCameraRelaxTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockSeatCameraRelaxTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c0d3468c3d52b4d6b9b6549a765037749aa4214
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockSeatCameraRelaxTest.java
+@@ -0,0 +1,43 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockSeatCameraRelaxTest {
++
++    private static final float FRAME = 1F / 60F;
++
++    @Test
++    void happyGhastSeatCameraEasesOutToItsRadiusWithoutOvershoot() {
++        // The happy ghast seat: radius 8, relax smoothing 6, entered from a 4-block third-person camera.
++        BedrockSeatCameraRelax.State state = new BedrockSeatCameraRelax.State(4F, 0F);
++        float previous = state.distance();
++        for (int frame = 0; frame < 60; frame++) {
++            state = BedrockSeatCameraRelax.step(state, 8F, 6F, FRAME);
++            assertTrue(state.distance() > previous && state.distance() < 8F);
++            previous = state.distance();
++        }
++        // A critically damped spring at rate 6 has 7 * e^-6 of the gap left after one second.
++        assertEquals(8F - 4F * 7F * (float) Math.exp(-6), state.distance(), 1.0E-3F);
++    }
++
++    @Test
++    void aBlockedCameraMovesInAtOnceAndStopsItsRelax() {
++        final BedrockSeatCameraRelax.State relaxing = new BedrockSeatCameraRelax.State(6F, 3F);
++        final BedrockSeatCameraRelax.State blocked = BedrockSeatCameraRelax.step(relaxing, 2.5F, 6F, FRAME);
++        assertEquals(new BedrockSeatCameraRelax.State(2.5F, 0F), blocked);
++    }
++
++    @Test
++    void withoutASeatSpringTheCameraJumpsToTheFreeDistanceLikeJava() {
++        final BedrockSeatCameraRelax.State state = BedrockSeatCameraRelax.step(new BedrockSeatCameraRelax.State(2F, 0F), 4F, 0F, FRAME);
++        assertEquals(4F, state.distance());
 +    }
 +
 +}
