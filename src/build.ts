@@ -1,5 +1,5 @@
 import { copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, delimiter, join } from "node:path";
 import { createHash } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -40,6 +40,8 @@ interface Coordinates {
 }
 
 const localRepo = join(root, ".stackanvil", "maven");
+
+const javaExecutable = process.platform === "win32" ? "java.exe" : "java";
 
 const BedrockAssetsSchema = Schema.Struct({ version: Schema.String });
 
@@ -96,7 +98,7 @@ export async function builtinAssetArguments(
 
 /** Read the major version from a JDK home's release file. */
 async function jdkVersion(home: string): Promise<string | undefined> {
-  if (!existsSync(join(home, "bin", "java"))) return undefined;
+  if (!existsSync(join(home, "bin", javaExecutable))) return undefined;
   const release = await readFile(join(home, "release"), "utf8").catch(() => "");
   // Java 8 reports 1.8.0_x; later releases start with their major version.
   return /^JAVA_VERSION="(?:1\.)?(\d+)/mu.exec(release)?.[1];
@@ -109,7 +111,7 @@ async function javaHome(version: string): Promise<string> {
     const found = await jdkVersion(path);
     if (found !== version)
       throw new Error(
-        `${variable} must name a Java ${version} JDK home, but ${path} ${found ? `is Java ${found}` : "is not a JDK home with bin/java and a release file"}.`,
+        `${variable} must name a Java ${version} JDK home, but ${path} ${found ? `is Java ${found}` : `is not a JDK home with bin/${javaExecutable} and a release file`}.`,
       );
     return path;
   }
@@ -128,12 +130,47 @@ async function javaHome(version: string): Promise<string> {
   throw new Error(`Java ${version} is missing. Set STACKANVIL_JAVA_${version} to a JDK home.`);
 }
 
+/** JVM options that the checked-in Gradle wrapper scripts set before the wrapper main class. */
+const gradleWrapperJvmOptions = ["-Xmx64m", "-Xms64m", "-Dorg.gradle.appname=gradlew"];
+
+/**
+ * The Gradle wrapper command for a checkout. Windows cannot execute `gradlew.bat` without a
+ * shell, and `cmd.exe` expands `%NAME%` in paths and arguments before Gradle sees them. Launch
+ * the checked-in wrapper JAR with the target JDK instead, passing every argument literally.
+ * The wrapper JAR keeps its own `gradle/wrapper` layout in each target checkout.
+ */
+export function gradleCommand(
+  args: string[],
+  directory: string,
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: string = process.platform,
+): { program: string; args: string[] } {
+  if (platform !== "win32") return { program: "bash", args: ["./gradlew", ...args] };
+  // gradlew.bat strips quotes from JAVA_HOME before locating java.exe.
+  const home = environment["JAVA_HOME"]?.replaceAll('"', "");
+  if (!home) throw new Error("JAVA_HOME is required to launch the Gradle wrapper on Windows");
+  const wrapper = join(directory, "gradle", "wrapper", "gradle-wrapper.jar");
+  if (!existsSync(wrapper)) throw new Error(`The Gradle wrapper JAR is missing from ${directory}`);
+  return {
+    program: join(home, "bin", "java.exe"),
+    args: [
+      ...gradleWrapperJvmOptions,
+      "-classpath",
+      wrapper,
+      "org.gradle.wrapper.GradleWrapperMain",
+      ...args,
+    ],
+  };
+}
+
 export async function buildEnvironment(version: string): Promise<NodeJS.ProcessEnv> {
   const jdk = await javaHome(version);
+  const javaBin = join(jdk, "bin");
+  const hostPath = process.env["PATH"];
   return {
     ...process.env,
     JAVA_HOME: jdk,
-    PATH: `${join(jdk, "bin")}:${process.env["PATH"] ?? ""}`,
+    PATH: hostPath ? `${javaBin}${delimiter}${hostPath}` : javaBin,
   };
 }
 
@@ -254,10 +291,8 @@ const buildOne = Effect.fn("buildOne")(function* (
       message: "The Bedrock add-on needs a pinned ViaFabricPlus artifact",
     });
   }
-  yield* command(
-    "bash",
+  const gradle = gradleCommand(
     [
-      "./gradlew",
       "--no-daemon",
       "--stacktrace",
       `-PstackanvilMavenRepo=${localRepo}`,
@@ -273,6 +308,7 @@ const buildOne = Effect.fn("buildOne")(function* (
     dir,
     environment,
   );
+  yield* command(gradle.program, gradle.args, dir, environment);
   const { artifact, pom, coordinate } = yield* Effect.promise(() => readBuildArtifact(dir, target));
   if (["viabedrock", "viafabricplus-bedrock", "viaproxy"].includes(id)) {
     const assetsText = yield* Effect.promise(() =>
@@ -355,10 +391,8 @@ const buildCompanion = Effect.fn("buildCompanion")(function* (built: Map<string,
     });
   const directory = join(root, "mods", companionProject);
   const environment = yield* Effect.promise(() => buildEnvironment("25"));
-  yield* command(
-    "bash",
+  const gradle = gradleCommand(
     [
-      "./gradlew",
       "--no-daemon",
       "--stacktrace",
       `-PstackanvilMavenRepo=${localRepo}`,
@@ -370,6 +404,7 @@ const buildCompanion = Effect.fn("buildCompanion")(function* (built: Map<string,
     directory,
     environment,
   );
+  yield* command(gradle.program, gradle.args, directory, environment);
   const libs = join(directory, "build", "libs");
   const jars = (yield* Effect.promise(() => readdir(libs))).filter(
     (file) => file.endsWith(".jar") && !file.endsWith("-sources.jar"),
@@ -451,12 +486,12 @@ export const buildPr = Effect.fn("buildPr")(function* (id: string, patchFile?: s
   const builtinAssets = yield* Effect.promise(() => builtinAssetArguments(id));
   const environment = yield* Effect.promise(() => buildEnvironment(target.java));
   const dir = yield* sync(id, "pr", patchFile);
-  yield* command(
-    "bash",
-    ["./gradlew", "--no-daemon", "--stacktrace", ...builtinAssets, "clean", target.buildTask],
+  const gradle = gradleCommand(
+    ["--no-daemon", "--stacktrace", ...builtinAssets, "clean", target.buildTask],
     dir,
     environment,
   );
+  yield* command(gradle.program, gradle.args, dir, environment);
   const artifacts = yield* Effect.promise(() =>
     listArtifacts(artifactProjectDirectory(dir, target.artifactProject)),
   );

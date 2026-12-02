@@ -21,6 +21,11 @@ const fixtureGit =
   (directory: string) =>
   (args: string[], trimOutput = true) =>
     Effect.runPromise(command("git", args, directory, fixtureEnv, trimOutput));
+/** Keeps fixture files at LF so expected text does not depend on Git for Windows's autocrlf. */
+const initFixture = async (git: ReturnType<typeof fixtureGit>) => {
+  await git(["init", "-b", "main"]);
+  await git(["config", "core.autocrlf", "false"]);
+};
 // Each Git case starts up to 20 Git processes. On a loaded machine they reached Bun's 5 second
 // default timeout, so the Git cases allow 30 seconds.
 
@@ -34,7 +39,7 @@ test.each(["legacy", "lean"])(
       await writeFile(join(directory, path), content);
     };
     try {
-      await git(["init", "-b", "main"]);
+      await initFixture(git);
       const original = 'dependencies {\n    implementation("runtime:1")\n}\n';
       await write("build.gradle", original);
       await write("build.gradle.kts", original);
@@ -204,7 +209,7 @@ if (bundledAssets.isPresent) {
 }
 `;
   try {
-    await git(["init", "-b", "main"]);
+    await initFixture(git);
     await writeFile(join(directory, "build.gradle.kts"), upstream);
     await git(["add", "."]);
     await git(["commit", "-m", "chore: create fixture"]);
@@ -276,7 +281,7 @@ tasks.test {
 }
 `;
   try {
-    await git(["init", "-b", "main"]);
+    await initFixture(git);
     await writeFile(join(directory, "build.gradle.kts"), upstream);
     await git(["add", "."]);
     await git(["commit", "-m", "chore: create fixture"]);

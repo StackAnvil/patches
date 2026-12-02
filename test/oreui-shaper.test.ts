@@ -230,7 +230,7 @@ test("a local add-on embeds only the installed engines and needs the host's", as
   for (const installed of [fixture, host])
     for (const name of ["manifest.json", "COPYING", installed.manifest.library])
       files.set(
-        `${installed.resource.slice(fixture.directory.length + 1)}/${name}`,
+        `${installed.resource.slice(fixture.directory.length + 1).replaceAll("\\", "/")}/${name}`,
         await readFile(join(installed.resource, name)),
       );
   const artifact = join(fixture.directory, "addon.jar");

@@ -4,6 +4,7 @@ import { join, relative } from "node:path";
 import { Effect } from "effect";
 import { getSeries, getTargets, root, type Target } from "./model.ts";
 import { command } from "./process.ts";
+import { withWindowsLongPaths } from "./stack.ts";
 
 // Git exports these to hooks. They would point scratch commands at the repository being pushed.
 const repositoryVariables = new Set([
@@ -29,8 +30,9 @@ function scratchEnvironment(): NodeJS.ProcessEnv {
   );
 }
 
-const runGit = (args: string[], cwd: string) =>
-  Effect.runPromise(command("git", args, cwd, scratchEnvironment()));
+/** Runs Git in the scratch repository with the shared Windows long-path setting. */
+export const runGit = (args: string[], cwd: string) =>
+  Effect.runPromise(command("git", withWindowsLongPaths(args), cwd, scratchEnvironment()));
 
 /** Returns the projects whose committed stack a change to these repository paths can break. */
 export function affectedProjects(files: readonly string[], ids: readonly string[]): string[] {
@@ -51,6 +53,11 @@ async function hasCommit(directory: string, sha: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function removeScratch(path: string) {
+  // Windows can briefly hold Git handles after a scratch command exits.
+  return rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
 /**
@@ -105,7 +112,7 @@ export async function replayStack(
     }
     return undefined;
   } finally {
-    await rm(directory, { recursive: true, force: true });
+    await removeScratch(directory);
   }
 }
 
@@ -119,14 +126,17 @@ export async function verifyStacks(files: readonly string[], revision = "HEAD"):
   const scratch = await mkdtemp(join(scratchRoot, "verify-"));
   try {
     // Patch files merge as plain text, so check the committed snapshot, not the working tree.
-    const snapshot = join(scratch, "snapshot");
+    const snapshotDir = "snapshot";
+    const archiveFile = "snapshot.tar";
+    const snapshot = join(scratch, snapshotDir);
     await mkdir(snapshot);
-    const archive = join(scratch, "snapshot.tar");
+    const archive = join(scratch, archiveFile);
     await runGit(
       ["archive", "--format=tar", "-o", archive, revision, "targets.json", "patches"],
       root,
     );
-    await Effect.runPromise(command("tar", ["-xf", archive, "-C", snapshot], scratch));
+    // Use scratch-relative paths so MSYS2 GNU tar inside Git hooks does not treat C:\ as a remote host.
+    await Effect.runPromise(command("tar", ["-xf", archiveFile, "-C", snapshotDir], scratch));
     const targets = await getTargets(snapshot);
     const failures: string[] = [];
     for (const id of affectedProjects(files, Object.keys(targets))) {
@@ -140,6 +150,6 @@ export async function verifyStacks(files: readonly string[], revision = "HEAD"):
     }
     return failures;
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    await removeScratch(scratch);
   }
 }

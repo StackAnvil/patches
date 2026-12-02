@@ -1,8 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { tmpdir } from "node:os";
-import { buildEnvironment, builtinAssetArguments, prepareBuildInputs } from "../src/build.ts";
+import {
+  buildEnvironment,
+  builtinAssetArguments,
+  gradleCommand,
+  prepareBuildInputs,
+} from "../src/build.ts";
 import { buildOrder } from "../src/dependencies.ts";
 import { getTargets } from "../src/model.ts";
 
@@ -18,11 +23,13 @@ const variables = [
 const saved = Object.fromEntries(variables.map((name) => [name, process.env[name]]));
 const directories: string[] = [];
 
+const javaExecutable = process.platform === "win32" ? "java.exe" : "java";
+
 async function jdk(javaVersion: string): Promise<string> {
   const home = await mkdtemp(join(tmpdir(), "stackanvil-jdk-"));
   directories.push(home);
   await mkdir(join(home, "bin"));
-  await writeFile(join(home, "bin", "java"), "");
+  await writeFile(join(home, "bin", javaExecutable), "");
   await writeFile(join(home, "release"), `IMPLEMENTOR="Test"\nJAVA_VERSION="${javaVersion}"\n`);
   return home;
 }
@@ -33,7 +40,9 @@ afterEach(async () => {
     if (value === undefined) delete process.env[name];
     else process.env[name] = value;
   }
-  await Promise.all(directories.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+  await Promise.all(
+    directories.splice(0).map((path) => rm(path, { recursive: true, force: true })),
+  );
 });
 
 test("the target JDK replaces the host runtime without changing the host environment", async () => {
@@ -43,9 +52,48 @@ test("the target JDK replaces the host runtime without changing the host environ
   process.env["STACKANVIL_JAVA_17"] = home;
   const environment = await buildEnvironment("17");
   expect(environment["JAVA_HOME"]).toBe(home);
-  expect(environment["PATH"]?.split(":")[0]).toBe(join(home, "bin"));
+  expect(environment["PATH"]?.split(delimiter)[0]).toBe(join(home, "bin"));
   expect(process.env["JAVA_HOME"]).toBe(hostHome);
   expect(process.env["PATH"]).toBe(hostPath);
+});
+
+test("Windows launches the wrapper JAR with the target JDK and keeps arguments literal", async () => {
+  const home = await jdk("17.0.15");
+  const project = await mkdtemp(join(tmpdir(), "stackanvil-gradle-"));
+  directories.push(project);
+  await mkdir(join(project, "gradle", "wrapper"), { recursive: true });
+  const wrapper = join(project, "gradle", "wrapper", "gradle-wrapper.jar");
+  await writeFile(wrapper, "");
+  // cmd.exe would expand %USERNAME% before Gradle saw the path.
+  const literal = "C:\\Users\\%USERNAME%\\gradle";
+  expect(
+    gradleCommand(
+      ["--no-daemon", `-PstackanvilMavenRepo=${literal}`, literal],
+      project,
+      { JAVA_HOME: home },
+      "win32",
+    ),
+  ).toEqual({
+    program: join(home, "bin", "java.exe"),
+    args: [
+      "-Xmx64m",
+      "-Xms64m",
+      "-Dorg.gradle.appname=gradlew",
+      "-classpath",
+      wrapper,
+      "org.gradle.wrapper.GradleWrapperMain",
+      "--no-daemon",
+      `-PstackanvilMavenRepo=${literal}`,
+      literal,
+    ],
+  });
+});
+
+test("POSIX builds keep launching the checked-in gradlew script through bash", () => {
+  expect(gradleCommand(["--version"], "/project", {}, "linux")).toEqual({
+    program: "bash",
+    args: ["./gradlew", "--version"],
+  });
 });
 
 test("an override that is not the requested Java version stops the build", async () => {
@@ -55,7 +103,9 @@ test("an override that is not the requested Java version stops the build", async
     `STACKANVIL_JAVA_17 must name a Java 17 JDK home, but ${home} is Java 21.`,
   );
   process.env["STACKANVIL_JAVA_17"] = join(home, "missing");
-  await expect(buildEnvironment("17")).rejects.toThrow("is not a JDK home with bin/java and a release file");
+  await expect(buildEnvironment("17")).rejects.toThrow(
+    `is not a JDK home with bin/${javaExecutable} and a release file`,
+  );
 });
 
 test("the host JAVA_HOME is used only when it has the requested version", async () => {

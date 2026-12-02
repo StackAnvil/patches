@@ -42,12 +42,15 @@ async function fixture() {
   };
 }
 
+// Python's text-mode stdout uses CRLF line endings on Windows.
+const normalized = (text: string | null) => (text ?? "").replaceAll("\r\n", "\n");
+
 test("Bedrock launcher refuses XWayland fallback before starting the game", async () => {
   const f = await fixture();
   try {
     const compatible = f.run();
     expect(compatible.status).toBe(0);
-    expect(compatible.stdout).toBe("native launch play\n");
+    expect(normalized(compatible.stdout)).toBe("native launch play\n");
     const missingDriver = f.run({}, "Wayland driver missing");
     expect(missingDriver.status).not.toBe(0);
     expect(missingDriver.stderr).toContain("XWayland fallback is disabled");
