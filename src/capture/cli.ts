@@ -168,6 +168,8 @@ async function run(
     env,
     maxBuffer: 16 * 1024 * 1024,
     timeout,
+    // A probe that ignores SIGTERM must not outlive its deadline.
+    killSignal: "SIGKILL",
   });
   return stdout.trimEnd();
 }
@@ -424,7 +426,8 @@ export async function startVideo(
   })(isolated);
   await withStartLock(captureRoot, async () => {
     const session = await load(captureId);
-    if (session.stoppedAt) throw new Error("Start a capture before recording video.");
+    if (session.stoppedAt || !proxyAlive(session))
+      throw new Error("Start a capture before recording video.");
     const previous = session.videos?.[client];
     if (previous && !previous.stoppedAt && ownedProcessAlive(previous.pid, previous.startTicks))
       throw new Error(`${client} video is already recording.`);
