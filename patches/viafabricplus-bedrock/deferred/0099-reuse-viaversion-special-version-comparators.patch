@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:57:33 +0100
+Subject: [PATCH] perf(integration): reuse ViaVersion special version
+ comparators
+
+A Bedrock target is a ViaVersion SpecialProtocolVersion. Its
+customComparator() captures a new comparator on every call, and
+ProtocolVersion.compareTo calls it twice per special side.
+ViaFabricPlus compares the target version for every Mth.sin and
+Mth.cos call and every drawn glyph, so these checks took 1.6% to
+2.6% of render-thread samples in a CubeCraft lobby.
+
+This temporarily applies the change from ViaVersion#5168 until the
+pinned ViaVersion includes it. The special version keeps the first
+comparator it returns, and compareTo returns 0 for the same instance
+before any comparator runs. Both injections are optional, so a
+changed ViaVersion only loses the speedup. Remove this patch once
+ViaVersion ships #5168.
+
+The live effect has not been measured yet, because CubeCraft stopped
+accepting connections from the test machine before the run.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinProtocolVersionCompare.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinProtocolVersionCompare.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4ffb198f0d2cb16a17bf6cbb430e6a5a2871005
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinProtocolVersionCompare.java
+@@ -0,0 +1,27 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.core.integration;
++
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
++
++/**
++ * Same-version fast path from ViaVersion#5168. Remove it with {@link MixinSpecialProtocolVersionComparator} once the
++ * pinned ViaVersion includes that change. The injection is optional, so a changed compareTo only loses the fast path.
++ */
++@Mixin(value = ProtocolVersion.class, remap = false)
++public abstract class MixinProtocolVersionCompare {
++
++    @Inject(method = "compareTo(Lcom/viaversion/viaversion/api/protocol/version/ProtocolVersion;)I", at = @At("HEAD"),
++            cancellable = true, require = 0)
++    private void compareSameVersion(final ProtocolVersion other, final CallbackInfoReturnable<Integer> cir) {
++        if ((Object) this == other) cir.setReturnValue(0);
++    }
++
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinSpecialProtocolVersionComparator.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinSpecialProtocolVersionComparator.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..953ecf90dd5396675e4b0dca290c2724e90882ae
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinSpecialProtocolVersionComparator.java
+@@ -0,0 +1,37 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.core.integration;
++
++import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
++import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
++import com.viaversion.viaversion.protocol.SpecialProtocolVersion;
++import java.util.Comparator;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Unique;
++
++/**
++ * Keeps the first comparator a special version returns, as ViaVersion#5168 does. The Bedrock target is a special
++ * version, and ViaFabricPlus compares the target version for every glyph and {@code Mth.sin} call, so each comparison
++ * otherwise captured a new comparator. The comparator only reads final fields, so a racing first call is harmless.
++ */
++@Mixin(value = SpecialProtocolVersion.class, remap = false)
++public abstract class MixinSpecialProtocolVersionComparator {
++
++    @Unique
++    private Comparator<ProtocolVersion> stackanvil$comparator;
++
++    @WrapMethod(method = "customComparator", require = 0)
++    private Comparator<ProtocolVersion> keepComparator(final Operation<Comparator<ProtocolVersion>> original) {
++        Comparator<ProtocolVersion> comparator = this.stackanvil$comparator;
++        if (comparator == null) {
++            comparator = original.call();
++            this.stackanvil$comparator = comparator;
++        }
++        return comparator;
++    }
++
++}
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index a2efdb40a3902cc6bc44161a46e3848282519f54..0e941c47b2c96e563b592d86f62b81dbc8ffa1ba 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -64,11 +64,13 @@
+     "core.integration.MixinLimitationsImpl",
+     "core.integration.MixinProtocolCategory",
+     "core.integration.MixinProtocolVersion",
++    "core.integration.MixinProtocolVersionCompare",
+     "core.integration.MixinProtocolVersionDetector",
+     "core.integration.MixinProtocolVersionMetadata",
+     "core.integration.MixinServerListsScreen",
+     "core.integration.MixinServerStatusPinger",
+     "core.integration.MixinSettingsScreen",
++    "core.integration.MixinSpecialProtocolVersionComparator",
+     "core.integration.MixinVFPPopup",
+     "features.block.MixinAbstractCauldronBlock",
+     "features.block.MixinBambooStalkBlock",
