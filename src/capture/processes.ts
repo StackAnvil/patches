@@ -1,10 +1,29 @@
+import { randomUUID } from "node:crypto";
+import { open, rename, rm } from "node:fs/promises";
 import { readProcess, type ProcessEntry } from "../replay/owned-processes.ts";
 
 type ReadProcess = (pid: number) => ProcessEntry | undefined;
 
 /** The kernel start time that identifies a process the capture just started. */
-export function processStart(pid: number, read: ReadProcess = readProcess): string | undefined {
+function processStart(pid: number, read: ReadProcess): string | undefined {
   return read(pid)?.startTicks;
+}
+
+/** Publish a private receipt without exposing a partial write to readers. */
+export async function writeCaptureReceipt(path: string, value: object): Promise<void> {
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  const file = await open(temporary, "wx", 0o600);
+  try {
+    try {
+      await file.writeFile(`${JSON.stringify(value, null, 2)}\n`);
+    } finally {
+      await file.close();
+    }
+    await rename(temporary, path);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 /**

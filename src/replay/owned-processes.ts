@@ -1,4 +1,6 @@
-import { readFileSync, readdirSync } from "node:fs";
+import type { ChildProcess } from "node:child_process";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
 import { errorCode } from "../guards.ts";
 
 export interface ProcessIdentity {
@@ -27,6 +29,20 @@ export function readProcess(pid: number): ProcessEntry | undefined {
     if (errorCode(error) === "ENOENT" || errorCode(error) === "ESRCH") return undefined;
     throw error;
   }
+}
+
+/**
+ * Live capture saves PIDs and later signals them, so it needs /proc start times to prove that a
+ * saved PID was not reused. Reject platforms without that evidence before spawning anything.
+ */
+export function requireProcessIdentitySupport(
+  platform: NodeJS.Platform = process.platform,
+  procAvailable: boolean = existsSync("/proc/self/stat"),
+): void {
+  if (platform !== "linux" || !procAvailable)
+    throw new Error(
+      "Live capture process tracking requires Linux /proc. This platform is unsupported.",
+    );
 }
 
 const procfsSystem: ProcessSystem = {
@@ -123,6 +139,181 @@ export class OwnedProcesses {
   public all(): ProcessIdentity[] {
     return [...this.identities.values()];
   }
+}
+
+async function lockDirectory(descriptor: FileHandle): Promise<void> {
+  requireProcessIdentitySupport();
+  const flock = Bun.which("flock");
+  if (!flock) throw new Error("Capture locking requires the util-linux flock command.");
+  // The helper locks the inherited open file description. The CLI keeps the lock until
+  // it closes its descriptor or exits, including after SIGKILL. No lock file is removed.
+  const conflict = 75;
+  const child = Bun.spawn([flock, "-n", "-E", String(conflict), "0"], {
+    stdin: descriptor.fd,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+  if (code === conflict) throw new Error("Another capture operation is in progress.");
+  if (code !== 0)
+    throw new Error(
+      `Could not lock the capture directory: ${stderr.trim() || `flock exited with status ${code}`}`,
+    );
+}
+
+async function acquireStartLock(
+  directory: string,
+  lock: (descriptor: FileHandle) => Promise<void>,
+): Promise<() => Promise<void>> {
+  const descriptor = await open(directory, "r");
+  try {
+    await lock(descriptor);
+    return () => descriptor.close();
+  } catch (error) {
+    await descriptor.close();
+    throw error;
+  }
+}
+
+/** Serializes capture session changes from the first read through receipt publication. */
+export async function withStartLock<T>(
+  directory: string,
+  body: () => Promise<T>,
+  lock = lockDirectory,
+): Promise<T> {
+  const release = await acquireStartLock(directory, lock);
+  try {
+    return await body();
+  } finally {
+    await release();
+  }
+}
+
+type StartedProcess = Pick<
+  ChildProcess,
+  "pid" | "exitCode" | "signalCode" | "on" | "once" | "kill" | "unref"
+>;
+
+interface RecoveryIdentity {
+  pid: number;
+  startTicks?: string;
+}
+
+interface PublishStartedProcessOptions {
+  read?: (pid: number) => ProcessEntry | undefined;
+  sleep?: (milliseconds: number) => Promise<void>;
+  attempts?: number;
+  publish: (identity: ProcessIdentity) => Promise<void>;
+  recover: (identity: RecoveryIdentity) => Promise<string>;
+}
+
+const isRunning = (child: StartedProcess) =>
+  child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/**
+ * Resolve the spawned child's kernel identity before its ownership is detached from this process,
+ * then publish the receipt that lets later commands find and stop it. If publication fails, stop
+ * and await the child instead of leaving an unrecorded process running.
+ */
+export async function publishStartedProcess(
+  child: StartedProcess,
+  options: PublishStartedProcessOptions,
+): Promise<ProcessIdentity> {
+  const read = options.read ?? readProcess;
+  const readChild = () => {
+    const pid = child.pid;
+    if (pid === undefined || !isRunning(child)) return undefined;
+    const entry = read(pid);
+    return entry?.parent === process.pid ? entry : undefined;
+  };
+  let identity: ProcessIdentity | undefined;
+  let childError: Error | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.on("error", (error: Error) => {
+        childError = error;
+        reject(error);
+      });
+      child.once("spawn", resolve);
+    });
+    const entry = readChild();
+    if (!entry) throw new Error("The capture process exited before its identity was recorded.");
+    identity = { pid: entry.pid, startTicks: entry.startTicks };
+    await options.publish(identity);
+  } catch (error) {
+    try {
+      await stopStartedProcess(child, options);
+    } catch (stopError) {
+      const causes: unknown[] = [error, stopError];
+      const details = [
+        `Capture startup failed: ${errorMessage(error)}`,
+        `Capture cleanup failed: ${errorMessage(stopError)}`,
+      ];
+      if (childError && childError !== error) {
+        causes.push(childError);
+        details.push(`Child process error: ${errorMessage(childError)}`);
+      }
+      try {
+        const pid = child.pid;
+        if (pid !== undefined && isRunning(child)) {
+          const recovery: RecoveryIdentity = identity ?? { pid };
+          if (recovery.startTicks === undefined) {
+            try {
+              const entry = readChild();
+              if (entry) recovery.startTicks = entry.startTicks;
+            } catch (readError) {
+              causes.push(readError);
+              details.push(`Could not recover the process start time: ${errorMessage(readError)}`);
+            }
+          }
+          try {
+            details.push(`Recovery receipt: ${await options.recover(recovery)}`);
+          } catch (recoveryError) {
+            causes.push(recoveryError);
+            details.push(
+              `Could not write a recovery receipt for PID ${pid} (start time ${recovery.startTicks ?? "unknown"}): ${errorMessage(recoveryError)}`,
+            );
+          }
+        }
+      } finally {
+        child.unref();
+      }
+      throw new AggregateError(causes, details.join("\n"), { cause: stopError });
+    }
+    throw error;
+  }
+  child.unref();
+  return identity;
+}
+
+async function stopStartedProcess(
+  child: StartedProcess,
+  options: Pick<PublishStartedProcessOptions, "sleep" | "attempts">,
+): Promise<void> {
+  const sleep = options.sleep ?? ((milliseconds: number) => Bun.sleep(milliseconds));
+  const attempts = options.attempts ?? 20;
+  let signalError: unknown;
+  for (const [signal, interval] of [
+    ["SIGINT", 100],
+    ["SIGKILL", 50],
+  ] as const) {
+    if (!isRunning(child)) return;
+    try {
+      child.kill(signal);
+    } catch (error) {
+      signalError = error;
+    }
+    for (let attempt = 0; attempt < attempts && isRunning(child); attempt++) {
+      await sleep(interval);
+    }
+  }
+  if (isRunning(child))
+    throw new Error(
+      `Capture process ${child.pid} did not stop after SIGKILL.${signalError === undefined ? "" : ` ${errorMessage(signalError)}`}`,
+      { cause: signalError },
+    );
 }
 
 /** Verify the saved null-sink module ID using pactl's explicit short-format columns. */

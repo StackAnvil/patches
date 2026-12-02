@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { startVideo } from "../src/capture/cli.ts";
 import { createCaptureUi, type UiExecutor } from "../src/capture/ui.ts";
 import { required } from "../src/guards.ts";
 import { expectRejection } from "./helpers/expect-rejection.ts";
@@ -305,7 +306,7 @@ test("screenshots publish private images without replacing an earlier capture", 
   });
   try {
     const file = await ui.screenshot("private", window.id, "java", directory);
-    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
     await expectRejection(ui.screenshot("private", window.id, "java", directory));
     expect(await readFile(file, "utf8")).toBe("PNG fixture");
   } finally {
@@ -361,6 +362,23 @@ test("a repeated screenshot name reports the existing file", async () => {
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+test("unsupported process tracking rejects video capture before spawning a recorder", async () => {
+  let spawned = false;
+  const error = await expectRejection(
+    startVideo("probe", "java", undefined, 15, {
+      platform: "win32",
+      spawn: () => {
+        spawned = true;
+        throw new Error("The recorder must not start.");
+      },
+    }),
+    "unsupported",
+  );
+  expect(spawned).toBe(false);
+  if (!(error instanceof Error)) throw new Error("Expected an Error.");
+  expect(error.message).toContain("Linux /proc");
 });
 
 test("recordings run for the requested time on the private display only", async () => {
