@@ -242,3 +242,7 @@ The installed controls use supplied corrections. Breakpoint/frame-pop instrument
 ## Flowing water
 
 Liquid currents follow native push function `14ad2c200`: the player is pushed once per tick, before travel, from the same contact that admits wet physics. Swimming collisions use the native Y, X, Z axis order. Paired native and installed add-on crossings of a depth-5 pool with a cross current match within 7.2e-7 blocks in position and 3e-8 in motion on all 60 shared moving frames of both crossings. The previous build pushed one tick early through dry friction and slid along a wall corner a tick before native; it differed by up to 0.058 blocks. Lava currents, stationary-overlap recovery in water and deeper or mixed-direction flows are not covered by this control.
+
+## Boat push after an exit
+
+Java boats push every entity within 0.2 block of their box on each client tick. A native 1.26.60.5 player who leaves a boat stands touching the hull and stays there. On the lab BDS, the add-on was pushed up to 0.3 block away and the server corrected it twice in 0.5 s. The boat now skips that push for the local player in Bedrock sessions. Contact pushes from the player's own collision still apply. In three of four repeated exits, the add-on stayed on the native spot with no server correction. The fourth had stray walk input, not a push. Walking into a boat has no native comparison.

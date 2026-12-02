@@ -4,4 +4,4 @@ The native 1.26.60.5 client built its dismount interact at `0x14694eb20` (Intera
 
 Validation: `VehicleDismountTest` replays the nine-step obstacle sequence, the slab, step and hole cases, and an off-center boat. On the same BDS world, the live add-on fell through the floor before the change. After it, the add-on's open, north-blocked and north-and-south-blocked boat exits match the native positions exactly, and the interact carries the same eye position.
 
-Limits: only stationary vehicles were measured. A moving vehicle may rotate the order. Untamed horses ignore sneak, so horses were not compared. Server-initiated unlinks still place the player at the vehicle position, and native placement for that case is not measured. After a boat exit, Java's client-side boat push moves the player up to 0.3 block from the hull until the server corrects it.
+Limits: only stationary vehicles were measured. A moving vehicle may rotate the order. Untamed horses ignore sneak, so horses were not compared. Server-initiated unlinks still place the player at the vehicle position, and native placement for that case is not measured.
