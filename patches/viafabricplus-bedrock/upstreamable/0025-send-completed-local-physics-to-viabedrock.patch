@@ -1156,9 +1156,17 @@ ticks, as boats do, and run the riding jump charge there with the
 native cooldown rules. The rider's aiStep skips that block on the same
 tick and keeps the pre-poll jump state for its flight toggle. After
 this, three add-on runs match native position by position for the
-walk and the jump, with no correction while riding. Java still zeroes
-horizontal speed below 0.003, so the add-on horse stops 0.0036 blocks
-short of native's final creep.
+walk and the jump, with no correction while riding.
+
+Let a predicted horse coast like native. Java zeroes each horizontal
+velocity axis below 0.003 and skips a collided move shorter than
+sqrt(1.0E-7). The native horse has neither limit. Its speed falls by
+0.546 per tick after the rider lets go and stops only when the steps
+drop below float precision (3.8E-6 blocks near z 57, 20 ticks later).
+Java's per-axis cutoff also ends the sideways drift early: a horse at
+yaw 1.5 stops moving on x as soon as its x speed drops under 0.003,
+while z keeps coasting. Without both cutoffs, add-on runs at yaw 1.5 match native within
+2.7E-5 blocks through the walk, the coast and the rest.
 
 Leave every mount except boats and tamed, saddled horse-flag mounts to
 the server. Native 1.26.60.5 has only SetIsClientPredictedBoatSystem and
@@ -1877,10 +1885,10 @@ index 0000000000000000000000000000000000000000..71edbae46d6ef0250f436b00ce744613
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinEntity.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinEntity.java
-index 8c9bbaa336ea9b3b03deafedb8fc277bea62eb14..01bac38c201984211c4b3b18a4e9745ec9a01b21 100644
+index 8c9bbaa336ea9b3b03deafedb8fc277bea62eb14..77cd2cc7e452efd021626cbc431146f3b0742b17 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinEntity.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinEntity.java
-@@ -21,25 +21,37 @@
+@@ -21,25 +21,39 @@
  
  package com.viaversion.viafabricplus.bedrock.injection.mixin.features.movement;
  
@@ -1901,7 +1909,9 @@ index 8c9bbaa336ea9b3b03deafedb8fc277bea62eb14..01bac38c201984211c4b3b18a4e9745e
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockFluidPhysics;
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockGroundState;
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockMovementPosition;
++import com.viaversion.viafabricplus.bedrock.input.BedrockHorseMovement;
 +import net.minecraft.client.player.LocalPlayer;
++import net.minecraft.world.entity.animal.equine.AbstractHorse;
  import net.minecraft.world.entity.Entity;
 +import net.minecraft.world.entity.EntityDimensions;
 +import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
@@ -1923,7 +1933,7 @@ index 8c9bbaa336ea9b3b03deafedb8fc277bea62eb14..01bac38c201984211c4b3b18a4e9745e
  
  @Mixin(Entity.class)
  public abstract class MixinEntity {
-@@ -47,19 +59,91 @@ public abstract class MixinEntity {
+@@ -47,19 +61,94 @@ public abstract class MixinEntity {
      @Shadow
      protected Vec3 stuckSpeedMultiplier;
  
@@ -1934,12 +1944,7 @@ index 8c9bbaa336ea9b3b03deafedb8fc277bea62eb14..01bac38c201984211c4b3b18a4e9745e
 +    private EntityDimensions createNativeBoatShape(final EntityDimensions dimensions, @Local(argsOnly = true) final Level level) {
 +        return this.stackanvil$nativeShape(dimensions, level);
 +    }
- 
--    @Inject(method = "setSwimming", at = @At("HEAD"))
--    private void trackSwimming(final boolean swimming, final CallbackInfo ci) {
--        if (!ViaFabricPlus.api().targetVersion().equals(BedrockProtocolVersion.BEDROCK_LATEST)) {
--            return;
--        }
++
 +    @ModifyExpressionValue(method = "getDimensions", at = @At(value = "INVOKE",
 +            target = "Lnet/minecraft/world/entity/EntityType;getDimensions()Lnet/minecraft/world/entity/EntityDimensions;"))
 +    private EntityDimensions keepNativeBoatShape(final EntityDimensions dimensions) {
@@ -1952,18 +1957,25 @@ index 8c9bbaa336ea9b3b03deafedb8fc277bea62eb14..01bac38c201984211c4b3b18a4e9745e
 +                ? BedrockBoatInput.nativeShape(dimensions) : dimensions;
 +    }
  
--        final UserConnection connection = ViaFabricPlus.api().userConnection();
--        if (connection != null && swimming != this.isSwimming()) {
--            connection.get(EntityTracker.class).getClientPlayer().addAuthInputData(swimming ? PlayerAuthInputData.StartSwimming : PlayerAuthInputData.StopSwimming);
+-    @Inject(method = "setSwimming", at = @At("HEAD"))
+-    private void trackSwimming(final boolean swimming, final CallbackInfo ci) {
+-        if (!ViaFabricPlus.api().targetVersion().equals(BedrockProtocolVersion.BEDROCK_LATEST)) {
+-            return;
 +    @Definition(id = "movementLength", local = @Local(type = double.class, ordinal = 0))
 +    @Expression("movementLength > ?")
 +    @ModifyExpressionValue(method = "move", at = @At("MIXINEXTRAS:EXPRESSION"), require = 1, allow = 1)
 +    private boolean finalizeNativeDisplacement(final boolean aboveCutoff, @Local(ordinal = 0) final double movementLength) {
 +        // Native finalizes the stored box even when collision resolves to zero displacement.
-+        return aboveCutoff || (Object) this instanceof LocalPlayer player
-+                && BedrockMovementPosition.applies(player) && Double.isFinite(movementLength);
++        if ((Object) this instanceof LocalPlayer player && BedrockMovementPosition.applies(player)) {
++            return aboveCutoff || Double.isFinite(movementLength);
+         }
++        // A native predicted horse keeps coasting in steps far below Java's 1.0E-7 squared cutoff.
++        return aboveCutoff || (Object) this instanceof AbstractHorse horse && BedrockHorseMovement.applies(horse) && movementLength > 0D;
 +    }
-+
+ 
+-        final UserConnection connection = ViaFabricPlus.api().userConnection();
+-        if (connection != null && swimming != this.isSwimming()) {
+-            connection.get(EntityTracker.class).getClientPlayer().addAuthInputData(swimming ? PlayerAuthInputData.StartSwimming : PlayerAuthInputData.StopSwimming);
 +    @WrapOperation(method = "move", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/phys/Vec3;add(Lnet/minecraft/world/phys/Vec3;)Lnet/minecraft/world/phys/Vec3;", ordinal = 1), require = 1, allow = 1)
 +    private Vec3 advanceNativeBounds(final Vec3 position, final Vec3 resolved, final Operation<Vec3> original,
 +                                     @Share("nativeMovedBox") final LocalRef<AABB> bounds) {
@@ -2025,7 +2037,7 @@ index 8c9bbaa336ea9b3b03deafedb8fc277bea62eb14..01bac38c201984211c4b3b18a4e9745e
      }
  
      @Redirect(method = "makeStuckInBlock", at = @At(value = "FIELD", target = "Lnet/minecraft/world/entity/Entity;stuckSpeedMultiplier:Lnet/minecraft/world/phys/Vec3;", opcode = Opcodes.PUTFIELD))
-@@ -77,14 +161,20 @@ public abstract class MixinEntity {
+@@ -77,14 +166,20 @@ public abstract class MixinEntity {
          return BedrockInputPermissions.isBedrockConnection() ? null : vehicle;
      }
  
@@ -2854,7 +2866,7 @@ index 0000000000000000000000000000000000000000..b6ee81c530ac895e371010e4b62107b5
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLivingEntity.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLivingEntity.java
-index cb89991c2e1cfb5c6714517e78994f7390d03fee..94d5b1a256c0be4866a4b66c51d10eb86d9b77de 100644
+index cb89991c2e1cfb5c6714517e78994f7390d03fee..1a2855635157773425410c4bbe6f86cdecf9e8e5 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLivingEntity.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLivingEntity.java
 @@ -21,27 +21,298 @@
@@ -3156,7 +3168,7 @@ index cb89991c2e1cfb5c6714517e78994f7390d03fee..94d5b1a256c0be4866a4b66c51d10eb8
      @Redirect(method = "getFluidFallingAdjustedMovement", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;isSprinting()Z"))
      private boolean changeFluidGravityCondition(final LivingEntity instance) {
          return BedrockInputPermissions.isBedrockConnection() ? instance.isSwimming() : instance.isSprinting();
-@@ -55,4 +326,11 @@ public abstract class MixinLivingEntity {
+@@ -55,4 +326,21 @@ public abstract class MixinLivingEntity {
          }
      }
  
@@ -3165,6 +3177,16 @@ index cb89991c2e1cfb5c6714517e78994f7390d03fee..94d5b1a256c0be4866a4b66c51d10eb8
 +        // Java raises a player-ridden horse to at least one block. Native selects its own ridden step height.
 +        return (Object) this instanceof AbstractHorse horse && BedrockHorseMovement.applies(horse)
 +                ? BedrockHorseMovement.maxUpStep(horse) : original;
++    }
++
++    @ModifyExpressionValue(method = "aiStep", at = @At(value = "CONSTANT", args = "doubleValue=0.003", ordinal = 0), require = 1, allow = 1)
++    private double keepNativeRiddenHorseSpeedX(final double cutoff) {
++        return BedrockHorseMovement.horizontalSpeedCutoff((LivingEntity) (Object) this, cutoff);
++    }
++
++    @ModifyExpressionValue(method = "aiStep", at = @At(value = "CONSTANT", args = "doubleValue=0.003", ordinal = 1), require = 1, allow = 1)
++    private double keepNativeRiddenHorseSpeedZ(final double cutoff) {
++        return BedrockHorseMovement.horizontalSpeedCutoff((LivingEntity) (Object) this, cutoff);
 +    }
 +
  }
@@ -4746,10 +4768,10 @@ index 0000000000000000000000000000000000000000..d9689ca8d84ff0520dcdf938ef9f59fb
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockHorseMovement.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockHorseMovement.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..449ecd8ee4353ed811e9621c52767f65bea25484
+index 0000000000000000000000000000000000000000..8d5375e1746bc082c805d4444fadc811e03ecc3e
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockHorseMovement.java
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,130 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -4851,6 +4873,14 @@ index 0000000000000000000000000000000000000000..449ecd8ee4353ed811e9621c52767f65
 +
 +    /** The riding jump charge after a tick, and the jump power when the tick released the jump. */
 +    public record RidingJump(int ticks, float scale, boolean released, int power) {}
++
++    /**
++     * Java zeroes each horizontal velocity axis below 0.003. A native predicted horse has no such cutoff: after the rider
++     * lets go, its speed keeps falling by the 0.546 friction until the steps drop below float precision.
++     */
++    public static double horizontalSpeedCutoff(final Entity entity, final double javaCutoff) {
++        return entity instanceof AbstractHorse horse && applies(horse) ? 0D : javaCutoff;
++    }
 +
 +    private static float blockJumpFactor(final AbstractHorse horse) {
 +        final var level = horse.level();

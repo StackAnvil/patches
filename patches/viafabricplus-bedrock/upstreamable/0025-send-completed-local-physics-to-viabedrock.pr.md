@@ -86,7 +86,7 @@ Completed vehicle frame IDs advance, and the same vehicle returns under a fresh 
 Horizontal client and server endpoints settle within 0.0001 blocks in the recorded quiet windows.
 These controls use server mounting. Other seats and adverse networks remain unverified.
 
-Paired native and add-on captures of a tamed, saddled horse walking for 1.5 s and then jumping after a 0.7 s charge match tick by tick on flat stone, with no correction while riding. The horse reads the rider's input from the same tick at full strength, and a released jump launches on its release tick, as on native. Java's 0.003 speed cutoff still stops the horse 0.0036 blocks short of native.
+Paired native and add-on captures of a tamed, saddled horse walking for 1.5 s and then jumping after a 0.7 s charge match tick by tick on flat stone, with no correction while riding. The horse reads the rider's input from the same tick at full strength, and a released jump launches on its release tick, as on native. The horse also coasts without Java's speed cutoffs, so runs at yaw 1.5 match native within 2.7E-5 blocks through the walk, coast and rest.
 
 Native 1.26.60.5 has client-prediction systems only for boats and horse-flag mounts, and a horse is predicted only while tamed and saddled.
 Java no longer simulates other ridden mounts on Bedrock, such as saddled pigs, striders, camels, nautili and happy ghasts.
