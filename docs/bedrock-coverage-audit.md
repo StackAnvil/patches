@@ -7,7 +7,6 @@ One disposition for every remaining limit in [the coverage table](bedrock-covera
 | Protocol 2225 | Tick control (pause, step, time scale) | Blocked | `TickSync` at `0x14f60507a`; no packet ID in protocol 2225, so the server encoding needs the component or a capture. |
 | Protocol 2225 | Signed content playback | Blocked | `PLAY_AUDIO_CONTENT` is cancelled; the native path needs `ServerAudioContentRegistry`, `AudioContent::ServerContent::v1_0_0` and the content service. |
 | Protocol 2225 | Matchmaking popup | Blocked | `matchmaking_popup` at `0x14f570f9d`; no popup scene host, so `ServerboundMatchmakingCancel` is not exposed. |
-| Protocol 2225 | Debug arrow head order, cylinder axis | Blocked | `headLength` `0x14f5ada90`, `headRadius` `0x14f5426f5`, `headSegments` `0x14f5442e8`; native line construction is not isolated. |
 | Server content | Happy ghast camera relax smoothing | Blocked | Vanilla presets use `relax_distance_smoothing_spring` 0 and only the happy ghast seat overrides it (6), so other seats match. The spring's update rule consumer (bound in `0x1479ba9e0-0x1479c9230`) is unidentified; needs it or a happy-ghast relax capture. |
 | Server content | Leads on non-`Leashable` Java types | Blocked | `EntityReferenceTracker.isLeashable` allows only `MOB`/`ABSTRACT_BOAT`. |
 | Server content | Structure animation/export/include players | Blocked | `StructureBlockPackets.mergeJavaEdit` preserves the Bedrock fields; Java's screen cannot edit them. |

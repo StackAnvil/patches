@@ -27,16 +27,15 @@ Line geometry follows the native 1.26.60.5 builders, established with REA and li
 ## Validation
 
 - `PrimitiveShapeGeometryTest` compares every shape type with the output of its native builder, run under emulation with the same inputs.
-- `PrimitiveShapeTrackerTest` parses four entries that BDS sent to the native client: a removal, a text, a box and an arrow. It checks the parsed box bound and arrow head fields, the line message round trip, the anchor offset, the colors, the see-through flag and the yaw direction.
+- `PrimitiveShapeTrackerTest` parses four entries that BDS sent to the native client: a removal, a text, a box and an arrow. It also parses a captured 3 by 1 cylinder. It checks the parsed box bound and arrow head fields, the line message round trip, the anchor offset, the colors, the see-through flag and the yaw direction.
 - I compared native Bedrock 1.26.60 with the patched Java client on a BDS 1.26.66 world that has the Beta APIs experiment. Both drew the same scene: one-line and multi-line text, scale 2, a red shape color with `§a` and `§r` codes, the default and a transparent background, text behind a wall, and single-axis yaw, pitch and roll.
 - That server draws each hologram line twice: a dark copy, then a white copy about 0.04 blocks away. I recreated that pair on the probe world. Native and Java both kept the white copy on top, whether viewed from the north or the south.
 - The public server's spawn hologram now appears on Java.
+- A top-down pair on the same world compared an arrow with head length 2 and radius 0.5, and a cylinder with radii 3 by 1, height 2 and 16 segments. Native drew a 2-block head over a 4-point diamond and a 6 by 2 block ellipse with side lines at the axes. Java now matches both.
 
 ## Limits
 
-- Native line shapes were not compared on screen. Their geometry comes from emulating the native builders.
-- The arrow head length and radius use their field names. A native arrow with unequal values would confirm the order.
-- The cylinder reader keeps the values that the native reader keeps. No BDS cylinder capture confirms the wire order.
+- Only arrows and cylinders were compared on screen. The other line shapes come from emulating the native builders.
 
 - Native hides the text when the HUD is hidden. Java text displays stay visible.
 - Native was compared only for single-axis rotations. Combined angles assume the order yaw, then pitch, then roll.
