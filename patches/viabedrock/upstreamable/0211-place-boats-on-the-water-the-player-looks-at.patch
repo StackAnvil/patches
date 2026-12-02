@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:27:13 +0100
+Subject: [PATCH] fix(interaction): place boats on the water the player looks
+ at
+
+Java places a boat from its own fluid ray and sends only an air use, so
+BDS never placed boats on water for Java players. A native 1.26.60.5
+client sends a block use on the water block it looks at, face up with
+the hit point, before its air use, and BDS places the boat from that
+block use.
+
+For a boat or raft in the main hand, walk the blocks along the Java view
+ray up to the 5.7-block interaction range. Stop at the first non-air
+block unless it is water, and send the native block use on the first
+water block before the air use. A native capture clicked block
+(60, 100, 63) at hit point (0.5, 1.0, 0.306) from eye (60.5, 102.62,
+60.5) at pitch 30, which the regression test replays.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/BoatPlacement.java b/src/main/java/net/raphimc/viabedrock/api/model/BoatPlacement.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f05226796fa4f867c568ee044c696e377c17324
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/BoatPlacement.java
+@@ -0,0 +1,100 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++import java.util.function.Function;
++
++/**
++ * Finds the water block that a boat is placed on. Java places a boat from its own fluid ray and sends only an air use,
++ * but a native 1.26.60.5 client sends a block use on the water block it looks at (face up, with the hit point) before
++ * its air use, and BDS places the boat from that block use.
++ */
++public final class BoatPlacement {
++
++    private BoatPlacement() {
++    }
++
++    public static boolean isBoat(final String itemIdentifier) {
++        return itemIdentifier != null && (itemIdentifier.equals("minecraft:boat") || itemIdentifier.endsWith("_boat")
++                || itemIdentifier.endsWith("_raft"));
++    }
++
++    /**
++     * Walks the blocks along the view ray in order and returns the first water block, or {@code null} when the ray meets
++     * another non-air block first or leaves the reach.
++     *
++     * @param eye    the eye position
++     * @param yaw    the view yaw in degrees
++     * @param pitch  the view pitch in degrees
++     * @param reach  the ray length
++     * @param blocks the namespaced block identifier at a position
++     */
++    public static Hit waterHit(final Position3f eye, final float yaw, final float pitch, final float reach,
++                               final Function<BlockPosition, String> blocks) {
++        final double yawRadians = Math.toRadians(yaw);
++        final double pitchRadians = Math.toRadians(pitch);
++        final double dx = -Math.sin(yawRadians) * Math.cos(pitchRadians);
++        final double dy = -Math.sin(pitchRadians);
++        final double dz = Math.cos(yawRadians) * Math.cos(pitchRadians);
++        int x = (int) Math.floor(eye.x());
++        int y = (int) Math.floor(eye.y());
++        int z = (int) Math.floor(eye.z());
++        final int stepX = dx > 0 ? 1 : -1;
++        final int stepY = dy > 0 ? 1 : -1;
++        final int stepZ = dz > 0 ? 1 : -1;
++        final double deltaX = dx == 0 ? Double.POSITIVE_INFINITY : Math.abs(1 / dx);
++        final double deltaY = dy == 0 ? Double.POSITIVE_INFINITY : Math.abs(1 / dy);
++        final double deltaZ = dz == 0 ? Double.POSITIVE_INFINITY : Math.abs(1 / dz);
++        double nextX = dx == 0 ? Double.POSITIVE_INFINITY : (stepX > 0 ? x + 1 - eye.x() : eye.x() - x) * deltaX;
++        double nextY = dy == 0 ? Double.POSITIVE_INFINITY : (stepY > 0 ? y + 1 - eye.y() : eye.y() - y) * deltaY;
++        double nextZ = dz == 0 ? Double.POSITIVE_INFINITY : (stepZ > 0 ? z + 1 - eye.z() : eye.z() - z) * deltaZ;
++        while (true) {
++            final double distance;
++            final int face;
++            if (nextX <= nextY && nextX <= nextZ) {
++                distance = nextX;
++                x += stepX;
++                nextX += deltaX;
++                face = stepX > 0 ? 4 : 5;
++            } else if (nextY <= nextZ) {
++                distance = nextY;
++                y += stepY;
++                nextY += deltaY;
++                face = stepY > 0 ? 0 : 1;
++            } else {
++                distance = nextZ;
++                z += stepZ;
++                nextZ += deltaZ;
++                face = stepZ > 0 ? 2 : 3;
++            }
++            if (distance > reach) {
++                return null;
++            }
++            final BlockPosition position = new BlockPosition(x, y, z);
++            final String block = blocks.apply(position);
++            if ("minecraft:water".equals(block) || "minecraft:flowing_water".equals(block)) {
++                final Position3f click = new Position3f((float) (eye.x() + dx * distance - x), (float) (eye.y() + dy * distance - y),
++                        (float) (eye.z() + dz * distance - z));
++                return new Hit(position, face, click);
++            }
++            if (block != null && !"minecraft:air".equals(block)) {
++                return null;
++            }
++        }
++    }
++
++    /** A block use target: the block, its Java face id (0 down, 1 up, 2 north, 3 south, 4 west, 5 east) and the hit point. */
++    public record Hit(BlockPosition position, int face, Position3f click) {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
+index 223db3d9c3319342213924f8029e19f4aa6de0d5..bfa3ae8381b9fb48eef5b5de36d9c62f35a9da5c 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
+@@ -25,7 +25,9 @@ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
+ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
+ import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.api.model.BlockUsePrediction;
++import net.raphimc.viabedrock.api.model.BoatPlacement;
+ import net.raphimc.viabedrock.api.model.container.Container;
+ import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+@@ -36,6 +38,7 @@ import net.raphimc.viabedrock.protocol.model.inventory.InventoryActionData;
+ import net.raphimc.viabedrock.protocol.model.inventory.InventorySource;
+ import net.raphimc.viabedrock.protocol.model.inventory.LegacySetItemSlotData;
+ import net.raphimc.viabedrock.protocol.model.inventory.InventoryTransactionData;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.InventoryTransactionRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+@@ -63,6 +66,9 @@ import java.util.logging.Level;
+ 
+ public final class InteractionPackets {
+ 
++    // The block interaction range that ViaBedrock gives the Java player.
++    private static final float BOAT_PLACEMENT_REACH = 5.7F;
++
+     private InteractionPackets() {
+     }
+ 
+@@ -256,9 +262,9 @@ public final class InteractionPackets {
+             final InventoryTransactionRewriter inventoryTransactionRewriter = wrapper.user().get(InventoryTransactionRewriter.class);
+ 
+             final int javaHand = wrapper.read(Types.VAR_INT); // hand
+-            wrapper.read(Types.VAR_INT); // sequence
+-            wrapper.read(Types.FLOAT); // yaw
+-            wrapper.read(Types.FLOAT); // pitch
++            final int sequence = wrapper.read(Types.VAR_INT); // sequence
++            final float yaw = wrapper.read(Types.FLOAT); // yaw
++            final float pitch = wrapper.read(Types.FLOAT); // pitch
+ 
+             // TODO: We need to handle cases where the item changes, or it affect player movement (eg: eating/blocking/etc)
+             if (javaHand < 0 || javaHand >= InteractionHand.values().length) {
+@@ -281,6 +287,18 @@ public final class InteractionPackets {
+                 openBook.send(BedrockProtocol.class);
+                 return;
+             }
++            if (hand == InteractionHand.MAIN_HAND && BoatPlacement.isBoat(itemIdentifier)) {
++                // Native places a boat with a block use on the water it looks at, before the air use.
++                final ChunkTracker chunkTracker = wrapper.user().get(ChunkTracker.class);
++                final BlockStateRewriter blockStateRewriter = wrapper.user().get(BlockStateRewriter.class);
++                final BoatPlacement.Hit hit = BoatPlacement.waterHit(clientPlayer.position(), yaw, pitch, BOAT_PLACEMENT_REACH, position -> {
++                    final BlockState state = blockStateRewriter.blockState(chunkTracker.getBlockState(position));
++                    return state == null ? null : state.namespacedIdentifier();
++                });
++                if (hit != null) {
++                    sendUseItemOnBlock(wrapper.user(), hit.position(), hit.face(), hit.click(), false, sequence);
++                }
++            }
+             final BedrockInventoryTransaction transaction = beginItemUse(clientPlayer, hand,
+                     inventoryContainer.getSelectedHotbarSlot(), usedItem, itemIdentifier);
+             if (transaction == null) {
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/BoatPlacementTest.java b/src/test/java/net/raphimc/viabedrock/api/model/BoatPlacementTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..36a56dfa68cac3aa48e5d53adb12501e7a36fa21
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/BoatPlacementTest.java
+@@ -0,0 +1,45 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import java.util.function.Function;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++class BoatPlacementTest {
++
++    // Native capture: stone floor at y 100, a pool of water from y 98 to 100 for z 62 and up.
++    private static final Function<BlockPosition, String> POOL = position -> {
++        if (position.y() > 100) {
++            return "minecraft:air";
++        }
++        return position.y() >= 98 && position.z() >= 62 ? "minecraft:water" : "minecraft:stone";
++    };
++
++    @Test
++    void targetsTheWaterBlockAndHitPointThatTheNativeClientClicked() {
++        final BoatPlacement.Hit hit = BoatPlacement.waterHit(new Position3f(60.5F, 102.62F, 60.5F), 0F, 30F, 5.7F, POOL);
++        assertEquals(new BlockPosition(60, 100, 63), hit.position());
++        assertEquals(1, hit.face());
++        assertEquals(0.5F, hit.click().x(), 1.0E-4F);
++        assertEquals(1F, hit.click().y(), 1.0E-4F);
++        assertEquals(0.306F, hit.click().z(), 1.0E-3F);
++    }
++
++    @Test
++    void stopsAtSolidBlocksAndOutsideTheReach() {
++        // Looking down at the stone in front of the pool.
++        assertNull(BoatPlacement.waterHit(new Position3f(60.5F, 102.62F, 60.5F), 0F, 70F, 5.7F, POOL));
++        // Looking along the pool surface from too far away.
++        assertNull(BoatPlacement.waterHit(new Position3f(60.5F, 102.62F, 50.5F), 0F, 10F, 5.7F, POOL));
++    }
++
++}
