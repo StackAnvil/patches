@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeReplayArtifactEvidence } from "../src/replay/artifact-evidence.ts";
-import { prepareReplayInstanceCleanup } from "../src/replay/java-profile.ts";
+import { prepareReplayInstanceCleanup, privateReplayJavaPath } from "../src/replay/java-profile.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -90,4 +90,20 @@ test("concurrent receipt publication keeps one complete artifact record", async 
   expect((await readdir(root)).sort()).toEqual([
     "first.jar", "reference.json", "second.jar", "transport-artifacts.json",
   ]);
+});
+
+test("honors a native Windows Java path inside the copied runtime", async () => {
+  if (process.platform !== "win32") return;
+  const root = await fixture();
+  const source = join(root, "source");
+  const target = join(root, "target");
+  await mkdir(join(source, "java/bin"), { recursive: true });
+  await mkdir(join(target, "java/bin"), { recursive: true });
+  await writeFile(join(source, "java/bin/java.exe"), "runtime");
+  await writeFile(join(target, "java/bin/java.exe"), "runtime");
+  const runtime = await realpath(source);
+  const configured = join(runtime, "java/bin/java.exe");
+  expect(await privateReplayJavaPath(runtime, await realpath(target), configured)).toBe(
+    join(await realpath(target), "java/bin/java.exe"),
+  );
 });

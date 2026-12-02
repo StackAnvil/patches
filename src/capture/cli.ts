@@ -6,7 +6,8 @@ import {
   muteBedrockSettings,
   prepareLauncher,
 } from "./bedrock-launcher.ts";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
 import { existsSync, openSync, closeSync } from "node:fs";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
@@ -19,7 +20,13 @@ import { displayEnv } from "../lab/display.ts";
 import { captureUiEnvironment } from "./ui-environment.ts";
 import { checkFps, createCaptureUi, type Client } from "./ui.ts";
 import { checkMarker, parseScenario } from "./scenario.ts";
-import { ownedProcessAlive, processStart, stopCaptureSession } from "./processes.ts";
+import { ownedProcessAlive, stopCaptureSession, writeCaptureReceipt } from "./processes.ts";
+import {
+  publishStartedProcess,
+  requireProcessIdentitySupport,
+  withStartLock,
+  type ProcessIdentity,
+} from "../replay/owned-processes.ts";
 import { print, printError } from "../output.ts";
 import { execFileAsync as execute } from "../process.ts";
 
@@ -101,14 +108,53 @@ function checkId(id: string): string {
 }
 
 async function save(session: Session): Promise<void> {
-  await writeFile(sessionFile(session.id), `${JSON.stringify(session, null, 2)}\n`, {
-    mode: 0o600,
-  });
+  await writeCaptureReceipt(sessionFile(session.id), session);
+}
+
+type CaptureSpawner = (program: string, args: string[], options: SpawnOptions) => ChildProcess;
+
+async function startLoggedProcess(
+  log: string,
+  program: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  publish: (identity: ProcessIdentity) => Promise<void>,
+  spawnProcess: CaptureSpawner = spawn,
+): Promise<void> {
+  const descriptor = openSync(log, "a", 0o600);
+  try {
+    const child = spawnProcess(program, args, {
+      cwd: root,
+      detached: true,
+      env,
+      stdio: ["ignore", descriptor, descriptor],
+    });
+    await publishStartedProcess(child, {
+      // capture-wayland gives wf-recorder ten seconds to finalize after SIGINT. Escalation kills
+      // the detached process group, so the encoder cannot outlive its wrapper.
+      interruptMilliseconds: 12_000,
+      processGroup: true,
+      publish,
+      recover: async (identity) => {
+        const receipt = `${log}.${randomUUID()}.recovery.json`;
+        await writeCaptureReceipt(receipt, identity);
+        return receipt;
+      },
+    });
+  } finally {
+    closeSync(descriptor);
+  }
 }
 
 async function load(id?: string): Promise<Session> {
   const selected = id ?? parseJson(CurrentSessionSchema, await readFile(currentPath, "utf8")).id;
   return parseJson(SessionSchema, await readFile(sessionFile(checkId(selected)), "utf8"));
+}
+
+/** The current capture, or undefined when a failed first start never recorded one. */
+async function loadCurrent(): Promise<Session | undefined> {
+  if (!existsSync(currentPath)) return undefined;
+  return load();
 }
 
 const proxyAlive = (session: Session) =>
@@ -121,8 +167,16 @@ async function run(
   args: string[],
   cwd = root,
   env = process.env,
+  timeout = 0,
 ): Promise<string> {
-  const { stdout } = await execute(program, args, { cwd, env, maxBuffer: 16 * 1024 * 1024 });
+  const { stdout } = await execute(program, args, {
+    cwd,
+    env,
+    maxBuffer: 16 * 1024 * 1024,
+    timeout,
+    // A probe that ignores SIGTERM must not outlive its deadline.
+    killSignal: "SIGKILL",
+  });
   return stdout.trimEnd();
 }
 
@@ -156,137 +210,148 @@ async function waitForPort(port: number, pid: number, startTicks?: string): Prom
 
 async function start(name: string, mode: "regular" | "local" = "regular"): Promise<void> {
   checkId(name);
+  requireProcessIdentitySupport();
   if (!existsSync(mitmdump)) throw new Error("Run bun run dev:setup to install mitmproxy first.");
-  if (existsSync(currentPath)) {
-    const old = await load();
-    if (!old.stoppedAt && proxyAlive(old))
-      throw new Error(`Capture ${old.id} is active. Stop it first.`);
-  }
-  const stamp = new Date()
-    .toISOString()
-    .replaceAll(/[-:]/gu, "")
-    .replace(/\..*$/u, "")
-    .toLowerCase();
-  const id = checkId(`${stamp}-${name}`);
   const port = Number(process.env["STACKANVIL_PROXY_PORT"] ?? 18_080);
   if (!Number.isInteger(port) || port < 1024 || port > 65_535)
     throw new Error("STACKANVIL_PROXY_PORT must be an unprivileged TCP port.");
-  const dir = capturePath(id);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  await mkdir(caDirectory, { recursive: true, mode: 0o700 });
-  const log = openSync(join(dir, "proxy.log"), "a", 0o600);
-  const args = [
-    "--mode",
-    mode === "regular" ? "regular" : `local:Minecraft.Win`,
-    "--flow-detail",
-    "0",
-    "--set",
-    `confdir=${caDirectory}`,
-    "-s",
-    join(root, "scripts", "capture_addon.py"),
-    "-w",
-    join(dir, "flows.mitm"),
-  ];
-  if (mode === "regular") args.push("--listen-host", "127.0.0.1", "--listen-port", String(port));
-  const child = spawn(mitmdump, args, {
-    cwd: root,
-    detached: true,
-    stdio: ["ignore", log, log],
-    env: { ...process.env, STACKANVIL_CAPTURE_EVENTS: join(dir, "events.jsonl") },
-  });
-  closeSync(log);
-  child.unref();
-  if (!child.pid) throw new Error("Could not start mitmdump.");
-  const proxyStartTicks = processStart(child.pid);
-  try {
-    if (mode === "regular") await waitForPort(port, child.pid, proxyStartTicks);
-    else {
-      await Bun.sleep(2000);
-      if (!ownedProcessAlive(child.pid, proxyStartTicks))
-        throw new Error("Local capture stopped. Read proxy.log.");
+  await mkdir(captureRoot, { recursive: true, mode: 0o700 });
+  await withStartLock(captureRoot, async () => {
+    // Another start can finish between the check and this lock. Check again before spawning.
+    if (existsSync(currentPath)) {
+      const old = await load();
+      if (!old.stoppedAt && proxyAlive(old))
+        throw new Error(`Capture ${old.id} is active. Stop it first.`);
     }
-  } catch (error) {
-    if (ownedProcessAlive(child.pid, proxyStartTicks)) process.kill(child.pid, "SIGINT");
-    throw error;
-  }
-  const session: Session = {
-    id,
-    name,
-    startedAt: new Date().toISOString(),
-    proxyPid: child.pid,
-    ...(proxyStartTicks === undefined ? {} : { proxyStartTicks }),
-    port,
-    mode,
-  };
-  await save(session);
-  await writeFile(currentPath, `${JSON.stringify({ id })}\n`, { mode: 0o600 });
-  print(`Capture ${id} started. Private files: ${dir}`);
-  if (mode === "regular") print(`Proxy: http://127.0.0.1:${port}`);
+    const stamp = new Date()
+      .toISOString()
+      .replaceAll(/[-:]/gu, "")
+      .replace(/\..*$/u, "")
+      .toLowerCase();
+    const id = checkId(`${stamp}-${name}`);
+    const dir = capturePath(id);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await mkdir(caDirectory, { recursive: true, mode: 0o700 });
+    const args = [
+      "--mode",
+      mode === "regular" ? "regular" : `local:Minecraft.Win`,
+      "--flow-detail",
+      "0",
+      "--set",
+      `confdir=${caDirectory}`,
+      "-s",
+      join(root, "scripts", "capture_addon.py"),
+      "-w",
+      join(dir, "flows.mitm"),
+    ];
+    if (mode === "regular") args.push("--listen-host", "127.0.0.1", "--listen-port", String(port));
+    const startedAt = new Date().toISOString();
+    await startLoggedProcess(
+      join(dir, "proxy.log"),
+      mitmdump,
+      args,
+      { ...process.env, STACKANVIL_CAPTURE_EVENTS: join(dir, "events.jsonl") },
+      async (identity) => {
+        if (mode === "regular") await waitForPort(port, identity.pid, identity.startTicks);
+        else {
+          await Bun.sleep(2000);
+          if (!ownedProcessAlive(identity.pid, identity.startTicks))
+            throw new Error("Local capture stopped. Read proxy.log.");
+        }
+        await save({
+          id,
+          name,
+          startedAt,
+          proxyPid: identity.pid,
+          proxyStartTicks: identity.startTicks,
+          port,
+          mode,
+        });
+        await writeCaptureReceipt(currentPath, { id });
+      },
+    );
+    print(`Capture ${id} started. Private files: ${dir}`);
+    if (mode === "regular") print(`Proxy: http://127.0.0.1:${port}`);
+  });
 }
 
 async function launchGame(): Promise<void> {
-  const session = await load();
-  if (session.stoppedAt || !proxyAlive(session))
+  requireProcessIdentitySupport();
+  if (!existsSync(captureRoot)) throw new Error("Start a capture before launching Bedrock.");
+  // Check before changing Bedrock settings; the locked check below still guards the spawn.
+  const active = await load();
+  if (active.stoppedAt || !proxyAlive(active))
     throw new Error("Start a capture before launching Bedrock.");
   if (!existsSync(launcher)) throw new Error(`BedrockOnLinux launcher not found: ${launcher}`);
-  const isolated = await displayEnv(true);
-  if (!isolated && process.env["STACKANVIL_USE_DESKTOP"] !== "1")
-    throw new Error("A virtual display is required before launching Bedrock.");
-  await muteBedrockSettings();
-  const proxy = `http://127.0.0.1:${session.port}`;
-  const ca = join(caDirectory, "mitmproxy-ca-cert.pem");
-  const bundle = join(captureRoot, "ca-bundle.pem");
-  if (!existsSync(ca)) throw new Error(`Proxy CA is missing: ${ca}`);
-  const systemCa = [
-    "/etc/ssl/cert.pem",
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/cert.pem",
-    join(homedir(), ".local", "share", "bedrock-on-linux", "cache", "cacert.pem"),
-  ].find((value) => existsSync(value));
-  if (!systemCa)
-    throw new Error("No system CA bundle was found for an isolated proxy trust bundle.");
-  await writeFile(bundle, `${await readFile(systemCa, "utf8")}\n${await readFile(ca, "utf8")}`, {
-    mode: 0o600,
+  const tools = join(root, ".stackanvil", "tools");
+  await mkdir(tools, { recursive: true, mode: 0o700 });
+  // Concurrent launches share launcher files and settings. Stops only need the capture lock.
+  const { isolated, appDir } = await withStartLock(tools, async () => {
+    const display = await displayEnv(true);
+    if (!display && process.env["STACKANVIL_USE_DESKTOP"] !== "1")
+      throw new Error("A virtual display is required before launching Bedrock.");
+    await muteBedrockSettings();
+    return {
+      isolated: display,
+      appDir: launcher.toLowerCase().endsWith(".appimage") ? await prepareLauncher() : undefined,
+    };
   });
-  const appDir = launcher.toLowerCase().endsWith(".appimage") ? await prepareLauncher() : undefined;
   const program = appDir ? join(appDir, "usr", "python", "bin", "python3.12") : "python3";
   const args = [
     join(root, "scripts", "bedrock-wayland.py"),
     appDir ? join(appDir, "usr", "bin", "bedrock-on-linux") : launcher,
     "play",
   ];
-  const log = openSync(join(capturePath(session.id), "game.log"), "a", 0o600);
-  const child = spawn(program, args, {
-    cwd: root,
-    detached: true,
-    stdio: ["ignore", log, log],
-    env: {
-      ...nativeWaylandEnvironment(isolated ?? process.env),
-      ...(session.mode === "regular"
-        ? {
-            HTTP_PROXY: proxy,
-            HTTPS_PROXY: proxy,
-            http_proxy: proxy,
-            https_proxy: proxy,
-            NO_PROXY: "localhost,127.0.0.1",
-            no_proxy: "localhost,127.0.0.1",
-          }
-        : {}),
-      SSL_CERT_FILE: bundle,
-      CURL_CA_BUNDLE: bundle,
-      REQUESTS_CA_BUNDLE: bundle,
-      ...(appDir ? { APPDIR: appDir, APPIMAGE: launcher } : {}),
-    },
+  await withStartLock(captureRoot, async () => {
+    const session = await load();
+    if (session.stoppedAt || !proxyAlive(session))
+      throw new Error("Start a capture before launching Bedrock.");
+    const proxy = `http://127.0.0.1:${session.port}`;
+    const ca = join(caDirectory, "mitmproxy-ca-cert.pem");
+    const bundle = join(captureRoot, "ca-bundle.pem");
+    if (!existsSync(ca)) throw new Error(`Proxy CA is missing: ${ca}`);
+    const systemCa = [
+      "/etc/ssl/cert.pem",
+      "/etc/ssl/certs/ca-certificates.crt",
+      "/etc/pki/tls/cert.pem",
+      join(homedir(), ".local", "share", "bedrock-on-linux", "cache", "cacert.pem"),
+    ].find((value) => existsSync(value));
+    if (!systemCa)
+      throw new Error("No system CA bundle was found for an isolated proxy trust bundle.");
+    await writeFile(bundle, `${await readFile(systemCa, "utf8")}\n${await readFile(ca, "utf8")}`, {
+      mode: 0o600,
+    });
+    await startLoggedProcess(
+      join(capturePath(session.id), "game.log"),
+      program,
+      args,
+      {
+        ...nativeWaylandEnvironment(isolated ?? process.env),
+        ...(session.mode === "regular"
+          ? {
+              HTTP_PROXY: proxy,
+              HTTPS_PROXY: proxy,
+              http_proxy: proxy,
+              https_proxy: proxy,
+              NO_PROXY: "localhost,127.0.0.1",
+              no_proxy: "localhost,127.0.0.1",
+            }
+          : {}),
+        SSL_CERT_FILE: bundle,
+        CURL_CA_BUNDLE: bundle,
+        REQUESTS_CA_BUNDLE: bundle,
+        ...(appDir ? { APPDIR: appDir, APPIMAGE: launcher } : {}),
+      },
+      async (identity) => {
+        session.gamePid = identity.pid;
+        session.gameStartTicks = identity.startTicks;
+        await save(session);
+      },
+    );
+    print(
+      `BedrockOnLinux launch started for ${session.id}. Read the private game.log if it stops.`,
+    );
   });
-  closeSync(log);
-  child.unref();
-  if (!child.pid) throw new Error("Could not launch BedrockOnLinux.");
-  session.gamePid = child.pid;
-  const gameStartTicks = processStart(child.pid);
-  if (gameStartTicks === undefined) delete session.gameStartTicks;
-  else session.gameStartTicks = gameStartTicks;
-  await save(session);
-  print(`BedrockOnLinux launch started for ${session.id}. Read the private game.log if it stops.`);
 }
 
 async function mark(label: string): Promise<void> {
@@ -302,112 +367,173 @@ async function mark(label: string): Promise<void> {
 }
 
 async function stop(): Promise<void> {
-  const active = await load();
-  const recording = (["bedrock", "java"] as const).filter(
-    (client) => active.videos?.[client] && !active.videos[client].stoppedAt,
-  );
-  await stopCaptureSession(
-    recording.map((client) => () => stopVideo(client)),
-    async () => {
-      const session = await load();
-      if (session.stoppedAt) {
-        print(`Capture ${session.id} is already stopped.`);
-        return;
-      }
-      if (proxyAlive(session)) {
-        process.kill(session.proxyPid, "SIGINT");
-        for (let attempt = 0; attempt < 40 && proxyAlive(session); attempt++) await Bun.sleep(250);
-        if (proxyAlive(session))
-          throw new Error(
-            `mitmdump ${session.proxyPid} did not stop. The capture remains active; run stop again.`,
-          );
-      }
-      session.stoppedAt = new Date().toISOString();
-      await save(session);
-      print(`Capture ${session.id} stopped.${gameAlive(session) ? " The game remains open." : ""}`);
-    },
-  );
+  if (!existsSync(captureRoot)) {
+    print("No active capture.");
+    return;
+  }
+  await withStartLock(captureRoot, async () => {
+    const session = await loadCurrent();
+    if (!session) {
+      print("No active capture.");
+      return;
+    }
+    const recording = (["bedrock", "java"] as const).filter(
+      (client) => session.videos?.[client] && !session.videos[client].stoppedAt,
+    );
+    await stopCaptureSession(
+      recording.map((client) => () => stopVideoLocked(session, client)),
+      async () => {
+        if (session.stoppedAt) {
+          print(`Capture ${session.id} is already stopped.`);
+          return;
+        }
+        if (proxyAlive(session)) {
+          process.kill(session.proxyPid, "SIGINT");
+          for (let attempt = 0; attempt < 40 && proxyAlive(session); attempt++)
+            await Bun.sleep(250);
+          if (proxyAlive(session))
+            throw new Error(
+              `mitmdump ${session.proxyPid} did not stop. The capture remains active; run stop again.`,
+            );
+        }
+        session.stoppedAt = new Date().toISOString();
+        await save(session);
+        print(
+          `Capture ${session.id} stopped.${gameAlive(session) ? " The game remains open." : ""}`,
+        );
+      },
+    );
+  });
 }
 
-async function startVideo(
+interface VideoStartOverrides {
+  platform?: NodeJS.Platform;
+  spawn?: CaptureSpawner;
+}
+
+export async function startVideo(
   name: string,
   client: Client,
   windowId?: string,
   fps = 15,
+  overrides: VideoStartOverrides = {},
 ): Promise<void> {
+  const { platform = process.platform, spawn: spawnProcess = spawn } = overrides;
+  requireProcessIdentitySupport(platform);
   checkId(name);
   checkFps(fps);
-  const session = await load();
-  if (session.stoppedAt) throw new Error("Start a capture before recording video.");
+  if (!existsSync(captureRoot)) throw new Error("Start a capture before recording video.");
+  // Keep the recording with the capture that was current when this command started.
+  const { id: captureId } = await load();
   const isolated = await displayEnv();
   if (!isolated)
     throw new Error(
       "Video recording requires the private display so your desktop is never captured.",
     );
-  const previous = session.videos?.[client];
-  if (previous && !previous.stoppedAt && ownedProcessAlive(previous.pid, previous.startTicks))
-    throw new Error(`${client} video is already recording.`);
   const window = await chosenWindow(windowId, client);
-  const file = join(capturePath(session.id), `${name}-${client}.mp4`);
-  if (existsSync(file))
-    throw new Error(`Video ${name}-${client}.mp4 already exists. Choose another name.`);
-  const startedAt = new Date().toISOString();
   const native = await createCaptureWaylandBuilder(async (args, cwd, env) => {
     await execute("cargo", args, { cwd, env });
   })(isolated);
-  const log = openSync(join(capturePath(session.id), `${name}-${client}.video.log`), "a", 0o600);
-  const child = spawn(native, ["record", window.id, String(fps), file], {
-    cwd: root,
-    detached: true,
-    env: waylandToolEnvironment(isolated),
-    stdio: ["ignore", log, log],
+  await withStartLock(captureRoot, async () => {
+    const session = await load(captureId);
+    if (session.stoppedAt || !proxyAlive(session))
+      throw new Error("Start a capture before recording video.");
+    const previous = session.videos?.[client];
+    if (previous && !previous.stoppedAt && ownedProcessAlive(previous.pid, previous.startTicks))
+      throw new Error(`${client} video is already recording.`);
+    const file = join(capturePath(session.id), `${name}-${client}.mp4`);
+    if (existsSync(file))
+      throw new Error(`Video ${name}-${client}.mp4 already exists. Choose another name.`);
+    const startedAt = new Date().toISOString();
+    await startLoggedProcess(
+      join(capturePath(session.id), `${name}-${client}.video.log`),
+      native,
+      ["record", window.id, String(fps), file],
+      waylandToolEnvironment(isolated),
+      async (identity) => {
+        await Bun.sleep(500);
+        if (!ownedProcessAlive(identity.pid, identity.startTicks))
+          throw new Error(
+            `Wayland recorder stopped. Read the private ${name}-${client}.video.log.`,
+          );
+        session.videos ??= {};
+        session.videos[client] = {
+          pid: identity.pid,
+          startTicks: identity.startTicks,
+          name,
+          file,
+          startedAt,
+          fps,
+        };
+        await save(session);
+      },
+      spawnProcess,
+    );
+    print(`Recording ${client}: ${file}`);
   });
-  closeSync(log);
-  child.unref();
-  if (!child.pid) throw new Error("Could not start the Wayland recorder.");
-  const startTicks = processStart(child.pid);
-  await Bun.sleep(500);
-  if (!ownedProcessAlive(child.pid, startTicks))
-    throw new Error(`Wayland recorder stopped. Read the private ${name}-${client}.video.log.`);
-  session.videos ??= {};
-  session.videos[client] = {
-    pid: child.pid,
-    ...(startTicks === undefined ? {} : { startTicks }),
-    name,
-    file,
-    startedAt,
-    fps,
-  };
-  await save(session);
-  print(`Recording ${client}: ${file}`);
 }
 
 async function stopVideo(client: Client): Promise<void> {
-  const session = await load();
+  if (!existsSync(captureRoot)) {
+    print("No active capture.");
+    return;
+  }
+  await withStartLock(captureRoot, async () => {
+    const session = await loadCurrent();
+    if (session) await stopVideoLocked(session, client);
+    else print("No active capture.");
+  });
+}
+
+async function stopVideoLocked(session: Session, client: Client): Promise<void> {
   const video = session.videos?.[client];
   if (!video || video.stoppedAt) {
     print(`No active ${client} video.`);
     return;
   }
   if (ownedProcessAlive(video.pid, video.startTicks)) process.kill(video.pid, "SIGINT");
-  for (let attempt = 0; attempt < 40; attempt++) {
+  // capture-wayland gives the encoder ten seconds to finalize. One deadline bounds every probe so a
+  // stalled probe cannot hold the capture lock; stop then still reaches the proxy.
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
     try {
-      await run("ffprobe", [
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        video.file,
-      ]);
-      video.stoppedAt = new Date().toISOString();
-      await save(session);
-      print(`Video saved: ${video.file}`);
-      return;
+      await run(
+        "ffprobe",
+        [
+          "-v",
+          "error",
+          "-show_entries",
+          "format=duration",
+          "-of",
+          "default=noprint_wrappers=1:nokey=1",
+          video.file,
+        ],
+        root,
+        process.env,
+        // `run` treats a zero timeout as no limit.
+        Math.max(1, Math.min(5000, deadline - Date.now())),
+      );
     } catch {
       await Bun.sleep(250);
+      continue;
     }
+    const stoppedAt = new Date().toISOString();
+    // The video is final now; retry only the receipt write so a later capture cannot orphan it.
+    for (let write = 1; ; write++) {
+      try {
+        await save({
+          ...session,
+          videos: { ...session.videos, [client]: { ...video, stoppedAt } },
+        });
+        break;
+      } catch (error) {
+        if (write >= 5) throw error;
+        await Bun.sleep(250);
+      }
+    }
+    video.stoppedAt = stoppedAt;
+    print(`Video saved: ${video.file}`);
+    return;
   }
   throw new Error(`Video did not finalize. Read the private ${video.name}-${client}.video.log.`);
 }
@@ -778,9 +904,11 @@ async function main(): Promise<void> {
   }
 }
 
-try {
-  await main();
-} catch (error: unknown) {
-  printError(error instanceof Error ? error.message : error);
-  process.exitCode = 1;
+if (import.meta.main) {
+  try {
+    await main();
+  } catch (error: unknown) {
+    printError(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  }
 }

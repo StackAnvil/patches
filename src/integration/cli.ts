@@ -997,12 +997,26 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
       "main",
       new Error("Gameplay cases require java-bedrock, bedrock-bedrock or java-geyser."),
     );
-  if (
-    (entityProbe || gameplayCases.length > 0 || resourceProbe) &&
-    modpackOnly &&
-    !(shaders && gameplayCases.length > 0)
-  )
-    return yield* labError("main", new Error("Probe cases require the plain Java client run."));
+  // Entity and resource probes only run on the plain client, so reject them independently
+  // instead of silently skipping them during a modpack or shader run.
+  const requestedProbes = [
+    ...(entityProbe ? ["--entity-probe"] : []),
+    ...(resourceProbe ? ["--resource-pack-probe"] : []),
+  ];
+  if (requestedProbes.length > 0 && modpackOnly) {
+    const run = shaders ? "--modpack-only --shaders" : "--modpack-only";
+    return yield* labError(
+      "main",
+      new Error(
+        `Option conflict: ${requestedProbes.join(" and ")} cannot run with ${run}. Run the probe with the plain Java client instead.`,
+      ),
+    );
+  }
+  if (gameplayCases.length > 0 && modpackOnly && !shaders)
+    return yield* labError(
+      "main",
+      new Error("Gameplay probes require the plain Java client run or --shaders."),
+    );
   if ((yield* optionalEnv("STACKANVIL_USE_DESKTOP")) === "1")
     return yield* labError(
       "main",

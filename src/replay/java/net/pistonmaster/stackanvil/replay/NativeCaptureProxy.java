@@ -213,6 +213,7 @@ public final class NativeCaptureProxy {
         private Channel upstream;
         private volatile Channel downstream;
         private PacketJournal journal;
+        private RecordingReadiness readiness;
         private NativeCapturePacks packs;
         private boolean packObservationFailed;
         private volatile int phase;
@@ -236,6 +237,7 @@ public final class NativeCaptureProxy {
                 }
                 Path connection = recordings.next();
                 journal = new PacketJournal(connection.resolve("packets.sbr"), ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
+                readiness = new RecordingReadiness(connection);
                 packs = new NativeCapturePacks(connection);
                 ByteBuf settings = ctx.alloc().buffer();
                 Types.VAR_INT.writePrimitive(settings, 143);
@@ -275,7 +277,12 @@ public final class NativeCaptureProxy {
                 if (id == 129) {
                     ByteBuf cache = input.copy();
                     cache.setBoolean(view.readerIndex(), false);
-                    record(false, cache);
+                    try {
+                        record(false, cache);
+                    } catch (Throwable failure) {
+                        cache.release();
+                        throw failure;
+                    }
                     relay(downstream, cache);
                 } else {
                     record(false, input);
@@ -360,7 +367,10 @@ public final class NativeCaptureProxy {
         }
 
         private synchronized void record(boolean clientbound, ByteBuf input) throws Exception {
-            if (!closing) journal.append(clientbound, ReplayPackets.bytes(input));
+            if (closing) return;
+            byte[] payload = ReplayPackets.bytes(input);
+            journal.append(clientbound, payload);
+            readiness.record(clientbound, payload);
         }
         private void packFailure(Exception error) {
             packObservationFailed = true;

@@ -1,11 +1,43 @@
 import { expect, test } from "bun:test";
-import { joinedPlayer, waitForJoin } from "../src/integration/join.ts";
+import { connectionFailure, joinedPlayer, waitForJoin } from "../src/integration/join.ts";
 
 test("join parser requires a completed player spawn", () => {
   expect(joinedPlayer("java-java", "AlexProgrammerDE joined the game")).toBe("AlexProgrammerDE");
   expect(joinedPlayer("java-bedrock", "Player connected: AlexProgrammerDE")).toBeUndefined();
   expect(joinedPlayer("bedrock-bedrock", "Player Spawned: AlexProgrammerDE xuid: 123")).toBe("AlexProgrammerDE");
   expect(joinedPlayer("bedrock-bedrock", "Player Spawned: Bedrock Tester xuid: 123")).toBe("Bedrock Tester");
+});
+
+test("disconnect matching compares the whole player field from each backend log", () => {
+  expect(
+    connectionFailure("java-java", "Alex", "[12:00:01 INFO]: NotAlex lost connection: Disconnected"),
+  ).toBeUndefined();
+  expect(
+    connectionFailure(
+      "bedrock-bedrock",
+      "Player (2)",
+      "Player Spawned: Player (2) xuid: 123\nPlayer disconnected: Player (2), xuid: 123",
+    ),
+  ).toBeDefined();
+  expect(
+    connectionFailure(
+      "bedrock-bedrock",
+      "Player",
+      "[2026-12-02 10:37:19:763 INFO] Player disconnected: Player, xuid: , pfid: ",
+    ),
+  ).toBe("Player disconnected on bedrock-bedrock.");
+  expect(
+    connectionFailure("bedrock-bedrock", "Player", "Player disconnected: Player (2), xuid: 123"),
+  ).toBeUndefined();
+});
+
+test("disconnect matching requires the lost connection marker to end with a colon", () => {
+  expect(
+    connectionFailure("java-java", "Alex", "[12:00:01 INFO]: Alex lost connectionless"),
+  ).toBeUndefined();
+  expect(
+    connectionFailure("java-java", "Alex", "[12:00:01 INFO]: Alex lost connection: Disconnected"),
+  ).toBe("Alex disconnected on java-java.");
 });
 
 test("a crash after joining fails the stability check", async () => {

@@ -14,7 +14,14 @@ import {
 } from "./model.ts";
 import { parsePatchMessage } from "./patch-message.ts";
 import { projectPrPatch } from "./pr-patch.ts";
-import { command, git } from "./process.ts";
+import { git, gitCommand } from "./process.ts";
+
+/** Keeps later Git commands in a managed checkout inside the Windows long-path limit. */
+export function configureLongPaths(dir: string) {
+  return process.platform === "win32"
+    ? git(["config", "core.longpaths", "true"], dir)
+    : Effect.undefined;
+}
 
 /** A patch stack operation failed. */
 // oxlint-disable-next-line unicorn/throw-new-error -- Schema.TaggedError is a class factory.
@@ -95,7 +102,7 @@ const applyPatch = Effect.fn("applyPatch")(function* (args: string[], dir: strin
   const text = yield* Effect.promise(() => readFile(patch, "utf8"));
   const author = /^From: (.+) <([^<>]+)>$/mu.exec(text);
   if (!author) return yield* StackError.make({ message: `Patch has no author identity: ${patch}` });
-  return yield* command("git", args, dir, {
+  return yield* gitCommand(args, dir, {
     ...process.env,
     GIT_COMMITTER_NAME: author[1],
     GIT_COMMITTER_EMAIL: author[2],
@@ -145,8 +152,18 @@ const cloneIfMissing = Effect.fn("cloneIfMissing")(function* (
   const dir = workdir(id, mode);
   if (!existsSync(join(dir, ".git"))) {
     yield* Effect.promise(() => mkdir(join(root, ".worktrees"), { recursive: true }));
-    yield* git(["clone", `https://github.com/${target.upstream}.git`, dir], root);
+    yield* git(
+      [
+        "clone",
+        ...(process.platform === "win32" ? ["--config", "core.longpaths=true"] : []),
+        `https://github.com/${target.upstream}.git`,
+        dir,
+      ],
+      root,
+    );
   }
+  // Checkouts cloned before this fix still need the setting stored in their own config.
+  yield* configureLongPaths(dir);
   // Generated checkouts are separate repositories, so the root .gitignore does not apply here.
   const exclude = join(dir, ".git", "info", "exclude");
   const rules = yield* Effect.promise(() => readFile(exclude, "utf8"));
@@ -393,8 +410,7 @@ const commitIds = Effect.fn("commitIds")(function* (dir: string, baseSha: string
 
 function exportCommit(dir: string, commit: string) {
   // Binary patches need their terminating blank line when there is no signature footer.
-  return command(
-    "git",
+  return gitCommand(
     [
       "format-patch",
       "--binary",

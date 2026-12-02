@@ -226,9 +226,11 @@ test("upstream inspection recognizes equivalent patches and rehearses updates wi
   for (const hook of ["applypatch-msg", "pre-applypatch", "post-applypatch"])
     await writeFile(join(hooks, hook), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   const global = join(directory, "global.gitconfig");
+  // Git config treats a bare backslash as an escape, so quote the Windows path and use slashes.
+  const hooksPath = hooks.replaceAll("\\", "/");
   await writeFile(
     global,
-    `[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = false\n[core]\n\thooksPath = ${hooks}\n`,
+    `[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = false\n[core]\n\thooksPath = "${hooksPath}"\n`,
   );
   process.env["GIT_CONFIG_GLOBAL"] = global;
   try {

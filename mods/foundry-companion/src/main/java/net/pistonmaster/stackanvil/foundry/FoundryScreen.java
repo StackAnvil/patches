@@ -3,6 +3,8 @@ package net.pistonmaster.stackanvil.foundry;
 import com.viaversion.viafabricplus.injection.access.core.IServerData;
 import java.io.IOException;
 import java.net.URI;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -27,12 +29,18 @@ public final class FoundryScreen extends Screen {
     private static final int ROW_WIDTH = 300;
     private static final int STOP_WIDTH = 60;
 
+    private record Listing(Path executable, CompletableFuture<List<FoundryServer>> result) {}
+
+    // Accessed on the client thread. A new screen can open while the previous screen's list is still running.
+    private static Listing pendingList;
+
     private final Screen parent;
     private HeaderAndFooterLayout layout;
     private ScrollableLayout scroll;
     private Optional<FoundryCli> cli = Optional.empty();
     private List<FoundryServer> servers;
     private Component status = Component.empty();
+    private String executableInput;
     private boolean loading;
     private boolean joinWhenReady;
     private HostedServer.State shownState;
@@ -56,6 +64,10 @@ public final class FoundryScreen extends Screen {
         content.addChild(new MultiLineTextWidget(this.status, this.font).setMaxWidth(ROW_WIDTH).setCentered(true));
         if (this.cli.isEmpty() && !this.loading) {
             this.addSetup(content);
+            final HostedServer hosted = FoundryCompanion.hosted();
+            if (hosted != null && hosted.active()) {
+                content.addChild(this.row(hosted.server()));
+            }
         } else if (this.servers != null) {
             for (final FoundryServer server : this.servers) {
                 content.addChild(this.row(server));
@@ -68,7 +80,7 @@ public final class FoundryScreen extends Screen {
         final Button refresh = footer.addChild(Button.builder(Component.translatable("stackanvil_foundry.refresh"), _ -> this.refresh()).width(98).build());
         refresh.active = !this.loading && !hosting;
         final Button desktop = footer.addChild(Button.builder(Component.translatable("stackanvil_foundry.open_desktop"), _ -> this.openDesktop()).width(98).build());
-        desktop.active = this.cli.isPresent() && !hosting;
+        desktop.active = this.cli.isPresent() && !this.listingInProgress() && !hosting;
         desktop.setTooltip(Tooltip.create(Component.translatable("stackanvil_foundry.open_desktop.tooltip")));
         if (hosting) {
             refresh.setTooltip(Tooltip.create(Component.translatable("stackanvil_foundry.busy")));
@@ -130,10 +142,11 @@ public final class FoundryScreen extends Screen {
                 server.installed() ? server.version() : Component.translatable("stackanvil_foundry.not_installed"),
                 server.addons().size());
         final Button play = row.addChild(Button.builder(label, _ -> this.play(server)).width(ROW_WIDTH - STOP_WIDTH - 4).build());
+        play.active = thisActive || !this.listingInProgress();
         if (!server.addons().isEmpty()) {
             play.setTooltip(Tooltip.create(Component.literal(String.join("\n", server.addons()))));
         }
-        if (!server.installed()) {
+        if (!thisActive && !server.installed()) {
             play.active = false;
             play.setTooltip(Tooltip.create(Component.translatable("stackanvil_foundry.install_first")));
         } else if (otherActive) {
@@ -151,7 +164,7 @@ public final class FoundryScreen extends Screen {
         final EditBox path = content.addChild(new EditBox(this.font, ROW_WIDTH, 20, Component.translatable("stackanvil_foundry.path")));
         path.setMaxLength(4096);
         path.setHint(Component.translatable("stackanvil_foundry.path.hint"));
-        final String configured = FoundryCompanion.configuredExecutable();
+        final String configured = this.executableInput != null ? this.executableInput : FoundryCompanion.configuredExecutable();
         if (configured != null) {
             path.setValue(configured);
         }
@@ -162,39 +175,47 @@ public final class FoundryScreen extends Screen {
     }
 
     private void refresh() {
+        if (this.loading || hostingActive()) {
+            return;
+        }
         this.startRefresh();
         this.rebuildWidgets();
     }
 
     /** Starts loading the server list. The caller rebuilds the widgets to show the loading state. */
     private void startRefresh() {
-        this.loading = true;
+        if (this.loading) {
+            return;
+        }
         this.cli = FoundryCompanion.cli();
+        final HostedServer hosted = FoundryCompanion.hosted();
+        if (hosted != null && hosted.active()) {
+            this.servers = FoundryCompanion.knownServers();
+            this.status = this.describe(hosted);
+            return;
+        }
         if (this.cli.isEmpty()) {
-            this.loading = false;
             this.servers = List.of();
             this.status = Component.translatable(FoundryCompanion.configuredExecutable() == null
                     ? "stackanvil_foundry.missing" : "stackanvil_foundry.missing_configured");
             return;
         }
-        final HostedServer hosted = FoundryCompanion.hosted();
-        if (hosted != null && hosted.active()) {
-            this.loading = false;
-            this.servers = FoundryCompanion.knownServers();
-            this.status = this.describe(hosted);
-            return;
-        }
+        this.loading = true;
         this.status = Component.translatable("stackanvil_foundry.loading");
         final FoundryCli foundry = this.cli.get();
-        CompletableFuture.supplyAsync(() -> {
-            try {
-                return foundry.servers();
-            } catch (final IOException e) {
-                throw new IllegalStateException(e.getMessage(), e);
+        if (pendingList == null) {
+            pendingList = new Listing(foundry.executable(), foundry.serversAsync());
+        }
+        final Listing listing = pendingList;
+        listing.result().whenComplete((servers, error) -> this.minecraft.schedule(() -> {
+            if (pendingList == listing) {
+                pendingList = null;
             }
-        }).whenComplete((servers, error) -> this.minecraft.execute(() -> {
             this.loading = false;
-            if (error != null) {
+            if (!listing.executable().equals(foundry.executable())) {
+                // Reinitialization refreshes with the newly configured executable.
+                this.servers = null;
+            } else if (error != null) {
                 this.servers = List.of();
                 this.status = Component.translatable("stackanvil_foundry.list_failed", rootMessage(error));
             } else {
@@ -208,12 +229,19 @@ public final class FoundryScreen extends Screen {
 
     private void play(final FoundryServer server) {
         final HostedServer hosted = FoundryCompanion.hosted();
-        if (hosted != null && hosted.active() && hosted.server().id().equals(server.id())) {
-            if (hosted.state() == HostedServer.State.READY) {
+        if (hosted != null && hosted.active()) {
+            if (!hosted.server().id().equals(server.id())) {
+                return;
+            }
+            final HostedServer.State state = hosted.state();
+            if (state == HostedServer.State.READY) {
                 this.join(hosted);
-            } else {
+            } else if (state == HostedServer.State.STARTING) {
                 this.joinWhenReady = true;
             }
+            return;
+        }
+        if (this.listingInProgress() || this.cli.isEmpty() || !server.installed()) {
             return;
         }
         try {
@@ -246,6 +274,9 @@ public final class FoundryScreen extends Screen {
     }
 
     private void openDesktop() {
+        if (this.listingInProgress() || hostingActive() || this.cli.isEmpty()) {
+            return;
+        }
         try {
             this.cli.orElseThrow().openDesktop();
         } catch (final IOException e) {
@@ -255,15 +286,28 @@ public final class FoundryScreen extends Screen {
     }
 
     private void saveExecutable(final String value) {
+        this.executableInput = value;
         try {
-            FoundryCompanion.configureExecutable(value);
+            final Path executable = FoundryCli.parseExecutablePath(value).toAbsolutePath();
+            if (!FoundryCli.isExecutableFile(executable)) {
+                this.status = Component.translatable("stackanvil_foundry.path.not_executable");
+                this.rebuildWidgets();
+                return;
+            }
+            FoundryCompanion.configureExecutable(executable.toString());
+        } catch (final InvalidPathException e) {
+            this.status = Component.translatable("stackanvil_foundry.path.invalid");
+            this.rebuildWidgets();
+            return;
         } catch (final IOException e) {
             this.status = Component.translatable("stackanvil_foundry.start_failed", e.getMessage());
             this.rebuildWidgets();
             return;
         }
+        this.executableInput = null;
         this.servers = null;
-        this.refresh();
+        this.startRefresh();
+        this.rebuildWidgets();
     }
 
     private Component describe(final HostedServer hosted) {
@@ -280,6 +324,10 @@ public final class FoundryScreen extends Screen {
     private Component idleStatus() {
         final HostedServer hosted = FoundryCompanion.hosted();
         return hosted != null ? this.describe(hosted) : Component.translatable("stackanvil_foundry.choose");
+    }
+
+    private boolean listingInProgress() {
+        return this.loading || pendingList != null;
     }
 
     private static boolean hostingActive() {

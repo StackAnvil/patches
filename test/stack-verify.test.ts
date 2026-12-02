@@ -2,12 +2,100 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Effect } from "effect";
 import type { Target } from "../src/model.ts";
 import { git } from "../src/process.ts";
-import { affectedProjects, replayStack } from "../src/stack-verify.ts";
+import { configureLongPaths } from "../src/stack.ts";
+import { affectedProjects, replayStack, runGit as runVerifyGit } from "../src/stack-verify.ts";
 
 const runGit = (args: string[], directory: string) => Effect.runPromise(git(args, directory));
+
+test.skipIf(process.platform !== "win32")(
+  "importing the stack helper leaves an unrelated Git command's long-path setting unchanged",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "stackanvil-longpaths-"));
+    try {
+      await runGit(["init", "-q", "-b", "main"], directory);
+      const stackModule = pathToFileURL(join(import.meta.dir, "..", "src", "stack.ts")).href;
+      const script = [
+        `await import(${JSON.stringify(stackModule)});`,
+        'const { execFileSync } = await import("node:child_process");',
+        'const setting = execFileSync("git", ["config", "--get", "core.longpaths"], { encoding: "utf8" });',
+        "process.stdout.write(JSON.stringify({ setting: setting.trim(), count: process.env.GIT_CONFIG_COUNT }));",
+      ].join("\n");
+      const child = Bun.spawn([process.execPath, "-e", script], {
+        cwd: directory,
+        env: {
+          ...Bun.env,
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "core.longpaths",
+          GIT_CONFIG_VALUE_0: "false",
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [output, error, code] = await Promise.all([
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      expect(error).toBe("");
+      expect(code).toBe(0);
+      expect(JSON.parse(output)).toEqual({ setting: "false", count: "1" });
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(process.platform !== "win32")(
+  "every Git command passes the Windows long-path setting explicitly",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "stackanvil-longpaths-"));
+    const saved = {
+      global: process.env["GIT_CONFIG_GLOBAL"],
+      system: process.env["GIT_CONFIG_NOSYSTEM"],
+      count: process.env["GIT_CONFIG_COUNT"],
+    };
+    try {
+      await runGit(["init", "-q", "-b", "main"], directory);
+      process.env["GIT_CONFIG_GLOBAL"] = "/dev/null";
+      process.env["GIT_CONFIG_NOSYSTEM"] = "1";
+      delete process.env["GIT_CONFIG_COUNT"];
+      expect(
+        await Effect.runPromise(git(["config", "--get", "core.longpaths"], directory)),
+      ).toBe("true");
+      expect(await runVerifyGit(["config", "--get", "core.longpaths"], directory)).toBe("true");
+    } finally {
+      if (saved.global === undefined) delete process.env["GIT_CONFIG_GLOBAL"];
+      else process.env["GIT_CONFIG_GLOBAL"] = saved.global;
+      if (saved.system === undefined) delete process.env["GIT_CONFIG_NOSYSTEM"];
+      else process.env["GIT_CONFIG_NOSYSTEM"] = saved.system;
+      if (saved.count === undefined) delete process.env["GIT_CONFIG_COUNT"];
+      else process.env["GIT_CONFIG_COUNT"] = saved.count;
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+test.skipIf(process.platform !== "win32")(
+  "a managed checkout keeps core.longpaths after the long-path setting is applied",
+  async () => {
+    const directory = await mkdtemp(join(tmpdir(), "stackanvil-longpaths-"));
+    try {
+      await runGit(["init", "-q", "-b", "main"], directory);
+      await Effect.runPromise(configureLongPaths(directory));
+      expect(await runGit(["config", "--local", "--get", "core.longpaths"], directory)).toBe(
+        "true",
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
 
 test("pushes that change a stack's patches or the pinned bases select the stacks to replay", () => {
   const ids = ["viabedrock", "viafabricplus-bedrock"];

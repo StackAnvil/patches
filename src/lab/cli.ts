@@ -457,10 +457,9 @@ const doctorEffect = Effect.fn("Lab.doctor")(function* () {
   );
   yield* statusEffect();
 });
-export const mainEffect = Effect.fn("Lab.main")(function* () {
-  const [command, action, ...rest] = Bun.argv.slice(2);
-  if (command === "vm")
-    return yield* labIO("main", async () => vmMain(action ? [action, ...rest] : []));
+export const mainEffect = Effect.fn("Lab.main")(function* (args?: readonly string[]) {
+  const [command, action, ...rest] = args ?? Bun.argv.slice(2);
+  if (command === "vm") return yield* vmMain(action ? [action, ...rest] : []);
   if (command === "doctor") return yield* doctorEffect();
   if (command === "status") return yield* statusEffect();
   if (command === "display" && action === "start") {

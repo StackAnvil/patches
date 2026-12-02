@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { buildFormFixtureJournal, prepareFormFixture, writePrivateFixture } from "../src/replay/form-fixture.ts";
+import {
+  buildFormFixtureJournal,
+  prepareFormFixture,
+  summarizeFormFixtureJournal,
+  writePrivateFixture,
+} from "../src/replay/form-fixture.ts";
 import { mkdtemp, lstat, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +18,14 @@ const second = "00000000-0000-0000-0000-000000000002";
 function text(value: string): Buffer {
   const bytes = Buffer.from(value);
   return Buffer.concat([Buffer.from([bytes.length]), bytes]);
+}
+
+function frame(direction: number, seconds: number, payload: Buffer): Buffer[] {
+  const fields = Buffer.alloc(13);
+  fields[0] = direction;
+  fields.writeBigInt64BE(BigInt(seconds) * 1_000_000_000n, 1);
+  fields.writeUInt32BE(payload.length, 9);
+  return [fields, payload];
 }
 
 function journal(spawnAt = 9, encrypted = false): Buffer {
@@ -38,13 +51,7 @@ function journal(spawnAt = 9, encrypted = false): Buffer {
     { seconds: spawnAt, payload: Buffer.from([2, 0, 0, 0, 3]) },
     { seconds: 40, payload: Buffer.from([19, 42]) },
   ];
-  return Buffer.concat([header, ...packets.flatMap(packet => {
-    const fields = Buffer.alloc(13);
-    fields[0] = 1;
-    fields.writeBigInt64BE(BigInt(packet.seconds) * 1_000_000_000n, 1);
-    fields.writeUInt32BE(packet.payload.length, 9);
-    return [fields, packet.payload];
-  })]);
+  return Buffer.concat([header, ...packets.flatMap(packet => frame(1, packet.seconds, packet.payload))]);
 }
 
 function entries(bytes: Buffer) {
@@ -65,6 +72,14 @@ const forms = [
   { id: 3, json: JSON.stringify({ type: "custom_form", content: [{ type: "label", text: "Heading" }, { type: "toggle", default: true }] }) },
 ];
 
+function longFixture(): Buffer {
+  const requests = Array.from({ length: 16 }, (_, id) => ({
+    id,
+    json: '{"type":"form"}',
+  }));
+  return buildFormFixtureJournal(journal(), requests, [], 120, 60);
+}
+
 describe("controlled captured-form replay fixtures", () => {
   test("keeps bootstrap bytes and form state/order intact with bounded scheduled requests", () => {
     const source = journal();
@@ -81,6 +96,33 @@ describe("controlled captured-form replay fixtures", () => {
     }
     expect(summarizeJournal(built)).toMatchObject({ reachedStartGame: true, reachedSpawn: true, ids: { 100: 2 } });
     expect(summarizeJournal(source).ids[100]).toBeUndefined();
+  });
+  test("measures a long fixture from the resource-pack stack to the final replayed frame", () => {
+    const recorded = Buffer.concat([
+      longFixture(),
+      ...frame(0, 1030, Buffer.from([19])),
+      ...frame(1, 1035, Buffer.from([85])),
+    ]);
+    const fixture = summarizeFormFixtureJournal(recorded);
+    expect(fixture.summary.elapsedSeconds).toBe(1035);
+    expect(fixture.playbackSeconds).toBe(1024);
+  });
+  test("rejects an explicit timeout shorter than the fixture timeline before startup", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "stackanvil-form-replay-"));
+    try {
+      await writeFile(join(directory, "packets.sbr"), longFixture());
+      await writeFile(join(directory, "fixture.json"), JSON.stringify({ playbackSeconds: 1 }));
+      const cli = join(import.meta.dir, "../src/replay/cli.ts");
+      const replay = Bun.spawn(
+        [process.execPath, cli, "replay", directory, "--client", "native", "--seconds", "300"],
+        { stdout: "ignore", stderr: "pipe" },
+      );
+      const diagnostics = await new Response(replay.stderr).text();
+      expect(await replay.exited).toBe(1);
+      expect(diagnostics).toContain("The form fixture requires at least 1024 seconds of playback.");
+    } finally {
+      await rm(directory, { recursive: true });
+    }
   });
   test("replaces matching UUIDs in info and ordered stack without changing version or world state", () => {
     const source = journal();
@@ -180,6 +222,7 @@ describe("controlled captured-form replay fixtures", () => {
     await writeFile(planPath, JSON.stringify(plan));
     try {
       const preview = await Effect.runPromise(prepareFormFixture(planPath, root));
+      expect(preview.playbackSeconds).toBe(34);
       await expect(lstat(output)).rejects.toThrow();
       await expect(Effect.runPromise(prepareFormFixture(planPath, root, "0".repeat(64)))).rejects.toThrow();
       await expect(lstat(output)).rejects.toThrow();

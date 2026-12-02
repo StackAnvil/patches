@@ -12,7 +12,7 @@ import {
   type Target,
   type UpstreamablePatch,
 } from "./model.ts";
-import { command, git } from "./process.ts";
+import { git, gitCommand } from "./process.ts";
 import { projectPrPatch } from "./pr-patch.ts";
 import { errorCode } from "./guards.ts";
 
@@ -120,7 +120,7 @@ async function standaloneApply(
   await mkdir(objects);
   const isolated = (args: string[]) =>
     Effect.runPromise(
-      command("git", args, directory, {
+      gitCommand(args, directory, {
         ...process.env,
         GIT_OBJECT_DIRECTORY: objects,
         GIT_ALTERNATE_OBJECT_DIRECTORIES: join(directory, ".git", "objects"),

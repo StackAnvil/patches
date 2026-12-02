@@ -11,13 +11,20 @@ import {
   statfs,
   writeFile,
 } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { requirePrivateCopySpace } from "../copy-space.ts";
 import { errorCode } from "../guards.ts";
 
 function inside(directory: string, path: string): boolean {
   const name = relative(directory, path);
-  return name !== ".." && !name.startsWith("../") && !isAbsolute(name);
+  return name !== ".." && !name.startsWith(`..${sep}`) && !isAbsolute(name);
+}
+
+function insideName(directory: string, path: string): string | undefined {
+  const name = relative(directory, path);
+  if (name === "" || name === ".." || name.startsWith(`..${sep}`) || isAbsolute(name))
+    return undefined;
+  return name;
 }
 
 async function validateTree(directory: string, path = directory): Promise<number> {
@@ -75,11 +82,15 @@ export async function privateReplayJavaPath(
   configured: string,
 ): Promise<string> {
   const sourceJava = join(source, "java");
-  if (!configured.startsWith(`${sourceJava}/`) || !inside(sourceJava, await realpath(configured))) {
+  const configuredName = insideName(sourceJava, configured);
+  if (
+    configuredName === undefined ||
+    insideName(sourceJava, await realpath(configured)) === undefined
+  ) {
     throw new Error("Replay Java executable must come from the copied Prism runtime.");
   }
   const privateJava = join(target, "java");
-  const path = join(privateJava, relative(sourceJava, configured));
+  const path = join(privateJava, configuredName);
   if (!inside(privateJava, await realpath(path)))
     throw new Error("Copied Java executable escaped its private runtime.");
   return path;
@@ -102,7 +113,7 @@ export async function prepareReplayInstanceCleanup(
   prism: string,
   game: string,
 ): Promise<() => Promise<void>> {
-  const parts = relative(prism, game).split("/");
+  const parts = relative(prism, game).split(sep);
   const [instances, instance, minecraft] = parts;
   if (
     parts.length !== 3 ||
