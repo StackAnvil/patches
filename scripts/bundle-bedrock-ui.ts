@@ -8,6 +8,7 @@ import {
   ResourcePackManifestSchema,
 } from "./bundle-bedrock-assets.ts";
 import { parseJson, errorCode } from "../src/guards.ts";
+import { rasterizeMsdfPage } from "./msdf-font.ts";
 import { print } from "../src/output.ts";
 
 /** Build-time inputs come from an acquired package. Runtime consumers use the resulting JAR resource. */
@@ -34,7 +35,12 @@ export async function planBedrockUi(game: string, version: string, output: strin
       limit: 16 * 1024 * 1024,
       required: true,
     },
-    { path: "font", formats: /\.(ttf|png|json)$/u, limit: 16 * 1024 * 1024, required: false },
+    {
+      path: "font",
+      formats: /\.(ttf|png|json|fontdata)$/u,
+      limit: 16 * 1024 * 1024,
+      required: false,
+    },
   ];
   const packs = [
     { pack: "vanilla_base", categories: uiCategories },
@@ -50,9 +56,11 @@ export async function planBedrockUi(game: string, version: string, output: strin
     for (const category of categories) {
       const add = (path: string, contents: Uint8Array): void => {
         if (contents.length === 0 || !category.formats.test(path)) return;
-        // Native MSDF atlases are not consumed by the current TTF UI renderer.
-        if (category.path === "font" && path.startsWith("font/smooth/") && path.endsWith(".png"))
+        // Native MSDF atlases total 169 MB, so the bundle keeps a rasterized coverage page per atlas.
+        if (category.path === "font" && path.startsWith("font/smooth/") && path.endsWith(".png")) {
+          files.set(path.replace(/\.png$/u, ".coverage.png"), rasterizeMsdfPage(contents));
           return;
+        }
         if (contents.length > category.limit)
           throw new Error(`UI asset exceeds the file limit: ${path}`);
         if (category.path === "ui" || category.path === "ddui") {
@@ -135,7 +143,7 @@ export async function planBedrockUi(game: string, version: string, output: strin
   files.set(
     "NOTICE.txt",
     Buffer.from(
-      `Minecraft: Bedrock Edition ${version} built-in UI definitions.\nCopyright Mojang AB and Microsoft.\nNative file contents are unchanged.\n`,
+      `Minecraft: Bedrock Edition ${version} built-in UI definitions.\nCopyright Mojang AB and Microsoft.\nNative file contents are unchanged, except font/smooth/*.coverage.png, which are rasterized from the native MSDF font atlases.\n`,
     ),
   );
   const bytes = assetZip(files);

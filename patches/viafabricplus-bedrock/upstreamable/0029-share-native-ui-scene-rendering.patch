@@ -2011,10 +2011,10 @@ index 126e4b2d79e2f6f24c64218f0b9dcae2c632805b..9d8f38841f4c4a6d84be75be2383752b
                      pass.emission() ? OverlayTexture.NO_OVERLAY : overlay, pass.emission() ? -1 : color,
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockBitmapFont.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockBitmapFont.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..deb4aa5fbd465364c33f0b26a66c98cb65894e49
+index 0000000000000000000000000000000000000000..2eb11fcb8af8aef7f5ab681d058380b931fe2873
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockBitmapFont.java
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,42 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2046,6 +2046,8 @@ index 0000000000000000000000000000000000000000..deb4aa5fbd465364c33f0b26a66c98cb
 +    private void retainNativeMetrics(final ResourceManager resources, final CallbackInfoReturnable<GlyphProvider> cir) throws IOException {
 +        if (BedrockBitmapFont.ownsUnicode(this.file)) {
 +            cir.setReturnValue(BedrockBitmapFont.loadUnicode(resources, this.file, this.codepointGrid, this.height, this.ascent));
++        } else if (BedrockBitmapFont.ownsSmooth(this.file)) {
++            cir.setReturnValue(BedrockBitmapFont.loadSmooth(resources, this.file, this.codepointGrid));
 +        }
 +    }
 +    @Inject(method = "load", at = @At("RETURN"), cancellable = true)
@@ -3788,10 +3790,10 @@ index 7551b968311dade414b450e1f097198a4191e902..0f68d255ed2b400247d3940982eed4e0
          try {
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapFont.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapFont.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c8d0c36c0b78baf53dccb0e8b427d0829aa1dad5
+index 0000000000000000000000000000000000000000..8d04d8b4c594a164b70dc6fd7a9d3f98cc712f3e
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapFont.java
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,309 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -3811,6 +3813,8 @@ index 0000000000000000000000000000000000000000..c8d0c36c0b78baf53dccb0e8b427d082
 +import it.unimi.dsi.fastutil.ints.IntSet;
 +import it.unimi.dsi.fastutil.ints.IntSets;
 +import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
 +import java.util.concurrent.atomic.AtomicLong;
 +import java.util.function.IntBinaryOperator;
 +import net.minecraft.client.Minecraft;
@@ -3828,8 +3832,12 @@ index 0000000000000000000000000000000000000000..c8d0c36c0b78baf53dccb0e8b427d082
 +/** Retains native bitmap metrics and sampling on a provider-owned atlas. */
 +public final class BedrockBitmapFont implements GlyphProvider {
 +    private static final AtomicLong NEXT_TEXTURE = new AtomicLong();
++    private static final int SMOOTH_TABLE_BYTES = 4 + 256 * 4;
++    static final float SMOOTH_CELL_UNITS = 32F / 3;
++    /** Label units from the line top to a smooth cell's top; the cell then sits 0.46 units above Java's bitmap line. */
++    static final float SMOOTH_CELL_TOP = -.46F;
 +    private final NativeImage image;
-+    private final boolean smooth;
++    private final BedrockBitmapGlyph.Sampling sampling;
 +    private final Identifier textureId;
 +    private final Int2ObjectMap<UnbakedGlyph> glyphs = new Int2ObjectOpenHashMap<>();
 +    private final IntSet supportedGlyphs = IntSets.unmodifiable(this.glyphs.keySet());
@@ -3838,8 +3846,8 @@ index 0000000000000000000000000000000000000000..c8d0c36c0b78baf53dccb0e8b427d082
 +    private GlyphRenderTypes renderTypes;
 +    private boolean closed;
 +
-+    private BedrockBitmapFont(final NativeImage image, final boolean smooth) {
-+        this.smooth = smooth;
++    private BedrockBitmapFont(final NativeImage image, final BedrockBitmapGlyph.Sampling sampling) {
++        this.sampling = sampling;
 +        this.image = image;
 +        this.textureId = Identifier.fromNamespaceAndPath("viabedrock", "font/native_bitmap/" + NEXT_TEXTURE.getAndIncrement());
 +    }
@@ -3860,7 +3868,7 @@ index 0000000000000000000000000000000000000000..c8d0c36c0b78baf53dccb0e8b427d082
 +            final int cellWidth = image.getWidth() / grid[0].length;
 +            final int cellHeight = image.getHeight() / grid.length;
 +            if (cellWidth == 0 || cellHeight == 0) throw new IOException("Empty native Unicode atlas cells");
-+            final BedrockBitmapFont font = new BedrockBitmapFont(image, true);
++            final BedrockBitmapFont font = new BedrockBitmapFont(image, BedrockBitmapGlyph.Sampling.UNICODE);
 +            for (int row = 0; row < grid.length; row++) {
 +                if (grid[row].length != grid[0].length) throw new IOException("Unequal native Unicode atlas rows");
 +                for (int column = 0; column < grid[row].length; column++) {
@@ -3873,6 +3881,58 @@ index 0000000000000000000000000000000000000000..c8d0c36c0b78baf53dccb0e8b427d082
 +                    final Cell cell = new Cell(x, y, cellWidth, cellHeight, image.getWidth(), image.getHeight(),
 +                            (float) height / cellHeight, metrics.bearing(), 7 - ascent, .01F);
 +                    font.glyphs.put(codepoint, new Glyph(GlyphInfo.simple(metrics.advance()), cell, font));
++                }
++            }
++            return font;
++        } catch (final IOException | RuntimeException error) {
++            image.close();
++            throw error;
++        }
++    }
++
++    /** Coverage pages that ViaBedrock rasterized from the native OldSmoothFont MSDF atlases. */
++    public static boolean ownsSmooth(final Identifier file) {
++        return file.getNamespace().equals("viabedrock") && file.getPath().matches("server_ui/[0-9a-f]{32}/[0-9a-f]{2}\\.png");
++    }
++
++    /**
++     * Draws a smooth-font page with the native advance table that sits beside it in the same pack. Paired BDS 1.26.60.5
++     * title captures at 8 pixels per label unit fit a native cell at 32/3 units, with each glyph advancing by its table
++     * value times that size: eight H glyphs step 46.43 pixels and eight i glyphs 16.29 pixels. The cap height spans
++     * pixels 282 to 329 under the title's own line, which puts the cell top at {@link #SMOOTH_CELL_TOP}. Native samples
++     * the distance field, so the coverage page uses linear sampling.
++     */
++    public static GlyphProvider loadSmooth(final ResourceManager resources, final Identifier file, final int[][] grid)
++            throws IOException {
++        final var resource = resources.getResourceOrThrow(file.withPrefix("textures/"));
++        final var advances = resource.source().getResource(PackType.CLIENT_RESOURCES,
++                file.withPrefix("textures/").withPath(path -> path.replaceFirst("\\.png$", ".fontdata")));
++        if (advances == null) throw new IOException("Native smooth font page has no advance table");
++        final byte[] table;
++        try (var input = advances.get()) {
++            table = input.readNBytes(SMOOTH_TABLE_BYTES + 1);
++        }
++        if (table.length != SMOOTH_TABLE_BYTES) throw new IOException("Invalid native smooth advance table");
++        final NativeImage image;
++        try (var input = resource.open()) {
++            image = NativeImage.read(input);
++        }
++        try {
++            if (grid.length != 16 || image.getWidth() != image.getHeight() || image.getWidth() % 16 != 0)
++                throw new IOException("Invalid native smooth font page");
++            final int cellSize = image.getWidth() / 16;
++            final float scale = SMOOTH_CELL_UNITS / cellSize;
++            final ByteBuffer floats = ByteBuffer.wrap(table).order(ByteOrder.LITTLE_ENDIAN);
++            final BedrockBitmapFont font = new BedrockBitmapFont(image, BedrockBitmapGlyph.Sampling.COVERAGE);
++            for (int row = 0; row < 16; row++) {
++                if (grid[row].length != 16) throw new IOException("Invalid native smooth font row");
++                for (int column = 0; column < 16; column++) {
++                    final int codepoint = grid[row][column];
++                    final float advance = floats.getFloat(4 + (row * 16 + column) * 4);
++                    if (codepoint == 0 || !Float.isFinite(advance) || advance < 0 || advance > 4) continue;
++                    final Cell cell = new Cell(column * cellSize, row * cellSize, cellSize, cellSize, image.getWidth(),
++                            image.getHeight(), scale, 0, SMOOTH_CELL_TOP, .01F);
++                    font.glyphs.put(codepoint, new Glyph(GlyphInfo.simple(advance * SMOOTH_CELL_UNITS), cell, font));
 +                }
 +            }
 +            return font;
@@ -3912,7 +3972,7 @@ index 0000000000000000000000000000000000000000..c8d0c36c0b78baf53dccb0e8b427d082
 +            final int cellWidth = image.getWidth() / 16;
 +            final int cellHeight = layout.height() * (image.getWidth() / 128);
 +            if ((long) cellHeight * grid.length > image.getHeight()) throw new IOException("Native bitmap cells exceed their atlas");
-+            final BedrockBitmapFont font = new BedrockBitmapFont(image, false);
++            final BedrockBitmapFont font = new BedrockBitmapFont(image, BedrockBitmapGlyph.Sampling.POINT);
 +            for (int row = 0; row < grid.length; row++) {
 +                if (grid[row].length != 16) throw new IOException("Invalid native bitmap atlas row");
 +                for (int column = 0; column < 16; column++) {
@@ -3992,7 +4052,7 @@ index 0000000000000000000000000000000000000000..c8d0c36c0b78baf53dccb0e8b427d082
 +            this.texture = texture;
 +        }
 +        return new BedrockBitmapGlyph(new BakedSheetGlyph(info, this.renderTypes, this.texture.getTextureView(),
-+                cell.u0(), cell.u1(), cell.v0(), cell.v1(), cell.left(), cell.right(), cell.top(), cell.bottom()), cell, this.smooth);
++                cell.u0(), cell.u1(), cell.v0(), cell.v1(), cell.left(), cell.right(), cell.top(), cell.bottom()), cell, this.sampling);
 +    }
 +
 +    @Override
@@ -4045,10 +4105,10 @@ index 0000000000000000000000000000000000000000..c8d0c36c0b78baf53dccb0e8b427d082
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapGlyph.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapGlyph.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c79fb7a07a77fc4f2465e2e8587b31ad8986abf4
+index 0000000000000000000000000000000000000000..032bf93991efad7806704d6b88c53fdb3588727a
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapGlyph.java
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,135 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -4073,12 +4133,15 @@ index 0000000000000000000000000000000000000000..c79fb7a07a77fc4f2465e2e8587b31ad
 +
 +/** Carries native cell geometry through GUI text and preserves Java's world-text path. */
 +final class BedrockBitmapGlyph implements BakedGlyph {
++    /** Point-sampled bitmap pages, native-smoothed Unicode pages, and linearly sampled smooth-font coverage pages. */
++    enum Sampling { POINT, UNICODE, COVERAGE }
++
 +    private final BakedSheetGlyph glyph;
 +    private final Cell cell;
-+    private final boolean smooth;
++    private final Sampling sampling;
 +
-+    BedrockBitmapGlyph(final BakedSheetGlyph glyph, final Cell cell, final boolean smooth) {
-+        this.smooth = smooth;
++    BedrockBitmapGlyph(final BakedSheetGlyph glyph, final Cell cell, final Sampling sampling) {
++        this.sampling = sampling;
 +        this.glyph = glyph;
 +        this.cell = cell;
 +    }
@@ -4092,12 +4155,17 @@ index 0000000000000000000000000000000000000000..c79fb7a07a77fc4f2465e2e8587b31ad
 +        final var source = this.glyph.createGlyph(x, y, color, shadowColor, style, boldOffset, shadowOffset);
 +        final var gui = style.isItalic()
 +                ? this.glyph.createGlyph(x, y, color, shadowColor, style.withItalic(false), boldOffset, shadowOffset) : source;
-+        return new Instance(source, gui, this.cell, style.isItalic(),
-+                this.smooth && NativeUiViewport.current().scale() == 1);
++        final RenderPipeline pipeline = switch (this.sampling) {
++            case POINT -> BedrockBitmapPipeline.GUI;
++            // Native smooths Unicode pages only at UI scale 1.
++            case UNICODE -> NativeUiViewport.current().scale() == 1 ? BedrockBitmapPipeline.GUI_SMOOTH : BedrockBitmapPipeline.GUI;
++            case COVERAGE -> BedrockBitmapPipeline.GUI_COVERAGE;
++        };
++        return new Instance(source, gui, this.cell, style.isItalic(), pipeline);
 +    }
 +
 +    private record Instance(TextRenderable.Styled source, TextRenderable.Styled gui, Cell cell, boolean italic,
-+                            boolean smooth) implements TextRenderable.Styled {
++                            RenderPipeline pipeline) implements TextRenderable.Styled {
 +        @Override
 +        public void render(final Matrix4fc pose, final VertexConsumer vertices, final int light, final boolean inverseDepth) {
 +            if (inverseDepth) {
@@ -4109,7 +4177,7 @@ index 0000000000000000000000000000000000000000..c79fb7a07a77fc4f2465e2e8587b31ad
 +
 +        @Override public RenderType renderType(final Font.DisplayMode mode) { return this.source.renderType(mode); }
 +        @Override public GpuTextureView textureView() { return this.source.textureView(); }
-+        @Override public RenderPipeline guiPipeline() { return this.smooth ? BedrockBitmapPipeline.GUI_SMOOTH : BedrockBitmapPipeline.GUI; }
++        @Override public RenderPipeline guiPipeline() { return this.pipeline; }
 +        @Override public Style style() { return this.source.style(); }
 +        @Override public float left() { return this.italic ? Math.min(this.source.left(), this.gui.left() - 1) : this.source.left(); }
 +        @Override public float top() { return this.source.top(); }
@@ -4178,10 +4246,10 @@ index 0000000000000000000000000000000000000000..c79fb7a07a77fc4f2465e2e8587b31ad
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapPipeline.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapPipeline.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..299cd6d0e16c2e296c99d296a8ba527132cbd575
+index 0000000000000000000000000000000000000000..0cd9247cb4cbde849ee87677878be9486d1eded9
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapPipeline.java
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,52 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -4195,20 +4263,23 @@ index 0000000000000000000000000000000000000000..299cd6d0e16c2e296c99d296a8ba5271
 +import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 +import com.mojang.renderpearl.api.vertex.VertexFormat;
 +import com.viaversion.viafabricplus.bedrock.render.BedrockShaderPipelines;
++import java.util.Locale;
 +import java.util.Optional;
 +import net.minecraft.client.renderer.RenderPipelines;
 +import net.minecraft.resources.Identifier;
 +
-+/** Native point-sampled bitmap and smoothed Unicode GUI programs. */
++/** Native point-sampled bitmap, smoothed Unicode, and linearly sampled smooth-font coverage GUI programs. */
 +public final class BedrockBitmapPipeline {
-+    static final RenderPipeline GUI = create(false);
-+    static final RenderPipeline GUI_SMOOTH = create(true);
++    static final RenderPipeline GUI = create(null);
++    static final RenderPipeline GUI_SMOOTH = create("BITMAP_SMOOTH");
++    static final RenderPipeline GUI_COVERAGE = create("BITMAP_COVERAGE");
 +
 +    private BedrockBitmapPipeline() { }
 +
-+    public static boolean isSmoothed(final RenderPipeline pipeline) { return pipeline == GUI_SMOOTH; }
++    /** Both smoothed programs sample their atlas with linear filtering. */
++    public static boolean isSmoothed(final RenderPipeline pipeline) { return pipeline == GUI_SMOOTH || pipeline == GUI_COVERAGE; }
 +
-+    private static RenderPipeline create(final boolean smooth) {
++    private static RenderPipeline create(final String define) {
 +        final RenderPipeline original = RenderPipelines.GUI_TEXT;
 +        final var format = VertexFormat.builder(0);
 +        for (final var element : original.getVertexFormatBindings().getFirst().getElements()) {
@@ -4223,11 +4294,11 @@ index 0000000000000000000000000000000000000000..299cd6d0e16c2e296c99d296a8ba5271
 +                original.getVertexFormatBindings().toArray(VertexFormat[]::new), Optional.of(original.getPrimitiveTopology()),
 +                original.pushConstantSize());
 +        final var builder = RenderPipeline.builder(snippet)
-+                .withLocation(Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "pipeline/bitmap_font" + (smooth ? "/smooth" : "/bitmap")))
++                .withLocation(Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "pipeline/bitmap_font/" + (define == null ? "bitmap" : define.substring("BITMAP_".length()).toLowerCase(Locale.ROOT))))
 +                .withVertexShader(Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "core/bedrock_bitmap_font"))
 +                .withFragmentShader(Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "core/bedrock_bitmap_font"))
 +                .withVertexBinding(0, format.build());
-+        if (smooth) builder.withShaderDefine("BITMAP_SMOOTH");
++        if (define != null) builder.withShaderDefine(define);
 +        return BedrockShaderPipelines.register(builder.build(), original);
 +    }
 +}
@@ -14309,10 +14380,10 @@ index 3eef6526f603f7b9497050974f1e63b6d348e237..982bbf771190e707c65660b73c24f08e
  #ifdef PATTERN
 diff --git a/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_bitmap_font.fsh b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_bitmap_font.fsh
 new file mode 100644
-index 0000000000000000000000000000000000000000..caf1dcd7728b50aa8f6cad79352bb66b7b528b7f
+index 0000000000000000000000000000000000000000..3998a62668719381fe3bcf875306d496601d7836
 --- /dev/null
 +++ b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_bitmap_font.fsh
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,29 @@
 +#version 330
 +#extension GL_ARB_separate_shader_objects : require
 +#include <minecraft:dynamictransforms.glsl>
@@ -14332,6 +14403,9 @@ index 0000000000000000000000000000000000000000..caf1dcd7728b50aa8f6cad79352bb66b
 +    vec4 color = texture(Sampler0, uv);
 +    color = clamp((color - 0.3) * 5.000000476837158, 0.0, 1.0);
 +    color = color * color * (3.0 - 2.0 * color);
++#elif defined(BITMAP_COVERAGE)
++    // Smooth-font coverage pages already hold antialiased edges from the native distance field.
++    vec4 color = texture(Sampler0, uv);
 +#else
 +    // Preserve native point addresses when float interpolation lands just below a texel boundary.
 +    vec2 texels = roundEven(uv * vec2(textureSize(Sampler0, 0)) * 256.0) / 256.0;
@@ -15352,10 +15426,10 @@ index 934021b83d6c7cffb313392923617c8f959e1b42..1ae28e8d17bf5e23813cf81ce958d420
          for (final int light : new int[] {0, 0x80, 0x900050, net.minecraft.util.LightCoordsUtil.FULL_BRIGHT}) {
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapFontTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapFontTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..64784a5c85f6adaf14320fd579889f2c9eb4eec2
+index 0000000000000000000000000000000000000000..38ed9e5f380eabe46ad6a746e71a1f4cf7e62340
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapFontTest.java
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,276 @@
 +package com.viaversion.viafabricplus.bedrock.render.font;
 +
 +import com.mojang.blaze3d.font.UnbakedGlyph;
@@ -15366,6 +15440,8 @@ index 0000000000000000000000000000000000000000..64784a5c85f6adaf14320fd579889f2c
 +import java.io.ByteArrayInputStream;
 +import java.io.InputStream;
 +import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
 +import java.nio.charset.StandardCharsets;
 +import java.util.function.IntBinaryOperator;
 +import net.minecraft.client.Minecraft;
@@ -15576,6 +15652,41 @@ index 0000000000000000000000000000000000000000..64784a5c85f6adaf14320fd579889f2c
 +    }
 +
 +    @Test
++    void drawsSmoothPagesWithTheNativeAdvanceTableFromTheSamePack() throws Exception {
++        final var file = Identifier.fromNamespaceAndPath("viabedrock", "server_ui/0123456789abcdef0123456789abcdef/00.png");
++        assertTrue(BedrockBitmapFont.ownsSmooth(file));
++        assertFalse(BedrockBitmapFont.ownsSmooth(Identifier.fromNamespaceAndPath("viabedrock", "server_ui/0123/00.png")));
++        final var table = Identifier.fromNamespaceAndPath("viabedrock", "textures/server_ui/0123456789abcdef0123456789abcdef/00.fontdata");
++        final var resources = mock(ResourceManager.class);
++        final var resource = mock(Resource.class);
++        final var pack = mock(PackResources.class);
++        final var pixels = mock(NativeImage.class);
++        // Native smooth_00.fontdata gives H 0.5440528 and i 0.18942732; 1.26.60.5 titles step H by 46.43 px at 8 px per unit.
++        final var advances = ByteBuffer.allocate(4 + 1024).order(ByteOrder.LITTLE_ENDIAN);
++        advances.putFloat(4 + 'H' * 4, .5440528F).putFloat(4 + 'i' * 4, .18942732F);
++        when(resources.getResourceOrThrow(file.withPrefix("textures/"))).thenReturn(resource);
++        when(resource.source()).thenReturn(pack);
++        when(resource.open()).thenReturn(new ByteArrayInputStream(new byte[0]));
++        when(pack.getResource(PackType.CLIENT_RESOURCES, table))
++                .thenAnswer(_ -> (IoSupplier<InputStream>) () -> new ByteArrayInputStream(advances.array()));
++        when(pixels.getWidth()).thenReturn(512);
++        when(pixels.getHeight()).thenReturn(512);
++        final int[][] grid = new int[16][16];
++        grid[4][8] = 'H';
++        grid[6][9] = 'i';
++        try (final var decoder = mockStatic(NativeImage.class)) {
++            decoder.when(() -> NativeImage.read(any(InputStream.class))).thenReturn(pixels);
++            final var font = BedrockBitmapFont.loadSmooth(resources, file, grid);
++            assertEquals(46.43F / 8, font.getGlyph('H').info().getAdvance(), .02F);
++            assertEquals(16.29F / 8, font.getGlyph('i').info().getAdvance(), .02F);
++            assertNull(font.getGlyph('A'));
++            font.close();
++            when(pack.getResource(PackType.CLIENT_RESOURCES, table)).thenReturn(null);
++            assertThrows(IOException.class, () -> BedrockBitmapFont.loadSmooth(resources, file, grid));
++        }
++    }
++
++    @Test
 +    void keepsJavaBitmapProviderWhenItsWinningPackHasNoNativeDescriptor() throws Exception {
 +        final var file = Identifier.fromNamespaceAndPath("viabedrock", "font/bedrock_bitmap/default8_0.png");
 +        final var resources = mock(ResourceManager.class);
@@ -15597,10 +15708,10 @@ index 0000000000000000000000000000000000000000..64784a5c85f6adaf14320fd579889f2c
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapGlyphTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapGlyphTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8724755d06e7791ffe2dbd34aa5e71c524b026df
+index 0000000000000000000000000000000000000000..f582811b4689a575ab65e04a8efa066e08aa260f
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapGlyphTest.java
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,110 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -15633,8 +15744,8 @@ index 0000000000000000000000000000000000000000..8724755d06e7791ffe2dbd34aa5e71c5
 +        final var cell = new BedrockBitmapFont.Cell(16, 64, 16, 16, 256, 256, .5F, 0, 0, .01F);
 +        final var source = new BakedSheetGlyph(GlyphInfo.simple(4), mock(GlyphRenderTypes.class), mock(GpuTextureView.class),
 +                cell.u0(), cell.u1(), cell.v0(), cell.v1(), cell.left(), cell.right(), cell.top(), cell.bottom());
-+        final var bitmap = new BedrockBitmapGlyph(source, cell, false);
-+        final var unicode = new BedrockBitmapGlyph(source, cell, true);
++        final var bitmap = new BedrockBitmapGlyph(source, cell, BedrockBitmapGlyph.Sampling.POINT);
++        final var unicode = new BedrockBitmapGlyph(source, cell, BedrockBitmapGlyph.Sampling.UNICODE);
 +        final TextRenderable.Styled glyph;
 +        try (final var viewport = mockStatic(NativeUiViewport.class)) {
 +            viewport.when(NativeUiViewport::current).thenReturn(new NativeUiViewport(1280, 720, 1, 1));
@@ -15643,6 +15754,9 @@ index 0000000000000000000000000000000000000000..8724755d06e7791ffe2dbd34aa5e71c5
 +            assertFalse(BedrockBitmapPipeline.isSmoothed(bitmap.createGlyph(0, 0, -1, 0, Style.EMPTY, 0, 0).guiPipeline()));
 +            viewport.when(NativeUiViewport::current).thenReturn(new NativeUiViewport(640, 360, 2, 2));
 +            assertFalse(BedrockBitmapPipeline.isSmoothed(unicode.createGlyph(0, 0, -1, 0, Style.EMPTY, 0, 0).guiPipeline()));
++            // Smooth-font coverage pages keep linear sampling at every UI scale.
++            assertTrue(BedrockBitmapPipeline.isSmoothed(new BedrockBitmapGlyph(source, cell, BedrockBitmapGlyph.Sampling.COVERAGE)
++                    .createGlyph(0, 0, -1, 0, Style.EMPTY, 0, 0).guiPipeline()));
 +        }
 +        final var vertices = mock(VertexConsumer.class, RETURNS_SELF);
 +        final var pose = new Matrix4f().translate(20, 30, 0).scale(2);
@@ -15679,7 +15793,7 @@ index 0000000000000000000000000000000000000000..8724755d06e7791ffe2dbd34aa5e71c5
 +        final var sheet = new BakedSheetGlyph(GlyphInfo.simple(4), mock(GlyphRenderTypes.class), mock(GpuTextureView.class),
 +                cell.u0(), cell.u1(), cell.v0(), cell.v1(), cell.left(), cell.right(), cell.top(), cell.bottom());
 +        final var style = Style.EMPTY.withItalic(true);
-+        final var glyph = new BedrockBitmapGlyph(sheet, cell, false).createGlyph(0, 0, -1, 0, style, 0, 0);
++        final var glyph = new BedrockBitmapGlyph(sheet, cell, BedrockBitmapGlyph.Sampling.POINT).createGlyph(0, 0, -1, 0, style, 0, 0);
 +        final var pose = new Matrix4f();
 +        final var client = mock(Minecraft.class);
 +        final var window = mock(Window.class);
