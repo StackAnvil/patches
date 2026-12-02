@@ -993,6 +993,9 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
     // Keep connection setup separate from the requested gameplay scene.
     let waitingForNativeConnection = client === "native";
     let waitingForJavaSpawn = client !== "native";
+    // The Java client locks a Wayland pointer only while it is over its window. Placing it there before the world
+    // grabs the mouse lets later `ui look` motions turn the camera instead of moving a free cursor elsewhere.
+    let javaPointerPlaced = client === "native";
     let until = Date.now() + (waitingForNativeConnection ? 300_000 : 1_200_000);
     while (
       !stop.signal.aborted &&
@@ -1002,6 +1005,14 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
       (!child || alive(child.pid))
     ) {
       javaCleanup?.captureDescendants();
+      if (!javaPointerPlaced) {
+        try {
+          await ui(["move", "0.5", "0.5"], directory, "java");
+          javaPointerPlaced = true;
+        } catch {
+          // The Java window has not appeared yet.
+        }
+      }
       if (waitingForNativeConnection && existsSync(join(directory, "packets.sbr"))) {
         waitingForNativeConnection = false;
         until = Date.now() + seconds * 1000;

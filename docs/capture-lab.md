@@ -91,6 +91,10 @@ Click and pixel coordinates are fractions of the chosen client window, from 0 to
 
 To turn the camera in a game that has captured the pointer, use `ui look <dx> <dy>`.
 It sends one relative pointer motion of up to 2000 pixels on each axis to the private display.
+The Java client turns only after its pointer lock starts, and the lock needs the pointer over the Java window.
+Recordings place the pointer there when the window appears.
+When you start a Java client another way, run `ui move 0.5 0.5 --client java` before the world loads.
+Java ignores the first motion after it grabs the mouse, so start a look sequence with a small extra motion.
 Absolute `ui move` positions cannot change pitch in a captured game, and a large move can close an open screen.
 
 For menu input, use `ui move` to position the pointer before `ui button-hold`.
