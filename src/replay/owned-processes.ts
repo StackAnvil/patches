@@ -203,6 +203,13 @@ interface PublishStartedProcessOptions {
   read?: (pid: number) => ProcessEntry | undefined;
   sleep?: (milliseconds: number) => Promise<void>;
   attempts?: number;
+  /** How long a SIGINT may take before cleanup escalates. Defaults to `attempts` 100 ms polls. */
+  interruptMilliseconds?: number;
+  /**
+   * The child leads its own process group (it was spawned detached). Escalation then kills the
+   * whole group, so a helper the child started cannot outlive it.
+   */
+  processGroup?: boolean;
   publish: (identity: ProcessIdentity) => Promise<void>;
   recover: (identity: RecoveryIdentity) => Promise<string>;
 }
@@ -288,28 +295,54 @@ export async function publishStartedProcess(
   return identity;
 }
 
+function groupRunning(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return errorCode(error) !== "ESRCH";
+  }
+}
+
 async function stopStartedProcess(
   child: StartedProcess,
-  options: Pick<PublishStartedProcessOptions, "sleep" | "attempts">,
+  options: Pick<
+    PublishStartedProcessOptions,
+    "sleep" | "attempts" | "interruptMilliseconds" | "processGroup"
+  >,
 ): Promise<void> {
   const sleep = options.sleep ?? ((milliseconds: number) => Bun.sleep(milliseconds));
   const attempts = options.attempts ?? 20;
+  const interruptAttempts =
+    options.interruptMilliseconds === undefined
+      ? attempts
+      : Math.max(1, Math.ceil(options.interruptMilliseconds / 100));
   let signalError: unknown;
-  for (const [signal, interval] of [
-    ["SIGINT", 100],
-    ["SIGKILL", 50],
-  ] as const) {
-    if (!isRunning(child)) return;
+  if (isRunning(child)) {
     try {
-      child.kill(signal);
+      child.kill("SIGINT");
     } catch (error) {
       signalError = error;
     }
-    for (let attempt = 0; attempt < attempts && isRunning(child); attempt++) {
-      await sleep(interval);
+    for (let attempt = 0; attempt < interruptAttempts && isRunning(child); attempt++) {
+      await sleep(100);
     }
   }
-  if (isRunning(child))
+  const pid = child.pid;
+  const group = options.processGroup === true && pid !== undefined;
+  // Once the leader exits on its own, its helpers have finished their normal shutdown.
+  if (!isRunning(child)) return;
+  try {
+    if (group) process.kill(-pid, "SIGKILL");
+    else child.kill("SIGKILL");
+  } catch (error) {
+    signalError = error;
+  }
+  const stillRunning = () => isRunning(child) || (group && groupRunning(pid));
+  for (let attempt = 0; attempt < attempts && stillRunning(); attempt++) {
+    await sleep(50);
+  }
+  if (stillRunning())
     throw new Error(
       `Capture process ${child.pid} did not stop after SIGKILL.${signalError === undefined ? "" : ` ${errorMessage(signalError)}`}`,
       { cause: signalError },

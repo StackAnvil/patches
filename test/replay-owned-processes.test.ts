@@ -193,6 +193,44 @@ test("a failed recovery write still detaches the child and reports its last know
   expect(detached).toBe(true);
 });
 
+test.skipIf(process.platform !== "linux")(
+  "failed startup cleanup stops a helper that ignores interrupts with its group leader",
+  async () => {
+    // The leader and its background helper both ignore SIGINT, like an encoder still finalizing.
+    const child = spawn("sh", ["-c", "trap '' INT; sleep 30 & echo $!; wait"], {
+      detached: true,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const helper = new Promise<number>((resolve) => {
+      child.stdout.once("data", (chunk: Buffer) => {
+        resolve(Number(chunk.toString().trim()));
+      });
+    });
+    await expectRejection(
+      publishStartedProcess(child, {
+        interruptMilliseconds: 200,
+        processGroup: true,
+        publish: async () => {
+          await helper;
+          throw new Error("session.json could not be written");
+        },
+        recover: () => Promise.resolve("unused"),
+      }),
+      "session.json could not be written",
+    );
+    const helperPid = await helper;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      try {
+        process.kill(helperPid, 0);
+      } catch {
+        break;
+      }
+      await Bun.sleep(25);
+    }
+    expect(() => process.kill(helperPid, 0)).toThrow();
+  },
+);
+
 test("live process tracking rejects platforms without /proc", () => {
   expect(() => {
     requireProcessIdentitySupport("win32", true);
