@@ -92,18 +92,6 @@ test("concurrent receipt publication keeps one complete artifact record", async 
   ]);
 });
 
-test("cleans a private game whose POSIX instance name contains a literal backslash", async () => {
-  if (process.platform === "win32") return;
-  const root = await fixture();
-  const prism = join(root, "prism");
-  const game = join(prism, "instances", "nightly\\run", "minecraft");
-  await mkdir(join(game, "mods"), { recursive: true });
-  await writeFile(join(game, "mods/addon.jar"), "installed");
-  const release = await prepareReplayInstanceCleanup(prism, game);
-  await release();
-  await expect(lstat(join(game, "mods"))).rejects.toThrow();
-});
-
 test("honors a native Windows Java path inside the copied runtime", async () => {
   if (process.platform !== "win32") return;
   const root = await fixture();

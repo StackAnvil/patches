@@ -277,7 +277,12 @@ public final class NativeCaptureProxy {
                 if (id == 129) {
                     ByteBuf cache = input.copy();
                     cache.setBoolean(view.readerIndex(), false);
-                    record(false, cache);
+                    try {
+                        record(false, cache);
+                    } catch (Throwable failure) {
+                        cache.release();
+                        throw failure;
+                    }
                     relay(downstream, cache);
                 } else {
                     record(false, input);

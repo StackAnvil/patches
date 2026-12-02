@@ -258,7 +258,7 @@ export function buildFormFixtureJournal(
   const entries: Entry[] = [];
   const cutoff = BigInt(bootstrapSeconds) * 1_000_000_000n;
   for (const entry of journalEntries(bytes)) {
-    if (entry.nanos > cutoff) break;
+    if (entry.nanos > cutoff) continue;
     const id = new Reader(entry.payload).uint();
     if (id === 100 || id === 101) throw new Error("Bootstrap already contains a form exchange.");
     entries.push({
