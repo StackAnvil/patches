@@ -295,13 +295,21 @@ export async function publishStartedProcess(
   return identity;
 }
 
-function groupRunning(pid: number): boolean {
-  try {
-    process.kill(-pid, 0);
-    return true;
-  } catch (error) {
-    return errorCode(error) !== "ESRCH";
+/** True while a live process remains in the group; zombies awaiting their reaper do not count. */
+function groupRunning(group: number): boolean {
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/u.test(name)) continue;
+    let value: string;
+    try {
+      value = readFileSync(`/proc/${name}/stat`, "utf8");
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ESRCH") continue;
+      throw error;
+    }
+    const fields = value.slice(value.lastIndexOf(")") + 2).split(" ");
+    if (fields[0] !== "Z" && Number(fields[2]) === group) return true;
   }
+  return false;
 }
 
 async function stopStartedProcess(
@@ -330,15 +338,15 @@ async function stopStartedProcess(
   }
   const pid = child.pid;
   const group = options.processGroup === true && pid !== undefined;
-  // Once the leader exits on its own, its helpers have finished their normal shutdown.
-  if (!isRunning(child)) return;
+  const stillRunning = () => isRunning(child) || (group && groupRunning(pid));
+  // A leader can exit on SIGINT while a helper it started keeps running.
+  if (!stillRunning()) return;
   try {
     if (group) process.kill(-pid, "SIGKILL");
     else child.kill("SIGKILL");
   } catch (error) {
     signalError = error;
   }
-  const stillRunning = () => isRunning(child) || (group && groupRunning(pid));
   for (let attempt = 0; attempt < attempts && stillRunning(); attempt++) {
     await sleep(50);
   }

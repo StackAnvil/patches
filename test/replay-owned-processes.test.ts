@@ -7,6 +7,7 @@ import {
   requireOwnedSilentModule,
   OwnedProcesses,
   publishStartedProcess,
+  readProcess,
   requireProcessIdentitySupport,
   type ProcessEntry,
   type ProcessIdentity,
@@ -193,43 +194,40 @@ test("a failed recovery write still detaches the child and reports its last know
   expect(detached).toBe(true);
 });
 
-test.skipIf(process.platform !== "linux")(
-  "failed startup cleanup stops a helper that ignores interrupts with its group leader",
-  async () => {
-    // The leader and its background helper both ignore SIGINT, like an encoder still finalizing.
-    const child = spawn("sh", ["-c", "trap '' INT; sleep 30 & echo $!; wait"], {
-      detached: true,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    const helper = new Promise<number>((resolve) => {
-      child.stdout.once("data", (chunk: Buffer) => {
-        resolve(Number(chunk.toString().trim()));
+// Background commands in a non-interactive shell ignore SIGINT, like an encoder still finalizing.
+for (const [leader, script] of [
+  ["a leader that also ignores interrupts", "trap '' INT; sleep 30 & echo $!; wait"],
+  ["a leader that exits on interrupt", "sleep 30 & echo $!; wait"],
+] as const) {
+  test.skipIf(process.platform !== "linux")(
+    `failed startup cleanup stops a helper that ignores interrupts with ${leader}`,
+    async () => {
+      const child = spawn("sh", ["-c", script], {
+        detached: true,
+        stdio: ["ignore", "pipe", "ignore"],
       });
-    });
-    await expectRejection(
-      publishStartedProcess(child, {
-        interruptMilliseconds: 200,
-        processGroup: true,
-        publish: async () => {
-          await helper;
-          throw new Error("session.json could not be written");
-        },
-        recover: () => Promise.resolve("unused"),
-      }),
-      "session.json could not be written",
-    );
-    const helperPid = await helper;
-    for (let attempt = 0; attempt < 40; attempt++) {
-      try {
-        process.kill(helperPid, 0);
-      } catch {
-        break;
-      }
-      await Bun.sleep(25);
-    }
-    expect(() => process.kill(helperPid, 0)).toThrow();
-  },
-);
+      const helper = new Promise<number>((resolve) => {
+        child.stdout.once("data", (chunk: Buffer) => {
+          resolve(Number(chunk.toString().trim()));
+        });
+      });
+      await expectRejection(
+        publishStartedProcess(child, {
+          interruptMilliseconds: 200,
+          processGroup: true,
+          publish: async () => {
+            await helper;
+            throw new Error("session.json could not be written");
+          },
+          recover: () => Promise.resolve("unused"),
+        }),
+        "session.json could not be written",
+      );
+      // A killed helper can stay a zombie until its new parent reaps it; it no longer runs.
+      expect(readProcess(await helper)).toBeUndefined();
+    },
+  );
+}
 
 test("live process tracking rejects platforms without /proc", () => {
   expect(() => {
