@@ -235,7 +235,7 @@ Use the [source guide](bedrock-development-sources.md) for versioned native refe
 ## Remaining limits
 
 - Complete E-key and workbench screen pixels, inactive item materials, and the exact fallback ingredient variant order are unverified.
-- Recipe families beyond the captured plank, cake, and honey controls, and recipes with more than two outputs, are unverified.
+- Recipe families beyond the captured plank, cake, and honey controls are unverified. Vanilla 1.26.45.1 recipe data has no recipe with more than two outputs.
 - Unsupported visible Help glyphs, recipe auxiliary actions, and held-selection commands restore ordinary controls.
 - Selected-cell bundle extraction has no physical input binding and no installed control.
 - Native bundle wire grouping, larger rejected bundle plans, touch and retained detail gestures, audible output, exact timing, and complete controller and rendering parity are unfinished. The official client's complete bundle rejection path is unverified.
