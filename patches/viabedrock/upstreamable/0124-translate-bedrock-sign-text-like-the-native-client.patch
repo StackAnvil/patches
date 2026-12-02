@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 17 Nov 2026 20:00:18 +0100
+Subject: [PATCH] fix(signs): translate Bedrock sign text like the native
+ client
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+ViaBedrock translated Bedrock sign faces with Java's simpler sign model,
+so the result differed from a Bedrock client in four ways. This matches
+the 1.26.60.5 client sign renderer (Windows, 0x146a7f670).
+
+Formatting colors: Bedrock sign text can carry codes such as §c.
+ViaBedrock painted every component with the sign color, so §c text on
+an ordinary sign turned black. The native client shows formatting
+colors on undyed signs, glowing or not, and carries a color to the next
+line until §r when PersistFormatting is set. On a dyed sign the dye
+color replaces them. Sign text now keeps component colors while the
+sign color is black and fills only uncolored text with it.
+
+Length: the renderer copies texts longer than 0x200 bytes into a
+0x200-byte buffer before it wraps them, so Bedrock never shows text
+after the first 512 bytes. Formatting codes count, and each "§x" code
+is three UTF-8 bytes. ViaBedrock now keeps the whole characters within
+that limit. The native client cuts raw bytes, so a character split at
+the limit is dropped instead of becoming an invalid sequence.
+
+Unlit brightness: a row is colored when the face color is not opaque
+black or the row holds a 0xA7 byte. With IgnoreLighting (face offset
+0x150) off, a colored row gets the tint (0.5, 0.5, 0.5, 1) from
+0x14f0feab0 times the light color (0x146bf7610). The UIText material
+declares TintColor at constant buffer offset 0x10 and its fragment
+shader multiplies the glyph and vertex color by it. Java's text shader
+applies only the light map, so ViaBedrock halves every text color on
+faces that do not ignore lighting. Black rows stay black, and glowing
+faces keep full colors.
+
+Flags Java cannot express: the renderer reads HideGlowOutline at face
+offset 0x151 and PersistFormatting at 0x152. IgnoreLighting with
+HideGlowOutline draws full-bright text without an outline, which Java
+glowing text cannot do, so ViaBedrock sends it as unlit text. Without
+PersistFormatting, the row callback (0x146a94fe0) starts every drawn
+row, including wrapped rows, without the formatting collected by
+0x1407f8260. The Java face now carries "viabedrock:full_bright" for the
+first case and "viabedrock:persist_formatting": false for the second.
+Vanilla Java clients ignore unknown sign text fields.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriter.java
+index 9067ade251cc4548eae76769171b4c3e05ab9574..046030b80460e349b1db2ae1859c02d16317e912 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriter.java
+@@ -34,6 +34,12 @@ import java.util.List;
+ public class SignBlockEntityRewriter implements BlockEntityRewriter.Rewriter {
+ 
+     private static final String[] TEXT_CONTAINER_KEYS = {"FrontText", "BackText"};
++    // The Bedrock client lays out at most the first 512 UTF-8 bytes of a sign face's text.
++    private static final int MAX_TEXT_BYTES = 512;
++    /** Marks a face that Bedrock draws at full brightness without the outline that Java adds to glowing text. */
++    public static final String FULL_BRIGHT_TAG = "viabedrock:full_bright";
++    /** False when Bedrock starts each drawn row without the formatting of the rows before it. */
++    public static final String PERSIST_FORMATTING_TAG = "viabedrock:persist_formatting";
+ 
+     public static void upgradeData(final CompoundTag data) {
+         if (data.get("Text1") instanceof StringTag) {
+@@ -138,7 +144,7 @@ public class SignBlockEntityRewriter implements BlockEntityRewriter.Rewriter {
+     private CompoundTag translateText(final CompoundTag bedrockText) {
+         final CompoundTag javaText = new CompoundTag();
+ 
+-        final String text = bedrockText.getString("Text", "");
++        final String text = truncateUtf8(bedrockText.getString("Text", ""), MAX_TEXT_BYTES);
+         final List<TextComponent> components = new ArrayList<>();
+         if (bedrockText.get("PersistFormatting") instanceof ByteTag persistFormatting && persistFormatting.asByte() != 0) {
+             for (String line : BedrockTextUtils.split(text, "\n")) {
+@@ -148,12 +154,15 @@ public class SignBlockEntityRewriter implements BlockEntityRewriter.Rewriter {
+             for (String line : text.split("\n")) {
+                 components.add(TextUtil.stringToTextComponent(line));
+             }
++            javaText.putBoolean(PERSIST_FORMATTING_TAG, false);
+         }
+ 
+         final boolean ignoreLighting = !(bedrockText.get("IgnoreLighting") instanceof ByteTag ignoreLightingTag) || ignoreLightingTag.asByte() != 0;
+         final boolean hideGlowOutline = bedrockText.get("HideGlowOutline") instanceof ByteTag hideGlowOutlineTag && hideGlowOutlineTag.asByte() != 0;
+         if (!hideGlowOutline && ignoreLighting) {
+             javaText.putByte("has_glowing_text", (byte) 1);
++        } else if (ignoreLighting) {
++            javaText.putBoolean(FULL_BRIGHT_TAG, true);
+         }
+ 
+         if (bedrockText.get("SignTextColor") instanceof IntTag signTextColorTag) {
+@@ -162,8 +171,25 @@ public class SignBlockEntityRewriter implements BlockEntityRewriter.Rewriter {
+                 components.clear();
+             }
+             javaText.putString("color", DyeColor.getClosestDyeColor(signTextColor).name().toLowerCase());
++            // Bedrock keeps formatting colors on undyed black text, but a dye color replaces them.
++            final boolean dyed = (signTextColor & 0xFFFFFF) != 0;
+             for (TextComponent component : components) {
+-                component.forEach(c -> c.getStyle().setColor(signTextColor));
++                component.forEach(c -> {
++                    if (dyed || c.getStyle().getColor() == null) {
++                        c.getStyle().setColor(signTextColor);
++                    }
++                });
++            }
++        }
++
++        if (!ignoreLighting) {
++            // Bedrock tints colored text on unlit signs with half the light color. Java multiplies by the light alone.
++            for (TextComponent component : components) {
++                component.forEach(c -> {
++                    if (c.getStyle().getColor() != null) {
++                        c.getStyle().setColor(halveRgb(c.getStyle().getColor().getRgbValue()));
++                    }
++                });
+             }
+         }
+ 
+@@ -176,4 +202,22 @@ public class SignBlockEntityRewriter implements BlockEntityRewriter.Rewriter {
+         return javaText;
+     }
+ 
++    private static int halveRgb(final int rgb) {
++        return ((((rgb >> 16) & 0xFF) + 1) >> 1) << 16 | ((((rgb >> 8) & 0xFF) + 1) >> 1) << 8 | (((rgb & 0xFF) + 1) >> 1);
++    }
++
++    /** Keeps the whole characters within the byte limit. The native client cuts the raw bytes instead. */
++    private static String truncateUtf8(final String text, final int maxBytes) {
++        int bytes = 0;
++        for (int i = 0; i < text.length(); ) {
++            final int codePoint = text.codePointAt(i);
++            bytes += codePoint < 0x80 ? 1 : codePoint < 0x800 ? 2 : codePoint < 0x10000 ? 3 : 4;
++            if (bytes > maxBytes) {
++                return text.substring(0, i);
++            }
++            i += Character.charCount(codePoint);
++        }
++        return text;
++    }
++
+ }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriterTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriterTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4386113ee012eb3f18ec4c9377d9c5ef153e04f
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriterTest.java
+@@ -0,0 +1,132 @@
++package net.raphimc.viabedrock.protocol.rewriter.blockentity;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.ListTag;
++import com.viaversion.nbt.tag.StringTag;
++import com.viaversion.nbt.tag.Tag;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
++import org.junit.jupiter.api.Test;
++
++import java.util.HashSet;
++import java.util.Set;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class SignBlockEntityRewriterTest {
++
++    private static final int BLACK = 0xFF000000;
++    private static final int BLUE = 0xFF003CFF;
++
++    @Test
++    void undyedSignsKeepFormattingColorsAcrossLines() {
++        final ListTag<?> messages = frontMessages("§cRed line\nplain second\n§rnormal", BLACK);
++        assertEquals(Set.of("#FF5555"), colors(messages.get(0)));
++        // PersistFormatting carries the color to the next line until a reset, as on Bedrock.
++        assertEquals(Set.of("#FF5555"), colors(messages.get(1)));
++        assertEquals(Set.of("#000000"), colors(messages.get(2)));
++    }
++
++    @Test
++    void dyedSignsReplaceFormattingColorsWithTheDyeColor() {
++        final ListTag<?> messages = frontMessages("blue\n§eyellow code", BLUE);
++        assertEquals(Set.of("#003CFF"), colors(messages.get(0)));
++        assertEquals(Set.of("#003CFF"), colors(messages.get(1)));
++    }
++
++    @Test
++    void signTextStopsAtTheClientsFiveHundredTwelveByteLimit() {
++        // Each "§a" code is three UTF-8 bytes, so 170 codes leave room for "ab". A cut two-byte character is dropped.
++        final ListTag<?> messages = frontMessages("§a".repeat(170) + "abc\nnext", BLACK);
++        assertEquals("ab", text(messages.get(0)));
++        assertEquals("", text(messages.get(1)));
++        assertEquals("a", text(frontMessages("§a".repeat(170) + "aé", BLACK).get(0)));
++    }
++
++    @Test
++    void unlitSignsDimColoredTextToHalf() {
++        final ListTag<?> undyed = frontText("§cRed\n§rplain", BLACK, false).getListTag("messages");
++        assertEquals(Set.of("#802B2B"), colors(undyed.get(0)));
++        assertEquals(Set.of("#000000"), colors(undyed.get(1)));
++        assertEquals(Set.of("#001E80"), colors(frontText("blue", BLUE, false).getListTag("messages").get(0)));
++    }
++
++    @Test
++    void facesCarryTheBedrockFlagsThatJavaSignTextCannotExpress() {
++        final CompoundTag bedrock = new CompoundTag();
++        bedrock.putString("Text", "text");
++        bedrock.putByte("IgnoreLighting", (byte) 1);
++        bedrock.putByte("HideGlowOutline", (byte) 1);
++        bedrock.putByte("PersistFormatting", (byte) 0);
++        final CompoundTag fullBright = toJava(bedrock);
++        assertFalse(fullBright.getBoolean("has_glowing_text"));
++        assertTrue(fullBright.getBoolean(SignBlockEntityRewriter.FULL_BRIGHT_TAG));
++        assertFalse(fullBright.getBoolean(SignBlockEntityRewriter.PERSIST_FORMATTING_TAG, true));
++
++        final CompoundTag glowing = frontText("text", BLACK, true);
++        assertTrue(glowing.getBoolean("has_glowing_text"));
++        assertFalse(glowing.contains(SignBlockEntityRewriter.FULL_BRIGHT_TAG));
++        assertFalse(glowing.contains(SignBlockEntityRewriter.PERSIST_FORMATTING_TAG));
++    }
++
++    /** Lit faces keep the full colors, so these messages show the color choice alone. */
++    private static ListTag<?> frontMessages(final String text, final int color) {
++        return frontText(text, color, true).getListTag("messages");
++    }
++
++    private static CompoundTag frontText(final String text, final int color, final boolean ignoreLighting) {
++        final CompoundTag front = new CompoundTag();
++        front.putString("Text", text);
++        front.putInt("SignTextColor", color);
++        front.putByte("IgnoreLighting", (byte) (ignoreLighting ? 1 : 0));
++        front.putByte("PersistFormatting", (byte) 1);
++        return toJava(front);
++    }
++
++    private static CompoundTag toJava(final CompoundTag front) {
++        final CompoundTag sign = new CompoundTag();
++        sign.putString("id", "Sign");
++        sign.put("FrontText", front);
++        final var java = new SignBlockEntityRewriter().toJava(null, new BedrockBlockEntity(new BlockPosition(0, 0, 0), sign));
++        return java.tag().getCompoundTag("front_text");
++    }
++
++    private static String text(final Tag tag) {
++        final StringBuilder text = new StringBuilder();
++        collectText(tag, text);
++        return text.toString();
++    }
++
++    private static void collectText(final Tag tag, final StringBuilder text) {
++        if (tag instanceof CompoundTag compound) {
++            text.append(compound.getString("text", ""));
++            if (compound.get("extra") instanceof ListTag<?> extra) {
++                extra.forEach(child -> collectText(child, text));
++            }
++        } else if (tag instanceof ListTag<?> list) {
++            list.forEach(child -> collectText(child, text));
++        } else if (tag instanceof StringTag string) {
++            text.append(string.getValue());
++        }
++    }
++
++    private static Set<String> colors(final Tag tag) {
++        final Set<String> colors = new HashSet<>();
++        collect(tag, colors);
++        return colors;
++    }
++
++    private static void collect(final Tag tag, final Set<String> colors) {
++        if (tag instanceof CompoundTag compound) {
++            if (compound.get("color") instanceof StringTag color && !compound.getString("text", "").isEmpty()) {
++                colors.add(color.getValue().toUpperCase().startsWith("#") ? color.getValue().toUpperCase() : color.getValue());
++            }
++            compound.values().forEach(child -> collect(child, colors));
++        } else if (tag instanceof ListTag<?> list) {
++            list.forEach(child -> collect(child, colors));
++        }
++    }
++
++}
