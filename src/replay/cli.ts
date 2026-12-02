@@ -687,7 +687,7 @@ async function main(): Promise<void> {
   const [mode, input, ...args] = Bun.argv.slice(2);
   if (mode === "--help" || mode === "help" || (mode === "form-fixture" && input === "--help")) {
     print(`Usage: bun run server-replay <record server|replay directory|inspect directory> [--seconds 120]
-       bun run server-replay record public --target host:port [--client addon|native] [--allow-transfers]
+       bun run server-replay record public --target host:port [--client addon|native] [--allow-transfers] [--latency-ms N]
        bun run server-replay form-fixture /absolute/plan.json [--dry-run] [--verbose]
        bun run server-replay form-fixture /absolute/plan.json --apply --reviewed-preview <sha256> [--verbose]
 
@@ -771,6 +771,16 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
   const guiScale = option("--gui-scale") === undefined ? undefined : Number(option("--gui-scale"));
   const softwareRendering = args.includes("--software-rendering");
   const allowTransfers = args.includes("--allow-transfers");
+  const latency = option("--latency-ms") === undefined ? 0 : Number(option("--latency-ms"));
+  if (
+    args.includes("--latency-ms") &&
+    (mode !== "record" ||
+      client === "proxy" ||
+      !Number.isInteger(latency) ||
+      latency < 1 ||
+      latency > 1000)
+  )
+    throw new Error("--latency-ms requires a live add-on or native recording and 1 to 1000 ms.");
   if (allowTransfers && (mode !== "record" || client === "java"))
     throw new Error("--allow-transfers requires a live add-on or native recording.");
   if (guiScale !== undefined && (!Number.isInteger(guiScale) || guiScale < 1 || guiScale > 4))
@@ -826,6 +836,9 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
   await mkdir(directory, { mode: 0o700 });
   if (allowTransfers)
     await writeFile(join(directory, "allow-transfers"), "1\n", { mode: 0o600, flag: "wx" });
+  // The add-on recorder delays each direction by this many milliseconds.
+  if (latency > 0)
+    await writeFile(join(directory, "latency-ms"), `${latency}\n`, { mode: 0o600, flag: "wx" });
   const proxyHome = join(directory, "proxy");
   await mkdir(proxyHome, { mode: 0o700 });
   await writeFile(
@@ -956,6 +969,7 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
           account,
           ...(nativeIceAddress ? ["--ice-address", nativeIceAddress] : []),
           ...(allowTransfers ? ["--allow-transfers"] : []),
+          ...(latency > 0 ? ["--latency-ms", String(latency)] : []),
         ],
         directory,
         proxyLog,

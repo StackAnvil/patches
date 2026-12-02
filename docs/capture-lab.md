@@ -273,6 +273,12 @@ The session manifest lists the later connections and their gameplay checks.
 The timer starts at the first playable scene and includes later loading time.
 Render observations remain session totals. Inspect screenshots and each journal before attributing a result to a destination.
 
+To emulate a slower network without root, add `--latency-ms N` (1 to 1000) to a live add-on or native recording. The recorder delays every game packet by N milliseconds in each direction, so the round trip grows by 2N. Packets keep their order. The add-on recorder applies the delay inside the Java client and the native capture proxy applies it between the native client and the server. It cannot drop packets: NetherNet delivers game packets reliably, so loss appears only as extra delay.
+
+```bash
+bun run server-replay record public --target host:port --client native --latency-ms 75 --seconds 300
+```
+
 This option accepts the exact normal transfer notice. Other disconnects and packet errors still fail the run.
 It applies to live add-on and native recordings. Offline replays retain the single-connection guard.
 A native recording rewrites each transfer to point at the recorder and then relays the reconnect to the transfer's destination.

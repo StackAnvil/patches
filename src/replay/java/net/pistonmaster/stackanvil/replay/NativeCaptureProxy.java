@@ -58,6 +58,8 @@ public final class NativeCaptureProxy {
     private final RecordingConnections recordings;
     /** The backend a transferred native client reconnects to; null while no transfer is pending. */
     private final AtomicReference<InetSocketAddress> transferred = new AtomicReference<>();
+    /** Added one-way delay for each relayed game packet, in both directions; 0 relays at once. */
+    long latencyMs;
     private volatile int localPort;
     private final ChannelGroup connections = new DefaultChannelGroup(ImmediateEventExecutor.INSTANCE, true);
 
@@ -73,14 +75,19 @@ public final class NativeCaptureProxy {
     public static void main(String[] args) {
         try {
             if (args.length < 5) {
-                throw new IllegalArgumentException("NativeCaptureProxy <private-directory> <loopback-port> <host> <port> <account-json|offline> [--ice-address <local-ip>] [--allow-transfers]");
+                throw new IllegalArgumentException("NativeCaptureProxy <private-directory> <loopback-port> <host> <port> <account-json|offline> [--ice-address <local-ip>] [--allow-transfers] [--latency-ms <1-1000>]");
             }
             InetAddress iceAddress = null;
             boolean transfers = false;
+            long latency = 0;
             for (int index = 5; index < args.length; index++) {
                 if (args[index].equals("--ice-address") && iceAddress == null && index + 1 < args.length)
                     iceAddress = InetAddress.ofLiteral(args[++index]);
                 else if (args[index].equals("--allow-transfers") && !transfers) transfers = true;
+                else if (args[index].equals("--latency-ms") && latency == 0 && index + 1 < args.length) {
+                    latency = Long.parseLong(args[++index]);
+                    if (latency < 1 || latency > 1000) throw new IllegalArgumentException("Latency must be 1 to 1000 ms");
+                }
                 else throw new IllegalArgumentException("Unknown or repeated native capture option");
             }
             Path directory = Path.of(args[0]).toAbsolutePath();
@@ -92,6 +99,7 @@ public final class NativeCaptureProxy {
             EventLoopGroup loops = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory());
             try {
                 NativeCaptureProxy proxy = new NativeCaptureProxy(directory, target, args[4], loops, transfers);
+                proxy.latencyMs = latency;
                 Channel server = proxy.bind(Integer.parseInt(args[1]), iceAddress);
                 Runtime.getRuntime().addShutdownHook(new Thread(() -> closeCapture(server, proxy.connections, loops), "native-capture-shutdown"));
                 System.out.println("StackAnvil native capture ready on " + server.localAddress());
@@ -268,12 +276,18 @@ public final class NativeCaptureProxy {
                     ByteBuf cache = input.copy();
                     cache.setBoolean(view.readerIndex(), false);
                     record(false, cache);
-                    downstream.writeAndFlush(cache);
+                    relay(downstream, cache);
                 } else {
                     record(false, input);
-                    downstream.writeAndFlush(input.retainedDuplicate());
+                    relay(downstream, input.retainedDuplicate());
                 }
             }
+        }
+
+        /** Forwards a game packet; a fixed delay on the channel's event loop keeps the packet order. */
+        private void relay(Channel to, ByteBuf packet) {
+            if (latencyMs <= 0) to.writeAndFlush(packet);
+            else to.eventLoop().schedule(() -> to.writeAndFlush(packet), latencyMs, TimeUnit.MILLISECONDS);
         }
 
         private void connect(Identity identity, String clientJwt) {
@@ -319,7 +333,7 @@ public final class NativeCaptureProxy {
                                     try { packs.accept(id, view); }
                                     catch (Exception error) { packFailure(error); }
                                 }
-                                upstream.writeAndFlush(input.retainedDuplicate());
+                                relay(upstream, input.retainedDuplicate());
                             }
                         }
                         @Override public void channelInactive(ChannelHandlerContext ctx) { upstream.close(); }

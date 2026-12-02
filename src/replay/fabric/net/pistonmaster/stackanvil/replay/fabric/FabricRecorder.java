@@ -35,7 +35,10 @@ public final class FabricRecorder {
     }
 
     public static void install(ChannelHandlerContext context) throws IOException {
-        Path directory = nextDirectory(Path.of(Files.readString(Path.of("stackanvil-replay-directory.txt")).trim()));
+        Path root = Path.of(Files.readString(Path.of("stackanvil-replay-directory.txt")).trim());
+        Path directory = nextDirectory(root);
+        // Added one-way delay in both directions, for recordings that emulate a slower network.
+        long latency = Files.exists(root.resolve("latency-ms")) ? Long.parseLong(Files.readString(root.resolve("latency-ms")).trim()) : 0;
         Path identityFile = directory.resolve("replay-self-uuid.txt");
         UUID replayIdentity = Files.exists(identityFile) ? UUID.fromString(Files.readString(identityFile).trim()) : null;
         PacketJournal journal = new PacketJournal(directory.resolve("packets.sbr"), ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
@@ -104,7 +107,8 @@ public final class FabricRecorder {
                     }
                 }
                 catch (Exception error) { ReferenceCountUtil.release(message); ctx.close(); throw error; }
-                super.channelRead(ctx, message);
+                if (latency > 0) ctx.executor().schedule(() -> ctx.fireChannelRead(message), latency, TimeUnit.MILLISECONDS);
+                else super.channelRead(ctx, message);
                 if (presets != null) pendingPresets = presets;
                 auditPresets(ctx);
             }
@@ -112,7 +116,8 @@ public final class FabricRecorder {
             @Override public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) throws Exception {
                 try { record(false, message); }
                 catch (Exception error) { ReferenceCountUtil.release(message); promise.setFailure(error); ctx.close(); throw error; }
-                super.write(ctx, message, promise);
+                if (latency > 0) ctx.executor().schedule(() -> { ctx.write(message, promise); ctx.flush(); }, latency, TimeUnit.MILLISECONDS);
+                else super.write(ctx, message, promise);
             }
 
             @Override public void channelInactive(ChannelHandlerContext ctx) throws Exception {
