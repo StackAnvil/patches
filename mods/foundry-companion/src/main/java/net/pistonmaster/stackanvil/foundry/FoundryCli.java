@@ -68,7 +68,7 @@ public final class FoundryCli {
                 continue;
             }
             try {
-                final Path file = parseExecutablePath(directory).resolve(name);
+                final Path file = pathEntry(directory).resolve(name);
                 if (isExecutableFile(file)) {
                     return Optional.of(file);
                 }
@@ -77,6 +77,17 @@ public final class FoundryCli {
             }
         }
         return Optional.empty();
+    }
+
+    /**
+     * A PATH entry is literal, so a directory name may begin or end with a space. Windows also
+     * accepts an entry wrapped in double quotes.
+     */
+    static Path pathEntry(final String entry) {
+        if (entry.length() >= 2 && entry.startsWith("\"") && entry.endsWith("\"")) {
+            return Path.of(entry.substring(1, entry.length() - 1));
+        }
+        return Path.of(entry);
     }
 
     static Path parseExecutablePath(final String value) {

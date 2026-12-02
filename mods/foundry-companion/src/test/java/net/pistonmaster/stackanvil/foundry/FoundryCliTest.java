@@ -3,6 +3,7 @@ package net.pistonmaster.stackanvil.foundry;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import com.google.gson.JsonParser;
 import java.io.File;
@@ -77,6 +78,16 @@ class FoundryCliTest {
         final String path = "\"" + executable.getParent() + "\"";
 
         assertEquals(Optional.of(executable), FoundryCli.locate(null, null, path, WINDOWS));
+    }
+
+    @Test
+    void locatesTheExecutableInAPathDirectoryEndingWithASpace() throws IOException {
+        assumeFalse(WINDOWS, "Windows directory names cannot end with a space");
+        final Path folder = Files.createDirectory(this.directory.resolve("Foundry installs "));
+        final Path executable = Files.copy(JAVA, folder.resolve("bedrock-foundry"), StandardCopyOption.COPY_ATTRIBUTES);
+        Files.createDirectory(this.directory.resolve("Foundry installs"));
+
+        assertEquals(Optional.of(executable), FoundryCli.locate(null, null, folder.toString(), false));
     }
 
     @Test
