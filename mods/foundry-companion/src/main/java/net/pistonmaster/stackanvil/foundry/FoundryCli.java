@@ -6,7 +6,6 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -17,17 +16,15 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 
 /** Runs the Bedrock Foundry command line, which owns add-on downloads, server files, and BDS processes. */
 public final class FoundryCli {
 
     private static final long LIST_TIMEOUT_SECONDS = 30;
-    // Listing waits for the child while both pipes need threads of their own to keep draining.
+    // Listing blocks on the child process, so it runs off the client thread and the common pool.
     private static final Executor LIST_EXECUTOR =
             Executors.newCachedThreadPool(Thread.ofPlatform().daemon().name("Foundry list ", 0).factory());
 
@@ -110,29 +107,35 @@ public final class FoundryCli {
         }, LIST_EXECUTOR);
     }
 
+    /**
+     * Lists the servers. Foundry writes to temporary files instead of pipes: a helper process that
+     * inherits Foundry's output can keep a pipe open after Foundry exits, and a blocked pipe read
+     * cannot be interrupted on every platform. Reading a file never waits for its other writers.
+     */
     public List<FoundryServer> servers() throws IOException {
-        final Process process = this.command("server", "list", "--json").start();
+        final Path output = Files.createTempFile("stackanvil-foundry-list-", ".json");
+        Path errors = null;
+        Process process = null;
         try {
+            errors = Files.createTempFile("stackanvil-foundry-list-", ".log");
+            process = this.command("server", "list", "--json")
+                    .redirectInput(ProcessBuilder.Redirect.PIPE)
+                    .redirectOutput(output.toFile())
+                    .redirectError(errors.toFile())
+                    .start();
             process.getOutputStream().close();
-            final CompletableFuture<String> output = read(process.getInputStream());
-            final CompletableFuture<String> errors = read(process.getErrorStream());
-            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(LIST_TIMEOUT_SECONDS);
             if (!process.waitFor(LIST_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                throw listTimeout();
+                throw new IOException("Bedrock Foundry did not list its servers within " + LIST_TIMEOUT_SECONDS + " seconds.");
             }
             if (process.exitValue() != 0) {
-                throw new IOException(firstLine(await(errors, deadline), "Bedrock Foundry could not list its servers."));
+                throw new IOException(firstLine(Files.readString(errors, StandardCharsets.UTF_8), "Bedrock Foundry could not list its servers."));
             }
-            return parseServers(await(output, deadline));
+            return parseServers(Files.readString(output, StandardCharsets.UTF_8));
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("Listing Bedrock Foundry servers was interrupted.", e);
         } finally {
-            // A stalled reader holds its pipe and a list thread. Closing both pipes ends the read;
-            // on success the readers have already finished.
-            closeQuietly(process.getInputStream());
-            closeQuietly(process.getErrorStream());
-            if (process.isAlive()) {
+            if (process != null && process.isAlive()) {
                 process.destroy();
                 try {
                     if (!process.waitFor(1, TimeUnit.SECONDS)) {
@@ -143,6 +146,19 @@ public final class FoundryCli {
                     Thread.currentThread().interrupt();
                 }
             }
+            deleteTemporary(output);
+            if (errors != null) {
+                deleteTemporary(errors);
+            }
+        }
+    }
+
+    /** Windows cannot delete a file that a surviving helper still holds open; retry at exit. */
+    private static void deleteTemporary(final Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (final IOException e) {
+            file.toFile().deleteOnExit();
         }
     }
 
@@ -191,39 +207,6 @@ public final class FoundryCli {
 
     static String firstLine(final String text, final String fallback) {
         return text.lines().map(String::strip).filter(line -> !line.isEmpty()).findFirst().orElse(fallback);
-    }
-
-    private static void closeQuietly(final InputStream stream) {
-        try {
-            stream.close();
-        } catch (final IOException ignored) {
-            // The reader reports what it already read.
-        }
-    }
-
-    private static IOException listTimeout() {
-        return new IOException("Bedrock Foundry did not list its servers within " + LIST_TIMEOUT_SECONDS + " seconds.");
-    }
-
-    /** A helper process that inherited Foundry's pipes can keep them open after Foundry exits. */
-    private static String await(final CompletableFuture<String> stream, final long deadline) throws IOException, InterruptedException {
-        try {
-            return stream.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
-        } catch (final TimeoutException e) {
-            throw listTimeout();
-        } catch (final ExecutionException e) {
-            return "";
-        }
-    }
-
-    private static CompletableFuture<String> read(final InputStream stream) {
-        return CompletableFuture.supplyAsync(() -> {
-            try (stream) {
-                return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
-            } catch (final IOException e) {
-                return "";
-            }
-        }, LIST_EXECUTOR);
     }
 
 }

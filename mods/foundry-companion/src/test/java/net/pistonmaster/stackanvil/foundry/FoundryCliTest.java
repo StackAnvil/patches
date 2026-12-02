@@ -101,6 +101,22 @@ class FoundryCliTest {
     }
 
     @Test
+    void listsPromptlyWhileAHelperFoundryStartedStillHoldsItsOutput() throws Exception {
+        final Path helperPid = this.directory.resolve("helper.pid");
+        final FoundryCli cli = fake("list-with-helper", helperPid.toString());
+        try {
+            final Instant start = Instant.now();
+            assertEquals(LISTED, cli.servers());
+            assertTrue(Duration.between(start, Instant.now()).compareTo(Duration.ofSeconds(10)) < 0,
+                    "Listing waited for the helper that inherited Foundry's output");
+        } finally {
+            if (Files.exists(helperPid)) {
+                ProcessHandle.of(Long.parseLong(Files.readString(helperPid).strip())).ifPresent(ProcessHandle::destroyForcibly);
+            }
+        }
+    }
+
+    @Test
     void listsAfterHeavyStderrWhileTheTwoCommonPoolWorkersAreOccupied() throws Exception {
         final Process check = new ProcessBuilder(JAVA.toString(), "-Djava.util.concurrent.ForkJoinPool.common.parallelism=2",
                 "-cp", classPath(FoundryCliTest.class, FoundryCli.class, JsonParser.class), ConstrainedList.class.getName())
@@ -215,9 +231,17 @@ class FoundryCliTest {
         public static void main(final String[] args) throws IOException {
             final List<String> command = List.of(args);
             final String scenario = args[0];
-            final int firstCommandArgument = "run".equals(scenario) ? 2 : 1;
+            if ("helper".equals(scenario)) {
+                try {
+                    Thread.sleep(Duration.ofSeconds(60));
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return;
+            }
+            final int firstCommandArgument = "run".equals(scenario) || "list-with-helper".equals(scenario) ? 2 : 1;
             final List<String> expected = switch (scenario) {
-                case "list", "noisy-list", "list-failure" -> List.of("server", "list", "--json");
+                case "list", "noisy-list", "list-failure", "list-with-helper" -> List.of("server", "list", "--json");
                 default -> List.of("server", "run", ID_TEXT, "--json");
             };
             if (!expected.equals(command.subList(firstCommandArgument, command.size()))) {
@@ -229,6 +253,18 @@ class FoundryCliTest {
                         System.err.print("Foundry startup diagnostic\n".repeat(40_000));
                     }
                     System.out.print(LIST_JSON);
+                }
+                case "list-with-helper" -> {
+                    // The helper inherits Foundry's output and outlives it, like a spawned updater.
+                    final Process helper = new ProcessBuilder(JAVA.toString(), "-cp", System.getProperty("java.class.path"),
+                            FakeFoundry.class.getName(), "helper")
+                            .redirectInput(ProcessBuilder.Redirect.INHERIT)
+                            .redirectOutput(ProcessBuilder.Redirect.INHERIT)
+                            .redirectError(ProcessBuilder.Redirect.INHERIT)
+                            .start();
+                    Files.writeString(Path.of(args[1]), Long.toString(helper.pid()));
+                    System.out.print(LIST_JSON);
+                    System.out.flush();
                 }
                 case "list-failure" -> {
                     System.err.println(LOCKED);
