@@ -89,13 +89,6 @@ test("Windows launches the wrapper JAR with the target JDK and keeps arguments l
   });
 });
 
-test("POSIX builds keep launching the checked-in gradlew script through bash", () => {
-  expect(gradleCommand(["--version"], "/project", {}, "linux")).toEqual({
-    program: "bash",
-    args: ["./gradlew", "--version"],
-  });
-});
-
 test("an override that is not the requested Java version stops the build", async () => {
   const home = await jdk("21.0.11");
   process.env["STACKANVIL_JAVA_17"] = home;

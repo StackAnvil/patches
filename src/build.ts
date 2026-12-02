@@ -166,11 +166,13 @@ export function gradleCommand(
 export async function buildEnvironment(version: string): Promise<NodeJS.ProcessEnv> {
   const jdk = await javaHome(version);
   const javaBin = join(jdk, "bin");
-  const hostPath = process.env["PATH"];
+  // Windows spells the variable `Path`; replace that key instead of adding a second one.
+  const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+  const hostPath = process.env[pathKey];
   return {
     ...process.env,
     JAVA_HOME: jdk,
-    PATH: hostPath ? `${javaBin}${delimiter}${hostPath}` : javaBin,
+    [pathKey]: hostPath ? `${javaBin}${delimiter}${hostPath}` : javaBin,
   };
 }
 

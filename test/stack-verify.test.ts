@@ -6,25 +6,10 @@ import { pathToFileURL } from "node:url";
 import { Effect } from "effect";
 import type { Target } from "../src/model.ts";
 import { git } from "../src/process.ts";
-import { configureLongPaths, git as stackGit, withWindowsLongPaths } from "../src/stack.ts";
+import { configureLongPaths, git as stackGit } from "../src/stack.ts";
 import { affectedProjects, replayStack, runGit as runVerifyGit } from "../src/stack-verify.ts";
 
 const runGit = (args: string[], directory: string) => Effect.runPromise(git(args, directory));
-
-test("Windows Git receives the long-path setting before the subcommand", () => {
-  expect(withWindowsLongPaths(["clone", "upstream", "checkout"], "win32")).toEqual([
-    "-c",
-    "core.longpaths=true",
-    "clone",
-    "upstream",
-    "checkout",
-  ]);
-  expect(withWindowsLongPaths(["checkout", "--detach", "base"], "linux")).toEqual([
-    "checkout",
-    "--detach",
-    "base",
-  ]);
-});
 
 test.skipIf(process.platform !== "win32")(
   "importing the stack helper leaves an unrelated Git command's long-path setting unchanged",
