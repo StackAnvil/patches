@@ -17,9 +17,11 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /** Runs the Bedrock Foundry command line, which owns add-on downloads, server files, and BDS processes. */
 public final class FoundryCli {
@@ -114,13 +116,14 @@ public final class FoundryCli {
             process.getOutputStream().close();
             final CompletableFuture<String> output = read(process.getInputStream());
             final CompletableFuture<String> errors = read(process.getErrorStream());
+            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(LIST_TIMEOUT_SECONDS);
             if (!process.waitFor(LIST_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                throw new IOException("Bedrock Foundry did not list its servers within " + LIST_TIMEOUT_SECONDS + " seconds.");
+                throw listTimeout();
             }
             if (process.exitValue() != 0) {
-                throw new IOException(firstLine(errors.join(), "Bedrock Foundry could not list its servers."));
+                throw new IOException(firstLine(await(errors, deadline), "Bedrock Foundry could not list its servers."));
             }
-            return parseServers(output.join());
+            return parseServers(await(output, deadline));
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException("Listing Bedrock Foundry servers was interrupted.", e);
@@ -184,6 +187,21 @@ public final class FoundryCli {
 
     static String firstLine(final String text, final String fallback) {
         return text.lines().map(String::strip).filter(line -> !line.isEmpty()).findFirst().orElse(fallback);
+    }
+
+    private static IOException listTimeout() {
+        return new IOException("Bedrock Foundry did not list its servers within " + LIST_TIMEOUT_SECONDS + " seconds.");
+    }
+
+    /** A helper process that inherited Foundry's pipes can keep them open after Foundry exits. */
+    private static String await(final CompletableFuture<String> stream, final long deadline) throws IOException, InterruptedException {
+        try {
+            return stream.get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        } catch (final TimeoutException e) {
+            throw listTimeout();
+        } catch (final ExecutionException e) {
+            return "";
+        }
     }
 
     private static CompletableFuture<String> read(final InputStream stream) {
