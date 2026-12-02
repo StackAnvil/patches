@@ -7,7 +7,6 @@ import { isRecord, parseJson, required } from "../guards.ts";
 import { root } from "../model.ts";
 import { zipEntries as archiveEntries } from "../zip.ts";
 import { print, printError } from "../output.ts";
-import { execFileAsync as execute } from "../process.ts";
 
 const project = "fabulously-optimized";
 const packDirectory = join(root, "integration", "modpacks");
@@ -81,26 +80,78 @@ function safePath(path: string): boolean {
   );
 }
 
+const reservedWindowsName = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?$/iu;
+const invalidWindowsCharacter = /[<>:"|?*]/u;
+function hasControlCharacter(part: string): boolean {
+  for (const character of part) {
+    if ((character.codePointAt(0) ?? 0) < 0x20) return true;
+  }
+  return false;
+}
+
+/** Rejects a relative path that a Windows destination cannot store inside the instance. */
+function windowsSafePath(path: string): boolean {
+  return (
+    safePath(path) &&
+    path
+      .split("/")
+      .every(
+        (part) =>
+          !invalidWindowsCharacter.test(part) &&
+          !hasControlCharacter(part) &&
+          !/[. ]$/u.test(part) &&
+          !reservedWindowsName.test(part),
+      )
+  );
+}
+
+/**
+ * Rejects destination paths that Windows would truncate, alias, or route outside the instance.
+ * Paths that differ only by case collide, and a path component cannot be both a file and another
+ * destination's directory, so prefix clashes are rejected too. An exact repeated path stays valid
+ * so a client override can replace the shared override or index download with the same relative
+ * path.
+ */
+export function assertPackDestinations(
+  destinations: Iterable<string>,
+  managed: readonly string[] = [],
+): void {
+  const folded = new Map<string, string>();
+  for (const path of destinations) {
+    if (!windowsSafePath(path)) throw new Error(`Unsafe modpack destination path: ${path}`);
+    const key = path.toLowerCase();
+    const existing = folded.get(key);
+    if (existing !== undefined && existing !== path)
+      throw new Error(`Modpack destinations collide on Windows: ${existing} and ${path}`);
+    folded.set(key, path);
+  }
+  const managedPaths = new Map<string, string>();
+  for (const file of managed) {
+    const path = `mods/${file}`;
+    if (!windowsSafePath(path)) throw new Error(`Unsafe StackAnvil managed mod path: ${file}`);
+    if (folded.has(path.toLowerCase()))
+      throw new Error(`The modpack would replace patched StackAnvil mod ${file}.`);
+    managedPaths.set(path.toLowerCase(), file);
+  }
+  const paths = new Map<string, { path: string; managed?: string }>();
+  for (const [key, path] of folded) paths.set(key, { path });
+  for (const [key, file] of managedPaths) paths.set(key, { path: `mods/${file}`, managed: file });
+  for (const [key, entry] of paths) {
+    for (let index = key.lastIndexOf("/"); index > 0; index = key.lastIndexOf("/", index - 1)) {
+      const parent = paths.get(key.slice(0, index));
+      if (!parent) continue;
+      const managedFile = entry.managed ?? parent.managed;
+      if (managedFile !== undefined)
+        throw new Error(
+          `The modpack path ${entry.managed === undefined ? entry.path : parent.path} conflicts with patched StackAnvil mod ${managedFile}.`,
+        );
+      throw new Error(`Modpack destinations collide on Windows: ${parent.path} and ${entry.path}`);
+    }
+  }
+}
+
 function sha512(bytes: Uint8Array): string {
   return createHash("sha512").update(bytes).digest("hex");
-}
-
-async function zipEntries(file: string): Promise<string[]> {
-  const { stdout } = await execute("unzip", ["-Z1", file], { maxBuffer: 4 * 1024 * 1024 });
-  return stdout.trimEnd().split("\n");
-}
-
-/** Info-ZIP unzip treats `*`, `?`, and `[` in member names as wildcards. Match one member literally. */
-function literalZipMember(entry: string): string {
-  return entry.replaceAll(/[[*?]/gu, "[$&]");
-}
-
-async function zipEntry(file: string, entry: string): Promise<Uint8Array> {
-  const { stdout } = await execute("unzip", ["-p", file, literalZipMember(entry)], {
-    encoding: "buffer",
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  return new Uint8Array(stdout);
 }
 
 export function validatePackIndex(
@@ -177,26 +228,32 @@ export async function verifiedDownload(
   throw new Error(`Could not download ${basename(destination)}: ${String(error)}`);
 }
 
-async function readPack(): Promise<{ lock: PackLock; index: PackIndex; entries: string[] }> {
+type PackArchive = ReturnType<typeof archiveEntries>;
+
+async function readPack(): Promise<{
+  lock: PackLock;
+  index: PackIndex;
+  entries: string[];
+  archive: PackArchive;
+}> {
   const lock = parseJson(PackLockSchema, await readFile(lockFile, "utf8"));
   if (lock.project !== project || !/^[a-f0-9]{128}$/iu.test(lock.sha512))
     throw new Error("Invalid Fabulously Optimized lock file.");
-  const bytes = new Uint8Array(await readFile(packFile));
+  const bytes = await readFile(packFile);
   if (sha512(bytes) !== lock.sha512.toLowerCase())
     throw new Error("Fabulously Optimized .mrpack checksum mismatch.");
-  const entries = await zipEntries(packFile);
-  if (!entries.includes("modrinth.index.json")) throw new Error("The modpack has no index.");
+  const archive = archiveEntries(bytes);
+  const entries = [...archive.keys()];
+  const indexFile = archive.get("modrinth.index.json");
+  if (!indexFile) throw new Error("The modpack has no index.");
   for (const entry of entries) {
     const path = entry.endsWith("/") ? entry.slice(0, -1) : entry;
     if (!safePath(path)) throw new Error(`Unsafe modpack archive path: ${entry}`);
   }
-  const index = validatePackIndex(
-    JSON.parse(Buffer.from(await zipEntry(packFile, "modrinth.index.json")).toString("utf8")),
-    lock,
-  );
+  const index = validatePackIndex(JSON.parse(indexFile().toString("utf8")), lock);
   if (index.versionId !== lock.versionNumber)
     throw new Error("The modpack version does not match its lock file.");
-  return { lock, index, entries };
+  return { lock, index, entries, archive };
 }
 
 export async function inspectPinnedModpack(): Promise<{ files: number; overrides: number }> {
@@ -211,18 +268,15 @@ export async function inspectPinnedModpack(): Promise<{ files: number; overrides
   };
 }
 
-export async function packOverrides(
-  file: string,
-  entries: readonly string[],
-): Promise<Map<string, Uint8Array>> {
+export function packOverrides(archive: PackArchive): Map<string, Uint8Array> {
   const overrides = new Map<string, Uint8Array>();
   // Client overrides take precedence over shared overrides, whatever the archive order.
   for (const prefix of ["overrides/", "client-overrides/"]) {
-    for (const entry of entries) {
+    for (const [entry, read] of archive) {
       if (!entry.startsWith(prefix) || entry.endsWith("/")) continue;
       const path = entry.slice(prefix.length);
-      if (!safePath(path)) throw new Error(`Unsafe modpack override path: ${entry}`);
-      overrides.set(path, await zipEntry(file, entry));
+      if (!windowsSafePath(path)) throw new Error(`Unsafe modpack override path: ${entry}`);
+      overrides.set(path, read());
     }
   }
   return overrides;
@@ -275,11 +329,26 @@ export function replacePackFiles(
   );
 }
 
+/**
+ * Validates the whole installed-file record before touching the instance, so one bad path cannot
+ * leave a half-removed modpack behind. Kept separate from installation so the pre-removal check is
+ * observable.
+ */
+export async function removePreviousPackFiles(
+  minecraft: string,
+  files: readonly string[],
+): Promise<void> {
+  for (const path of files) {
+    if (!windowsSafePath(path)) throw new Error(`Unsafe path in installed modpack record: ${path}`);
+  }
+  for (const path of files) await rm(join(minecraft, path), { force: true });
+}
+
 export async function installModpack(
   instance: string,
   replacements: Readonly<Record<string, PackFile>> = {},
 ): Promise<string> {
-  const { lock, index, entries } = await readPack();
+  const { lock, index, archive } = await readPack();
   const packMetadata = join(instance, "mmc-pack.json");
   const component: MinecraftComponents = parseJson(
     MinecraftComponentsSchema,
@@ -304,7 +373,12 @@ export async function installModpack(
   const files = replacePackFiles(index, replacements).files.filter(
     (file) => file.env?.client !== "unsupported",
   );
-  const overrides = await packOverrides(packFile, entries);
+  const overrides = packOverrides(archive);
+  const patched = parseJson(
+    InstalledFilesSchema,
+    await readFile(join(instance, ".stackanvil-managed"), "utf8"),
+  );
+  assertPackDestinations([...files.map((file) => file.path), ...overrides.keys()], patched.files);
   const incoming = new Map<string, string | Uint8Array>();
   await mkdir(cacheDirectory, { recursive: true, mode: 0o700 });
   for (const file of files) {
@@ -314,18 +388,7 @@ export async function installModpack(
   }
   for (const [path, bytes] of overrides) incoming.set(path, bytes);
   await assertNoPatchedModCollisions(incoming);
-  const patched = parseJson(
-    InstalledFilesSchema,
-    await readFile(join(instance, ".stackanvil-managed"), "utf8"),
-  );
-  for (const file of patched.files) {
-    if (incoming.has(`mods/${file}`))
-      throw new Error(`The modpack would replace patched StackAnvil mod ${file}.`);
-  }
-  for (const path of previous.files) {
-    if (!safePath(path)) throw new Error(`Unsafe path in installed modpack record: ${path}`);
-    await rm(join(minecraft, path), { force: true });
-  }
+  await removePreviousPackFiles(minecraft, previous.files);
   for (const [path, source] of incoming) {
     const destination = join(minecraft, path);
     await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
@@ -386,9 +449,10 @@ export async function updateModpack(versionNumber?: string): Promise<void> {
   // Download into the private cache so a pack that fails validation never lands in the repository.
   const downloaded = join(cacheDirectory, file.hashes.sha512);
   await verifiedDownload([file.url], downloaded, file.hashes.sha512);
-  const raw: unknown = JSON.parse(
-    Buffer.from(await zipEntry(downloaded, "modrinth.index.json")).toString("utf8"),
-  );
+  const archive = archiveEntries(await readFile(downloaded));
+  const indexFile = archive.get("modrinth.index.json");
+  if (!indexFile) throw new Error("The modpack has no index.");
+  const raw: unknown = JSON.parse(indexFile().toString("utf8"));
   const fabricLoader =
     isRecord(raw) && isRecord(raw["dependencies"])
       ? raw["dependencies"]["fabric-loader"]
@@ -398,11 +462,15 @@ export async function updateModpack(versionNumber?: string): Promise<void> {
   const index = validatePackIndex(raw, { minecraft: current.minecraft, fabricLoader });
   if (index.versionId !== version.version_number)
     throw new Error("Modrinth version and modpack index disagree.");
-  const entries = await zipEntries(downloaded);
-  for (const entry of entries) {
+  for (const entry of archive.keys()) {
     const path = entry.endsWith("/") ? entry.slice(0, -1) : entry;
-    if (!safePath(path)) throw new Error(`Unsafe modpack archive path: ${entry}`);
+    if (!windowsSafePath(path)) throw new Error(`Unsafe modpack archive path: ${entry}`);
   }
+  // Pin only packs whose client destinations can coexist with each other and with the overrides.
+  assertPackDestinations([
+    ...index.files.filter((item) => item.env?.client !== "unsupported").map((item) => item.path),
+    ...packOverrides(archive).keys(),
+  ]);
   await copyFile(downloaded, packFile);
   await writeFile(
     lockFile,

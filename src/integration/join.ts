@@ -9,6 +9,19 @@ function javaBackend(route: JoinRoute): boolean {
   return route === "java-java" || route === "java-geyser";
 }
 
+function disconnectedPlayer(line: string, java: boolean): string | undefined {
+  if (!java) return /Player disconnected:\s*(.+?)(?:,\s*xuid:\s*\S+)?\s*$/u.exec(line)?.[1];
+  const marker = " lost connection:";
+  const end = line.indexOf(marker);
+  if (end === -1) return undefined;
+  const name = line
+    .slice(0, end)
+    .replace(/^(?:\[[^\]]*\]\s*)+:?\s*/u, "")
+    .replace(/^System chat:\s*/u, "")
+    .trim();
+  return name || undefined;
+}
+
 export function connectionFailure(
   route: JoinRoute,
   player: string | undefined,
@@ -21,12 +34,11 @@ export function connectionFailure(
   if (disconnect)
     return `Proxy closed the ${route} connection: ${disconnect.slice(disconnect.indexOf("["))}`;
   if (!player) return undefined;
-  const escaped = player.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`);
-  const plain = stripVTControlCharacters(server);
-  const pattern = javaBackend(route)
-    ? `${escaped} lost connection\\b`
-    : `Player disconnected:\\s*${escaped}\\b`;
-  return new RegExp(pattern, "u").test(plain) ? `${player} disconnected on ${route}.` : undefined;
+  const java = javaBackend(route);
+  const stopped = stripVTControlCharacters(server)
+    .split("\n")
+    .some((line) => disconnectedPlayer(line, java) === player);
+  return stopped ? `${player} disconnected on ${route}.` : undefined;
 }
 
 export interface JoinProbe {
