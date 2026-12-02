@@ -1141,6 +1141,25 @@ rider, adds wrap(riderYaw - yaw) * max((45 - min(|d|, 45)) / 90, 0.18)
 Both changes use the same gate as the vehicle prediction sample, so
 camels, llamas and server-driven horses keep Java behavior.
 
+Move a predicted horse with the rider's input from the same tick. Java
+ticks the horse before its rider, so the horse used the previous tick's
+input, and LocalPlayer scales that input by 0.98. Native moves the horse
+with the full input on the tick that reports it. In paired BDS captures
+of a horse walking for 1.5 s, native's AuthInput position advanced
+0.1738, 0.2686, 0.3204 and so on toward 0.3827 per tick (acceleration
+0.1738, decay 0.546), starting on the first tick with the Up flag. The
+add-on started one tick late at 0.98 times that speed, and BDS
+corrected it every 6 ticks. A released jump also launched one tick
+late. BDS then corrected the horse into the air, and the pending jump
+fired again on landing. Gather the rider's input before the horse
+ticks, as boats do, and run the riding jump charge there with the
+native cooldown rules. The rider's aiStep skips that block on the same
+tick and keeps the pre-poll jump state for its flight toggle. After
+this, three add-on runs match native position by position for the
+walk and the jump, with no correction while riding. Java still zeroes
+horizontal speed below 0.003, so the add-on horse stops 0.0036 blocks
+short of native's final creep.
+
 Leave every mount except boats and tamed, saddled horse-flag mounts to
 the server. Native 1.26.60.5 has only SetIsClientPredictedBoatSystem and
 SetIsClientPredictedHorseSystem; the horse tick 0x14b31c230 sets the
@@ -1329,6 +1348,27 @@ index 0000000000000000000000000000000000000000..c0be88a6a4bd8582ef86ebeb82d5ef10
 +
 +    PlayerPosture viaFabricPlusBedrock$posture();
 +
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockRidingJump.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockRidingJump.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ddb606315b2162375d66107d87ac96a6e88a657a
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockRidingJump.java
+@@ -0,0 +1,15 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.access;
++
++public interface IBedrockRidingJump {
++    /**
++     * Runs this tick's riding jump charge before the vehicle moves. The rider's own movement step then skips it.
++     *
++     * @param wasJumping whether jump was held before this tick's input poll
++     */
++    void viaFabricPlusBedrock$stepRidingJumpBeforeVehicle(boolean wasJumping);
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockTeleportTravel.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockTeleportTravel.java
 new file mode 100644
@@ -2676,10 +2716,10 @@ index 0000000000000000000000000000000000000000..9a70928dabb81172e49b572a31d5aef8
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinHorsePhysicsState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinHorsePhysicsState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..370b478ec036e89890e50e99c848f758a9f09c14
+index 0000000000000000000000000000000000000000..f08f4679e9d80825cb34755a102c89f2b8592f86
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinHorsePhysicsState.java
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,102 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2687,19 +2727,25 @@ index 0000000000000000000000000000000000000000..370b478ec036e89890e50e99c848f758
 + */
 +package com.viaversion.viafabricplus.bedrock.injection.mixin.features.movement;
 +
++import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 +import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 +import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
++import com.llamalad7.mixinextras.sugar.Local;
 +import com.viaversion.viafabricplus.bedrock.input.BedrockHorseMovement;
 +import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalState;
 +import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalStateAccess;
++import net.minecraft.client.player.LocalPlayer;
 +import net.minecraft.network.syncher.EntityDataAccessor;
 +import net.minecraft.world.entity.LivingEntity;
 +import net.minecraft.world.entity.animal.equine.AbstractHorse;
++import net.minecraft.world.entity.player.Player;
 +import net.minecraft.world.phys.Vec2;
 +import org.spongepowered.asm.mixin.Final;
 +import org.spongepowered.asm.mixin.Mixin;
 +import org.spongepowered.asm.mixin.Shadow;
 +import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 +
 +import java.util.Objects;
 +import java.util.function.UnaryOperator;
@@ -2720,6 +2766,21 @@ index 0000000000000000000000000000000000000000..370b478ec036e89890e50e99c848f758
 +    @Shadow private float mouthAnim;
 +    @Shadow private float mouthAnimO;
 +    @Shadow @Final private static EntityDataAccessor<Byte> DATA_ID_FLAGS;
++
++    @Inject(method = "tick", at = @At("HEAD"))
++    private void gatherRiderInputBeforeHorseMovement(final CallbackInfo ci) {
++        BedrockHorseMovement.beforeTick((AbstractHorse) (Object) this);
++    }
++
++    @ModifyExpressionValue(method = "getRiddenInput", at = @At(value = "FIELD", target = "Lnet/minecraft/world/entity/player/Player;xxa:F"), require = 1, allow = 1)
++    private float useNativeRiddenStrafe(final float strafe, @Local(argsOnly = true) final Player player) {
++        return player instanceof LocalPlayer local ? BedrockHorseMovement.riddenInput((AbstractHorse) (Object) this, local, strafe, false) : strafe;
++    }
++
++    @ModifyExpressionValue(method = "getRiddenInput", at = @At(value = "FIELD", target = "Lnet/minecraft/world/entity/player/Player;zza:F"), require = 1, allow = 1)
++    private float useNativeRiddenForward(final float forward, @Local(argsOnly = true) final Player player) {
++        return player instanceof LocalPlayer local ? BedrockHorseMovement.riddenInput((AbstractHorse) (Object) this, local, forward, true) : forward;
++    }
 +
 +    @WrapOperation(method = "tickRidden", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/animal/equine/AbstractHorse;getRiddenRotation(Lnet/minecraft/world/entity/LivingEntity;)Lnet/minecraft/world/phys/Vec2;"), require = 1, allow = 1)
 +    private Vec2 easeNativeRiddenYaw(final AbstractHorse horse, final LivingEntity controller, final Operation<Vec2> original) {
@@ -3259,10 +3320,10 @@ index 0000000000000000000000000000000000000000..3cad3f3a81e545446723cd6b9af1d702
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
-index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..ab44a04cec709160ce056f68f9359983feb25a83 100644
+index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..523bb5af8490f0bae26fe7f7f8ea0520fdf1d95f 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
-@@ -21,22 +21,461 @@
+@@ -21,22 +21,511 @@
  
  package com.viaversion.viafabricplus.bedrock.injection.mixin.features.movement;
  
@@ -3272,6 +3333,7 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..ab44a04cec709160ce056f68f9359983
 +import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 +import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 +import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockPlayerPosture;
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockRidingJump;
 +import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockTeleportTravel;
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockTeleportTravel;
 +import com.mojang.authlib.GameProfile;
@@ -3329,7 +3391,7 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..ab44a04cec709160ce056f68f9359983
  
  @Mixin(LocalPlayer.class)
 -public abstract class MixinLocalPlayer {
-+public abstract class MixinLocalPlayer extends AbstractClientPlayer implements IBedrockPlayerPosture, IBedrockTeleportTravel, PhysicalStateAccess.Local {
++public abstract class MixinLocalPlayer extends AbstractClientPlayer implements IBedrockPlayerPosture, IBedrockRidingJump, IBedrockTeleportTravel, PhysicalStateAccess.Local {
 +
 +    @WrapWithCondition(method = "onSyncedDataUpdated", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;startUsingItem(Lnet/minecraft/world/InteractionHand;)V"))
 +    private boolean retainNativeLocalUseStart(final LocalPlayer player, final InteractionHand hand) {
@@ -3662,6 +3724,55 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..ab44a04cec709160ce056f68f9359983
 +    @WrapWithCondition(method = "aiStep", at = @At(value = "FIELD", target = "Lnet/minecraft/client/player/LocalPlayer;jumpRidingScale:F", opcode = Opcodes.PUTFIELD, ordinal = 1), require = 1, allow = 1)
 +    private boolean keepNativeRidingJumpScaleOnPress(final LocalPlayer player, final float scale) {
 +        return !BedrockHorseMovement.chargesFromCooldown(player.getVehicle());
++    }
++
++    @Shadow protected abstract void sendRidingJump();
++    @Shadow public abstract PlayerRideableJumping jumpableVehicle();
++
++    /** Whether this tick's riding jump already ran before the vehicle moved, and the jump state before that poll. */
++    @Unique private boolean viaFabricPlusBedrock$ridingJumpStepped;
++    @Unique private boolean viaFabricPlusBedrock$wasJumping;
++
++    @Override
++    public void viaFabricPlusBedrock$stepRidingJumpBeforeVehicle(final boolean wasJumping) {
++        // Native reads the rider's input before it moves the horse, so a released jump launches the horse on the same tick.
++        // This is aiStep's riding jump block with the native charge rules of a client-predicted horse.
++        this.viaFabricPlusBedrock$ridingJumpStepped = true;
++        this.viaFabricPlusBedrock$wasJumping = wasJumping;
++        final PlayerRideableJumping vehicle = this.jumpableVehicle();
++        if (vehicle == null || vehicle.getJumpCooldown() != 0) {
++            this.jumpRidingScale = 0F;
++            return;
++        }
++        final BedrockHorseMovement.RidingJump jump = BedrockHorseMovement.stepRidingJump(this.jumpRidingTicks, this.jumpRidingScale,
++                wasJumping, this.input.keyPresses.jump());
++        this.jumpRidingTicks = jump.ticks();
++        this.jumpRidingScale = jump.scale();
++        if (jump.released()) {
++            if (jump.power() >= 0) vehicle.onPlayerJump(jump.power());
++            this.sendRidingJump();
++        }
++    }
++
++    @ModifyExpressionValue(method = "aiStep", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/player/Input;jump()Z", ordinal = 0), require = 1, allow = 1)
++    private boolean keepJumpStateFromBeforeTheVehiclePoll(final boolean jumping) {
++        return this.viaFabricPlusBedrock$ridingJumpStepped ? this.viaFabricPlusBedrock$wasJumping : jumping;
++    }
++
++    @WrapOperation(method = "aiStep", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;jumpableVehicle()Lnet/minecraft/world/entity/PlayerRideableJumping;", ordinal = 1), require = 1, allow = 1)
++    private PlayerRideableJumping skipRidingJumpAlreadyStepped(final LocalPlayer player, final Operation<PlayerRideableJumping> original) {
++        return this.viaFabricPlusBedrock$ridingJumpStepped ? null : original.call(player);
++    }
++
++    // Without a jumpable vehicle, aiStep's fifth jumpRidingScale write clears the charge.
++    @WrapWithCondition(method = "aiStep", at = @At(value = "FIELD", target = "Lnet/minecraft/client/player/LocalPlayer;jumpRidingScale:F", opcode = Opcodes.PUTFIELD, ordinal = 4), require = 1, allow = 1)
++    private boolean keepSteppedRidingJumpScale(final LocalPlayer player, final float scale) {
++        return !this.viaFabricPlusBedrock$ridingJumpStepped;
++    }
++
++    @Inject(method = "aiStep", at = @At("RETURN"))
++    private void finishSteppedRidingJump(final CallbackInfo ci) {
++        this.viaFabricPlusBedrock$ridingJumpStepped = false;
 +    }
 +
 +    @WrapWithCondition(method = "aiStep", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/PlayerRideableJumping;onPlayerJump(I)V"), require = 1, allow = 1)
@@ -4635,10 +4746,10 @@ index 0000000000000000000000000000000000000000..d9689ca8d84ff0520dcdf938ef9f59fb
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockHorseMovement.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockHorseMovement.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a629f674095555134d473e92705996a6b08caf18
+index 0000000000000000000000000000000000000000..449ecd8ee4353ed811e9621c52767f65bea25484
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockHorseMovement.java
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,122 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -4646,6 +4757,11 @@ index 0000000000000000000000000000000000000000..a629f674095555134d473e92705996a6
 + */
 +package com.viaversion.viafabricplus.bedrock.input;
 +
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockRidingJump;
++import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalReplayContext;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.player.LocalPlayer;
++import net.minecraft.util.Mth;
 +import net.minecraft.world.entity.Entity;
 +import net.minecraft.world.entity.ai.attributes.Attributes;
 +import net.minecraft.world.entity.animal.equine.AbstractHorse;
@@ -4686,6 +4802,55 @@ index 0000000000000000000000000000000000000000..a629f674095555134d473e92705996a6
 +    public static boolean chargesFromCooldown(final Entity vehicle) {
 +        return vehicle instanceof AbstractHorse horse && applies(horse);
 +    }
++
++    public static void beforeTick(final AbstractHorse horse) {
++        prepare(horse, Minecraft.getInstance().player, BedrockInputPermissions.isBedrockConnection());
++    }
++
++    /**
++     * Native reads the rider's input before it moves the horse, so the horse answers a key on the tick that reports it.
++     * Java ticks the horse before its rider, so gather the rider's input and riding jump here, as boats do.
++     */
++    static boolean prepare(final AbstractHorse horse, final LocalPlayer player, final boolean bedrock) {
++        if (!bedrock || player == null || !player.isAlive() || !horse.isAlive() || player.level() != horse.level()
++                || player.getVehicle() != horse || player.getRootVehicle() != horse || horse.getControllingPassenger() != player
++                || !horse.isLocalInstanceAuthoritative() || !applies(horse)) return false;
++        final boolean wasJumping = player.input.keyPresses.jump();
++        if (!PhysicalReplayContext.pollBeforeVehicle(horse, player.input, player.input::tick)) return false;
++        ((IBedrockRidingJump) player).viaFabricPlusBedrock$stepRidingJumpBeforeVehicle(wasJumping);
++        return true;
++    }
++
++    /**
++     * The rider's move input for a client-predicted horse. Native moves the horse with the full input, while Java's rider
++     * scales it by 0.98 first and only in its own later tick.
++     */
++    public static float riddenInput(final AbstractHorse horse, final LocalPlayer player, final float javaValue, final boolean forward) {
++        if (!applies(horse)) return javaValue;
++        final var move = player.input.getMoveVector();
++        return forward ? move.y : move.x;
++    }
++
++    /**
++     * One tick of the riding jump charge for a held, pressed or released jump. A new press keeps counting from the
++     * cooldown, so a release during the cooldown has a negative power, which native ignores.
++     */
++    public static RidingJump stepRidingJump(final int ticks, final float scale, final boolean wasJumping, final boolean jumping) {
++        int nextTicks = ticks;
++        float nextScale = scale;
++        if (nextTicks < 0 && ++nextTicks == 0) nextScale = 0F;
++        if (wasJumping && !jumping) {
++            return new RidingJump(-10, nextScale, true, Mth.floor(nextScale * 100F));
++        }
++        if (wasJumping) {
++            nextTicks++;
++            nextScale = nextTicks < 10 ? nextTicks * 0.1F : 0.8F + 2F / (nextTicks - 9) * 0.1F;
++        }
++        return new RidingJump(nextTicks, nextScale, false, -1);
++    }
++
++    /** The riding jump charge after a tick, and the jump power when the tick released the jump. */
++    public record RidingJump(int ticks, float scale, boolean released, int power) {}
 +
 +    private static float blockJumpFactor(final AbstractHorse horse) {
 +        final var level = horse.level();
@@ -9072,10 +9237,10 @@ index 0000000000000000000000000000000000000000..b830b1b1c2ad2f0af57595b25848e232
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockHorseMovementTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockHorseMovementTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..619f1ced1a214e8072c77f6395b10a00369ab116
+index 0000000000000000000000000000000000000000..b5ffd48298c5fe307e140e32543efefa03c556f1
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockHorseMovementTest.java
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,135 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -9151,6 +9316,39 @@ index 0000000000000000000000000000000000000000..619f1ced1a214e8072c77f6395b10a00
 +            yaw = next;
 +        }
 +        assertEquals(120F, yaw, 0.01F);
++    }
++
++    @Test
++    void releasingAHeldJumpLaunchesWithTheChargedPowerOnTheReleaseTick() {
++        BedrockHorseMovement.RidingJump jump = BedrockHorseMovement.stepRidingJump(0, 0F, false, true);
++        for (int tick = 0; tick < 12; tick++) {
++            assertFalse(jump.released());
++            jump = BedrockHorseMovement.stepRidingJump(jump.ticks(), jump.scale(), true, true);
++        }
++        jump = BedrockHorseMovement.stepRidingJump(jump.ticks(), jump.scale(), true, false);
++        assertTrue(jump.released());
++        assertEquals(86, jump.power());
++        assertEquals(-10, jump.ticks());
++    }
++
++    @Test
++    void aJumpPressedDuringTheCooldownChargesFromTheCooldownAndLaunchesNothing() {
++        BedrockHorseMovement.RidingJump jump = BedrockHorseMovement.stepRidingJump(-10, 0.5F, false, true);
++        assertEquals(-9, jump.ticks());
++        jump = BedrockHorseMovement.stepRidingJump(jump.ticks(), jump.scale(), true, true);
++        jump = BedrockHorseMovement.stepRidingJump(jump.ticks(), jump.scale(), true, false);
++        assertTrue(jump.released());
++        assertTrue(jump.power() < 0);
++    }
++
++    @Test
++    void theCooldownEndsAfterTenTicksAndClearsTheCharge() {
++        BedrockHorseMovement.RidingJump jump = new BedrockHorseMovement.RidingJump(-10, 0.5F, true, 50);
++        for (int tick = 0; tick < 10; tick++) {
++            jump = BedrockHorseMovement.stepRidingJump(jump.ticks(), jump.scale(), false, false);
++        }
++        assertEquals(0, jump.ticks());
++        assertEquals(0F, jump.scale());
 +    }
 +
 +    @Test
