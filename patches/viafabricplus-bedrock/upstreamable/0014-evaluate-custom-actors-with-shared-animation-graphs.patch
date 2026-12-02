@@ -144,6 +144,12 @@ Performance: custom actor frames layer their fresh query map without
 copying it. With the shared runtime change, per-frame query building
 fell from about 3.9% to 1.9% of render-thread samples in a CubeCraft
 lobby.
+Custom actors that have already started sample together on the
+avatar workers before the entity pass submits them, and apply their
+effects at submit time in order. Their first sample stays on the render
+thread, since it can add entries to the graph that actors of one type
+share. On alexminipc, custom actor submission fell from 9.9% to 3.8% of
+render-thread samples.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index c13a7ae4b24f88544a0613502658624d1c0af594..006994c70081c24e9f91bd0f93fad2cc024ba5dc 100644
@@ -168,6 +174,41 @@ index c13a7ae4b24f88544a0613502658624d1c0af594..006994c70081c24e9f91bd0f93fad2cc
          PayloadTypeRegistry.clientboundPlay().register(NativeBlockIdentifiersPayload.TYPE, NativeBlockIdentifiersPayload.CODEC);
          ClientPlayConnectionEvents.INIT.register((listener, client) ->
              ClientPlayNetworking.registerReceiver(NativeBlockIdentifiersPayload.TYPE,
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockActorSamples.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockActorSamples.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..62e18de131f3000704f7d0e1d0fe3e77f8b186fe
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockActorSamples.java
+@@ -0,0 +1,29 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
++import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
++import com.mojang.blaze3d.vertex.PoseStack;
++import com.viaversion.viafabricplus.bedrock.render.BedrockEntityRenderer;
++import net.minecraft.client.renderer.LevelRenderer;
++import net.minecraft.client.renderer.SubmitNodeCollector;
++import net.minecraft.client.renderer.state.level.LevelRenderState;
++import org.spongepowered.asm.mixin.Mixin;
++
++@Mixin(LevelRenderer.class)
++public abstract class MixinBedrockActorSamples {
++    @WrapMethod(method = "submitEntities")
++    private void sampleActorsTogether(final PoseStack poses, final LevelRenderState state, final SubmitNodeCollector nodes,
++                                      final Operation<Void> original) {
++        BedrockEntityRenderer.sampleTogether(state.entityRenderStates, state.cameraRenderState);
++        try {
++            original.call(poses, state, nodes);
++        } finally {
++            BedrockEntityRenderer.clearSamples(state.entityRenderStates);
++        }
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorFrame.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorFrame.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..0335f253fd743d1e8c887cb645a320d30914ac95
@@ -283,7 +324,7 @@ index 0000000000000000000000000000000000000000..c7d9e7b838804f9a8f4934e1b8c4b714
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java
-index 5422a6256ca30d283f98f95660314d0ae313118b..0caf73ae252a754cd93832ccdac506012be0b990 100644
+index 5422a6256ca30d283f98f95660314d0ae313118b..982a7f9de10392c7d3559342a6b621440a987e77 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java
 @@ -19,6 +19,17 @@
@@ -406,7 +447,7 @@ index 5422a6256ca30d283f98f95660314d0ae313118b..0caf73ae252a754cd93832ccdac50601
          state.yaw = entity.getYRot();
      }
  
-@@ -143,34 +201,127 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
+@@ -143,34 +201,195 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
                          textures.size() >= value.textureCount() && textures.stream().limit(value.textureCount())
                                  .allMatch(id -> Minecraft.getInstance().getResourceManager().getResource(id).isPresent()));
                  final RenderType type;
@@ -441,26 +482,20 @@ index 5422a6256ca30d283f98f95660314d0ae313118b..0caf73ae252a754cd93832ccdac50601
              return;
          }
 +        if (state.playback != null) {
-+            final var input = new BedrockActorFrame(state.ageInTicks / 20F, state.yaw,
-+                    camera.pos.x - state.x, camera.pos.y - state.y, camera.pos.z - state.z).input(state.nativeState);
-+            final Map<String, Object> actorQueries = new HashMap<>(BedrockActorQueries.equipmentAndVehicle(state.actor));
-+            actorQueries.putAll(BedrockActorQueries.actorMotion(state.actor, state.partialTick));
-+            actorQueries.put("is_alive", state.actor.isAlive());
-+            actorQueries.put("is_on_ground", state.actor.onGround());
-+            actorQueries.put("is_in_water", state.actor.isInWater());
-+            final Map<String, Object> queries = BedrockQueryLayer.owning(input.queries(), actorQueries);
-+            final List<BedrockActorAnimation.SoundCue> sounds = new ArrayList<>();
-+            final List<BedrockActorAnimation.ParticleCue> particles = new ArrayList<>();
++            Sample sample = state.sample;
++            state.sample = null;
++            if (sample == null) {
++                sample = prepare(state, camera);
++                sample.run();
++            }
++            if (sample.failure != null) throw sample.failure;
 +            final ActorPlayback actor = state.playback;
-+            actor.models = state.models.stream().map(RenderedModel::geometry).distinct().toList();
-+            actor.queries = queries;
-+            actor.scale = state.scale;
-+            actor.playback.commands(BedrockActorState.animations(state.actor.getUUID()));
-+            state.pose = actor.playback.sample(state.ageInTicks / 20F, new BedrockActorAnimation.Frame(queries, Map.of()),
-+                    !Minecraft.getInstance().isPaused(), sounds::add, particles::add);
++            final List<BedrockActorAnimation.SoundCue> sounds = sample.sounds;
++            final List<BedrockActorAnimation.ParticleCue> particles = sample.particles;
++            state.pose = sample.pose;
 +            actor.pose = state.pose;
-+            state.visibility = actor.playback.visibility();
-+            state.scriptScale = actor.playback.scale();
++            state.visibility = sample.visibility;
++            state.scriptScale = sample.scale;
 +            final Vec3 origin = new Vec3(state.x, state.y, state.z);
 +            for (final var sound : sounds) sound.play(this.effectPosition(actor, sound.locator(), origin, state.yaw));
 +            final var owner = new WeakReference<>(state.actor);
@@ -504,6 +539,80 @@ index 5422a6256ca30d283f98f95660314d0ae313118b..0caf73ae252a754cd93832ccdac50601
          super.submit(renderState, poseStack, nodes, camera);
      }
  
++    /** Prepares an actor frame on the render thread. Its {@link Sample#run} only touches this actor's playback. */
++    private static Sample prepare(final State state, final CameraRenderState camera) {
++        final var input = new BedrockActorFrame(state.ageInTicks / 20F, state.yaw,
++                camera.pos.x - state.x, camera.pos.y - state.y, camera.pos.z - state.z).input(state.nativeState);
++        final Map<String, Object> actorQueries = new HashMap<>(BedrockActorQueries.equipmentAndVehicle(state.actor));
++        actorQueries.putAll(BedrockActorQueries.actorMotion(state.actor, state.partialTick));
++        actorQueries.put("is_alive", state.actor.isAlive());
++        actorQueries.put("is_on_ground", state.actor.onGround());
++        actorQueries.put("is_in_water", state.actor.isInWater());
++        final Map<String, Object> queries = BedrockQueryLayer.owning(input.queries(), actorQueries);
++        final ActorPlayback actor = state.playback;
++        actor.models = state.models.stream().map(RenderedModel::geometry).distinct().toList();
++        actor.queries = queries;
++        actor.scale = state.scale;
++        actor.playback.commands(BedrockActorState.animations(state.actor.getUUID()));
++        actor.playback.prepareCommands();
++        return new Sample(actor.playback, state.ageInTicks / 20F, new BedrockActorAnimation.Frame(queries, Map.of()),
++                !Minecraft.getInstance().isPaused());
++    }
++
++    /**
++     * Samples the custom actors of one entity pass together before they are submitted. Actors of one type share their
++     * parsed graph, so an actor joins only after its first sample has built its controllers on the render thread.
++     */
++    public static void sampleTogether(final List<EntityRenderState> states, final CameraRenderState camera) {
++        final List<Sample> samples = new ArrayList<>();
++        final Set<ActorPlayback> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
++        for (final EntityRenderState renderState : states) {
++            if (!(renderState instanceof State state) || state.playback == null) continue;
++            state.sample = null;
++            if (!state.playback.playback.started() || !seen.add(state.playback)) continue;
++            state.sample = prepare(state, camera);
++            samples.add(state.sample);
++        }
++        BedrockAvatarFrames.runTogether(samples);
++    }
++
++    /** Drops samples that were not submitted, so a later frame cannot use them. */
++    public static void clearSamples(final List<EntityRenderState> states) {
++        for (final EntityRenderState renderState : states) if (renderState instanceof State state) state.sample = null;
++    }
++
++    private static final class Sample implements Runnable {
++        private final BedrockActorAnimation.Playback playback;
++        private final float time;
++        private final BedrockActorAnimation.Frame frame;
++        private final boolean eventsEnabled;
++        private final List<BedrockActorAnimation.SoundCue> sounds = new ArrayList<>();
++        private final List<BedrockActorAnimation.ParticleCue> particles = new ArrayList<>();
++        private Map<String, BedrockBoneAnimation.Transform> pose = Map.of();
++        private BedrockActorAnimation.Visibility visibility = BedrockActorAnimation.Visibility.UNSPECIFIED;
++        private BedrockBoneAnimation.Vector scale = UNIT_SCALE;
++        private RuntimeException failure;
++
++        private Sample(final BedrockActorAnimation.Playback playback, final float time,
++                       final BedrockActorAnimation.Frame frame, final boolean eventsEnabled) {
++            this.playback = playback;
++            this.time = time;
++            this.frame = frame;
++            this.eventsEnabled = eventsEnabled;
++        }
++
++        @Override
++        public void run() {
++            try {
++                this.pose = this.playback.sample(this.time, this.frame, this.eventsEnabled, this.sounds::add, this.particles::add);
++                this.visibility = this.playback.visibility();
++                this.scale = this.playback.scale();
++            } catch (final RuntimeException error) {
++                this.failure = error;
++            }
++        }
++    }
++
 +    private org.joml.Matrix4f effectLocator(final ActorPlayback actor, final String locator, final Vec3 position, final float yaw) {
 +        if (locator == null || locator.isBlank()) return null;
 +        for (final String name : actor.models) {
@@ -539,7 +648,7 @@ index 5422a6256ca30d283f98f95660314d0ae313118b..0caf73ae252a754cd93832ccdac50601
      static void applyActorTransform(final PoseStack poseStack, final float yaw, final float scale) {
          // Scale around the native actor origin before compensating for the Java model origin.
          poseStack.scale(scale, scale, scale);
-@@ -179,19 +330,57 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
+@@ -179,19 +398,58 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
          poseStack.translate(0F, -1.5F, 0F);
      }
  
@@ -568,6 +677,7 @@ index 5422a6256ca30d283f98f95660314d0ae313118b..0caf73ae252a754cd93832ccdac50601
 +        private float partialTick;
          private float scale = 1F;
 +        private BedrockBoneAnimation.Vector scriptScale = UNIT_SCALE;
++        private Sample sample;
 +        Map<String, BedrockBoneAnimation.Transform> pose() { return this.pose; }
 +        BedrockActorAnimation.Visibility visibility() { return this.visibility; }
 +    }
@@ -776,6 +886,18 @@ index 0000000000000000000000000000000000000000..0e81470e86c31d14019d74e58444c654
 +        return TYPE;
 +    }
 +}
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index 150a3bdbe2136eab847414fb6ebd7355c2103d77..d724c259b9a2137a55cccb229ba5f669da35e787 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -104,6 +104,7 @@
+     "features.render.MixinOptionsEmote",
+     "features.render.MixinAvatarAnimationState",
+     "features.render.MixinAvatarAnimationRenderer",
++    "features.render.MixinBedrockActorSamples",
+     "features.render.MixinBedrockAvatarFrames",
+     "features.render.MixinBedrockWalkingAnimation",
+     "features.render.MixinBedrockFirstPersonVisibility",
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerEntityAnimationTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerEntityAnimationTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..46f3097d5fd6f9cd14cdb584da3ffa56c6e9f03c
