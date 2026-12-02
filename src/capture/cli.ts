@@ -151,6 +151,12 @@ async function load(id?: string): Promise<Session> {
   return parseJson(SessionSchema, await readFile(sessionFile(checkId(selected)), "utf8"));
 }
 
+/** The current capture, or undefined when a failed first start never recorded one. */
+async function loadCurrent(): Promise<Session | undefined> {
+  if (!existsSync(currentPath)) return undefined;
+  return load();
+}
+
 const proxyAlive = (session: Session) =>
   ownedProcessAlive(session.proxyPid, session.proxyStartTicks);
 const gameAlive = (session: Session) =>
@@ -366,7 +372,11 @@ async function stop(): Promise<void> {
     return;
   }
   await withStartLock(captureRoot, async () => {
-    const session = await load();
+    const session = await loadCurrent();
+    if (!session) {
+      print("No active capture.");
+      return;
+    }
     const recording = (["bedrock", "java"] as const).filter(
       (client) => session.videos?.[client] && !session.videos[client].stoppedAt,
     );
@@ -468,7 +478,11 @@ async function stopVideo(client: Client): Promise<void> {
     print("No active capture.");
     return;
   }
-  await withStartLock(captureRoot, async () => stopVideoLocked(await load(), client));
+  await withStartLock(captureRoot, async () => {
+    const session = await loadCurrent();
+    if (session) await stopVideoLocked(session, client);
+    else print("No active capture.");
+  });
 }
 
 async function stopVideoLocked(session: Session, client: Client): Promise<void> {
@@ -478,9 +492,11 @@ async function stopVideoLocked(session: Session, client: Client): Promise<void> 
     return;
   }
   if (ownedProcessAlive(video.pid, video.startTicks)) process.kill(video.pid, "SIGINT");
-  for (let attempt = 0; attempt < 40; attempt++) {
+  // capture-wayland gives the encoder ten seconds to finalize. One deadline bounds every probe so a
+  // stalled probe cannot hold the capture lock; stop then still reaches the proxy.
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline) {
     try {
-      // A stalled probe must not hold the capture lock; stop then still reaches the proxy.
       await run(
         "ffprobe",
         [
@@ -494,7 +510,8 @@ async function stopVideoLocked(session: Session, client: Client): Promise<void> 
         ],
         root,
         process.env,
-        5000,
+        // `run` treats a zero timeout as no limit.
+        Math.max(1, Math.min(5000, deadline - Date.now())),
       );
     } catch {
       await Bun.sleep(250);
