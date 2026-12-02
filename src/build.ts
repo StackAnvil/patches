@@ -130,10 +130,49 @@ async function javaHome(version: string): Promise<string> {
   throw new Error(`Java ${version} is missing. Set STACKANVIL_JAVA_${version} to a JDK home.`);
 }
 
-/** Splits JVM options the way `cmd.exe` expands an unquoted `%VARIABLE%` into arguments. */
+/**
+ * Splits JVM options the way the Windows Java launcher parses the command line that `gradlew.bat`
+ * builds from `%JAVA_OPTS%`: whitespace separates arguments outside quotes, `2n` backslashes before
+ * a quote become `n` and toggle quoting, and `2n + 1` backslashes before a quote become `n` and a
+ * literal quote. Other backslashes are literal.
+ */
 function windowsArguments(text: string | undefined): string[] {
   if (!text) return [];
-  return [...text.matchAll(/(?:"[^"]*"|[^\s"])+/gu)].map((match) => match[0].replaceAll('"', ""));
+  const args: string[] = [];
+  let current = "";
+  let started = false;
+  let quoted = false;
+  for (let index = 0; index < text.length; index++) {
+    const character = text[index] ?? "";
+    if (character === "\\") {
+      let backslashes = 0;
+      while (text[index] === "\\") {
+        backslashes++;
+        index++;
+      }
+      if (text[index] === '"') {
+        current += "\\".repeat(Math.floor(backslashes / 2));
+        if (backslashes % 2 === 1) current += '"';
+        else quoted = !quoted;
+      } else {
+        current += "\\".repeat(backslashes);
+        index--;
+      }
+      started = true;
+    } else if (character === '"') {
+      quoted = !quoted;
+      started = true;
+    } else if (!quoted && /\s/u.test(character)) {
+      if (started) args.push(current);
+      current = "";
+      started = false;
+    } else {
+      current += character;
+      started = true;
+    }
+  }
+  if (started) args.push(current);
+  return args;
 }
 
 /** The checkout's own `DEFAULT_JVM_OPTS`, or the options Gradle's wrapper script ships with. */

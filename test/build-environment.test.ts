@@ -79,7 +79,7 @@ test("Windows launches the wrapper JAR with the checkout and user JVM options an
       project,
       {
         JAVA_HOME: home,
-        JAVA_OPTS: '-Dfile.encoding=UTF-8 "-Djava.io.tmpdir=C:\\Build Temp"',
+        JAVA_OPTS: '-Dfile.encoding=UTF-8 "-Djava.io.tmpdir=C:\\Build Temp" -Dlabel=ab\\"cd',
         GRADLE_OPTS: "-Dorg.gradle.debug=false",
       },
       "win32",
@@ -91,6 +91,7 @@ test("Windows launches the wrapper JAR with the checkout and user JVM options an
       "-Xms64m",
       "-Dfile.encoding=UTF-8",
       "-Djava.io.tmpdir=C:\\Build Temp",
+      '-Dlabel=ab"cd',
       "-Dorg.gradle.debug=false",
       "-Dorg.gradle.appname=gradlew",
       "-classpath",
