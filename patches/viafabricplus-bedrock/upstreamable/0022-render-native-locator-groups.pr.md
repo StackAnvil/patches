@@ -50,9 +50,15 @@ Before it draws any group, the same draw resolves the four dot images and both a
 
 `LocatorBarProjectionTest` and `LocatorBarMotionTest` cover the height-dependent extent, the spectator width, the path limit and the restart after hiding.
 
-The [locator geometry patch](0093-honor-authored-locator-bar-geometry.pr.md) resolves the control rectangle from supported HUD overrides.
-
 Requires the [HUD visibility hooks](0021-apply-server-element-visibility-restrictions.pr.md).
+
+## Authored geometry
+
+Accepted packs can move, resize, hide, or restyle the locator inside the hotbar panel. The resolved rectangle controls the background, marker spacing and size, and height arrows.
+
+The Bedrock 1.26.60.5 draw routine at `0x145745690` reads all four bounds from the HUD control. The native image loader at `0x1400ed150-0x1400ee041` applies the `nineslice_size` and `base_size` fields of `textures/ui/locator_bg.json`. The patch body records the retained REA evidence. The add-on uses the shared layout solver and the dimensions of nine default hotbar slots.
+
+The locator tests cover pack position, size, visibility, authored alpha and background slice changes, the built-in 12x5 `[5, 1, 5, 1]` metadata, uniform and invalid slice forms, spectator state, and the default fallback. The authored control alpha scales the background and marker colors. No native pixel comparison was run. Full HUD replacements and live hotbar dimensions remain open.
 
 ## Source-backed UI images
 
@@ -68,3 +74,4 @@ Bedrock 1.26.60.5 predicate `0x144b64630` always shows locator groups in Creativ
 
 - [viafabricplus-bedrock patch](../../viafabricplus-bedrock/upstreamable/0021-apply-server-element-visibility-restrictions.pr.md): Land HUD visibility hooks before integrating locator draws with them.
 - [viabedrock patch](../../viabedrock/upstreamable/0095-share-native-ui-programs-and-resources.pr.md): Resolve converted UI texture identifiers from accepted sources.
+- [viafabricplus-bedrock patch](0029-share-native-ui-scene-rendering.pr.md): Resolve authored HUD rectangles with the shared native layout solver.
