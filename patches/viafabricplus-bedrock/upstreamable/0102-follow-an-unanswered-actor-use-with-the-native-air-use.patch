@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 17:24:44 +0100
+Subject: [PATCH] fix(input): follow an unanswered actor use with the native
+ air use
+
+ViaBedrock picks Bedrock actors through Java interaction entities. Their
+local interaction always succeeds, so Java returned before its item use
+and a right click on a mob never reached the held item's air use.
+
+A native 1.26.60.5 client reports the actor under its crosshair, and
+BDS answers with the player's interact text for that actor and item.
+A use on the actor then sends the actor use and, only when the text is
+empty and the hand holds an item, the item's ordinary air use. Paired
+captures against BDS: stone on a husk and on a cow sent UseItemOnEntity
+then UseItem with action Use and face -1; wheat (interact text
+action.interact.feed) and a bucket on a cow sent only UseItemOnEntity
+and a swing; an empty hand sent only UseItemOnEntity.
+
+The add-on now reports the crosshair entity on ViaBedrock's
+hovered_actor channel each tick it changes and right before a use. When
+an interaction entity's local success meets an empty interact text and
+a held item, Java continues to its item use, so the air use keeps Java's
+own prediction and admission.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index 3234823898f3bd806b35b96145d0c6e975ccc6a0..e2866326b00d79262239b1b577d5bf2e9268f804 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -100,6 +100,7 @@ import com.viaversion.viafabricplus.bedrock.hud.BedrockHudVisibility;
+ import com.viaversion.viafabricplus.bedrock.hud.BedrockLocatorBar;
+ import com.viaversion.viafabricplus.bedrock.hud.LocatorBarPayload;
+ import com.viaversion.viafabricplus.bedrock.input.RawInputPayload;
++import com.viaversion.viafabricplus.bedrock.input.BedrockActorUse;
+ import com.viaversion.viafabricplus.bedrock.input.BedrockItemUse;
+ import com.viaversion.viafabricplus.bedrock.input.PlayerPredictionPayload;
+ import com.viaversion.viafabricplus.bedrock.input.PlayerMiningInputPayload;
+@@ -255,6 +256,7 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+                 (payload, context) -> BedrockServerParticles.accept(payload.message()));
+         PayloadTypeRegistry.serverboundPlay().register(RawInputPayload.TYPE, RawInputPayload.CODEC);
+         BedrockItemUse.register();
++        BedrockActorUse.register();
+         PayloadTypeRegistry.serverboundPlay().register(CommandBlockEditPayload.TYPE, CommandBlockEditPayload.CODEC);
+         PayloadTypeRegistry.serverboundPlay().register(CommandMinecartEditPayload.TYPE, CommandMinecartEditPayload.CODEC);
+         BedrockCommandBlockScreen.register();
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinItemUseControl.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinItemUseControl.java
+index 6f9e38a1b6d6a8ae45369ed04f0b24721015c63a..8bbb3bcc44d7f77350a128f60351edb058fec5e4 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinItemUseControl.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinItemUseControl.java
+@@ -9,10 +9,13 @@ import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+ import com.llamalad7.mixinextras.sugar.Local;
+ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
++import com.viaversion.viafabricplus.bedrock.input.BedrockActorUse;
+ import com.viaversion.viafabricplus.bedrock.input.BedrockItemUse;
+ import net.minecraft.client.Minecraft;
+ import net.minecraft.client.multiplayer.MultiPlayerGameMode;
++import net.minecraft.world.entity.Entity;
+ import net.minecraft.world.entity.player.Player;
++import net.minecraft.world.phys.EntityHitResult;
+ import net.minecraft.world.phys.HitResult;
+ import net.minecraft.world.phys.BlockHitResult;
+ import net.minecraft.client.player.LocalPlayer;
+@@ -78,6 +81,15 @@ public abstract class MixinItemUseControl {
+         return result;
+     }
+ 
++    @WrapOperation(method = "startUseItem", at = @At(value = "INVOKE",
++        target = "Lnet/minecraft/client/multiplayer/MultiPlayerGameMode;interact(Lnet/minecraft/world/entity/player/Player;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/phys/EntityHitResult;Lnet/minecraft/world/InteractionHand;)Lnet/minecraft/world/InteractionResult;"))
++    private InteractionResult continueUnansweredActorUse(final MultiPlayerGameMode gameMode, final Player player, final Entity entity,
++                                                         final EntityHitResult hit, final InteractionHand hand,
++                                                         final Operation<InteractionResult> original) {
++        BedrockActorUse.reportHoveredActor((Minecraft) (Object) this);
++        return BedrockActorUse.result(entity, hand, player.getItemInHand(hand), original.call(gameMode, player, entity, hit, hand));
++    }
++
+     @Inject(method = "startUseItem", at = @At("RETURN"))
+     private void retainNativeRepeatDelay(final CallbackInfo ci) {
+         BedrockItemUse.attempted();
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockActorUse.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockActorUse.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba27ace3616482817017418ffada59a45c01abea
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockActorUse.java
+@@ -0,0 +1,85 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.input;
++
++import com.viaversion.viafabricplus.ViaFabricPlus;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
++import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
++import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
++import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
++import net.minecraft.client.Minecraft;
++import net.minecraft.world.InteractionHand;
++import net.minecraft.world.InteractionResult;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.entity.Interaction;
++import net.minecraft.world.item.ItemStack;
++import net.minecraft.world.phys.EntityHitResult;
++import net.minecraft.world.phys.Vec3;
++import net.raphimc.viabedrock.api.model.HoveredActor;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++
++/**
++ * Native actor use. A native 1.26.60.5 client reports the actor under its crosshair, and the server answers with the
++ * player's interact text for that actor and the held item. A use on the actor then sends the actor use and, only when
++ * that text is empty and the hand holds an item, the item's ordinary air use: stone on a cow or husk sent both, while
++ * wheat (text {@code action.interact.feed}), a bucket on a cow and an empty hand sent only the actor use.
++ */
++public final class BedrockActorUse {
++    private static int reported = HoveredActor.NONE.javaEntityId();
++
++    private BedrockActorUse() {}
++
++    public static void register() {
++        PayloadTypeRegistry.serverboundPlay().register(HoveredActorPayload.TYPE, HoveredActorPayload.CODEC);
++        ClientTickEvents.END_CLIENT_TICK.register(BedrockActorUse::reportHoveredActor);
++        ClientPlayConnectionEvents.INIT.register((listener, client) -> reported = HoveredActor.NONE.javaEntityId());
++        ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> reported = HoveredActor.NONE.javaEntityId());
++    }
++
++    /** Sends the crosshair actor when it changes, as the native client does before a use. */
++    public static void reportHoveredActor(final Minecraft client) {
++        if (client.player == null || client.getConnection() == null || !BedrockInputPermissions.isBedrockConnection()
++                || !ClientPlayNetworking.canSend(HoveredActorPayload.TYPE)) {
++            return;
++        }
++        final HoveredActor hovered = client.hitResult instanceof EntityHitResult hit ? hovered(hit) : HoveredActor.NONE;
++        if (hovered.javaEntityId() != reported) {
++            reported = hovered.javaEntityId();
++            ClientPlayNetworking.send(new HoveredActorPayload(hovered));
++        }
++    }
++
++    private static HoveredActor hovered(final EntityHitResult hit) {
++        final Entity entity = hit.getEntity();
++        // The same entity-relative hit point that Java's interact packet carries.
++        final Vec3 relative = hit.getLocation().subtract(entity.getX(), entity.getY(), entity.getZ());
++        return new HoveredActor(entity.getId(), (float) relative.x, (float) relative.y, (float) relative.z);
++    }
++
++    /**
++     * ViaBedrock picks Bedrock actors through Java interaction entities, whose local interaction always succeeds, so Java
++     * would never reach the air use. Let it continue when the server offered no interaction for the held item.
++     */
++    public static InteractionResult result(final Entity entity, final InteractionHand hand, final ItemStack item,
++                                           final InteractionResult result) {
++        return entity instanceof Interaction && result instanceof InteractionResult.Success
++            && continuesToAirUse(hand, item.isEmpty(), interactText()) ? InteractionResult.PASS : result;
++    }
++
++    static boolean continuesToAirUse(final InteractionHand hand, final boolean emptyHand, final String interactText) {
++        return hand == InteractionHand.MAIN_HAND && !emptyHand && interactText != null && interactText.isEmpty();
++    }
++
++    private static String interactText() {
++        if (!BedrockInputPermissions.isBedrockConnection()) {
++            return null;
++        }
++        final UserConnection connection = ViaFabricPlus.api().userConnection();
++        final EntityTracker tracker = connection == null ? null : connection.get(EntityTracker.class);
++        return tracker == null || tracker.getClientPlayer() == null ? null : tracker.getClientPlayer().interactText();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/HoveredActorPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/HoveredActorPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..716ee705765dc128cfc248b481a20bf7b3060190
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/HoveredActorPayload.java
+@@ -0,0 +1,24 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.input;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.HoveredActor;
++
++public record HoveredActorPayload(HoveredActor actor) implements CustomPacketPayload {
++    public static final Type<HoveredActorPayload> TYPE = new Type<>(Identifier.parse(HoveredActor.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, HoveredActorPayload> CODEC = CustomPacketPayload.codec(
++        (payload, buffer) -> HoveredActor.TYPE.write(buffer, payload.actor),
++        buffer -> new HoveredActorPayload(HoveredActor.TYPE.read(buffer)));
++
++    @Override
++    public Type<HoveredActorPayload> type() {
++        return TYPE;
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockActorUseTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockActorUseTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d889f571a7bd8dcdd876707f886a2f15cf390ba4
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockActorUseTest.java
+@@ -0,0 +1,25 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.input;
++
++import net.minecraft.world.InteractionHand;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class BedrockActorUseTest {
++
++    @Test
++    void onlyAnActorUseWithoutInteractTextContinuesToTheAirUse() {
++        // Native 1.26.60.5 captures on a cow and a husk.
++        assertTrue(BedrockActorUse.continuesToAirUse(InteractionHand.MAIN_HAND, false, ""), "stone");
++        assertFalse(BedrockActorUse.continuesToAirUse(InteractionHand.MAIN_HAND, false, "action.interact.feed"), "wheat");
++        assertFalse(BedrockActorUse.continuesToAirUse(InteractionHand.MAIN_HAND, true, ""), "empty hand");
++        // Without the Bedrock connection state the Java result stands.
++        assertFalse(BedrockActorUse.continuesToAirUse(InteractionHand.MAIN_HAND, false, null));
++    }
++}

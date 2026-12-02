@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 17:21:42 +0100
+Subject: [PATCH] feat(interaction): report the hovered actor to the server
+
+A native client sends an InteractUpdate whenever the actor under its
+crosshair changes, and again with the same target when the held item
+changes. The server answers by setting the player's INTERACT_TEXT actor
+data for that actor and item. A native 1.26.60.5 capture against BDS
+showed InteractUpdate for cow 174 with its hit point
+(20.5, 102.19, 22.95), and INTERACT_TEXT set to action.interact.feed
+once the player held wheat.
+
+Java sends nothing when its crosshair target changes, so the hotbar
+InteractUpdate always named no target and the server never offered an
+interaction. A client that knows its crosshair target now reports it on
+the viabedrock:hovered_actor channel: the Java entity id and the hit
+point relative to the entity, as Java's interact packet carries it.
+ViaBedrock resolves picking hitboxes to their actor, sends
+InteractUpdate when the actor changes, and names the hovered actor in
+the hotbar InteractUpdate. ClientPlayerEntity#interactText exposes the
+server's answer so the client can decide whether a use is an
+interaction.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/HoveredActor.java b/src/main/java/net/raphimc/viabedrock/api/model/HoveredActor.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec60f81abdf70bb95b4e163f427454e1256968e6
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/HoveredActor.java
+@@ -0,0 +1,43 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++/**
++ * The Java entity under the client's crosshair and the hit point relative to that entity's position, as Java's interact
++ * packet carries it. A Java client sends no packet when its crosshair target changes, but a native client reports the
++ * hovered actor so the server can answer with the interact text.
++ */
++public record HoveredActor(int javaEntityId, float x, float y, float z) {
++
++    public static final HoveredActor NONE = new HoveredActor(-1, 0F, 0F, 0F);
++    public static final String CHANNEL = "viabedrock:hovered_actor";
++    public static final Type<HoveredActor> TYPE = new Type<>(HoveredActor.class) {
++        @Override
++        public HoveredActor read(final ByteBuf buffer) {
++            if (Types.VAR_INT.readPrimitive(buffer) != 1
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported hovered actor");
++            }
++            return new HoveredActor(Types.VAR_INT.readPrimitive(buffer), buffer.readFloat(), buffer.readFloat(), buffer.readFloat());
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final HoveredActor value) {
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_INT.writePrimitive(buffer, value.javaEntityId());
++            buffer.writeFloat(value.x());
++            buffer.writeFloat(value.y());
++            buffer.writeFloat(value.z());
++        }
++    };
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
+index 87ccba088eab5a0de4c09b42dcd8b1eeeb106133..d26ae91cb51e65ea6f3d770d7317419f898492d7 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
+@@ -29,9 +29,9 @@ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerID;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
+-import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InteractPacketPayload_Action;
+ import net.raphimc.viabedrock.protocol.model.BedrockItem;
+ import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.packet.ClientPlayerPackets;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+@@ -126,9 +126,7 @@ public class InventoryContainer extends Container {
+     private void onSelectedHotbarSlotChanged(final BedrockItem oldItem, final BedrockItem newItem, final PacketWrapper mobEquipment) {
+         if (oldItem.isDifferent(newItem)) {
+             final PacketWrapper interact = PacketWrapper.create(ServerboundBedrockPackets.INTERACT, this.user);
+-            interact.write(Types.UNSIGNED_BYTE, (short) InteractPacketPayload_Action.InteractUpdate.getValue()); // action
+-            interact.write(BedrockTypes.UNSIGNED_VAR_LONG, 0L); // target entity runtime id
+-            interact.write(BedrockTypes.OPTIONAL_POSITION_3F, null); // position
++            ClientPlayerPackets.writeInteractUpdate(interact, this.user.get(EntityTracker.class).getClientPlayer());
+             interact.sendToServer(BedrockProtocol.class);
+         }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+index 8bc2019439528f7a4cd22b66e109f0ad30fc0075..925df50c53592e3f59e6f13f0363741e9975377b 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+@@ -118,6 +118,8 @@ public class ClientPlayerEntity extends PlayerEntity {
+     private boolean cancelNextSwingPacket;
+     private boolean flightLegacyFriction;
+     private BlockBreakingInfo blockBreakingInfo;
++    private long hoveredActorRuntimeId;
++    private Position3f hoveredActorPosition;
+ 
+     public ClientPlayerEntity(final UserConnection user, final long runtimeId, final UUID javaUuid, final PlayerAbilities abilities) {
+         super(user, runtimeId, 1, javaUuid, abilities);
+@@ -639,6 +641,32 @@ public class ClientPlayerEntity extends PlayerEntity {
+         this.shieldBlockingHand = hand;
+     }
+ 
++    /**
++     * Records the actor under the crosshair and the point the view ray hits on it.
++     *
++     * @return whether the hovered actor changed, which is when the native client reports it
++     */
++    public boolean hoverActor(final long runtimeId, final Position3f position) {
++        final boolean changed = this.hoveredActorRuntimeId != runtimeId;
++        this.hoveredActorRuntimeId = runtimeId;
++        this.hoveredActorPosition = runtimeId == 0 ? null : position;
++        return changed;
++    }
++
++    public long hoveredActorRuntimeId() {
++        return this.hoveredActorRuntimeId;
++    }
++
++    public Position3f hoveredActorPosition() {
++        return this.hoveredActorPosition;
++    }
++
++    /** The interact button text the server derived from the hovered actor and the held item, or an empty string. */
++    public String interactText() {
++        final EntityData data = this.entityData.get(ActorDataIds.INTERACT_TEXT);
++        return data != null && data.value() instanceof String text ? text : "";
++    }
++
+     public boolean isBedrockSneaking() {
+         return this.bedrockSneaking;
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index c27f22fd98c86491f8e96e1f35a8ebe1d3fd0690..5ad61a8d3cf776aee5bb3bf1028dc5081a860f1d 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -31,6 +31,7 @@ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets
+ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
+ import com.viaversion.viaversion.util.Pair;
+ import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.api.model.HoveredActor;
+ import net.raphimc.viabedrock.api.model.BedrockBlockState;
+ import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.api.model.BorderBlockAnimation;
+@@ -229,6 +230,31 @@ public final class ClientPlayerPackets {
+         entityTracker.getClientPlayer().cancelNextSwingPacket();
+     }
+ 
++    /** Records the actor under the Java crosshair and reports a change to the server like the native client. */
++    public static void hoverActor(final UserConnection user, final HoveredActor hovered) {
++        final EntityTracker entityTracker = user.get(EntityTracker.class);
++        final ClientPlayerEntity clientPlayer = entityTracker.getClientPlayer();
++        final Entity entity = hovered.javaEntityId() < 0 ? null : entityTracker.getEntityByJid(hovered.javaEntityId());
++        final long runtimeId = entity == null || entity == clientPlayer ? 0L : entity.runtimeId();
++        final Position3f position = runtimeId == 0L ? null : entityTracker.interactionClickPosition(hovered.javaEntityId(),
++                new Vector3d(hovered.x(), hovered.y(), hovered.z()));
++        if (clientPlayer.hoverActor(runtimeId, position)) {
++            final PacketWrapper interact = PacketWrapper.create(ServerboundBedrockPackets.INTERACT, user);
++            writeInteractUpdate(interact, clientPlayer);
++            interact.sendToServer(BedrockProtocol.class);
++        }
++    }
++
++    /**
++     * Reports the hovered actor. The server answers with the player's interact text for that actor and the held item, so
++     * a native client sends this when the hovered actor changes and when the held item changes.
++     */
++    public static void writeInteractUpdate(final PacketWrapper wrapper, final ClientPlayerEntity clientPlayer) {
++        wrapper.write(Types.UNSIGNED_BYTE, (short) InteractPacketPayload_Action.InteractUpdate.getValue()); // action
++        wrapper.write(BedrockTypes.UNSIGNED_VAR_LONG, clientPlayer.hoveredActorRuntimeId()); // target entity runtime id
++        wrapper.write(BedrockTypes.OPTIONAL_POSITION_3F, clientPlayer.hoveredActorPosition()); // position
++    }
++
+     public static void register(final BedrockProtocol protocol) {
+         protocol.registerClientbound(ClientboundBedrockPackets.RESPAWN, ClientboundPackets26_3.RESPAWN, wrapper -> {
+             final Position3f position = wrapper.read(BedrockTypes.POSITION_3F); // position
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
+index f57c838d95a20150b1f852241d37111f012cbc1c..0ce4cca07f05a49b7d74ace4fc83dbdb7eecb112 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
+@@ -57,6 +57,7 @@ import net.raphimc.viabedrock.api.model.NativeActorAttack;
+ import net.raphimc.viabedrock.api.modinterface.ViaBedrockUtilityInterface;
+ import net.raphimc.viabedrock.api.model.PlayerInput;
+ import net.raphimc.viabedrock.api.model.PlayerBlockUse;
++import net.raphimc.viabedrock.api.model.HoveredActor;
+ import net.raphimc.viabedrock.api.model.BlockUsePrediction;
+ import net.raphimc.viabedrock.api.model.ItemUsePrediction;
+ import net.raphimc.viabedrock.protocol.storage.BlockUseStorage;
+@@ -367,6 +368,16 @@ public final class MultiStatePackets {
+             }
+             return;
+         }
++        if (channel.equals(HoveredActor.CHANNEL)) {
++            if (wrapper.user().getProtocolInfo().getClientState() == State.PLAY) {
++                final HoveredActor hovered = wrapper.read(HoveredActor.TYPE);
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    throw new IllegalArgumentException("Unexpected hovered actor fields");
++                }
++                ClientPlayerPackets.hoverActor(wrapper.user(), hovered);
++            }
++            return;
++        }
+         if (channel.equals(PlayerBlockUse.CHANNEL)) {
+             if (wrapper.user().getProtocolInfo().getClientState() == State.PLAY
+                     && wrapper.user().get(ChannelStorage.class).hasChannel(PlayerInputPermissions.CHANNEL)) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerInputStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerInputStorage.java
+index 4f2019a7b135287ef8d5cba3f9e212ea480070f8..bc0798cc340d33dcca54a68538efc29bb9f81054 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerInputStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerInputStorage.java
+@@ -13,6 +13,7 @@ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets
+ import net.raphimc.viabedrock.api.model.PlayerInput;
+ import net.raphimc.viabedrock.api.model.ItemUsePrediction;
+ import net.raphimc.viabedrock.api.model.PlayerBlockUse;
++import net.raphimc.viabedrock.api.model.HoveredActor;
+ import net.raphimc.viabedrock.api.model.BlockUsePrediction;
+ import net.raphimc.viabedrock.api.model.PlayerPrediction;
+ import net.raphimc.viabedrock.api.model.VehiclePrediction;
+@@ -130,7 +131,7 @@ public final class PlayerInputStorage extends StoredObject {
+         register.write(Types.STRING, "minecraft:register");
+         final String vehicleChannel = this.user().get(ChannelStorage.class).hasChannel(VehiclePredictionContext.CHANNEL)
+                 ? "\0" + VehiclePrediction.CHANNEL : "";
+-        register.write(Types.REMAINING_BYTES, (PlayerInput.CHANNEL + "\0" + PlayerPrediction.CHANNEL + "\0" + PlayerBlockUse.CHANNEL + "\0" + BlockUsePrediction.CHANNEL + "\0" + BlockUsePrediction.AIR_CHANNEL + "\0" + ItemUsePrediction.CHANNEL + vehicleChannel).getBytes(StandardCharsets.UTF_8));
++        register.write(Types.REMAINING_BYTES, (PlayerInput.CHANNEL + "\0" + PlayerPrediction.CHANNEL + "\0" + PlayerBlockUse.CHANNEL + "\0" + HoveredActor.CHANNEL + "\0" + BlockUsePrediction.CHANNEL + "\0" + BlockUsePrediction.AIR_CHANNEL + "\0" + ItemUsePrediction.CHANNEL + vehicleChannel).getBytes(StandardCharsets.UTF_8));
+         register.send(BedrockProtocol.class);
+         final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, this.user());
+         packet.write(Types.STRING, PlayerInputPermissions.CHANNEL);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPacketsTest.java
+index 02403cbb8e908a2d0013a7b1653e298319bfd5d3..e0c570345cf6c71fd75aec08ef73639b54e4bad2 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPacketsTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPacketsTest.java
+@@ -12,6 +12,11 @@ package net.raphimc.viabedrock.protocol.packet;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.BlockPosition;
+ import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_3;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.api.model.VehiclePrediction;
+ import net.raphimc.viabedrock.api.model.VehiclePredictionContext;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+@@ -22,6 +27,7 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerAuthIn
+ import net.raphimc.viabedrock.protocol.data.enums.java.generated.InteractionHand;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import org.junit.jupiter.api.Test;
+ 
+ import java.lang.reflect.Proxy;
+@@ -29,6 +35,7 @@ import java.util.UUID;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+ import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNull;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ 
+ class ClientPlayerPacketsTest {
+@@ -153,6 +160,30 @@ class ClientPlayerPacketsTest {
+         assertEquals(Position3f.ZERO, player.vehiclePositionDelta(boat));
+     }
+ 
++    @Test
++    void interactUpdatesNameTheHoveredActorAndItsHitPointLikeTheNativeClient() {
++        // Native 1.26.60.5 capture: InteractUpdate for cow 174 at its hit point, sent once per hovered actor.
++        final UserConnection user = (UserConnection) Proxy.newProxyInstance(UserConnection.class.getClassLoader(),
++                new Class<?>[]{UserConnection.class}, (proxy, method, args) -> null);
++        final ClientPlayerEntity player = new ClientPlayerEntity(user, 1, UUID.randomUUID(),
++                new PlayerAbilities(1, (byte) 0, (byte) 0));
++        final Position3f hit = new Position3f(20.5F, 102.19F, 22.95F);
++        assertTrue(player.hoverActor(174L, hit));
++        assertFalse(player.hoverActor(174L, hit));
++
++        final PacketWrapper hovered = new PacketWrapperImpl(ServerboundBedrockPackets.INTERACT, Unpooled.buffer(), user);
++        ClientPlayerPackets.writeInteractUpdate(hovered, player);
++        assertEquals(4, hovered.get(Types.UNSIGNED_BYTE, 0).intValue());
++        assertEquals(174L, hovered.get(BedrockTypes.UNSIGNED_VAR_LONG, 0));
++        assertEquals(hit, hovered.get(BedrockTypes.OPTIONAL_POSITION_3F, 0));
++
++        assertTrue(player.hoverActor(0L, hit));
++        final PacketWrapper cleared = new PacketWrapperImpl(ServerboundBedrockPackets.INTERACT, Unpooled.buffer(), user);
++        ClientPlayerPackets.writeInteractUpdate(cleared, player);
++        assertEquals(0L, cleared.get(BedrockTypes.UNSIGNED_VAR_LONG, 0));
++        assertNull(cleared.get(BedrockTypes.OPTIONAL_POSITION_3F, 0));
++    }
++
+     @Test
+     void boatsPaddleOnlyTheSideTheyTurnTowardLikeTheNativeClient() {
+         // Native boat captures: W sends no paddle flag, A sends PaddlingLeft and D sends PaddlingRight.
