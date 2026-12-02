@@ -102,6 +102,9 @@ A caller scope can count its rebindings through RevisionedScope. A reusable
 evaluation over such a scope keeps the bindings that identifiers such as
 query and variable resolved until the next rebinding, which cut Molang in
 that lobby from 19% to 16.5% of render-thread samples.
+Objects that implement KeyedMembers, such as hashed variable structs, give
+compiled member reads and writes a key that each name derives once per
+implementing class, which brought Molang to 14.6%.
 
 diff --git a/build.gradle b/build.gradle
 index b433749a1f91b0684cdf3e74022caa33f6be569a..e6e7361d029f94e4371224102817b638c285cdae 100644
@@ -263,10 +266,10 @@ index 0000000000000000000000000000000000000000..cafca05f88d60fdd5b562cbd9da6db32
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..09032f01c372663fe8fcbfbe6b9fb13c924a0fe3
+index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050b79eae47
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java
-@@ -0,0 +1,913 @@
+@@ -0,0 +1,953 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -706,7 +709,15 @@ index 0000000000000000000000000000000000000000..09032f01c372663fe8fcbfbe6b9fb13c
 +            case AccessExpression access -> {
 +                final Node object = compile(access.object());
 +                final String property = access.property();
-+                yield frame -> object.eval(frame) instanceof ObjectValue value ? value.get(property) : NumberValue.zero();
++                final MemberSlot slot = new MemberSlot(property);
++                yield frame -> {
++                    final Value value = object.eval(frame);
++                    if (value instanceof MoLangEngine.KeyedMembers keyed) {
++                        final ObjectProperty found = keyed.property(slot.key(keyed));
++                        return found == null ? Value.nil() : found.value();
++                    }
++                    return value instanceof ObjectValue binding ? binding.get(property) : NumberValue.zero();
++                };
 +            }
 +            case ArrayAccessExpression array -> {
 +                final Node values = compile(array.array());
@@ -872,14 +883,16 @@ index 0000000000000000000000000000000000000000..09032f01c372663fe8fcbfbe6b9fb13c
 +                }
 +                final Node object = compile(arguments.get(0));
 +                final Node property = compile(arguments.get(1));
++                final MemberSlot slot = arguments.get(1) instanceof StringExpression constant ? new MemberSlot(constant.value()) : null;
 +                return frame -> {
 +                    final Value source = object.eval(frame);
-+                    final String key = property.eval(frame).getAsString();
++                    final String key = slot != null ? slot.name : property.eval(frame).getAsString();
 +                    if (!(source instanceof ObjectValue binding)) {
 +                        frame.result.set(NumberValue.zero());
 +                        throw FlowSignal.UNDEFINED;
 +                    }
-+                    final var found = binding.getProperty(key);
++                    final var found = slot != null && binding instanceof MoLangEngine.KeyedMembers keyed
++                        ? keyed.property(slot.key(keyed)) : binding.getProperty(key);
 +                    if (found == null) {
 +                        frame.result.set(NumberValue.zero());
 +                        throw FlowSignal.UNDEFINED;
@@ -895,11 +908,16 @@ index 0000000000000000000000000000000000000000..09032f01c372663fe8fcbfbe6b9fb13c
 +                }
 +                final Node object = compile(target.object());
 +                final String property = target.property();
++                final MemberSlot slot = new MemberSlot(property);
 +                final Node value = compile(arguments.get(1));
 +                return frame -> {
-+                    final Value stored = value.eval(frame);
-+                    if (object.eval(frame) instanceof ObjectValue binding) {
-+                        binding.set(property, stored instanceof NumberValue && !Float.isFinite(stored.getAsNumber()) ? NumberValue.zero() : stored);
++                    final Value evaluated = value.eval(frame);
++                    final Value stored = evaluated instanceof NumberValue && !Float.isFinite(evaluated.getAsNumber()) ? NumberValue.zero() : evaluated;
++                    final Value binding = object.eval(frame);
++                    if (binding instanceof MoLangEngine.KeyedMembers keyed) {
++                        keyed.set(slot.key(keyed), stored);
++                    } else if (binding instanceof ObjectValue members) {
++                        members.set(property, stored);
 +                    }
 +                    return frame.result.value();
 +                };
@@ -1179,12 +1197,37 @@ index 0000000000000000000000000000000000000000..09032f01c372663fe8fcbfbe6b9fb13c
 +
 +    }
 +
++    /** A member name with its key, derived once for each implementing class of {@link MoLangEngine.KeyedMembers}. */
++    private static final class MemberSlot {
++
++        private final String name;
++        private MemberKey cached;
++
++        private MemberSlot(final String name) {
++            this.name = name;
++        }
++
++        private long key(final MoLangEngine.KeyedMembers members) {
++            final MemberKey known = this.cached;
++            if (known != null && known.type == members.getClass()) {
++                return known.key;
++            }
++            final long key = members.memberKey(this.name);
++            this.cached = new MemberKey(members.getClass(), key);
++            return key;
++        }
++
++    }
++
++    private record MemberKey(Class<?> type, long key) {
++    }
++
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
-index 8f4c4f89453ce16346661d3977b179c9784fcad4..38c24e72e1d0d8c875a154b2258ab916f189db13 100644
+index 8f4c4f89453ce16346661d3977b179c9784fcad4..65e6fe2ab595a3d244c9ae44e4cab783d645c607 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
-@@ -17,60 +17,341 @@
+@@ -17,60 +17,356 @@
   */
  package net.raphimc.viabedrock.api.util;
  
@@ -1303,6 +1346,21 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..38c24e72e1d0d8c875a154b2258ab916
 +     */
 +    public interface RevisionedScope extends Scope {
 +        long revision();
++    }
++
++    /**
++     * An object whose members resolve through a key derived from the member name, such as a struct of hashed
++     * variables. Compiled member reads and writes derive each name's key once for every implementing class.
++     */
++    public interface KeyedMembers extends ObjectValue {
++        /** The key for a member name. It must depend only on the name and the implementing class. */
++        long memberKey(String name);
++
++        /** The member under a key, or {@code null}. */
++        ObjectProperty property(long key);
++
++        /** Stores a member under a key with the same rules as {@link #set(String, Value)}. */
++        boolean set(long key, Value value);
 +    }
 +
 +    /** Caller-owned compiled source. Evaluation state always belongs to the supplied scope. */
@@ -2510,10 +2568,10 @@ index 0000000000000000000000000000000000000000..a1378a626168d17011ff745e906b46d6
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/util/MoLangCompiledEvaluationTest.java b/src/test/java/net/raphimc/viabedrock/api/util/MoLangCompiledEvaluationTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a8469141d77b7bbbf3e57b05ddd9e1f9f3549055
+index 0000000000000000000000000000000000000000..72a36d2a154cb4c833e6f0aa98e26db5f7a829a7
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/util/MoLangCompiledEvaluationTest.java
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,254 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2533,7 +2591,9 @@ index 0000000000000000000000000000000000000000..a8469141d77b7bbbf3e57b05ddd9e1f9
 +import org.redlance.mocha.runtime.value.Value;
 +
 +import java.util.ArrayList;
++import java.util.HashMap;
 +import java.util.List;
++import java.util.Locale;
 +import java.util.Map;
 +import java.util.TreeMap;
 +
@@ -2636,6 +2696,17 @@ index 0000000000000000000000000000000000000000..a8469141d77b7bbbf3e57b05ddd9e1f9
 +        assertEquals(10, evaluation.eval(expression).getAsNumber());
 +    }
 +
++    @Test
++    void compiledMemberAccessUsesTheKeysOfKeyedMembers() throws Exception {
++        final Scope scope = Scope.create();
++        final CaseFolded members = new CaseFolded();
++        members.set("speed", NumberValue.of(3));
++        scope.set("v", members);
++        final var evaluation = MoLangEngine.createReusableEvaluation(scope);
++        assertEquals(6, evaluation.eval(MoLangEngine.parse("v.Speed = v.SPEED * 2; return v.speed;")).getAsNumber());
++        assertEquals(6, members.get("speed").getAsNumber());
++    }
++
 +    private static Map<String, String> variables(final Scope scope) {
 +        final Map<String, String> result = new TreeMap<>();
 +        if (scope.get("variable") instanceof MutableObjectBinding variables) {
@@ -2719,6 +2790,39 @@ index 0000000000000000000000000000000000000000..a8469141d77b7bbbf3e57b05ddd9e1f9
 +        public long revision() {
 +            return this.revision;
 +        }
++    }
++
++    /** Members keyed by their lowercase name, so only key-based access finds differently cased names. */
++    private static final class CaseFolded extends MutableObjectBinding implements MoLangEngine.KeyedMembers {
++
++        private final Map<Long, ObjectProperty> properties = new HashMap<>();
++
++        @Override
++        public ObjectProperty getProperty(final String name) {
++            return this.properties.get((long) name.hashCode());
++        }
++
++        @Override
++        public boolean set(final String name, final Value value) {
++            return this.set((long) name.hashCode(), value);
++        }
++
++        @Override
++        public long memberKey(final String name) {
++            return name.toLowerCase(Locale.ROOT).hashCode();
++        }
++
++        @Override
++        public ObjectProperty property(final long key) {
++            return this.properties.get(key);
++        }
++
++        @Override
++        public boolean set(final long key, final Value value) {
++            this.properties.put(key, ObjectProperty.property(value, false));
++            return true;
++        }
++
 +    }
 +
 +}
