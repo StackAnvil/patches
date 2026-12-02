@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:09:08 +0100
+Subject: [PATCH] fix(items): map block items whose block is missing from the
+ palette
+
+Item registries and the creative list can contain experimental block
+items whose blocks the host has not enabled, so the session block
+palette has no state for them. ItemRewriter then found no Java item
+and fell back to the unmapped item path, which also logged "Missing
+block for block item" at join.
+
+When an item has no resolvable block state, use the Java item that all
+of its known block variants map to. Items whose variants map to
+different Java items, such as slabs, stay unmapped instead of guessing
+one. The Bedrock runtime ID stays unset, so the session palette and the
+creative network ID are unchanged.
+
+Peaks2000's ViaBedrock fork identified the symptom and the shared
+mapping approach (79bbaad2b). This is an independent implementation
+that also covers items whose runtime ID is not in the palette and the
+meta-upgraded block item path.
+
+Co-authored-by: Peaks2000 <117590961+Peaks2000@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+index 5ef4ffb5915a0ae22fd8394d7d8edcd3173095d6..273b62edf570dafc2141e2d649558444e104e694 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+@@ -191,6 +191,26 @@ public class ItemRewriter extends StoredObject {
+         this.newItemArrayType = new ArrayType<>(this.newItemType, BedrockTypes.UNSIGNED_VAR_INT);
+     }
+ 
++    /**
++     * Picks the Java item for a block item. Experimental items can be in the item registry
++     * and creative list while the session's block palette lacks their block, so the item
++     * has no block state. Without one, use the Java item that every known variant maps to.
++     */
++    static BedrockMappingData.JavaItemMapping blockItemMapping(final Map<BlockState, BedrockMappingData.JavaItemMapping> mappings,
++                                                              final BlockState blockState) {
++        if (blockState != null) {
++            return mappings.get(blockState);
++        }
++        BedrockMappingData.JavaItemMapping shared = null;
++        for (final BedrockMappingData.JavaItemMapping mapping : mappings.values()) {
++            if (shared != null && !shared.equals(mapping)) {
++                return null;
++            }
++            shared = mapping;
++        }
++        return shared;
++    }
++
+     public Item javaItem(final BedrockItem bedrockItem) {
+         this.javaItemDepth++;
+         try {
+@@ -223,7 +243,7 @@ public class ItemRewriter extends StoredObject {
+                 displayState = validBlockStates != null && !validBlockStates.isEmpty()
+                         ? this.user().get(BlockStateRewriter.class).blockState(validBlockStates.firstInt()) : null;
+             }
+-            javaItemMapping = displayState != null ? blockItemMappings.get(displayState) : null;
++            javaItemMapping = blockItemMapping(blockItemMappings, displayState);
+         } else {
+             final int meta = bedrockItem.data() & 0xFFFF;
+             final String newIdentifier = BedrockProtocol.MAPPINGS.getBedrockItemUpgrader().upgradeMetaItem(identifier, meta);
+@@ -231,8 +251,8 @@ public class ItemRewriter extends StoredObject {
+                 final Map<BlockState, BedrockMappingData.JavaItemMapping> newBlockItemMappings = BedrockProtocol.MAPPINGS.getBedrockToJavaBlockItems().get(newIdentifier);
+                 if (newBlockItemMappings != null) {
+                     final IntSortedSet validBlockStates = this.blockItemValidBlockStates.get(bedrockItem.identifier());
+-                    javaItemMapping = validBlockStates != null && !validBlockStates.isEmpty()
+-                            ? newBlockItemMappings.get(this.user().get(BlockStateRewriter.class).blockState(validBlockStates.firstInt())) : null;
++                    javaItemMapping = blockItemMapping(newBlockItemMappings, validBlockStates != null && !validBlockStates.isEmpty()
++                            ? this.user().get(BlockStateRewriter.class).blockState(validBlockStates.firstInt()) : null);
+                 } else {
+                     javaItemMapping = null;
+                 }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/BlockItemMappingTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/BlockItemMappingTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ee72d2cffd216069dd8e861cd657d32c97fe31b
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/BlockItemMappingTest.java
+@@ -0,0 +1,54 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.rewriter;
++
++import net.raphimc.viabedrock.api.model.BlockState;
++import net.raphimc.viabedrock.protocol.data.BedrockMappingData.JavaItemMapping;
++import org.junit.jupiter.api.Test;
++
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++class BlockItemMappingTest {
++
++    private static final JavaItemMapping COPPER_TORCH = new JavaItemMapping(10, "minecraft:copper_torch", null, null);
++    private static final JavaItemMapping OAK_SLAB = new JavaItemMapping(20, "minecraft:oak_slab", null, null);
++    private static final JavaItemMapping SPRUCE_SLAB = new JavaItemMapping(21, "minecraft:spruce_slab", null, null);
++
++    @Test
++    void blockItemMissingFromThePaletteUsesTheJavaItemAllVariantsShare() {
++        final Map<BlockState, JavaItemMapping> torch = Map.of(
++                BlockState.fromString("minecraft:copper_torch[torch_facing_direction=top]"), COPPER_TORCH,
++                BlockState.fromString("minecraft:copper_torch[torch_facing_direction=north]"), COPPER_TORCH);
++
++        assertEquals(COPPER_TORCH, ItemRewriter.blockItemMapping(torch, null));
++    }
++
++    @Test
++    void blockItemMissingFromThePaletteStaysUnmappedWhenVariantsDisagree() {
++        final Map<BlockState, JavaItemMapping> slab = Map.of(
++                BlockState.fromString("minecraft:wooden_slab[wood_type=oak]"), OAK_SLAB,
++                BlockState.fromString("minecraft:wooden_slab[wood_type=spruce]"), SPRUCE_SLAB);
++
++        assertNull(ItemRewriter.blockItemMapping(slab, null));
++        assertEquals(SPRUCE_SLAB, ItemRewriter.blockItemMapping(slab, BlockState.fromString("minecraft:wooden_slab[wood_type=spruce]")));
++    }
++
++}
