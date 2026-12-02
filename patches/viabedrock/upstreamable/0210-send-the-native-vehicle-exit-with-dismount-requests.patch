@@ -29,7 +29,7 @@ third argument into the packet with action 3. Head-height obstacle
 trials on BDS 1.26.66.1 established the order and floor rule.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index b26e17b122d151f492ac421613e15d5a303e6c7f..4637048b53b5ced44555283d242f8046c63cad45 100644
+index b26e17b122d151f492ac421613e15d5a303e6c7f..caaeeffcee4110d126f159cf87eca0ca65dff8d7 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 @@ -25,6 +25,7 @@ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
@@ -62,15 +62,18 @@ index b26e17b122d151f492ac421613e15d5a303e6c7f..4637048b53b5ced44555283d242f8046
  
      private final AtomicInteger teleportId = new AtomicInteger(1);
      private final GameSessionStorage gameSession;
-@@ -101,6 +107,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -101,8 +107,10 @@ public class ClientPlayerEntity extends PlayerEntity {
  
      // Riding
      private boolean requestedDismount = false;
 +    private Position3f requestedDismountExit;
      private long predictedVehicleRuntimeId = -1;
      private Position3f previousVehiclePosition;
++    private Position3f lastVehicleDelta = Position3f.ZERO;
      private boolean paddlingLeft;
-@@ -160,8 +167,9 @@ public class ClientPlayerEntity extends PlayerEntity {
+     private boolean paddlingRight;
+ 
+@@ -160,8 +168,9 @@ public class ClientPlayerEntity extends PlayerEntity {
  
          if (this.mountRuntimeId != -1 && this.sneaking && !this.requestedDismount
                  && this.user.get(PlayerInputStorage.class).permissions().allows(PlayerInputPermissions.Control.DISMOUNT)) {
@@ -82,7 +85,7 @@ index b26e17b122d151f492ac421613e15d5a303e6c7f..4637048b53b5ced44555283d242f8046
          }
      }
  
-@@ -543,10 +551,73 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -543,10 +552,74 @@ public class ClientPlayerEntity extends PlayerEntity {
              return;
          }
  
@@ -133,7 +136,8 @@ index b26e17b122d151f492ac421613e15d5a303e6c7f..4637048b53b5ced44555283d242f8046
 +        final int index = riders.indexOf(this.uniqueId());
 +        final Position3f seat = VehicleDismount.seat(Key.namespaced(vehicle.type()), vehicle.position(), vehicle.rotation().y(),
 +                index < 0 ? riders.size() : index, index < 0 ? riders.size() + 1 : riders.size());
-+        return VehicleDismount.exit(seat, dimensions.width().orElse(PLAYER_WIDTH), dimensions.height().orElse(PLAYER_HEIGHT), (x, y, z) -> {
++        final Position3f motion = this.predictedVehicleRuntimeId == vehicle.runtimeId() ? this.lastVehicleDelta : Position3f.ZERO;
++        return VehicleDismount.exit(seat, motion, dimensions.width().orElse(PLAYER_WIDTH), dimensions.height().orElse(PLAYER_HEIGHT), (x, y, z) -> {
 +            final int bedrockState = chunkTracker.getBlockState(new BlockPosition(x, y, z));
 +            final NativeBlockGeometry geometry = blockStateRewriter.blockGeometry(bedrockState);
 +            if (geometry == null) {
@@ -158,12 +162,27 @@ index b26e17b122d151f492ac421613e15d5a303e6c7f..4637048b53b5ced44555283d242f8046
      }
  
      public void scheduleDismountPositionCorrection() {
+@@ -591,12 +664,14 @@ public class ClientPlayerEntity extends PlayerEntity {
+                 : Position3f.ZERO;
+         this.predictedVehicleRuntimeId = vehicle.runtimeId();
+         this.previousVehiclePosition = vehicle.position();
++        this.lastVehicleDelta = delta;
+         return delta;
+     }
+ 
+     public void resetPredictedVehicle() {
+         this.predictedVehicleRuntimeId = -1;
+         this.previousVehiclePosition = null;
++        this.lastVehicleDelta = Position3f.ZERO;
+         this.paddlingLeft = false;
+         this.paddlingRight = false;
+     }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..24cfdaa2e046d1898fbb83d16a3b06a1720f0add
+index 0000000000000000000000000000000000000000..80f6865061229ac832767743d50092914beaaab9
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,185 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -184,9 +203,10 @@ index 0000000000000000000000000000000000000000..24cfdaa2e046d1898fbb83d16a3b06a1
 + * Chooses where the local player stands after asking to leave a vehicle. The native client picks this spot itself and
 + * sends it with the stop-riding interact, so the server keeps the player there instead of correcting it.
 + * <p>
-+ * Native 1.26.60.5 captures of stationary boats and minecarts try the vehicle position offset by one block north, south,
-+ * north-east, south-east, north-west, south-west, east and west, then the vehicle position itself, whatever the vehicle or
-+ * rider yaw. The offsets keep the vehicle's exact x and z. A spot needs a floor in the vehicle's block layer: the collision
++ * The order follows the vehicle's horizontal motion. Native 1.26.60.5 boats pushed east, west, south and north on ice
++ * first tried the block clockwise of the motion (south, north, west and east), then counter-clockwise, the two rear
++ * diagonals, the two front diagonals, behind, ahead, and finally the seat itself. A stationary boat or minecart uses
++ * the west order (north, south, north-east, south-east, north-west, south-west, east, west), whatever its yaw. The offsets keep the vehicle's exact x and z. A spot needs a floor in the vehicle's block layer: the collision
 + * top of that block, or the block below when it is empty. A full block or a missing floor rejects the spot. The player's
 + * collision box must also fit there.
 + * <p>
@@ -195,7 +215,6 @@ index 0000000000000000000000000000000000000000..24cfdaa2e046d1898fbb83d16a3b06a1
 + */
 +public final class VehicleDismount {
 +
-+    private static final int[][] OFFSETS = {{0, -1}, {0, 1}, {1, -1}, {1, 1}, {-1, -1}, {-1, 1}, {1, 0}, {-1, 0}, {0, 0}};
 +    private static final float CONTACT_TOLERANCE = 1.0E-5F;
 +
 +    /**
@@ -243,14 +262,16 @@ index 0000000000000000000000000000000000000000..24cfdaa2e046d1898fbb83d16a3b06a1
 +
 +    /**
 +     * @param vehicle the vehicle position
++     * @param motion  the vehicle's horizontal motion for the last tick
 +     * @param width   the player's collision width
 +     * @param height  the player's collision height
 +     * @param shapes  block-local collision boxes
 +     * @return the player's feet position, or {@code null} when no spot fits
 +     */
-+    public static Position3f exit(final Position3f vehicle, final float width, final float height, final ActorStepSounds.ShapeLookup shapes) {
++    public static Position3f exit(final Position3f vehicle, final Position3f motion, final float width, final float height,
++                                  final ActorStepSounds.ShapeLookup shapes) {
 +        final int layer = floor(vehicle.y());
-+        for (final int[] offset : OFFSETS) {
++        for (final int[] offset : offsets(motion)) {
 +            final float x = vehicle.x() + offset[0];
 +            final float z = vehicle.z() + offset[1];
 +            final float floorHeight = floorHeight(shapes, floor(x), layer, floor(z));
@@ -263,6 +284,30 @@ index 0000000000000000000000000000000000000000..24cfdaa2e046d1898fbb83d16a3b06a1
 +            }
 +        }
 +        return null;
++    }
++
++    /** The exit offsets for the nearest horizontal direction of the motion; no motion counts as west. */
++    static int[][] offsets(final Position3f motion) {
++        int dx = -1;
++        int dz = 0;
++        float best = Float.MIN_VALUE;
++        // North, south, west, east; a tie keeps the earlier direction.
++        final int[][] directions = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
++        for (final int[] direction : directions) {
++            final float dot = direction[0] * motion.x() + direction[1] * motion.z();
++            if (dot > best) {
++                best = dot;
++                dx = direction[0];
++                dz = direction[1];
++            }
++        }
++        final int cwX = -dz;
++        final int cwZ = dx;
++        final int[][] offsets = {
++            {cwX, cwZ}, {-cwX, -cwZ}, {cwX - dx, cwZ - dz}, {-cwX - dx, -cwZ - dz},
++            {cwX + dx, cwZ + dz}, {-cwX + dx, -cwZ + dz}, {-dx, -dz}, {dx, dz}, {0, 0}
++        };
++        return offsets;
 +    }
 +
 +    private static float floorHeight(final ActorStepSounds.ShapeLookup shapes, final int x, final int y, final int z) {
@@ -364,10 +409,10 @@ index f4be3d7db3117ed0821e8b24bf58570155b63667..5994671e9fb2541b6c071de8fb88584a
              return;
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/VehicleDismountTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/VehicleDismountTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3320fdf82ae0fb1ea65e697d0c9f641e1d5bc05e
+index 0000000000000000000000000000000000000000..a4a56d98edc78eac78c0ad3050536d0f74bd0f16
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/VehicleDismountTest.java
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,107 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -424,7 +469,7 @@ index 0000000000000000000000000000000000000000..3320fdf82ae0fb1ea65e697d0c9f641e
 +
 +    @Test
 +    void keepsTheVehiclesExactHorizontalPosition() {
-+        final Position3f exit = VehicleDismount.exit(new Position3f(50.7F, 101.375F, 53.7F), 0.6F, 1.8F, lookup(floor()));
++        final Position3f exit = VehicleDismount.exit(new Position3f(50.7F, 101.375F, 53.7F), Position3f.ZERO, 0.6F, 1.8F, lookup(floor()));
 +        assertEquals(new Position3f(50.7F, 101F, 52.7F), exit);
 +    }
 +
@@ -433,11 +478,23 @@ index 0000000000000000000000000000000000000000..3320fdf82ae0fb1ea65e697d0c9f641e
 +        // Native horse capture: a horse at x 50.5 with yaw -90 left its rider's exit at x 50.3.
 +        final Position3f horse = new Position3f(50.5F, 101F, 53.5F);
 +        final Position3f seat = VehicleDismount.seat("minecraft:horse", horse, -90F, 0, 1);
-+        assertEquals(new Position3f(50.3F, 101F, 52.5F), VehicleDismount.exit(seat, 0.6F, 1.8F, lookup(floor())));
++        assertEquals(new Position3f(50.3F, 101F, 52.5F), VehicleDismount.exit(seat, Position3f.ZERO, 0.6F, 1.8F, lookup(floor())));
 +        // A lone camel rider sits in front; a second rider takes the rear seat.
 +        final Position3f camel = new Position3f(0F, 64F, 0F);
 +        assertEquals(new Position3f(0F, 64F, 0.5F), VehicleDismount.seat("minecraft:camel", camel, 0F, 0, 1));
 +        assertEquals(new Position3f(0F, 64F, -0.5F), VehicleDismount.seat("minecraft:camel", camel, 0F, 1, 2));
++    }
++
++    @Test
++    void movingVehiclesTryTheSideClockwiseOfTheirMotionFirst() {
++        // Native boats pushed on ice: east exits south, west exits north, south exits west, north exits east.
++        final Map<BlockPosition, float[]> world = floor();
++        assertEquals(feet(50.5F, 54.5F), VehicleDismount.exit(BOAT, new Position3f(0.8F, 0F, 0F), 0.6F, 1.8F, lookup(world)));
++        assertEquals(feet(50.5F, 52.5F), VehicleDismount.exit(BOAT, new Position3f(-0.8F, 0F, 0F), 0.6F, 1.8F, lookup(world)));
++        assertEquals(feet(49.5F, 53.5F), VehicleDismount.exit(BOAT, new Position3f(0F, 0F, 0.8F), 0.6F, 1.8F, lookup(world)));
++        assertEquals(feet(51.5F, 53.5F), VehicleDismount.exit(BOAT, new Position3f(0F, 0F, -0.8F), 0.6F, 1.8F, lookup(world)));
++        // A diagonal push takes its larger axis.
++        assertEquals(feet(50.5F, 54.5F), VehicleDismount.exit(BOAT, new Position3f(0.65F, 0F, 0.33F), 0.6F, 1.8F, lookup(world)));
 +    }
 +
 +    private static Map<BlockPosition, float[]> floor() {
@@ -451,7 +508,7 @@ index 0000000000000000000000000000000000000000..3320fdf82ae0fb1ea65e697d0c9f641e
 +    }
 +
 +    private static Position3f exit(final Map<BlockPosition, float[]> world) {
-+        return VehicleDismount.exit(BOAT, 0.6F, 1.8F, lookup(world));
++        return VehicleDismount.exit(BOAT, Position3f.ZERO, 0.6F, 1.8F, lookup(world));
 +    }
 +
 +    private static ActorStepSounds.ShapeLookup lookup(final Map<BlockPosition, float[]> world) {
