@@ -256,7 +256,9 @@ class FoundryCliTest {
                 }
                 case "list-with-helper" -> {
                     // The helper inherits Foundry's output and outlives it, like a spawned updater.
-                    final Process helper = new ProcessBuilder(JAVA.toString(), "-cp", System.getProperty("java.class.path"),
+                    // Only the test classes are on this process's class path, so avoid FoundryCliTest's static state.
+                    final String java = ProcessHandle.current().info().command().orElseThrow();
+                    final Process helper = new ProcessBuilder(java, "-cp", System.getProperty("java.class.path"),
                             FakeFoundry.class.getName(), "helper")
                             .redirectInput(ProcessBuilder.Redirect.INHERIT)
                             .redirectOutput(ProcessBuilder.Redirect.INHERIT)
