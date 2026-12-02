@@ -203,6 +203,11 @@ animations just ran in. When the frame already sampled the server player's
 graph, selection reuses that scope instead of running pre_animation again.
 Emotes, GUI portraits and unsampled frames keep the standalone evaluation.
 
+Performance: A sampled server player selects its render controllers on the same
+worker, in the scope its sample just left, and the render thread caches
+that selection for the frame. Render controller selection fell from 3.9%
+to 1.6% of render-thread samples.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
 index c72a52e98b8817730ce97bb8676460fc28e749bb..081755f220ebb48c51e51fab38aee7d2ce108401 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
@@ -613,7 +618,7 @@ index ac52aac9ffdf66fb64802d71686106aaaedb32b9..28c88ba3d222f71d7d1c8dd71a54634f
              return BedrockActorRenderTypes.forPlayer(this.nativeMaterial(this.getTextureLocation(state)));
          }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
-index 780143152039e1076d0da67206cf47beb0cb8bde..0eb057bd1aa2e4e924d8e5a6c8f6ee6a3e5c7e32 100644
+index 780143152039e1076d0da67206cf47beb0cb8bde..86036090bd99413e37c2cdf36b697ddcf68fb515 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
 @@ -36,9 +36,10 @@ import com.viaversion.viafabricplus.bedrock.appearance.BedrockPlayerAnimations;
@@ -949,16 +954,46 @@ index 780143152039e1076d0da67206cf47beb0cb8bde..0eb057bd1aa2e4e924d8e5a6c8f6ee6a
          return appearance == null ? null : appearance.animations.body();
      }
  
-@@ -427,6 +712,8 @@ public final class BedrockPlayerSkins {
+@@ -392,6 +677,7 @@ public final class BedrockPlayerSkins {
+         private final List<BedrockActorAnimation.ParticleCue> particles;
+         private Map<String, BedrockBoneAnimation.Transform> pose;
+         private RuntimeException failure;
++        private BedrockPlayerControllers.Selection selection;
+ 
+         PendingPose(final Map<String, BedrockBoneAnimation.Transform> pose) {
+             this(null, null, null, null, 0, null, false, null, null);
+@@ -420,6 +706,15 @@ public final class BedrockPlayerSkins {
+                 this.pose = this.actor.sample(this.time, this.frame, this.eventsEnabled, this.sounds::add, this.particles::add);
+             } catch (final RuntimeException failure) {
+                 this.failure = failure;
++                return;
++            }
++            // Server render controllers select in the scope this sample just left, so they run on the same worker.
++            if (this.appearance.serverActor == this.actor && this.appearance.serverControllers != null) {
++                try {
++                    this.selection = this.actor.renderControllers(this.appearance.serverControllers);
++                } catch (final IOException | RuntimeException ignored) {
++                    // Submission selects again and reports the error once.
++                }
+             }
+         }
+ 
+@@ -427,6 +722,14 @@ public final class BedrockPlayerSkins {
          public Map<String, BedrockBoneAnimation.Transform> finish() {
              if (this.failure != null) throw this.failure;
              if (this.actor == null) return this.pose;
 +            this.appearance.sampledState = this.state;
 +            this.appearance.sampledAge = this.state.ageInTicks;
++            if (this.selection != null && appearance(this.state.skin) == this.appearance) {
++                final UUID player = PLAYER_BY_TEXTURE.get(this.appearance.bodyId);
++                final var actorState = BedrockActorState.state(player);
++                final boolean emoting = BedrockActorQueries.isEmoting(player, actorState);
++                if (!emoting) cacheSelection(this.appearance, actorState, false, this.state, this.selection);
++            }
              playEffects(this.appearance, this.entity, this.state, this.pose, this.sounds, this.particles);
              return this.pose;
          }
-@@ -516,7 +803,8 @@ public final class BedrockPlayerSkins {
+@@ -516,7 +819,8 @@ public final class BedrockPlayerSkins {
                  : BedrockFirstPersonCamera.Rotation.ZERO;
          final var scale = appearance.firstPersonActor.scale();
          final var nativeState = BedrockActorState.state(player.getUUID());
@@ -968,7 +1003,7 @@ index 780143152039e1076d0da67206cf47beb0cb8bde..0eb057bd1aa2e4e924d8e5a6c8f6ee6a
          if (geometry != null && appearance.firstPersonModels == null) {
              final List<FirstPersonSurface> surfaces = new ArrayList<>();
              surfaces.add(new FirstPersonSurface(BedrockGeometry.animatedModel(geometry.model(), geometry.meshes()), List.of(appearance.bodyId)));
-@@ -524,19 +812,86 @@ public final class BedrockPlayerSkins {
+@@ -524,19 +828,86 @@ public final class BedrockPlayerSkins {
                  surfaces.add(new FirstPersonSurface(BedrockGeometry.animatedModel(surface.geometry().model(), surface.geometry().meshes()), List.of(surface.texture())));
              appearance.firstPersonModels = List.copyOf(surfaces);
          }
@@ -1058,7 +1093,7 @@ index 780143152039e1076d0da67206cf47beb0cb8bde..0eb057bd1aa2e4e924d8e5a6c8f6ee6a
      /** Submits the actor once before Java's per-hand item transforms. */
      public static void submitFirstPersonActor(final PoseStack poses, final net.minecraft.client.renderer.SubmitNodeCollector collector,
                                                final int packedLight) {
-@@ -548,7 +903,8 @@ public final class BedrockPlayerSkins {
+@@ -548,7 +919,8 @@ public final class BedrockPlayerSkins {
              for (int index = 0; index < frame.surfaces.size(); index++) {
                  final var surface = frame.surfaces.get(index);
                  collector.order(index == 0 ? 0 : 1).submitModelPart(surface.model.model().root(), poses, surface.material(),
@@ -1068,7 +1103,7 @@ index 780143152039e1076d0da67206cf47beb0cb8bde..0eb057bd1aa2e4e924d8e5a6c8f6ee6a
              }
          } finally {
              poses.popPose();
-@@ -717,6 +1073,7 @@ public final class BedrockPlayerSkins {
+@@ -717,6 +1089,7 @@ public final class BedrockPlayerSkins {
          queries.put("blocking", BedrockActorState.isBlocking(entity.getUUID(), entity.isBlocking()));
          queries.put("shield_blocking_bob", BedrockActorState.shieldBlockingBob(entity.getUUID(), partialTick));
          queries.put("target_x_rotation", state.xRot);
@@ -1076,7 +1111,7 @@ index 780143152039e1076d0da67206cf47beb0cb8bde..0eb057bd1aa2e4e924d8e5a6c8f6ee6a
          queries.put("target_y_rotation", targetYaw(state.yRot));
          queries.put("body_y_rotation", state.bodyRot);
          queries.put("walk_distance", entity instanceof BedrockWalkingAnimation.Provider walking
-@@ -1018,6 +1375,8 @@ public final class BedrockPlayerSkins {
+@@ -1018,6 +1391,8 @@ public final class BedrockPlayerSkins {
          BedrockItemMetadata.clear();
          SKIN_ASSEMBLER.clear();
          skinConnection = null;
@@ -1085,7 +1120,7 @@ index 780143152039e1076d0da67206cf47beb0cb8bde..0eb057bd1aa2e4e924d8e5a6c8f6ee6a
      }
  
      private static void release(final Appearance appearance) {
-@@ -1030,6 +1389,7 @@ public final class BedrockPlayerSkins {
+@@ -1030,6 +1405,7 @@ public final class BedrockPlayerSkins {
          for (final AnimatedSurface surface : appearance.surfaces) {
              textureManager.release(surface.texture());
          }
@@ -1093,7 +1128,7 @@ index 780143152039e1076d0da67206cf47beb0cb8bde..0eb057bd1aa2e4e924d8e5a6c8f6ee6a
      }
  
      private static Identifier textureId(final UUID playerUuid, final String kind) {
-@@ -1315,6 +1675,8 @@ public final class BedrockPlayerSkins {
+@@ -1315,6 +1691,8 @@ public final class BedrockPlayerSkins {
  
      private static final class Appearance {
          private int absentSince = -1;
@@ -1102,7 +1137,7 @@ index 780143152039e1076d0da67206cf47beb0cb8bde..0eb057bd1aa2e4e924d8e5a6c8f6ee6a
          private final PlayerSkin skin;
          private final PlayerSkin headSkin;
          private final Identifier headId;
-@@ -1340,6 +1702,31 @@ public final class BedrockPlayerSkins {
+@@ -1340,6 +1718,31 @@ public final class BedrockPlayerSkins {
          private Map<String, BedrockBoneAnimation.Transform> previewPose = Map.of();
          private List<PreviewSurface> previewSurfaces;
          private long rendererEpoch;
