@@ -222,6 +222,13 @@ frame. Empty slots stay null without a parse attempt, so an unfilled wheel
 no longer throws an IllegalArgumentException for each read.
 Avatar frame queries layer their fresh map over the native state without
 copying it.
+Avatars extracted in one world pass prepare their frame on the render
+thread, sample their own playback together on up to four worker threads,
+and then apply effects and shared state on the render thread in
+extraction order. A repeated avatar keeps the serial path, and avatars
+outside a world pass finish at once. On alexminipc, avatar posing fell
+from 8.7% to 4.6% of render-thread samples idle, and from 7.0% to 2.6%
+with frantic cursor movement in the inventory.
 
 The avatar renderer extracts a frame's actor queries once and passes them to
 the pose. The queries layer the frame's values over the snapshot's shared
@@ -6559,10 +6566,10 @@ index 0000000000000000000000000000000000000000..40873b8b64264ae49b18725278b60887
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinAvatarAnimationRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinAvatarAnimationRenderer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..277c237170cc85c498ea4ed1705b5525e456acc5
+index 0000000000000000000000000000000000000000..e6ce1d359dbd99fc5deb5f3a3d15615aefb75e78
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinAvatarAnimationRenderer.java
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,43 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -6570,6 +6577,7 @@ index 0000000000000000000000000000000000000000..277c237170cc85c498ea4ed1705b5525
 + */
 +package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
 +
++import com.viaversion.viafabricplus.bedrock.render.BedrockAvatarFrames;
 +import com.viaversion.viafabricplus.bedrock.render.BedrockPlayerAnimationState;
 +import com.viaversion.viafabricplus.bedrock.render.BedrockPlayerSkins;
 +
@@ -6598,9 +6606,47 @@ index 0000000000000000000000000000000000000000..277c237170cc85c498ea4ed1705b5525
 +        state.skin = BedrockPlayerSkins.skin(entity.getUUID(), state.skin);
 +        BedrockPlayerSkins.extractPitch(entity, state, partialTick);
 +        final var queries = BedrockPlayerSkins.actorQueries(entity, state, partialTick);
-+        ((BedrockPlayerAnimationState) state)
-+                .bedrockAnimationPose(BedrockPlayerSkins.pose(entity, state, partialTick, queries));
-+        ((BedrockPlayerAnimationState) state).bedrockBodyVisibility(BedrockPlayerSkins.bodyVisibility(entity.getUUID()));
++        // World avatars sample together after extraction; avatars outside a world pass finish here.
++        BedrockAvatarFrames.pose(entity.getUUID(), () -> BedrockPlayerSkins.preparePose(entity, state, partialTick, queries), pose -> {
++            ((BedrockPlayerAnimationState) state).bedrockAnimationPose(pose);
++            ((BedrockPlayerAnimationState) state).bedrockBodyVisibility(BedrockPlayerSkins.bodyVisibility(entity.getUUID()));
++        });
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockAvatarFrames.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockAvatarFrames.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f439dcc3e971d1763ed1d57583a9a37fe1e0a6be
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockAvatarFrames.java
+@@ -0,0 +1,30 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
++import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
++import com.viaversion.viafabricplus.bedrock.render.BedrockAvatarFrames;
++import net.minecraft.client.Camera;
++import net.minecraft.client.DeltaTracker;
++import net.minecraft.client.renderer.culling.Frustum;
++import net.minecraft.client.renderer.extract.LevelExtractor;
++import net.minecraft.client.renderer.state.level.LevelRenderState;
++import org.spongepowered.asm.mixin.Mixin;
++
++@Mixin(LevelExtractor.class)
++public abstract class MixinBedrockAvatarFrames {
++    @WrapMethod(method = "extractVisibleEntities")
++    private void sampleAvatarsTogether(final Camera camera, final Frustum frustum, final DeltaTracker delta,
++                                       final LevelRenderState state, final Operation<Void> original) {
++        BedrockAvatarFrames.begin();
++        try {
++            original.call(camera, frustum, delta, state);
++        } finally {
++            BedrockAvatarFrames.end();
++        }
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockFirstPersonBobbing.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockFirstPersonBobbing.java
@@ -6953,6 +6999,110 @@ index 39a1e1f535430d350538f1efde65f337abdceced..59657b0fb45ade9c6d2a8bbb861a3499
              }
          } catch (IOException e) {
              ViaFabricPlusBedrock.impl().logger().warn("Could not load the selected Bedrock appearance; using Steve", e);
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAvatarFrames.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAvatarFrames.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..131588fb7c05f614390cfebd3e54d03dc3bb9c6f
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAvatarFrames.java
+@@ -0,0 +1,98 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockBoneAnimation;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.UUID;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.function.Consumer;
++import java.util.function.Supplier;
++
++/**
++ * Samples the avatars of one world extraction pass together. Each avatar's playback, Molang runtime and variables
++ * belong to that avatar alone, so their samples run on worker threads while the render thread waits. Everything that
++ * reaches shared state, such as attachable resources, effects and textures, stays on the render thread and runs in
++ * extraction order before any extracted state is submitted.
++ */
++public final class BedrockAvatarFrames {
++    private static final int WORKERS = Math.clamp(Runtime.getRuntime().availableProcessors() - 1, 0, 4);
++    private static final ExecutorService EXECUTOR = WORKERS == 0 ? null : Executors.newFixedThreadPool(WORKERS,
++            Thread.ofPlatform().daemon().name("Bedrock animation-", 0).factory());
++    private static final List<Job> JOBS = new ArrayList<>();
++    private static final Set<UUID> BATCHED = new HashSet<>();
++    private static boolean collecting;
++
++    private BedrockAvatarFrames() {
++    }
++
++    /** Starts collecting avatar frames for one world extraction pass. */
++    public static void begin() {
++        collecting = EXECUTOR != null;
++    }
++
++    /**
++     * Prepares the avatar's frame and runs {@code finish} with its pose. Inside a world pass the sample is deferred to
++     * {@link #end}. A second frame of the same avatar in one pass prepares and samples after the first one finishes,
++     * since both advance the same playback.
++     */
++    public static void pose(final UUID avatar, final Supplier<BedrockPlayerSkins.PendingPose> prepare,
++                            final Consumer<Map<String, BedrockBoneAnimation.Transform>> finish) {
++        if (!collecting) {
++            run(prepare, finish);
++        } else if (BATCHED.add(avatar)) {
++            JOBS.add(new Job(prepare.get(), finish, null));
++        } else {
++            JOBS.add(new Job(null, finish, () -> run(prepare, finish)));
++        }
++    }
++
++    private static void run(final Supplier<BedrockPlayerSkins.PendingPose> prepare,
++                            final Consumer<Map<String, BedrockBoneAnimation.Transform>> finish) {
++        final var pending = prepare.get();
++        pending.sample();
++        finish.accept(pending.finish());
++    }
++
++    /** Samples the collected avatars together, then finishes each one on this thread in extraction order. */
++    public static void end() {
++        collecting = false;
++        if (JOBS.isEmpty()) return;
++        final List<Job> jobs = List.copyOf(JOBS);
++        JOBS.clear();
++        BATCHED.clear();
++        final List<CompletableFuture<Void>> running = new ArrayList<>();
++        Job inline = null;
++        for (final Job job : jobs) {
++            if (job.pending == null) continue;
++            if (inline == null) inline = job;
++            else running.add(CompletableFuture.runAsync(job.pending::sample, EXECUTOR));
++        }
++        if (inline != null) inline.pending.sample();
++        for (final var future : running) future.join();
++        RuntimeException failure = null;
++        for (final Job job : jobs) {
++            try {
++                if (job.serial != null) job.serial.run();
++                else job.finish.accept(job.pending.finish());
++            } catch (final RuntimeException error) {
++                if (failure == null) failure = error;
++                else failure.addSuppressed(error);
++            }
++        }
++        if (failure != null) throw failure;
++    }
++
++    private record Job(BedrockPlayerSkins.PendingPose pending,
++                       Consumer<Map<String, BedrockBoneAnimation.Transform>> finish, Runnable serial) {
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerPitch.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerPitch.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..3dcee8a1826b45c0c27cbe8725f7a11345f3ed0f
@@ -7004,7 +7154,7 @@ index 7068808a994ea312885e2c990dbdbe94399bd4b5..ac52aac9ffdf66fb64802d71686106aa
      }
  
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
-index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f29589495957666af0872 100644
+index 8ab7c2a0955f582062463913a34e303536b9e929..ec9bf0aff64ba9aeca8bd222a49c24a1623f5f76 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
 @@ -19,41 +19,70 @@
@@ -7184,7 +7334,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
              return null;
          }
          if (appearance.renderer == null || appearance.rendererEpoch != rendererEpoch) {
-@@ -227,13 +290,532 @@ public final class BedrockPlayerSkins {
+@@ -227,13 +290,593 @@ public final class BedrockPlayerSkins {
                  BedrockGeometry.playerModel(surface.geometry().model(), appearance.slim, surface.geometry().meshes()),
                  surface.texture())).toList();
              appearance.renderer = BedrockPlayerLayerModels.construct(rendererContext, () -> new BedrockPlayerRenderer(rendererContext,
@@ -7236,6 +7386,18 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
 +
 +    public static Map<String, BedrockBoneAnimation.Transform> pose(final Avatar entity, final AvatarRenderState state,
 +            final float partialTick, final Map<String, Object> actorQueries) {
++        final PendingPose pending = preparePose(entity, state, partialTick, actorQueries);
++        pending.sample();
++        return pending.finish();
++    }
++
++    /**
++     * Prepares an avatar frame on the render thread. {@link PendingPose#sample} only advances this avatar's own
++     * playback, so the samples of different avatars can run concurrently; {@link PendingPose#finish} then applies
++     * effects and shared state on the render thread in extraction order.
++     */
++    public static PendingPose preparePose(final Avatar entity, final AvatarRenderState state,
++            final float partialTick, final Map<String, Object> actorQueries) {
 +        final Appearance appearance = APPEARANCES.get(entity.getUUID());
 +        final var actor = actor(appearance);
 +        final List<BedrockActorAnimation.SoundCue> sounds = new ArrayList<>();
@@ -7257,16 +7419,65 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
 +        });
 +        if (BedrockEmotePlayback.playing(entity.getUUID()) || !emote.isEmpty()) {
 +            playEffects(appearance, entity, state, emote, sounds, particles);
-+            return emote;
++            return new PendingPose(emote);
 +        }
-+        if (actor == null) return Map.of();
++        if (actor == null) return new PendingPose(Map.of());
 +        final Map<String, Float> variables = actorVariables(entity, state, false);
-+        final var pose = actor.sample(
-+                (System.nanoTime() - appearance.started) / 1_000_000_000F,
-+                new BedrockActorAnimation.Frame(queries, variables),
-+                eventsEnabled, sounds::add, particles::add);
-+        playEffects(appearance, entity, state, pose, sounds, particles);
-+        return pose;
++        return new PendingPose(appearance, actor, entity, state, (System.nanoTime() - appearance.started) / 1_000_000_000F,
++                new BedrockActorAnimation.Frame(queries, variables), eventsEnabled, sounds, particles);
++    }
++
++    /** One avatar frame split around its playback sample. */
++    public static final class PendingPose {
++        private final Appearance appearance;
++        private final BedrockActorAnimation.Playback actor;
++        private final Avatar entity;
++        private final AvatarRenderState state;
++        private final float time;
++        private final BedrockActorAnimation.Frame frame;
++        private final boolean eventsEnabled;
++        private final List<BedrockActorAnimation.SoundCue> sounds;
++        private final List<BedrockActorAnimation.ParticleCue> particles;
++        private Map<String, BedrockBoneAnimation.Transform> pose;
++        private RuntimeException failure;
++
++        PendingPose(final Map<String, BedrockBoneAnimation.Transform> pose) {
++            this(null, null, null, null, 0, null, false, null, null);
++            this.pose = pose;
++        }
++
++        private PendingPose(final Appearance appearance, final BedrockActorAnimation.Playback actor, final Avatar entity,
++                            final AvatarRenderState state, final float time, final BedrockActorAnimation.Frame frame,
++                            final boolean eventsEnabled, final List<BedrockActorAnimation.SoundCue> sounds,
++                            final List<BedrockActorAnimation.ParticleCue> particles) {
++            this.appearance = appearance;
++            this.actor = actor;
++            this.entity = entity;
++            this.state = state;
++            this.time = time;
++            this.frame = frame;
++            this.eventsEnabled = eventsEnabled;
++            this.sounds = sounds;
++            this.particles = particles;
++        }
++
++        /** Advances this avatar's playback. Cues are collected, not played, so this may run off the render thread. */
++        public void sample() {
++            if (this.actor == null) return;
++            try {
++                this.pose = this.actor.sample(this.time, this.frame, this.eventsEnabled, this.sounds::add, this.particles::add);
++            } catch (final RuntimeException failure) {
++                this.failure = failure;
++            }
++        }
++
++        /** Applies the sampled frame on the render thread and returns its pose. */
++        public Map<String, BedrockBoneAnimation.Transform> finish() {
++            if (this.failure != null) throw this.failure;
++            if (this.actor == null) return this.pose;
++            playEffects(this.appearance, this.entity, this.state, this.pose, this.sounds, this.particles);
++            return this.pose;
++        }
 +    }
 +
 +    /** Haste or conduit power shorten the swing by their level. Otherwise mining fatigue lengthens it by twice its level. */
@@ -7718,7 +7929,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
      public static AvatarRenderer<?> renderer(final PlayerSkin skin, final float ageInTicks) {
          if (skin == null || skin.body() == null) {
              return null;
-@@ -253,10 +835,55 @@ public final class BedrockPlayerSkins {
+@@ -253,10 +896,55 @@ public final class BedrockPlayerSkins {
      public static Model.Simple previewModel(final Identifier texture) {
          final UUID id = PLAYER_BY_TEXTURE.get(texture);
          final Appearance appearance = id == null ? null : APPEARANCES.get(id);
@@ -7777,7 +7988,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
      }
  
      /** Supplies the additional animated surfaces in the same pose as a menu's primary skin. */
-@@ -266,14 +893,19 @@ public final class BedrockPlayerSkins {
+@@ -266,14 +954,19 @@ public final class BedrockPlayerSkins {
          if (appearance == null || appearance.surfaces.isEmpty()) return List.of();
          if (appearance.previewSurfaces == null)
              appearance.previewSurfaces = appearance.surfaces.stream().map(surface -> new PreviewSurface(
@@ -7799,7 +8010,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
  
      public static void rendererContext(final EntityRendererProvider.Context context) {
          BedrockActorResources.clear();
-@@ -320,6 +952,7 @@ public final class BedrockPlayerSkins {
+@@ -320,6 +1013,7 @@ public final class BedrockPlayerSkins {
          APPEARANCES.values().forEach(BedrockPlayerSkins::release);
          APPEARANCES.clear();
          PLAYER_BY_TEXTURE.clear();
@@ -7807,7 +8018,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
          SKIN_ASSEMBLER.clear();
          skinConnection = null;
      }
-@@ -337,7 +970,8 @@ public final class BedrockPlayerSkins {
+@@ -337,7 +1031,8 @@ public final class BedrockPlayerSkins {
      }
  
      private static Identifier textureId(final UUID playerUuid, final String kind) {
@@ -7817,7 +8028,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
      }
  
      private static boolean supportedImage(final BufferedImage image) {
-@@ -360,7 +994,10 @@ public final class BedrockPlayerSkins {
+@@ -360,7 +1055,10 @@ public final class BedrockPlayerSkins {
  
      static String geometryName(final String resourcePatch, final String binding) {
          try {
@@ -7829,7 +8040,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
              final var name = geometry.get(binding);
              return name != null && name.isJsonPrimitive() && name.getAsJsonPrimitive().isString()
                  ? name.getAsString() : "";
-@@ -397,7 +1034,8 @@ public final class BedrockPlayerSkins {
+@@ -397,7 +1095,8 @@ public final class BedrockPlayerSkins {
                  .orElseGet(() -> models.isEmpty() ? null : models.getFirst());
              if (model == null) return null;
              final Map<String, JsonObject> meshes = normalized == null ? Map.of() : classicMeshes(normalized);
@@ -7839,7 +8050,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
              // Build once so an invalid mesh falls back here instead of failing in the renderer.
              if (!meshes.isEmpty()) BedrockGeometry.playerModel(model, false, meshes);
              return geometry;
-@@ -452,7 +1090,8 @@ public final class BedrockPlayerSkins {
+@@ -452,7 +1151,8 @@ public final class BedrockPlayerSkins {
              final Map<Integer, JsonObject> animatedModels = new HashMap<>();
              for (final var entry : models) {
                  final JsonObject model = entry.getAsJsonObject();
@@ -7849,7 +8060,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
                  if (name.equals(identifier)) {
                      if (body != null) {
                          return null;
-@@ -491,7 +1130,8 @@ public final class BedrockPlayerSkins {
+@@ -491,7 +1191,8 @@ public final class BedrockPlayerSkins {
                  final JsonObject model = animatedModels.get(type);
                  final var animation = animationByType.get(type);
                  if (model == null) {
@@ -7859,7 +8070,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
                          return null;
                      }
                      continue;
-@@ -506,7 +1146,8 @@ public final class BedrockPlayerSkins {
+@@ -506,7 +1207,8 @@ public final class BedrockPlayerSkins {
                  BedrockGeometry.playerModel(parsed, false, meshes);
                  surfaces.add(new Surface(parsed, Map.copyOf(meshes), animation));
              }
@@ -7869,7 +8080,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
                  if (!coverage.getOrDefault(part, false)) {
                      return null;
                  }
-@@ -517,7 +1158,8 @@ public final class BedrockPlayerSkins {
+@@ -517,7 +1219,8 @@ public final class BedrockPlayerSkins {
                  return null;
              }
              BedrockGeometry.playerModel(parsedBody, false, bodyMeshes);
@@ -7879,7 +8090,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
          } catch (RuntimeException e) {
              LOGGER.warn("Failed to parse Bedrock persona geometry", e);
              return null;
-@@ -554,12 +1196,21 @@ public final class BedrockPlayerSkins {
+@@ -554,12 +1257,21 @@ public final class BedrockPlayerSkins {
                      }
                  }
              }
@@ -7904,7 +8115,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
              }
          }
          return meshes;
-@@ -581,7 +1232,13 @@ public final class BedrockPlayerSkins {
+@@ -581,7 +1293,13 @@ public final class BedrockPlayerSkins {
          return vector;
      }
  
@@ -7919,7 +8130,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
          Surface face() {
              return this.surfaces.stream().filter(surface -> surface.animation().type() == 1).findFirst().orElse(null);
          }
-@@ -600,6 +1257,14 @@ public final class BedrockPlayerSkins {
+@@ -600,6 +1318,14 @@ public final class BedrockPlayerSkins {
          private final Identifier headId;
          private final long started = System.nanoTime();
          private final Geometry geometry;
@@ -7934,7 +8145,7 @@ index 8ab7c2a0955f582062463913a34e303536b9e929..dffd5d7a810cf7e2471f295894959576
          private final boolean slim;
          private final Identifier bodyId;
          private final Identifier capeId;
-@@ -607,7 +1272,9 @@ public final class BedrockPlayerSkins {
+@@ -607,7 +1333,9 @@ public final class BedrockPlayerSkins {
          private final BedrockClassicOptions options;
          private final List<AnimatedSurface> surfaces;
          private AvatarRenderer<?> renderer;
@@ -11300,16 +11511,17 @@ index 0000000000000000000000000000000000000000..eda06f3460542704cdaf7d87611c6ead
 +  "f76b43c4-052c-ec24-bbc9-389f8b612668": "persona_top"
 +}
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index 8a6333e2d61de2e929caa654dbcad026cc8e6132..8837661dd1d6216f420ac971d96d27f300501617 100644
+index 8a6333e2d61de2e929caa654dbcad026cc8e6132..d48af78abe497b046e2ffe46d840d8c6a7e570de 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
-@@ -97,8 +97,14 @@
+@@ -97,8 +97,15 @@
      "features.render.MixinLivingEntitySkinLayers",
      "features.render.MixinLivingEntityRenderer",
      "features.render.MixinLivingEntityBodyRotation",
 +    "features.render.MixinOptionsEmote",
      "features.render.MixinAvatarAnimationState",
 +    "features.render.MixinAvatarAnimationRenderer",
++    "features.render.MixinBedrockAvatarFrames",
      "features.render.MixinBedrockWalkingAnimation",
 +    "features.render.MixinBedrockFirstPersonVisibility",
 +    "features.render.MixinBedrockFirstPersonBobbing",
@@ -16935,6 +17147,52 @@ index 0000000000000000000000000000000000000000..2b9bca1eb677cafe662e604f89a4bd8f
 +                assertNoAvatarReference(field.get(value), visited);
 +            }
 +        }
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAvatarFramesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAvatarFramesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cbf5b53e49b56339d9858e1a65d45b52a5663bd1
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAvatarFramesTest.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++final class BedrockAvatarFramesTest {
++    @Test
++    void batchedAvatarsFinishInExtractionOrderAndARepeatedAvatarPreparesAfterItsFirstFrame() {
++        final List<String> events = new ArrayList<>();
++        final UUID first = new UUID(0, 1), second = new UUID(0, 2);
++        BedrockAvatarFrames.begin();
++        try {
++            frame(events, first, "first");
++            frame(events, second, "second");
++            frame(events, first, "first again");
++            assertEquals(List.of("prepare first", "prepare second"), events);
++        } finally {
++            BedrockAvatarFrames.end();
++        }
++        assertEquals(List.of("prepare first", "prepare second", "finish first", "finish second",
++                "prepare first again", "finish first again"), events);
++    }
++
++    private static void frame(final List<String> events, final UUID avatar, final String name) {
++        BedrockAvatarFrames.pose(avatar, () -> {
++            events.add("prepare " + name);
++            return new BedrockPlayerSkins.PendingPose(Map.of());
++        }, _ -> events.add("finish " + name));
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockStandardPlayerGeometryTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockStandardPlayerGeometryTest.java
