@@ -34,6 +34,8 @@ export function verifyBuiltinUiContents(bytes: Buffer): void {
     if (typeof document !== "object" || document === null || Array.isArray(document))
       throw new Error(`Invalid bundled UI definition: ${path}`);
   }
+  if (!entries.get("textures/blocks/missing_tile.png")?.().length)
+    throw new Error("Bundled Bedrock missing block texture is missing");
   if (![...entries.keys()].some((path) => /^textures\/ui\/.+\.(png|jpg|tga)$/u.test(path))) {
     throw new Error("Bundled Bedrock UI textures are missing");
   }

@@ -42,9 +42,28 @@ export async function planBedrockUi(game: string, version: string, output: strin
       required: false,
     },
   ];
+  // Native draws a custom block texture that does not resolve with this sprite. The newest versioned
+  // vanilla pack that carries it wins, as in the native pack stack.
+  const missingTile = [
+    {
+      path: "textures/blocks",
+      formats: /(?:^|\/)missing_tile\.png$/u,
+      limit: 64 * 1024,
+      required: false,
+    },
+  ];
+  const versioned = (await readdir(join(game, "data", "resource_packs")))
+    .map((name) => ({ name, version: /^vanilla_(\d+(?:\.\d+)*)$/u.exec(name)?.[1] }))
+    .filter(
+      (entry): entry is { name: string; version: string } =>
+        entry.version !== undefined && compareVersions(entry.version, protocol) <= 0,
+    )
+    .toSorted((a, b) => compareVersions(a.version, b.version))
+    .map(({ name }) => ({ pack: name, categories: missingTile }));
   const packs = [
     { pack: "vanilla_base", categories: uiCategories },
-    { pack: "vanilla", categories: uiCategories },
+    { pack: "vanilla", categories: [...uiCategories, ...missingTile] },
+    ...versioned,
     // Data-driven UI screens resolve their root definitions from this built-in pack.
     {
       pack: "script_ui",
@@ -161,6 +180,16 @@ export async function planBedrockUi(game: string, version: string, output: strin
       sources,
     },
   };
+}
+
+function compareVersions(a: string, b: string): number {
+  const left = a.split(".").map(Number);
+  const right = b.split(".").map(Number);
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    const difference = (left[i] ?? 0) - (right[i] ?? 0);
+    if (difference !== 0) return difference;
+  }
+  return 0;
 }
 
 export async function applyBedrockUi(plan: Awaited<ReturnType<typeof planBedrockUi>>) {

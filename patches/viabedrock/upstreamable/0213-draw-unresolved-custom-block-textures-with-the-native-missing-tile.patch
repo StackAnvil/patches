@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:41:40 +0100
+Subject: [PATCH] fix(blocks): draw unresolved custom block textures with the
+ native missing tile
+
+A custom block whose material texture has no terrain_texture entry, or
+whose entry names an image the packs do not contain, produced no
+compiled visual. Its state then fell back to info_update, which Java
+draws as coarse dirt.
+
+The native 1.26.60.5 client drew both cases with the vanilla
+textures/blocks/missing_tile sprite. In a paired capture on BDS
+1.26.66, lab:no_entry (no terrain entry) and lab:no_file (an entry
+pointing at an absent file) matched missing_tile from vanilla_1.21.90,
+the newest versioned vanilla pack that carries it. It is not the
+magenta and black textures/misc/missing_texture.
+
+CustomBlockTextures.resolve now returns that sprite for such a texture.
+A server pack's own textures/blocks/missing_tile wins over the bundled
+copy, as in the native pack stack. Names that map to a vanilla Java
+sprite (mushroom skins, obsidian) keep that sprite. The built-in UI
+bundle now carries the sprite, read through JsonUiProgram.builtinFile.
+The compiled visual cache format advances because the same inputs now
+compile to a visual.
+
+An image that is present but cannot be decoded still uses Java's
+missing sprite; no native capture covers that case.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
+index e00decb291bfdf6469adf7c34d08bf23ffad1eb8..21bdb8c5ab2aef3a93c24c85a3606800299bc180 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
+@@ -1315,6 +1315,12 @@ public final class JsonUiProgram {
+         }
+     }
+ 
++    /** One file of the bundled native resources, or {@code null} when it is not bundled. */
++    public static byte[] builtinFile(final String path) {
++        final byte[] bytes = Builtins.FILES.get(path);
++        return bytes == null ? null : bytes.clone();
++    }
++
+     /** The bundled UI layer below every accepted pack. Callers must not modify the returned arrays. */
+     static Map<String, byte[]> builtinFiles() {
+         return Builtins.FILES;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockModel.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockModel.java
+index 924610e7bf616045beec1b17e44392c6400a1455..444237da66221afc1f34416666d2b4402e9ab029 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockModel.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockModel.java
+@@ -102,7 +102,7 @@ public final class CustomBlockModel {
+             if (pixels == null) {
+                 return null;
+             }
+-            final var image = textures.get(texture.getValue());
++            final var image = textures.resolve(texture.getValue());
+             final String vanillaTexture = image == null ? CustomBlockResourceRewriter.vanillaTexture(texture.getValue()) : null;
+             if (image == null && vanillaTexture == null) {
+                 return null;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockResourceRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockResourceRewriter.java
+index 469a52b50aea28aa6c3f2a2cd055490f2188377f..4b46a39f4f3d8e0e8a9ed05121136f861e59a024 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockResourceRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockResourceRewriter.java
+@@ -105,12 +105,12 @@ public class CustomBlockResourceRewriter implements ResourcePackRewriter.Rewrite
+         for (CustomBlockVisual visual : storage.getCustomBlockVisuals().values()) {
+             final Map<String, String> replacements = new HashMap<>();
+             for (Map.Entry<String, String> texture : visual.textures().entrySet()) {
+-                final Content.LazyImage image = textures.get(texture.getValue());
++                final Content.LazyImage image = textures.resolve(texture.getValue());
+                 if (image == null) {
+                     continue; // This model references a vanilla Java sprite.
+                 }
+                 if (image.getImage() == null) {
+-                    continue; // The sprite stays unresolved, so Java draws it as missing like Bedrock does.
++                    continue; // The image cannot be decoded, so Java draws its own missing sprite.
+                 }
+                 final String method = visual.textureRenderMethods().get(texture.getKey());
+                 final String pixels = method.startsWith("alpha_test") ? "alpha_test" : method;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockTextures.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockTextures.java
+index 7492049fefd1f767e2ee308d54cc1d1853098c95..fae95678d6eec34b51fbf8ec9c3ba9d204d5144b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockTextures.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockTextures.java
+@@ -7,6 +7,7 @@ package net.raphimc.viabedrock.protocol.rewriter.resourcepack;
+ 
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.api.resourcepack.content.Content;
++import net.raphimc.viabedrock.api.resourcepack.ui.JsonUiProgram;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ 
+ import java.awt.image.BufferedImage;
+@@ -17,9 +18,13 @@ import java.util.Map;
+ /** Reuses decoded images and alpha summaries for one block compilation or conversion pass. */
+ public final class CustomBlockTextures {
+ 
++    private static final String MISSING_TILE = "textures/blocks/missing_tile";
++
+     private final ResourcePackStorage storage;
+     private final Map<String, Content.LazyImage> images = new HashMap<>();
+     private final Map<Content.LazyImage, Transparency> transparency = new IdentityHashMap<>();
++    private Content.LazyImage missingTile;
++    private boolean missingTileResolved;
+ 
+     public CustomBlockTextures(final ResourcePackStorage storage) {
+         this.storage = storage;
+@@ -36,6 +41,27 @@ public final class CustomBlockTextures {
+         return this.images.get(path);
+     }
+ 
++    /**
++     * Like {@link #get}, but a texture that does not resolve becomes the vanilla {@code missing_tile} sprite. Native
++     * 1.26.60.5 drew that sprite for a material whose texture had no terrain entry and for one whose image file was
++     * absent. Texture names with a vanilla Java sprite stay unresolved here, and their callers use that sprite.
++     */
++    public Content.LazyImage resolve(final String texture) {
++        final Content.LazyImage image = this.get(texture);
++        if (image != null || CustomBlockResourceRewriter.vanillaTexture(texture) != null) {
++            return image;
++        }
++        if (!this.missingTileResolved) {
++            this.missingTile = this.find(MISSING_TILE);
++            if (this.missingTile == null) {
++                final byte[] bundled = JsonUiProgram.builtinFile(MISSING_TILE + ".png");
++                this.missingTile = bundled == null ? null : new Content.LazyImage(bundled, "png");
++            }
++            this.missingTileResolved = true;
++        }
++        return this.missingTile;
++    }
++
+     public boolean hasOpaquePixels(final Content.LazyImage texture) {
+         return texture != null && this.transparency.computeIfAbsent(texture, CustomBlockTextures::analyze).opaque();
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockVisualCache.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockVisualCache.java
+index faddc8bdd8ec4ccd4f69712b597d83e442ae0a69..daf7599408389b1295ece25f008c48d5cb7c90ce 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockVisualCache.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockVisualCache.java
+@@ -43,7 +43,7 @@ import java.util.function.Supplier;
+ public final class CustomBlockVisualCache {
+ 
+     // Advance when compilation, physical/material semantics or carrier assignment changes.
+-    private static final int FORMAT = 2;
++    private static final int FORMAT = 3;
+     private static final int MAX_ENTRY_BYTES = 32 << 20;
+     private static final Gson GSON = new Gson();
+     private static final Store SHARED = new Store(32L << 20, 128L << 20, 8);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/CustomBlockModelSelectionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/CustomBlockModelSelectionTest.java
+index 71e2251963e92825f1ffb5d93770172f874b7e3d..78e218934add11693329ab5f5cc4143c2cb19da5 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/CustomBlockModelSelectionTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/CustomBlockModelSelectionTest.java
+@@ -715,8 +715,6 @@ class CustomBlockModelSelectionTest {
+         final var model = JsonParser.parseString(visual.modelJson()).getAsJsonObject();
+         assertEquals("minecraft:block/red_mushroom_block", model.getAsJsonObject("textures").get("west").getAsString());
+         assertTrue(visual.occluding());
+-        assertNull(CustomBlockModel.compile(storage, "test:missing", 15,
+-                components("minecraft:geometry.full_block", "missing_custom_texture", "opaque")));
+     }
+ 
+     @Test
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockMissingTextureTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockMissingTextureTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d7f2a6c5c9eae0c98114f6f1d770896ec349dda
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/CustomBlockMissingTextureTest.java
+@@ -0,0 +1,83 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.rewriter.resourcepack;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.api.resourcepack.content.Content;
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.api.resourcepack.ui.JsonUiProgram;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import org.junit.jupiter.api.Test;
++
++import java.awt.image.BufferedImage;
++import java.util.List;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class CustomBlockMissingTextureTest {
++
++    @Test
++    void unresolvedMaterialTexturesDrawTheNativeMissingTile() {
++        // Native 1.26.60.5 capture: a texture name without a terrain entry and an entry whose file is absent both drew
++        // the vanilla missing_tile sprite.
++        final ResourcePackStorage storage = storage(pack());
++        final CustomBlockTextures textures = new CustomBlockTextures(storage);
++        final BufferedImage bundled = new Content.LazyImage(JsonUiProgram.builtinFile("textures/blocks/missing_tile.png"), "png").getImage();
++        for (String texture : List.of("lab_no_entry", "lab_no_file")) {
++            assertNotNull(CustomBlockModel.compile(storage, textures, "lab:" + texture, 1, components(texture)));
++            assertPixels(bundled, textures.resolve(texture).getImage());
++        }
++    }
++
++    @Test
++    void aServerPackMissingTileReplacesTheBundledOne() {
++        final InMemoryContent pack = pack();
++        final BufferedImage replacement = new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB);
++        replacement.setRGB(0, 0, 0xFF00FF00);
++        pack.putPngImage("textures/blocks/missing_tile.png", replacement);
++        final CustomBlockTextures textures = new CustomBlockTextures(storage(pack));
++        assertEquals(0xFF00FF00, textures.resolve("lab_no_entry").getImage().getRGB(0, 0));
++    }
++
++    @Test
++    void namesWithVanillaJavaSpritesKeepThem() {
++        assertNull(new CustomBlockTextures(storage(pack())).resolve("obsidian"));
++    }
++
++    private static void assertPixels(final BufferedImage expected, final BufferedImage actual) {
++        assertEquals(expected.getWidth(), actual.getWidth());
++        assertArrayEquals(expected.getRGB(0, 0, expected.getWidth(), expected.getHeight(), null, 0, expected.getWidth()),
++                actual.getRGB(0, 0, actual.getWidth(), actual.getHeight(), null, 0, actual.getWidth()));
++    }
++
++    private static ResourcePackStorage storage(final InMemoryContent content) {
++        return new ResourcePackStorage(List.of(new ResourcePack(content)));
++    }
++
++    private static InMemoryContent pack() {
++        final InMemoryContent content = new InMemoryContent();
++        content.putString("manifest.json", "{\"format_version\":3,\"header\":{\"uuid\":\"" + UUID.randomUUID() + "\",\"version\":\"1.0.0\",\"name\":\"test\"}}");
++        content.putString("textures/terrain_texture.json", """
++                {"texture_data":{"lab_no_file":{"textures":"textures/blocks/lab_absent"}}}
++                """);
++        return content;
++    }
++
++    private static CompoundTag components(final String texture) {
++        final CompoundTag result = new CompoundTag();
++        result.putString("minecraft:geometry", "minecraft:geometry.full_block");
++        final CompoundTag material = new CompoundTag();
++        material.putString("texture", texture);
++        material.putString("render_method", "opaque");
++        final CompoundTag materials = new CompoundTag();
++        materials.put("*", material);
++        result.put("minecraft:material_instances", materials);
++        return result;
++    }
++
++}
