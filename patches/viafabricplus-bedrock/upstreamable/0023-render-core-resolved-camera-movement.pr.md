@@ -38,11 +38,13 @@ The four-project build passes 3,519 tests with 329 skipped and no failures or er
 
 The default death camera uses the native eight-block orbit and 60-to-84-degree projection. Original 1.26.60.5 instructions supply 54 death-projection cases, including disabled gameplay effects with retained modifier history. Nine native stills at slider values 60 and 30 match the profile-derived marker bounds within 1.1 pixels. Rebuilt direct and ViaProxy clients pass settled pose, FOV disable/restore, explicit server FOV, server-camera ownership, clear, and respawn controls. Auxiliary camera ticks leave the shared death counter unchanged. Complete protocol-2225 journals and installed artifact hashes identify both final builds.
 
+With a server free camera set, a paired native and add-on death keeps the same level view and field of view; Java's death roll and death zoom are off on Bedrock connections.
+
 The native viewport FOV factor uses viewport-to-context size ratios. Thirty-one controls execute the original 1.26.60.5 resize path, viewport getters, aspect update, FOV calculation, rendering cache setter, and projection writer together. Resize rounds viewport dimensions to a multiple of the previous native UI scale. At 1277 × 720 and scale two, it stores 1278 × 720 and changes FOV 66 to approximately 65.94836. Both the cached viewport and scissor rectangle retain those padded dimensions. The current Java camera uses raw dimensions and does not retain this padding.
 
 The produced native projection matrices match JOML in 62 comparisons across both Java depth ranges within 0.000002. Current Java parameters differ in 18 of 40 comparisons with supported UI scales. These controls supply the new UI-scale result, FOV delivery in radians, and `tanf` through libm. Final world render-target sizing, clipping or rescaling, official UCRT bits, installed rendering, and visible portrait parity remain unverified. The controls do not establish a complete correction.
 
-Exact death activation timing, varied angles, collision and postures, non-default death contexts, and native death-screen UI remain open. Other fluid effects, portrait scaling, input-frame expiry, complete transition timing, aim assistance, and visual composition remain partial. These controls do not establish complete camera or pixel parity.
+Varied death angles, collision and postures, death contexts other than the default profile and a server free camera, and native death-screen UI remain open. Other fluid effects, portrait scaling, input-frame expiry, complete transition timing, aim assistance, and visual composition remain partial. These controls do not establish complete camera or pixel parity.
 
 The [owning patch](0023-render-core-resolved-camera-movement.patch) retains implementation rationale and versioned evidence.
 
