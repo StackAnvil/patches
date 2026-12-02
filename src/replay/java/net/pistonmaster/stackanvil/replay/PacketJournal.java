@@ -12,13 +12,21 @@ public final class PacketJournal implements AutoCloseable {
     private static final int MAX_JOURNAL_ENTRIES = 3_000_000;
     private final DataOutputStream output;
     private final long start = System.nanoTime();
+    private final int maxEntries;
     private long written = 8;
+    private int entries;
 
     public record Entry(boolean clientbound, long nanos, byte[] payload) {
         public int id() { return packetId(payload); }
     }
 
     public PacketJournal(Path file, int protocol) throws IOException {
+        this(file, protocol, MAX_JOURNAL_ENTRIES);
+    }
+
+    PacketJournal(Path file, int protocol, int maxEntries) throws IOException {
+        if (maxEntries < 0) throw new IllegalArgumentException("Journal entry ceiling must not be negative");
+        this.maxEntries = maxEntries;
         output = new DataOutputStream(new BufferedOutputStream(PrivateFiles.newOutputStream(file)));
         output.writeInt(MAGIC);
         output.writeInt(protocol);
@@ -31,6 +39,7 @@ public final class PacketJournal implements AutoCloseable {
 
     public synchronized void append(boolean clientbound, byte[] payload) throws IOException {
         if (!recordable(clientbound, packetId(payload))) return;
+        if (entries >= maxEntries) throw new IOException("Packet recording exceeded its entry limit");
         if (payload.length > MAX_PACKET_BYTES || written + 13L + payload.length > MAX_JOURNAL_BYTES) {
             throw new IOException("Packet recording exceeded its size limit");
         }
@@ -40,6 +49,7 @@ public final class PacketJournal implements AutoCloseable {
         output.write(payload);
         output.flush();
         written += 13L + payload.length;
+        entries++;
     }
 
     public static List<Entry> read(Path file, int protocol) throws IOException {

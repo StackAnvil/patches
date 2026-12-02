@@ -1,6 +1,6 @@
 import { flatpakWaylandArguments } from "../lab/wayland.ts";
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, openSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync } from "node:fs";
 import {
   chmod,
   cp,
@@ -36,7 +36,7 @@ import {
 } from "../integration/graphics.ts";
 import { activeDisplay, displayEnv, silentModuleArgs, stopDisplay } from "../lab/display.ts";
 import { inspectJournal } from "./journal.ts";
-import { prepareFormFixture } from "./form-fixture.ts";
+import { prepareFormFixture, readFormFixturePlaybackSeconds } from "./form-fixture.ts";
 import {
   prepareReplayInstanceCleanup,
   prepareReplayPrismData,
@@ -152,6 +152,84 @@ async function ready(child: ChildProcess, file: string, pattern: RegExp): Promis
   }
   throw new Error(`Service startup timed out. Read ${file}.`);
 }
+
+type SceneInterruption = "cancelled" | "client-ended" | "relay-ended";
+interface SceneClock {
+  now: () => number;
+  sleep: (milliseconds: number) => Promise<void>;
+}
+
+const sceneClock: SceneClock = {
+  now: () => performance.now(),
+  sleep: (milliseconds) => Bun.sleep(milliseconds),
+};
+
+/**
+ * A transfer can initialize gameplay on a later connection before the first connection delivers
+ * movement, so accept any connection's marker alongside the session-level marker.
+ */
+function gameplayReady(directory: string): boolean {
+  if (existsSync(join(directory, "gameplay-ready"))) return true;
+  return readdirSync(directory).some(
+    (name) =>
+      /^connection-[1-9]\d*$/u.test(name) && existsSync(join(directory, name, "gameplay-ready")),
+  );
+}
+
+export async function waitForGameplayScene(
+  scene: {
+    directory: string;
+    setupMilliseconds: number;
+    sceneMilliseconds: number;
+    interrupted: () => Promise<SceneInterruption | undefined>;
+    onReady: () => void;
+  },
+  clock = sceneClock,
+): Promise<SceneInterruption | "not-ready" | "complete"> {
+  let sceneReady = false;
+  let until = clock.now() + scene.setupMilliseconds;
+  for (;;) {
+    const interruption = await scene.interrupted();
+    if (interruption) return interruption;
+    const now = clock.now();
+    // A marker written during the final poll sleep still starts the scene window.
+    if (!sceneReady && gameplayReady(scene.directory)) {
+      sceneReady = true;
+      until = now + scene.sceneMilliseconds;
+      scene.onReady();
+    }
+    if (now >= until) return sceneReady ? "complete" : "not-ready";
+    await clock.sleep(Math.min(500, Math.max(0, until - clock.now())));
+  }
+}
+
+/**
+ * Resolve the replay window for a captured-form fixture. The default covers a 60-second margin,
+ * but never exceeds the replay limit; a timeline longer than that limit cannot be replayed.
+ */
+export function fixtureTimelineSeconds(
+  fixturePlaybackSeconds: number | undefined,
+  configuredSeconds: string | undefined,
+  maxSeconds: number,
+): number {
+  const requiredSeconds = Math.ceil(fixturePlaybackSeconds ?? 0);
+  if (requiredSeconds > maxSeconds)
+    throw new Error(`The form fixture timeline exceeds the replay limit of ${maxSeconds} seconds.`);
+  // ScenePlayback can pause for up to 45 seconds on a single pending subchunk request.
+  const defaultSeconds =
+    fixturePlaybackSeconds === undefined
+      ? 120
+      : Math.min(maxSeconds, Math.max(120, requiredSeconds + 60));
+  const seconds = Number(configuredSeconds ?? defaultSeconds);
+  if (!Number.isInteger(seconds) || seconds < 20 || seconds > maxSeconds)
+    throw new Error(`--seconds must be between 20 and ${maxSeconds}.`);
+  if (seconds < requiredSeconds)
+    throw new Error(
+      `The form fixture requires at least ${requiredSeconds} seconds of playback. Increase --seconds to cover the timeline.`,
+    );
+  return seconds;
+}
+
 async function buildPlugin(
   jar: string,
 ): Promise<{ classes: string; plugin: string; build: string; observer: string }> {
@@ -693,6 +771,8 @@ async function main(): Promise<void> {
 
 Form fixtures combine a protocol-2193 bootstrap, captured form JSON, and declared decrypted packs.
 The default is a read-only verbose preview. Apply creates a fresh private directory only.
+Fixture replay defaults to at least the journal timeline plus 60 seconds for request waits.
+An explicit fixture replay timeout must cover the journal timeline and is capped at 1200 seconds.
 Java replay options: --gui-scale 1..4 --software-rendering. Virtual display and zero audio remain enabled.
 Live add-on and native recordings accept --allow-transfers to save each connection separately.
 Live native recordings accept --native-ice-address <local-ip> for a specific host interface.`);
@@ -757,7 +837,7 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
     const at = args.indexOf(name);
     return at === -1 ? undefined : args[at + 1];
   };
-  const seconds = Number(option("--seconds") ?? 120);
+  const configuredSeconds = option("--seconds");
   const client = option("--client") ?? (mode === "replay" ? "addon" : "proxy");
   const nativeIceAddress = option("--native-ice-address");
   if (
@@ -796,12 +876,16 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
     throw new Error("--modpack and --shaders require a Java client.");
   if (client !== "addon" && client !== "proxy" && client !== "native")
     throw new Error("--client must be addon, proxy, or native.");
+  const recording = mode === "replay" ? resolve(input) : undefined;
+  const fixturePlaybackSeconds =
+    recording !== undefined && existsSync(join(recording, "fixture.json"))
+      ? await readFormFixturePlaybackSeconds(recording)
+      : undefined;
+  const maxSeconds = mode === "record" ? 3600 : fixturePlaybackSeconds === undefined ? 300 : 1200;
+  const seconds = fixtureTimelineSeconds(fixturePlaybackSeconds, configuredSeconds, maxSeconds);
   if (client !== "native") javaCleanup = new OwnedProcesses();
   const nativeOffline =
     mode === "replay" && client === "native" ? await requireNativeOfflineReplay() : undefined;
-  const maxSeconds = mode === "record" ? 3600 : 300;
-  if (!Number.isInteger(seconds) || seconds < 20 || seconds > maxSeconds)
-    throw new Error(`--seconds must be between 20 and ${maxSeconds}.`);
   let target = servers.get(input);
   if (mode === "record" && input !== "local" && input !== "public" && option("--target"))
     throw new Error(
@@ -867,11 +951,13 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
   const ownedDisplay = !(await activeDisplay());
   let gamePid: number | undefined;
   let unexpectedClientExit = false;
+  let sceneResult: Awaited<ReturnType<typeof waitForGameplayScene>>;
   stop.signal.throwIfAborted();
   try {
-    if (mode === "replay") {
-      const recording = resolve(input);
-      await inspectJournal(join(recording, "packets.sbr"));
+    let replayServer: ChildProcess | undefined;
+    if (recording !== undefined) {
+      if (fixturePlaybackSeconds === undefined)
+        await inspectJournal(join(recording, "packets.sbr"));
       if (client !== "native") {
         const { stdout } = await execute("java", [
           `-Dlog4j2.configurationFile=${join(build, "log4j2.xml")}`,
@@ -897,7 +983,7 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
       // Every replay client reaches ReplayServer through TCP HTTP NetherNet signaling.
       const replayPort = await port();
       const log = join(directory, "replay.log");
-      const child = service(
+      replayServer = service(
         "java",
         [
           `-Dlog4j2.configurationFile=${join(build, "log4j2.xml")}`,
@@ -910,7 +996,7 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
         directory,
         log,
       );
-      await ready(child, log, /StackAnvil replay ready/u);
+      await ready(replayServer, log, /StackAnvil replay ready/u);
       target = `nethernet://127.0.0.1:${replayPort}`;
     }
     if (target === undefined) throw new Error("Unknown server.");
@@ -1004,44 +1090,38 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
           );
     gamePid = game.pid;
     print(`Private ${mode} session: ${directory}`);
-    // Keep connection setup separate from the requested gameplay scene.
-    let waitingForNativeConnection = client === "native";
-    let waitingForJavaSpawn = client !== "native";
     // The Java client locks a Wayland pointer only while it is over its window. Placing it there before the world
     // grabs the mouse lets later `ui look` motions turn the camera instead of moving a free cursor elsewhere.
     let javaPointerPlaced = client === "native";
-    let until = Date.now() + (waitingForNativeConnection ? 300_000 : 1_200_000);
-    while (
-      !stop.signal.aborted &&
-      Date.now() < until &&
-      alive(gamePid) &&
-      // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- callbacks outside the loop update `child` between awaits.
-      (!child || alive(child.pid))
-    ) {
-      javaCleanup?.captureDescendants();
-      if (!javaPointerPlaced) {
-        try {
-          await ui(["move", "0.5", "0.5"], directory, "java");
-          javaPointerPlaced = true;
-        } catch {
-          // The Java window has not appeared yet.
+    sceneResult = await waitForGameplayScene({
+      directory,
+      setupMilliseconds: client === "native" ? 300_000 : 1_200_000,
+      sceneMilliseconds: seconds * 1000,
+      onReady: () => {
+        print(
+          `${client === "native" ? "Native" : "Java"} gameplay observed; capturing the full ${seconds}-second scene.`,
+        );
+      },
+      interrupted: async () => {
+        if (stop.signal.aborted) return "cancelled";
+        if ((child && !alive(child.pid)) || (replayServer && !alive(replayServer.pid)))
+          return "relay-ended";
+        if (client === "native" && nativeSessionEnded(await logText(proxyLog), allowTransfers))
+          return "relay-ended";
+        if (!alive(gamePid) || clientSessionFailed(await logText(game.log), allowTransfers))
+          return "client-ended";
+        javaCleanup?.captureDescendants();
+        if (!javaPointerPlaced) {
+          try {
+            await ui(["move", "0.5", "0.5"], directory, "java");
+            javaPointerPlaced = true;
+          } catch {
+            // The Java window has not appeared yet.
+          }
         }
-      }
-      if (waitingForNativeConnection && existsSync(join(directory, "packets.sbr"))) {
-        waitingForNativeConnection = false;
-        until = Date.now() + seconds * 1000;
-        print(`Native connection observed; capturing the full ${seconds}-second scene.`);
-      }
-      if (waitingForJavaSpawn && existsSync(join(directory, "gameplay-ready"))) {
-        waitingForJavaSpawn = false;
-        until = Date.now() + seconds * 1000;
-        print(`Java gameplay observed; capturing the full ${seconds}-second scene.`);
-      }
-      const log = await logText(game.log);
-      if (client === "native" && nativeSessionEnded(await logText(proxyLog), allowTransfers)) break;
-      if (clientSessionFailed(log, allowTransfers)) break;
-      await Bun.sleep(500);
-    }
+        return undefined;
+      },
+    });
     await writeFile(join(directory, "client.log"), await logText(game.log), { mode: 0o600 });
     try {
       await ui(["screenshot", "scene"], directory, client === "native" ? "bedrock" : "java");
@@ -1053,10 +1133,6 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
       );
     }
     unexpectedClientExit = !alive(gamePid);
-    if (waitingForJavaSpawn && !stop.signal.aborted && !unexpectedClientExit)
-      throw new Error(
-        "The Java client never reached initialized gameplay; the requested scene timer did not start. Read its private logs and screenshot.",
-      );
   } finally {
     try {
       await cleanupReplaySession({
@@ -1117,6 +1193,14 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
         `The native recorder failed: ${failure[1]}. This capture is incomplete; read its private proxy log.`,
       );
   }
+  if (sceneResult === "relay-ended")
+    throw new Error(
+      "The relay exited or closed the connection before the scene deadline. Read the private relay logs and any partial journal.",
+    );
+  if (sceneResult === "not-ready")
+    throw new Error(
+      `The ${client === "native" ? "native" : "Java"} client never reached initialized gameplay. Read the private logs and screenshot.`,
+    );
   if (
     client === "native" &&
     /Native pack observation failed:/u.test(await logText(join(directory, "proxy.log")))
@@ -1133,7 +1217,7 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
     throw new Error(
       "Native pack reconstruction did not finish before shutdown. The raw recording is preserved; read its private proxy log.",
     );
-  if (unexpectedClientExit || stop.signal.aborted)
+  if (unexpectedClientExit || sceneResult === "cancelled" || stop.signal.aborted)
     throw new Error(
       "The client exited or the run was cancelled before normal cleanup. Read its private client log.",
     );
@@ -1308,17 +1392,19 @@ async function removeTemporaryBuilds() {
   for (const build of temporaryBuilds) await rm(build, { recursive: true, force: true });
 }
 
-try {
+if (import.meta.main) {
   try {
-    await main();
-  } finally {
     try {
-      await removeTemporaryBuilds();
+      await main();
     } finally {
-      releaseCancellation?.();
+      try {
+        await removeTemporaryBuilds();
+      } finally {
+        releaseCancellation?.();
+      }
     }
+  } catch (error: unknown) {
+    printError(error instanceof Error ? error.message : error);
+    process.exitCode = 1;
   }
-} catch (error: unknown) {
-  printError(error instanceof Error ? error.message : error);
-  process.exitCode = 1;
 }

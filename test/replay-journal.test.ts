@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -55,6 +55,55 @@ describe("private Bedrock packet journals", () => {
         join(import.meta.dir, "../src/replay/java/net/pistonmaster/stackanvil/replay/PacketJournal.java"),
         join(import.meta.dir, "fixtures/LongJournalSelfTest.java")]);
       await execute("java", ["-cp", directory, "net.pistonmaster.stackanvil.replay.LongJournalSelfTest", file]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 15_000);
+  test("rejects the first append past the journal entry ceiling and keeps the written prefix readable", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "stackanvil-journal-ceiling-"));
+    try {
+      const packageDirectory = join(directory, "net/pistonmaster/stackanvil/replay");
+      await mkdir(packageDirectory, { recursive: true });
+      const file = join(directory, "scene.sbr");
+      const selfTest = join(packageDirectory, "CeilingJournalSelfTest.java");
+      await writeFile(selfTest, [
+        "package net.pistonmaster.stackanvil.replay;",
+        "",
+        "import java.io.IOException;",
+        "import java.nio.file.Path;",
+        "import java.util.Arrays;",
+        "",
+        "public final class CeilingJournalSelfTest {",
+        "    public static void main(String[] args) throws Exception {",
+        "        Path file = Path.of(args[0]);",
+        "        try (var journal = new PacketJournal(file, 2193, 2)) {",
+        "            journal.append(true, new byte[]{11, 1});",
+        "            journal.append(true, new byte[]{9, 2});",
+        "            requireRejected(journal);",
+        "            requireRejected(journal);",
+        "        }",
+        "        var entries = PacketJournal.read(file, 2193);",
+        "        if (entries.size() != 2 || !Arrays.equals(entries.get(1).payload(), new byte[]{9, 2}))",
+        "            throw new AssertionError(\"Rejected append damaged the complete journal prefix\");",
+        "        System.out.println(\"PASS journal entry ceiling rejects the first extra append and preserves the prefix\");",
+        "    }",
+        "",
+        "    private static void requireRejected(PacketJournal journal) throws Exception {",
+        "        try {",
+        "            journal.append(true, new byte[]{9, 3});",
+        "            throw new AssertionError(\"Wrote an entry past the journal ceiling\");",
+        "        } catch (IOException expected) {",
+        "        }",
+        "    }",
+        "}",
+      ].join("\n"));
+      await execute("javac", ["-d", directory,
+        join(import.meta.dir, "../src/replay/java/net/pistonmaster/stackanvil/replay/PrivateFiles.java"),
+        join(import.meta.dir, "../src/replay/java/net/pistonmaster/stackanvil/replay/PacketJournal.java"),
+        selfTest]);
+      const { stdout } = await execute("java", ["-cp", directory, "net.pistonmaster.stackanvil.replay.CeilingJournalSelfTest", file]);
+      expect(stdout.trim()).toBe("PASS journal entry ceiling rejects the first extra append and preserves the prefix");
+      expect(summarizeJournal(await readFile(file))).toMatchObject({ clientbound: 2, serverbound: 0, ids: { 9: 1, 11: 1 } });
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

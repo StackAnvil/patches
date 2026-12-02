@@ -29,6 +29,21 @@ interface Entry {
   nanos: bigint;
   payload: Buffer;
 }
+
+/** Iterate frames after summarizeJournal has validated their boundaries. */
+function* journalEntries(bytes: Buffer): Generator<Entry> {
+  let offset = 8;
+  while (offset < bytes.length) {
+    const direction = bytes.readUInt8(offset);
+    const nanos = bytes.readBigInt64BE(offset + 1);
+    const length = bytes.readInt32BE(offset + 9);
+    offset += 13;
+    const payload = bytes.subarray(offset, offset + length);
+    offset += length;
+    yield { direction, nanos, payload };
+  }
+}
+
 export interface FormFixtureRequest {
   id: number;
   json: string;
@@ -177,6 +192,25 @@ function rewritePacks(
   return Buffer.concat(output);
 }
 
+export function summarizeFormFixtureJournal(bytes: Buffer) {
+  const summary = summarizeJournal(bytes);
+  if (summary.protocol !== protocol) throw new Error("Fixture requires protocol 2193.");
+  let origin: bigint | undefined;
+  let finalFrame: bigint | undefined;
+  // Match ReplayServer's scene selection and its first resource-pack stack origin.
+  for (const entry of journalEntries(bytes)) {
+    if (entry.direction !== 1) continue;
+    const id = new Reader(entry.payload).uint() & 1023;
+    if (id === 7) origin ??= entry.nanos;
+    if ([3, 5, 6, 7, 82, 83, 85, 143].includes(id)) continue;
+    if (id === 2 && entry.payload.length === 5 && entry.payload[4] === 0) continue;
+    finalFrame = entry.nanos;
+  }
+  if (origin === undefined || finalFrame === undefined)
+    throw new Error("Fixture requires a resource-pack stack and a replay scene.");
+  return { summary, playbackSeconds: Math.max(0, Number(finalFrame - origin) / 1e9) };
+}
+
 /** Controlled synthetic mixed provenance: recorded bootstrap plus captured forms and accepted pack exports. */
 export function buildFormFixtureJournal(
   bytes: Buffer,
@@ -223,21 +257,13 @@ export function buildFormFixtureJournal(
   const found = new Set<string>();
   const entries: Entry[] = [];
   const cutoff = BigInt(bootstrapSeconds) * 1_000_000_000n;
-  let offset = 8;
-  while (offset < bytes.length) {
-    const direction = bytes.readUInt8(offset);
-    const nanos = bytes.readBigInt64BE(offset + 1);
-    const length = bytes.readInt32BE(offset + 9);
-    offset += 13;
-    const payload = bytes.subarray(offset, offset + length);
-    offset += length;
-    if (nanos > cutoff) continue;
-    const id = new Reader(payload).uint();
+  for (const entry of journalEntries(bytes)) {
+    if (entry.nanos > cutoff) break;
+    const id = new Reader(entry.payload).uint();
     if (id === 100 || id === 101) throw new Error("Bootstrap already contains a form exchange.");
     entries.push({
-      direction,
-      nanos,
-      payload: direction ? rewritePacks(payload, replacements, found) : payload,
+      ...entry,
+      payload: entry.direction ? rewritePacks(entry.payload, replacements, found) : entry.payload,
     });
   }
   for (const name of replacements.keys()) {
@@ -385,6 +411,12 @@ async function boundedFile(source: string, limit: number): Promise<Buffer> {
     await file.close();
   }
 }
+
+export async function readFormFixturePlaybackSeconds(directory: string): Promise<number> {
+  const journal = await boundedFile(join(directory, "packets.sbr"), maxJournalBytes);
+  return summarizeFormFixtureJournal(journal).playbackSeconds;
+}
+
 async function freshOutput(output: string, privateRoot: string): Promise<void> {
   const state = await lstat(privateRoot);
   if (
@@ -577,7 +609,7 @@ export const prepareFormFixture = (
           uiFiles: pack.uiFiles,
         })),
         inputs,
-        summary: summarizeJournal(journal),
+        ...summarizeFormFixtureJournal(journal),
         changes: [
           "recorded bootstrap cutoff",
           "declared decrypted pack identity/size replacements",

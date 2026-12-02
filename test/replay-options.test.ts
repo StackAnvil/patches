@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { requireSessionOptions } from "../src/replay/options.ts";
+import { fixtureTimelineSeconds } from "../src/replay/cli.ts";
 
 test("accepts the documented recording and replay options", () => {
   for (const args of [
@@ -41,4 +42,18 @@ test("rejects a repeated option whose later value would be ignored", () => {
   expect(() => {
     requireSessionOptions(["--seconds", "30", "--seconds", "200"]);
   }).toThrow("Repeated server-replay option: --seconds");
+});
+
+test("clamps a long fixture default window to the replay limit", () => {
+  expect(fixtureTimelineSeconds(1_150, undefined, 1_200)).toBe(1_200);
+  expect(fixtureTimelineSeconds(1_200, undefined, 1_200)).toBe(1_200);
+});
+
+test("rejects a fixture timeline beyond the replay limit instead of demanding an invalid --seconds", () => {
+  expect(() => fixtureTimelineSeconds(1_201, undefined, 1_200)).toThrow(
+    "form fixture timeline exceeds the replay limit of 1200 seconds",
+  );
+  expect(() => fixtureTimelineSeconds(1_201, "1200", 1_200)).toThrow(
+    "form fixture timeline exceeds the replay limit of 1200 seconds",
+  );
 });
