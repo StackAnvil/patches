@@ -368,6 +368,47 @@ index 0000000000000000000000000000000000000000..c45995e8c285b8c28442f14e2739153b
 +    }
 +
 +}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/CraftingTableContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/CraftingTableContainer.java
+index e976c2b92bf43a974931dd7e0e79ca7d3113dd56..2255deba8b457c23d7a297b7a69fda2b5a6365a3 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/container/block/CraftingTableContainer.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/CraftingTableContainer.java
+@@ -21,8 +21,8 @@ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.BlockPosition;
+ import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
+ 
+-import net.raphimc.viabedrock.api.model.container.Container;
+ import net.raphimc.viabedrock.api.model.container.CraftingPlacement;
++import net.raphimc.viabedrock.api.model.container.InputContainer;
+ import net.raphimc.viabedrock.api.model.container.NativeCraftingOutput;
+ import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
+ import net.raphimc.viabedrock.api.util.PacketFactory;
+@@ -46,7 +46,13 @@ import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
+ 
+ import java.util.List;
+ 
+-public final class CraftingTableContainer extends Container {
++/**
++ * The crafting grid is a temporary input: like the native client, closing the table returns each grid stack to the
++ * player inventory through a request before the close, as the server keeps unreturned grid items out of reach.
++ */
++public final class CraftingTableContainer extends InputContainer {
++
++    private static final int[] GRID = {32, 33, 34, 35, 36, 37, 38, 39, 40};
+ 
+     public CraftingTableContainer(
+             final UserConnection user,
+@@ -74,6 +80,11 @@ public final class CraftingTableContainer extends Container {
+         throw new IllegalArgumentException("Invalid crafting table slot: " + slot);
+     }
+ 
++    @Override
++    protected int[] inputSlots() {
++        return GRID;
++    }
++
+     @Override
+     public int javaSlot(final int slot) {
+         return slot == 50 ? 0 : slot >= 32 && slot <= 40 ? slot - 31 : super.javaSlot(slot);
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/entity/MerchantContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/entity/MerchantContainer.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..ae295bc3db5e77b8a042725eb2736d4139cfe542
@@ -1678,10 +1719,10 @@ index 0000000000000000000000000000000000000000..2cc3fc5b5c2927cf78debe5d192b8f9d
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/InputContainerCloseTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/InputContainerCloseTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0620f447a7141790e5c953baba0ef1b8505d59c1
+index 0000000000000000000000000000000000000000..24f458b3503eda0b908352eaba7bb8016505d277
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/InputContainerCloseTest.java
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,123 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -1692,17 +1733,22 @@ index 0000000000000000000000000000000000000000..0620f447a7141790e5c953baba0ef1b8
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import net.raphimc.viabedrock.ViaBedrock;
 +import net.raphimc.viabedrock.api.model.container.Container;
++import net.raphimc.viabedrock.api.model.container.block.CraftingTableContainer;
 +import net.raphimc.viabedrock.api.model.container.entity.MerchantContainer;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.TextProcessingEventOrigin;
 +import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.TradeOffer;
++import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
 +import net.raphimc.viabedrock.protocol.packet.InventoryPackets;
++import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
 +import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
 +import org.mockito.MockedStatic;
 +
 +import java.util.HashMap;
@@ -1758,9 +1804,50 @@ index 0000000000000000000000000000000000000000..0620f447a7141790e5c953baba0ef1b8
 +        }
 +    }
 +
++    @Test
++    void closingCraftingTableReturnsGridItemsBeforeClosing() {
++        final Map<Class<?>, Object> storage = new HashMap<>();
++        final UserConnection user = mock(UserConnection.class);
++        when(user.get(any())).thenAnswer(call -> storage.computeIfAbsent(call.getArgument(0), key -> mock(key)));
++        try (MockedStatic<PacketFactory> packets = mockStatic(PacketFactory.class)) {
++            final InventoryTracker inventory = new InventoryTracker(user);
++            final InventoryRequestTracker requests = new InventoryRequestTracker(user);
++            storage.put(InventoryTracker.class, inventory);
++            storage.put(InventoryRequestTracker.class, requests);
++            requests.setPredictingClick(true);
++            when(((ItemRewriter) user.get(ItemRewriter.class)).maxStackSize(any())).thenReturn(64);
++            final CraftingTableContainer table = new CraftingTableContainer(user, (byte) 5, null, null);
++            inventory.setCurrentContainer(table);
++            final BedrockItem log = new BedrockItem(17, (short) 0, (byte) 1);
++            log.setNetId(7);
++            table.setItem(32, log);
++
++            // Native returns the grid to the first free hotbar slot; the server keeps an unreturned stack in the grid.
++            table.beginClose();
++            final ArgumentCaptor<ItemStackRequestInfo[]> sent = ArgumentCaptor.forClass(ItemStackRequestInfo[].class);
++            packets.verify(() -> PacketFactory.sendBedrockInventoryRequest(eq(user), sent.capture()));
++            final ItemStackRequestInfo request = sent.getValue()[0];
++            final ItemStackRequestAction.PlaceAction place = (ItemStackRequestAction.PlaceAction) request.actions().getFirst();
++            assertEquals(1, place.count());
++            assertEquals(ContainerEnumName.CraftingInputContainer, place.source().container().name());
++            assertEquals(32, place.source().slot());
++            assertEquals(7, place.source().stackNetworkId());
++            assertEquals(ContainerEnumName.CombinedHotbarAndInventoryContainer, place.destination().container().name());
++            assertEquals(0, place.destination().slot());
++            assertTrue(table.getItem(32).isEmpty());
++            assertEquals(log, inventory.getInventoryContainer().getItem(0));
++            packets.verify(() -> PacketFactory.sendBedrockContainerClose(any(), anyByte(), any()), never());
++
++            table.handleResponse(request.requestId(), true);
++            requests.removeRequest(request.requestId());
++            requests.drainQueuedInteractions();
++            packets.verify(() -> PacketFactory.sendBedrockContainerClose(user, (byte) 5, ContainerType.NONE), times(1));
++        }
++    }
++
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTrackerTest.java
-index 00c77ef957863db35e54ad4890f4e88dc616292c..4c4e2f7a2297a05f06565df73e04ed512cc090db 100644
+index ee33e897a059d3c136cd585ce1b54c35822e98f4..6ce8fd1a58adbdd4188a83324b532ad1c1f147f0 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTrackerTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTrackerTest.java
 @@ -22,6 +22,7 @@ import com.viaversion.viaversion.api.connection.UserConnection;
@@ -1771,8 +1858,8 @@ index 00c77ef957863db35e54ad4890f4e88dc616292c..4c4e2f7a2297a05f06565df73e04ed51
  import net.raphimc.viabedrock.api.model.container.block.CraftingTableContainer;
  import net.raphimc.viabedrock.api.model.container.block.EnchantmentContainer;
  import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
-@@ -391,11 +392,13 @@ class InventoryRequestTrackerTest {
-         storage.put(InventoryTracker.class, inventory);
+@@ -392,11 +393,13 @@ class InventoryRequestTrackerTest {
+         storage.put(CraftingDataTracker.class, mock(CraftingDataTracker.class));
          final Container[] containers = {
              new CraftingTableContainer(user, (byte) 5, null, null),
 -            new EnchantmentContainer(user, (byte) 6, null, null)
