@@ -1,7 +1,7 @@
 import { copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { basename, delimiter, join } from "node:path";
 import { createHash } from "node:crypto";
-import { constants, existsSync } from "node:fs";
+import { constants, existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { Effect, Schema } from "effect";
 import { parseJson, encodeIndentedJson, required } from "./guards.ts";
@@ -130,14 +130,28 @@ async function javaHome(version: string): Promise<string> {
   throw new Error(`Java ${version} is missing. Set STACKANVIL_JAVA_${version} to a JDK home.`);
 }
 
-/** JVM options that the checked-in Gradle wrapper scripts set before the wrapper main class. */
-const gradleWrapperJvmOptions = ["-Xmx64m", "-Xms64m", "-Dorg.gradle.appname=gradlew"];
+/** Splits JVM options the way `cmd.exe` expands an unquoted `%VARIABLE%` into arguments. */
+function windowsArguments(text: string | undefined): string[] {
+  if (!text) return [];
+  return [...text.matchAll(/(?:"[^"]*"|[^\s"])+/gu)].map((match) => match[0].replaceAll('"', ""));
+}
+
+/** The checkout's own `DEFAULT_JVM_OPTS`, or the options Gradle's wrapper script ships with. */
+function wrapperDefaultJvmOptions(directory: string): string[] {
+  const script = join(directory, "gradlew.bat");
+  if (existsSync(script)) {
+    const line = /^set DEFAULT_JVM_OPTS=(.*)$/mu.exec(readFileSync(script, "utf8"));
+    if (line) return windowsArguments(line[1]?.trim());
+  }
+  return ["-Xmx64m", "-Xms64m"];
+}
 
 /**
  * The Gradle wrapper command for a checkout. Windows cannot execute `gradlew.bat` without a
  * shell, and `cmd.exe` expands `%NAME%` in paths and arguments before Gradle sees them. Launch
  * the checked-in wrapper JAR with the target JDK instead, passing every argument literally.
- * The wrapper JAR keeps its own `gradle/wrapper` layout in each target checkout.
+ * Like `gradlew.bat`, it passes the checkout's `DEFAULT_JVM_OPTS`, then `JAVA_OPTS` and
+ * `GRADLE_OPTS`. The wrapper JAR keeps its own `gradle/wrapper` layout in each target checkout.
  */
 export function gradleCommand(
   args: string[],
@@ -154,7 +168,10 @@ export function gradleCommand(
   return {
     program: join(home, "bin", "java.exe"),
     args: [
-      ...gradleWrapperJvmOptions,
+      ...wrapperDefaultJvmOptions(directory),
+      ...windowsArguments(environment["JAVA_OPTS"]),
+      ...windowsArguments(environment["GRADLE_OPTS"]),
+      "-Dorg.gradle.appname=gradlew",
       "-classpath",
       wrapper,
       "org.gradle.wrapper.GradleWrapperMain",

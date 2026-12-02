@@ -57,27 +57,38 @@ test("the target JDK replaces the host runtime without changing the host environ
   expect(process.env["PATH"]).toBe(hostPath);
 });
 
-test("Windows launches the wrapper JAR with the target JDK and keeps arguments literal", async () => {
+test("Windows launches the wrapper JAR with the checkout and user JVM options and literal arguments", async () => {
   const home = await jdk("17.0.15");
   const project = await mkdtemp(join(tmpdir(), "stackanvil-gradle-"));
   directories.push(project);
   await mkdir(join(project, "gradle", "wrapper"), { recursive: true });
   const wrapper = join(project, "gradle", "wrapper", "gradle-wrapper.jar");
   await writeFile(wrapper, "");
+  await writeFile(
+    join(project, "gradlew.bat"),
+    '@rem Add default JVM options here.\r\nset DEFAULT_JVM_OPTS="-Xmx128m" "-Xms64m"\r\n',
+  );
   // cmd.exe would expand %USERNAME% before Gradle saw the path.
   const literal = "C:\\Users\\%USERNAME%\\gradle";
   expect(
     gradleCommand(
       ["--no-daemon", `-PstackanvilMavenRepo=${literal}`, literal],
       project,
-      { JAVA_HOME: home },
+      {
+        JAVA_HOME: home,
+        JAVA_OPTS: '-Dfile.encoding=UTF-8 "-Djava.io.tmpdir=C:\\Build Temp"',
+        GRADLE_OPTS: "-Dorg.gradle.debug=false",
+      },
       "win32",
     ),
   ).toEqual({
     program: join(home, "bin", "java.exe"),
     args: [
-      "-Xmx64m",
+      "-Xmx128m",
       "-Xms64m",
+      "-Dfile.encoding=UTF-8",
+      "-Djava.io.tmpdir=C:\\Build Temp",
+      "-Dorg.gradle.debug=false",
       "-Dorg.gradle.appname=gradlew",
       "-classpath",
       wrapper,
