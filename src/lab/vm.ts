@@ -20,14 +20,16 @@ import { artifact } from "../client-artifacts.ts";
 import { bundlePrism } from "../prism.ts";
 import { displayEnv, silentSink } from "./display.ts";
 import {
-  clickPointer,
+  clickPointerEffect,
   keyEvents,
   QmpError,
   validateHoldMs,
   withNamedQmp,
+  withNamedQmpEffect,
   type QmpCommand,
 } from "./qmp.ts";
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
+import { labError, labIO, labValue } from "./effect-runtime.ts";
 import { errorCode, parseJson } from "../guards.ts";
 import { print } from "../output.ts";
 import { execFileAsync as execute } from "../process.ts";
@@ -158,9 +160,12 @@ async function privateDirectory(path: string): Promise<void> {
   await chmod(path, 0o700);
 }
 
-async function loadSpec(selected: Guest): Promise<VmSpec> {
+async function loadSpec(selected: Guest, signal?: AbortSignal): Promise<VmSpec> {
   const spec = validateSpec(
-    parseJson(VmSpecSchema, await readFile(join(directory(selected), "profile.json"), "utf8")),
+    parseJson(
+      VmSpecSchema,
+      await readFile(join(directory(selected), "profile.json"), { encoding: "utf8", signal }),
+    ),
   );
   if (spec.guest !== selected) throw new Error("VM profile belongs to another guest.");
   return spec;
@@ -414,7 +419,34 @@ export function shareResponse(pathname: string, path: string): Response {
   });
 }
 
-export async function vmMain(args: string[]): Promise<void> {
+export const vmMain = Effect.fn("Lab.vm")(function* (args: string[]) {
+  const [action, selectedText, ...rest] = args;
+  if (action !== "click") return yield* labIO("main", () => vmMainLegacy(args));
+
+  const selected = yield* labValue("main", () => guest(selectedText));
+  const spec = yield* labIO("main", (signal) => loadSpec(selected, signal));
+  if (!(yield* labIO("main", () => running(spec))))
+    return yield* labError(
+      "main",
+      new Error(`${selected} is stopped. Run bun run lab vm start ${selected}.`),
+    );
+  if (rest.length < 2 || rest.length > 4)
+    return yield* labError(
+      "main",
+      new Error("Usage: bun run lab vm click <guest> <x> <y> [left|right|middle] [hold-ms]"),
+    );
+  const button = rest[2] ?? "left";
+  const holdMs = yield* labValue("main", () => {
+    const duration = Number(rest[3] ?? 100);
+    validateHoldMs(duration);
+    return duration;
+  });
+  return yield* withNamedQmpEffect(controlPath(selected), spec.name, (command) =>
+    clickPointerEffect(command, Number(rest[0]), Number(rest[1]), button, holdMs),
+  ).pipe(Effect.mapError((error) => labError("main", error)));
+});
+
+async function vmMainLegacy(args: string[]): Promise<void> {
   const [action, selectedText, ...rest] = args;
   if (["doctor", "artifacts", "serve"].includes(action ?? "") && args.length !== 1)
     throw new Error("This VM command does not accept extra arguments.");
@@ -439,7 +471,7 @@ export async function vmMain(args: string[]): Promise<void> {
   }
   if (
     !action ||
-    !["prepare", "start", "status", "stop", "view", "screenshot", "key", "click"].includes(action)
+    !["prepare", "start", "status", "stop", "view", "screenshot", "key"].includes(action)
   ) {
     throw new Error(
       "Usage: bun run lab vm <doctor|prepare|start|status|stop|view|screenshot|key|click|artifacts|serve> [windows|macos] [arguments]",
@@ -602,17 +634,6 @@ export async function vmMain(args: string[]): Promise<void> {
     validateHoldMs(holdMs);
     const keys = keyEvents(chord);
     await control(spec, (command) => command("send-key", { keys, "hold-time": holdMs }));
-    return;
-  }
-  if (action === "click") {
-    if (rest.length < 2 || rest.length > 4)
-      throw new Error("Usage: bun run lab vm click <guest> <x> <y> [left|right|middle] [hold-ms]");
-    const button = rest[2] ?? "left";
-    const holdMs = Number(rest[3] ?? 100);
-    validateHoldMs(holdMs);
-    await control(spec, (command) =>
-      clickPointer(command, Number(rest[0]), Number(rest[1]), button, holdMs),
-    );
     return;
   }
   throw new Error(
