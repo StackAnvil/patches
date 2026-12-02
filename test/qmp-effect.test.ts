@@ -132,7 +132,10 @@ test("cancelling lab vm click waits for QMP to acknowledge button-up", () => {
       const exists = spyOn(fs, "existsSync").mockImplementation(
         (file) => file === pidPath || existsSync(file),
       );
-      const read = spyOn(fsPromises, "readFile").mockImplementation(((file, options) => {
+      const read = spyOn(fsPromises, "readFile").mockImplementation(((
+        file: Parameters<typeof readFile>[0],
+        options: Parameters<typeof readFile>[1],
+      ) => {
         if (file === profilePath) return Promise.resolve(profile);
         if (file === pidPath) return Promise.resolve("42");
         if (file === "/proc/42/cmdline") return Promise.resolve(`qemu\0-name\0${name}\0`);
