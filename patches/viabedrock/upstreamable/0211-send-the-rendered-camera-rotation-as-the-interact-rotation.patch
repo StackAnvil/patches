@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:54:44 +0100
+Subject: [PATCH] feat(input): send the rendered camera rotation as the
+ interact rotation
+
+PlayerAuthInput carries an interact rotation next to the player rotation.
+ViaBedrock copied the player rotation into it, so both fields always
+matched. The native client never sends that: in a 1.26.60.5 Windows
+recording, 7 of 1623 packets had equal values, all at yaw zero.
+
+The native interact rotation is the rotation the camera last rendered.
+On the tick that a mouse turn arrives it trails the player rotation,
+between 83 and 99 percent of the way, because the last frame blended the
+previous and current tick rotations. On later ticks it settles. Both
+angles are then rounded down to a 1/65536 turn, the index step of the
+65536-entry sine table: floor(degrees * (float) (pi / 180) * 10430.378F).
+That rounding picked the native step for all 20 settled samples,
+including an exact step multiple that drops one step and a yaw of
+-0.00002 that becomes -0.0055.
+
+The camera derives the interact yaw as atan2(z, x) - 90 degrees from its
+look vector, so it lies in (-270, 90]. Native yaws of 114.15 and 132.46
+were sent as -245.86 and -227.54. Shifting the wrapped yaw into that
+range before the step matched those samples bit for bit.
+
+CameraRotationProvider lets a rendering platform report the blended
+rotation. The default reports the latest player rotation, so proxies
+send the settled native value without the one-tick trail. Native values
+also carry float noise below 0.0003 degrees from the camera's angle
+conversion. That conversion was not recovered, so the sent angles are
+the exact steps.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/util/BedrockTrigonometry.java b/src/main/java/net/raphimc/viabedrock/api/util/BedrockTrigonometry.java
+index cafca05f88d60fdd5b562cbd9da6db327f86a401..1a694d0a6ff82555e5d1aecbc62bb0155d3801b0 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/util/BedrockTrigonometry.java
++++ b/src/main/java/net/raphimc/viabedrock/api/util/BedrockTrigonometry.java
+@@ -5,10 +5,11 @@
+  */
+ package net.raphimc.viabedrock.api.util;
+ 
+-/** The native float lookup shared by actor expressions and view bobbing. */
++/** The native float lookup shared by actor expressions, view bobbing and the camera's angle step. */
+ public final class BedrockTrigonometry {
+ 
+     private static final float[] SINE = BedrockSineTable.create();
++    private static final float DEGREES_TO_RADIANS = (float) (Math.PI / 180D);
+ 
+     private BedrockTrigonometry() {
+     }
+@@ -21,6 +22,26 @@ public final class BedrockTrigonometry {
+         return SINE[index(radians * 10430.378F + 16384F)];
+     }
+ 
++    /**
++     * Rounds an angle in degrees down to the camera's 1/65536-turn step. The native interact rotation lies on this
++     * step, rounded toward negative infinity, so -0.00002 becomes -0.0055 and an exact multiple can drop one step.
++     */
++    public static float cameraStep(final float degrees) {
++        return (float) Math.floor(degrees * DEGREES_TO_RADIANS * 10430.378F) * (360F / 65536F);
++    }
++
++    /**
++     * Converts a yaw to the native interact yaw. The camera derives it as atan2(z, x) - 90 degrees from its look
++     * vector, so it lies in (-270, 90]: a yaw of 132.46 is sent as -227.54. It then takes the camera step.
++     */
++    public static float interactYaw(final float yaw) {
++        float wrapped = MathUtil.wrapDegrees(yaw);
++        if (wrapped > 90F) {
++            wrapped -= 360F;
++        }
++        return cameraStep(wrapped);
++    }
++
+     private static int index(final float value) {
+         // Native cvttss2si yields INT_MIN for invalid conversions, whose low 16 bits are zero.
+         return value >= -0x1p31F && value < 0x1p31F ? (int) value & 65535 : 0;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index 0bd88ebc29e3030e9d3eceb5f62d4956e355172f..d51932560d586c1d64482d2e9fd7eed1db0d7521 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -47,6 +47,7 @@ import net.raphimc.viabedrock.protocol.provider.NettyPipelineProvider;
+ import net.raphimc.viabedrock.protocol.provider.ResourcePackProvider;
+ import net.raphimc.viabedrock.protocol.provider.BuiltinResourcePackProvider;
+ import net.raphimc.viabedrock.protocol.provider.SkinProvider;
++import net.raphimc.viabedrock.protocol.provider.CameraRotationProvider;
+ import net.raphimc.viabedrock.protocol.provider.EmoteProvider;
+ import net.raphimc.viabedrock.protocol.provider.ResourcePackDownloadProvider;
+ import net.raphimc.viabedrock.protocol.rewriter.InventoryTransactionRewriter;
+@@ -154,6 +155,7 @@ public class BedrockProtocol
+         providers.register(BuiltinResourcePackProvider.class, new BuiltinResourcePackProvider());
+         providers.register(SkinProvider.class, new SkinProvider());
+         providers.register(EmoteProvider.class, new EmoteProvider());
++        providers.register(CameraRotationProvider.class, new CameraRotationProvider());
+         providers.register(ResourcePackDownloadProvider.class, new ResourcePackDownloadProvider());
+ 
+         if (!ViaBedrock.getConfig().getBlobCacheMode().equals(ViaBedrockConfig.BlobCacheMode.DISABLED) && !providers.get(BlobCacheProvider.class).hasBlob(0L)) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index a092b860a107d376a8f86d6f9035c09e6114e16c..b4adb06e6a6cd961868144a8cda595b014c802ed 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -41,6 +41,7 @@ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.api.util.BitSets;
+ import net.raphimc.viabedrock.api.util.EnumUtil;
++import net.raphimc.viabedrock.api.util.BedrockTrigonometry;
+ import net.raphimc.viabedrock.api.util.MathUtil;
+ import net.raphimc.viabedrock.api.util.PacketFactory;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+@@ -69,6 +70,7 @@ import net.raphimc.viabedrock.protocol.model.BedrockItem;
+ import net.raphimc.viabedrock.protocol.model.ItemUseModifiers;
+ import net.raphimc.viabedrock.protocol.model.Position2f;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.provider.CameraRotationProvider;
+ import net.raphimc.viabedrock.protocol.provider.EmoteProvider;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.GameTypeRewriter;
+@@ -927,8 +929,10 @@ public final class ClientPlayerPackets {
+             wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, InputMode.Mouse.getValue()); // input mode
+             wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, ClientPlayMode.Screen.getValue()); // play mode
+             wrapper.write(BedrockTypes.VAR_INT, NewInteractionModel.Touch.getValue()); // interaction mode
+-            wrapper.write(BedrockTypes.FLOAT_LE, clientPlayer.rotation().x()); // interact pitch
+-            wrapper.write(BedrockTypes.FLOAT_LE, clientPlayer.rotation().y()); // interact yaw
++            final Position2f interactRotation = Via.getManager().getProviders().get(CameraRotationProvider.class)
++                    .renderedRotation(wrapper.user(), clientPlayer.rotation());
++            wrapper.write(BedrockTypes.FLOAT_LE, BedrockTrigonometry.cameraStep(interactRotation.x())); // interact pitch
++            wrapper.write(BedrockTypes.FLOAT_LE, BedrockTrigonometry.interactYaw(interactRotation.y())); // interact yaw
+             predictionStorage.remember(clientPlayer.age(), predictions.clockFrame());
+             wrapper.write(BedrockTypes.UNSIGNED_VAR_LONG, (long) clientPlayer.age()); // tick
+             wrapper.write(BedrockTypes.POSITION_3F, velocity); // delta
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProvider.java b/src/main/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProvider.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a36e56bcb147e4ec1f6bc67fa0fb1ff5b7fdc673
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/provider/CameraRotationProvider.java
+@@ -0,0 +1,30 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.provider;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.platform.providers.Provider;
++import net.raphimc.viabedrock.protocol.model.Position2f;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++/**
++ * Reports the player rotation that the client's camera last rendered. The Bedrock client sends that rotation as the
++ * interact rotation of each input packet, so it trails the player rotation for one tick after a turn. Platforms that
++ * render frames can blend the previous and current tick rotations at the last frame. The default has no frame
++ * information and uses the latest player rotation.
++ */
++public class CameraRotationProvider implements Provider {
++
++    /**
++     * Returns the rendered pitch and yaw in degrees.
++     *
++     * @param rotation the latest player pitch, yaw and head yaw
++     */
++    public Position2f renderedRotation(final UserConnection user, final Position3f rotation) {
++        return new Position2f(rotation.x(), rotation.y());
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/util/BedrockTrigonometryTest.java b/src/test/java/net/raphimc/viabedrock/api/util/BedrockTrigonometryTest.java
+index dbf1f687ad7aa64c1193a9d41a8c0b2bcb3372e2..5fbfa10fe0302bfbd0e0343ef56b9fc471af1a9b 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/util/BedrockTrigonometryTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/util/BedrockTrigonometryTest.java
+@@ -90,4 +90,24 @@ class BedrockTrigonometryTest {
+         }
+     }
+ 
++    @Test
++    void roundsInteractAnglesDownToTheNativeCameraStep() {
++        // Settled player and interact angles from a native 1.26.60.5 Windows recording. The native values carry
++        // float noise below 0.0003 degrees; a wrong rounding direction is off by a whole 0.0055-degree step.
++        for (final float[] pair : new float[][]{
++                {25.985107421875F, 25.98265838623047F}, {26.50482177734375F, 26.504493713378906F},
++                {81.0736083984375F, 81.06808471679688F}, {-0.0000152587890625F, -0.00550079345703125F},
++                {0F, 0F}, {10.394058227539062F, 10.393229484558105F}, {12.2130126953125F, 12.2115478515625F}}) {
++            assertEquals(pair[1], BedrockTrigonometry.cameraStep(pair[0]), 0.0003F, "angle " + pair[0]);
++        }
++    }
++
++    @Test
++    void sendsInteractYawInTheNativeAtan2Range() {
++        // Native 1.26.60.5 interact yaws past 90 degrees, which the client reports below -180.
++        assertEquals(-227.537841796875F, BedrockTrigonometry.interactYaw(132.46481323242188F));
++        assertEquals(-245.8575439453125F, BedrockTrigonometry.interactYaw(114.14572143554688F));
++        assertEquals(0.6591796875F, BedrockTrigonometry.interactYaw(0.662322998046875F), 0.00001F);
++    }
++
+ }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java
+index 3bcad7f15abae3f52ef9c8b22500de7d6d026229..118d9889945b7d7bac7a81cbafecc00efe13ae83 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java
+@@ -49,6 +49,7 @@ import net.raphimc.viabedrock.protocol.model.EntityLink;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ActorLinkType;
+ import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
+ import net.raphimc.viabedrock.protocol.rewriter.InventoryTransactionRewriter;
++import net.raphimc.viabedrock.protocol.provider.CameraRotationProvider;
+ import net.raphimc.viabedrock.protocol.provider.EmoteProvider;
+ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.NativeSkinStorage;
+@@ -936,6 +937,7 @@ class CompletedFramePositionTest {
+             final ViaProviders providers = mock(ViaProviders.class);
+             when(this.manager.getProviders()).thenReturn(providers);
+             when(providers.get(EmoteProvider.class)).thenReturn(mock(EmoteProvider.class));
++            when(providers.get(CameraRotationProvider.class)).thenReturn(new CameraRotationProvider());
+             when(this.user.getProtocolInfo()).thenReturn(this.info);
+             when(this.info.getClientState()).thenReturn(State.PLAY);
+             when(this.info.getServerState()).thenReturn(State.PLAY);

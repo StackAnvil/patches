@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 09:56:36 +0100
+Subject: [PATCH] feat(input): report the rendered rotation as the Bedrock
+ interact rotation
+
+ViaBedrock's CameraRotationProvider asks for the player rotation that the
+camera last rendered, which the native client sends as the interact
+rotation of PlayerAuthInput. In a native 1.26.60.5 recording it trails a
+mouse turn on the next packet by 1 to 17 percent and matches on the
+packets after that.
+
+Record the player rotation at the end of each client tick, which is the
+rotation that tick's input packet sends. At the start of
+Camera.alignWithEntity, blend that tick rotation with the current
+rotation by the frame's partial tick. Java's previous-tick rotation
+fields cannot be used: Entity.turn moves them with every mouse turn, so a
+blend of them shows no trail. Java's camera also shows the new rotation
+at once, so the blend is computed beside the camera instead of read from
+it. Without a rendered frame for the current player, the provider falls
+back to ViaBedrock's default.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index de7a51644fff3c08b74ecdf129c9df41c0186d7b..3234823898f3bd806b35b96145d0c6e975ccc6a0 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -110,13 +110,16 @@ import com.viaversion.viafabricplus.bedrock.input.BedrockVehiclePredictions;
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockAppearanceStore;
+ import com.viaversion.viafabricplus.bedrock.appearance.ViaFabricPlusBuiltinResourcePackProvider;
+ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
++import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+ import com.viaversion.viaversion.api.Via;
+ import net.raphimc.viabedrock.protocol.provider.NettyPipelineProvider;
+ import net.raphimc.viabedrock.protocol.provider.SkinProvider;
+ import net.raphimc.viabedrock.protocol.provider.BuiltinResourcePackProvider;
++import net.raphimc.viabedrock.protocol.provider.CameraRotationProvider;
+ import net.raphimc.viabedrock.protocol.provider.EmoteProvider;
+ import net.raphimc.viabedrock.protocol.provider.ResourcePackDownloadProvider;
+ import com.viaversion.viafabricplus.bedrock.appearance.ViaFabricPlusEmoteProvider;
++import com.viaversion.viafabricplus.bedrock.input.BedrockRenderedRotation;
+ import com.viaversion.viafabricplus.bedrock.resourcepack.ViaFabricPlusResourcePackDownloadProvider;
+ import org.apache.logging.log4j.LogManager;
+ import org.apache.logging.log4j.Logger;
+@@ -350,6 +353,8 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+         builtinResources.prepare();
+         ClientLifecycleEvents.CLIENT_STOPPING.register(client -> builtinResources.close());
+         Via.getManager().getProviders().use(EmoteProvider.class, new ViaFabricPlusEmoteProvider());
++        Via.getManager().getProviders().use(CameraRotationProvider.class, new BedrockRenderedRotation());
++        ClientTickEvents.END_CLIENT_TICK.register(BedrockRenderedRotation::tick);
+         Via.getManager().getProviders().use(ResourcePackDownloadProvider.class, new ViaFabricPlusResourcePackDownloadProvider());
+     }
+ 
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinBedrockRenderedRotation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinBedrockRenderedRotation.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5cf2994761004208048653ec3eacb2bcc9f95249
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinBedrockRenderedRotation.java
+@@ -0,0 +1,26 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.input;
++
++import com.viaversion.viafabricplus.bedrock.input.BedrockRenderedRotation;
++
++import net.minecraft.client.Camera;
++import net.minecraft.client.Minecraft;
++
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++@Mixin(Camera.class)
++public abstract class MixinBedrockRenderedRotation {
++    @Inject(method = "alignWithEntity", at = @At("HEAD"))
++    private void recordRenderedRotation(final float partialTick, final CallbackInfo ci) {
++        if ((Object) this == Minecraft.getInstance().gameRenderer.mainCamera()) {
++            BedrockRenderedRotation.frame(partialTick);
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRenderedRotation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRenderedRotation.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7175685313fd924fec7abad39837b93d32816eeb
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockRenderedRotation.java
+@@ -0,0 +1,59 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.input;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.player.LocalPlayer;
++import net.minecraft.util.Mth;
++import net.raphimc.viabedrock.protocol.model.Position2f;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.provider.CameraRotationProvider;
++
++/**
++ * Reports the player rotation that the last frame rendered, as the native client sends it for interaction.
++ *
++ * <p>The native camera blends the rotation sent with the previous tick and the current rotation by the frame's
++ * partial tick. After a mouse turn, the next input packet therefore carries a rotation that is only part of the way
++ * there. Java's camera shows the new rotation at once, and {@code Entity.turn} moves the previous-tick rotation
++ * along with the current one, so the tick rotation is recorded here instead.</p>
++ */
++public final class BedrockRenderedRotation extends CameraRotationProvider {
++    private static LocalPlayer tickPlayer;
++    private static float tickPitch;
++    private static float tickYaw;
++    private static volatile Position2f lastFrame;
++
++    /** Records the rotation that this client tick sends, on the render thread. */
++    public static void tick(final Minecraft minecraft) {
++        tickPlayer = minecraft.player;
++        if (tickPlayer != null) {
++            tickPitch = tickPlayer.getXRot();
++            tickYaw = tickPlayer.getYRot();
++        } else {
++            lastFrame = null;
++        }
++    }
++
++    /** Records the blended rotation for a rendered frame, on the render thread. */
++    public static void frame(final float partialTick) {
++        final LocalPlayer player = Minecraft.getInstance().player;
++        if (player == null || player != tickPlayer) {
++            lastFrame = null;
++            return;
++        }
++        lastFrame = new Position2f(
++                Mth.lerp(partialTick, tickPitch, player.getXRot()),
++                Mth.lerp(partialTick, tickYaw, player.getYRot()));
++    }
++
++    @Override
++    public Position2f renderedRotation(final UserConnection user, final Position3f rotation) {
++        final Position2f frame = lastFrame;
++        return frame != null ? frame : super.renderedRotation(user, rotation);
++    }
++}
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index 57435fc754bba61b8b8a6ee4fbe307ba27ea307c..a2f95ed8b43d6876baaa610093247033d4630dc2 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -296,7 +296,8 @@
+     "features.render.MixinMapDecorationRenderState",
+     "features.render.MixinMapRenderer",
+     "features.block.MixinBlockColorsCauldron",
+-    "features.input.MixinBedrockMouseSensitivity"
++    "features.input.MixinBedrockMouseSensitivity",
++    "features.input.MixinBedrockRenderedRotation"
+   ],
+   "injectors": {
+     "defaultRequire": 1
