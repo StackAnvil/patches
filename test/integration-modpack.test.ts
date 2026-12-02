@@ -216,8 +216,8 @@ test("rejects an unsafe previous modpack record before removing any installed fi
   try {
     await writeFile(join(directory, "options.txt"), "kept");
     await expect(
-      removePreviousPackFiles(directory, ["options.txt", "config/a:b.txt"]),
-    ).rejects.toThrow("Unsafe path in installed modpack record: config/a:b.txt");
+      removePreviousPackFiles(directory, ["options.txt", "config/../../escape.txt"]),
+    ).rejects.toThrow("Unsafe path in installed modpack record: config/../../escape.txt");
     expect(await readFile(join(directory, "options.txt"), "utf8")).toBe("kept");
   } finally {
     await rm(directory, { recursive: true, force: true });

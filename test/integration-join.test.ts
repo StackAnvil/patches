@@ -19,6 +19,16 @@ test("disconnect matching compares the whole player field from each backend log"
       "Player Spawned: Player (2) xuid: 123\nPlayer disconnected: Player (2), xuid: 123",
     ),
   ).toBeDefined();
+  expect(
+    connectionFailure(
+      "bedrock-bedrock",
+      "Player",
+      "[2026-12-02 10:37:19:763 INFO] Player disconnected: Player, xuid: , pfid: ",
+    ),
+  ).toBe("Player disconnected on bedrock-bedrock.");
+  expect(
+    connectionFailure("bedrock-bedrock", "Player", "Player disconnected: Player (2), xuid: 123"),
+  ).toBeUndefined();
 });
 
 test("disconnect matching requires the lost connection marker to end with a colon", () => {

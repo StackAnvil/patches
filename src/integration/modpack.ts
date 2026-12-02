@@ -338,8 +338,10 @@ export async function removePreviousPackFiles(
   minecraft: string,
   files: readonly string[],
 ): Promise<void> {
+  // A record written on another platform may name files Windows cannot store; removing them only
+  // requires that they stay inside the instance.
   for (const path of files) {
-    if (!windowsSafePath(path)) throw new Error(`Unsafe path in installed modpack record: ${path}`);
+    if (!safePath(path)) throw new Error(`Unsafe path in installed modpack record: ${path}`);
   }
   for (const path of files) await rm(join(minecraft, path), { force: true });
 }

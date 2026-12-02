@@ -10,7 +10,8 @@ function javaBackend(route: JoinRoute): boolean {
 }
 
 function disconnectedPlayer(line: string, java: boolean): string | undefined {
-  if (!java) return /Player disconnected:\s*(.+?)(?:,\s*xuid:\s*\S+)?\s*$/u.exec(line)?.[1];
+  // BDS appends `, xuid: <id>, pfid: <id>`; either id can be empty.
+  if (!java) return /Player disconnected:\s*(.+?)(?:,\s*xuid:.*)?$/u.exec(line)?.[1]?.trim();
   const marker = " lost connection:";
   const end = line.indexOf(marker);
   if (end === -1) return undefined;
