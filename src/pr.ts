@@ -4,8 +4,8 @@ import { Effect, Schema } from "effect";
 import { parseJson } from "./guards.ts";
 import { getSeries, getTarget, root, type Target, type UpstreamablePatch } from "./model.ts";
 import { parsePatchMessage } from "./patch-message.ts";
-import { gh } from "./process.ts";
-import { assertPrProductionChanges, git, prMode, StackError, sync } from "./stack.ts";
+import { gh, git } from "./process.ts";
+import { assertPrProductionChanges, prMode, StackError, sync } from "./stack.ts";
 import { printError } from "./output.ts";
 
 export interface ArtifactReference {

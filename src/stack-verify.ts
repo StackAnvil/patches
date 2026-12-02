@@ -3,8 +3,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { Effect } from "effect";
 import { getSeries, getTargets, root, type Target } from "./model.ts";
-import { command } from "./process.ts";
-import { withWindowsLongPaths } from "./stack.ts";
+import { command, gitCommand } from "./process.ts";
 
 // Git exports these to hooks. They would point scratch commands at the repository being pushed.
 const repositoryVariables = new Set([
@@ -32,7 +31,7 @@ function scratchEnvironment(): NodeJS.ProcessEnv {
 
 /** Runs Git in the scratch repository with the shared Windows long-path setting. */
 export const runGit = (args: string[], cwd: string) =>
-  Effect.runPromise(command("git", withWindowsLongPaths(args), cwd, scratchEnvironment()));
+  Effect.runPromise(gitCommand(args, cwd, scratchEnvironment()));
 
 /** Returns the projects whose committed stack a change to these repository paths can break. */
 export function affectedProjects(files: readonly string[], ids: readonly string[]): string[] {

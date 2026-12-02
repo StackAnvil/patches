@@ -49,8 +49,23 @@ export const command = Effect.fn("command")(function* (
   });
 });
 
+/**
+ * Git for Windows keeps the legacy 260-character path limit unless `core.longpaths` is
+ * enabled. Pinned upstream trees contain generated paths past that limit, so the option
+ * must come before the subcommand on every clone, checkout, apply, and push.
+ */
+export function gitCommand(
+  args: string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+  trimOutput: boolean = true,
+) {
+  const longPaths = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
+  return command("git", [...longPaths, ...args], cwd, env, trimOutput);
+}
+
 export function git(args: string[], cwd: string) {
-  return command("git", args, cwd);
+  return gitCommand(args, cwd);
 }
 
 export function gh(args: string[], cwd: string) {

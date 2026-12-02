@@ -14,23 +14,7 @@ import {
 } from "./model.ts";
 import { parsePatchMessage } from "./patch-message.ts";
 import { projectPrPatch } from "./pr-patch.ts";
-import { command, git as nativeGit } from "./process.ts";
-
-/**
- * Git for Windows keeps the legacy 260-character path limit unless `core.longpaths` is
- * enabled. Pinned upstream trees contain generated paths past that limit, so the option
- * must come before the subcommand on every clone, checkout, apply, and push.
- */
-export function withWindowsLongPaths(
-  args: readonly string[],
-  platform: NodeJS.Platform = process.platform,
-): string[] {
-  return platform === "win32" ? ["-c", "core.longpaths=true", ...args] : [...args];
-}
-
-export function git(args: string[], cwd: string) {
-  return nativeGit(withWindowsLongPaths(args), cwd);
-}
+import { git, gitCommand } from "./process.ts";
 
 /** Keeps later Git commands in a managed checkout inside the Windows long-path limit. */
 export function configureLongPaths(dir: string) {
@@ -118,7 +102,7 @@ const applyPatch = Effect.fn("applyPatch")(function* (args: string[], dir: strin
   const text = yield* Effect.promise(() => readFile(patch, "utf8"));
   const author = /^From: (.+) <([^<>]+)>$/mu.exec(text);
   if (!author) return yield* StackError.make({ message: `Patch has no author identity: ${patch}` });
-  return yield* command("git", withWindowsLongPaths(args), dir, {
+  return yield* gitCommand(args, dir, {
     ...process.env,
     GIT_COMMITTER_NAME: author[1],
     GIT_COMMITTER_EMAIL: author[2],
@@ -426,9 +410,8 @@ const commitIds = Effect.fn("commitIds")(function* (dir: string, baseSha: string
 
 function exportCommit(dir: string, commit: string) {
   // Binary patches need their terminating blank line when there is no signature footer.
-  return command(
-    "git",
-    withWindowsLongPaths([
+  return gitCommand(
+    [
       "format-patch",
       "--binary",
       "--full-index",
@@ -438,7 +421,7 @@ function exportCommit(dir: string, commit: string) {
       "--stdout",
       "-1",
       commit,
-    ]),
+    ],
     dir,
     process.env,
     false,

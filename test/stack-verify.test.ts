@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { Effect } from "effect";
 import type { Target } from "../src/model.ts";
 import { git } from "../src/process.ts";
-import { configureLongPaths, git as stackGit } from "../src/stack.ts";
+import { configureLongPaths } from "../src/stack.ts";
 import { affectedProjects, replayStack, runGit as runVerifyGit } from "../src/stack-verify.ts";
 
 const runGit = (args: string[], directory: string) => Effect.runPromise(git(args, directory));
@@ -52,7 +52,7 @@ test.skipIf(process.platform !== "win32")(
 );
 
 test.skipIf(process.platform !== "win32")(
-  "stack and verify Git commands pass the Windows long-path setting explicitly",
+  "every Git command passes the Windows long-path setting explicitly",
   async () => {
     const directory = await mkdtemp(join(tmpdir(), "stackanvil-longpaths-"));
     const saved = {
@@ -66,7 +66,7 @@ test.skipIf(process.platform !== "win32")(
       process.env["GIT_CONFIG_NOSYSTEM"] = "1";
       delete process.env["GIT_CONFIG_COUNT"];
       expect(
-        await Effect.runPromise(stackGit(["config", "--get", "core.longpaths"], directory)),
+        await Effect.runPromise(git(["config", "--get", "core.longpaths"], directory)),
       ).toBe("true");
       expect(await runVerifyGit(["config", "--get", "core.longpaths"], directory)).toBe("true");
     } finally {
