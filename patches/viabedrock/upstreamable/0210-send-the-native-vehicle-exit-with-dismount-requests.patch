@@ -1,0 +1,350 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:55:54 +0100
+Subject: [PATCH] fix(entities): send the native vehicle exit with dismount
+ requests
+
+The stop-riding interact carried no position. BDS then placed the player
+at its own guess, which on a boat put the feet inside the floor below the
+hull. A strict-movement server corrected the client to that spot and the
+player fell through a stone floor to the ground 22 blocks below.
+
+The native client chooses the exit itself and sends its eye position in
+the interact. Bedrock 1.26.60.5 captures of stationary boats and
+minecarts try the vehicle position offset by one block north, south,
+north-east, south-east, north-west, south-west, east and west, then the
+vehicle position itself. The order does not change with vehicle or rider
+yaw. Offsets keep the vehicle's exact x and z. A spot needs a floor in
+the vehicle's block layer, either that block's collision top or a full
+block below an empty one, and the player's collision box must fit. A
+slab floor raises the exit by half a block. A full block or a drop
+rejects the spot.
+
+Send that position with the request and place the player there when the
+unlink arrives. Server-initiated unlinks keep the vehicle position.
+
+Evidence: InteractPacket vtable 0x14f159990. A runtime trace shows the
+dismount request built at 0x14694eb20, which copies the exit from its
+third argument into the packet with action 3. Head-height obstacle
+trials on BDS 1.26.66.1 established the order and floor rule.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+index b26e17b122d151f492ac421613e15d5a303e6c7f..9aeabcf5af2c06d871f77ee6468aa125b1b4d7a7 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+@@ -47,9 +47,11 @@ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+ import net.raphimc.viabedrock.api.model.PlayerInputPermissions;
+ import net.raphimc.viabedrock.api.model.FlightMovementContext;
+ import net.raphimc.viabedrock.api.model.LastDeathLocation;
++import net.raphimc.viabedrock.api.model.NativeBlockGeometry;
+ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.GameTypeRewriter;
+ import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
+ import net.raphimc.viabedrock.protocol.storage.CommandsStorage;
+@@ -68,6 +70,9 @@ import java.util.logging.Level;
+ public class ClientPlayerEntity extends PlayerEntity {
+ 
+     private static final float SPRINT_SPEED_BOOST = 0.3F;
++    // The native player collision box, used when the server sends no collision metadata.
++    private static final float PLAYER_WIDTH = 0.6F;
++    private static final float PLAYER_HEIGHT = 1.8F;
+ 
+     private final AtomicInteger teleportId = new AtomicInteger(1);
+     private final GameSessionStorage gameSession;
+@@ -101,6 +106,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+     // Riding
+     private boolean requestedDismount = false;
++    private Position3f requestedDismountExit;
+     private long predictedVehicleRuntimeId = -1;
+     private Position3f previousVehiclePosition;
+     private boolean paddlingLeft;
+@@ -160,8 +166,10 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+         if (this.mountRuntimeId != -1 && this.sneaking && !this.requestedDismount
+                 && this.user.get(PlayerInputStorage.class).permissions().allows(PlayerInputPermissions.Control.DISMOUNT)) {
+-            PlayerActionPacketFactory.sendBedrockDismount(this.user, this.mountRuntimeId);
++            final Position3f exit = this.dismountExit();
++            PlayerActionPacketFactory.sendBedrockDismount(this.user, this.mountRuntimeId, exit == null ? null : exit.add(0F, this.eyeOffset(), 0F));
+             this.requestedDismount = true;
++            this.requestedDismountExit = exit;
+         }
+     }
+ 
+@@ -543,10 +551,44 @@ public class ClientPlayerEntity extends PlayerEntity {
+             return;
+         }
+ 
+-        final Position3f vehiclePosition = vehicle.javaPosition();
+-        this.setPosition(vehiclePosition.add(0F, this.eyeOffset(), 0F));
++        final Position3f feet = this.requestedDismountExit != null ? this.requestedDismountExit : vehicle.javaPosition();
++        this.setPosition(feet.add(0F, this.eyeOffset(), 0F));
+         this.setMountEntityRuntimeId(-1);
+         this.requestedDismount = false;
++        this.requestedDismountExit = null;
++    }
++
++    /** The spot that the native client sends with its stop-riding request (see {@link VehicleDismount}). */
++    private Position3f dismountExit() {
++        final Entity vehicle = this.user.get(EntityTracker.class).getEntityByRid(this.mountRuntimeId);
++        final ChunkTracker chunkTracker = this.user.get(ChunkTracker.class);
++        final BlockStateRewriter blockStateRewriter = this.user.get(BlockStateRewriter.class);
++        if (vehicle == null || chunkTracker == null || blockStateRewriter == null) {
++            return null;
++        }
++        final BoundingBoxDimensions dimensions = this.boundingBoxDimensions();
++        return VehicleDismount.exit(vehicle.position(), dimensions.width().orElse(PLAYER_WIDTH), dimensions.height().orElse(PLAYER_HEIGHT), (x, y, z) -> {
++            final int bedrockState = chunkTracker.getBlockState(new BlockPosition(x, y, z));
++            final NativeBlockGeometry geometry = blockStateRewriter.blockGeometry(bedrockState);
++            if (geometry == null) {
++                return BedrockProtocol.MAPPINGS.getJavaCollisionBoxes(blockStateRewriter.javaId(bedrockState));
++            }
++            if (geometry.collisionBoxes().isEmpty()) {
++                return null;
++            }
++            final var offset = geometry.randomOffset().at(x, y, z);
++            final float[] boxes = new float[geometry.collisionBoxes().size() * 6];
++            for (int i = 0; i < geometry.collisionBoxes().size(); i++) {
++                final var box = geometry.collisionBoxes().get(i);
++                boxes[i * 6] = (float) (box.minX() + Math.floor(offset.x()));
++                boxes[i * 6 + 1] = (float) (box.minY() + Math.floor(offset.y()));
++                boxes[i * 6 + 2] = (float) (box.minZ() + Math.floor(offset.z()));
++                boxes[i * 6 + 3] = (float) (box.maxX() + Math.floor(offset.x()));
++                boxes[i * 6 + 4] = (float) (box.maxY() + Math.floor(offset.y()));
++                boxes[i * 6 + 5] = (float) (box.maxZ() + Math.floor(offset.z()));
++            }
++            return boxes;
++        });
+     }
+ 
+     public void scheduleDismountPositionCorrection() {
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6f7e7fa838360e6dcf9a2890c8237451540ef3a
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java
+@@ -0,0 +1,106 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ */
++package net.raphimc.viabedrock.api.model.entity;
++
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++/**
++ * Chooses where the local player stands after asking to leave a vehicle. The native client picks this spot itself and
++ * sends it with the stop-riding interact, so the server keeps the player there instead of correcting it.
++ * <p>
++ * Native 1.26.60.5 captures of stationary boats and minecarts try the vehicle position offset by one block north, south,
++ * north-east, south-east, north-west, south-west, east and west, then the vehicle position itself, whatever the vehicle or
++ * rider yaw. The offsets keep the vehicle's exact x and z. A spot needs a floor in the vehicle's block layer: the collision
++ * top of that block, or the block below when it is empty. A full block or a missing floor rejects the spot. The player's
++ * collision box must also fit there.
++ */
++public final class VehicleDismount {
++
++    private static final int[][] OFFSETS = {{0, -1}, {0, 1}, {1, -1}, {1, 1}, {-1, -1}, {-1, 1}, {1, 0}, {-1, 0}, {0, 0}};
++    private static final float CONTACT_TOLERANCE = 1.0E-5F;
++
++    private VehicleDismount() {
++    }
++
++    /**
++     * @param vehicle the vehicle position
++     * @param width   the player's collision width
++     * @param height  the player's collision height
++     * @param shapes  block-local collision boxes
++     * @return the player's feet position, or {@code null} when no spot fits
++     */
++    public static Position3f exit(final Position3f vehicle, final float width, final float height, final ActorStepSounds.ShapeLookup shapes) {
++        final int layer = floor(vehicle.y());
++        for (final int[] offset : OFFSETS) {
++            final float x = vehicle.x() + offset[0];
++            final float z = vehicle.z() + offset[1];
++            final float floorHeight = floorHeight(shapes, floor(x), layer, floor(z));
++            if (Float.isInfinite(floorHeight) || floorHeight >= 1F) {
++                continue;
++            }
++            final float y = layer + floorHeight;
++            if (fits(shapes, x - width / 2F, y, z - width / 2F, x + width / 2F, y + height, z + width / 2F)) {
++                return new Position3f(x, y, z);
++            }
++        }
++        return null;
++    }
++
++    private static float floorHeight(final ActorStepSounds.ShapeLookup shapes, final int x, final int y, final int z) {
++        final float top = top(shapes.boxesAt(x, y, z));
++        if (!Float.isInfinite(top)) {
++            return top;
++        }
++        final float below = top(shapes.boxesAt(x, y - 1, z));
++        return below >= 1F ? below - 1F : Float.NEGATIVE_INFINITY;
++    }
++
++    private static float top(final float[] boxes) {
++        float top = Float.NEGATIVE_INFINITY;
++        if (boxes != null) {
++            for (int i = 0; i < boxes.length; i += 6) {
++                top = Math.max(top, boxes[i + 4]);
++            }
++        }
++        return top;
++    }
++
++    private static boolean fits(final ActorStepSounds.ShapeLookup shapes, final float minX, final float minY, final float minZ,
++                                final float maxX, final float maxY, final float maxZ) {
++        final float lowX = minX + CONTACT_TOLERANCE;
++        final float lowY = minY + CONTACT_TOLERANCE;
++        final float lowZ = minZ + CONTACT_TOLERANCE;
++        final float highX = maxX - CONTACT_TOLERANCE;
++        final float highY = maxY - CONTACT_TOLERANCE;
++        final float highZ = maxZ - CONTACT_TOLERANCE;
++        for (int x = floor(lowX); x <= floor(highX); x++) {
++            for (int y = floor(lowY) - 1; y <= floor(highY); y++) {
++                for (int z = floor(lowZ); z <= floor(highZ); z++) {
++                    final float[] boxes = shapes.boxesAt(x, y, z);
++                    if (boxes == null) {
++                        continue;
++                    }
++                    for (int i = 0; i < boxes.length; i += 6) {
++                        if (boxes[i] + x < highX && boxes[i + 3] + x > lowX && boxes[i + 1] + y < highY && boxes[i + 4] + y > lowY
++                                && boxes[i + 2] + z < highZ && boxes[i + 5] + z > lowZ) {
++                            return false;
++                        }
++                    }
++                }
++            }
++        }
++        return true;
++    }
++
++    private static int floor(final float value) {
++        return (int) Math.floor(value);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/PlayerActionPacketFactory.java b/src/main/java/net/raphimc/viabedrock/protocol/PlayerActionPacketFactory.java
+index 9909bd219d2b3e41a7846fdab7a023fda5342c62..5eda0050415268f23579f1902970f1ada316111f 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/PlayerActionPacketFactory.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/PlayerActionPacketFactory.java
+@@ -25,6 +25,7 @@ import com.viaversion.viaversion.protocols.v1_21_9to1_21_11.packet.ClientboundPa
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InteractPacketPayload_Action;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerActionType;
++import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+@@ -42,11 +43,11 @@ public final class PlayerActionPacketFactory {
+         startItemUseOn.sendToServer(BedrockProtocol.class);
+     }
+ 
+-    public static void sendBedrockDismount(final UserConnection user, final long entityRuntimeId) {
++    public static void sendBedrockDismount(final UserConnection user, final long entityRuntimeId, final Position3f position) {
+         final PacketWrapper dismountPacket = PacketWrapper.create(ServerboundBedrockPackets.INTERACT, user);
+         dismountPacket.write(Types.UNSIGNED_BYTE, (short) InteractPacketPayload_Action.StopRiding.getValue()); // action
+         dismountPacket.write(BedrockTypes.UNSIGNED_VAR_LONG, entityRuntimeId); // target entity runtime id
+-        dismountPacket.write(BedrockTypes.OPTIONAL_POSITION_3F, null); // position
++        dismountPacket.write(BedrockTypes.OPTIONAL_POSITION_3F, position); // position
+         dismountPacket.sendToServer(BedrockProtocol.class);
+     }
+ 
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/VehicleDismountTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/VehicleDismountTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd5d94ec6c2660d19ba999000380a00d5dd17222
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/VehicleDismountTest.java
+@@ -0,0 +1,83 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model.entity;
++
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class VehicleDismountTest {
++
++    private static final float[] FULL = {0F, 0F, 0F, 1F, 1F, 1F};
++    private static final float[] SLAB = {0F, 0F, 0F, 1F, 0.5F, 1F};
++    // Native 1.26.60.5 capture: a stationary boat on a stone floor at y 100, as BDS reports its position.
++    private static final Position3f BOAT = new Position3f(50.5F, 101.375F, 53.5F);
++
++    @Test
++    void walksTheNativeExitOrderAsHeadHeightBlocksCloseEachSpot() {
++        // Each native trial blocked the previous exit at head height; the boat or minecart stayed put.
++        final Map<BlockPosition, float[]> world = floor();
++        final List<Position3f> exits = new ArrayList<>();
++        for (int i = 0; i < 9; i++) {
++            final Position3f exit = exit(world);
++            exits.add(exit);
++            world.put(new BlockPosition((int) Math.floor(exit.x()), 102, (int) Math.floor(exit.z())), FULL);
++        }
++        assertEquals(List.of(feet(50.5F, 52.5F), feet(50.5F, 54.5F), feet(51.5F, 52.5F), feet(51.5F, 54.5F), feet(49.5F, 52.5F),
++                feet(49.5F, 54.5F), feet(51.5F, 53.5F), feet(49.5F, 53.5F), feet(50.5F, 53.5F)), exits);
++    }
++
++    @Test
++    void acceptsPartialFloorsButRejectsStepsAndDrops() {
++        final Map<BlockPosition, float[]> slab = floor();
++        slab.put(new BlockPosition(50, 101, 52), SLAB);
++        assertEquals(new Position3f(50.5F, 101.5F, 52.5F), exit(slab));
++
++        final Map<BlockPosition, float[]> step = floor();
++        step.put(new BlockPosition(50, 101, 52), FULL);
++        assertEquals(feet(50.5F, 54.5F), exit(step));
++
++        final Map<BlockPosition, float[]> hole = floor();
++        hole.remove(new BlockPosition(50, 100, 52));
++        assertEquals(feet(50.5F, 54.5F), exit(hole));
++    }
++
++    @Test
++    void keepsTheVehiclesExactHorizontalPosition() {
++        final Position3f exit = VehicleDismount.exit(new Position3f(50.7F, 101.375F, 53.7F), 0.6F, 1.8F, lookup(floor()));
++        assertEquals(new Position3f(50.7F, 101F, 52.7F), exit);
++    }
++
++    private static Map<BlockPosition, float[]> floor() {
++        final Map<BlockPosition, float[]> world = new HashMap<>();
++        for (int x = 40; x <= 60; x++) {
++            for (int z = 40; z <= 60; z++) {
++                world.put(new BlockPosition(x, 100, z), FULL);
++            }
++        }
++        return world;
++    }
++
++    private static Position3f exit(final Map<BlockPosition, float[]> world) {
++        return VehicleDismount.exit(BOAT, 0.6F, 1.8F, lookup(world));
++    }
++
++    private static ActorStepSounds.ShapeLookup lookup(final Map<BlockPosition, float[]> world) {
++        return (x, y, z) -> world.get(new BlockPosition(x, y, z));
++    }
++
++    private static Position3f feet(final float x, final float z) {
++        return new Position3f(x, 101F, z);
++    }
++
++}
