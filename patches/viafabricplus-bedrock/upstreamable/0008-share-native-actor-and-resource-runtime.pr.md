@@ -46,7 +46,7 @@ Strict protocol-2225 decoders verify one spawn and identical 71 MovePlayer paylo
 
 The [remote movement integration](0041-interpolate-native-remote-player-movement.pr.md) covers interpolation after a large vertical excursion. It retains native movement modes and float steps while preserving host fallback and actor lifetimes. Rebuilt direct and proxy controls restore the selected settled marker projections, including leg visibility. Its evidence describes the observed current native steps, installed comparisons, and remaining limits.
 
-These controls establish selected settled poses and position steps. Full readiness and region admission, exact timing, mounted head updates, ground state, and locomotion animation remain open. The [pitch-only packet control](../../viabedrock/upstreamable/0075-encode-head-rotation-in-java-26-3-field-order.pr.md) describes the retained head rotation semantics.
+These controls establish selected settled poses and position steps. Full readiness and region admission, exact timing, mounted head updates, ground state, and locomotion animation remain open. The pitch-only packet control in historical commit `786943f` (retired patch 0075) describes the retained head rotation semantics.
 
 Rebuilt direct and ViaProxy controls restore crouching and the native foot anchor with identical skin and posture inputs. The combined four-project build passes 3,335 tests with 325 skipped and no failures or errors. Full stack replay, bundle, artifact checksums, and embedded core-class comparisons pass.
 
