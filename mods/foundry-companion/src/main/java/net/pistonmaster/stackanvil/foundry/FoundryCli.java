@@ -128,6 +128,10 @@ public final class FoundryCli {
             Thread.currentThread().interrupt();
             throw new IOException("Listing Bedrock Foundry servers was interrupted.", e);
         } finally {
+            // A stalled reader holds its pipe and a list thread. Closing both pipes ends the read;
+            // on success the readers have already finished.
+            closeQuietly(process.getInputStream());
+            closeQuietly(process.getErrorStream());
             if (process.isAlive()) {
                 process.destroy();
                 try {
@@ -187,6 +191,14 @@ public final class FoundryCli {
 
     static String firstLine(final String text, final String fallback) {
         return text.lines().map(String::strip).filter(line -> !line.isEmpty()).findFirst().orElse(fallback);
+    }
+
+    private static void closeQuietly(final InputStream stream) {
+        try {
+            stream.close();
+        } catch (final IOException ignored) {
+            // The reader reports what it already read.
+        }
     }
 
     private static IOException listTimeout() {
