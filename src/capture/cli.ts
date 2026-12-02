@@ -130,6 +130,10 @@ async function startLoggedProcess(
       stdio: ["ignore", descriptor, descriptor],
     });
     await publishStartedProcess(child, {
+      // capture-wayland gives wf-recorder ten seconds to finalize after SIGINT. Escalation kills
+      // the detached process group, so the encoder cannot outlive its wrapper.
+      interruptMilliseconds: 12_000,
+      processGroup: true,
       publish,
       recover: async (identity) => {
         const receipt = `${log}.${randomUUID()}.recovery.json`;
@@ -157,8 +161,14 @@ async function run(
   args: string[],
   cwd = root,
   env = process.env,
+  timeout = 0,
 ): Promise<string> {
-  const { stdout } = await execute(program, args, { cwd, env, maxBuffer: 16 * 1024 * 1024 });
+  const { stdout } = await execute(program, args, {
+    cwd,
+    env,
+    maxBuffer: 16 * 1024 * 1024,
+    timeout,
+  });
   return stdout.trimEnd();
 }
 
@@ -260,6 +270,10 @@ async function start(name: string, mode: "regular" | "local" = "regular"): Promi
 async function launchGame(): Promise<void> {
   requireProcessIdentitySupport();
   if (!existsSync(captureRoot)) throw new Error("Start a capture before launching Bedrock.");
+  // Check before changing Bedrock settings; the locked check below still guards the spawn.
+  const active = await load();
+  if (active.stoppedAt || !proxyAlive(active))
+    throw new Error("Start a capture before launching Bedrock.");
   if (!existsSync(launcher)) throw new Error(`BedrockOnLinux launcher not found: ${launcher}`);
   const tools = join(root, ".stackanvil", "tools");
   await mkdir(tools, { recursive: true, mode: 0o700 });
@@ -397,6 +411,8 @@ export async function startVideo(
   checkId(name);
   checkFps(fps);
   if (!existsSync(captureRoot)) throw new Error("Start a capture before recording video.");
+  // Keep the recording with the capture that was current when this command started.
+  const { id: captureId } = await load();
   const isolated = await displayEnv();
   if (!isolated)
     throw new Error(
@@ -407,7 +423,7 @@ export async function startVideo(
     await execute("cargo", args, { cwd, env });
   })(isolated);
   await withStartLock(captureRoot, async () => {
-    const session = await load();
+    const session = await load(captureId);
     if (session.stoppedAt) throw new Error("Start a capture before recording video.");
     const previous = session.videos?.[client];
     if (previous && !previous.stoppedAt && ownedProcessAlive(previous.pid, previous.startTicks))
@@ -461,24 +477,40 @@ async function stopVideoLocked(session: Session, client: Client): Promise<void> 
   if (ownedProcessAlive(video.pid, video.startTicks)) process.kill(video.pid, "SIGINT");
   for (let attempt = 0; attempt < 40; attempt++) {
     try {
-      await run("ffprobe", [
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "default=noprint_wrappers=1:nokey=1",
-        video.file,
-      ]);
+      // A stalled probe must not hold the capture lock; stop then still reaches the proxy.
+      await run(
+        "ffprobe",
+        [
+          "-v",
+          "error",
+          "-show_entries",
+          "format=duration",
+          "-of",
+          "default=noprint_wrappers=1:nokey=1",
+          video.file,
+        ],
+        root,
+        process.env,
+        5000,
+      );
     } catch {
       await Bun.sleep(250);
       continue;
     }
     const stoppedAt = new Date().toISOString();
-    await save({
-      ...session,
-      videos: { ...session.videos, [client]: { ...video, stoppedAt } },
-    });
+    // The video is final now; retry only the receipt write so a later capture cannot orphan it.
+    for (let write = 1; ; write++) {
+      try {
+        await save({
+          ...session,
+          videos: { ...session.videos, [client]: { ...video, stoppedAt } },
+        });
+        break;
+      } catch (error) {
+        if (write >= 5) throw error;
+        await Bun.sleep(250);
+      }
+    }
     video.stoppedAt = stoppedAt;
     print(`Video saved: ${video.file}`);
     return;
