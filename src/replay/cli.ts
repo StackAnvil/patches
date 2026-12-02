@@ -67,6 +67,7 @@ import {
   clientSessionFailed,
   isControllerAudit,
   isRenderAudit,
+  nativeSessionEnded,
   SceneFeaturesSchema,
   verifyRendering,
 } from "./verification.ts";
@@ -693,7 +694,7 @@ async function main(): Promise<void> {
 Form fixtures combine a protocol-2193 bootstrap, captured form JSON, and declared decrypted packs.
 The default is a read-only verbose preview. Apply creates a fresh private directory only.
 Java replay options: --gui-scale 1..4 --software-rendering. Virtual display and zero audio remain enabled.
-Live add-on recordings accept --allow-transfers to save each connection separately.
+Live add-on and native recordings accept --allow-transfers to save each connection separately.
 Live native recordings accept --native-ice-address <local-ip> for a specific host interface.`);
     return;
   }
@@ -770,8 +771,8 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
   const guiScale = option("--gui-scale") === undefined ? undefined : Number(option("--gui-scale"));
   const softwareRendering = args.includes("--software-rendering");
   const allowTransfers = args.includes("--allow-transfers");
-  if (allowTransfers && (mode !== "record" || client !== "addon"))
-    throw new Error("--allow-transfers requires a live add-on recording.");
+  if (allowTransfers && (mode !== "record" || client === "java"))
+    throw new Error("--allow-transfers requires a live add-on or native recording.");
   if (guiScale !== undefined && (!Number.isInteger(guiScale) || guiScale < 1 || guiScale > 4))
     throw new Error("--gui-scale must be between 1 and 4.");
   if (client === "native" && (guiScale !== undefined || softwareRendering))
@@ -954,6 +955,7 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
           destination.slice(separator + 1),
           account,
           ...(nativeIceAddress ? ["--ice-address", nativeIceAddress] : []),
+          ...(allowTransfers ? ["--allow-transfers"] : []),
         ],
         directory,
         proxyLog,
@@ -1011,13 +1013,7 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
         print(`Java gameplay observed; capturing the full ${seconds}-second scene.`);
       }
       const log = await logText(game.log);
-      if (
-        client === "native" &&
-        /Native connection failed:|Native capture failed:|StackAnvil native capture connection closed/u.test(
-          await logText(proxyLog),
-        )
-      )
-        break;
+      if (client === "native" && nativeSessionEnded(await logText(proxyLog), allowTransfers)) break;
       if (clientSessionFailed(log, allowTransfers)) break;
       await Bun.sleep(500);
     }

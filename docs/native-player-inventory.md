@@ -239,7 +239,7 @@ Use the [source guide](bedrock-development-sources.md) for versioned native refe
 - Unsupported visible Help glyphs, recipe auxiliary actions, and held-selection commands restore ordinary controls.
 - Selected-cell bundle extraction has no physical input binding and no installed control.
 - Native bundle wire grouping, larger rejected bundle plans, touch and retained detail gestures, audible output, exact timing, and complete controller and rendering parity are unfinished. The official client's complete bundle rejection path is unverified.
-- Search retention across server transfers and other world changes, and complete search input parity, are unverified.
+- A server transfer clears the search on both clients and keeps the search tab. Retention across other world changes, and complete search input parity, are unverified.
 - Native model constructor timing, frame-level population, model-position initialization, and arbitrary custom component admission are unverified.
 - Client-predicted damage, the live producer for actor event 81, and exact hurt-policy frame timing are unverified. A historic hurt-and-heal case with a 5.6-millisecond packet gap that did not close the screen is unexplained.
 - Native registry probes and local model tests do not establish complete live inventory parity.

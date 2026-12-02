@@ -256,7 +256,7 @@ They also reject an early client exit, cancellation, or a logged disconnect or p
 Inspect the private screenshot and server logs before reporting a live playable session.
 Gameplay acknowledgments can arrive after a transport timeout while the client drains queued packets.
 
-For a live Java add-on survey that follows server transfers, add `--allow-transfers`:
+For a live add-on or native recording that follows server transfers, add `--allow-transfers`:
 
 ```bash
 bun run server-replay record public --target host:port --client addon --allow-transfers --seconds 300 --software-rendering
@@ -270,7 +270,9 @@ The timer starts at the first playable scene and includes later loading time.
 Render observations remain session totals. Inspect screenshots and each journal before attributing a result to a destination.
 
 This option accepts the exact normal transfer notice. Other disconnects and packet errors still fail the run.
-It applies only to live add-on recordings. Offline replays retain the single-connection guard.
+It applies to live add-on and native recordings. Offline replays retain the single-connection guard.
+A native recording rewrites each transfer to point at the recorder and then relays the reconnect to the transfer's destination.
+Without the option, a native transfer ends the capture.
 To replay a destination, pass its connection directory to `server-replay replay`.
 
 Camera preset observations wait until core finishes its custom-block resource-pack gate.

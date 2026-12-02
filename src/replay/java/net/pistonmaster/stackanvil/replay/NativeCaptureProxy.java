@@ -30,6 +30,7 @@ import java.security.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Raw native-client relay. Gameplay never enters ViaBedrock's translation protocol. */
 public final class NativeCaptureProxy {
@@ -49,26 +50,37 @@ public final class NativeCaptureProxy {
         }
     }
     private record LoginIdentity(Identity identity, PublicKey clientKey) { }
-    private final Path directory;
     private final InetSocketAddress target;
     private final String account;
     private final EventLoopGroup loops;
     private final AtomicBoolean used = new AtomicBoolean();
+    private final boolean transfers;
+    private final RecordingConnections recordings;
+    /** The backend a transferred native client reconnects to; null while no transfer is pending. */
+    private final AtomicReference<InetSocketAddress> transferred = new AtomicReference<>();
+    private volatile int localPort;
     private final ChannelGroup connections = new DefaultChannelGroup(ImmediateEventExecutor.INSTANCE, true);
 
     NativeCaptureProxy(Path directory, InetSocketAddress target, String account, EventLoopGroup loops) {
-        this.directory = directory; this.target = target; this.account = account; this.loops = loops;
+        this(directory, target, account, loops, false);
+    }
+
+    NativeCaptureProxy(Path directory, InetSocketAddress target, String account, EventLoopGroup loops, boolean transfers) {
+        this.target = target; this.account = account; this.loops = loops;
+        this.transfers = transfers; this.recordings = new RecordingConnections(directory, transfers);
     }
 
     public static void main(String[] args) {
         try {
             if (args.length < 5) {
-                throw new IllegalArgumentException("NativeCaptureProxy <private-directory> <loopback-port> <host> <port> <account-json|offline> [--ice-address <local-ip>]");
+                throw new IllegalArgumentException("NativeCaptureProxy <private-directory> <loopback-port> <host> <port> <account-json|offline> [--ice-address <local-ip>] [--allow-transfers]");
             }
             InetAddress iceAddress = null;
+            boolean transfers = false;
             for (int index = 5; index < args.length; index++) {
                 if (args[index].equals("--ice-address") && iceAddress == null && index + 1 < args.length)
                     iceAddress = InetAddress.ofLiteral(args[++index]);
+                else if (args[index].equals("--allow-transfers") && !transfers) transfers = true;
                 else throw new IllegalArgumentException("Unknown or repeated native capture option");
             }
             Path directory = Path.of(args[0]).toAbsolutePath();
@@ -79,7 +91,7 @@ public final class NativeCaptureProxy {
             if (args[4].equals("offline") && !target.getAddress().isLoopbackAddress()) throw new IllegalArgumentException("Offline identity is restricted to a local backend");
             EventLoopGroup loops = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory());
             try {
-                NativeCaptureProxy proxy = new NativeCaptureProxy(directory, target, args[4], loops);
+                NativeCaptureProxy proxy = new NativeCaptureProxy(directory, target, args[4], loops, transfers);
                 Channel server = proxy.bind(Integer.parseInt(args[1]), iceAddress);
                 Runtime.getRuntime().addShutdownHook(new Thread(() -> closeCapture(server, proxy.connections, loops), "native-capture-shutdown"));
                 System.out.println("StackAnvil native capture ready on " + server.localAddress());
@@ -93,6 +105,7 @@ public final class NativeCaptureProxy {
     }
 
     Channel bind(int port, InetAddress iceAddress) throws Exception {
+        localPort = port;
         return LocalBedrockServer.bootstrap(loops, "StackAnvil native recorder", account.equals("offline"), iceAddress)
                 .childHandler(new ChannelInitializer<Channel>() {
                     @Override protected void initChannel(Channel channel) {
@@ -172,6 +185,22 @@ public final class NativeCaptureProxy {
         }
         return text.toString();
     }
+    /**
+     * Points a TransferPacket at this recorder and returns the backend it named. The native client then
+     * reconnects here, and the next session relays to that backend. The remaining fields stay unchanged.
+     */
+    static InetSocketAddress redirectTransfer(ByteBuf packet, int localPort, ByteBuf output) {
+        ByteBuf view = packet.duplicate();
+        int header = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(view);
+        String address = BedrockTypes.STRING.read(view);
+        int port = view.readUnsignedShortLE();
+        BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(output, header);
+        BedrockTypes.STRING.write(output, "127.0.0.1");
+        output.writeShortLE(localPort);
+        output.writeBytes(view);
+        return new InetSocketAddress(address, port);
+    }
+
     private final class Session extends SimpleChannelInboundHandler<ByteBuf> {
         private Channel upstream;
         private volatile Channel downstream;
@@ -180,6 +209,7 @@ public final class NativeCaptureProxy {
         private boolean packObservationFailed;
         private volatile int phase;
         private boolean closing;
+        private InetSocketAddress backend = target;
 
         @Override public void handlerAdded(ChannelHandlerContext ctx) throws Exception {
             upstream = ctx.channel();
@@ -191,9 +221,14 @@ public final class NativeCaptureProxy {
             if (phase == 0 && id == 193) {
                 if (view.readInt() != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) throw new IllegalArgumentException("Native version differs from journal protocol");
                 // A failed RTC handshake or a cancelled trust prompt must not consume the recording.
-                if (!used.compareAndSet(false, true)) { ctx.close(); return; }
-                journal = new PacketJournal(directory.resolve("packets.sbr"), ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
-                packs = new NativeCapturePacks(directory);
+                if (!used.compareAndSet(false, true)) {
+                    InetSocketAddress next = transferred.getAndSet(null);
+                    if (next == null) { ctx.close(); return; }
+                    backend = next;
+                }
+                Path connection = recordings.next();
+                journal = new PacketJournal(connection.resolve("packets.sbr"), ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
+                packs = new NativeCapturePacks(connection);
                 ByteBuf settings = ctx.alloc().buffer();
                 Types.VAR_INT.writePrimitive(settings, 143);
                 settings.writeShortLE(0).writeShortLE(0).writeBoolean(false).writeByte(0).writeFloatLE(0);
@@ -224,7 +259,7 @@ public final class NativeCaptureProxy {
                     if (!upstream.isActive()) return;
                     try {
                         Identity relay = identity.identity();
-                        connect(relay, resignClient(clientJwt, relay.keys(), target.getHostString() + ":" + target.getPort(), identity.clientKey()));
+                        connect(relay, resignClient(clientJwt, relay.keys(), backend.getHostString() + ":" + backend.getPort(), identity.clientKey()));
                     }
                     catch (Throwable failure) { fail(failure); }
                 }));
@@ -279,7 +314,7 @@ public final class NativeCaptureProxy {
                                 ByteBuf answer = ctx.alloc().buffer(); Types.VAR_INT.writePrimitive(answer, 4); ctx.writeAndFlush(answer);
                             } else {
                                 record(true, input);
-                                if (id == 85) { fail(new IllegalStateException("Transfer ends this single-host capture")); return; }
+                                if (id == 85) { transfer(ctx, input); return; }
                                 if (!packObservationFailed) {
                                     try { packs.accept(id, view); }
                                     catch (Exception error) { packFailure(error); }
@@ -291,7 +326,23 @@ public final class NativeCaptureProxy {
                         @Override public void exceptionCaught(ChannelHandlerContext ctx, Throwable error) { fail(error); }
                     });
                 }
-            }).connect(target).addListener((ChannelFutureListener) future -> { if (!future.isSuccess()) fail(future.cause()); });
+            }).connect(backend).addListener((ChannelFutureListener) future -> { if (!future.isSuccess()) fail(future.cause()); });
+        }
+
+        private void transfer(ChannelHandlerContext ctx, ByteBuf input) {
+            if (!transfers) { fail(new IllegalStateException("Transfer ends this single-host capture; record with --allow-transfers")); return; }
+            ByteBuf redirect = ctx.alloc().buffer();
+            InetSocketAddress next;
+            try { next = redirectTransfer(input, localPort, redirect); }
+            catch (RuntimeException error) { redirect.release(); fail(error); return; }
+            if (next.isUnresolved() || account.equals("offline") && !next.getAddress().isLoopbackAddress()) {
+                redirect.release();
+                fail(new IllegalArgumentException("Transfer target is unresolved or outside the offline loopback backend"));
+                return;
+            }
+            transferred.set(next);
+            System.out.println("Native transfer redirected through the recorder");
+            upstream.writeAndFlush(redirect);
         }
 
         private synchronized void record(boolean clientbound, ByteBuf input) throws Exception {

@@ -12,6 +12,19 @@ export function clientSessionFailed(log: string, allowTransfers = false): boolea
   );
 }
 
+/**
+ * A native recorder session ends on a relay failure or a closed connection. With transfers, each
+ * redirected transfer keeps the recorder open for the native client's next connection.
+ */
+export function nativeSessionEnded(log: string, allowTransfers = false): boolean {
+  if (/Native connection failed:|Native capture failed:/u.test(log)) return true;
+  const closed = log.match(/StackAnvil native capture connection closed/gu)?.length ?? 0;
+  const redirected = allowTransfers
+    ? (log.match(/Native transfer redirected through the recorder/gu)?.length ?? 0)
+    : 0;
+  return closed > redirected;
+}
+
 export interface SceneFeatures {
   skinUpdates: number;
   geometrySkinUpdates: number;

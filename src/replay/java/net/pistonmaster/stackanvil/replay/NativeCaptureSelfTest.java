@@ -64,6 +64,7 @@ public final class NativeCaptureSelfTest {
             for (boolean bareChunk : List.of(false, true)) packExport(bareInfo, bareChunk);
         }
         transportFraming();
+        transferRedirect();
         packIdentityRejections();
         packStackSelection();
         packHttpClose(200);
@@ -229,6 +230,22 @@ public final class NativeCaptureSelfTest {
             loops.shutdownGracefully().syncUninterruptibly();
             if (closer != null) closer.join(10_000);
         }
+    }
+
+    private static void transferRedirect() {
+        ByteBuf packet = Unpooled.buffer(), redirect = Unpooled.buffer();
+        try {
+            BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(packet, 85);
+            BedrockTypes.STRING.write(packet, "127.0.0.1");
+            packet.writeShortLE(19140);
+            packet.writeBoolean(true).writeBoolean(false);
+            InetSocketAddress backend = NativeCaptureProxy.redirectTransfer(packet, 19312, redirect);
+            if (!backend.getHostString().equals("127.0.0.1") || backend.getPort() != 19140) throw new AssertionError("Transfer backend changed");
+            if (BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(redirect) != 85 || !BedrockTypes.STRING.read(redirect).equals("127.0.0.1")
+                    || redirect.readUnsignedShortLE() != 19312 || !redirect.readBoolean() || redirect.readBoolean() || redirect.isReadable()) {
+                throw new AssertionError("Transfer was not redirected to the recorder with its other fields intact");
+            }
+        } finally { packet.release(); redirect.release(); }
     }
 
     private static void transportFraming() throws Exception {
