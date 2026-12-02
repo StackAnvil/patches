@@ -1404,10 +1404,10 @@ index 0000000000000000000000000000000000000000..ef3a48fd808b8114b2ec120994996672
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinBoatPhysicsState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinBoatPhysicsState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..92efc59946a9935d46f92ea50630c635d4453963
+index 0000000000000000000000000000000000000000..ee8b6558f68091151bc800541d25ea511dadce0a
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinBoatPhysicsState.java
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,126 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1415,6 +1415,7 @@ index 0000000000000000000000000000000000000000..92efc59946a9935d46f92ea50630c635
 + */
 +package com.viaversion.viafabricplus.bedrock.injection.mixin.features.movement;
 +
++import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 +import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 +import com.viaversion.viafabricplus.bedrock.input.BedrockBoatInput;
 +import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalState;
@@ -1425,8 +1426,11 @@ index 0000000000000000000000000000000000000000..92efc59946a9935d46f92ea50630c635
 +import org.spongepowered.asm.mixin.Final;
 +import org.spongepowered.asm.mixin.Mixin;
 +import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.Unique;
 +import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Constant;
 +import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.ModifyConstant;
 +import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 +
 +@Mixin(AbstractBoat.class)
@@ -1455,6 +1459,32 @@ index 0000000000000000000000000000000000000000..92efc59946a9935d46f92ea50630c635
 +    @Inject(method = "tick", at = @At("HEAD"))
 +    private void gatherPassengerInputBeforeVehicleMovement(final CallbackInfo ci) {
 +        BedrockBoatInput.beforeTick((AbstractBoat) (Object) this);
++    }
++
++    @Unique private float stackanvil$landSlip = Float.NaN;
++
++    @ModifyExpressionValue(method = "floatBoat", at = @At(value = "FIELD",
++            target = "Lnet/minecraft/world/entity/vehicle/boat/AbstractBoat;landFriction:F", ordinal = 0))
++    private float rememberLandSlip(final float slip) {
++        this.stackanvil$landSlip = slip;
++        return slip;
++    }
++
++    @Inject(method = "floatBoat", at = @At(value = "INVOKE",
++            target = "Lnet/minecraft/world/entity/vehicle/boat/AbstractBoat;setDeltaMovement(DDD)V", ordinal = 0, shift = At.Shift.AFTER))
++    private void applyNativeLandFriction(final CallbackInfo ci) {
++        final AbstractBoat boat = (AbstractBoat) (Object) this;
++        if (this.status != AbstractBoat.Status.ON_LAND || Float.isNaN(this.stackanvil$landSlip) || !BedrockBoatInput.nativeLandPhysics(boat)) return;
++        final float friction = BedrockBoatInput.landFriction(this.stackanvil$landSlip);
++        final var motion = boat.getDeltaMovement();
++        boat.setDeltaMovement(motion.x * friction, motion.y, motion.z * friction);
++    }
++
++    @ModifyConstant(method = "controlBoat", constant = @Constant(floatValue = 0.04F))
++    private float nativeLandForwardForce(final float force) {
++        final AbstractBoat boat = (AbstractBoat) (Object) this;
++        return this.status == AbstractBoat.Status.ON_LAND && !Float.isNaN(this.stackanvil$landSlip) && BedrockBoatInput.nativeLandPhysics(boat)
++                ? BedrockBoatInput.landForwardForce(this.stackanvil$landSlip) : force;
 +    }
 +
 +    @WrapWithCondition(method = "tick", at = @At(value = "INVOKE",
@@ -4308,10 +4338,10 @@ index 0000000000000000000000000000000000000000..d84e2a6fb16e9e5557e708c93c82e3df
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockBoatInput.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockBoatInput.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..55c4e2e9a7135b08f9fe9ae6bb335ffbd68c1d56
+index 0000000000000000000000000000000000000000..54705cc1f10baeb9d9c47c032950cf19d43d8e71
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockBoatInput.java
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,66 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -4327,7 +4357,29 @@ index 0000000000000000000000000000000000000000..55c4e2e9a7135b08f9fe9ae6bb335ffb
 +
 +/** Gather the controlling passenger's input before the vehicle's movement phase. */
 +public final class BedrockBoatInput {
++    /**
++     * Native 1.26.60.5 boats on land follow v' = slip * (slip * v + 0.08) while paddling forward: packed ice (slip 0.98)
++     * gave 0.9604 v + 0.0784 and stone (slip 0.6) gave 0.36 v + 0.048 per tick. Java keeps slip * v and adds 0.04, so a
++     * ridden Bedrock boat accelerated half as fast and BDS corrected it every six ticks.
++     */
++    static final float NATIVE_LAND_FORCE = 0.08F;
++
 +    private BedrockBoatInput() {}
++
++    /** Whether the local player steers this boat on a Bedrock connection. */
++    public static boolean nativeLandPhysics(final AbstractBoat boat) {
++        final LocalPlayer player = Minecraft.getInstance().player;
++        return BedrockInputPermissions.isBedrockConnection() && player != null && boat.getControllingPassenger() == player;
++    }
++
++    /** The extra land friction after Java's own, so that the boat keeps slip squared of its speed. */
++    public static float landFriction(final float slip) {
++        return slip;
++    }
++
++    public static float landForwardForce(final float slip) {
++        return NATIVE_LAND_FORCE * slip;
++    }
 +
 +    public static void beforeTick(final AbstractBoat boat) {
 +        prepare(boat, Minecraft.getInstance().player, BedrockInputPermissions.isBedrockConnection());
@@ -8563,10 +8615,10 @@ index 8ee3873bdf9674093beb1c13f0e78effa4d40636..9207c3ad9b7198fead151a560f1a57ed
      "features.sound.MixinBedrockChannel",
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockBoatInputTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockBoatInputTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fc30b1629bd6d8f0a5698e0bb5f1b6e912f01976
+index 0000000000000000000000000000000000000000..9d3b91a225c57059bf57efecad0270650e199e6e
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockBoatInputTest.java
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,139 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -8599,6 +8651,21 @@ index 0000000000000000000000000000000000000000..fc30b1629bd6d8f0a5698e0bb5f1b6e9
 +    static void initializeGame() {
 +        SharedConstants.tryDetectVersion();
 +        Bootstrap.bootStrap();
++    }
++
++    @Test
++    void landPaddlingFollowsTheNativeSpeedSeries() {
++        // Native 1.26.60.5 boats paddling forward from rest, per-tick speeds from the client's own positions.
++        assertSpeeds(0.98F, new float[]{0.1558F, 0.2278F, 0.2969F, 0.3633F, 0.4271F, 0.4883F}); // packed ice
++        assertSpeeds(0.6F, new float[]{0.0657F, 0.0715F, 0.0736F, 0.0743F, 0.0746F, 0.0747F}); // stone
++    }
++
++    private static void assertSpeeds(final float slip, final float[] nativeSpeeds) {
++        for (int tick = 1; tick < nativeSpeeds.length; tick++) {
++            // Java's floatBoat keeps slip of the speed, the native friction keeps slip again, and controlBoat adds the force.
++            final float speed = nativeSpeeds[tick - 1] * slip * BedrockBoatInput.landFriction(slip) + BedrockBoatInput.landForwardForce(slip);
++            assertEquals(nativeSpeeds[tick], speed, 0.001F);
++        }
 +    }
 +
 +    @Test

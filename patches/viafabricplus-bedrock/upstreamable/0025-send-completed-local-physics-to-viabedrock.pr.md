@@ -246,3 +246,7 @@ Liquid currents follow native push function `14ad2c200`: the player is pushed on
 ## Boat push after an exit
 
 Java boats push every entity within 0.2 block of their box on each client tick. A native 1.26.60.5 player who leaves a boat stands touching the hull and stays there. On the lab BDS, the add-on was pushed up to 0.3 block away and the server corrected it twice in 0.5 s. The boat now skips that push for the local player in Bedrock sessions. Contact pushes from the player's own collision still apply. In three of four repeated exits, the add-on stayed on the native spot with no server correction. The fourth had stray walk input, not a push. Walking into a boat has no native comparison.
+
+## Boat land paddling
+
+Native 1.26.60.5 boats paddling forward on land follow v' = slip * (slip * v + 0.08) per tick. Client-reported positions gave 0.9604 v + 0.0784 on packed ice (slip 0.98) and 0.36 v + 0.048 on stone (slip 0.6). Java keeps slip * v and adds 0.04, so a ridden Bedrock boat accelerated half as fast and BDS corrected it every six ticks. For the local player's boat on a Bedrock connection, the boat now applies the extra slip factor after Java's land friction and the 0.08 * slip forward force. On the lab BDS, corrections per 6 s ride fell from 13 to 0 on stone and from 13 to 7 or 8 on packed ice. Native's first paddling tick on ice starts 0.0024 block per tick faster than this rule, which is not explained. Turning, reversing and water keep Java boat motion, because no native capture covers them yet.
