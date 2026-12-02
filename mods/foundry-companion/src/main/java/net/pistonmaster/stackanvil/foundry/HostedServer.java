@@ -1,8 +1,10 @@
 package net.pistonmaster.stackanvil.foundry;
 
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -50,7 +52,8 @@ public final class HostedServer {
 
     /** True until Foundry exits. A stopping server still owns its port. */
     public boolean active() {
-        return this.state != State.STOPPED && this.state != State.FAILED;
+        final State current = this.state;
+        return current != State.STOPPED && current != State.FAILED;
     }
 
     public String lastLog() {
@@ -67,7 +70,10 @@ public final class HostedServer {
 
     /** Asks Foundry to stop BDS. Foundry saves the world and exits on its own. */
     public void stop() {
-        if (this.state == State.STARTING || this.state == State.READY) {
+        synchronized (this) {
+            if (this.state != State.STARTING && this.state != State.READY) {
+                return;
+            }
             this.state = State.STOPPING;
         }
         try {
@@ -82,24 +88,17 @@ public final class HostedServer {
         try (BufferedReader reader = reader(this.process.getInputStream())) {
             String line;
             while ((line = reader.readLine()) != null) {
-                final JsonObject event;
                 try {
-                    event = JsonParser.parseString(line).getAsJsonObject();
-                } catch (final JsonParseException | IllegalStateException e) {
-                    continue;
-                }
-                switch (event.has("event") ? event.get("event").getAsString() : "") {
-                    case "log" -> this.lastLog = event.get("line").getAsString();
-                    case "ready" -> {
-                        this.host = event.get("host").getAsString();
-                        this.port = event.get("port").getAsInt();
-                        if (this.state == State.STARTING) {
-                            this.state = State.READY;
+                    final JsonObject event = JsonParser.parseString(line).getAsJsonObject();
+                    switch (requiredString(event, "event")) {
+                        case "log" -> this.lastLog = requiredString(event, "line");
+                        case "ready" -> this.ready(requiredString(event, "host"), requiredPort(event));
+                        case "stopped" -> stopped = true;
+                        default -> {
                         }
                     }
-                    case "stopped" -> stopped = true;
-                    default -> {
-                    }
+                } catch (final JsonParseException | IllegalStateException | NumberFormatException ignored) {
+                    // Skip malformed events and keep reading through Foundry's exit.
                 }
             }
         } catch (final IOException ignored) {
@@ -109,15 +108,49 @@ public final class HostedServer {
             final int exit = this.process.waitFor();
             // Read Foundry's last error before reporting the failure.
             this.errorReader.join();
-            if (stopped && exit == 0) {
-                this.state = State.STOPPED;
-            } else {
-                this.failure = this.errorText(exit);
-                this.state = State.FAILED;
-            }
+            this.finish(stopped, exit);
         } catch (final InterruptedException e) {
+            // Foundry still owns the server until its process exits.
+            this.finish(stopped, this.process.onExit().join().exitValue());
             Thread.currentThread().interrupt();
         }
+    }
+
+    private synchronized void ready(final String host, final int port) {
+        if (this.state == State.STARTING && !host.isBlank()) {
+            this.host = host;
+            this.port = port;
+            this.state = State.READY;
+        }
+    }
+
+    private synchronized void finish(final boolean stopped, final int exit) {
+        if (stopped && exit == 0) {
+            this.state = State.STOPPED;
+        } else {
+            this.failure = this.errorText(exit);
+            this.state = State.FAILED;
+        }
+    }
+
+    private static String requiredString(final JsonObject event, final String field) {
+        final JsonElement value = event.get(field);
+        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
+            throw new JsonParseException("Expected a string in " + field);
+        }
+        return value.getAsString();
+    }
+
+    private static int requiredPort(final JsonObject event) {
+        final JsonElement value = event.get("port");
+        if (!(value instanceof JsonPrimitive port) || !port.isNumber()) {
+            throw new JsonParseException("Expected a port number");
+        }
+        final int number = Integer.parseInt(port.getAsString());
+        if (number < 1 || number > 65535) {
+            throw new JsonParseException("Port number is out of range");
+        }
+        return number;
     }
 
     private void readErrors() {

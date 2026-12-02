@@ -9,23 +9,36 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 /** Runs the Bedrock Foundry command line, which owns add-on downloads, server files, and BDS processes. */
 public final class FoundryCli {
 
     private static final long LIST_TIMEOUT_SECONDS = 30;
+    // Listing waits for the child while both pipes need threads of their own to keep draining.
+    private static final Executor LIST_EXECUTOR =
+            Executors.newCachedThreadPool(Thread.ofPlatform().daemon().name("Foundry list ", 0).factory());
 
     private final Path executable;
+    private final List<String> launchArguments;
 
     public FoundryCli(final Path executable) {
+        this(executable, List.of());
+    }
+
+    FoundryCli(final Path executable, final List<String> launchArguments) {
         this.executable = executable;
+        this.launchArguments = List.copyOf(launchArguments);
     }
 
     public Path executable() {
@@ -34,12 +47,17 @@ public final class FoundryCli {
 
     /**
      * Finds the executable: the configured path first, then {@code BEDROCK_FOUNDRY}, then each {@code PATH} entry.
+     * An invalid explicit override leaves the executable unset so it can be corrected.
      */
     public static Optional<Path> locate(final String configured, final String environment, final String path, final boolean windows) {
         for (final String candidate : new String[]{configured, environment}) {
             if (candidate != null && !candidate.isBlank()) {
-                final Path file = Path.of(candidate.trim());
-                return Files.isRegularFile(file) && Files.isExecutable(file) ? Optional.of(file) : Optional.empty();
+                try {
+                    final Path file = parseExecutablePath(candidate);
+                    return isExecutableFile(file) ? Optional.of(file) : Optional.empty();
+                } catch (final InvalidPathException e) {
+                    return Optional.empty();
+                }
             }
         }
         if (path == null) {
@@ -50,24 +68,53 @@ public final class FoundryCli {
             if (directory.isBlank()) {
                 continue;
             }
-            final Path file = Path.of(directory).resolve(name);
-            if (Files.isRegularFile(file) && Files.isExecutable(file)) {
-                return Optional.of(file);
+            try {
+                final Path file = parseExecutablePath(directory).resolve(name);
+                if (isExecutableFile(file)) {
+                    return Optional.of(file);
+                }
+            } catch (final InvalidPathException ignored) {
+                // One malformed PATH entry must not prevent searching the rest.
             }
         }
         return Optional.empty();
     }
 
+    static Path parseExecutablePath(final String value) {
+        String path = value.strip();
+        if (path.startsWith("\"") || path.endsWith("\"")) {
+            if (path.length() < 2 || !path.startsWith("\"") || !path.endsWith("\"")) {
+                throw new InvalidPathException(path, "Unmatched double quote");
+            }
+            path = path.substring(1, path.length() - 1);
+        }
+        if (path.isBlank()) {
+            throw new InvalidPathException(path, "Empty executable path");
+        }
+        return Path.of(path);
+    }
+
+    static boolean isExecutableFile(final Path path) {
+        return Files.isRegularFile(path) && Files.isExecutable(path);
+    }
+
+    CompletableFuture<List<FoundryServer>> serversAsync() {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return this.servers();
+            } catch (final IOException e) {
+                throw new CompletionException(e);
+            }
+        }, LIST_EXECUTOR);
+    }
+
     public List<FoundryServer> servers() throws IOException {
-        final Process process = new ProcessBuilder(this.executable.toString(), "server", "list", "--json")
-                .redirectInput(ProcessBuilder.Redirect.PIPE)
-                .start();
-        process.getOutputStream().close();
-        final CompletableFuture<String> output = read(process.getInputStream());
-        final CompletableFuture<String> errors = read(process.getErrorStream());
+        final Process process = this.command("server", "list", "--json").start();
         try {
+            process.getOutputStream().close();
+            final CompletableFuture<String> output = read(process.getInputStream());
+            final CompletableFuture<String> errors = read(process.getErrorStream());
             if (!process.waitFor(LIST_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                process.destroy();
                 throw new IOException("Bedrock Foundry did not list its servers within " + LIST_TIMEOUT_SECONDS + " seconds.");
             }
             if (process.exitValue() != 0) {
@@ -76,23 +123,42 @@ public final class FoundryCli {
             return parseServers(output.join());
         } catch (final InterruptedException e) {
             Thread.currentThread().interrupt();
-            process.destroy();
             throw new IOException("Listing Bedrock Foundry servers was interrupted.", e);
+        } finally {
+            if (process.isAlive()) {
+                process.destroy();
+                try {
+                    if (!process.waitFor(1, TimeUnit.SECONDS)) {
+                        process.destroyForcibly();
+                    }
+                } catch (final InterruptedException e) {
+                    process.destroyForcibly();
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
     }
 
     /** Starts the server. Closing the returned server's input stops it, also when this game exits. */
     public HostedServer run(final FoundryServer server) throws IOException {
-        final Process process = new ProcessBuilder(this.executable.toString(), "server", "run", server.id().toString(), "--json").start();
+        final Process process = this.command("server", "run", server.id().toString(), "--json").start();
         return new HostedServer(server, process);
     }
 
     /** Opens the desktop app, where players sign in, download add-ons, and install BDS. */
     public void openDesktop() throws IOException {
-        new ProcessBuilder(this.executable.toString())
+        this.command()
                 .redirectOutput(ProcessBuilder.Redirect.DISCARD)
                 .redirectError(ProcessBuilder.Redirect.DISCARD)
                 .start();
+    }
+
+    private ProcessBuilder command(final String... arguments) {
+        final List<String> command = new ArrayList<>();
+        command.add(this.executable.toAbsolutePath().toString());
+        command.addAll(this.launchArguments);
+        command.addAll(List.of(arguments));
+        return new ProcessBuilder(command);
     }
 
     static List<FoundryServer> parseServers(final String json) {
@@ -127,7 +193,7 @@ public final class FoundryCli {
             } catch (final IOException e) {
                 return "";
             }
-        });
+        }, LIST_EXECUTOR);
     }
 
 }

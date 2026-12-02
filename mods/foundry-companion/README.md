@@ -23,4 +23,4 @@ Build the stack first, so `.stackanvil/maven` holds the pinned ViaFabricPlus and
   -PstackanvilViaFabricPlusVersion=<version> -PstackanvilViaBedrockVersion=<version>
 ```
 
-Use the versions in `dist/viafabricplus-bedrock/manifest.json`. The unit tests run a fake `bedrock-foundry` script and need a POSIX shell.
+Use the versions in `dist/viafabricplus-bedrock/manifest.json`. The unit tests launch a small Java process that acts as Bedrock Foundry and run on Windows, macOS, and Linux.
