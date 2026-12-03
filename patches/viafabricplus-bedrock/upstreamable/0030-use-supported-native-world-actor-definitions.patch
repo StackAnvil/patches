@@ -330,14 +330,19 @@ and drawing under a matrix scaled by exactly 0.3, while top-down frames of
 a stick and a diamond show 16 texels spanning 0.5 block. The extra 5/3
 applies inside the copy offset, so stacks keep the native 0.2 spread.
 
-Shade unglinted flat held items like native. The 1.26.60.5 material table
-draws textured held items with item_in_hand_entity_alphatest, a child of
-entity_alphatest, so they run the actor ENTITY face polynomial rather
+Shade flat held items like native. The 1.26.60.5 held item renderer
+(constructor 0x1453172e0) loads entity_alphatest and
+entity_alphatest_glint and reads the enchanted_item_glint texture global
+at 0x145318cf7, so held items run the actor ENTITY face polynomial rather
 than Java's two-light item approximation. Hand display contexts swap the
-Java cutout item sheet for the native actor cutout pipeline on the item
-atlas. Inventory, ground and frame items keep Java's draw, as do glint,
-translucent and block items, whose native held materials are not ported.
-A first-person diamond sword matches native texel colors within 5%.
+Java cutout item sheets for the native actor pipelines on the item atlas.
+The glint draw maps each quad's atlas UVs back to its sprite, because the
+native glint scrolls over the icon with the item renderers' 0.5 UV scale;
+the actor shader now feeds the draw's UV transform into the glint input,
+which is the identity for every other glint. Inventory, ground and frame
+items keep Java's draw, as do translucent and block items, whose native
+held materials are not ported. A first-person diamond sword matches native
+texel colors within 5%, and its glint matches a paired capture visually.
 
 diff --git a/build.gradle.kts b/build.gradle.kts
 index aaa4948537864b108b8de71216865f4286f1946b..c04535a068d1ae8ee9db4720a802ece151658982 100644
@@ -1239,10 +1244,10 @@ index 0000000000000000000000000000000000000000..a13eb1d57925a3a41ebb1b7aa6ebb6dd
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHeldItemShading.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHeldItemShading.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7fd3530477301cfa44969883fa261ae6c853b593
+index 0000000000000000000000000000000000000000..a020bc01a2865c7eb9d076397ecc57d0871b4147
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHeldItemShading.java
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,34 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1255,10 +1260,11 @@ index 0000000000000000000000000000000000000000..7fd3530477301cfa44969883fa261ae6
 +import com.viaversion.viafabricplus.bedrock.render.BedrockHeldItemShading;
 +import net.minecraft.client.renderer.feature.ItemFeatureRenderer;
 +import net.minecraft.client.renderer.rendertype.RenderType;
++import net.minecraft.client.resources.model.geometry.BakedQuad;
 +import org.spongepowered.asm.mixin.Mixin;
 +import org.spongepowered.asm.mixin.injection.At;
 +
-+/** Draws unglinted held items through the native actor shading; see {@link BedrockHeldItemShading}. */
++/** Draws held items through the native actor shading and item glint; see {@link BedrockHeldItemShading}. */
 +@Mixin(ItemFeatureRenderer.class)
 +public abstract class MixinBedrockHeldItemShading {
 +    @ModifyExpressionValue(method = "prepareMainSubmit", at = @At(value = "INVOKE",
@@ -1266,6 +1272,14 @@ index 0000000000000000000000000000000000000000..7fd3530477301cfa44969883fa261ae6
 +        require = 1)
 +    private RenderType shadeHeldItemLikeNative(final RenderType type, @Local(argsOnly = true) final ItemFeatureRenderer.Submit submit) {
 +        return BedrockHeldItemShading.renderType(type, submit.displayContext());
++    }
++
++    @ModifyExpressionValue(method = "prepareMainSubmit", at = @At(value = "INVOKE",
++        target = "Lnet/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo;itemGlintRenderType()Lnet/minecraft/client/renderer/rendertype/RenderType;"),
++        require = 1)
++    private RenderType glintHeldItemLikeNative(final RenderType type, @Local(argsOnly = true) final ItemFeatureRenderer.Submit submit,
++                                               @Local final BakedQuad.MaterialInfo material) {
++        return BedrockHeldItemShading.glintRenderType(type, submit.displayContext(), material.sprite());
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinEntityRenderDispatcher.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinEntityRenderDispatcher.java
@@ -1415,6 +1429,27 @@ index 0000000000000000000000000000000000000000..017fb8e862fdbc0e9106050dde8a4ab6
 +
 +    public static void clear() { visible = Set.of(); }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorRenderTypes.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorRenderTypes.java
+index 140d33b7d5e472db2d3718c640e80c0cfcb5cf83..1913c00804e993c28997503f41620993d603afb4 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorRenderTypes.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorRenderTypes.java
+@@ -174,7 +174,15 @@ public final class BedrockActorRenderTypes {
+     public static RenderType createFrameGlint(final List<Identifier> textures, final BedrockActorMaterialDefinitions.Material material,
+             final boolean ignoreLighting, final float multiplier, final BedrockActorGlintFrames.Frame frame,
+             final float scaleU, final float scaleV, final boolean netherLighting) {
+-        return create(textures, material, ignoreLighting, multiplier, BedrockActorUvTransform.IDENTITY, netherLighting,
++        return createFrameGlint(textures, material, ignoreLighting, multiplier, frame, scaleU, scaleV, netherLighting,
++                BedrockActorUvTransform.IDENTITY);
++    }
++
++    /** A frame glint whose glint input UVs pass through {@code glintUv}; the base texture keeps its own UVs. */
++    public static RenderType createFrameGlint(final List<Identifier> textures, final BedrockActorMaterialDefinitions.Material material,
++            final boolean ignoreLighting, final float multiplier, final BedrockActorGlintFrames.Frame frame,
++            final float scaleU, final float scaleV, final boolean netherLighting, final BedrockActorUvTransform glintUv) {
++        return create(textures, material, ignoreLighting, multiplier, glintUv, netherLighting,
+                 java.util.Objects.requireNonNull(frame).sample(netherLighting, scaleU, scaleV), GlintLighting.LIGHTMAP, null);
+     }
+ 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorResources.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorResources.java
 index 6b10dbd035550144ea7a517304454347bada5e8d..3d2927ee3a044ef908c949b6a02cf983fa188fc8 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorResources.java
@@ -1526,10 +1561,10 @@ index 0000000000000000000000000000000000000000..95c3f2b47e300df04a4d0d28dcb28825
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockHeldItemShading.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockHeldItemShading.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ba3890965cc0bf6f276588ae52632694ae45a91e
+index 0000000000000000000000000000000000000000..fc0b0035c626383d0deb10a1e6c8c017e7849b70
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockHeldItemShading.java
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,126 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1537,26 +1572,40 @@ index 0000000000000000000000000000000000000000..ba3890965cc0bf6f276588ae52632694
 + */
 +package com.viaversion.viafabricplus.bedrock.render;
 +
++import com.mojang.blaze3d.platform.NativeImage;
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockItemTextures;
 +import com.viaversion.viafabricplus.bedrock.render.light.BedrockLightmapExtractor;
++import java.awt.image.BufferedImage;
++import java.util.HashMap;
 +import java.util.List;
 +import java.util.Map;
 +import java.util.concurrent.ConcurrentHashMap;
 +import net.minecraft.client.Minecraft;
 +import net.minecraft.client.renderer.Sheets;
 +import net.minecraft.client.renderer.rendertype.RenderType;
++import net.minecraft.client.renderer.texture.DynamicTexture;
 +import net.minecraft.client.renderer.texture.TextureAtlas;
++import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 +import net.minecraft.resources.Identifier;
++import net.minecraft.util.Util;
 +import net.minecraft.world.item.ItemDisplayContext;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +import org.jetbrains.annotations.Nullable;
 +
 +/**
-+ * Face shading of classic held items. The 1.26.60.5 material table draws textured held items with
-+ * {@code item_in_hand_entity_alphatest}, a child of {@code entity_alphatest}, so they run the same ENTITY shader pair
-+ * and face polynomial as actor bodies. Java's item shader uses its two-light approximation instead, which leaves item
-+ * sides about half as bright as native.
++ * Face shading of classic held items. The 1.26.60.5 held item renderer (constructor 0x1453172e0) loads
++ * {@code entity_alphatest} and {@code entity_alphatest_glint} and reads the {@code textures/misc/enchanted_item_glint}
++ * global at 0x145318cf7, so textured held items run the same ENTITY shader pair and face polynomial as actor bodies,
++ * and enchanted ones add the item glint. Java's item shader uses its two-light approximation instead, which leaves
++ * item sides about half as bright as native.
 + */
 +public final class BedrockHeldItemShading {
++    private static final String ITEM_GLINT = "textures/misc/enchanted_item_glint";
 +    private static final Map<Boolean, RenderType> TYPES = new ConcurrentHashMap<>();
++    private static final Map<TextureAtlasSprite, RenderType> GLINT_TYPES = new HashMap<>();
++    private static @Nullable Object glintFrame;
++    private static @Nullable ResourcePackStorage glintPacks;
++    private static @Nullable Glint glint;
 +
 +    private BedrockHeldItemShading() {}
 +
@@ -1570,14 +1619,77 @@ index 0000000000000000000000000000000000000000..ba3890965cc0bf6f276588ae52632694
 +    }
 +
 +    /**
++     * The native enchanted held-item draw for a Java glint quad. Its glint scrolls over the item's own icon with the
++     * native item renderers' UV scale of 0.5, so the draw maps the quad's atlas UVs back to its sprite.
++     */
++    public static RenderType glintRenderType(final RenderType type, final ItemDisplayContext context, final TextureAtlasSprite sprite) {
++        if (BedrockLightmapExtractor.dimension(Minecraft.getInstance()) == null || !held(context)
++                || type != Sheets.cutoutItemGlintSheet()) return type;
++        final Glint resources = glint();
++        if (resources == null) return type;
++        final var current = BedrockActorGlintFrames.current();
++        final var frame = current != null ? current : new BedrockActorGlintFrames.Frame(Util.getMillis() / 1000F, .5F, .5F);
++        // A frame's glint animation is fixed, so each sprite needs one render type per frame.
++        final Object frameKey = current != null ? current : (Object) frame.seconds();
++        if (!frameKey.equals(glintFrame)) {
++            GLINT_TYPES.clear();
++            glintFrame = frameKey;
++        }
++        return GLINT_TYPES.computeIfAbsent(sprite, value -> BedrockActorRenderTypes.createFrameGlint(
++                List.of(TextureAtlas.LOCATION_ITEMS, resources.texture()), resources.material(), false, 1F, frame, .5F, .5F,
++                BedrockActorRenderTypes.usesNetherLighting(), iconUv(value.getU0(), value.getV0(), value.getU1(), value.getV1())));
++    }
++
++    /**
 +     * The atlas of a held flat item that native shades as an actor. Inventory, ground and frame items keep Java's draw,
-+     * and so do block items, translucent items and glint, whose native held materials are not ported.
++     * and so do block and translucent items, whose native held materials are not ported.
 +     */
 +    static @Nullable Identifier nativeAtlas(final RenderType type, final ItemDisplayContext context) {
-+        final boolean held = context.firstPerson() || context == ItemDisplayContext.THIRD_PERSON_LEFT_HAND
-+                || context == ItemDisplayContext.THIRD_PERSON_RIGHT_HAND;
-+        return held && type == Sheets.cutoutItemSheet() ? TextureAtlas.LOCATION_ITEMS : null;
++        return held(context) && type == Sheets.cutoutItemSheet() ? TextureAtlas.LOCATION_ITEMS : null;
 +    }
++
++    /** Maps a sprite's atlas rectangle to the 0..1 icon UVs that the native glint scrolls over. */
++    static BedrockActorUvTransform iconUv(final float u0, final float v0, final float u1, final float v1) {
++        final float width = u1 - u0;
++        final float height = v1 - v0;
++        return new BedrockActorUvTransform(-u0 / width, -v0 / height, 1F / width, 1F / height);
++    }
++
++    private static boolean held(final ItemDisplayContext context) {
++        return context.firstPerson() || context == ItemDisplayContext.THIRD_PERSON_LEFT_HAND
++                || context == ItemDisplayContext.THIRD_PERSON_RIGHT_HAND;
++    }
++
++    private static @Nullable Glint glint() {
++        final var accepted = BedrockActorResources.get();
++        if (accepted == null) return null;
++        final var icons = BedrockItemTextures.get(accepted);
++        if (icons == null) return null;
++        if (glintPacks != icons.packs()) {
++            glintPacks = icons.packs();
++            GLINT_TYPES.clear();
++            if (glint != null) Minecraft.getInstance().getTextureManager().release(glint.texture());
++            glint = load(icons);
++        }
++        return glint;
++    }
++
++    private static @Nullable Glint load(final BedrockItemTextures icons) {
++        final var material = BedrockActorMaterialDefinitions.load(icons.packs())
++                .worldActorMaterial("entity_alphatest_glint", null, null).orElse(null);
++        final BufferedImage image = icons.image(ITEM_GLINT);
++        if (material == null || image == null) return null;
++        final var pixels = new NativeImage(image.getWidth(), image.getHeight(), false);
++        for (int y = 0; y < image.getHeight(); y++) for (int x = 0; x < image.getWidth(); x++) {
++            final int argb = image.getRGB(x, y);
++            pixels.setPixelABGR(x, y, (argb & 0xFF00FF00) | ((argb & 0xFF) << 16) | ((argb >>> 16) & 0xFF));
++        }
++        final var id = Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "held_item_glint/" + System.identityHashCode(icons.packs()));
++        Minecraft.getInstance().getTextureManager().register(id, new DynamicTexture(id::toString, pixels));
++        return new Glint(material, id);
++    }
++
++    private record Glint(BedrockActorMaterialDefinitions.Material material, Identifier texture) {}
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockItemActorMeshes.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockItemActorMeshes.java
 new file mode 100644
@@ -2738,6 +2850,23 @@ index 0000000000000000000000000000000000000000..2bdb602ed5802e93b8b6347c44275e39
 +++ b/src/main/resources/assets/viafabricplus-bedrock/actors/boats.geo.json
 @@ -0,0 +1 @@
 +{"format_version":"1.12.0","minecraft:geometry":[{"description":{"identifier":"geometry.boat","texture_width":128,"texture_height":64},"bones":[{"name":"bottom","pivot":[0,21,1],"rotation":[90.0,0.0,0.0],"cubes":[{"origin":[-14,14,-2],"size":[28,16,3],"uv":[0,0]}]},{"name":"back","pivot":[-15,20,4],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-28,21,3],"size":[18,6,2],"uv":[0,19]}]},{"name":"front","pivot":[15,20,0],"rotation":[0.0,90.0,0.0],"cubes":[{"origin":[7,21,-1],"size":[16,6,2],"uv":[0,27]}]},{"name":"right","pivot":[0,20,-9],"rotation":[0.0,180.0,0.0],"cubes":[{"origin":[-14,21,-10],"size":[28,6,2],"uv":[0,35]}]},{"name":"left","pivot":[0,20,9],"cubes":[{"origin":[-14,21,8],"size":[28,6,2],"uv":[0,43]}]},{"name":"paddle_left","pivot":[3,29,9],"rotation":[0.0,0.0,11.25],"cubes":[{"origin":[2,27,4],"size":[2,2,18],"uv":[62,0]},{"origin":[2.001,26,17],"size":[1,6,7],"uv":[62,0]}]},{"name":"paddle_right","pivot":[3,29,-9],"rotation":[0.0,180.0,11.25],"cubes":[{"origin":[2,27,-14],"size":[2,2,18],"uv":[62,20]},{"origin":[3.001,26,-1],"size":[1,6,7],"uv":[62,20]}]}]},{"description":{"identifier":"geometry.boat.raft","texture_width":128,"texture_height":64},"bones":[{"name":"bottom_above","pivot":[0,26,1],"rotation":[90.0,0.0,0.0],"cubes":[{"origin":[-14,17,-3],"size":[28,20,4],"uv":[0,0]}]},{"name":"bottom_below","pivot":[0,22,3],"rotation":[90.0,0.0,0.0],"cubes":[{"origin":[-14,17,-1],"size":[28,16,4],"uv":[0,0]}]},{"name":"paddle_left","pivot":[3,29,9],"rotation":[0.0,0.0,11.25],"cubes":[{"origin":[2,27,4],"size":[2,2,18],"uv":[0,24]},{"origin":[2.001,26,17],"size":[1,6,7],"uv":[0,24]}]},{"name":"paddle_right","pivot":[3,29,-9],"rotation":[0.0,180.0,11.25],"cubes":[{"origin":[2,27,-14],"size":[2,2,18],"uv":[40,24]},{"origin":[3.001,26,-1],"size":[1,6,7],"uv":[40,24]}]}]},{"description":{"identifier":"geometry.chest_boat","texture_width":128,"texture_height":128},"bones":[{"name":"bottom","pivot":[0,21,1],"rotation":[90.0,0.0,0.0],"cubes":[{"origin":[-14,14,-2],"size":[28,16,3],"uv":[0,0]}]},{"name":"back","pivot":[-15,20,4],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-28,21,3],"size":[18,6,2],"uv":[0,19]}]},{"name":"front","pivot":[15,20,0],"rotation":[0.0,90.0,0.0],"cubes":[{"origin":[7,21,-1],"size":[16,6,2],"uv":[0,27]}]},{"name":"right","pivot":[0,20,-9],"rotation":[0.0,180.0,0.0],"cubes":[{"origin":[-14,21,-10],"size":[28,6,2],"uv":[0,35]}]},{"name":"left","pivot":[0,20,9],"cubes":[{"origin":[-14,21,8],"size":[28,6,2],"uv":[0,43]}]},{"name":"paddle_left","pivot":[3,29,9],"rotation":[0.0,0.0,11.25],"cubes":[{"origin":[2,27,4],"size":[2,2,18],"uv":[62,0]},{"origin":[2.001,26,17],"size":[1,6,7],"uv":[62,0]}]},{"name":"paddle_right","pivot":[3,29,-9],"rotation":[0.0,180.0,11.25],"cubes":[{"origin":[2,27,-14],"size":[2,2,18],"uv":[62,20]},{"origin":[3.001,26,-1],"size":[1,6,7],"uv":[62,20]}]},{"name":"chest_lid","pivot":[-14,28,-6],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-14,28,-18],"size":[12,5,12],"uv":[0,59],"inflate":0.01}]},{"name":"chest_lock","pivot":[-16,28,0],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-17,26,-15],"size":[2,4,1],"uv":[0,59]}]},{"name":"chest_bottom","pivot":[-2,29,-6],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-2,21,-6],"size":[12,8,12],"uv":[0,76]}]}]},{"description":{"identifier":"geometry.chest_boat.raft","texture_width":128,"texture_height":128},"bones":[{"name":"bottom_above","pivot":[0,26,1],"rotation":[90.0,0.0,0.0],"cubes":[{"origin":[-14,17,-3],"size":[28,20,4],"uv":[0,0]}]},{"name":"bottom_below","pivot":[0,22,3],"rotation":[90.0,0.0,0.0],"cubes":[{"origin":[-14,17,-1],"size":[28,16,4],"uv":[0,0]}]},{"name":"paddle_left","pivot":[3,29,9],"rotation":[0.0,0.0,11.25],"cubes":[{"origin":[2,27,4],"size":[2,2,18],"uv":[0,24]},{"origin":[2.001,26,17],"size":[1,6,7],"uv":[0,24]}]},{"name":"paddle_right","pivot":[3,29,-9],"rotation":[0.0,180.0,11.25],"cubes":[{"origin":[2,27,-14],"size":[2,2,18],"uv":[40,24]},{"origin":[3.001,26,-1],"size":[1,6,7],"uv":[40,24]}]},{"name":"chest_lid","pivot":[-14,33,-6],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-14,33,-18],"size":[12,5,12],"uv":[0,59],"inflate":0.01}]},{"name":"chest_lock","pivot":[-16,33,0],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-17,31,-15],"size":[2,4,1],"uv":[0,59]}]},{"name":"chest_bottom","pivot":[-2,34,-6],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-2,26,-6],"size":[12,8,12],"uv":[0,76]}]}]}]}
+diff --git a/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_actor.vsh b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_actor.vsh
+index 9f8ae538bdfdbf2e52af49079e1b88ba2ef2d5f0..51650bbaf46797917dec8cb929ce9a45a34c4cdd 100644
+--- a/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_actor.vsh
++++ b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_actor.vsh
+@@ -69,8 +69,10 @@ void main() {
+     glintTileLight *= lightMapColor.rgb;
+ #endif
+ #endif
+-    glintTexCoords = vec4(bedrock_glint_uv(UV0, BedrockGlintAnimation.x, BedrockGlintAnimation.z),
+-                          bedrock_glint_uv(UV0, BedrockGlintAnimation.y, BedrockGlintAnimation.w));
++    // The draw's UV transform maps atlas coordinates to the item's own icon; it is the identity for actor textures.
++    vec2 glintSource = (TextureMat * vec4(UV0, 0.0, 1.0)).xy;
++    glintTexCoords = vec4(bedrock_glint_uv(glintSource, BedrockGlintAnimation.x, BedrockGlintAnimation.z),
++                          bedrock_glint_uv(glintSource, BedrockGlintAnimation.y, BedrockGlintAnimation.w));
+ #else
+     texCoord0 = (TextureMat * vec4(UV0, 0.0, 1.0)).xy;
+ #endif
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
 index 21cb5b9a8c8c50cad82cb9373e57d3229295c0c3..732d08dd393d9c724cbed02c074f4c0c6afe597d 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
@@ -3739,10 +3868,10 @@ index 0000000000000000000000000000000000000000..f3436be120465b3077349923b973d356
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockHeldItemShadingTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockHeldItemShadingTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7cad8de621f3e8d98c87c3d7f746a177a1555600
+index 0000000000000000000000000000000000000000..794c6da38a2e869aef89b884595f497b23a7382a
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockHeldItemShadingTest.java
-@@ -0,0 +1,34 @@
+@@ -0,0 +1,51 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -3753,6 +3882,8 @@ index 0000000000000000000000000000000000000000..7cad8de621f3e8d98c87c3d7f746a177
 +import net.minecraft.client.renderer.Sheets;
 +import net.minecraft.client.renderer.texture.TextureAtlas;
 +import net.minecraft.world.item.ItemDisplayContext;
++import org.joml.Matrix4f;
++import org.joml.Vector3f;
 +import org.junit.jupiter.api.Test;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -3775,6 +3906,21 @@ index 0000000000000000000000000000000000000000..7cad8de621f3e8d98c87c3d7f746a177
 +        assertNull(BedrockHeldItemShading.nativeAtlas(Sheets.cutoutItemSheet(), ItemDisplayContext.FIXED));
 +        assertNull(BedrockHeldItemShading.nativeAtlas(Sheets.translucentItemSheet(), ItemDisplayContext.THIRD_PERSON_RIGHT_HAND));
 +        assertNull(BedrockHeldItemShading.nativeAtlas(Sheets.cutoutBlockItemSheet(), ItemDisplayContext.FIRST_PERSON_RIGHT_HAND));
++    }
++
++    @Test
++    void heldGlintScrollsOverTheItemsOwnIconInsteadOfTheWholeAtlas() {
++        // A 16 px icon at (64, 128) of a 1024 px atlas.
++        final var transform = BedrockHeldItemShading.iconUv(.0625F, .125F, .078125F, .140625F).apply(new Matrix4f());
++        assertIcon(transform, .0625F, .125F, 0F, 0F);
++        assertIcon(transform, .078125F, .140625F, 1F, 1F);
++        assertIcon(transform, .0703125F, .1328125F, .5F, .5F);
++    }
++
++    private static void assertIcon(final Matrix4f transform, final float u, final float v, final float iconU, final float iconV) {
++        final Vector3f icon = transform.transformPosition(new Vector3f(u, v, 0F), new Vector3f());
++        assertEquals(iconU, icon.x(), 1.0E-5F);
++        assertEquals(iconV, icon.y(), 1.0E-5F);
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorQueryTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorQueryTest.java
