@@ -330,6 +330,15 @@ and drawing under a matrix scaled by exactly 0.3, while top-down frames of
 a stick and a diamond show 16 texels spanning 0.5 block. The extra 5/3
 applies inside the copy offset, so stacks keep the native 0.2 spread.
 
+Shade unglinted flat held items like native. The 1.26.60.5 material table
+draws textured held items with item_in_hand_entity_alphatest, a child of
+entity_alphatest, so they run the actor ENTITY face polynomial rather
+than Java's two-light item approximation. Hand display contexts swap the
+Java cutout item sheet for the native actor cutout pipeline on the item
+atlas. Inventory, ground and frame items keep Java's draw, as do glint,
+translucent and block items, whose native held materials are not ported.
+A first-person diamond sword matches native texel colors within 5%.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index aaa4948537864b108b8de71216865f4286f1946b..c04535a068d1ae8ee9db4720a802ece151658982 100644
 --- a/build.gradle.kts
@@ -1228,6 +1237,37 @@ index 0000000000000000000000000000000000000000..a13eb1d57925a3a41ebb1b7aa6ebb6dd
 +        this.bedrock$catAnimation.tick(BedrockActorState.state(((Cat) (Object) this).getUUID()));
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHeldItemShading.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHeldItemShading.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7fd3530477301cfa44969883fa261ae6c853b593
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHeldItemShading.java
+@@ -0,0 +1,25 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
++import com.llamalad7.mixinextras.sugar.Local;
++import com.viaversion.viafabricplus.bedrock.render.BedrockHeldItemShading;
++import net.minecraft.client.renderer.feature.ItemFeatureRenderer;
++import net.minecraft.client.renderer.rendertype.RenderType;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++
++/** Draws unglinted held items through the native actor shading; see {@link BedrockHeldItemShading}. */
++@Mixin(ItemFeatureRenderer.class)
++public abstract class MixinBedrockHeldItemShading {
++    @ModifyExpressionValue(method = "prepareMainSubmit", at = @At(value = "INVOKE",
++        target = "Lnet/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo;itemRenderType()Lnet/minecraft/client/renderer/rendertype/RenderType;"),
++        require = 1)
++    private RenderType shadeHeldItemLikeNative(final RenderType type, @Local(argsOnly = true) final ItemFeatureRenderer.Submit submit) {
++        return BedrockHeldItemShading.renderType(type, submit.displayContext());
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinEntityRenderDispatcher.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinEntityRenderDispatcher.java
 index 94877d40da95030fc235dc20655c6cb8ca0ac344..2a1fd5c65195ed74308a5e1a77c5fdf1f6ed92b7 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinEntityRenderDispatcher.java
@@ -1482,6 +1522,61 @@ index 0000000000000000000000000000000000000000..95c3f2b47e300df04a4d0d28dcb28825
 +            sky = Math.max(sky, level.getBrightness(LightLayer.SKY, pos));
 +        }
 +        return LightCoordsUtil.pack(block, sky);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockHeldItemShading.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockHeldItemShading.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba3890965cc0bf6f276588ae52632694ae45a91e
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockHeldItemShading.java
+@@ -0,0 +1,49 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockLightmapExtractor;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.renderer.Sheets;
++import net.minecraft.client.renderer.rendertype.RenderType;
++import net.minecraft.client.renderer.texture.TextureAtlas;
++import net.minecraft.resources.Identifier;
++import net.minecraft.world.item.ItemDisplayContext;
++import org.jetbrains.annotations.Nullable;
++
++/**
++ * Face shading of classic held items. The 1.26.60.5 material table draws textured held items with
++ * {@code item_in_hand_entity_alphatest}, a child of {@code entity_alphatest}, so they run the same ENTITY shader pair
++ * and face polynomial as actor bodies. Java's item shader uses its two-light approximation instead, which leaves item
++ * sides about half as bright as native.
++ */
++public final class BedrockHeldItemShading {
++    private static final Map<Boolean, RenderType> TYPES = new ConcurrentHashMap<>();
++
++    private BedrockHeldItemShading() {}
++
++    /** The native held-item draw for a Java item quad, or the Java render type outside Bedrock lighting. */
++    public static RenderType renderType(final RenderType type, final ItemDisplayContext context) {
++        if (BedrockLightmapExtractor.dimension(Minecraft.getInstance()) == null) return type;
++        final Identifier atlas = nativeAtlas(type, context);
++        if (atlas == null) return type;
++        return TYPES.computeIfAbsent(BedrockActorRenderTypes.usesNetherLighting(), nether -> BedrockActorRenderTypes.create(
++                List.of(atlas), BedrockActorMaterialDefinitions.Material.CUTOUT, false, 1F, BedrockActorUvTransform.IDENTITY, nether));
++    }
++
++    /**
++     * The atlas of a held flat item that native shades as an actor. Inventory, ground and frame items keep Java's draw,
++     * and so do block items, translucent items and glint, whose native held materials are not ported.
++     */
++    static @Nullable Identifier nativeAtlas(final RenderType type, final ItemDisplayContext context) {
++        final boolean held = context.firstPerson() || context == ItemDisplayContext.THIRD_PERSON_LEFT_HAND
++                || context == ItemDisplayContext.THIRD_PERSON_RIGHT_HAND;
++        return held && type == Sheets.cutoutItemSheet() ? TextureAtlas.LOCATION_ITEMS : null;
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockItemActorMeshes.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockItemActorMeshes.java
@@ -2644,14 +2739,15 @@ index 0000000000000000000000000000000000000000..2bdb602ed5802e93b8b6347c44275e39
 @@ -0,0 +1 @@
 +{"format_version":"1.12.0","minecraft:geometry":[{"description":{"identifier":"geometry.boat","texture_width":128,"texture_height":64},"bones":[{"name":"bottom","pivot":[0,21,1],"rotation":[90.0,0.0,0.0],"cubes":[{"origin":[-14,14,-2],"size":[28,16,3],"uv":[0,0]}]},{"name":"back","pivot":[-15,20,4],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-28,21,3],"size":[18,6,2],"uv":[0,19]}]},{"name":"front","pivot":[15,20,0],"rotation":[0.0,90.0,0.0],"cubes":[{"origin":[7,21,-1],"size":[16,6,2],"uv":[0,27]}]},{"name":"right","pivot":[0,20,-9],"rotation":[0.0,180.0,0.0],"cubes":[{"origin":[-14,21,-10],"size":[28,6,2],"uv":[0,35]}]},{"name":"left","pivot":[0,20,9],"cubes":[{"origin":[-14,21,8],"size":[28,6,2],"uv":[0,43]}]},{"name":"paddle_left","pivot":[3,29,9],"rotation":[0.0,0.0,11.25],"cubes":[{"origin":[2,27,4],"size":[2,2,18],"uv":[62,0]},{"origin":[2.001,26,17],"size":[1,6,7],"uv":[62,0]}]},{"name":"paddle_right","pivot":[3,29,-9],"rotation":[0.0,180.0,11.25],"cubes":[{"origin":[2,27,-14],"size":[2,2,18],"uv":[62,20]},{"origin":[3.001,26,-1],"size":[1,6,7],"uv":[62,20]}]}]},{"description":{"identifier":"geometry.boat.raft","texture_width":128,"texture_height":64},"bones":[{"name":"bottom_above","pivot":[0,26,1],"rotation":[90.0,0.0,0.0],"cubes":[{"origin":[-14,17,-3],"size":[28,20,4],"uv":[0,0]}]},{"name":"bottom_below","pivot":[0,22,3],"rotation":[90.0,0.0,0.0],"cubes":[{"origin":[-14,17,-1],"size":[28,16,4],"uv":[0,0]}]},{"name":"paddle_left","pivot":[3,29,9],"rotation":[0.0,0.0,11.25],"cubes":[{"origin":[2,27,4],"size":[2,2,18],"uv":[0,24]},{"origin":[2.001,26,17],"size":[1,6,7],"uv":[0,24]}]},{"name":"paddle_right","pivot":[3,29,-9],"rotation":[0.0,180.0,11.25],"cubes":[{"origin":[2,27,-14],"size":[2,2,18],"uv":[40,24]},{"origin":[3.001,26,-1],"size":[1,6,7],"uv":[40,24]}]}]},{"description":{"identifier":"geometry.chest_boat","texture_width":128,"texture_height":128},"bones":[{"name":"bottom","pivot":[0,21,1],"rotation":[90.0,0.0,0.0],"cubes":[{"origin":[-14,14,-2],"size":[28,16,3],"uv":[0,0]}]},{"name":"back","pivot":[-15,20,4],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-28,21,3],"size":[18,6,2],"uv":[0,19]}]},{"name":"front","pivot":[15,20,0],"rotation":[0.0,90.0,0.0],"cubes":[{"origin":[7,21,-1],"size":[16,6,2],"uv":[0,27]}]},{"name":"right","pivot":[0,20,-9],"rotation":[0.0,180.0,0.0],"cubes":[{"origin":[-14,21,-10],"size":[28,6,2],"uv":[0,35]}]},{"name":"left","pivot":[0,20,9],"cubes":[{"origin":[-14,21,8],"size":[28,6,2],"uv":[0,43]}]},{"name":"paddle_left","pivot":[3,29,9],"rotation":[0.0,0.0,11.25],"cubes":[{"origin":[2,27,4],"size":[2,2,18],"uv":[62,0]},{"origin":[2.001,26,17],"size":[1,6,7],"uv":[62,0]}]},{"name":"paddle_right","pivot":[3,29,-9],"rotation":[0.0,180.0,11.25],"cubes":[{"origin":[2,27,-14],"size":[2,2,18],"uv":[62,20]},{"origin":[3.001,26,-1],"size":[1,6,7],"uv":[62,20]}]},{"name":"chest_lid","pivot":[-14,28,-6],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-14,28,-18],"size":[12,5,12],"uv":[0,59],"inflate":0.01}]},{"name":"chest_lock","pivot":[-16,28,0],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-17,26,-15],"size":[2,4,1],"uv":[0,59]}]},{"name":"chest_bottom","pivot":[-2,29,-6],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-2,21,-6],"size":[12,8,12],"uv":[0,76]}]}]},{"description":{"identifier":"geometry.chest_boat.raft","texture_width":128,"texture_height":128},"bones":[{"name":"bottom_above","pivot":[0,26,1],"rotation":[90.0,0.0,0.0],"cubes":[{"origin":[-14,17,-3],"size":[28,20,4],"uv":[0,0]}]},{"name":"bottom_below","pivot":[0,22,3],"rotation":[90.0,0.0,0.0],"cubes":[{"origin":[-14,17,-1],"size":[28,16,4],"uv":[0,0]}]},{"name":"paddle_left","pivot":[3,29,9],"rotation":[0.0,0.0,11.25],"cubes":[{"origin":[2,27,4],"size":[2,2,18],"uv":[0,24]},{"origin":[2.001,26,17],"size":[1,6,7],"uv":[0,24]}]},{"name":"paddle_right","pivot":[3,29,-9],"rotation":[0.0,180.0,11.25],"cubes":[{"origin":[2,27,-14],"size":[2,2,18],"uv":[40,24]},{"origin":[3.001,26,-1],"size":[1,6,7],"uv":[40,24]}]},{"name":"chest_lid","pivot":[-14,33,-6],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-14,33,-18],"size":[12,5,12],"uv":[0,59],"inflate":0.01}]},{"name":"chest_lock","pivot":[-16,33,0],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-17,31,-15],"size":[2,4,1],"uv":[0,59]}]},{"name":"chest_bottom","pivot":[-2,34,-6],"rotation":[0.0,270.0,0.0],"cubes":[{"origin":[-2,26,-6],"size":[12,8,12],"uv":[0,76]}]}]}]}
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index 21cb5b9a8c8c50cad82cb9373e57d3229295c0c3..466f41d9e2ec7c9b09a6c2e8016a70453f4a331a 100644
+index 21cb5b9a8c8c50cad82cb9373e57d3229295c0c3..732d08dd393d9c724cbed02c074f4c0c6afe597d 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
-@@ -122,6 +122,7 @@
+@@ -122,6 +122,8 @@
      "features.render.MixinBedrockActorDynamicData",
      "features.render.MixinBedrockActorPreparedRenderType",
      "features.render.MixinBedrockActorSubmission",
 +    "features.render.MixinBedrockCatAnimation",
++    "features.render.MixinBedrockHeldItemShading",
      "features.render.MixinBedrockDynamicTexture",
      "features.render.MixinBedrockCloudFog",
      "features.render.MixinBedrockCloudPipelines",
@@ -3639,6 +3735,46 @@ index 0000000000000000000000000000000000000000..f3436be120465b3077349923b973d356
 +                    case "equals" -> proxy == arguments[0];
 +                    default -> throw new UnsupportedOperationException(method.getName());
 +                });
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockHeldItemShadingTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockHeldItemShadingTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7cad8de621f3e8d98c87c3d7f746a177a1555600
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockHeldItemShadingTest.java
+@@ -0,0 +1,34 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import net.minecraft.client.renderer.Sheets;
++import net.minecraft.client.renderer.texture.TextureAtlas;
++import net.minecraft.world.item.ItemDisplayContext;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++class BedrockHeldItemShadingTest {
++    @Test
++    void heldFlatItemsInEitherHandAndViewUseTheNativeActorShading() {
++        for (final var context : new ItemDisplayContext[]{ItemDisplayContext.FIRST_PERSON_LEFT_HAND,
++                ItemDisplayContext.FIRST_PERSON_RIGHT_HAND, ItemDisplayContext.THIRD_PERSON_LEFT_HAND,
++                ItemDisplayContext.THIRD_PERSON_RIGHT_HAND}) {
++            assertEquals(TextureAtlas.LOCATION_ITEMS, BedrockHeldItemShading.nativeAtlas(Sheets.cutoutItemSheet(), context));
++        }
++    }
++
++    @Test
++    void inventoryGroundAndUnportedHeldMaterialsKeepTheJavaItemShading() {
++        assertNull(BedrockHeldItemShading.nativeAtlas(Sheets.cutoutItemSheet(), ItemDisplayContext.GUI));
++        assertNull(BedrockHeldItemShading.nativeAtlas(Sheets.cutoutItemSheet(), ItemDisplayContext.GROUND));
++        assertNull(BedrockHeldItemShading.nativeAtlas(Sheets.cutoutItemSheet(), ItemDisplayContext.FIXED));
++        assertNull(BedrockHeldItemShading.nativeAtlas(Sheets.translucentItemSheet(), ItemDisplayContext.THIRD_PERSON_RIGHT_HAND));
++        assertNull(BedrockHeldItemShading.nativeAtlas(Sheets.cutoutBlockItemSheet(), ItemDisplayContext.FIRST_PERSON_RIGHT_HAND));
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorQueryTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockWorldActorQueryTest.java
