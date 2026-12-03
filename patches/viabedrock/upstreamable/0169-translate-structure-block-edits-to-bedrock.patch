@@ -20,6 +20,78 @@ Java opens its editor locally, so the native window closes at once, like a comma
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/StructureBlockSettings.java b/src/main/java/net/raphimc/viabedrock/api/model/StructureBlockSettings.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1ee45d99b98b6b7916931d46c4f08ea0e0e3f2a
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/StructureBlockSettings.java
+@@ -0,0 +1,66 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.AnimationMode;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.StructureRedstoneSaveMode;
++
++/**
++ * The native structure editor settings that Java's structure block packet cannot carry. The 1.26.60.5 editor shows remove
++ * blocks and the redstone save mode in Save mode, and remove blocks, the animation mode and the animation time in Load mode.
++ * The client sends them just before its structure block packet for the same position.
++ */
++public record StructureBlockSettings(BlockPosition position, boolean removeBlocks, int redstoneSaveMode, int animationMode,
++                                     float animationSeconds) {
++
++    public static final String CHANNEL = "viabedrock:structure_block_settings_v1";
++    public static final Type<StructureBlockSettings> TYPE = new Type<>(StructureBlockSettings.class) {
++        @Override
++        public StructureBlockSettings read(final ByteBuf buffer) {
++            if (Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported native structure block settings");
++            }
++            final var settings = new StructureBlockSettings(Types.BLOCK_POSITION1_14.read(buffer), buffer.readBoolean(),
++                    Types.VAR_INT.readPrimitive(buffer), Types.VAR_INT.readPrimitive(buffer), buffer.readFloat());
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Unexpected structure block settings fields");
++            }
++            return settings;
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final StructureBlockSettings settings) {
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.BLOCK_POSITION1_14.write(buffer, settings.position);
++            buffer.writeBoolean(settings.removeBlocks);
++            Types.VAR_INT.writePrimitive(buffer, settings.redstoneSaveMode);
++            Types.VAR_INT.writePrimitive(buffer, settings.animationMode);
++            buffer.writeFloat(settings.animationSeconds);
++        }
++    };
++
++    public StructureBlockSettings {
++        if (position == null || StructureRedstoneSaveMode.getByValue(redstoneSaveMode) == null
++                || AnimationMode.getByValue(animationMode) == null || !Float.isFinite(animationSeconds) || animationSeconds < 0F) {
++            throw new IllegalArgumentException("Invalid native structure block settings");
++        }
++    }
++
++    /** Writes the settings into a Bedrock StructureBlock tag with the keys of the native block entity. */
++    public void applyTo(final CompoundTag tag) {
++        tag.putByte("removeBlocks", (byte) (this.removeBlocks ? 1 : 0));
++        tag.putInt("redstoneSaveMode", this.redstoneSaveMode);
++        tag.putByte("animationMode", (byte) this.animationMode);
++        tag.putFloat("animationSeconds", this.animationSeconds);
++    }
++
++}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 index dffaa43e1f84b2248e62704d9dcb17b36b945046..ce813beb8c8ac477af69ce793d5ef7eb0dd4a9d3 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
@@ -48,12 +120,41 @@ index 75594287c582fc794c4f297200d633d708cfad23..0e14a7408605006aef9888a550a1195d
                  case NONE, CAULDRON, JUKEBOX, ARMOR, HAND, HUD, DECORATED_POT -> { // Bedrock client can't open these containers
                      wrapper.cancel();
                      return;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
+index f57c838d95a20150b1f852241d37111f012cbc1c..4219286b3355a707cfa8fcdcaf04895e9d736536 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
+@@ -40,6 +40,7 @@ import com.viaversion.viaversion.util.Key;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistActivation;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.CommandBlockEdit;
++import net.raphimc.viabedrock.api.model.StructureBlockSettings;
+ import net.raphimc.viabedrock.api.model.CommandMinecartEdit;
+ import net.raphimc.viabedrock.api.model.LocatorBarSnapshot;
+ import net.raphimc.viabedrock.api.model.NativeBlockIdentifiers;
+@@ -241,6 +242,16 @@ public final class MultiStatePackets {
+             }
+             return;
+         }
++        if (channel.equals(StructureBlockSettings.CHANNEL)) {
++            if (wrapper.user().getProtocolInfo().getClientState() == State.PLAY) {
++                try {
++                    StructureBlockPackets.handleNativeSettings(wrapper.user(), wrapper.read(StructureBlockSettings.TYPE));
++                } catch (final IllegalArgumentException | IndexOutOfBoundsException malformed) {
++                    // Malformed fields never reach the structure block.
++                }
++            }
++            return;
++        }
+         if (channel.equals(CommandBlockEdit.CHANNEL)) {
+             if (wrapper.user().getProtocolInfo().getClientState() == State.PLAY) {
+                 try {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..acac0dcf79c0b3f5f6c4b10d77fadedb323f4d43
+index 0000000000000000000000000000000000000000..57e594ff6bb857b5d7bf07b576c64c5a86f59b26
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,355 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -73,6 +174,7 @@ index 0000000000000000000000000000000000000000..acac0dcf79c0b3f5f6c4b10d77fadedb
 +import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
 +import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
 +import net.raphimc.viabedrock.api.chunk.BedrockChunk;
++import net.raphimc.viabedrock.api.model.StructureBlockSettings;
 +import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
@@ -174,6 +276,17 @@ index 0000000000000000000000000000000000000000..acac0dcf79c0b3f5f6c4b10d77fadedb
 +    }
 +
 +    /**
++     * Records the native editor settings that Java's packet cannot carry on the tracked block entity. The client sends
++     * them just before its structure block packet, whose merge then keeps them.
++     */
++    static void handleNativeSettings(final UserConnection user, final StructureBlockSettings settings) {
++        final BedrockBlockEntity blockEntity = user.get(ChunkTracker.class).getBlockEntity(settings.position());
++        if (blockEntity != null && "StructureBlock".equals(blockEntity.tag().getString("id"))) {
++            settings.applyTo(blockEntity.tag());
++        }
++    }
++
++    /**
 +     * Answers a native STRUCTURE_EDITOR window. Java opens its own editor from the block entity, so the native window
 +     * closes at once. The native editor queries a Load mode template when it opens (0x1470a9020).
 +     */
@@ -216,8 +329,9 @@ index 0000000000000000000000000000000000000000..acac0dcf79c0b3f5f6c4b10d77fadedb
 +    /**
 +     * Applies a Java edit to a copy of the Bedrock block entity. A Java value that still shows the Bedrock value keeps the
 +     * Bedrock value. This preserves 3D Export mode, the XZ mirror, sizes and offsets beyond Java's limit of 48 and
-+     * integrity seeds outside the unsigned 32-bit range. Java has no include players, remove blocks, animation or redstone
-+     * save mode fields, so those keep their Bedrock values.
++     * integrity seeds outside the unsigned 32-bit range. Java has no remove blocks, animation or redstone save mode fields;
++     * they keep the Bedrock values, which {@link #handleNativeSettings} updates from the client's editor. Include players
++     * keeps its Bedrock value because the native editor defines that toggle but shows it in no mode.
 +     */
 +    static CompoundTag mergeJavaEdit(final CompoundTag original, final JavaStructureEdit edit) {
 +        final CompoundTag state = original.copy();
@@ -396,8 +510,30 @@ index 0000000000000000000000000000000000000000..acac0dcf79c0b3f5f6c4b10d77fadedb
 +    }
 +
 +}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+index 678c7122229436f774ec3c20c62c1d9c63982f9b..2e468d74c7d37b3c39cde678190713f11dfbfc14 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+@@ -41,6 +41,7 @@ import io.netty.buffer.ByteBuf;
+ import io.netty.buffer.Unpooled;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.CommandBlockEdit;
++import net.raphimc.viabedrock.api.model.StructureBlockSettings;
+ import net.raphimc.viabedrock.api.model.CommandMinecartEdit;
+ import net.raphimc.viabedrock.api.model.CommandBlockOpen;
+ import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
+@@ -665,7 +666,8 @@ public final class WorldPackets {
+         final var capability = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, user);
+         capability.write(Types.STRING, "minecraft:register");
+         capability.write(Types.REMAINING_BYTES,
+-                (CommandBlockEdit.CHANNEL + '\0' + CommandMinecartEdit.CHANNEL).getBytes(StandardCharsets.UTF_8));
++                (CommandBlockEdit.CHANNEL + '\0' + CommandMinecartEdit.CHANNEL + '\0' + StructureBlockSettings.CHANNEL)
++                        .getBytes(StandardCharsets.UTF_8));
+         capability.send(BedrockProtocol.class);
+     }
+ 
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StructureBlockBlockEntityRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StructureBlockBlockEntityRewriter.java
-index cc32e2ad491723a98dc448ac1559da56b7fa674f..00392ef6faf38cb8662ba906a6a310575009fb12 100644
+index cc32e2ad491723a98dc448ac1559da56b7fa674f..38aa870043765364052b24ce20f8cfc71e236f75 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StructureBlockBlockEntityRewriter.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StructureBlockBlockEntityRewriter.java
 @@ -22,64 +22,34 @@ import com.viaversion.viaversion.api.connection.UserConnection;
@@ -479,14 +615,18 @@ index cc32e2ad491723a98dc448ac1559da56b7fa674f..00392ef6faf38cb8662ba906a6a31057
          this.copy(bedrockTag, javaTag, "xStructureOffset", "posX", IntTag.class);
          this.copy(bedrockTag, javaTag, "yStructureOffset", "posY", IntTag.class);
          this.copy(bedrockTag, javaTag, "zStructureOffset", "posZ", IntTag.class);
-@@ -88,11 +58,48 @@ public class StructureBlockBlockEntityRewriter implements BlockEntityRewriter.Re
+@@ -88,11 +58,52 @@ public class StructureBlockBlockEntityRewriter implements BlockEntityRewriter.Re
          this.copy(bedrockTag, javaTag, "zStructureSize", "sizeZ", IntTag.class);
          this.copy(bedrockTag, javaTag, "ignoreEntities", ByteTag.class);
          this.copy(bedrockTag, javaTag, "isPowered", "powered", ByteTag.class);
 -        this.copy(bedrockTag, javaTag, "removeBlocks", "showair", ByteTag.class); // Not correct, but at least it's something
          this.copy(bedrockTag, javaTag, "showBoundingBox", "showboundingbox", ByteTag.class);
          this.copy(bedrockTag, javaTag, "seed", LongTag.class);
-+        // Bedrock's removeBlocks skips blocks when saving or loading. Java's showair only renders air, so it has no counterpart.
++        // Java has no counterpart for these native editor settings. Clients that edit them read them back under the Bedrock keys.
++        javaTag.putByte("removeBlocks", (byte) (intValue(bedrockTag, "removeBlocks", 0) != 0 ? 1 : 0));
++        javaTag.putInt("redstoneSaveMode", intValue(bedrockTag, "redstoneSaveMode", 0));
++        javaTag.putByte("animationMode", (byte) intValue(bedrockTag, "animationMode", 0));
++        javaTag.putFloat("animationSeconds", bedrockTag.get("animationSeconds") instanceof NumberTag seconds ? seconds.asFloat() : 0F);
  
          return new BlockEntityImpl(bedrockBlockEntity.packedXZ(), bedrockBlockEntity.y(), -1, javaTag);
      }
@@ -583,10 +723,10 @@ index 0000000000000000000000000000000000000000..16bd52989c2e6cd8150870548cd3c059
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d59001dba4c8591ba55cabf48f676c9dd935b7c5
+index 0000000000000000000000000000000000000000..033e7fe67a75f41bb2fcd77bba66d091cd5524d1
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPacketsTest.java
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,274 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -604,6 +744,7 @@ index 0000000000000000000000000000000000000000..d59001dba4c8591ba55cabf48f676c9d
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
++import net.raphimc.viabedrock.api.model.StructureBlockSettings;
 +import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.StructureBlockType;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.StructureTemplateRequestOperation;
@@ -618,6 +759,7 @@ index 0000000000000000000000000000000000000000..d59001dba4c8591ba55cabf48f676c9d
 +import static org.junit.jupiter.api.Assertions.assertEquals;
 +import static org.junit.jupiter.api.Assertions.assertFalse;
 +import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertThrows;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
 +
 +class StructureBlockPacketsTest {
@@ -773,6 +915,28 @@ index 0000000000000000000000000000000000000000..d59001dba4c8591ba55cabf48f676c9d
 +        assertEquals(1, merged.getByte("rotation"));
 +        assertEquals(1, merged.getByte("showBoundingBox"));
 +        assertEquals(0, merged.getByte("ignoreEntities"));
++    }
++
++    @Test
++    void nativeEditorSettingsReachTheNextStructureUpdate() {
++        final ByteBuf wire = Unpooled.buffer();
++        StructureBlockSettings.TYPE.write(wire, new StructureBlockSettings(ORIGIN, true, 1, 2, 3.5F));
++        final CompoundTag tracked = structureBlock(StructureBlockType.Load, "tower");
++
++        StructureBlockSettings.TYPE.read(wire).applyTo(tracked);
++        final CompoundTag merged = StructureBlockPackets.mergeJavaEdit(tracked, edit(1, "tower", new BlockPosition(0, 0, 0),
++                new BlockPosition(5, 5, 5), 0, 1F, 0L));
++
++        assertEquals(1, merged.getByte("removeBlocks"));
++        assertEquals(1, merged.getInt("redstoneSaveMode"));
++        assertEquals(2, merged.getByte("animationMode"));
++        assertEquals(3.5F, merged.getFloat("animationSeconds"));
++    }
++
++    @Test
++    void rejectsAnAnimationModeTheNativeEditorCannotSelect() {
++        assertThrows(IllegalArgumentException.class, () -> new StructureBlockSettings(ORIGIN, false, 0, 3, 0F));
++        assertThrows(IllegalArgumentException.class, () -> new StructureBlockSettings(ORIGIN, false, 0, 0, -1F));
 +    }
 +
 +    @Test
