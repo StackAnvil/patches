@@ -1363,6 +1363,38 @@ a placement and a removal whose flag arrived with the block send no
 edge. When the add-on sees the block before the flag, it sends
 StartCrawling or StopCrawling, as native does.
 
+Stop a sprint at a wall by the native rule. Native 1.26.60.5
+IntentSprintTriggerSystem (system vtable 0x14f4241b0, update
+0x14b342070, per-entity callback 0x14b341890) keeps a sprint while the
+last move covered at least 5e-5 blocks along the dominant horizontal
+axis of the movement it requested. An equal request on both axes
+checks neither axis. Java stops on any horizontal collision that is
+not minor. On Bedrock connections, each self move now records whether
+it stopped short, and shouldStopRunSprinting uses that instead.
+
+The same callback starts the sprint for the held key before it checks
+the wall. PlayerActionComponent then carries both the start and the
+stop request, and ActionSprintTriggerSystem (callback 0x14b346430)
+reports both. Native therefore sends StartSprinting with StopSprinting
+in every PlayerAuthInput while the wall holds a player who holds
+sprint and forward. Java starts and stops the sprint inside aiStep and
+sends neither. The add-on now sends both commands when the stop undoes
+a start from the same tick.
+
+Paired BDS 1.26.66.1 captures against a stone wall, native 1.26.60.5:
+a flat sprint and a sprint-jump report HorizontalCollision on the first
+wall tick, which still moved 0.1749 (0.0954 jumping). They send
+StopSprinting two ticks later, then StartSprinting with StopSprinting
+on every later tick. At yaw -30 and -45 the player slides along the
+wall at sprint speed and never stops sprinting. Before this change the
+add-on matched the flat stop tick but never sent the pair (28 of 28
+ticks flat, 41 of 41 jumping). At both angles it sent StopSprinting on
+the second wall tick, and its x position fell behind native by up to
+0.023 and 0.032 blocks. Now every tick of all four runs carries the
+same sprint, collision and jump flags as native. The positions are
+unchanged where they already matched native, and the wall no longer
+adds an offset at the angles.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index 7d9aea1a188944582acffa73a78dca43b209c66b..aaa4948537864b108b8de71216865f4286f1946b 100644
 --- a/build.gradle.kts
@@ -3595,10 +3627,10 @@ index 0000000000000000000000000000000000000000..3cad3f3a81e545446723cd6b9af1d702
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
-index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..d798387b36fdde3e1eb7073e8e4d6a638b20ae5b 100644
+index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..4585ad0c77315287c11960aeb421fbf523b4146b 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
-@@ -21,22 +21,567 @@
+@@ -21,22 +21,603 @@
  
  package com.viaversion.viafabricplus.bedrock.injection.mixin.features.movement;
  
@@ -3634,6 +3666,8 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..d798387b36fdde3e1eb7073e8e4d6a63
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockPlayerPosture;
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockDepenetration;
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockClimbingPhysics;
++import com.viaversion.viafabricplus.bedrock.movement.BedrockSprintCollision;
++import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 +import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
@@ -3976,6 +4010,34 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..d798387b36fdde3e1eb7073e8e4d6a63
 +        return this.isSprintingPossible(allowedInShallowWater || BedrockInputPermissions.isBedrockConnection());
 +    }
 +
++    @Shadow private boolean wasSprinting;
++
++    /** Whether the last self move stopped short along its dominant horizontal axis, by the native sprint wall check. */
++    @Unique private boolean viaFabricPlusBedrock$sprintBlocked;
++
++    @ModifyExpressionValue(method = "shouldStopRunSprinting", at = @At(value = "FIELD", target = "Lnet/minecraft/client/player/LocalPlayer;horizontalCollision:Z"))
++    private boolean stopSprintWhenTheWallHoldsTheMove(final boolean horizontalCollision) {
++        return BedrockInputPermissions.isBedrockConnection() ? this.viaFabricPlusBedrock$sprintBlocked : horizontalCollision;
++    }
++
++    @ModifyExpressionValue(method = "shouldStopRunSprinting", at = @At(value = "FIELD", target = "Lnet/minecraft/client/player/LocalPlayer;minorHorizontalCollision:Z"))
++    private boolean ignoreJavaMinorCollision(final boolean minorHorizontalCollision) {
++        return !BedrockInputPermissions.isBedrockConnection() && minorHorizontalCollision;
++    }
++
++    @ModifyReturnValue(method = "shouldStopRunSprinting", at = @At("RETURN"))
++    private boolean reportSprintRestartedAndStopped(final boolean stop) {
++        // A sprint that aiStep started this tick never reaches sendIsSprintingIfNeeded. Native reports the
++        // restart for the held key and the stop in the same input, every tick that the wall holds the player.
++        final LocalPlayer player = (LocalPlayer) (Object) this;
++        if (stop && !this.wasSprinting && BedrockInputPermissions.isBedrockConnection() && !PhysicalReplayContext.replaying()
++                && player.connection.hasClientLoaded()) {
++            player.connection.send(new ServerboundPlayerCommandPacket(player, ServerboundPlayerCommandPacket.Action.START_SPRINTING));
++            player.connection.send(new ServerboundPlayerCommandPacket(player, ServerboundPlayerCommandPacket.Action.STOP_SPRINTING));
++        }
++        return stop;
++    }
++
 +    @Shadow private boolean crouching;
 +    @Shadow private int sprintTriggerTime;
 +    @Shadow private int jumpRidingTicks;
@@ -3989,7 +4051,12 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..d798387b36fdde3e1eb7073e8e4d6a63
 +
 +    @WrapMethod(method = "move")
 +    private void retainCompleteLocalWorldMovement(final MoverType type, final Vec3 motion, final Operation<Void> original) {
++        final double x = this.getX();
++        final double z = this.getZ();
 +        BedrockPhysicalReplay.motion((LocalPlayer) (Object) this, () -> original.call(type, motion));
++        if (type == MoverType.SELF) {
++            this.viaFabricPlusBedrock$sprintBlocked = BedrockSprintCollision.blocksSprint(motion.x, motion.z, this.getX() - x, this.getZ() - z);
++        }
 +    }
 +
 +    @WrapMethod(method = "aiStep")
@@ -4155,6 +4222,7 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..d798387b36fdde3e1eb7073e8e4d6a63
 +        state.capture(PhysicsField.ITEM_USE_SCALE, this.viaFabricPlusBedrock$itemUseScale, value -> this.viaFabricPlusBedrock$itemUseScale = value);
 +        state.capture(PhysicsField.CROUCHING, this.crouching, value -> this.crouching = value);
 +        state.capture(PhysicsField.SPRINT_TRIGGER_TIME, this.sprintTriggerTime, value -> this.sprintTriggerTime = value);
++        state.capture(PhysicsField.SPRINT_BLOCKED, this.viaFabricPlusBedrock$sprintBlocked, value -> this.viaFabricPlusBedrock$sprintBlocked = value);
 +        state.capture(PhysicsField.JUMP_RIDING_TICKS, this.jumpRidingTicks, value -> this.jumpRidingTicks = value);
 +        state.capture(PhysicsField.JUMP_RIDING_SCALE, this.jumpRidingScale, value -> this.jumpRidingScale = value);
 +        state.capture(PhysicsField.AUTO_JUMP_ENABLED, this.autoJumpEnabled, value -> this.autoJumpEnabled = value);
@@ -4164,7 +4232,7 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..d798387b36fdde3e1eb7073e8e4d6a63
 +
 +    private enum PhysicsField {
 +        PERMISSIONS, GAME_MODE, INPUT, POSTURE, SERVER_CRAWLING, WAS_SWIMMING, INPUT_IN_WATER, GROUND_JUMP, SNEAKING_INPUT, SNEAKING_SCALE, ITEM_USE_SCALE,
-+        CROUCHING, SPRINT_TRIGGER_TIME, JUMP_RIDING_TICKS, JUMP_RIDING_SCALE, AUTO_JUMP_ENABLED, AUTO_JUMP_TIME, WAS_FALL_FLYING
++        CROUCHING, SPRINT_TRIGGER_TIME, SPRINT_BLOCKED, JUMP_RIDING_TICKS, JUMP_RIDING_SCALE, AUTO_JUMP_ENABLED, AUTO_JUMP_TIME, WAS_FALL_FLYING
      }
  
  }
@@ -7860,6 +7928,39 @@ index 0000000000000000000000000000000000000000..3d3093729453d0dc26de1f13b21e408d
 +
 +    /** The native callback clears state-vector motion on an axis whose adjusted request reaches 2^-23. */
 +    public record Result(float x, float z, boolean clearMotionX, boolean clearMotionZ) {
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSprintCollision.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSprintCollision.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..94ef26e698608e421eeb1aa8ee398d54765326f8
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSprintCollision.java
+@@ -0,0 +1,27 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++/**
++ * The wall check of native 1.26.60.5 IntentSprintTriggerSystem (per-entity callback 0x14b341890).
++ * Native keeps a sprint while the last move covered at least 5e-5 blocks along the dominant horizontal
++ * axis of its requested movement. Java instead stops on any horizontal collision that is not minor.
++ */
++public final class BedrockSprintCollision {
++
++    private static final float MIN_DISPLACEMENT = 5.0E-5F;
++
++    private BedrockSprintCollision() {
++    }
++
++    /** Whether a move that requested the given horizontal movement and covered the given displacement stops a sprint. */
++    public static boolean blocksSprint(final double requestedX, final double requestedZ, final double movedX, final double movedZ) {
++        final double x = Math.abs(requestedX);
++        final double z = Math.abs(requestedZ);
++        // An equal request on both axes checks neither, so native does not stop the sprint.
++        return z > x && Math.abs(movedZ) < MIN_DISPLACEMENT || x > z && Math.abs(movedX) < MIN_DISPLACEMENT;
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockTeleportTravel.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockTeleportTravel.java
@@ -12738,6 +12839,52 @@ index 0000000000000000000000000000000000000000..28a0e483b9666b6cebb7ba0fa1f37e8e
 +                0.10000000149011612F, 0F, false, true);
 +        assertNative(BedrockSneakSupport.adjust(body(0.65F, 1.2198802233F, 65), 0.6F, 0F, REQUEST, List.of(box(-8, 64, -8, 17, 65, 17))),
 +                0F, REQUEST, true, false);
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSprintCollisionTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSprintCollisionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..436de24b39ac84e347a96aa4b925c89e65cbc60e
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSprintCollisionTest.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class BedrockSprintCollisionTest {
++
++    @Test
++    void stopsTheSprintOnceAFlatWallHoldsTheMoveInPlace() {
++        // Native 1.26.60.5 capture: the first wall tick still moved 0.1749, the next move covered nothing.
++        assertFalse(BedrockSprintCollision.blocksSprint(0D, 0.2806, 0D, 0.1749));
++        assertTrue(BedrockSprintCollision.blocksSprint(0D, 0.1274, 0D, 0D));
++    }
++
++    @Test
++    void keepsTheSprintWhileSlidingAlongAWallAtAnAngle() {
++        // At yaw -30 and -45 the blocked z request is smaller than the x slide, so native keeps sprinting.
++        assertFalse(BedrockSprintCollision.blocksSprint(0.1403, 0.1103, 0.1403, 0D));
++        assertFalse(BedrockSprintCollision.blocksSprint(0.1984, 0.0901, 0.1984, 0D));
++    }
++
++    @Test
++    void stopsWhenTheBlockedAxisDominatesTheRequest() {
++        assertTrue(BedrockSprintCollision.blocksSprint(-0.2, 0.05, 0.00004, 0.05));
++        assertFalse(BedrockSprintCollision.blocksSprint(-0.2, 0.05, -0.00005, 0.05));
++    }
++
++    @Test
++    void keepsTheSprintForAnEqualRequestOnBothAxes() {
++        assertFalse(BedrockSprintCollision.blocksSprint(0.1, -0.1, 0D, 0D));
++        assertFalse(BedrockSprintCollision.blocksSprint(0D, 0D, 0D, 0D));
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockTeleportTravelTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockTeleportTravelTest.java
