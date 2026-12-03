@@ -1271,10 +1271,12 @@ coverage page in every pixel.
 Smooth labels advance 40/3 units per line, the bitmap font's 10 units
 times the smooth face's 4/3 cell ratio. Native stacks smooth rows 27
 pixels apart at UI scale 2 and alternately 53 and 54 pixels at
-font_scale_factor 2. The core also sends a half-unit font_line_offset
-for smooth faces: at UI scale 2 the add-on's smooth H tops otherwise sit
-1, 3 and 4 pixels above native at font_scale_factor 1, 2 and 4. It
-strips an authored font_line_offset like font_origin_scale.
+font_scale_factor 2. Smooth labels carry font_origin_snap false instead
+of a font_origin_scale: native truncates a label origin to its pixel
+grid only when the font asks for it (the branch at 0x146c0b7b7), and a
+gdb trace of a smooth title shows it skipped, while bitmap labels snap
+on a grid of 2 at UI scale 2. The core strips an authored
+font_origin_snap like font_origin_scale.
 
 diff --git a/build.gradle b/build.gradle
 index c14953cd387fb563c91e4ad9e858dd5f7d5ab1d9..54983abceebc9d86d3016e01e986106b601eecbb 100644
@@ -6692,7 +6694,7 @@ index 0000000000000000000000000000000000000000..5dfbb3f8cb6cc74a7e05d034abf56dec
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b4e07e84e7758fbe3401235fc050fb1d9091ff2c
+index 0000000000000000000000000000000000000000..4681f421eb8f9279d01f2e8bbcfd200dba77a972
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
 @@ -0,0 +1,2708 @@
@@ -8438,21 +8440,21 @@ index 0000000000000000000000000000000000000000..b4e07e84e7758fbe3401235fc050fb1d
 +                node.add(textProperty + "_component", TextUtil.textComponentToGson(TextUtil.stringToTextComponent(text, JsonUiProgram.this.formattingColors)));
 +            }
 +            node.remove("font_origin_scale");
-+            node.remove("font_line_offset");
++            node.remove("font_origin_snap");
 +            final String fontType = JsonUiProgram.this.fontType(string(node, "font_type"), string(node, "backup_font_type"));
 +            final String font = JsonUiProgram.this.fonts.id(fontType, string(node, textProperty));
 +            if (font != null) {
 +                node.addProperty("font", font);
 +                if (font.equals(JsonUiProgram.this.fonts.id(fontType))) {
-+                    node.addProperty("font_origin_scale", JsonUiProgram.this.fonts.originScale(fontType));
++                    if (JsonUiProgram.this.fonts.snapsOrigin(fontType)) {
++                        node.addProperty("font_origin_scale", JsonUiProgram.this.fonts.originScale(fontType));
++                    } else {
++                        node.addProperty("font_origin_snap", false);
++                    }
 +                }
 +                final Double lineHeight = JsonUiProgram.this.fonts.lineHeight(fontType);
 +                if (lineHeight != null && font.equals(JsonUiProgram.this.fonts.id(fontType))) {
 +                    node.addProperty("font_line_height", lineHeight);
-+                    final double lineOffset = JsonUiProgram.this.fonts.lineOffset(fontType);
-+                    if (lineOffset != 0) {
-+                        node.addProperty("font_line_offset", lineOffset);
-+                    }
 +                }
 +            }
 +            this.bindings.decorate(node, control, values, this.controllerScope(selectedScope));
@@ -13100,10 +13102,10 @@ index 0000000000000000000000000000000000000000..808216eb0da7a1fdfabe9001275fa678
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFonts.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFonts.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..527c0c399430726da13677030e73b6030bca997c
+index 0000000000000000000000000000000000000000..b36c75524d52252e3a9067b1c1eda2a9891f69dd
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFonts.java
-@@ -0,0 +1,563 @@
+@@ -0,0 +1,561 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -13157,11 +13159,6 @@ index 0000000000000000000000000000000000000000..527c0c399430726da13677030e73b603
 +     * pixels at font_scale_factor 2: the bitmap font's 10-unit line times the smooth face's 4/3 cell ratio.
 +     */
 +    private static final double SMOOTH_LINE_HEIGHT = 40D / 3D;
-+    /**
-+     * Paired captures at UI scale 2 put smooth glyphs half a label unit lower than the bitmap baseline the add-on draws
-+     * at: without the offset the add-on's H tops sit 1, 3 and 4 pixels high at font_scale_factor 1, 2 and 4.
-+     */
-+    private static final double SMOOTH_LINE_OFFSET = .5D;
 +    private static final int MAX_MSDF_PAGE_BYTES = 8 << 20;
 +    /** Native MSDF pages are 16x16 grids of 64-pixel cells; coverage pages halve each cell. */
 +    private static final int MSDF_GRID = 16;
@@ -13360,9 +13357,16 @@ index 0000000000000000000000000000000000000000..527c0c399430726da13677030e73b603
 +        return character >= 0xE000 && character <= 0xF8FF;
 +    }
 +
-+    /** Native MSDF faces draw on the label grid without the TrueType display transform. */
 +    double originScale(final String name) {
-+        return this.smoothPrefix(name) != null ? 1D : TTF_DISPLAY_SCALE;
++        return TTF_DISPLAY_SCALE;
++    }
++
++    /**
++     * Native 1.26.60.5 truncates a label origin to its font's pixel grid only when the font asks for it
++     * ({@code 0x146c0b7b7}): bitmap and TrueType labels snap, while an MSDF title draws from its fractional origin.
++     */
++    boolean snapsOrigin(final String name) {
++        return this.smoothPrefix(name) == null;
 +    }
 +
 +    private String smoothPrefix(final String name) {
@@ -13502,10 +13506,6 @@ index 0000000000000000000000000000000000000000..527c0c399430726da13677030e73b603
 +            }
 +        }
 +        return Collections.unmodifiableMap(result);
-+    }
-+
-+    double lineOffset(final String name) {
-+        return this.smoothPrefix(name) != null ? SMOOTH_LINE_OFFSET : 0D;
 +    }
 +
 +    Double lineHeight(final String name) {
@@ -25215,10 +25215,10 @@ index 0000000000000000000000000000000000000000..1fb2286c65a232a84466c4eb5914b9b5
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFontsTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFontsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f91207c83d5a00a9a2d7e435b54a414caf8ba97a
+index 0000000000000000000000000000000000000000..c08b2bfe684a67203231c7904d8c7e83b59eb432
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFontsTest.java
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,372 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -25347,10 +25347,8 @@ index 0000000000000000000000000000000000000000..f91207c83d5a00a9a2d7e435b54a414c
 +        final String smooth = fonts.id("OldSmoothFont");
 +        assertNotNull(smooth);
 +        assertEquals(smooth, fonts.id("smooth", "Hxg"));
-+        assertEquals(1D, fonts.originScale("smooth"));
++        assertFalse(fonts.snapsOrigin("smooth"));
 +        assertEquals(40D / 3D, fonts.lineHeight("smooth"), 1.0E-9);
-+        assertEquals(.5D, fonts.lineOffset("smooth"));
-+        assertEquals(0D, fonts.lineOffset("default"));
 +        assertEquals(smooth, fonts.id("SmoothSmall", "Hxg"));
 +        assertNull(fonts.id("HalfSmooth"));
 +    }
@@ -25411,7 +25409,7 @@ index 0000000000000000000000000000000000000000..f91207c83d5a00a9a2d7e435b54a414c
 +        assertEquals(id, fonts.id("SmoothWithEmoticons", "Ag B"));
 +        // Hangul has no bundled page, so the label leaves the smooth face.
 +        assertNotEquals(id, fonts.id("SmoothWithEmoticons", "Ag " + (char) 0xAC00));
-+        assertEquals(1D, fonts.originScale("SmoothWithEmoticons"));
++        assertFalse(fonts.snapsOrigin("SmoothWithEmoticons"));
 +        final String resource = id.substring("viabedrock:".length());
 +        final var resources = fonts.resources();
 +        assertSame(page, resources.get("assets/viabedrock/textures/" + resource + "/00.png"));
