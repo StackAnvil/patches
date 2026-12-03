@@ -792,11 +792,10 @@ assigns is visible to the next particle and to the emitter. Each particle
 now keeps only its clocks and random values and binds them before each
 evaluation. The emitter restores its own clock for its expressions.
 
-Performance: in Galaxite's hub on a mini PC (Ryzen 7 5825U), idle FPS
-rose from 33.5 to 66.3 and add-on time per frame fell from 25.9 ms to
-11.1 ms. While looking around, add-on time fell from 30.1 ms to 23.2 ms
-and render-thread allocation from 425 MB/s to 153 MB/s; FPS went from
-28.9 to 29.8, where chunk section reads now lead the profile.
+Performance: in Galaxite's hub on a mini PC (Ryzen 7 5825U), add-on
+time per idle frame fell from 25.9 ms to 7.9 ms, and idle FPS rose from
+33.5 to 94.3. Earlier camera-turning runs never turned the camera and ran
+under Java's 30 FPS AFK cap, so they have no comparable figure.
 
 A particle used to copy the emitter's scope, variables and evaluations
 when it spawned, and its first read of each touched cold memory. The
@@ -811,6 +810,19 @@ curves load, which took them from 17% to 13% of render-thread samples in
 Galaxite's winter hub. An emitter samples its actor attachment once per
 frame for both its update and render passes; Hive's lobby had spent 7% of
 render-thread samples copying actor queries for attached particles.
+
+Particle collision reads terrain through BedrockParticleTerrain, which
+returns for each cell what level.getBlockCollisions(null, cell) returns,
+in the same order. That query walks the 5 by 5 by 5 blocks around its
+cell, and one particle sweep asks for up to 27 cells, so a sweep read
+blocks hundreds of times. Only a state with hasLargeCollisionShape, which
+includes every dynamic shape such as a moving piston, can reach another
+cell. A cell therefore reads only its own block unless the palette of a
+nearby section lists such a state, and a full walk computes shapes only
+for those blocks. Each state's flags resolve once per frame. In
+Galaxite's hub on a mini PC (Ryzen 7 5825U), particle collision fell
+from 11.3% to 4.3% of render-thread samples while idle and from 9.7% to
+3.4% while turning the camera.
 
 Actor and particle variables use ViaBedrock's fixed slots. Each variable
 key gets a process-wide slot from a bounded registry, and later keys use
@@ -9388,10 +9400,10 @@ index 0000000000000000000000000000000000000000..812303f3e191c6da8b65cb41b6563f3a
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8edbdd35ea83d53b5672b835031a7d742e17dc32
+index 0000000000000000000000000000000000000000..19c956b017cdec3c78284d4088516c5715f81acf
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,396 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -9670,20 +9682,7 @@ index 0000000000000000000000000000000000000000..8edbdd35ea83d53b5672b835031a7d74
 +        final long elapsed = previousClock == 0 || minecraft.isPaused() ? 0 : Math.max(0, clock - previousClock);
 +        previousClock = clock;
 +        final List<Quad> quads = new ArrayList<>();
-+        final Map<BlockPos, List<BedrockParticleCollision.Box>> collisionBoxes = new HashMap<>();
-+        final BedrockParticleCollision.Terrain terrain = (x, y, z) -> {
-+            final BlockPos cell = new BlockPos(x, y, z);
-+            final var cached = collisionBoxes.get(cell);
-+            if (cached != null) return cached;
-+            final List<BedrockParticleCollision.Box> boxes = new ArrayList<>();
-+            for (final var shape : level.getBlockCollisions(null, new AABB(x, y, z, x + 1D, y + 1D, z + 1D)))
-+                for (final AABB box : shape.toAabbs())
-+                    boxes.add(new BedrockParticleCollision.Box((float) box.minX, (float) box.minY, (float) box.minZ,
-+                            (float) box.maxX, (float) box.maxY, (float) box.maxZ));
-+            final var result = List.copyOf(boxes);
-+            if (collisionBoxes.size() < 4096) collisionBoxes.put(cell, result);
-+            return result;
-+        };
++        final BedrockParticleCollision.Terrain terrain = new BedrockParticleTerrain(level);
 +        final var cameraMatrix = new BedrockParticleAttachment.Matrix(
 +                new Matrix4f().rotation(camera.rotation()).get(new float[16]));
 +        // Prune before capturing the batch. Children appended during updates wait for the next batch.
@@ -10159,6 +10158,158 @@ index 0000000000000000000000000000000000000000..da3515bc47b0ff9e25dab903f0b84139
 +        }
 +        initialize.run();
 +        if (this.velocity) velocity.add(inherited);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTerrain.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTerrain.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..edf85ced5dba2a4a01bc2b4f5e8eda3a2a1a565f
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTerrain.java
+@@ -0,0 +1,146 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import it.unimi.dsi.fastutil.longs.Long2BooleanOpenHashMap;
++import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.objects.Reference2ByteOpenHashMap;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.SectionPos;
++import net.minecraft.world.level.BlockGetter;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.ChunkAccess;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.shapes.BooleanOp;
++import net.minecraft.world.phys.shapes.CollisionContext;
++import net.minecraft.world.phys.shapes.Shapes;
++import net.minecraft.world.phys.shapes.VoxelShape;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Collision boxes for particle sweeps during one frame. A cell holds what {@code level.getBlockCollisions(null, cell)}
++ * returns, in the same order. That query walks the 5 by 5 by 5 blocks around the cell, and a particle sweep asks for up
++ * to 27 cells. Only a block whose collision can leave its own block reaches another cell, and Java marks those states
++ * with hasLargeCollisionShape, which includes every dynamic shape. So a cell reads only its own block unless a nearby
++ * section holds such a state, and a full walk computes shapes only for those blocks.
++ */
++final class BedrockParticleTerrain implements BedrockParticleCollision.Terrain {
++    private static final int MAX_CELLS = 4096;
++    private static final byte LARGE = 1, PISTON = 2;
++
++    private final Level level;
++    private final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
++    private final Long2ObjectOpenHashMap<List<BedrockParticleCollision.Box>> cells = new Long2ObjectOpenHashMap<>();
++    private final Long2BooleanOpenHashMap sections = new Long2BooleanOpenHashMap();
++    private final Reference2ByteOpenHashMap<BlockState> flags = new Reference2ByteOpenHashMap<>();
++    private BlockGetter chunk;
++    private long chunkKey = Long.MIN_VALUE;
++
++    BedrockParticleTerrain(final Level level) {
++        this.level = level;
++        this.flags.defaultReturnValue((byte) -1);
++    }
++
++    @Override
++    public List<BedrockParticleCollision.Box> boxes(final int x, final int y, final int z) {
++        final long key = BlockPos.asLong(x, y, z);
++        final var cached = this.cells.get(key);
++        if (cached != null) return cached;
++        final List<BedrockParticleCollision.Box> boxes = new ArrayList<>();
++        if (!this.largeNearby(x, y, z)) {
++            final BlockState state = this.state(x, y, z);
++            if (state != null) this.add(boxes, state, x, y, z, x, y, z);
++        } else {
++            // Cursor3D order: x changes fastest, then y, then z.
++            for (int blockZ = z - 2; blockZ <= z + 2; blockZ++) for (int blockY = y - 2; blockY <= y + 2; blockY++) for (int blockX = x - 2; blockX <= x + 2; blockX++) {
++                final int type = (Math.abs(blockX - x) == 2 ? 1 : 0) + (Math.abs(blockY - y) == 2 ? 1 : 0) + (Math.abs(blockZ - z) == 2 ? 1 : 0);
++                if (type == 3) continue;
++                final BlockState state = this.state(blockX, blockY, blockZ);
++                if (state == null) continue;
++                final byte flags = this.flags(state);
++                if (type == 1 && (flags & LARGE) == 0) continue;
++                if (type == 2 && (flags & PISTON) == 0) continue;
++                // Another block's collision reaches this cell only when it can leave its own block.
++                if ((flags & LARGE) == 0 && (blockX != x || blockY != y || blockZ != z)) continue;
++                this.add(boxes, state, blockX, blockY, blockZ, x, y, z);
++            }
++        }
++        final var result = List.copyOf(boxes);
++        if (this.cells.size() < MAX_CELLS) this.cells.put(key, result);
++        return result;
++    }
++
++    /** Adds a block's collision boxes when they overlap the cell, as BlockCollisions does. */
++    private void add(final List<BedrockParticleCollision.Box> boxes, final BlockState state,
++                     final int blockX, final int blockY, final int blockZ, final int x, final int y, final int z) {
++        final VoxelShape shape = CollisionContext.empty().getCollisionShape(state, this.level, this.cursor.set(blockX, blockY, blockZ));
++        if (shape == Shapes.block()) {
++            if (blockX == x && blockY == y && blockZ == z) boxes.add(new BedrockParticleCollision.Box(x, y, z, x + 1, y + 1, z + 1));
++            return;
++        }
++        final VoxelShape moved = shape.move(blockX, blockY, blockZ);
++        if (moved.isEmpty() || !Shapes.joinIsNotEmpty(moved, Shapes.create(new AABB(x, y, z, x + 1D, y + 1D, z + 1D)), BooleanOp.AND)) return;
++        for (final AABB box : moved.toAabbs())
++            boxes.add(new BedrockParticleCollision.Box((float) box.minX, (float) box.minY, (float) box.minZ,
++                    (float) box.maxX, (float) box.maxY, (float) box.maxZ));
++    }
++
++    /** Whether any section the cell's 5 by 5 by 5 walk touches may hold a block that leaves its own block. */
++    private boolean largeNearby(final int x, final int y, final int z) {
++        for (int sectionX = (x - 2) >> 4; sectionX <= (x + 2) >> 4; sectionX++)
++            for (int sectionZ = (z - 2) >> 4; sectionZ <= (z + 2) >> 4; sectionZ++)
++                for (int sectionY = (y - 2) >> 4; sectionY <= (y + 2) >> 4; sectionY++) {
++                    final long key = SectionPos.asLong(sectionX, sectionY, sectionZ);
++                    final boolean large;
++                    if (this.sections.containsKey(key)) large = this.sections.get(key);
++                    else {
++                        large = this.sectionMayHoldLarge(sectionX, sectionY, sectionZ);
++                        this.sections.put(key, large);
++                    }
++                    if (large) return true;
++                }
++        return false;
++    }
++
++    private boolean sectionMayHoldLarge(final int sectionX, final int sectionY, final int sectionZ) {
++        final BlockGetter getter = this.chunk(sectionX, sectionZ);
++        if (getter == null) return false;
++        // Unknown chunk types take the full walk.
++        if (!(getter instanceof ChunkAccess chunk)) return true;
++        final int index = chunk.getSectionIndexFromSectionY(sectionY);
++        if (index < 0 || index >= chunk.getSectionsCount()) return false;
++        final var section = chunk.getSection(index);
++        // The palette can still list states that are gone, which only costs a full walk.
++        return !section.hasOnlyAir() && section.maybeHas(state -> (this.flags(state) & LARGE) != 0);
++    }
++
++    private BlockState state(final int x, final int y, final int z) {
++        final BlockGetter chunk = this.chunk(x >> 4, z >> 4);
++        return chunk == null ? null : chunk.getBlockState(this.cursor.set(x, y, z));
++    }
++
++    private BlockGetter chunk(final int chunkX, final int chunkZ) {
++        final long key = (long) chunkX << 32 | chunkZ & 0xFFFFFFFFL;
++        if (key != this.chunkKey) {
++            this.chunk = this.level.getChunkForCollisions(chunkX, chunkZ);
++            this.chunkKey = key;
++        }
++        return this.chunk;
++    }
++
++    /** Collision flags for a state, resolved once per frame. */
++    private byte flags(final BlockState state) {
++        byte flags = this.flags.getByte(state);
++        if (flags >= 0) return flags;
++        flags = (byte) ((state.hasLargeCollisionShape() ? LARGE : 0) | (state.is(Blocks.MOVING_PISTON) ? PISTON : 0));
++        this.flags.put(state, flags);
++        return flags;
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTexture.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTexture.java
@@ -25812,6 +25963,98 @@ index 0000000000000000000000000000000000000000..727ba3b4cb8890811bfd2a68ce6ff7f3
 +    private static Vector3f vector(final JsonArray array) { return new Vector3f(values(array)); }
 +    private static void assertVector(final JsonArray expected, final Vector3f actual) {
 +        for (int axis = 0; axis < 3; axis++) assertEquals(expected.get(axis).getAsFloat(), actual.get(axis));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTerrainTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTerrainTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e432e2ae620bdeb756044b2c2d01e25af9f6e2d6
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTerrainTest.java
+@@ -0,0 +1,86 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import net.minecraft.SharedConstants;
++import net.minecraft.core.BlockPos;
++import net.minecraft.server.Bootstrap;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.SlabBlock;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.block.state.properties.SlabType;
++import net.minecraft.world.level.chunk.ChunkAccess;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import net.minecraft.world.phys.AABB;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.function.Predicate;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.anyInt;
++import static org.mockito.Mockito.doCallRealMethod;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++final class BedrockParticleTerrainTest {
++    @BeforeAll
++    static void bootstrap() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++    }
++
++    @Test
++    void cellsMatchJavaBlockCollisionsIncludingTallShapesFromNeighbors() {
++        final Map<BlockPos, BlockState> blocks = new HashMap<>();
++        for (int x = -3; x <= 3; x++) for (int z = -3; z <= 3; z++) blocks.put(new BlockPos(x, -1, z), Blocks.STONE.defaultBlockState());
++        // Fences and walls reach 1.5 blocks up, so they collide in the cell above them.
++        blocks.put(new BlockPos(0, 0, 0), Blocks.OAK_FENCE.defaultBlockState());
++        blocks.put(new BlockPos(1, 0, 0), Blocks.COBBLESTONE_WALL.defaultBlockState());
++        blocks.put(new BlockPos(-1, 0, 1), Blocks.STONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP));
++        blocks.put(new BlockPos(2, 1, -1), Blocks.OAK_STAIRS.defaultBlockState());
++        blocks.put(new BlockPos(-2, 0, -2), Blocks.GLASS.defaultBlockState());
++        // A lower floor whose sections hold no tall shapes, so its cells read only their own block.
++        for (int x = -3; x <= 3; x++) for (int z = -3; z <= 3; z++) blocks.put(new BlockPos(x, -21, z), Blocks.STONE.defaultBlockState());
++        blocks.put(new BlockPos(0, -20, 0), Blocks.STONE_SLAB.defaultBlockState());
++        final ChunkAccess chunk = mock(ChunkAccess.class);
++        when(chunk.getBlockState(any())).thenAnswer(call -> blocks.getOrDefault(call.getArgument(0), Blocks.AIR.defaultBlockState()));
++        when(chunk.getSectionsCount()).thenReturn(24);
++        when(chunk.getSectionIndexFromSectionY(anyInt())).thenAnswer(call -> (int) call.getArgument(0) + 4);
++        when(chunk.getSection(anyInt())).thenAnswer(call -> {
++            final int sectionY = (int) call.getArgument(0) - 4;
++            final LevelChunkSection section = mock(LevelChunkSection.class);
++            when(section.maybeHas(any())).thenAnswer(test -> blocks.entrySet().stream()
++                    .anyMatch(entry -> entry.getKey().getY() >> 4 == sectionY && test.<Predicate<BlockState>>getArgument(0).test(entry.getValue())));
++            return section;
++        });
++        final Level level = mock(Level.class);
++        when(level.getChunkForCollisions(anyInt(), anyInt())).thenReturn(chunk);
++        when(level.getBlockState(any())).thenAnswer(call -> chunk.getBlockState(call.getArgument(0)));
++        doCallRealMethod().when(level).getBlockCollisions(any(), any());
++        doCallRealMethod().when(level).getBlockCollisionsFromContext(any(), any());
++        final var terrain = new BedrockParticleTerrain(level);
++        int nonEmpty = 0;
++        for (int x = -3; x <= 3; x++) for (final int y : new int[] {-22, -21, -20, -19, -2, -1, 0, 1, 2}) for (int z = -3; z <= 3; z++) {
++            final List<BedrockParticleCollision.Box> expected = new ArrayList<>();
++            for (final var shape : level.getBlockCollisions(null, new AABB(x, y, z, x + 1D, y + 1D, z + 1D)))
++                for (final AABB box : shape.toAabbs())
++                    expected.add(new BedrockParticleCollision.Box((float) box.minX, (float) box.minY, (float) box.minZ,
++                            (float) box.maxX, (float) box.maxY, (float) box.maxZ));
++            assertEquals(expected, terrain.boxes(x, y, z), x + " " + y + " " + z);
++            assertEquals(expected, terrain.boxes(x, y, z));
++            if (!expected.isEmpty()) nonEmpty++;
++        }
++        // Both floors, the fence, wall, slab, stairs and glass, the fence and wall tops one cell up, and the low slab.
++        assertEquals(49 + 7 + 49 + 1, nonEmpty);
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStreamTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStreamTest.java
