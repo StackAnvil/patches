@@ -1,20 +1,153 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 16:53:33 +0100
-Subject: [PATCH] feat(matchmaking): show native queue state toasts
+Subject: [PATCH] feat(matchmaking): show the native queue toasts and popup
 
 Decode ClientboundMatchmakingState (protocol 2225, packet 353) and present
-each state through the native toast queue with the matchmaking.toast.* keys.
+each state the way the 1.26.60.5 client does.
 
-The 1.26.60 state dispatch at 0x146bb5280-0x146bb6ba7 selects those keys from
-the state byte and formats the destination name, the canceling player and the
-local-player flag. The wire layout follows Mojang's protocol 2225
-ClientboundMatchmakingStatePacketPayload schema. The interactive queue popup
-and its ServerboundMatchmakingCancel action remain unavailable because the
-add-on has no native popup host for the matchmaking_popup scene.
+The state dispatch at 0x146bb5280-0x146bb6ba7 selects the
+matchmaking.toast.* keys from the state byte and formats the destination
+name, the canceling player and the local-player flag. The wire layout follows
+Mojang's protocol 2225 ClientboundMatchmakingStatePacketPayload schema.
 
+The in-queue state shows no toast. Its handler (0x1421f7810) stores the
+matchmaking.toast.inQueue text and restarts the queue clock, and
+MatchmakingToastPresenter (0x1402131c0) shows the toast type 22
+matchmaking_popup with that title. Any other state removes the popup before
+the state's toast. A frontend that confirmed the UI program receives the
+popup as its own native HUD kind, resolved from toast_screen with the
+non-touch panel the controller (0x14523dce0) shows for keyboard and mouse
+input: the F4 hint, the title, and the whole seconds since the clock start
+as MM:SS (0x14523fe92). The toast data (0x140faa040) slides it from (-4, -36)
+to (-4, 4) at the top right.
+
+The popup's button.matchmaking_exit action (0x145292ac0) sends the empty
+ServerboundMatchmakingCancel packet (356) and leaves the queue without a
+confirmation. A frontend sends the same request on
+viabedrock:matchmaking_exit_v1, which does nothing outside the queue.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
+index d47126081089418f13e00827242f9ee884198cfa..58d1673871cf7caf75d9390c90a2f88cfd92d93d 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
+@@ -14,6 +14,7 @@ import com.viaversion.viaversion.libs.gson.JsonParser;
+ import io.netty.buffer.ByteBuf;
+ import net.raphimc.viabedrock.api.resourcepack.ui.HudActionbarUi;
+ import net.raphimc.viabedrock.api.resourcepack.ui.HudChatUi;
++import net.raphimc.viabedrock.api.resourcepack.ui.HudMatchmakingPopupUi;
+ import net.raphimc.viabedrock.api.resourcepack.ui.HudRootUi;
+ import net.raphimc.viabedrock.api.resourcepack.ui.HudTitleUi;
+ import net.raphimc.viabedrock.api.resourcepack.ui.HudToastUi;
+@@ -114,6 +115,14 @@ public record NativeHudInputs(int context, Kind kind, String inputs, boolean res
+         return inputs;
+     }
+ 
++    public static JsonObject matchmaking(final String title, final String timer, final HudToastUi.Phase phase) {
++        final JsonObject inputs = new JsonObject();
++        inputs.addProperty("title", title);
++        inputs.addProperty("timer", timer);
++        inputs.addProperty("phase", phase.name());
++        return inputs;
++    }
++
+     public static JsonObject actionbar(final String text) {
+         final JsonObject inputs = new JsonObject();
+         inputs.addProperty("text", text);
+@@ -196,6 +205,8 @@ public record NativeHudInputs(int context, Kind kind, String inputs, boolean res
+             case SCOREBOARD -> new ScoreboardUi(string(inputs, "title"), rows(inputs)).resolve(program);
+             case TOAST -> new HudToastUi(string(inputs, "title"), string(inputs, "content"),
+                     HudToastUi.Phase.valueOf(string(inputs, "phase"))).resolve(program);
++            case MATCHMAKING -> new HudMatchmakingPopupUi(string(inputs, "title"), string(inputs, "timer"),
++                    HudToastUi.Phase.valueOf(string(inputs, "phase"))).resolve(program);
+             case ROOT -> {
+                 final List<String> names = new ArrayList<>();
+                 array(inputs, "boss_names", 256).forEach(name -> names.add(name.getAsString()));
+@@ -235,7 +246,7 @@ public record NativeHudInputs(int context, Kind kind, String inputs, boolean res
+     }
+ 
+     public enum Kind {
+-        ROOT, SCOREBOARD, CHAT, TITLE, ACTIONBAR, TOAST
++        ROOT, SCOREBOARD, CHAT, TITLE, ACTIONBAR, TOAST, MATCHMAKING
+     }
+ 
+ }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudMatchmakingPopupUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudMatchmakingPopupUi.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9d162150ebf3619f4c289dce0b7ee24be8293c9
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudMatchmakingPopupUi.java
+@@ -0,0 +1,68 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.resourcepack.ui;
++
++import com.viaversion.viaversion.libs.gson.JsonArray;
++import com.viaversion.viaversion.libs.gson.JsonElement;
++import com.viaversion.viaversion.libs.gson.JsonPrimitive;
++
++import java.util.Map;
++
++/**
++ * The toast type 22 matchmaking popup in its keyboard and mouse form. The 1.26.60.5 toast data (0x140faa040) slides it
++ * from (-4, -36) to (-4, 4) at the top right and back. The toast controller (0x14523dce0) shows the non-touch panel
++ * unless touch is the input mode, with the F4 hint, the queue title and the elapsed queue time as the subtitle.
++ */
++public final class HudMatchmakingPopupUi extends HudFactoryUi {
++
++    public HudMatchmakingPopupUi(final String title, final String timer, final HudToastUi.Phase phase) {
++        super("toast_factory", "matchmaking_popup", values(title, timer, phase));
++    }
++
++    @Override
++    protected JsonUiProgram.Resolution resolution(final JsonUiProgram program, final String factoryName) {
++        return program.resolveFactory("toast_screen.toast_screen_content", factoryName, this);
++    }
++
++    private static Map<String, JsonElement> values(final String title, final String timer, final HudToastUi.Phase phase) {
++        final boolean in = phase == HudToastUi.Phase.IN;
++        return Map.ofEntries(
++                Map.entry("$toast_offset", vector(-4, 4)),
++                Map.entry("$transition_time", new JsonPrimitive(in ? 0.5 : 0.4)),
++                Map.entry("$anim_event_name", new JsonPrimitive(in ? "toast_animation_in_finished" : "toast_animation_out_finished")),
++                Map.entry("$popup_distance_from", in ? vector(-4, -36) : vector(-4, 4)),
++                Map.entry("$popup_distance_to", in ? vector(-4, 4) : vector(-4, -36)),
++                Map.entry("#toast_title", new JsonPrimitive(title)),
++                Map.entry("#toast_subtitle", new JsonPrimitive(timer)),
++                Map.entry("#matchmaking_non_touch_visible", new JsonPrimitive(true)),
++                Map.entry("#matchmaking_touch_collapsed_visible", new JsonPrimitive(false)),
++                Map.entry("#matchmaking_touch_expanded_visible", new JsonPrimitive(false)),
++                Map.entry("#gesture_control_enabled", new JsonPrimitive(false)),
++                Map.entry("#is_using_gamepad", new JsonPrimitive(false)),
++                Map.entry("#keyboard_helper_visible", new JsonPrimitive(true)),
++                Map.entry("#button_glyph", new JsonPrimitive("")));
++    }
++
++    private static JsonArray vector(final int x, final int y) {
++        final JsonArray vector = new JsonArray();
++        vector.add(x);
++        vector.add(y);
++        return vector;
++    }
++
++}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
-index 99d85689a533ef4083d14d5930ecd6450db6badf..6fd351cee610542192362e4bf772437bc071f62a 100644
+index 99d85689a533ef4083d14d5930ecd6450db6badf..0faba94cbd95b406b81b4c9a436e2110482c52d5 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 @@ -116,6 +116,7 @@ public class BedrockProtocol
@@ -25,6 +158,14 @@ index 99d85689a533ef4083d14d5930ecd6450db6badf..6fd351cee610542192362e4bf772437b
          HudVisibilityPackets.register(this);
          FogPackets.register(this);
          CameraPackets.register(this);
+@@ -183,6 +184,7 @@ public class BedrockProtocol
+         user.put(new NativeHudTitleState());
+         user.put(new NativeHudActionbarState());
+         user.put(new NativeToastQueue());
++        user.put(new MatchmakingQueue());
+         user.put(new NativeHudChatState());
+         user.put(new NativeHudBossBars());
+         user.put(new NativeSkinStorage(user));
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
 index fe05c6b3080abdd144bac47dde953d890619b9be..2f2c5b1e20c2e4e15aa53aa706368476f7ce36bb 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
@@ -39,12 +180,26 @@ index fe05c6b3080abdd144bac47dde953d890619b9be..2f2c5b1e20c2e4e15aa53aa706368476
      // PRIMITIVE_SHAPES(MinecraftPacketIds.PrimitiveShapesPacket.getValue()),
      // TEXTURE_SHIFT(MinecraftPacketIds.ClientboundTextureShiftPacket.getValue()),
      // CAMERA_SPLINE(MinecraftPacketIds.CameraSpline.getValue()),
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
+index b403824ba8d5f57935ec06c44ab58c360b61ea7d..4e6a6584e282c6ebbf0b5887fd4c5c4aa5d99ab8 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/ServerboundBedrockPackets.java
+@@ -103,7 +103,8 @@ public enum ServerboundBedrockPackets implements ServerboundPacketType {
+     UPDATE_CLIENT_OPTIONS(MinecraftPacketIds.UpdateClientOptions.getValue()),
+     PLAYER_LOCATION(MinecraftPacketIds.PlayerLocation.getValue()),
+     DATA_STORE(MinecraftPacketIds.ServerboundDataStorePacket.getValue()),
+-    DATA_DRIVEN_SCREEN_CLOSED(MinecraftPacketIds.ServerboundDataDrivenScreenClosedPacket.getValue());
++    DATA_DRIVEN_SCREEN_CLOSED(MinecraftPacketIds.ServerboundDataDrivenScreenClosedPacket.getValue()),
++    MATCHMAKING_CANCEL(MinecraftPacketIds.ServerboundMatchmakingCancel.getValue());
+     //STONECUTTER_SET_RECIPE(MinecraftPacketIds.ServerboundStonecutterSetRecipePacket.getValue());
+     //PACK_SETTING_CHANGE(MinecraftPacketIds.ServerboundPackSettingChange.getValue()),
+     //RESOURCE_PACKS_READY_FOR_VALIDATION(MinecraftPacketIds.ResourcePacksReadyForValidation.getValue()),
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..70a648dec225cee7671f8f5dd2149c49cd7798b0
+index 0000000000000000000000000000000000000000..5b48ab87c5467d7cfac631f685084389d3db3fee
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,154 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -64,22 +219,36 @@ index 0000000000000000000000000000000000000000..70a648dec225cee7671f8f5dd2149c49
 + */
 +package net.raphimc.viabedrock.protocol.packet;
 +
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
 +import net.raphimc.viabedrock.api.model.NativeHudInputs;
 +import net.raphimc.viabedrock.api.resourcepack.definition.TextDefinitions;
++import net.raphimc.viabedrock.api.resourcepack.ui.HudToastUi;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.MatchmakingState;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import net.raphimc.viabedrock.protocol.storage.MatchmakingQueue;
 +import net.raphimc.viabedrock.protocol.storage.NativeToastQueue;
 +import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +
 +/**
-+ * Shows matchmaking queue changes as the native matchmaking toasts. The native state dispatch (0x146bb5280-0x146bb6ba7)
-+ * formats the same {@code matchmaking.toast.*} keys for each state. The interactive queue popup needs its native scene
-+ * and is not shown.
++ * Shows matchmaking queue changes as the native matchmaking toasts and queue popup. The native state dispatch
++ * (0x146bb5280-0x146bb6ba7) formats the same {@code matchmaking.toast.*} keys for each state. While the state is in
++ * queue, MatchmakingToastPresenter (0x1402131c0) shows the toast type 22 popup with the in-queue text instead of a toast,
++ * and any other state removes it. The popup's Exit Queue action (0x145292ac0) sends ServerboundMatchmakingCancel and
++ * leaves the queue without a confirmation.
 + */
 +public final class MatchmakingPackets {
++
++    /** A frontend sends an empty payload on this channel when the player exits the queue from the popup. */
++    public static final String EXIT_CHANNEL = "viabedrock:matchmaking_exit_v1";
++    // The popup stays until the queue ends, up to the longest scene lifetime a frontend accepts.
++    private static final int POPUP_TICKS = 216000;
++    private static final int SLIDE_OUT_TICKS = 8;
 +
 +    public static void register(final BedrockProtocol protocol) {
 +        protocol.registerClientbound(ClientboundBedrockPackets.MATCHMAKING_STATE, null, wrapper -> {
@@ -92,6 +261,13 @@ index 0000000000000000000000000000000000000000..70a648dec225cee7671f8f5dd2149c49
 +                return;
 +            }
 +            final TextDefinitions texts = wrapper.user().get(ResourcePackStorage.class).getTexts();
++            final MatchmakingQueue queue = wrapper.user().get(MatchmakingQueue.class);
++            if (state == MatchmakingState.Matchmaking) {
++                final boolean hidden = queue.enter(texts.translate("matchmaking.toast.inQueue", destination), System.nanoTime());
++                presentPopup(wrapper.user(), HudToastUi.Phase.IN, hidden);
++            } else if (queue.leave()) {
++                presentPopup(wrapper.user(), HudToastUi.Phase.OUT, true);
++            }
 +            final String message = message(state, destination, options, texts);
 +            if (message != null) {
 +                HudPackets.presentToast(wrapper.user(), wrapper.user().get(NativeToastQueue.class)
@@ -107,7 +283,7 @@ index 0000000000000000000000000000000000000000..70a648dec225cee7671f8f5dd2149c49
 +    static String message(final MatchmakingState state, final String destination, final Options options,
 +                          final TextDefinitions texts) {
 +        return switch (state) {
-+            case Matchmaking -> texts.translate("matchmaking.toast.inQueue", destination);
++            case Matchmaking, Idle -> null;
 +            case MatchFound -> texts.translate("matchmaking.toast.loading", destination);
 +            case Canceled -> {
 +                if (options != null && options.local()) {
@@ -131,8 +307,44 @@ index 0000000000000000000000000000000000000000..70a648dec225cee7671f8f5dd2149c49
 +            case ServerShutdown -> texts.translate("matchmaking.toast.serverShutdown");
 +            case TimedOut -> texts.translate("matchmaking.toast.timedOut");
 +            case RequeueAsParty -> texts.translate("matchmaking.toast.requeueAsParty");
-+            case Idle -> null;
 +        };
++    }
++
++    /** Advances the shown queue time once per tick. */
++    public static void tick(final UserConnection user) {
++        final MatchmakingQueue queue = user.get(MatchmakingQueue.class);
++        if (queue != null && queue.tick(System.nanoTime())) {
++            presentPopup(user, HudToastUi.Phase.IN, false);
++        }
++    }
++
++    /** Exits the queue like the popup's Exit Queue action. A frontend outside the queue changes nothing. */
++    public static void handleExit(final UserConnection user) {
++        final MatchmakingQueue queue = user.get(MatchmakingQueue.class);
++        if (queue == null || !queue.inQueue()) {
++            return;
++        }
++        PacketWrapper.create(ServerboundBedrockPackets.MATCHMAKING_CANCEL, user).sendToServer(BedrockProtocol.class);
++        queue.leave();
++        presentPopup(user, HudToastUi.Phase.OUT, true);
++    }
++
++    private static void presentPopup(final UserConnection user, final HudToastUi.Phase phase, final boolean restart) {
++        final int context = ResourcePackStorage.nativeUiContext(user, NativeHudInputs.CHANNEL);
++        if (context == 0) {
++            return;
++        }
++        final MatchmakingQueue queue = user.get(MatchmakingQueue.class);
++        final NativeHudInputs inputs = new NativeHudInputs(context, NativeHudInputs.Kind.MATCHMAKING,
++                NativeHudInputs.matchmaking(queue.title(), queue.timer(), phase).toString(), restart,
++                phase == HudToastUi.Phase.IN ? POPUP_TICKS : SLIDE_OUT_TICKS);
++        if (inputs.resolve(user.get(ResourcePackStorage.class).getJsonUiProgram()).scene().isEmpty()) {
++            return;
++        }
++        final PacketWrapper payload = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, user);
++        payload.write(Types.STRING, NativeHudInputs.CHANNEL);
++        payload.write(NativeHudInputs.TYPE, inputs);
++        payload.send(BedrockProtocol.class);
 +    }
 +
 +    private MatchmakingPackets() {
@@ -142,9 +354,180 @@ index 0000000000000000000000000000000000000000..70a648dec225cee7671f8f5dd2149c49
 +    }
 +
 +}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
+index 4219286b3355a707cfa8fcdcaf04895e9d736536..4558c13d5821068d38599e5d25a91a6d2ef6c11a 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
+@@ -209,6 +209,10 @@ public final class MultiStatePackets {
+             }
+             return;
+         }
++        if (channel.equals(MatchmakingPackets.EXIT_CHANNEL)) {
++            MatchmakingPackets.handleExit(wrapper.user());
++            return;
++        }
+         if (channel.equals(EmoteAction.CHANNEL)) {
+             if (EmoteProvider.actionsEnabled(wrapper.user())) {
+                 try {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+index 8d02e366dc43050f6f462f50195fdb689fb61417..d9fa2614132f98cf2407c7b1e4350fbc7134a8d7 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+@@ -669,7 +669,8 @@ public final class WorldPackets {
+         final var capability = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, user);
+         capability.write(Types.STRING, "minecraft:register");
+         capability.write(Types.REMAINING_BYTES,
+-                (CommandBlockEdit.CHANNEL + '\0' + CommandMinecartEdit.CHANNEL + '\0' + StructureBlockSettings.CHANNEL)
++                (CommandBlockEdit.CHANNEL + '\0' + CommandMinecartEdit.CHANNEL + '\0' + StructureBlockSettings.CHANNEL
++                        + '\0' + MatchmakingPackets.EXIT_CHANNEL)
+                         .getBytes(StandardCharsets.UTF_8));
+         capability.send(BedrockProtocol.class);
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/MatchmakingQueue.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/MatchmakingQueue.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e752b2e531c46bc1e93e7a71ab000eea7f82a3a0
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/MatchmakingQueue.java
+@@ -0,0 +1,83 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++
++/**
++ * The native MatchmakingQueueState. The Matchmaking state handler (0x1421f7810) stores the in-queue title and restarts
++ * the queue clock. The toast controller (0x14523fe92) shows the whole seconds since that start while the state is
++ * in queue.
++ */
++public final class MatchmakingQueue implements StorableObject {
++
++    private String title = "";
++    private boolean queued;
++    private long startNanos;
++    private int seconds;
++
++    /** Enters the queue or restarts its clock. Returns true when the popup was hidden. */
++    public boolean enter(final String title, final long nowNanos) {
++        final boolean hidden = !this.queued;
++        this.queued = true;
++        this.title = title;
++        this.startNanos = nowNanos;
++        this.seconds = 0;
++        return hidden;
++    }
++
++    /** Leaves the queue. Returns true when the popup was shown. The popup slides out with its last title and time. */
++    public boolean leave() {
++        final boolean shown = this.queued;
++        this.queued = false;
++        return shown;
++    }
++
++    /** Returns true when the shown elapsed time changed. */
++    public boolean tick(final long nowNanos) {
++        if (!this.queued) {
++            return false;
++        }
++        final int seconds = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, (nowNanos - this.startNanos) / 1_000_000_000L));
++        if (seconds == this.seconds) {
++            return false;
++        }
++        this.seconds = seconds;
++        return true;
++    }
++
++    public boolean inQueue() {
++        return this.queued;
++    }
++
++    public String title() {
++        return this.title;
++    }
++
++    /** The native MM:SS subtitle. Minutes keep growing past an hour. */
++    public String timer() {
++        return timer(this.seconds);
++    }
++
++    static String timer(final int seconds) {
++        final int minutes = seconds / 60;
++        final int rest = seconds % 60;
++        return (seconds < 600 ? "0" : "") + minutes + ":" + (rest < 10 ? "0" : "") + rest;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/task/NativeToastTickTask.java b/src/main/java/net/raphimc/viabedrock/protocol/task/NativeToastTickTask.java
+index 2ddbeaf0dcf262e7ad2a04cf8b913d0712ee8cdb..6877701a5f2971e630766a9180a00e495ed22e9d 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/task/NativeToastTickTask.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/task/NativeToastTickTask.java
+@@ -9,6 +9,7 @@ import com.viaversion.viaversion.api.Via;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.packet.HudPackets;
++import net.raphimc.viabedrock.protocol.packet.MatchmakingPackets;
+ import net.raphimc.viabedrock.protocol.storage.NativeToastQueue;
+ 
+ /** Advances queued ToastRequest toasts once per tick on each connection's event loop. */
+@@ -26,6 +27,7 @@ public class NativeToastTickTask implements Runnable {
+ 
+                     try {
+                         HudPackets.presentToast(info, toasts.tick());
++                        MatchmakingPackets.tick(info);
+                     } catch (final Throwable e) {
+                         BedrockProtocol.kickForIllegalState(info, "Error ticking toasts. See console for details.", e);
+                     }
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudToastUiTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudToastUiTest.java
+index 46850cd4b81576d248d54bf9349caae7a5317e88..04bd05bb199007c412f5ecff6268cc97adc3ed99 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudToastUiTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudToastUiTest.java
+@@ -38,6 +38,28 @@ final class HudToastUiTest {
+         assertFalse(named(hidden, "subtext_offset").get("visible").getAsBoolean(), "empty content hides the content line");
+     }
+ 
++    @Test
++    void matchmakingPopupShowsTheQueueTitleTimeAndKeyboardExitHintAtTheTopRight() {
++        Assumptions.assumeTrue(HudToastUi.class.getResource("/assets/viabedrock/builtin_ui.zip") != null);
++        final var program = new ResourcePackStorage(List.of()).getJsonUiProgram();
++
++        final var shown = nodes(new HudMatchmakingPopupUi("In queue: Bed Wars", "01:05", HudToastUi.Phase.IN).resolve(program));
++        final JsonObject popup = named(shown, "matchmaking_popup");
++        assertEquals("[{\"anim_type\":\"offset\",\"easing\":\"linear\",\"from\":[-4,-36],\"to\":[-4,4],\"duration\":0.5,"
++                + "\"end_event\":\"toast_animation_in_finished\"}]", popup.getAsJsonObject("animation_program").get("tracks").toString());
++        assertEquals("In queue: Bed Wars", named(shown, "title_text_label").get("text").getAsString());
++        assertEquals("01:05", named(shown, "timer_text").get("text").getAsString());
++        assertEquals("F4", named(shown, "keyboard_character").get("text").getAsString());
++        assertTrue(named(shown, "non_touch_popup").get("visible").getAsBoolean());
++        assertFalse(named(shown, "touch_collapsed_button").get("visible").getAsBoolean(), "keyboard and mouse input hides the touch popup");
++        assertFalse(named(shown, "touch_expanded_popup").get("visible").getAsBoolean());
++
++        final var hidden = nodes(new HudMatchmakingPopupUi("In queue: Bed Wars", "01:05", HudToastUi.Phase.OUT).resolve(program));
++        assertEquals("[{\"anim_type\":\"offset\",\"easing\":\"linear\",\"from\":[-4,4],\"to\":[-4,-36],\"duration\":0.4,"
++                + "\"end_event\":\"toast_animation_out_finished\"}]",
++                named(hidden, "matchmaking_popup").getAsJsonObject("animation_program").get("tracks").toString());
++    }
++
+     private static List<JsonObject> nodes(final JsonObject scene) {
+         assertNotNull(scene);
+         final var nodes = new ArrayList<JsonObject>();
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3aca8667185fe98051b95cca78aaddfbd26854c1
+index 0000000000000000000000000000000000000000..77651bdd8ac5c4f6b7fd201fbb7bb4cf89303fc4
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPacketsTest.java
 @@ -0,0 +1,88 @@
@@ -185,8 +568,8 @@ index 0000000000000000000000000000000000000000..3aca8667185fe98051b95cca78aaddfb
 +    @Test
 +    void stateToastsUseTheNativeKeysAndArguments() throws Exception {
 +        final TextDefinitions texts = texts();
-+        assertEquals("In queue: Bed Wars",
-+                MatchmakingPackets.message(MatchmakingState.Matchmaking, "Bed Wars", null, texts));
++        assertNull(MatchmakingPackets.message(MatchmakingState.Matchmaking, "Bed Wars", null, texts),
++                "the queue popup replaces the in-queue toast");
 +        assertEquals("Loading Bed Wars!",
 +                MatchmakingPackets.message(MatchmakingState.MatchFound, "Bed Wars", null, texts));
 +        assertEquals("The queue was canceled",
@@ -233,6 +616,56 @@ index 0000000000000000000000000000000000000000..3aca8667185fe98051b95cca78aaddfb
 +                + "\",\"version\":[1,0,0],\"name\":\"Matchmaking texts\"}}");
 +        content.put("texts/en_US.lang", NbtUtf8.encode(lang));
 +        return new ResourcePack(content);
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/MatchmakingQueueTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/MatchmakingQueueTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6b8076b9efad7d45cec558244ee6d93c81ffbe8
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/MatchmakingQueueTest.java
+@@ -0,0 +1,44 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++final class MatchmakingQueueTest {
++
++    private static final long SECOND = 1_000_000_000L;
++
++    @Test
++    void popupTimeCountsWholeSecondsFromTheLatestQueueState() {
++        final MatchmakingQueue queue = new MatchmakingQueue();
++        assertTrue(queue.enter("In queue: Bed Wars", 0));
++        assertEquals("00:00", queue.timer());
++        assertFalse(queue.tick(SECOND - 1), "the time changes only on a whole second");
++        assertTrue(queue.tick(65 * SECOND));
++        assertEquals("01:05", queue.timer());
++
++        // A repeated in-queue state keeps the popup and restarts the clock, as the native state handler does.
++        assertFalse(queue.enter("In queue: Sky Wars", 70 * SECOND));
++        assertEquals("00:00", queue.timer());
++        assertEquals("In queue: Sky Wars", queue.title());
++
++        assertTrue(queue.leave());
++        assertFalse(queue.tick(200 * SECOND), "the time stops once the queue ends");
++        assertFalse(queue.leave());
++    }
++
++    @Test
++    void timerPadsMinutesBelowTenAndSecondsBelowTen() {
++        assertEquals("09:59", MatchmakingQueue.timer(599));
++        assertEquals("10:00", MatchmakingQueue.timer(600));
++        assertEquals("62:05", MatchmakingQueue.timer(3725));
 +    }
 +
 +}
