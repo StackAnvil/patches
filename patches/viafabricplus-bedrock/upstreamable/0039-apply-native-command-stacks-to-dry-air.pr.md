@@ -10,7 +10,7 @@ Entering water starts the pack's timed `transition_fog`. Water fog shortens with
 ## Design constraints
 
 Keep snapshots and End sky textures with their connection. Reject callbacks from retired generations.
-Apply Overworld clock modulation before the existing vision, void, and camera modifiers.
+Apply Overworld clock modulation before the existing vision, void, and camera modifiers. Water and lava fog skip it, as paired native frames show at midnight.
 Retain Java's status-effect distance paths. Spectators skip lava and powder snow fog, as in native.
 
 An admitted living Ender Dragon caps distance at 100 blocks or the effective render distance.

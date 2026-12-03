@@ -8,11 +8,30 @@ Bedrock 1.26.51.1 displays active status icons even when the effect packet disab
 
 Set the icon flag in core effect updates and replayed snapshots while preserving ambient and particle bits. Native target captures establish visible icons with hidden particles, and packet tests cover every ambient/particle combination and retained infinite duration.
 
+Set Java's BLEND flag on an added effect, so effects with a blend duration fade in as on native. Updates and replayed snapshots still apply at once, as a Java server sends them. Paired 30 fps Fancy captures of the 1.26.60.5 client show darkness fog reaching full strength about 1 s after the add event and the nausea wobble growing over several seconds. Without the flag the Java client called skipBlending and showed both at full strength on the first frame.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
-index 807f3ba1290e1dbc5d3be1a0da360465a6bed536..bd5e9111706d9bb20f305b02730735d93063f2ce 100644
+index 807f3ba1290e1dbc5d3be1a0da360465a6bed536..fd43692856ca24186e6ea73b04f99b21ffe853e6 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
-@@ -120,7 +120,7 @@ public class LivingEntity extends Entity {
+@@ -109,24 +109,31 @@ public class LivingEntity extends Entity {
+     public final void sendEffects() {
+         for (EntityEffect effect : this.effects.values()) {
+             final PacketWrapper updateMobEffect = PacketWrapper.create(ClientboundPackets26_3.UPDATE_MOB_EFFECT, this.user);
+-            this.updateEffect(effect, updateMobEffect);
++            this.updateEffect(effect, updateMobEffect, false);
+             updateMobEffect.send(BedrockProtocol.class);
+         }
+     }
+ 
+-    public final void updateEffect(final EntityEffect effect, final PacketWrapper javaEffect) {
++    /**
++     * @param blend whether the client fades the effect in, as for a newly added effect. Native 1.26.60.5 fades
++     *              darkness in over about one second and nausea over several seconds after an add event.
++     */
++    public final void updateEffect(final EntityEffect effect, final PacketWrapper javaEffect, final boolean blend) {
+         this.effects.put(effect.identifier(), effect);
+         javaEffect.write(Types.VAR_INT, this.javaId); // entity id
          javaEffect.write(Types.VAR_INT, BedrockProtocol.MAPPINGS.getJavaEffects().get(BedrockProtocol.MAPPINGS.getBedrockToJavaEffects().get(effect.identifier()))); // effect id
          javaEffect.write(Types.VAR_INT, effect.amplifier()); // amplifier
          javaEffect.write(Types.VAR_INT, effect.duration().get() != -1 ? Math.max(effect.duration().get(), 0) : -1); // duration
@@ -21,12 +40,35 @@ index 807f3ba1290e1dbc5d3be1a0da360465a6bed536..bd5e9111706d9bb20f305b02730735d9
          if (effect.ambient()) {
              flags |= UpdateMobEffectFlag.AMBIENT.getBit();
          }
+         if (effect.showParticles()) {
+             flags |= UpdateMobEffectFlag.VISIBLE.getBit();
+         }
++        if (blend) {
++            flags |= UpdateMobEffectFlag.BLEND.getBit();
++        }
+         javaEffect.write(Types.BYTE, flags); // flags
+     }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 5f0d9e3d7a0d56d87623a3969aa1d1cc6183cc06..f29c75c04d81b278c547e43190dfc0543ca81378 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -613,7 +613,8 @@ public final class EntityPackets {
+             final EntityEffect effect = new EntityEffect(bedrockIdentifier, amplifier, duration, showParticles, ambient);
+             switch (event) {
+                 case Invalid -> wrapper.cancel();
+-                case Add, Update -> livingEntity.updateEffect(effect, wrapper);
++                case Add -> livingEntity.updateEffect(effect, wrapper, true);
++                case Update -> livingEntity.updateEffect(effect, wrapper, false);
+                 case Remove -> {
+                     wrapper.setPacketType(ClientboundPackets26_3.REMOVE_MOB_EFFECT);
+                     livingEntity.removeEffect(bedrockIdentifier, wrapper);
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/LivingEntityEffectTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/LivingEntityEffectTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3a1b069bc596b4e7f57d2427e5228ddef18217c8
+index 0000000000000000000000000000000000000000..fdf49c80498ca079294e9d9623473524a109d107
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/LivingEntityEffectTest.java
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,54 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -50,7 +92,7 @@ index 0000000000000000000000000000000000000000..3a1b069bc596b4e7f57d2427e5228dde
 +class LivingEntityEffectTest {
 +
 +    @Test
-+    void effectIconsRemainVisibleIndependentlyOfParticlesAndAmbientState() throws ReflectiveOperationException {
++    void effectIconsRemainVisibleAndOnlyAddedEffectsBlendIn() throws ReflectiveOperationException {
 +        final var effects = BedrockProtocol.MAPPINGS.getClass().getDeclaredField("javaEffects");
 +        final var translation = BedrockProtocol.MAPPINGS.getClass().getDeclaredField("bedrockToJavaEffects");
 +        effects.setAccessible(true);
@@ -63,12 +105,15 @@ index 0000000000000000000000000000000000000000..3a1b069bc596b4e7f57d2427e5228dde
 +            final var entity = new LivingEntity(null, 1, 2, "minecraft:player", 3, null, EntityTypes26_3.PLAYER);
 +            for (final boolean particles : new boolean[]{false, true}) {
 +                for (final boolean ambient : new boolean[]{false, true}) {
-+                    final var effect = new EntityEffect("minecraft:speed", 2, -1, particles, ambient);
-+                    final var packet = new PacketWrapperImpl(ClientboundPackets26_3.UPDATE_MOB_EFFECT, null, null);
-+                    entity.updateEffect(effect, packet);
-+                    assertEquals((byte) (4 | (particles ? 2 : 0) | (ambient ? 1 : 0)), packet.get(Types.BYTE, 0));
-+                    assertEquals(-1, packet.get(Types.VAR_INT, 3));
-+                    assertSame(effect, entity.effects().get(effect.identifier()));
++                    for (final boolean added : new boolean[]{false, true}) {
++                        final var effect = new EntityEffect("minecraft:speed", 2, -1, particles, ambient);
++                        final var packet = new PacketWrapperImpl(ClientboundPackets26_3.UPDATE_MOB_EFFECT, null, null);
++                        entity.updateEffect(effect, packet, added);
++                        // Only an added effect fades in (BLEND, 8); updates and replayed snapshots apply at once.
++                        assertEquals((byte) (4 | (particles ? 2 : 0) | (ambient ? 1 : 0) | (added ? 8 : 0)), packet.get(Types.BYTE, 0));
++                        assertEquals(-1, packet.get(Types.VAR_INT, 3));
++                        assertSame(effect, entity.effects().get(effect.identifier()));
++                    }
 +                }
 +            }
 +        } finally {

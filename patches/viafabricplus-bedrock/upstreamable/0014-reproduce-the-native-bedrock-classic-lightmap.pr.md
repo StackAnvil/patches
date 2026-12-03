@@ -13,7 +13,7 @@ Use immutable frame inputs and retire GPU resources with their owning lightmap.
 
 For Overworld air, retain tick-based blindness dimming and attenuate night-vision strength by the same squared visibility.
 Cap reciprocal brightness at 255. Preserve alpha, infinite duration, cancellation, and void darkness.
-Other dimensions, fog media, and the Darkness effect retain their existing paths.
+In lava, night vision brightens the fog even with a zero channel and while blindness or darkness is active. Other dimensions, media and the Darkness effect retain their existing paths.
 
 ## Validation and remaining limits
 
@@ -28,5 +28,7 @@ The complete add-on build and its core dependencies pass.
 Fresh direct and ViaProxy renderer samples match the native expiry curve within 0.00001 RGBA, including low-brightness gain limits.
 The recordings verify cancellation after 20 server ticks and restoration of the pack's ordinary fog range. Both exit normally.
 
-The builders' caller-supplied remap flag and brightening term, enhanced lighting, resource-pack lighting overrides, other effect combinations, and full sky sampling remain open.
+Paired native Fancy frames at noon and midnight cover night vision, blindness and darkness, alone and combined, in air, water, lava with fire resistance and powder snow. 30 fps captures cover the darkness pulse, effect fades and the night vision flicker before expiry.
+
+The builders' caller-supplied remap flag and brightening term, enhanced lighting, resource-pack lighting overrides, and full sky sampling remain open.
 The [owning patch](0014-reproduce-the-native-bedrock-classic-lightmap.patch) retains implementation rationale and versioned evidence.
