@@ -411,11 +411,26 @@ writer192 and species24 controls establish bounded admission. Full native
 intent cleanup/order, correctedVelocity application, native collision and
 strict BDS/direct/ViaProxy trajectories remain separate verification gates.
 
-Honor native PUSH_TOWARDS_CLOSEST_SPACE before Java block-escape physics.
-The 1.26.51.1 push system at 0x14901c270 checks actor flag 109 before
-creating the escape request. Three saved CubeCraft actor snapshots omit
-that flag, while Java otherwise injects sideways velocity when blocks
-overlap the player. Preserve Java behavior when native state is unknown.
+Honor native PUSH_TOWARDS_CLOSEST_SPACE before Java block-escape physics,
+and escape with the body of the frame's native posture. In 1.26.60.5,
+the UpdateDepenetration tick 0x147b43fe0 (REA Evidence ev_2d528bb4)
+enables depenetration only for actor flag 109 (flag byte 0xd, bit 0x20).
+Its component list 0x147b443d0 (ev_6c93f229) reads the
+MoveTowardsClosestSpace flag and writes a MoveRequest. Registration
+0x14701fc70 (ev_23a52dbc) runs it after SneakMovementSystem,
+ConfigureDepenetration and ActorMoveSystem. BDS 1.26.66.1 keeps flag 109
+on players. Three saved CubeCraft actor snapshots omit it, and Java keeps
+its escape when native state is unknown.
+
+Java calls moveTowardsClosestSpace in aiStep before the posture trigger,
+with the standing box. When a block reached a standing player's head
+before the CRAWLING flag, the add-on moved +0.1 on x and BDS sent
+CorrectPlayerMovePrediction: 3 pushes and 4 corrections in 12 placements.
+Native 1.26.60.5 stayed in place with no correction in 12 placements,
+5 of them with the block first. With both body cells filled, native
+pushed 0.0707 on x and z each tick, so the escape remains for a body
+that cannot crawl. applyInput now runs Java's escape after the posture
+trigger and probes suffocation over the posture's body height.
 This gate does not establish full Pillars of Fortune movement parity.
 
 Matching official Bedrock 1.26.51.1/protocol 2193 survival captures show twisting/weeping vines apply 0.2 jump velocity before movement, cap descent at -0.2, hold downward motion while sneaking, and apply ladder wall velocity 0.2 after gravity. A stone ceiling stops jumping at final velocity -0.0784 rather than replacing collision-resolved velocity with a later impulse. Adjacent feet cells fall normally and leaving the vine top restores gravity.
@@ -3500,10 +3515,10 @@ index 0000000000000000000000000000000000000000..3cad3f3a81e545446723cd6b9af1d702
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
-index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..ba8ec222529ba6de7bdd2fa54b2099e503e36e66 100644
+index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..62e8ea8f5fc41b304c839acc0a87775193276b48 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
-@@ -21,22 +21,542 @@
+@@ -21,22 +21,579 @@
  
  package com.viaversion.viafabricplus.bedrock.injection.mixin.features.movement;
  
@@ -3568,6 +3583,7 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..ba8ec222529ba6de7bdd2fa54b2099e5
 +import org.spongepowered.asm.mixin.injection.Inject;
  import org.spongepowered.asm.mixin.injection.Redirect;
 +import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
  
  @Mixin(LocalPlayer.class)
 -public abstract class MixinLocalPlayer {
@@ -3679,13 +3695,48 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..ba8ec222529ba6de7bdd2fa54b2099e5
 +        super(level, profile);
 +    }
 +
++    @Unique
++    private float viaFabricPlusBedrock$escapeBodyHeight = Float.NaN;
++
++    @Shadow
++    private void moveTowardsClosestSpace(final double x, final double z) {
++    }
++
 +    @Inject(method = "moveTowardsClosestSpace", at = @At("HEAD"), cancellable = true)
-+    private void respectNativeBlockEscapeFlag(final double x, final double z, final CallbackInfo ci) {
-+        if (!BedrockInputPermissions.isBedrockConnection()) return;
++    private void deferBlockEscapeToNativePosture(final double x, final double z, final CallbackInfo ci) {
++        // aiStep escapes before the posture trigger; applyInput runs it again after the trigger.
++        if (BedrockInputPermissions.isBedrockConnection() && Float.isNaN(this.viaFabricPlusBedrock$escapeBodyHeight)) ci.cancel();
++    }
++
++    @Inject(method = "suffocatesAt", at = @At("HEAD"), cancellable = true)
++    private void probeNativePostureBody(final BlockPos column, final CallbackInfoReturnable<Boolean> cir) {
++        if (!Float.isNaN(this.viaFabricPlusBedrock$escapeBodyHeight)) {
++            cir.setReturnValue(this.level().collidesWithSuffocatingBlock(this,
++                    BedrockPlayerPosture.escapeProbe(this.getBoundingBox(), column, this.viaFabricPlusBedrock$escapeBodyHeight)));
++        }
++    }
++
++    /**
++     * Native UpdateDepenetration (0x147b43fe0) enables the push out of blocks only for actor flag 109, which BDS keeps
++     * on players. It runs in the movement systems after the posture trigger, so a player whose head cell fills crawls
++     * in place, and a player inside a block for its whole crawling body is pushed out.
++     */
++    @Unique
++    private void viaFabricPlusBedrock$escapeTowardsClosestSpace() {
++        if (this.noPhysics || this.isPassenger()) return;
 +        final var actor = BedrockActorState.state(this.getUUID());
-+        // Native overlap kernel 0x14901c270 schedules escape only for actor flag 109.
-+        // Java otherwise replaces horizontal motion whenever a corner overlaps a block.
-+        if (actor != null && !actor.flags().contains(ActorFlags.PUSH_TOWARDS_CLOSEST_SPACE)) ci.cancel();
++        if (actor != null && !actor.flags().contains(ActorFlags.PUSH_TOWARDS_CLOSEST_SPACE)) return;
++        this.viaFabricPlusBedrock$escapeBodyHeight = BedrockPlayerPosture.bodyHeight(this.viaFabricPlusBedrock$posture,
++                BedrockPlayerPosture.sneakShape());
++        try {
++            final double offset = this.getBbWidth() * 0.35D;
++            this.moveTowardsClosestSpace(this.getX() - offset, this.getZ() + offset);
++            this.moveTowardsClosestSpace(this.getX() - offset, this.getZ() - offset);
++            this.moveTowardsClosestSpace(this.getX() + offset, this.getZ() - offset);
++            this.moveTowardsClosestSpace(this.getX() + offset, this.getZ() + offset);
++        } finally {
++            this.viaFabricPlusBedrock$escapeBodyHeight = Float.NaN;
++        }
 +    }
 +
 +    @Override
@@ -3800,6 +3851,7 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..ba8ec222529ba6de7bdd2fa54b2099e5
 +                            this.isInWater(), this.xxa * this.xxa + this.zza * this.zza, true));
 +            this.setSwimming(this.viaFabricPlusBedrock$posture.swimming());
 +            this.setShiftKeyDown(this.viaFabricPlusBedrock$posture.sneaking());
++            this.viaFabricPlusBedrock$escapeTowardsClosestSpace();
 +        }
 +    }
 +
@@ -7374,10 +7426,10 @@ index 0000000000000000000000000000000000000000..f15e016d6360a6088b37106cdfb1bc01
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockPlayerPosture.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockPlayerPosture.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ca91bdd7e71c079fa605c6a1c59886650331791a
+index 0000000000000000000000000000000000000000..c098be9d176346fdc5fe0af1581f71397a364e7f
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockPlayerPosture.java
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,115 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -7386,6 +7438,7 @@ index 0000000000000000000000000000000000000000..ca91bdd7e71c079fa605c6a1c5988665
 +package com.viaversion.viafabricplus.bedrock.movement;
 +
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockNativeBlocks;
++import net.minecraft.core.BlockPos;
 +import net.minecraft.world.entity.Pose;
 +import net.minecraft.world.entity.player.Player;
 +import net.minecraft.world.phys.AABB;
@@ -7418,6 +7471,23 @@ index 0000000000000000000000000000000000000000..ca91bdd7e71c079fa605c6a1c5988665
 +            }
 +        }
 +        return true;
++    }
++
++    /** The body height of a native posture. Crawling and swimming use the 0.6 block body. */
++    public static float bodyHeight(final PlayerPosture posture, final SneakShape sneak) {
++        if (posture.crawling() || posture.swimming()) {
++            return 0.6F;
++        }
++        return posture.sneaking() ? sneak.height() : 1.8F;
++    }
++
++    /**
++     * Java's suffocation probe for one block column, over the body of the posture that native depenetration uses.
++     * Native evaluates the posture before its movement systems push the player out of blocks.
++     */
++    public static AABB escapeProbe(final AABB body, final BlockPos column, final float height) {
++        return new AABB(column.getX(), body.minY, column.getZ(), column.getX() + 1D, body.minY + height, column.getZ() + 1D)
++                .deflate(1.0E-7D);
 +    }
 +
 +    /** The sneaking body and camera for the current world, or the current shape before its StartGame version arrives. */
@@ -12130,10 +12200,10 @@ index 0000000000000000000000000000000000000000..e8dce9b9995e5d7a8638e5c3333a0798
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockPlayerPostureTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockPlayerPostureTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..34c0db4c2e30e7337e4d1253e924ef499778ce51
+index 0000000000000000000000000000000000000000..b5b61e9fa9b0d86268c5130f15480eaf7de5308d
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockPlayerPostureTest.java
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,78 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -12142,8 +12212,10 @@ index 0000000000000000000000000000000000000000..34c0db4c2e30e7337e4d1253e924ef49
 +package com.viaversion.viafabricplus.bedrock.movement;
 +
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockPlayerPosture.SneakShape;
++import net.minecraft.core.BlockPos;
 +import net.minecraft.world.entity.Pose;
 +import net.minecraft.world.phys.AABB;
++import net.raphimc.viabedrock.api.model.PlayerPosture;
 +import org.junit.jupiter.api.Test;
 +
 +import static org.junit.jupiter.api.Assertions.*;
@@ -12177,6 +12249,21 @@ index 0000000000000000000000000000000000000000..34c0db4c2e30e7337e4d1253e924ef49
 +        assertTrue(probe.minY < probe.maxY);
 +        assertThrows(IllegalArgumentException.class,
 +                () -> BedrockPlayerPosture.probe(new AABB(0, 0, 0, 1, 1, 1), Pose.SLEEPING, SneakShape.CURRENT));
++    }
++
++    @Test
++    void crawlingBodyEscapesOnlyWhenTheBlockFillsItsFeetCell() {
++        final var body = new AABB(6.2, 121, 0.2, 6.8, 122.8, 0.8);
++        final var column = new BlockPos(6, 121, 0);
++        final var headBlock = new AABB(6, 122, 0, 7, 123, 1);
++        final var feetBlock = new AABB(6, 121, 0, 7, 122, 1);
++        final var standing = BedrockPlayerPosture.bodyHeight(PlayerPosture.STANDING, SneakShape.CURRENT);
++        final var crawling = BedrockPlayerPosture.bodyHeight(new PlayerPosture(false, true, false), SneakShape.CURRENT);
++        assertTrue(BedrockPlayerPosture.escapeProbe(body, column, standing).intersects(headBlock));
++        assertFalse(BedrockPlayerPosture.escapeProbe(body, column, crawling).intersects(headBlock));
++        assertTrue(BedrockPlayerPosture.escapeProbe(body, column, crawling).intersects(feetBlock));
++        assertEquals(1.49F, BedrockPlayerPosture.bodyHeight(new PlayerPosture(false, false, true), SneakShape.CURRENT));
++        assertEquals(0.6F, BedrockPlayerPosture.bodyHeight(new PlayerPosture(true, false, false), SneakShape.CURRENT));
 +    }
 +
 +    @Test
