@@ -30,17 +30,31 @@ add-on used to move the rider to the ghast's own position, inside its
 body, until BDS corrected it about 340 ms later. Predicted vehicles keep
 the vehicle position, because their rider position is not tracked.
 
-The native client follows the vehicle's interpolated position, so after
-a vehicle teleports its rider glides there over about a second. The
-tracked position jumps at once.
+The seat follows the vehicle the way native moves it between network
+updates. In a paired BDS ride, /tp moved a ridden pig 6 blocks with a
+delta that set the teleport flag, and turn-only deltas followed. The
+native rider reported x 60.5, 62.5, 64.5, 65.167, 65.833 and 66.5 on
+consecutive ticks: each move packet, even one that only turns the
+vehicle, restarts a three-tick approach that covers 1/steps of the
+remaining distance per tick, and the input reports the position from
+before the tick's step. The teleport flag does not skip the approach.
+A second /tp of 8 blocks gave the same shape.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 3909ca6a51174897bd33e3bab509fbd9b9d10388..75e948937dbd33a6d0081c96d4f9f717f43f76e2 100644
+index 3909ca6a51174897bd33e3bab509fbd9b9d10388..f7233ac1ca21691931b32023cc6d00984cc4c9f0 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-@@ -591,6 +591,10 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -109,6 +109,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+     private boolean requestedDismount = false;
+     private boolean dismountSneakHeld;
+     private Position3f requestedDismountExit;
++    private final NativeVehicleLerp vehicleLerp = new NativeVehicleLerp();
+     private long predictedVehicleRuntimeId = -1;
+     private Position3f previousVehiclePosition;
+     private Position3f lastVehicleDelta = Position3f.ZERO;
+@@ -591,6 +592,10 @@ public class ClientPlayerEntity extends PlayerEntity {
              final Position3f exit = this.dismountExit(vehicle);
              if (exit != null) {
                  this.requestDismount(exit);
@@ -51,15 +65,16 @@ index 3909ca6a51174897bd33e3bab509fbd9b9d10388..75e948937dbd33a6d0081c96d4f9f717
              }
          }
          this.dismountVehicle(vehicle);
-@@ -610,6 +614,24 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -610,6 +615,25 @@ public class ClientPlayerEntity extends PlayerEntity {
          PlayerActionPacketFactory.sendBedrockDismount(this.user, this.mountRuntimeId, eye);
      }
  
 +    /**
-+     * The eye position that a native rider reports while a vehicle it does not predict carries it, or {@code null} when it does
-+     * not ride such a vehicle. Java sends no player position while riding, so this follows the vehicle's tracked position.
++     * The eye position that a native rider reports this tick while a vehicle it does not predict carries it, or {@code null} when
++     * it does not ride such a vehicle. Java sends no player position while riding, so this follows the vehicle the way native
++     * moves it between network updates. Call it once per input tick.
 +     */
-+    public Position3f riderSeatEye() {
++    public Position3f tickRiderSeatEye() {
 +        if (this.mountRuntimeId == -1) {
 +            return null;
 +        }
@@ -69,13 +84,85 @@ index 3909ca6a51174897bd33e3bab509fbd9b9d10388..75e948937dbd33a6d0081c96d4f9f717
 +            return null;
 +        }
 +        final List<Long> riders = vehicle.passengers();
-+        return VehicleDismount.riderEye(Key.namespaced(vehicle.type()), vehicle.position(), vehicle.rotation().y(),
++        return VehicleDismount.riderEye(Key.namespaced(vehicle.type()), this.vehicleLerp.tick(vehicle), vehicle.rotation().y(),
 +                riders.indexOf(this.uniqueId()), riders.size());
 +    }
 +
      /**
       * The seat that the exit search starts from: the one this rider holds, as both a requested dismount and a server unlink
       * search while the rider is still listed. A player that joined a mob rider sits first in the native order, so on a boat
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+index 30ebfc7cc1e656ed81f021cb468bca59b2034556..32cc89ebefa46dca90365e75c44d1d1d3707778f 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+@@ -574,6 +574,11 @@ public class Entity {
+         this.lastReceivedInterpolationTicks = interpolationTicks;
+     }
+ 
++    /** Counts admitted network movement and interpolation resets, so a reader can tell when a new update arrived. */
++    public long spatialRevision() {
++        return this.spatialRevision;
++    }
++
+     /** Retain admitted network movement independently of ignored updates and live simulation. */
+     public void admitSpatialUpdate(final Position3f position, final short flags, final long interpolationTicks) {
+         this.spatialAction = ActorSpatialCommand.Action.MOVE;
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/NativeVehicleLerp.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/NativeVehicleLerp.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd531cc3003e01cdea0dba749c37c8cd1c277a89
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/NativeVehicleLerp.java
+@@ -0,0 +1,50 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model.entity;
++
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++/**
++ * The position at which the native client holds a vehicle that the server moves. Each move packet for the vehicle, even one
++ * that only turns it, restarts a three-tick approach to its newest position, and each tick covers 1/steps of the remaining
++ * distance. Native glides this way even when the packet carries the teleport flag, as BDS sets it for /tp.
++ */
++final class NativeVehicleLerp {
++
++    static final int STEPS = 3;
++
++    private long vehicle = -1;
++    private long revision;
++    private Position3f position;
++    private Position3f target;
++    private int steps;
++
++    /**
++     * Returns the position for this tick and then advances one step. Native reports its seat before the tick's movement, so a
++     * new target first shows one tick later.
++     */
++    Position3f tick(final Entity vehicle) {
++        final long revision = vehicle.spatialRevision();
++        if (this.vehicle != vehicle.runtimeId() || this.position == null) {
++            this.vehicle = vehicle.runtimeId();
++            this.position = vehicle.position();
++            this.steps = 0;
++        } else if (this.revision != revision) {
++            this.target = vehicle.position();
++            this.steps = STEPS;
++        }
++        this.revision = revision;
++        final Position3f reported = this.position;
++        if (this.steps > 0) {
++            final float fraction = 1F / this.steps--;
++            this.position = new Position3f(reported.x() + (this.target.x() - reported.x()) * fraction,
++                    reported.y() + (this.target.y() - reported.y()) * fraction,
++                    reported.z() + (this.target.z() - reported.z()) * fraction);
++        }
++        return reported;
++    }
++
++}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java
 index 8a71093d0177e53a3b65c7677726e746a0c10faf..5a68322c73d9a2295747a0afd26f6e6756627f74 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/VehicleDismount.java
@@ -190,7 +277,7 @@ index 8a71093d0177e53a3b65c7677726e746a0c10faf..5a68322c73d9a2295747a0afd26f6e67
  
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index 97f515d750508188d1c8f8aa9b4392ccfbf1ee40..581a00ae219fe0c0bd91ab2fdb3e6c5be7c6b900 100644
+index 97f515d750508188d1c8f8aa9b4392ccfbf1ee40..13396ec9fa07e2c33dc3d20b6c4916d3de5cfcea 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 @@ -806,7 +806,9 @@ public final class ClientPlayerPackets {
@@ -199,7 +286,7 @@ index 97f515d750508188d1c8f8aa9b4392ccfbf1ee40..581a00ae219fe0c0bd91ab2fdb3e6c5b
              }
 -            final boolean completedPrediction = prediction != null && mountedVehicle == null
 +            // A rider of a vehicle that the server moves reports its seat, still and touching the seat, as native does.
-+            final Position3f seatEye = leavingVehicle || mountedVehicle != null ? null : clientPlayer.riderSeatEye();
++            final Position3f seatEye = leavingVehicle || mountedVehicle != null ? null : clientPlayer.tickRiderSeatEye();
 +            final boolean completedPrediction = prediction != null && mountedVehicle == null && seatEye == null
                      && clientPlayer.isInitiallySpawned() && !clientPlayer.isDead() && clientPlayer.dimensionChangeInfo() == null
                      && clientPlayer.updatePredictionPosition(prediction.position());
@@ -234,6 +321,55 @@ index 97f515d750508188d1c8f8aa9b4392ccfbf1ee40..581a00ae219fe0c0bd91ab2fdb3e6c5b
                  velocity = positionDelta;
              } else {
                  float dx = positionDelta.x() * 0.98F;
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/NativeVehicleLerpTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/NativeVehicleLerpTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc857b0dc55ed789b96139a6bed132baa86e5d88
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/NativeVehicleLerpTest.java
+@@ -0,0 +1,43 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model.entity;
++
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_3;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class NativeVehicleLerpTest {
++
++    private static final short TELEPORTED = 0xF3;
++    private static final short MOVED = 0xF1;
++
++    @Test
++    void glidesTeleportedVehicleLikeNativeWhenTurnRestartsTheApproach() {
++        final Entity pig = new Entity(null, 4, 4, "minecraft:pig", 1, UUID.randomUUID(), EntityTypes26_3.PIG);
++        pig.setPosition(new Position3f(60.5F, 101F, 44.5F));
++        final NativeVehicleLerp lerp = new NativeVehicleLerp();
++        assertEquals(60.5F, lerp.tick(pig).x());
++        // A paired BDS ride: /tp moved the pig 6 blocks east with the teleport flag, and turn-only deltas followed a tick later.
++        move(pig, new Position3f(66.5F, 101F, 44.5F), TELEPORTED);
++        assertEquals(60.5F, lerp.tick(pig).x());
++        assertEquals(62.5F, lerp.tick(pig).x());
++        move(pig, pig.position(), MOVED);
++        final float[] expected = {64.5F, 65.166664F, 65.833336F, 66.5F, 66.5F};
++        for (final float x : expected) {
++            assertEquals(x, lerp.tick(pig).x(), 1.0E-4F);
++        }
++    }
++
++    private static void move(final Entity entity, final Position3f position, final short flags) {
++        entity.admitSpatialUpdate(position, flags, 0);
++        entity.setPosition(position);
++    }
++
++}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/VehicleDismountTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/VehicleDismountTest.java
 index f06475c05f6c8da02fce95cff5a9e1ea86678f6f..0cdd542c6b8bec445ce5a94e987e2547903d1cb1 100644
 --- a/src/test/java/net/raphimc/viabedrock/api/model/entity/VehicleDismountTest.java
