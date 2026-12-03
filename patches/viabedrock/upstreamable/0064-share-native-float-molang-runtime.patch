@@ -131,6 +131,46 @@ through the add-on's particle runtime on one desktop, took 75, 99 and
 171 ns per evaluation before and 36, 45 and 64 ns after. BDS 1.26.66.1
 evaluates the same expressions in under 2, 11 to 13 and 21 to 28 ns.
 
+Variables and temporaries can live in fixed slots. A SlottedMembers
+object resolves each member name to a slot once per implementing class,
+and MoLangSlots keeps numbers as floats in pages of 16 slots. A
+process-wide registry numbers the names, so compiled code keeps a slot
+without knowing which actor or particle owns the storage, and an owner
+allocates only the pages it uses. Temporaries use these slots instead
+of a hash map. The registries are bounded, and later names keep the map.
+
+A lowered list that runs 64 times gets a generated hidden class. The
+class joins the nest of MoLangControlFlow and calls the same small
+operations as the closures, so the JIT compiles each statement as one
+unit, without node dispatch or boxed operands. A background thread
+generates the classes. Forms without generated code call their closure,
+so every list keeps the closures' semantics. Loops, for_each and ?? get
+their own methods, because a handler clears the operand stack of the
+method that catches. A statement whose methods exceed 7900 bytes keeps
+its closure, because HotSpot does not compile larger methods. A
+top-level return leaves the generated method directly instead of
+throwing its signal. The viabedrock.molang.interpretOnly property keeps
+only the closures.
+
+Statements whose value nobody reads skip boxing it, evaluations reuse
+their frame, calls without arguments share one argument list, and a
+StableMembers object such as a query table keeps the callee it bound.
+A channel's current value is boxed only when an expression reads this,
+and Evaluation.number answers a numeric result without boxing it.
+
+MoLangBytecodeTest compares the generated classes with the closures over
+49 forms and 4000 seeded random programs, with map and slot variables.
+Breaking the generated addition, the loop bound or the ?? handler fails
+it.
+
+Performance: on a mini PC with a Ryzen 7 5825U, through the add-on's
+particle runtime with a per-frame age write, the three vanilla particle
+expressions took 59, 74 and 88 ns per evaluation before and 27, 33 and
+39 ns after. A four-statement actor script with two queries and a
+temporary fell from 353 to 149 ns, and three chained variable stores
+from 189 to 72 ns. Reading one variable stays near 20 ns, which is
+mostly the fixed cost of an evaluation.
+
 diff --git a/build.gradle b/build.gradle
 index b433749a1f91b0684cdf3e74022caa33f6be569a..e6e7361d029f94e4371224102817b638c285cdae 100644
 --- a/build.gradle
@@ -289,12 +329,974 @@ index 0000000000000000000000000000000000000000..cafca05f88d60fdd5b562cbd9da6db32
 +    }
 +
 +}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangBytecode.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangBytecode.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..18cbf4c777cbd50113098182771266e306ae5f7a
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangBytecode.java
+@@ -0,0 +1,956 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.util;
++
++import org.redlance.mocha.parser.ast.AccessExpression;
++import org.redlance.mocha.parser.ast.ArrayAccessExpression;
++import org.redlance.mocha.parser.ast.BinaryExpression;
++import org.redlance.mocha.parser.ast.CallExpression;
++import org.redlance.mocha.parser.ast.ExecutionScopeExpression;
++import org.redlance.mocha.parser.ast.Expression;
++import org.redlance.mocha.parser.ast.FloatExpression;
++import org.redlance.mocha.parser.ast.IdentifierExpression;
++import org.redlance.mocha.parser.ast.StringExpression;
++import org.redlance.mocha.parser.ast.TernaryConditionalExpression;
++import org.redlance.mocha.parser.ast.UnaryExpression;
++import org.redlance.mocha.runtime.value.NumberValue;
++import org.redlance.mocha.runtime.value.StringValue;
++
++import java.lang.classfile.ClassBuilder;
++import java.lang.classfile.ClassFile;
++import java.lang.classfile.ClassHierarchyResolver;
++import java.lang.classfile.ClassModel;
++import java.lang.classfile.CodeBuilder;
++import java.lang.classfile.Label;
++import java.lang.classfile.MethodModel;
++import java.lang.classfile.TypeKind;
++import java.lang.classfile.attribute.CodeAttribute;
++import java.lang.constant.ClassDesc;
++import java.lang.constant.ConstantDescs;
++import java.lang.constant.MethodTypeDesc;
++import java.lang.invoke.MethodHandles;
++import java.lang.invoke.MethodType;
++import java.util.ArrayDeque;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Queue;
++import java.util.Set;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.atomic.AtomicBoolean;
++
++/**
++ * Generates a hidden class for a lowered expression list that runs often. The class joins the nest of
++ * {@link MoLangControlFlow} and calls the same small operations as its closures, so the JIT compiles a whole
++ * expression into one unit: arithmetic stays in floats, slotted variables are read and written without boxing,
++ * and no node dispatches to another. Forms without a generated equivalent call their closure, so the generated
++ * class covers the whole language with the closures' semantics.
++ *
++ * <p>A construct that catches flow signals (loops, {@code for_each} and {@code ??}) gets its own method, because
++ * a handler clears the operand stack of the method that catches. Each top-level statement also gets its own method,
++ * which keeps every method below HotSpot's limit for compiling a method at all.</p>
++ */
++final class MoLangBytecode {
++
++    /** Evaluations of a list before its class is generated. Rare expressions keep their closures. */
++    static final int THRESHOLD = Integer.getInteger("viabedrock.molang.compileThreshold", 64);
++    private static final boolean ENABLED = !Boolean.getBoolean("viabedrock.molang.interpretOnly");
++    // HotSpot does not compile methods over 8000 bytes of bytecode, which would leave them slower than closures.
++    private static final int MAX_CODE_LENGTH = 7900;
++    private static final ExecutorService COMPILER = Executors.newSingleThreadExecutor(task -> {
++        final Thread thread = new Thread(task, "ViaBedrock Molang compiler");
++        thread.setDaemon(true);
++        thread.setPriority(Thread.MIN_PRIORITY);
++        return thread;
++    });
++    private static final AtomicBoolean REPORTED = new AtomicBoolean();
++
++    private static final ClassDesc FLOW = ClassDesc.of(MoLangControlFlow.class.getName());
++    private static final ClassDesc NODE = FLOW.nested("Node");
++    private static final ClassDesc FRAME = FLOW.nested("Frame");
++    private static final ClassDesc MEMBER = FLOW.nested("MemberSlot");
++    private static final ClassDesc CALL_SITE = FLOW.nested("CallSite");
++    private static final ClassDesc SIGNAL = FLOW.nested("FlowSignal");
++    private static final ClassDesc MATH = ClassDesc.of(MoLangMath.class.getName());
++    private static final ClassDesc BODY = MATH.nested("Body");
++    private static final ClassDesc VALUE = ClassDesc.of("org.redlance.mocha.runtime.value.Value");
++    private static final ClassDesc NUMBER_VALUE = ClassDesc.of(NumberValue.class.getName());
++    private static final ClassDesc EXPRESSION = ClassDesc.of(Expression.class.getName());
++    private static final ClassDesc GENERATED = ClassDesc.of(MoLangControlFlow.class.getPackageName() + ".MoLangCompiledExpression");
++    private static final ClassFile CLASS_FILE = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(
++        ClassHierarchyResolver.defaultResolver().orElse(ClassHierarchyResolver.ofClassLoading(MoLangControlFlow.LOOKUP))));
++    private static final int FRAME_LOCAL = 1;
++
++    private final List<Expression> statements;
++    // Top-level statements that keep their closure, because their generated methods were too large.
++    private final Set<Integer> interpreted;
++    private final List<Object> constants = new ArrayList<>();
++    private final List<ClassDesc> constantTypes = new ArrayList<>();
++    private final Map<Float, Integer> numbers = new HashMap<>();
++    private final Queue<Outlined> outlined = new ArrayDeque<>();
++    private final Map<String, Integer> owners = new HashMap<>();
++    private int statement;
++    private int methods;
++
++    private MoLangBytecode(final List<Expression> statements, final Set<Integer> interpreted) {
++        this.statements = statements;
++        this.interpreted = interpreted;
++    }
++
++    static void submit(final MoLangControlFlow.Lowered lowered) {
++        if (ENABLED) {
++            COMPILER.execute(() -> compile(lowered));
++        }
++    }
++
++    /** Generates and installs the class for a list, or keeps its closures and answers false. */
++    static boolean compile(final MoLangControlFlow.Lowered lowered) {
++        try {
++            final MoLangControlFlow.Node node = generate(lowered.expressions());
++            if (node == null) {
++                return false;
++            }
++            lowered.install(node);
++            return true;
++        } catch (final VirtualMachineError error) {
++            throw error;
++        } catch (final Throwable failure) {
++            if (REPORTED.compareAndSet(false, true)) {
++                System.getLogger(MoLangBytecode.class.getName()).log(System.Logger.Level.WARNING,
++                    "Could not generate a Molang class; affected expressions keep their closures", failure);
++            }
++            return false;
++        }
++    }
++
++    private static MoLangControlFlow.Node generate(final List<Expression> statements) throws Throwable {
++        if (statements.isEmpty()) {
++            return null;
++        }
++        final Set<Integer> interpreted = new HashSet<>();
++        while (true) {
++            final MoLangBytecode generator = new MoLangBytecode(statements, interpreted);
++            final byte[] bytes = generator.build();
++            final Set<Integer> oversized = generator.oversized(bytes);
++            if (oversized.isEmpty()) {
++                return generator.define(bytes);
++            }
++            interpreted.addAll(oversized);
++            if (interpreted.size() >= statements.size()) {
++                return null;
++            }
++        }
++    }
++
++    private byte[] build() {
++        return CLASS_FILE.build(GENERATED, type -> {
++            type.withFlags(ClassFile.ACC_FINAL | ClassFile.ACC_SUPER | ClassFile.ACC_SYNTHETIC);
++            type.withSuperclass(ConstantDescs.CD_Object);
++            type.withInterfaceSymbols(NODE);
++            // A top-level return ends the list, so it returns from the entry instead of throwing a signal.
++            int last = this.statements.size() - 1;
++            for (int index = 0; index < last; index++) {
++                if (returned(this.statements.get(index)) != null) {
++                    last = index;
++                    break;
++                }
++            }
++            final String[] effects = new String[last];
++            for (int index = 0; index < last; index++) {
++                effects[index] = this.statementMethod(type, index, Context.EFFECT);
++            }
++            final String value = this.statementMethod(type, last, Context.VALUE);
++            final String number = this.statementMethod(type, last, Context.NUMBER);
++            this.entry(type, "eval", Context.VALUE, effects, value);
++            this.entry(type, "number", Context.NUMBER, effects, number);
++            while (!this.outlined.isEmpty()) {
++                final Outlined method = this.outlined.poll();
++                this.statement = method.statement;
++                this.owners.put(method.name, method.statement);
++                type.withMethodBody(method.name, method.context.descriptor(), ClassFile.ACC_PRIVATE, code -> {
++                    method.body.emit(code);
++                    method.context.returnFrom(code);
++                });
++            }
++            for (int index = 0; index < this.constants.size(); index++) {
++                type.withField("k" + index, this.constantTypes.get(index), ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
++            }
++            type.withMethodBody(ConstantDescs.INIT_NAME, MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object.arrayType()),
++                ClassFile.ACC_PUBLIC, code -> {
++                    code.aload(0);
++                    code.invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void);
++                    for (int index = 0; index < this.constants.size(); index++) {
++                        code.aload(0);
++                        code.aload(1);
++                        code.loadConstant(index);
++                        code.aaload();
++                        code.checkcast(this.constantTypes.get(index));
++                        code.putfield(GENERATED, "k" + index, this.constantTypes.get(index));
++                    }
++                    code.return_();
++                });
++        });
++    }
++
++    private String statementMethod(final ClassBuilder type, final int index, final Context context) {
++        final String name = "s" + index + context.name().charAt(0);
++        this.statement = index;
++        this.owners.put(name, index);
++        final Expression expression = this.statements.get(index);
++        final Expression returned = context != Context.EFFECT ? returned(expression) : null;
++        type.withMethodBody(name, context.descriptor(), ClassFile.ACC_PRIVATE, code -> {
++            if (this.interpreted.contains(index)) {
++                this.fallback(code, expression, context);
++            } else {
++                this.emit(code, returned != null ? returned : expression, context);
++            }
++            context.returnFrom(code);
++        });
++        return name;
++    }
++
++    /** The value of a top-level return statement, or null. The evaluation answers it like the returned signal. */
++    private static Expression returned(final Expression statement) {
++        return statement instanceof CallExpression call && call.function() instanceof IdentifierExpression identifier
++            && identifier.name().equals(MoLangControlFlow.RETURN) && call.arguments().size() == 1 ? call.arguments().getFirst() : null;
++    }
++
++    private void entry(final ClassBuilder type, final String name, final Context context, final String[] effects, final String last) {
++        type.withMethodBody(name, MethodTypeDesc.of(context.type, FRAME), ClassFile.ACC_PUBLIC, code -> {
++            for (final String effect : effects) {
++                this.invokeOwn(code, effect, Context.EFFECT);
++            }
++            this.invokeOwn(code, last, context);
++            context.returnFrom(code);
++        });
++    }
++
++    private void invokeOwn(final CodeBuilder code, final String method, final Context context) {
++        code.aload(0);
++        code.aload(FRAME_LOCAL);
++        code.invokevirtual(GENERATED, method, context.descriptor());
++    }
++
++    /** The top-level statements whose methods, including their outlined parts, are too large to JIT. */
++    private Set<Integer> oversized(final byte[] bytes) {
++        final Set<Integer> oversized = new HashSet<>();
++        final ClassModel model = ClassFile.of().parse(bytes);
++        for (final MethodModel method : model.methods()) {
++            final Integer owner = this.owners.get(method.methodName().stringValue());
++            if (owner != null && method.code().orElse(null) instanceof CodeAttribute code && code.codeLength() > MAX_CODE_LENGTH) {
++                oversized.add(owner);
++            }
++        }
++        return oversized;
++    }
++
++    private MoLangControlFlow.Node define(final byte[] bytes) throws Throwable {
++        final MethodHandles.Lookup lookup = MoLangControlFlow.LOOKUP.defineHiddenClass(bytes, true, MethodHandles.Lookup.ClassOption.NESTMATE);
++        final Object[] values = this.constants.toArray();
++        return (MoLangControlFlow.Node) lookup.findConstructor(lookup.lookupClass(), MethodType.methodType(void.class, Object[].class))
++            .invoke(values);
++    }
++
++    private void constant(final CodeBuilder code, final Object value, final ClassDesc type) {
++        final int index = this.constants.size();
++        this.constants.add(value);
++        this.constantTypes.add(type);
++        code.aload(0);
++        code.getfield(GENERATED, "k" + index, type);
++    }
++
++    private void numberValue(final CodeBuilder code, final float number) {
++        final Integer known = this.numbers.get(number);
++        if (known != null) {
++            code.aload(0);
++            code.getfield(GENERATED, "k" + known, VALUE);
++            return;
++        }
++        this.numbers.put(number, this.constants.size());
++        this.constant(code, NumberValue.of(number), VALUE);
++    }
++
++    private static void helper(final CodeBuilder code, final String name, final ClassDesc result, final ClassDesc... parameters) {
++        code.invokestatic(FLOW, name, MethodTypeDesc.of(result, parameters));
++    }
++
++    /** Emits an expression and leaves the value the context asks for. */
++    private void emit(final CodeBuilder code, final Expression expression, final Context context) {
++        final Context produced = this.produce(code, expression, context);
++        convert(code, produced, context);
++    }
++
++    private static void convert(final CodeBuilder code, final Context produced, final Context wanted) {
++        if (produced == wanted) {
++            return;
++        }
++        if (wanted == Context.EFFECT) {
++            if (produced != Context.EFFECT) {
++                code.pop();
++            }
++            return;
++        }
++        switch (produced) {
++            case VALUE -> {
++                if (wanted == Context.NUMBER) {
++                    code.invokeinterface(VALUE, "getAsNumber", MethodTypeDesc.of(ConstantDescs.CD_float));
++                } else {
++                    code.invokeinterface(VALUE, "getAsBoolean", MethodTypeDesc.of(ConstantDescs.CD_boolean));
++                }
++            }
++            case NUMBER -> {
++                if (wanted == Context.VALUE) {
++                    code.invokestatic(NUMBER_VALUE, "of", MethodTypeDesc.of(NUMBER_VALUE, ConstantDescs.CD_float));
++                } else {
++                    code.fconst_0();
++                    code.fcmpl();
++                    bool(code, Branch.IF_EQ);
++                }
++            }
++            case TEST -> {
++                code.i2f();
++                if (wanted == Context.VALUE) {
++                    code.invokestatic(NUMBER_VALUE, "of", MethodTypeDesc.of(NUMBER_VALUE, ConstantDescs.CD_float));
++                }
++            }
++            default -> throw new IllegalStateException("A statement has no value to convert");
++        }
++    }
++
++    /** Pushes 1 unless the branch applies to the value on the stack, then 0. */
++    private static void bool(final CodeBuilder code, final Branch whenFalse) {
++        final Label no = code.newLabel();
++        final Label end = code.newLabel();
++        whenFalse.jump(code, no);
++        code.iconst_1();
++        code.goto_(end);
++        code.labelBinding(no);
++        code.iconst_0();
++        code.labelBinding(end);
++    }
++
++    /** Emits an expression and answers the form of the value it left, which may differ from the context. */
++    private Context produce(final CodeBuilder code, final Expression expression, final Context context) {
++        switch (expression) {
++            case FloatExpression number -> {
++                if (context == Context.VALUE) {
++                    this.numberValue(code, number.value());
++                    return Context.VALUE;
++                }
++                code.loadConstant(number.value());
++                return Context.NUMBER;
++            }
++            case StringExpression string -> {
++                this.constant(code, StringValue.of(string.value()), VALUE);
++                return Context.VALUE;
++            }
++            case IdentifierExpression identifier -> {
++                final String name = identifier.name();
++                final int kind = MoLangEngine.Layer.kind(name);
++                code.aload(FRAME_LOCAL);
++                code.loadConstant(kind);
++                code.loadConstant(kind == MoLangEngine.Layer.BASE ? MoLangEngine.Layer.rootSlot(name) : -1);
++                code.loadConstant(name);
++                helper(code, "root", VALUE, FRAME, ConstantDescs.CD_int, ConstantDescs.CD_int, ConstantDescs.CD_String);
++                return Context.VALUE;
++            }
++            case AccessExpression access -> {
++                this.emit(code, access.object(), Context.VALUE);
++                this.constant(code, member(access.property()), MEMBER);
++                if (context == Context.NUMBER) {
++                    helper(code, "accessNumber", ConstantDescs.CD_float, VALUE, MEMBER);
++                    return Context.NUMBER;
++                }
++                helper(code, "access", VALUE, VALUE, MEMBER);
++                return Context.VALUE;
++            }
++            case ArrayAccessExpression array -> {
++                this.emit(code, array.array(), Context.VALUE);
++                this.emit(code, array.index(), Context.NUMBER);
++                helper(code, "index", VALUE, VALUE, ConstantDescs.CD_float);
++                return Context.VALUE;
++            }
++            case UnaryExpression unary when unary.op() == UnaryExpression.Op.LOGICAL_NEGATION -> {
++                this.emit(code, unary.expression(), Context.TEST);
++                code.iconst_1();
++                code.ixor();
++                return Context.TEST;
++            }
++            case UnaryExpression unary when unary.op() == UnaryExpression.Op.ARITHMETICAL_NEGATION -> {
++                this.emit(code, unary.expression(), Context.NUMBER);
++                code.fneg();
++                return Context.NUMBER;
++            }
++            case TernaryConditionalExpression ternary when !(ternary.trueExpression() instanceof ExecutionScopeExpression)
++                && !(ternary.falseExpression() instanceof ExecutionScopeExpression) -> {
++                final Context branch = context == Context.VALUE && numeric(ternary.trueExpression()) && numeric(ternary.falseExpression())
++                    ? Context.NUMBER : context;
++                final Label otherwise = code.newLabel();
++                final Label end = code.newLabel();
++                this.emit(code, ternary.condition(), Context.TEST);
++                code.ifeq(otherwise);
++                this.emit(code, ternary.trueExpression(), branch);
++                code.goto_(end);
++                code.labelBinding(otherwise);
++                this.emit(code, ternary.falseExpression(), branch);
++                code.labelBinding(end);
++                return branch;
++            }
++            case BinaryExpression binary -> {
++                final Context produced = this.binary(code, binary);
++                return produced != null ? produced : this.fallback(code, expression, context);
++            }
++            case CallExpression call -> {
++                final Context produced = this.call(code, call, context);
++                return produced != null ? produced : this.fallback(code, expression, context);
++            }
++            default -> {
++                return this.fallback(code, expression, context);
++            }
++        }
++    }
++
++    private Context binary(final CodeBuilder code, final BinaryExpression binary) {
++        switch (binary.op()) {
++            case AND, OR -> {
++                final boolean and = binary.op() == BinaryExpression.Op.AND;
++                final Label decided = code.newLabel();
++                final Label end = code.newLabel();
++                this.emit(code, binary.left(), Context.TEST);
++                if (and) {
++                    code.ifeq(decided);
++                } else {
++                    code.ifne(decided);
++                }
++                this.emit(code, binary.right(), Context.TEST);
++                if (and) {
++                    code.ifeq(decided);
++                } else {
++                    code.ifne(decided);
++                }
++                code.loadConstant(and ? 1 : 0);
++                code.goto_(end);
++                code.labelBinding(decided);
++                code.loadConstant(and ? 0 : 1);
++                code.labelBinding(end);
++                return Context.TEST;
++            }
++            case LT, LTE, GT, GTE -> {
++                this.emit(code, binary.left(), Context.NUMBER);
++                this.emit(code, binary.right(), Context.NUMBER);
++                // The same comparisons and NaN handling as javac's float relational operators.
++                switch (binary.op()) {
++                    case LT -> {
++                        code.fcmpg();
++                        bool(code, Branch.IF_GE);
++                    }
++                    case LTE -> {
++                        code.fcmpg();
++                        bool(code, Branch.IF_GT);
++                    }
++                    case GT -> {
++                        code.fcmpl();
++                        bool(code, Branch.IF_LE);
++                    }
++                    default -> {
++                        code.fcmpl();
++                        bool(code, Branch.IF_LT);
++                    }
++                }
++                return Context.TEST;
++            }
++            case ADD, SUB, MUL -> {
++                this.emit(code, binary.left(), Context.NUMBER);
++                this.emit(code, binary.right(), Context.NUMBER);
++                switch (binary.op()) {
++                    case ADD -> code.fadd();
++                    case SUB -> code.fsub();
++                    default -> code.fmul();
++                }
++                return Context.NUMBER;
++            }
++            case DIV -> {
++                final int dividend = code.allocateLocal(TypeKind.FLOAT);
++                final int divisor = code.allocateLocal(TypeKind.FLOAT);
++                this.emit(code, binary.left(), Context.NUMBER);
++                code.fstore(dividend);
++                this.emit(code, binary.right(), Context.NUMBER);
++                code.fstore(divisor);
++                final Label divide = code.newLabel();
++                final Label end = code.newLabel();
++                code.fload(divisor);
++                code.fconst_0();
++                code.fcmpl();
++                code.ifne(divide);
++                code.fconst_0();
++                code.goto_(end);
++                code.labelBinding(divide);
++                code.fload(dividend);
++                code.fload(divisor);
++                code.fdiv();
++                code.labelBinding(end);
++                return Context.NUMBER;
++            }
++            case CONDITIONAL -> {
++                final Label skip = code.newLabel();
++                final Label end = code.newLabel();
++                this.emit(code, binary.left(), Context.TEST);
++                code.ifeq(skip);
++                code.aload(FRAME_LOCAL);
++                this.emit(code, binary.right(), Context.VALUE);
++                helper(code, "conditional", VALUE, FRAME, VALUE);
++                code.goto_(end);
++                code.labelBinding(skip);
++                code.invokestatic(NUMBER_VALUE, "zero", MethodTypeDesc.of(NUMBER_VALUE));
++                code.labelBinding(end);
++                return Context.VALUE;
++            }
++            default -> {
++                return null;
++            }
++        }
++    }
++
++    /** Emits a call, or answers null for a call that keeps its closure. */
++    private Context call(final CodeBuilder code, final CallExpression call, final Context context) {
++        final List<Expression> arguments = call.arguments();
++        if (call.function() instanceof IdentifierExpression identifier) {
++            return this.control(code, identifier.name(), arguments, context);
++        }
++        if (call.function() instanceof AccessExpression access) {
++            final MoLangMath.Numeric function = mathFunction(access);
++            if (function != null) {
++                return this.math(code, call, access, function);
++            }
++            code.aload(FRAME_LOCAL);
++            this.constant(code, MoLangControlFlow.callSite(access.property()), CALL_SITE);
++            this.emit(code, access.object(), Context.VALUE);
++            code.invokevirtual(CALL_SITE, "callee", MethodTypeDesc.of(VALUE, VALUE));
++        } else {
++            code.aload(FRAME_LOCAL);
++            this.emit(code, call.function(), Context.VALUE);
++        }
++        this.arguments(code, arguments);
++        helper(code, "invoke", VALUE, FRAME, VALUE, NODE.arrayType(), EXPRESSION.arrayType());
++        return Context.VALUE;
++    }
++
++    private void arguments(final CodeBuilder code, final List<Expression> arguments) {
++        final MoLangControlFlow.Node[] nodes = new MoLangControlFlow.Node[arguments.size()];
++        for (int index = 0; index < nodes.length; index++) {
++            nodes[index] = MoLangControlFlow.compile(arguments.get(index));
++        }
++        this.constant(code, nodes, NODE.arrayType());
++        this.constant(code, arguments.toArray(Expression[]::new), EXPRESSION.arrayType());
++    }
++
++    /**
++     * A library math call over floats. It evaluates only the arguments the function reads, like the closure, and
++     * runs the closure when the scope's math object is not the library's.
++     */
++    private Context math(final CodeBuilder code, final CallExpression call, final AccessExpression access, final MoLangMath.Numeric function) {
++        final Label generic = code.newLabel();
++        final Label end = code.newLabel();
++        this.emit(code, access.object(), Context.VALUE);
++        code.invokestatic(MATH, "extended", MethodTypeDesc.of(ConstantDescs.CD_boolean, VALUE));
++        code.ifeq(generic);
++        this.constant(code, function.body(), BODY);
++        for (int index = 0; index < 3; index++) {
++            if (index < function.arity() && index < call.arguments().size()) {
++                this.emit(code, call.arguments().get(index), Context.NUMBER);
++            } else {
++                code.fconst_0();
++            }
++        }
++        code.invokeinterface(BODY, "apply", MethodTypeDesc.of(ConstantDescs.CD_float, ConstantDescs.CD_float, ConstantDescs.CD_float, ConstantDescs.CD_float));
++        code.goto_(end);
++        code.labelBinding(generic);
++        this.fallback(code, call, Context.NUMBER);
++        code.labelBinding(end);
++        return Context.NUMBER;
++    }
++
++    /** The lowered control-flow calls, with the shapes {@link MoLangControlFlow} binds to its own closures. */
++    private Context control(final CodeBuilder code, final String name, final List<Expression> arguments, final Context context) {
++        final int count = arguments.size();
++        switch (name) {
++            case MoLangControlFlow.LOAD -> {
++                if (count != 1) {
++                    return null;
++                }
++                code.aload(FRAME_LOCAL);
++                if (numeric(arguments.getFirst())) {
++                    this.emit(code, arguments.getFirst(), Context.NUMBER);
++                    helper(code, "loadNumber", ConstantDescs.CD_float, FRAME, ConstantDescs.CD_float);
++                    return Context.NUMBER;
++                }
++                this.emit(code, arguments.getFirst(), Context.VALUE);
++                helper(code, "loadValue", VALUE, FRAME, VALUE);
++                return Context.VALUE;
++            }
++            case MoLangControlFlow.READ -> {
++                if (count != 2 || !(arguments.get(1) instanceof StringExpression property)) {
++                    return null;
++                }
++                code.aload(FRAME_LOCAL);
++                this.emit(code, arguments.get(0), Context.VALUE);
++                this.constant(code, member(property.value()), MEMBER);
++                return switch (context) {
++                    case NUMBER -> {
++                        helper(code, "readNumber", ConstantDescs.CD_float, FRAME, VALUE, MEMBER);
++                        yield Context.NUMBER;
++                    }
++                    case TEST -> {
++                        helper(code, "readTest", ConstantDescs.CD_boolean, FRAME, VALUE, MEMBER);
++                        yield Context.TEST;
++                    }
++                    default -> {
++                        helper(code, "read", VALUE, FRAME, VALUE, MEMBER);
++                        yield Context.VALUE;
++                    }
++                };
++            }
++            case MoLangControlFlow.STORE -> {
++                if (count != 2 || !(arguments.get(0) instanceof AccessExpression target)) {
++                    return null;
++                }
++                final Expression value = arguments.get(1);
++                if (numeric(value)) {
++                    final int stored = code.allocateLocal(TypeKind.FLOAT);
++                    this.emit(code, value, Context.NUMBER);
++                    code.fstore(stored);
++                    this.emit(code, target.object(), Context.VALUE);
++                    this.constant(code, member(target.property()), MEMBER);
++                    code.fload(stored);
++                    helper(code, "storeNumber", ConstantDescs.CD_void, VALUE, MEMBER, ConstantDescs.CD_float);
++                } else {
++                    final int stored = code.allocateLocal(TypeKind.REFERENCE);
++                    this.emit(code, value, Context.VALUE);
++                    code.astore(stored);
++                    this.emit(code, target.object(), Context.VALUE);
++                    this.constant(code, member(target.property()), MEMBER);
++                    code.aload(stored);
++                    helper(code, "store", ConstantDescs.CD_void, VALUE, MEMBER, VALUE);
++                }
++                code.aload(FRAME_LOCAL);
++                if (context == Context.EFFECT) {
++                    helper(code, "resultTouch", ConstantDescs.CD_void, FRAME);
++                    return Context.EFFECT;
++                }
++                helper(code, "resultValue", VALUE, FRAME);
++                return Context.VALUE;
++            }
++            case MoLangControlFlow.EXECUTE_SCOPE -> {
++                if (count != 1 || !(arguments.getFirst() instanceof ExecutionScopeExpression block)) {
++                    return null;
++                }
++                final Label end = code.newLabel();
++                this.block(code, block, end);
++                code.labelBinding(end);
++                return zero(code, context);
++            }
++            case MoLangControlFlow.RETURN -> {
++                if (count != 1) {
++                    return null;
++                }
++                this.emit(code, arguments.getFirst(), Context.VALUE);
++                helper(code, "returned", SIGNAL, VALUE);
++                code.athrow();
++                return unreachable(code, context);
++            }
++            case MoLangControlFlow.BREAK, MoLangControlFlow.CONTINUE -> {
++                if (count != 0) {
++                    return null;
++                }
++                code.getstatic(SIGNAL, name.equals(MoLangControlFlow.BREAK) ? "BREAK" : "CONTINUE", SIGNAL);
++                code.athrow();
++                return unreachable(code, context);
++            }
++            case MoLangControlFlow.EQUAL -> {
++                if (count != 2) {
++                    return null;
++                }
++                if (numeric(arguments.get(0)) && numeric(arguments.get(1))) {
++                    this.emit(code, arguments.get(0), Context.NUMBER);
++                    this.emit(code, arguments.get(1), Context.NUMBER);
++                    code.fcmpl();
++                    bool(code, Branch.IF_NE);
++                } else {
++                    this.emit(code, arguments.get(0), Context.VALUE);
++                    this.emit(code, arguments.get(1), Context.VALUE);
++                    helper(code, "equal", ConstantDescs.CD_boolean, VALUE, VALUE);
++                }
++                return Context.TEST;
++            }
++            case MoLangControlFlow.COALESCE -> {
++                if (count != 2) {
++                    return null;
++                }
++                return this.outline(code, context, body -> {
++                    final Label start = body.newLabel();
++                    final Label end = body.newLabel();
++                    final Label handler = body.newLabel();
++                    body.labelBinding(start);
++                    this.emit(body, arguments.get(0), context);
++                    body.labelBinding(end);
++                    context.returnFrom(body);
++                    body.labelBinding(handler);
++                    final int signal = body.allocateLocal(TypeKind.REFERENCE);
++                    body.astore(signal);
++                    body.aload(FRAME_LOCAL);
++                    body.aload(signal);
++                    helper(body, "coalesced", ConstantDescs.CD_void, FRAME, SIGNAL);
++                    this.emit(body, arguments.get(1), context);
++                    body.exceptionCatch(start, end, handler, SIGNAL);
++                });
++            }
++            case MoLangControlFlow.LOOP -> {
++                if (count != 2 || !(arguments.get(1) instanceof ExecutionScopeExpression block)) {
++                    return null;
++                }
++                return this.outline(code, context, body -> {
++                    final int remaining = body.allocateLocal(TypeKind.FLOAT);
++                    this.emit(body, arguments.get(0), Context.NUMBER);
++                    body.fstore(remaining);
++                    final Label top = body.newLabel();
++                    final Label next = body.newLabel();
++                    final Label exit = body.newLabel();
++                    body.labelBinding(top);
++                    body.fload(remaining);
++                    body.fconst_0();
++                    body.fcmpl();
++                    body.ifle(exit);
++                    this.iteration(body, block, next, exit);
++                    body.labelBinding(next);
++                    body.fload(remaining);
++                    body.fconst_1();
++                    body.fsub();
++                    body.fstore(remaining);
++                    body.goto_(top);
++                    body.labelBinding(exit);
++                    body.aload(FRAME_LOCAL);
++                    if (context == Context.EFFECT) {
++                        helper(body, "resultTouch", ConstantDescs.CD_void, FRAME);
++                    } else {
++                        helper(body, "resultValue", VALUE, FRAME);
++                        convert(body, Context.VALUE, context);
++                    }
++                });
++            }
++            case MoLangControlFlow.FOR_EACH -> {
++                if (count != 3 || !(arguments.get(0) instanceof AccessExpression target)
++                    || !(arguments.get(2) instanceof ExecutionScopeExpression block)) {
++                    return null;
++                }
++                return this.outline(code, context, body -> {
++                    final int values = body.allocateLocal(TypeKind.REFERENCE);
++                    final int index = body.allocateLocal(TypeKind.INT);
++                    this.emit(body, arguments.get(1), Context.VALUE);
++                    helper(body, "elements", VALUE.arrayType(), VALUE);
++                    body.astore(values);
++                    final Label top = body.newLabel();
++                    final Label next = body.newLabel();
++                    final Label exit = body.newLabel();
++                    body.aload(values);
++                    body.ifnull(exit);
++                    body.iconst_0();
++                    body.istore(index);
++                    body.labelBinding(top);
++                    body.iload(index);
++                    body.aload(values);
++                    body.arraylength();
++                    body.if_icmpge(exit);
++                    this.emit(body, target.object(), Context.VALUE);
++                    body.loadConstant(target.property());
++                    body.aload(values);
++                    body.iload(index);
++                    body.aaload();
++                    helper(body, "bindEach", ConstantDescs.CD_void, VALUE, ConstantDescs.CD_String, VALUE);
++                    this.iteration(body, block, next, exit);
++                    body.labelBinding(next);
++                    body.iinc(index, 1);
++                    body.goto_(top);
++                    body.labelBinding(exit);
++                    zero(body, context);
++                });
++            }
++            default -> {
++                return null;
++            }
++        }
++    }
++
++    /** One loop iteration: the shared budget, then the body, where break leaves and continue goes on. */
++    private void iteration(final CodeBuilder code, final ExecutionScopeExpression block, final Label next, final Label exit) {
++        code.aload(FRAME_LOCAL);
++        helper(code, "iterate", ConstantDescs.CD_void, FRAME);
++        final Label start = code.newLabel();
++        final Label end = code.newLabel();
++        final Label handler = code.newLabel();
++        code.labelBinding(start);
++        this.block(code, block, next);
++        code.labelBinding(end);
++        code.goto_(next);
++        code.labelBinding(handler);
++        helper(code, "continues", ConstantDescs.CD_boolean, SIGNAL);
++        code.ifeq(exit);
++        code.goto_(next);
++        code.exceptionCatch(start, end, handler, SIGNAL);
++    }
++
++    /** A block's statements. A flag set by an interpreted statement ends the block, as in the closure. */
++    private void block(final CodeBuilder code, final ExecutionScopeExpression block, final Label end) {
++        for (final Expression statement : block.expressions()) {
++            this.emit(code, statement, Context.EFFECT);
++            code.aload(FRAME_LOCAL);
++            helper(code, "flagged", ConstantDescs.CD_boolean, FRAME);
++            code.ifne(end);
++        }
++    }
++
++    /** Moves a construct with a handler into its own method and calls it. */
++    private Context outline(final CodeBuilder code, final Context context, final Body body) {
++        final String name = "o" + this.methods++;
++        this.outlined.add(new Outlined(name, this.statement, context, body));
++        this.invokeOwn(code, name, context);
++        return context;
++    }
++
++    private Context fallback(final CodeBuilder code, final Expression expression, final Context context) {
++        this.constant(code, MoLangControlFlow.compile(expression), NODE);
++        code.aload(FRAME_LOCAL);
++        return switch (context) {
++            case NUMBER -> {
++                code.invokeinterface(NODE, "number", MethodTypeDesc.of(ConstantDescs.CD_float, FRAME));
++                yield Context.NUMBER;
++            }
++            case TEST -> {
++                code.invokeinterface(NODE, "test", MethodTypeDesc.of(ConstantDescs.CD_boolean, FRAME));
++                yield Context.TEST;
++            }
++            case EFFECT -> {
++                code.invokeinterface(NODE, "run", MethodTypeDesc.of(ConstantDescs.CD_void, FRAME));
++                yield Context.EFFECT;
++            }
++            default -> {
++                code.invokeinterface(NODE, "eval", MethodTypeDesc.of(VALUE, FRAME));
++                yield Context.VALUE;
++            }
++        };
++    }
++
++    private static Context zero(final CodeBuilder code, final Context context) {
++        switch (context) {
++            case VALUE -> code.invokestatic(NUMBER_VALUE, "zero", MethodTypeDesc.of(NUMBER_VALUE));
++            case NUMBER -> code.fconst_0();
++            case TEST -> code.iconst_0();
++            default -> {
++            }
++        }
++        return context;
++    }
++
++    /** Leaves a placeholder after a throw. The class file builder replaces such unreachable code. */
++    private static Context unreachable(final CodeBuilder code, final Context context) {
++        switch (context) {
++            case VALUE -> code.aconst_null();
++            case NUMBER -> code.fconst_0();
++            case TEST -> code.iconst_0();
++            default -> {
++            }
++        }
++        return context;
++    }
++
++    private static Object member(final String name) {
++        return MoLangControlFlow.memberSlot(name);
++    }
++
++    private static MoLangMath.Numeric mathFunction(final AccessExpression access) {
++        return access.object() instanceof IdentifierExpression identifier && identifier.name().equalsIgnoreCase("math")
++            ? MoLangMath.function(access.property()) : null;
++    }
++
++    /** Whether the closure of an expression always answers a number, mirroring {@code Node.numeric()}. */
++    private static boolean numeric(final Expression expression) {
++        return switch (expression) {
++            case FloatExpression _ -> true;
++            case UnaryExpression unary -> unary.op() == UnaryExpression.Op.LOGICAL_NEGATION
++                || unary.op() == UnaryExpression.Op.ARITHMETICAL_NEGATION;
++            case BinaryExpression binary -> switch (binary.op()) {
++                case AND, OR, LT, LTE, GT, GTE, ADD, SUB, MUL, DIV, EQ, NEQ -> true;
++                default -> false;
++            };
++            case TernaryConditionalExpression ternary -> !(ternary.trueExpression() instanceof ExecutionScopeExpression)
++                && !(ternary.falseExpression() instanceof ExecutionScopeExpression)
++                && numeric(ternary.trueExpression()) && numeric(ternary.falseExpression());
++            case CallExpression call when call.function() instanceof IdentifierExpression identifier -> switch (identifier.name()) {
++                case MoLangControlFlow.LOAD -> call.arguments().size() == 1 && numeric(call.arguments().getFirst());
++                case MoLangControlFlow.EQUAL -> call.arguments().size() == 2;
++                default -> false;
++            };
++            case CallExpression call -> call.function() instanceof AccessExpression access
++                && access.object() instanceof IdentifierExpression identifier && identifier.name().equalsIgnoreCase("math")
++                && MoLangMath.numeric(access.property().toLowerCase(Locale.ROOT));
++            default -> false;
++        };
++    }
++
++    /** The form of a value an emitted expression must leave. */
++    private enum Context {
++        VALUE(MoLangBytecode.VALUE),
++        NUMBER(ConstantDescs.CD_float),
++        TEST(ConstantDescs.CD_boolean),
++        EFFECT(ConstantDescs.CD_void);
++
++        private final ClassDesc type;
++
++        Context(final ClassDesc type) {
++            this.type = type;
++        }
++
++        private MethodTypeDesc descriptor() {
++            return MethodTypeDesc.of(this.type, FRAME);
++        }
++
++        private void returnFrom(final CodeBuilder code) {
++            switch (this) {
++                case VALUE -> code.areturn();
++                case NUMBER -> code.freturn();
++                case TEST -> code.ireturn();
++                default -> code.return_();
++            }
++        }
++    }
++
++    private enum Branch {
++        IF_EQ, IF_NE, IF_LT, IF_GE, IF_GT, IF_LE;
++
++        private void jump(final CodeBuilder code, final Label target) {
++            switch (this) {
++                case IF_EQ -> code.ifeq(target);
++                case IF_NE -> code.ifne(target);
++                case IF_LT -> code.iflt(target);
++                case IF_GE -> code.ifge(target);
++                case IF_GT -> code.ifgt(target);
++                default -> code.ifle(target);
++            }
++        }
++    }
++
++    @FunctionalInterface
++    private interface Body {
++        void emit(CodeBuilder code);
++    }
++
++    private record Outlined(String name, int statement, Context context, Body body) {
++    }
++
++}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6f2d0e981
+index 0000000000000000000000000000000000000000..75adeb686c36cae4b24a2dbad87287819ea45230
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java
-@@ -0,0 +1,1174 @@
+@@ -0,0 +1,1552 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -328,6 +1330,7 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +import org.redlance.mocha.runtime.value.Value;
 +
 +import java.io.IOException;
++import java.lang.invoke.MethodHandles;
 +import java.util.AbstractList;
 +import java.util.ArrayList;
 +import java.util.HashMap;
@@ -341,17 +1344,17 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +/** Compiles native Molang result slots and control flow into bounded host evaluation. */
 +final class MoLangControlFlow {
 +
-+    private static final String READ = "\0viabedrock_read";
-+    private static final String COALESCE = "\0viabedrock_coalesce";
++    static final String READ = "\0viabedrock_read";
++    static final String COALESCE = "\0viabedrock_coalesce";
 +    static final String EQUAL = "\0viabedrock_equal";
 +    static final String LOOP = "\0viabedrock_loop";
 +    static final String FOR_EACH = "\0viabedrock_for_each";
 +    static final String CONTINUE = "\0viabedrock_continue";
-+    private static final String RETURN = "\0viabedrock_return";
-+    private static final String BREAK = "\0viabedrock_break";
-+    private static final String LOAD = "\0viabedrock_load";
-+    private static final String STORE = "\0viabedrock_store";
-+    private static final String EXECUTE_SCOPE = "\0viabedrock_scope";
++    static final String RETURN = "\0viabedrock_return";
++    static final String BREAK = "\0viabedrock_break";
++    static final String LOAD = "\0viabedrock_load";
++    static final String STORE = "\0viabedrock_store";
++    static final String EXECUTE_SCOPE = "\0viabedrock_scope";
 +    private static final Set<String> RANDOM_MATH = Set.of("random", "random_integer", "die_roll", "die_roll_integer");
 +    private static final ObjectValue CONSTANT_MATH = MoLangMath.extend((ObjectValue) MolangInterpreter.standard().scope().get("math"));
 +    private static final int LOOP_LIMIT = 16384;
@@ -366,7 +1369,13 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +            return NumberValue.zero();
 +        }
 +    };
++    // The generated classes join this class's nest, so they reach the frame and result slot directly.
++    static final MethodHandles.Lookup LOOKUP = MethodHandles.lookup();
++    private static final Arguments NO_ARGUMENTS = new Arguments(null, new Node[0], new Expression[0]);
 +    private int remaining = LOOP_LIMIT;
++    // Each evaluation reused one frame, unless a host function evaluates again inside it.
++    private Frame frame;
++    private int depth;
 +
 +    MoLangControlFlow() {
 +    }
@@ -577,7 +1586,7 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +                throw FlowSignal.UNDEFINED;
 +            }
 +            final Value value = property.value();
-+            result.reference(binding, name);
++            result.reference(binding, name, -1);
 +            return value;
 +        });
 +        bind.accept(STORE, (Function<Object>) (context, arguments) -> {
@@ -652,11 +1661,18 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +        Value value = NumberValue.zero();
 +        try {
 +            if (expressions instanceof Lowered lowered) {
-+                final Frame frame = new Frame(scope, this, result);
-+                for (final Node node : lowered.compiled()) {
-+                    value = node.eval(frame);
++                final Node[] nodes = lowered.compiled();
++                final Frame frame = this.enter(scope, result);
++                try {
++                    // Only the last statement's value is the result, so earlier statements skip boxing it.
++                    final int last = nodes.length - 1;
++                    for (int index = 0; index < last; index++) {
++                        nodes[index].run(frame);
++                    }
++                    return last < 0 ? value : nodes[last].eval(frame);
++                } finally {
++                    this.depth--;
 +                }
-+                return value;
 +            }
 +            final ExpressionInterpreter<Void> evaluator = new ExpressionInterpreter<>(null, scope);
 +            evaluator.warnOnReflectiveFunctionUsage(false);
@@ -672,6 +1688,44 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +        }
 +    }
 +
++    /** Runs one expression list like {@link #evaluate} and converts its value, without boxing a numeric result. */
++    float evaluateNumber(final Scope scope, final List<Expression> expressions, final Result result) {
++        if (!(expressions instanceof Lowered lowered)) {
++            return this.evaluate(scope, expressions, result).getAsNumber();
++        }
++        this.remaining = LOOP_LIMIT;
++        try {
++            final Node[] nodes = lowered.compiled();
++            final Frame frame = this.enter(scope, result);
++            try {
++                final int last = nodes.length - 1;
++                for (int index = 0; index < last; index++) {
++                    nodes[index].run(frame);
++                }
++                return last < 0 ? 0F : nodes[last].number(frame);
++            } finally {
++                this.depth--;
++            }
++        } catch (final FlowSignal signal) {
++            if (signal.kind == FlowKind.UNDEFINED || signal.kind == FlowKind.LIMIT) {
++                result.set(NumberValue.zero());
++            }
++            return signal.value.getAsNumber();
++        }
++    }
++
++    private Frame enter(final Scope scope, final Result result) {
++        if (this.depth++ == 0) {
++            final Frame frame = this.frame;
++            if (frame != null && frame.scope == scope && frame.result == result) {
++                frame.flag = null;
++                return frame;
++            }
++            return this.frame = new Frame(scope, this, result);
++        }
++        return new Frame(scope, this, result);
++    }
++
 +    private static Value requireProperty(final ObjectValue object, final String name) {
 +        final var property = object.getProperty(name);
 +        if (property == null) {
@@ -682,20 +1736,241 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +
 +    @SuppressWarnings("unchecked")
 +    private boolean iteration(final ExecutionContext<Object> context, final Value body) {
-+        // Preserve the host budget across all nested loops and entity contexts.
-+        if (this.remaining-- <= 0) {
-+            throw FlowSignal.LIMIT;
-+        }
++        this.iterate();
 +        try {
 +            ((Function<Object>) body).evaluate(context);
 +            return true;
 +        } catch (final FlowSignal signal) {
-+            return switch (signal.kind) {
-+                case BREAK -> false;
-+                case CONTINUE -> true;
-+                default -> throw signal;
-+            };
++            return continues(signal);
 +        }
++    }
++
++    private void iterate() {
++        // Preserve the host budget across all nested loops and entity contexts.
++        if (this.remaining-- <= 0) {
++            throw FlowSignal.LIMIT;
++        }
++    }
++
++    /** Whether a loop continues after a body ended by a signal. Signals other than break and continue propagate. */
++    private static boolean continues(final FlowSignal signal) {
++        return switch (signal.kind) {
++            case BREAK -> false;
++            case CONTINUE -> true;
++            default -> throw signal;
++        };
++    }
++
++    // Operations shared by the closures and the generated classes. They are small, so the JIT inlines them into
++    // every compiled expression, and their member resolution is cached in the call site's MemberSlot.
++
++    private static Value root(final Frame frame, final int kind, final int slot, final String name) {
++        if (frame.layer == null) {
++            return frame.scope.get(name);
++        }
++        return kind == MoLangEngine.Layer.BASE ? frame.layer.lookupBase(slot, name) : frame.layer.lookup(kind, name);
++    }
++
++    private static Value index(final Value source, final float position) {
++        if (!(source instanceof ArrayValue list)) {
++            return Value.nil();
++        }
++        final Value[] items = list.values();
++        return items[Math.max(0, (int) position) % items.length];
++    }
++
++    private static boolean equal(final Value first, final Value second) {
++        return first != null && second != null && (first.isString() || second.isString()
++            ? first.isString() && second.isString() && first.getAsString().equals(second.getAsString())
++            : first.getAsNumber() == second.getAsNumber());
++    }
++
++    // Entry points of the generated classes for the result slot, flow signals and loops.
++
++    private static float loadNumber(final Frame frame, final float value) {
++        frame.result.number(value);
++        return value;
++    }
++
++    private static Value loadValue(final Frame frame, final Value value) {
++        frame.result.set(value);
++        return value;
++    }
++
++    private static Value resultValue(final Frame frame) {
++        return frame.result.value();
++    }
++
++    private static void resultTouch(final Frame frame) {
++        frame.result.touch();
++    }
++
++    @SuppressWarnings("unchecked")
++    private static Value conditional(final Frame frame, final Value value) {
++        return value instanceof Function<?> function ? Value.of(((Function<Object>) function).evaluate(frame)) : value;
++    }
++
++    private static boolean flagged(final Frame frame) {
++        return frame.flag != null;
++    }
++
++    private static void iterate(final Frame frame) {
++        frame.runtime.iterate();
++    }
++
++    private static void coalesced(final Frame frame, final FlowSignal signal) {
++        if (signal.kind != FlowKind.UNDEFINED) {
++            throw signal;
++        }
++        frame.result.set(NumberValue.zero());
++    }
++
++    private static FlowSignal returned(final Value value) {
++        return new FlowSignal(FlowKind.RETURN, value);
++    }
++
++    private static Value[] elements(final Value source) {
++        return source instanceof ArrayValue array ? array.values() : null;
++    }
++
++    private static void bindEach(final Value object, final String property, final Value value) {
++        if (object instanceof MutableObjectBinding binding) {
++            binding.set(property, value);
++        }
++    }
++
++    /** A member site for generated classes, which cannot name the private type. */
++    static Object memberSlot(final String name) {
++        return new MemberSlot(name);
++    }
++
++    /** A call site for generated classes, which cannot name the private type. */
++    static Object callSite(final String name) {
++        return new CallSite(name);
++    }
++
++    private static FlowSignal undefined(final Frame frame) {
++        frame.result.set(NumberValue.zero());
++        return FlowSignal.UNDEFINED;
++    }
++
++    /** A member read through a variable root, which keeps the member live in the result slot. */
++    private static Value read(final Frame frame, final Value object, final MemberSlot member) {
++        if (object instanceof MoLangEngine.SlottedMembers slotted) {
++            final int slot = member.slot(slotted);
++            if (slot >= 0) {
++                final Value value = slotted.value(slot);
++                if (value == null) {
++                    throw undefined(frame);
++                }
++                frame.result.reference(slotted, member.name, slot);
++                return value;
++            }
++        }
++        if (!(object instanceof ObjectValue binding)) {
++            throw undefined(frame);
++        }
++        final ObjectProperty found = binding instanceof MoLangEngine.KeyedMembers keyed
++            ? keyed.property(member.key(keyed)) : binding.getProperty(member.name);
++        if (found == null) {
++            throw undefined(frame);
++        }
++        final Value value = found.value();
++        frame.result.reference(binding, member.name, -1);
++        return value;
++    }
++
++    private static float readNumber(final Frame frame, final Value object, final MemberSlot member) {
++        if (object instanceof MoLangEngine.SlottedMembers slotted) {
++            final int slot = member.slot(slotted);
++            if (slot >= 0) {
++                if (!slotted.has(slot)) {
++                    throw undefined(frame);
++                }
++                frame.result.reference(slotted, member.name, slot);
++                return slotted.number(slot);
++            }
++        }
++        return read(frame, object, member).getAsNumber();
++    }
++
++    private static boolean readTest(final Frame frame, final Value object, final MemberSlot member) {
++        if (object instanceof MoLangEngine.SlottedMembers slotted) {
++            final int slot = member.slot(slotted);
++            if (slot >= 0) {
++                if (!slotted.has(slot)) {
++                    throw undefined(frame);
++                }
++                frame.result.reference(slotted, member.name, slot);
++                return slotted.test(slot);
++            }
++        }
++        return read(frame, object, member).getAsBoolean();
++    }
++
++    /** A member read outside the variable roots, which reads a missing member as nil. */
++    private static Value access(final Value object, final MemberSlot member) {
++        if (object instanceof MoLangEngine.SlottedMembers slotted) {
++            final int slot = member.slot(slotted);
++            if (slot >= 0) {
++                final Value value = slotted.value(slot);
++                return value == null ? Value.nil() : value;
++            }
++        }
++        if (object instanceof MoLangEngine.KeyedMembers keyed) {
++            final ObjectProperty found = keyed.property(member.key(keyed));
++            return found == null ? Value.nil() : found.value();
++        }
++        return object instanceof ObjectValue binding ? binding.get(member.name) : NumberValue.zero();
++    }
++
++    private static float accessNumber(final Value object, final MemberSlot member) {
++        if (object instanceof MoLangEngine.SlottedMembers slotted) {
++            final int slot = member.slot(slotted);
++            if (slot >= 0) {
++                return slotted.number(slot);
++            }
++        }
++        return access(object, member).getAsNumber();
++    }
++
++    /** Stores a member, converting a non-finite number to zero as native stores do. */
++    private static void store(final Value object, final MemberSlot member, final Value value) {
++        final Value stored = value instanceof NumberValue && !Float.isFinite(value.getAsNumber()) ? NumberValue.zero() : value;
++        if (object instanceof MoLangEngine.SlottedMembers slotted) {
++            final int slot = member.slot(slotted);
++            if (slot >= 0) {
++                slotted.set(slot, stored);
++                return;
++            }
++        }
++        if (object instanceof MoLangEngine.KeyedMembers keyed) {
++            keyed.set(member.key(keyed), stored);
++        } else if (object instanceof ObjectValue members) {
++            members.set(member.name, stored);
++        }
++    }
++
++    private static void storeNumber(final Value object, final MemberSlot member, final float value) {
++        final float stored = Float.isFinite(value) ? value : 0F;
++        if (object instanceof MoLangEngine.SlottedMembers slotted) {
++            final int slot = member.slot(slotted);
++            if (slot >= 0) {
++                slotted.set(slot, stored);
++                return;
++            }
++        }
++        store(object, member, NumberValue.of(stored));
++    }
++
++    @SuppressWarnings("unchecked")
++    private static Value invoke(final Frame frame, final Value callee, final Node[] values, final Expression[] sources) {
++        if (!(callee instanceof Function<?> target)) {
++            return Value.nil();
++        }
++        final Arguments arguments = values.length == 0 ? NO_ARGUMENTS : new Arguments(frame, values, sources);
++        final Value value = ((Function<Object>) target).evaluate(frame, arguments);
++        return value == null ? Value.nil() : value;
 +    }
 +
 +    private static Node[] compileAll(final List<Expression> expressions) {
@@ -711,7 +1986,7 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +    }
 +
 +    @SuppressWarnings("unchecked")
-+    private static Node compile(final Expression expression) {
++    static Node compile(final Expression expression) {
 +        return switch (expression) {
 +            case FloatExpression number -> new Constant(number.value());
 +            case StringExpression string -> {
@@ -721,23 +1996,22 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +            case IdentifierExpression identifier -> {
 +                final String name = identifier.name();
 +                final int kind = MoLangEngine.Layer.kind(name);
-+                if (kind == MoLangEngine.Layer.BASE) {
-+                    final int slot = MoLangEngine.Layer.rootSlot(name);
-+                    yield frame -> frame.layer != null ? frame.layer.lookupBase(slot, name) : frame.scope.get(name);
-+                }
-+                yield frame -> frame.layer != null ? frame.layer.lookup(kind, name) : frame.scope.get(name);
++                final int slot = kind == MoLangEngine.Layer.BASE ? MoLangEngine.Layer.rootSlot(name) : -1;
++                yield frame -> root(frame, kind, slot, name);
 +            }
 +            case AccessExpression access -> {
 +                final Node object = compile(access.object());
-+                final String property = access.property();
-+                final MemberSlot slot = new MemberSlot(property);
-+                yield frame -> {
-+                    final Value value = object.eval(frame);
-+                    if (value instanceof MoLangEngine.KeyedMembers keyed) {
-+                        final ObjectProperty found = keyed.property(slot.key(keyed));
-+                        return found == null ? Value.nil() : found.value();
++                final MemberSlot slot = new MemberSlot(access.property());
++                yield new Node() {
++                    @Override
++                    public Value eval(final Frame frame) {
++                        return access(object.eval(frame), slot);
 +                    }
-+                    return value instanceof ObjectValue binding ? binding.get(property) : NumberValue.zero();
++
++                    @Override
++                    public float number(final Frame frame) {
++                        return accessNumber(object.eval(frame), slot);
++                    }
 +                };
 +            }
 +            case ArrayAccessExpression array -> {
@@ -745,12 +2019,7 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +                final Node index = compile(array.index());
 +                yield frame -> {
 +                    final Value source = values.eval(frame);
-+                    final float position = index.number(frame);
-+                    if (!(source instanceof ArrayValue list)) {
-+                        return Value.nil();
-+                    }
-+                    final Value[] items = list.values();
-+                    return items[Math.max(0, (int) position) % items.length];
++                    return index(source, index.number(frame));
 +                };
 +            }
 +            case UnaryExpression unary -> {
@@ -798,7 +2067,7 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +                final Function<Object> block = (context, _) -> {
 +                    for (int index = 0; index < statements.length; index++) {
 +                        if (context instanceof Frame frame) {
-+                            statements[index].eval(frame);
++                            statements[index].run(frame);
 +                        } else {
 +                            context.eval(sources.get(index));
 +                        }
@@ -883,13 +2152,7 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +                    return divisor == 0F ? 0F : dividend / divisor;
 +                }
 +            };
-+            case CONDITIONAL -> frame -> {
-+                if (!left.test(frame)) {
-+                    return NumberValue.zero();
-+                }
-+                final Value value = right.eval(frame);
-+                return value instanceof Function<?> function ? Value.of(((Function<Object>) function).evaluate(frame)) : value;
-+            };
++            case CONDITIONAL -> frame -> left.test(frame) ? conditional(frame, right.eval(frame)) : NumberValue.zero();
 +            case ASSIGN -> {
 +                if (!(binary.left() instanceof AccessExpression access)) {
 +                    yield right;
@@ -940,17 +2203,17 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +                return control;
 +            }
 +        }
-+        final Node function = compile(call.function());
 +        final Node[] values = compileAll(arguments);
 +        final Expression[] sources = arguments.toArray(Expression[]::new);
-+        final Node generic = frame -> {
-+            final Value callee = function.eval(frame);
-+            if (!(callee instanceof Function<?> target)) {
-+                return Value.nil();
-+            }
-+            final Value value = ((Function<Object>) target).evaluate(frame, new Arguments(frame, values, sources));
-+            return value == null ? Value.nil() : value;
-+        };
++        final Node generic;
++        if (call.function() instanceof AccessExpression member) {
++            final Node object = compile(member.object());
++            final CallSite site = new CallSite(member.property());
++            generic = frame -> invoke(frame, site.callee(object.eval(frame)), values, sources);
++        } else {
++            final Node function = compile(call.function());
++            generic = frame -> invoke(frame, function.eval(frame), values, sources);
++        }
 +        if (math(call.function()) && call.function() instanceof AccessExpression access && MoLangMath.numeric(access.property())) {
 +            return new MathCall(compile(access.object()), access.property(), values, generic);
 +        }
@@ -989,22 +2252,37 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +                }
 +                final Node object = compile(arguments.get(0));
 +                final Node property = compile(arguments.get(1));
-+                final MemberSlot slot = arguments.get(1) instanceof StringExpression constant ? new MemberSlot(constant.value()) : null;
++                if (arguments.get(1) instanceof StringExpression constant) {
++                    final MemberSlot member = new MemberSlot(constant.value());
++                    return new Node() {
++                        @Override
++                        public Value eval(final Frame frame) {
++                            return read(frame, object.eval(frame), member);
++                        }
++
++                        @Override
++                        public float number(final Frame frame) {
++                            return readNumber(frame, object.eval(frame), member);
++                        }
++
++                        @Override
++                        public boolean test(final Frame frame) {
++                            return readTest(frame, object.eval(frame), member);
++                        }
++                    };
++                }
 +                return frame -> {
 +                    final Value source = object.eval(frame);
-+                    final String key = slot != null ? slot.name : property.eval(frame).getAsString();
++                    final String key = property.eval(frame).getAsString();
 +                    if (!(source instanceof ObjectValue binding)) {
-+                        frame.result.set(NumberValue.zero());
-+                        throw FlowSignal.UNDEFINED;
++                        throw undefined(frame);
 +                    }
-+                    final var found = slot != null && binding instanceof MoLangEngine.KeyedMembers keyed
-+                        ? keyed.property(slot.key(keyed)) : binding.getProperty(key);
++                    final var found = binding.getProperty(key);
 +                    if (found == null) {
-+                        frame.result.set(NumberValue.zero());
-+                        throw FlowSignal.UNDEFINED;
++                        throw undefined(frame);
 +                    }
 +                    final Value value = found.value();
-+                    frame.result.reference(binding, key);
++                    frame.result.reference(binding, key, -1);
 +                    return value;
 +                };
 +            }
@@ -1013,26 +2291,27 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +                    return null;
 +                }
 +                final Node object = compile(target.object());
-+                final String property = target.property();
-+                final MemberSlot slot = new MemberSlot(property);
++                final MemberSlot slot = new MemberSlot(target.property());
 +                final Node value = compile(arguments.get(1));
 +                final boolean number = value.numeric();
-+                return frame -> {
-+                    final Value stored;
-+                    if (number) {
-+                        final float evaluated = value.number(frame);
-+                        stored = Float.isFinite(evaluated) ? NumberValue.of(evaluated) : NumberValue.zero();
-+                    } else {
-+                        final Value evaluated = value.eval(frame);
-+                        stored = evaluated instanceof NumberValue && !Float.isFinite(evaluated.getAsNumber()) ? NumberValue.zero() : evaluated;
++                return new Node() {
++                    @Override
++                    public Value eval(final Frame frame) {
++                        this.run(frame);
++                        return frame.result.value();
 +                    }
-+                    final Value binding = object.eval(frame);
-+                    if (binding instanceof MoLangEngine.KeyedMembers keyed) {
-+                        keyed.set(slot.key(keyed), stored);
-+                    } else if (binding instanceof ObjectValue members) {
-+                        members.set(property, stored);
++
++                    @Override
++                    public void run(final Frame frame) {
++                        if (number) {
++                            final float evaluated = value.number(frame);
++                            storeNumber(object.eval(frame), slot, evaluated);
++                        } else {
++                            final Value evaluated = value.eval(frame);
++                            store(object.eval(frame), slot, evaluated);
++                        }
++                        frame.result.touch();
 +                    }
-+                    return frame.result.value();
 +                };
 +            }
 +            case EXECUTE_SCOPE -> {
@@ -1052,10 +2331,7 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +                    try {
 +                        return left.eval(frame);
 +                    } catch (final FlowSignal signal) {
-+                        if (signal.kind != FlowKind.UNDEFINED) {
-+                            throw signal;
-+                        }
-+                        frame.result.set(NumberValue.zero());
++                        coalesced(frame, signal);
 +                        return right.eval(frame);
 +                    }
 +                };
@@ -1085,16 +2361,25 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +                }
 +                final Node times = compile(arguments.get(0));
 +                final Node body = compile(arguments.get(1));
-+                return frame -> {
-+                    float remaining = times.number(frame);
-+                    final Value block = body.eval(frame);
-+                    while (remaining > 0F) {
-+                        if (!frame.runtime.iteration(frame, block)) {
-+                            break;
-+                        }
-+                        remaining -= 1F;
++                return new Node() {
++                    @Override
++                    public Value eval(final Frame frame) {
++                        this.run(frame);
++                        return frame.result.value();
 +                    }
-+                    return frame.result.value();
++
++                    @Override
++                    public void run(final Frame frame) {
++                        float remaining = times.number(frame);
++                        final Value block = body.eval(frame);
++                        while (remaining > 0F) {
++                            if (!frame.runtime.iteration(frame, block)) {
++                                break;
++                            }
++                            remaining -= 1F;
++                        }
++                        frame.result.touch();
++                    }
 +                };
 +            }
 +            case FOR_EACH -> {
@@ -1106,13 +2391,11 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +                final Node source = compile(arguments.get(1));
 +                final Node body = compile(arguments.get(2));
 +                return frame -> {
-+                    final Value values = source.eval(frame);
++                    final Value[] values = elements(source.eval(frame));
 +                    final Value block = body.eval(frame);
-+                    if (values instanceof ArrayValue array) {
-+                        for (final Value value : array.values()) {
-+                            if (object.eval(frame) instanceof MutableObjectBinding binding) {
-+                                binding.set(property, value);
-+                            }
++                    if (values != null) {
++                        for (final Value value : values) {
++                            bindEach(object.eval(frame), property, value);
 +                            if (!frame.runtime.iteration(frame, block)) {
 +                                break;
 +                            }
@@ -1135,10 +2418,7 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +                            return left.number(frame) == right.number(frame) ? 1F : 0F;
 +                        }
 +                        final Value first = left.eval(frame);
-+                        final Value second = right.eval(frame);
-+                        return first != null && second != null && (first.isString() || second.isString()
-+                            ? first.isString() && second.isString() && first.getAsString().equals(second.getAsString())
-+                            : first.getAsNumber() == second.getAsNumber()) ? 1F : 0F;
++                        return equal(first, right.eval(frame)) ? 1F : 0F;
 +                    }
 +                };
 +            }
@@ -1158,9 +2438,21 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +
 +        private final List<Expression> expressions;
 +        private volatile Node[] compiled;
++        // Counted without synchronization: a lost count only delays generation, and a repeat is harmless.
++        private int evaluations;
++        private boolean submitted;
 +
 +        private Lowered(final List<Expression> expressions) {
 +            this.expressions = List.copyOf(expressions);
++        }
++
++        List<Expression> expressions() {
++            return this.expressions;
++        }
++
++        /** Replaces the closures with a generated class once the list has run often enough. */
++        void install(final Node generated) {
++            this.compiled = new Node[]{generated};
 +        }
 +
 +        @Override
@@ -1179,6 +2471,10 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +                nodes = compileAll(this.expressions);
 +                this.compiled = nodes;
 +            }
++            if (!this.submitted && ++this.evaluations >= MoLangBytecode.THRESHOLD) {
++                this.submitted = true;
++                MoLangBytecode.submit(this);
++            }
 +            return nodes;
 +        }
 +
@@ -1189,7 +2485,7 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +     * nothing. {@link #number} and {@link #test} always equal converting {@link #eval}, with the same side effects.
 +     */
 +    @FunctionalInterface
-+    private interface Node {
++    interface Node {
 +        Value eval(Frame frame);
 +
 +        default float number(final Frame frame) {
@@ -1198,6 +2494,11 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +
 +        default boolean test(final Frame frame) {
 +            return this.eval(frame).getAsBoolean();
++        }
++
++        /** Evaluates for side effects only, as a statement whose value nobody reads. */
++        default void run(final Frame frame) {
++            this.eval(frame);
 +        }
 +
 +        /** Whether {@link #eval} always answers a number, so a float can stand for its value. */
@@ -1218,6 +2519,11 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +        @Override
 +        public boolean test(final Frame frame) {
 +            return this.number(frame) != 0F;
++        }
++
++        @Override
++        public void run(final Frame frame) {
++            this.number(frame);
 +        }
 +
 +        @Override
@@ -1389,6 +2695,7 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +        // A property read keeps its reference, so a later store sees the property's current value.
 +        private ObjectValue referenceObject;
 +        private String referenceName;
++        private int referenceSlot;
 +
 +        private void set(final Value value) {
 +            this.value = value;
@@ -1401,13 +2708,38 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +            this.referenceObject = null;
 +        }
 +
-+        private void reference(final ObjectValue object, final String name) {
-+            this.referenceObject = object;
-+            this.referenceName = name;
++        /** Keeps a member live. A slot of -1 reads it by name again. */
++        private void reference(final ObjectValue object, final String name, final int slot) {
++            // Scripts read the same member repeatedly, so an unchanged reference skips the stores and their GC barriers.
++            if (this.referenceObject != object || this.referenceName != name) {
++                this.referenceObject = object;
++                this.referenceName = name;
++            }
++            this.referenceSlot = slot;
++        }
++
++        /** Checks that a referenced member still exists, as reading {@link #value} would, without boxing a number. */
++        private void touch() {
++            if (this.referenceObject != null) {
++                if (this.referenceSlot >= 0 && this.referenceObject instanceof MoLangEngine.SlottedMembers slotted) {
++                    if (!slotted.has(this.referenceSlot)) {
++                        throw FlowSignal.UNDEFINED;
++                    }
++                } else {
++                    requireProperty(this.referenceObject, this.referenceName);
++                }
++            }
 +        }
 +
 +        private Value value() {
 +            if (this.referenceObject != null) {
++                if (this.referenceSlot >= 0 && this.referenceObject instanceof MoLangEngine.SlottedMembers slotted) {
++                    final Value value = slotted.value(this.referenceSlot);
++                    if (value == null) {
++                        throw FlowSignal.UNDEFINED;
++                    }
++                    return value;
++                }
 +                return requireProperty(this.referenceObject, this.referenceName);
 +            }
 +            if (this.value == null) {
@@ -1443,11 +2775,15 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +
 +    }
 +
-+    /** A member name with its key, derived once for each implementing class of {@link MoLangEngine.KeyedMembers}. */
++    /**
++     * A member name with its key and slot, derived once for each implementing class of
++     * {@link MoLangEngine.KeyedMembers} and {@link MoLangEngine.SlottedMembers}.
++     */
 +    private static final class MemberSlot {
 +
 +        private final String name;
 +        private MemberKey cached;
++        private MemberIndex indexed;
 +
 +        private MemberSlot(final String name) {
 +            this.name = name;
@@ -1463,17 +2799,61 @@ index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6
 +            return key;
 +        }
 +
++        private int slot(final MoLangEngine.SlottedMembers members) {
++            final MemberIndex known = this.indexed;
++            if (known != null && known.type == members.getClass()) {
++                return known.slot;
++            }
++            final int slot = members.memberSlot(this.name);
++            this.indexed = new MemberIndex(members.getClass(), slot);
++            return slot;
++        }
++
 +    }
 +
 +    private record MemberKey(Class<?> type, long key) {
 +    }
 +
++    private record MemberIndex(Class<?> type, int slot) {
++    }
++
++    /**
++     * The callee of a member call. A {@link MoLangEngine.StableMembers} object always answers the same member,
++     * so the callee is kept while the same object is bound.
++     */
++    private static final class CallSite {
++
++        private final MemberSlot member;
++        private BoundCallee bound;
++
++        private CallSite(final String name) {
++            this.member = new MemberSlot(name);
++        }
++
++        private Value callee(final Value object) {
++            if (!(object instanceof MoLangEngine.StableMembers)) {
++                return access(object, this.member);
++            }
++            final BoundCallee known = this.bound;
++            if (known != null && known.object == object) {
++                return known.callee;
++            }
++            final Value callee = access(object, this.member);
++            this.bound = new BoundCallee(object, callee);
++            return callee;
++        }
++
++    }
++
++    private record BoundCallee(Value object, Value callee) {
++    }
++
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
-index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e272ecf8a7f 100644
+index 8f4c4f89453ce16346661d3977b179c9784fcad4..78271891a255b828d4808269a3f4e45083ac38c7 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
-@@ -17,60 +17,371 @@
+@@ -17,60 +17,506 @@
   */
  package net.raphimc.viabedrock.api.util;
  
@@ -1529,10 +2909,17 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e27
 -        localScope.set("temp", tempBinding);
 -        localScope.set("t", tempBinding);
 -        localScope.readOnly(true);
--
++        // A single evaluation cannot observe later scope changes, so it reads the caller scope directly.
++        return new Evaluation(scope, false).eval(expressions);
++    }
+ 
 -        final ExpressionInterpreter<Void> evaluator = new ExpressionInterpreter<>(null, localScope);
 -        evaluator.warnOnReflectiveFunctionUsage(false);
--
++    /** Creates a caller-owned group sharing temporary variables and the VM result slot over a scope snapshot. */
++    public static Evaluation createEvaluation(final Scope scope) {
++        return new Evaluation(scope.copy(), false);
++    }
+ 
 -        Value lastResult = NumberValue.zero();
 -        for (Expression expression : expressions) {
 -            lastResult = expression.visit(evaluator);
@@ -1542,16 +2929,6 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e27
 -                break;
 -            }
 -        }
-+        // A single evaluation cannot observe later scope changes, so it reads the caller scope directly.
-+        return new Evaluation(scope, false).eval(expressions);
-+    }
-+
-+    /** Creates a caller-owned group sharing temporary variables and the VM result slot over a scope snapshot. */
-+    public static Evaluation createEvaluation(final Scope scope) {
-+        return new Evaluation(scope.copy(), false);
-+    }
- 
--        return lastResult;
 +    /**
 +     * Creates a caller-owned evaluator over the live scope. Each call behaves like {@link #eval(Scope, List)},
 +     * with fresh temporary variables and result slot, but reuses the bindings that eval would build per call.
@@ -1559,7 +2936,8 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e27
 +    public static Evaluation createReusableEvaluation(final Scope scope) {
 +        return new Evaluation(scope, true);
 +    }
-+
+ 
+-        return lastResult;
 +    /**
 +     * Creates a caller-owned group evaluator over the live scope. Each {@link Evaluation#restart} begins a group like
 +     * {@link #createEvaluation}, with fresh temporary variables and result slot, but keeps the function table and
@@ -1616,6 +2994,40 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e27
 +
 +        /** Stores a member under a key with the same rules as {@link #set(String, Value)}. */
 +        boolean set(long key, Value value);
++    }
++
++    /**
++     * Members stored at fixed slots, such as {@link MoLangSlots}. Compiled expressions resolve each member name to
++     * its slot once for every implementing class, then read and write the slot without boxing numbers.
++     */
++    public interface SlottedMembers extends ObjectValue {
++        /** The slot for a member name, or -1 to use the name. It must depend only on the name and the implementing class. */
++        int memberSlot(String name);
++
++        /** Whether reading the slot finds a member, as a non-null {@link #getProperty} would report. */
++        boolean has(int slot);
++
++        /** The member's {@link Value#getAsNumber()}, without boxing a number. */
++        float number(int slot);
++
++        /** The member's {@link Value#getAsBoolean()}, without boxing a number. */
++        boolean test(int slot);
++
++        /** The member, or {@code null} when {@link #has} is false. */
++        Value value(int slot);
++
++        /** Stores a member with the same rules as {@link #set(String, Value)}. */
++        boolean set(int slot, Value value);
++
++        /** Stores a number with the same rules as {@link #set(String, Value)} for its {@link NumberValue}. */
++        boolean set(int slot, float number);
++    }
++
++    /**
++     * An object whose members never change once read, such as a table of bound host functions. Compiled calls
++     * keep the function they read from it while the same object stays bound.
++     */
++    public interface StableMembers extends ObjectValue {
 +    }
 +
 +    /** Caller-owned compiled source. Evaluation state always belongs to the supplied scope. */
@@ -1705,8 +3117,23 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e27
 +        }
 +
 +        public Value eval(final List<Expression> expressions, final float current) {
-+            this.scope.current = ObjectProperty.property(NumberValue.of(current), false);
++            this.scope.current(current);
 +            return this.eval(expressions);
++        }
++
++        /** Evaluates like {@link #eval(List)} and converts the result to a number without boxing a numeric result. */
++        public float number(final List<Expression> expressions) {
++            if (this.isolated) {
++                this.scope.temp = null;
++                this.result.reset();
++            }
++            return this.runtime.evaluateNumber(this.scope, expressions, this.result);
++        }
++
++        /** Evaluates like {@link #eval(List, float)} and converts the result like {@link #number(List)}. */
++        public float number(final List<Expression> expressions, final float current) {
++            this.scope.current(current);
++            return this.number(expressions);
 +        }
 +
 +    }
@@ -1731,7 +3158,10 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e27
 +        // Most expressions never touch temporary variables, so the binding is created on first use.
 +        private ObjectProperty temp;
 +        private final ObjectProperty math;
++        // Channels pass their current value on every evaluation, but few expressions read it, so it is boxed on use.
 +        private ObjectProperty current;
++        private boolean hasCurrent;
++        private float currentNumber;
 +
 +        private Layer(final Scope base, final Map<String, ObjectProperty> functions) {
 +            this.base = base;
@@ -1743,9 +3173,22 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e27
 +
 +        private ObjectProperty temp() {
 +            if (this.temp == null) {
-+                this.temp = ObjectProperty.property(new MutableObjectBinding(), false);
++                this.temp = ObjectProperty.property(new Temporaries(), false);
 +            }
 +            return this.temp;
++        }
++
++        private void current(final float current) {
++            this.hasCurrent = true;
++            this.currentNumber = current;
++            this.current = null;
++        }
++
++        private ObjectProperty current() {
++            if (this.current == null && this.hasCurrent) {
++                this.current = ObjectProperty.property(NumberValue.of(this.currentNumber), false);
++            }
++            return this.current;
 +        }
 +
 +        @Override
@@ -1760,7 +3203,7 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e27
 +                case FUNCTION -> this.functions.get(name);
 +                case TEMP -> this.temp();
 +                case MATH -> this.math;
-+                case THIS -> this.current;
++                case THIS -> this.current();
 +                default -> null;
 +            };
 +            final ObjectProperty property = local != null ? local : this.base.getProperty(name);
@@ -1831,7 +3274,7 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e27
 +            } else if (name.equalsIgnoreCase("math")) {
 +                return this.math;
 +            } else if (name.equalsIgnoreCase("this")) {
-+                return this.current;
++                return this.current();
 +            }
 +            return null;
 +        }
@@ -1850,8 +3293,8 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e27
 +            if (this.math != null) {
 +                entries.put("math", this.math);
 +            }
-+            if (this.current != null) {
-+                entries.put("this", this.current);
++            if (this.current() != null) {
++                entries.put("this", this.current());
 +            }
 +            return entries;
 +        }
@@ -1875,13 +3318,83 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e27
 +
 +    }
 +
++    /**
++     * Temporary variables in fixed slots. They keep {@link MutableObjectBinding}'s exact-name rules, and names
++     * beyond the registry's bound use its map.
++     */
++    static final class Temporaries extends MutableObjectBinding implements SlottedMembers {
++
++        private static final MoLangSlots.Registry<String> NAMES = new MoLangSlots.Registry<>(4096);
++        private final MoLangSlots slots = new MoLangSlots();
++
++        @Override
++        public ObjectProperty getProperty(final String name) {
++            final int slot = NAMES.find(name);
++            if (slot < 0) {
++                return super.getProperty(name);
++            }
++            final Value value = this.slots.value(slot);
++            return value == null ? null : ObjectProperty.property(value, false);
++        }
++
++        @Override
++        public boolean set(final String name, final Value value) {
++            final int slot = NAMES.index(name);
++            return slot < 0 ? super.set(name, value) : this.set(slot, value);
++        }
++
++        @Override
++        public int memberSlot(final String name) {
++            return NAMES.index(name);
++        }
++
++        @Override
++        public boolean has(final int slot) {
++            return this.slots.has(slot);
++        }
++
++        @Override
++        public float number(final int slot) {
++            return this.slots.number(slot);
++        }
++
++        @Override
++        public boolean test(final int slot) {
++            return this.slots.test(slot);
++        }
++
++        @Override
++        public Value value(final int slot) {
++            return this.slots.value(slot);
++        }
++
++        @Override
++        public boolean set(final int slot, final Value value) {
++            if (this.blocked()) {
++                return false;
++            }
++            this.slots.set(slot, value);
++            return true;
++        }
++
++        @Override
++        public boolean set(final int slot, final float number) {
++            if (this.blocked()) {
++                return false;
++            }
++            this.slots.set(slot, number);
++            return true;
++        }
++
++    }
++
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangMath.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangMath.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1ca92954fb66c77283a3f3998ee847d2493e56d1
+index 0000000000000000000000000000000000000000..acae76fa3b3469ca224da5bd898cc396f5b636d7
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangMath.java
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,349 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1894,6 +3407,7 @@ index 0000000000000000000000000000000000000000..1ca92954fb66c77283a3f3998ee847d2
 +import org.redlance.mocha.runtime.value.NumberValue;
 +import org.redlance.mocha.runtime.value.ObjectProperty;
 +import org.redlance.mocha.runtime.value.ObjectValue;
++import org.redlance.mocha.runtime.value.Value;
 +
 +import java.util.HashMap;
 +import java.util.Locale;
@@ -1949,6 +3463,16 @@ index 0000000000000000000000000000000000000000..1ca92954fb66c77283a3f3998ee847d2
 +    /** Whether a math function name has a float form, before any binding resolves it. */
 +    static boolean numeric(final String name) {
 +        return NUMERIC.containsKey(name.toLowerCase(Locale.ROOT));
++    }
++
++    /** The float form of a library function, or {@code null}. It applies only when the math object is {@link #extended}. */
++    static Numeric function(final String name) {
++        return NUMERIC.get(name.toLowerCase(Locale.ROOT));
++    }
++
++    /** Whether a math object is this library's extension, whose functions have float forms. */
++    static boolean extended(final Value math) {
++        return math instanceof Extended;
 +    }
 +
 +    /** The float form of a math function as this binding resolves it, or null when the binding is not this extension. */
@@ -2617,6 +4141,205 @@ index 0000000000000000000000000000000000000000..613067ebe956eac7a37cdfc4c7f3fd71
 +    }
 +
 +}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangSlots.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangSlots.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e974e3dfb2d8b7f9275d979a7cf0f38b32b69a5
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangSlots.java
+@@ -0,0 +1,193 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.util;
++
++import org.redlance.mocha.runtime.value.NumberValue;
++import org.redlance.mocha.runtime.value.ObjectValue;
++import org.redlance.mocha.runtime.value.Value;
++
++import java.util.Arrays;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.function.UnaryOperator;
++
++/**
++ * Members stored at fixed indices, for {@link MoLangEngine.SlottedMembers}. A {@link Registry} gives each member
++ * name one index for the whole process, so compiled expressions resolve a name once and then read an array.
++ * Storage is paged: an instance allocates only the pages of the indices it uses, which keeps short-lived owners
++ * such as particles small even when many packs have registered names.
++ */
++public final class MoLangSlots {
++
++    private static final int PAGE_BITS = 4;
++    private static final int PAGE_SIZE = 1 << PAGE_BITS;
++    private static final int PAGE_MASK = PAGE_SIZE - 1;
++    private static final float[][] NO_NUMBERS = new float[0][];
++    private static final Value[][] NO_VALUES = new Value[0][];
++    /** Marks a slot whose member is the float in its number page, so numbers are stored without boxing. */
++    private static final Value NUMBER = (ObjectValue) _ -> null;
++    private float[][] numbers = NO_NUMBERS;
++    private Value[][] values = NO_VALUES;
++
++    private Value member(final int slot) {
++        final int page = slot >>> PAGE_BITS;
++        final Value[][] values = this.values;
++        if (page >= values.length) {
++            return null;
++        }
++        final Value[] members = values[page];
++        return members == null ? null : members[slot & PAGE_MASK];
++    }
++
++    /** Whether the slot holds a member. */
++    public boolean has(final int slot) {
++        return this.member(slot) != null;
++    }
++
++    /** The member's number as {@link Value#getAsNumber()} reads it, or zero for an empty slot. */
++    public float number(final int slot) {
++        final Value member = this.member(slot);
++        if (member == NUMBER) {
++            return this.numbers[slot >>> PAGE_BITS][slot & PAGE_MASK];
++        }
++        return member == null ? 0F : member.getAsNumber();
++    }
++
++    /** The member's {@link Value#getAsBoolean()}, or false for an empty slot. */
++    public boolean test(final int slot) {
++        final Value member = this.member(slot);
++        if (member == NUMBER) {
++            return this.numbers[slot >>> PAGE_BITS][slot & PAGE_MASK] != 0F;
++        }
++        return member != null && member.getAsBoolean();
++    }
++
++    /** The member, or {@code null} for an empty slot. */
++    public Value value(final int slot) {
++        final Value member = this.member(slot);
++        if (member == NUMBER) {
++            return NumberValue.of(this.numbers[slot >>> PAGE_BITS][slot & PAGE_MASK]);
++        }
++        return member;
++    }
++
++    public void set(final int slot, final float number) {
++        final int page = this.page(slot);
++        this.numbers[page][slot & PAGE_MASK] = number;
++        // Hosts rewrite the same numbers every frame, and an unchanged reference needs no store or GC barrier.
++        final Value[] members = this.values[page];
++        if (members[slot & PAGE_MASK] != NUMBER) {
++            members[slot & PAGE_MASK] = NUMBER;
++        }
++    }
++
++    /** Stores a member, or empties the slot for {@code null}. Numbers keep their float without the box. */
++    public void set(final int slot, final Value value) {
++        if (value instanceof NumberValue number) {
++            this.set(slot, number.value());
++        } else if (value != null) {
++            // Growing the page table replaces the array, so the page is resolved before the table is read.
++            final int page = this.page(slot);
++            this.values[page][slot & PAGE_MASK] = value;
++        } else if (this.has(slot)) {
++            this.values[slot >>> PAGE_BITS][slot & PAGE_MASK] = null;
++        }
++    }
++
++    /** Replaces this storage with the members of another, passing each non-number member through {@code copy}. */
++    public void setAll(final MoLangSlots source, final UnaryOperator<Value> copy) {
++        this.numbers = new float[source.numbers.length][];
++        this.values = new Value[source.values.length][];
++        for (int page = 0; page < source.values.length; page++) {
++            final Value[] members = source.values[page];
++            if (members == null) {
++                continue;
++            }
++            this.numbers[page] = source.numbers[page].clone();
++            final Value[] copied = members.clone();
++            for (int index = 0; index < copied.length; index++) {
++                if (copied[index] != null && copied[index] != NUMBER) {
++                    copied[index] = copy.apply(copied[index]);
++                }
++            }
++            this.values[page] = copied;
++        }
++    }
++
++    /** Copies the members of another storage over this one, keeping members the source does not hold. */
++    public void putAll(final MoLangSlots source, final UnaryOperator<Value> copy) {
++        for (int page = 0; page < source.values.length; page++) {
++            final Value[] members = source.values[page];
++            if (members == null) {
++                continue;
++            }
++            for (int index = 0; index < PAGE_SIZE; index++) {
++                final Value member = members[index];
++                final int slot = page << PAGE_BITS | index;
++                if (member == NUMBER) {
++                    this.set(slot, source.numbers[page][index]);
++                } else if (member != null) {
++                    this.set(slot, copy.apply(member));
++                }
++            }
++        }
++    }
++
++    private int page(final int slot) {
++        final int page = slot >>> PAGE_BITS;
++        if (page >= this.values.length) {
++            final int length = Math.max(page + 1, this.values.length * 2);
++            this.values = Arrays.copyOf(this.values, length);
++            this.numbers = Arrays.copyOf(this.numbers, length);
++        }
++        if (this.values[page] == null) {
++            this.values[page] = new Value[PAGE_SIZE];
++            this.numbers[page] = new float[PAGE_SIZE];
++        }
++        return page;
++    }
++
++    /** Process-wide indices for member keys. Indices are never reused, so compiled code may keep them. */
++    public static final class Registry<K> {
++
++        private final Map<K, Integer> indices = new ConcurrentHashMap<>();
++        private final int limit;
++
++        /** A registry that stops assigning indices after {@code limit} keys, so untrusted names cannot grow it. */
++        public Registry(final int limit) {
++            this.limit = limit;
++        }
++
++        /** The key's index, assigning the next one for a new key, or -1 once the registry is full. */
++        public int index(final K key) {
++            final Integer known = this.indices.get(key);
++            if (known != null) {
++                return known;
++            }
++            synchronized (this) {
++                final Integer existing = this.indices.get(key);
++                if (existing != null) {
++                    return existing;
++                }
++                // Keys are never removed, so the size under the lock is the next free index.
++                final int index = this.indices.size();
++                if (index >= this.limit) {
++                    return -1;
++                }
++                this.indices.put(key, index);
++                return index;
++            }
++        }
++
++        /** The key's index, or -1 when the key has none. */
++        public int find(final K key) {
++            final Integer known = this.indices.get(key);
++            return known == null ? -1 : known;
++        }
++
++    }
++
++}
 diff --git a/src/main/resources/META-INF/licenses/bedrock-sine-table.txt b/src/main/resources/META-INF/licenses/bedrock-sine-table.txt
 new file mode 100644
 index 0000000000000000000000000000000000000000..6db513226bc7dd0dfba7d8e369a79a5748192f0d
@@ -2868,6 +4591,293 @@ index 0000000000000000000000000000000000000000..a1378a626168d17011ff745e906b46d6
 +            hash = hash * 0x100000001B3L ^ Byte.toUnsignedLong(element);
 +        }
 +        return hash;
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/util/MoLangBytecodeTest.java b/src/test/java/net/raphimc/viabedrock/api/util/MoLangBytecodeTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..01712cdae8fb0d668f247b14c938f455c328f8da
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/util/MoLangBytecodeTest.java
+@@ -0,0 +1,281 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.util;
++
++import org.junit.jupiter.api.Test;
++import org.redlance.mocha.parser.ast.Expression;
++import org.redlance.mocha.runtime.MolangInterpreter;
++import org.redlance.mocha.runtime.Scope;
++import org.redlance.mocha.runtime.value.ArrayValue;
++import org.redlance.mocha.runtime.value.Function;
++import org.redlance.mocha.runtime.value.MutableObjectBinding;
++import org.redlance.mocha.runtime.value.NumberValue;
++import org.redlance.mocha.runtime.value.ObjectProperty;
++import org.redlance.mocha.runtime.value.ObjectValue;
++import org.redlance.mocha.runtime.value.StringValue;
++import org.redlance.mocha.runtime.value.Value;
++
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.Random;
++import java.util.function.Supplier;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++/** Generated classes must produce the closures' results and side effects, with map or slot variables. */
++class MoLangBytecodeTest {
++
++    private static final List<String> VARIABLES = List.of("a", "b", "c", "zero", "s", "missing", "fn", "r", "k", "n");
++    private static final List<String> SOURCES = List.of(
++        "1 + 2 * 3 - 4 / 8",
++        "10 / 0",
++        "-v.a / 0 + v.a / v.zero",
++        "v.a = 5; v.b = v.a * 2; return v.b + 1;",
++        "v.a = 2; return v.a > 1 && v.b < 3 || v.missing;",
++        "!v.a; -v.a; return !(v.a <= 1) ? -v.a : v.a >= 2;",
++        "v.zero ? 1 : (v.a ? 2 : 3)",
++        "v.unset ?? 7",
++        "v.deep.chain.value ?? 3",
++        "(v.deep.chain.value ?? v.a) + (q.answer(2, 3) ?? 1)",
++        "t.i = 0; loop(10, { t.i = t.i + 1; t.i > 5 ? break; }); return t.i;",
++        "loop(3, { v.n = (v.n ?? 0) + 1; continue; v.never = 1; }); return v.n;",
++        "v.k = 0; loop(20000, { v.k = v.k + 1; }); return v.k;",
++        "loop(2, { loop(3, { v.k = v.k + 1; }); }); return v.k;",
++        "loop(v.a, { v.k = v.k + 2; }); return loop(1, { v.k = 3; });",
++        "t.sum = 0; for_each(t.entry, array.numbers, { t.sum = t.sum + t.entry; t.entry > 2 ? break; }); return t.sum;",
++        "for_each(v.item, array.numbers, { v.k = v.k + v.item; continue; v.never = 1; }); return v.k;",
++        "array.numbers[q.answer(1, 1)] + array.numbers[-3] + array.numbers[17]",
++        "q.answer(4, 5) * q.flag + q.name.length",
++        "q.name == 'steve' ? 1 : 0; return 'abc' == 'abc';",
++        "v.text = 'abc'; return v.text != 'abd';",
++        "v.s == 'x' || v.s == 3",
++        "math.sin(90) + math.clamp(v.a, 0, 3) + math.pi",
++        "return math.pow(3) + math.lerp(2, 6) + math.max(1, 2, v.n = 9) + v.n;",
++        "math.lerprotate(10, 350, 0.5) + math.min_angle(-190) + math.ease_in_out_sine(0, 1, 0.3) + math.sign(-v.a)",
++        "return (v.result = 4);",
++        "return (t.x = 3);",
++        "t.x = 1; t.x = t.x + 1; return t.x;",
++        "t.x = 'text'; return t.x;",
++        "c.owner.value + context.owner.value * 2",
++        "this * 2 + 1",
++        "v.a ? { v.r = 1; v.s = 2; } : { v.r = 3; }; return v.r + (v.s ?? 0);",
++        "v.zero ? { v.r = 1; } : { v.r = 3; v.q = 4; }; return v.r + v.q;",
++        "{ v.scoped = 9; }; return v.scoped;",
++        "v.zero ? { return 5; } : { v.after = 1; }; return 2;",
++        "v.a ? { return v.a * 3; }; return 2;",
++        "v.fn = q.answer; return v.fn;",
++        "q.missing_query(1) + q.answer()",
++        "v.a = v.a * 1.5; v.a = v.a - 0.25; return v.a;",
++        "v.a = 1 / 0 * 0; v.b = math.sqrt(-1); return v.a + v.b;",
++        "v.b = v.a; v.c = v.b; return v.c;",
++        "v.missing",
++        "v.missing + 1",
++        "t.missing ?? t.other ?? 4",
++        "loop(4, { v.k = v.k + 1; (v.k > 2 ? { break; }) ?? 0; }); return v.k;",
++        "(v.a > 1 ? { return 9; }) ?? 0; return 1;",
++        "q.answer(v.a, q.answer(1, 2)) > 30 ? q.flag : -q.flag",
++        "v.a = 3; v.a;",
++        "1; 2; 3;"
++    );
++
++    @Test
++    void generatedClassesMatchTheClosuresForEveryLoweredForm() throws IOException {
++        for (final String source : SOURCES) {
++            compare(source, false);
++            compare(source, true);
++        }
++    }
++
++    @Test
++    void generatedClassesMatchTheClosuresForRandomExpressions() throws IOException {
++        final Random random = new Random(0x6D6F6C616E67L);
++        int compared = 0;
++        while (compared < 4000) {
++            final String source = new Generator(random).program();
++            try {
++                MoLangEngine.parse(source);
++            } catch (final IOException | RuntimeException invalid) {
++                continue;
++            }
++            compare(source, compared % 2 == 0);
++            compared++;
++        }
++    }
++
++    private static void compare(final String source, final boolean slotted) throws IOException {
++        final List<Expression> closures = MoLangEngine.parse(source);
++        final List<Expression> generated = MoLangEngine.parse(source);
++        assertTrue(MoLangBytecode.compile((MoLangControlFlow.Lowered) generated), source);
++        final Scope closureScope = scope(slotted);
++        final Scope generatedScope = scope(slotted);
++        final var closure = MoLangEngine.createReusableEvaluation(closureScope);
++        final var compiled = MoLangEngine.createReusableEvaluation(generatedScope);
++        // Later runs read what earlier runs stored, and the numeric entry must agree with the value entry.
++        for (int run = 0; run < 3; run++) {
++            final String expected;
++            final String actual;
++            if (run == 1) {
++                expected = outcome(() -> NumberValue.of(closure.number(closures, 1.5F)));
++                actual = outcome(() -> NumberValue.of(compiled.number(generated, 1.5F)));
++            } else {
++                expected = outcome(() -> closure.eval(closures, 1.5F));
++                actual = outcome(() -> compiled.eval(generated, 1.5F));
++            }
++            assertEquals(expected, actual, source + " (run " + run + ", slotted " + slotted + ")");
++            assertEquals(variables(closureScope), variables(generatedScope), source + " variables (run " + run + ", slotted " + slotted + ")");
++        }
++    }
++
++    private static String outcome(final Supplier<Value> evaluation) {
++        try {
++            return describe(evaluation.get());
++        } catch (final RuntimeException failure) {
++            return failure.getClass().getName();
++        }
++    }
++
++    private static String describe(final Value value) {
++        return switch (value) {
++            case NumberValue number -> "number " + number.value();
++            case StringValue string -> "string " + string.value();
++            case ArrayValue array -> "array " + array.values().length;
++            case Function<?> _ -> "function";
++            case null -> "null";
++            default -> value.getClass().getSimpleName();
++        };
++    }
++
++    private static List<String> variables(final Scope scope) {
++        final List<String> result = new ArrayList<>();
++        final ObjectValue variables = (ObjectValue) scope.get("variable");
++        for (final String name : VARIABLES) {
++            final ObjectProperty property = variables.getProperty(name);
++            result.add(name + "=" + (property == null ? "unset" : describe(property.value())));
++        }
++        return result;
++    }
++
++    private static Scope scope(final boolean slotted) {
++        final Scope scope = Scope.create();
++        final MutableObjectBinding variables = slotted ? new MoLangEngine.Temporaries() : new MutableObjectBinding();
++        variables.set("a", NumberValue.of(2));
++        variables.set("zero", NumberValue.zero());
++        variables.set("s", StringValue.of("x"));
++        scope.set("variable", variables);
++        scope.set("v", variables);
++        final MutableObjectBinding query = new MutableObjectBinding();
++        query.set("answer", (Function<Object>) (_, arguments) -> {
++            final float first = arguments.next().eval().getAsNumber();
++            final float second = arguments.next().eval().getAsNumber();
++            return NumberValue.of(first * 10 + second);
++        });
++        query.set("flag", NumberValue.one());
++        query.set("name", StringValue.of("steve"));
++        scope.set("query", query);
++        scope.set("q", query);
++        final MutableObjectBinding arrays = new MutableObjectBinding();
++        arrays.set("numbers", ArrayValue.of(new Value[]{NumberValue.of(1), NumberValue.of(2), NumberValue.of(3), NumberValue.of(4)}));
++        scope.set("array", arrays);
++        final MutableObjectBinding owner = new MutableObjectBinding();
++        owner.set("value", NumberValue.of(6));
++        final MutableObjectBinding context = new MutableObjectBinding();
++        context.set("owner", owner);
++        scope.set("context", context);
++        scope.set("c", context);
++        scope.set("math", MoLangMath.extend((ObjectValue) MolangInterpreter.standard().scope().get("math")));
++        return scope;
++    }
++
++    /** Random programs over the forms the lowering produces, with a few names so reads find earlier writes. */
++    private static final class Generator {
++
++        private static final String[] READS = {"v.a", "v.b", "v.c", "v.zero", "v.s", "v.missing", "t.x", "t.y", "c.owner.value",
++            "q.flag", "q.answer(1, 2)", "array.numbers[v.a]", "this", "math.pi", "v.deep.m"};
++        private static final String[] TARGETS = {"v.a", "v.b", "v.c", "v.r", "v.k", "t.x", "t.y"};
++        private static final String[] BINARY = {"+", "-", "*", "/", "<", "<=", ">", ">=", "==", "!=", "&&", "||", "??"};
++        private static final String[] MATH = {"math.sin(%s)", "math.abs(%s)", "math.floor(%s)", "math.clamp(%s, 0, %s)",
++            "math.lerp(%s, %s, 0.25)", "math.pow(%s, 2)", "math.min(%s, %s)", "math.mod(%s, 3)", "math.sqrt(%s)", "math.lerprotate(%s, %s, 0.5)"};
++        private final Random random;
++        private int loops;
++
++        private Generator(final Random random) {
++            this.random = random;
++        }
++
++        private String program() {
++            final StringBuilder program = new StringBuilder();
++            final int count = 1 + this.random.nextInt(4);
++            for (int index = 0; index < count; index++) {
++                program.append(this.statement(0)).append(' ');
++            }
++            if (this.random.nextBoolean()) {
++                program.append("return ").append(this.expression(0)).append(';');
++            }
++            return program.toString().trim();
++        }
++
++        private String statement(final int depth) {
++            final int choice = this.random.nextInt(depth > 2 ? 3 : 9);
++            return switch (choice) {
++                case 0, 1 -> this.pick(TARGETS) + " = " + this.expression(depth + 1) + ";";
++                case 2 -> this.expression(depth + 1) + ";";
++                case 3 -> "loop(" + this.random.nextInt(5) + ", " + this.block(depth + 1, true) + ");";
++                case 4 -> "for_each(t.e, array.numbers, " + this.block(depth + 1, true) + ");";
++                case 5 -> this.expression(depth + 1) + " ? " + this.block(depth + 1, false) + " : " + this.block(depth + 1, false) + ";";
++                case 6 -> this.expression(depth + 1) + " ? " + this.block(depth + 1, false) + ";";
++                case 7 -> this.loops > 0 ? (this.random.nextBoolean() ? "break;" : "continue;") : "v.k = v.k + 1;";
++                default -> this.block(depth + 1, false) + ";";
++            };
++        }
++
++        private String block(final int depth, final boolean loop) {
++            if (loop) {
++                this.loops++;
++            }
++            final StringBuilder block = new StringBuilder("{ ");
++            final int count = 1 + this.random.nextInt(3);
++            for (int index = 0; index < count; index++) {
++                block.append(this.statement(depth)).append(' ');
++            }
++            if (loop) {
++                this.loops--;
++            }
++            return block.append('}').toString();
++        }
++
++        private String expression(final int depth) {
++            final int choice = this.random.nextInt(depth > 3 ? 3 : 10);
++            return switch (choice) {
++                case 0 -> this.number();
++                case 1, 2 -> this.pick(READS);
++                case 3, 4 -> "(" + this.expression(depth + 1) + " " + this.pick(BINARY) + " " + this.expression(depth + 1) + ")";
++                case 5 -> (this.random.nextBoolean() ? "!" : "-") + this.expression(depth + 1);
++                case 6 -> "(" + this.expression(depth + 1) + " ? " + this.expression(depth + 1) + " : " + this.expression(depth + 1) + ")";
++                case 7 -> String.format(this.pick(MATH), this.expression(depth + 1), this.expression(depth + 1));
++                case 8 -> "(" + this.pick(TARGETS) + " = " + this.expression(depth + 1) + ")";
++                default -> this.random.nextBoolean() ? "'x'" : "q.answer(" + this.expression(depth + 1) + ", " + this.number() + ")";
++            };
++        }
++
++        private String number() {
++            return switch (this.random.nextInt(4)) {
++                case 0 -> "0";
++                case 1 -> "1";
++                case 2 -> Integer.toString(this.random.nextInt(7) - 3);
++                default -> String.format(Locale.ROOT, "%.2f", this.random.nextFloat() * 4 - 2);
++            };
++        }
++
++        private String pick(final String[] values) {
++            return values[this.random.nextInt(values.length)];
++        }
++
 +    }
 +
 +}

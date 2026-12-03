@@ -789,6 +789,16 @@ Galaxite's winter hub. An emitter samples its actor attachment once per
 frame for both its update and render passes; Hive's lobby had spent 7% of
 render-thread samples copying actor queries for attached particles.
 
+Actor and particle variables use ViaBedrock's fixed slots. Each variable
+key gets a process-wide slot from a bounded registry, and later keys use
+a map. Particle and emitter age and lifetime resolve their slots once, so
+the per-frame writes store floats without boxing or hashing. The query
+table is a stable member, so generated expressions keep the bound query
+function, and particle curves evaluate to a float without boxing it.
+On a mini PC with a Ryzen 7 5825U, three vanilla particle expressions
+fell from 59, 74 and 88 ns to 27, 33 and 39 ns per evaluation, and a
+four-statement actor script from 353 to 149 ns.
+
 diff --git a/.gitignore b/.gitignore
 index d845caa57c02a0321c45fd6ffd10c2e7f1ded60e..e1f9fb539aa782676017e3d5b8ed9fd089281a76 100644
 --- a/.gitignore
@@ -5095,10 +5105,10 @@ index 0000000000000000000000000000000000000000..b8872508fc4b4303ce75e25379956ba5
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..401449474b329870e09bf88e93ffa5fde5b9ca02
+index 0000000000000000000000000000000000000000..20390dc056776ef5b144c6891145dfb9d89ec73e
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,444 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -5186,8 +5196,7 @@ index 0000000000000000000000000000000000000000..401449474b329870e09bf88e93ffa5fd
 +
 +    BedrockMolang() {
 +        // Mocha resolves a property on every read, so each query name keeps one bound function.
-+        final Map<String, ObjectProperty> bound = new HashMap<>();
-+        final ObjectValue query = name -> bound.computeIfAbsent(name, this::queryProperty);
++        final ObjectValue query = new Queries(this);
 +        this.scope.set("query", query);
 +        this.scope.set("q", query);
 +        this.scope.set("variable", this.variables);
@@ -5306,19 +5315,19 @@ index 0000000000000000000000000000000000000000..401449474b329870e09bf88e93ffa5fd
 +        this.variables.set(name, NumberValue.of(value));
 +    }
 +
-+    /** The key of a root variable name, for variables written on every frame. */
-+    static long variableKey(final String name) {
-+        return BedrockMolangVariables.key(name);
++    /** The slot of a root variable name, for variables written on every frame. */
++    static BedrockMolangVariables.Handle variableHandle(final String name) {
++        return BedrockMolangVariables.handle(name);
 +    }
 +
-+    /** Keys of the clocks that particles and emitters write on every frame. */
-+    static final long PARTICLE_AGE = BedrockMolangVariables.key("particle_age");
-+    static final long PARTICLE_LIFETIME = BedrockMolangVariables.key("particle_lifetime");
-+    static final long EMITTER_AGE = BedrockMolangVariables.key("emitter_age");
-+    static final long EMITTER_LIFETIME = BedrockMolangVariables.key("emitter_lifetime");
++    /** The clocks that particles and emitters write on every frame. */
++    static final BedrockMolangVariables.Handle PARTICLE_AGE = variableHandle("particle_age");
++    static final BedrockMolangVariables.Handle PARTICLE_LIFETIME = variableHandle("particle_lifetime");
++    static final BedrockMolangVariables.Handle EMITTER_AGE = variableHandle("emitter_age");
++    static final BedrockMolangVariables.Handle EMITTER_LIFETIME = variableHandle("emitter_lifetime");
 +
-+    void variable(final long key, final float value) {
-+        this.variables.set(key, NumberValue.of(value));
++    void variable(final BedrockMolangVariables.Handle variable, final float value) {
++        this.variables.set(variable, value);
 +    }
 +
 +    void binding(final String name, final Map<String, ?> values) {
@@ -5391,7 +5400,7 @@ index 0000000000000000000000000000000000000000..401449474b329870e09bf88e93ffa5fd
 +        if (program == null) return current;
 +        if (program.expressions() == null) return program.constant();
 +        final float value = (this.evaluation == null ? this.single : this.evaluation)
-+                .eval(program.expressions(), current).getAsNumber();
++                .number(program.expressions(), current);
 +        // Native Molang converts bad arithmetic results to zero.
 +        return Float.isFinite(value) ? value : 0;
 +    }
@@ -5526,6 +5535,21 @@ index 0000000000000000000000000000000000000000..401449474b329870e09bf88e93ffa5fd
 +            return access.object() instanceof IdentifierExpression object
 +                    && (object.name().equalsIgnoreCase("query")
 +                            || object.name().equalsIgnoreCase("q"));
++        }
++    }
++
++    /** The query table. Each name keeps one bound function, so compiled calls keep the function they read. */
++    private static final class Queries implements MoLangEngine.StableMembers {
++        private final BedrockMolang runtime;
++        private final Map<String, ObjectProperty> bound = new HashMap<>();
++
++        private Queries(final BedrockMolang runtime) {
++            this.runtime = runtime;
++        }
++
++        @Override
++        public ObjectProperty getProperty(final String name) {
++            return this.bound.computeIfAbsent(name, this.runtime::queryProperty);
 +        }
 +    }
 +}
@@ -5710,10 +5734,10 @@ index 0000000000000000000000000000000000000000..c339c22d224e2d7b8b31f7f6197458c7
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangVariables.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangVariables.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..98fa110f07a26932ae5c530ec859b21df114d711
+index 0000000000000000000000000000000000000000..27a9923e284449f83dc35fb97aedadfb6f7bafef
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolangVariables.java
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,276 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -5724,6 +5748,7 @@ index 0000000000000000000000000000000000000000..98fa110f07a26932ae5c530ec859b21d
 +import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 +import net.raphimc.viabedrock.api.model.MolangVariables;
 +import net.raphimc.viabedrock.api.util.MoLangEngine;
++import net.raphimc.viabedrock.api.util.MoLangSlots;
 +import org.redlance.mocha.runtime.value.NumberValue;
 +import org.redlance.mocha.runtime.value.MutableObjectBinding;
 +import org.redlance.mocha.runtime.value.ObjectProperty;
@@ -5737,7 +5762,7 @@ index 0000000000000000000000000000000000000000..98fa110f07a26932ae5c530ec859b21d
 +
 +/** Native hashed variables copy struct values and retain case-sensitive members. */
 +// Mocha assignments dispatch only to MutableObjectBinding, including nested member writes.
-+final class BedrockMolangVariables extends MutableObjectBinding implements MoLangEngine.KeyedMembers {
++final class BedrockMolangVariables extends MutableObjectBinding implements MoLangEngine.KeyedMembers, MoLangEngine.SlottedMembers {
 +    /**
 +     * Native Molang reads a variable or member that was never assigned as zero. It must also stay traversable,
 +     * because vanilla controllers index arrays with a variable path that only exists on some variants, such as
@@ -5748,7 +5773,14 @@ index 0000000000000000000000000000000000000000..98fa110f07a26932ae5c530ec859b21d
 +    // Expressions use a fixed set of names, and every variable read otherwise built and hashed a new string.
 +    private static final Map<String, Long> ROOT_HASHES = new ConcurrentHashMap<>();
 +    private static final Map<String, Long> MEMBER_HASHES = new ConcurrentHashMap<>();
-+    private final Long2ObjectOpenHashMap<ObjectProperty> properties = new Long2ObjectOpenHashMap<>();
++    /*
++     * Every root variable hash gets one process-wide slot, so compiled scripts read and write an array instead of
++     * a hash map and store numbers without boxing them. Servers can send arbitrary hashes, so the registry is
++     * bounded and later hashes use the overflow map.
++     */
++    private static final MoLangSlots.Registry<Long> SLOTS = new MoLangSlots.Registry<>(1 << 16);
++    private final MoLangSlots slots = new MoLangSlots();
++    private final Long2ObjectOpenHashMap<ObjectProperty> overflow = new Long2ObjectOpenHashMap<>();
 +    // Names come from parsed scripts, so a scope resolves each name instance's hash once. Paths split at runtime
 +    // bring new instances, so the cache stays small and starts over when full.
 +    private final Map<String, Long> hashes = new IdentityHashMap<>();
@@ -5778,6 +5810,12 @@ index 0000000000000000000000000000000000000000..98fa110f07a26932ae5c530ec859b21d
 +        return rootHash(name);
 +    }
 +
++    /** A root variable the host writes on every frame, resolved to its slot once. */
++    static Handle handle(final String name) {
++        final long key = rootHash(name);
++        return new Handle(key, SLOTS.index(key));
++    }
++
 +    private Long hash(final String name) {
 +        Long hash = this.hashes.get(name);
 +        if (hash == null) {
@@ -5805,7 +5843,10 @@ index 0000000000000000000000000000000000000000..98fa110f07a26932ae5c530ec859b21d
 +
 +    @Override
 +    public ObjectProperty property(final long key) {
-+        return this.properties.getOrDefault(key, UNSET_PROPERTY);
++        final int slot = SLOTS.find(key);
++        if (slot < 0) return this.overflow.getOrDefault(key, UNSET_PROPERTY);
++        final Value value = this.slots.value(slot);
++        return value == null ? UNSET_PROPERTY : ObjectProperty.property(value, false);
 +    }
 +
 +    @Override
@@ -5813,6 +5854,51 @@ index 0000000000000000000000000000000000000000..98fa110f07a26932ae5c530ec859b21d
 +        if (this.blocked()) return false;
 +        this.put(key, value);
 +        return true;
++    }
++
++    @Override
++    public int memberSlot(final String name) {
++        return SLOTS.index(rootHash(name));
++    }
++
++    /** Every slot reads as a member, because an unset variable reads as the unset value. */
++    @Override
++    public boolean has(final int slot) {
++        return true;
++    }
++
++    @Override
++    public float number(final int slot) {
++        return this.slots.number(slot);
++    }
++
++    @Override
++    public boolean test(final int slot) {
++        return this.slots.test(slot);
++    }
++
++    @Override
++    public Value value(final int slot) {
++        final Value value = this.slots.value(slot);
++        return value == null ? UNSET : value;
++    }
++
++    @Override
++    public boolean set(final int slot, final Value value) {
++        if (this.blocked()) return false;
++        this.slots.set(slot, value == null ? null : copy(value));
++        return true;
++    }
++
++    @Override
++    public boolean set(final int slot, final float number) {
++        if (this.blocked()) return false;
++        this.slots.set(slot, number);
++        return true;
++    }
++
++    boolean set(final Handle handle, final float number) {
++        return handle.slot() >= 0 ? this.set(handle.slot(), number) : this.set(handle.key(), NumberValue.of(number));
 +    }
 +
 +    void setPath(final String name, final Value value) {
@@ -5829,12 +5915,15 @@ index 0000000000000000000000000000000000000000..98fa110f07a26932ae5c530ec859b21d
 +    }
 +
 +    private void put(final long hash, final Value value) {
-+        if (value == null) this.properties.remove(hash);
-+        else this.properties.put(hash, ObjectProperty.property(copy(value), false));
++        final int slot = SLOTS.index(hash);
++        if (slot >= 0) this.slots.set(slot, value == null ? null : copy(value));
++        else if (value == null) this.overflow.remove(hash);
++        else this.overflow.put(hash, ObjectProperty.property(copy(value), false));
 +    }
 +
 +    void setAllFrom(final BedrockMolangVariables source) {
-+        source.properties.long2ObjectEntrySet().fastForEach(entry -> this.put(entry.getLongKey(), entry.getValue().value()));
++        this.slots.putAll(source.slots, BedrockMolangVariables::copy);
++        source.overflow.long2ObjectEntrySet().fastForEach(entry -> this.put(entry.getLongKey(), entry.getValue().value()));
 +    }
 +
 +    void apply(final MolangVariables source) {
@@ -5919,6 +6008,10 @@ index 0000000000000000000000000000000000000000..98fa110f07a26932ae5c530ec859b21d
 +            else this.properties.put(key, ObjectProperty.property(copy(value), false));
 +            return true;
 +        }
++    }
++
++    /** A root variable's key with its slot, or -1 when the registry was full. */
++    record Handle(long key, int slot) {
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlockUpdates.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockNativeBlockUpdates.java
@@ -6729,7 +6822,7 @@ index 0000000000000000000000000000000000000000..3b1e5bb8c6373d12c18888dbcc44b9a2
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleCurves.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleCurves.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..33d0ab56082468ac5ce0f614a95054a1efcc5534
+index 0000000000000000000000000000000000000000..d621053c6c2d73be6a9e1ef6c7a1d82c0d1d86e9
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleCurves.java
 @@ -0,0 +1,177 @@
@@ -6754,13 +6847,13 @@ index 0000000000000000000000000000000000000000..33d0ab56082468ac5ce0f614a95054a1
 +/** Particle render curves, including the target client's evaluation order and float arithmetic. */
 +final class BedrockParticleCurves {
 +
-+    // Particles apply every curve on each render, so the variables are written through precomputed keys in name order.
++    // Particles apply every curve on each render, so the variables are written through precomputed slots in name order.
 +    private final Curve[] order;
-+    private final long[] keys;
++    private final BedrockMolangVariables.Handle[] keys;
 +
 +    private BedrockParticleCurves(final Map<String, Curve> curves) {
 +        this.order = curves.values().toArray(Curve[]::new);
-+        this.keys = curves.keySet().stream().mapToLong(BedrockMolang::variableKey).toArray();
++        this.keys = curves.keySet().stream().map(BedrockMolang::variableHandle).toArray(BedrockMolangVariables.Handle[]::new);
 +    }
 +
 +    static BedrockParticleCurves read(final JsonElement value) throws IOException {

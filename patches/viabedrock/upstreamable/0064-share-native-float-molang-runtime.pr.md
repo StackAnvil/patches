@@ -8,13 +8,15 @@ Move the interpreter migration, native trigonometry, parser and control-flow bou
 
 Share float arithmetic and native expression behavior across protocol and rendering consumers. Preserve assignment results, scope lifetimes, evaluation order, and unavailable-query semantics.
 
+Hot expression lists get generated hidden classes through `java.lang.classfile`, which needs Java 24 or later and comes from the Java 25 baseline. Generated code reuses the closures' operations and falls back to a closure for any form it does not emit. Set `viabedrock.molang.interpretOnly` to keep only the closures. Variable slot registries are process-wide and bounded, so later names use the map storage.
+
 Prerequisites:
 
 - viabedrock/0000-adopt-java-25-language-baseline.patch: Adopt Java 25 before the float interpreter runtime.
 
 ## Validation and remaining limits
 
-Regression coverage includes `BedrockTrigonometryTest`, `MoLangAssignmentResultTest`, `MoLangEngineTest`, `MoLangMathTest`.
+Regression coverage includes `BedrockTrigonometryTest`, `MoLangAssignmentResultTest`, `MoLangBytecodeTest`, `MoLangEngineTest`, `MoLangMathTest`. `MoLangBytecodeTest` compares generated classes with the closures over fixed forms and seeded random programs.
 
 Controlled native references cover specific arithmetic, curves, assignments, and query boundaries. They do not establish every Molang expression or rendered actor result.
 
