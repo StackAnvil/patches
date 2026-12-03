@@ -768,12 +768,24 @@ ground. Riding players, channels without replay and ticks outside the
 retained inputs keep the previous Java teleport. The native exclusion
 tags and the final transfer acceptance gate remain unidentified.
 
-Recover admitted shallow ActorMove overlaps before the later requested axes.
+Recover admitted shallow ActorMove overlaps in every axis pass.
 The original 1.26.60.5 contact kernel selects the least penetration with
 X/Y/Z tie order, admits the policy boundary inclusively, and traverses
-colliders backwards for each Y/X/Z pass. Preserve float body stores and
+colliders backwards for each Y/X/Z pass. Each pass starts from the box
+that the earlier passes moved, so a later pass snaps a body that an
+earlier pass left just inside a face. Preserve float body stores and
 accumulated recovery when a later axis moves away. Return to ordinary
-contact clipping when no initial overlap fits the supplied allowance.
+contact clipping when no pass meets an overlap that fits the supplied
+allowance.
+
+Original ActorMove callback 0x147b42620 (REA control ev_172df9ef) shows
+the mid-solve case: a body pushed out of a stone column at maxX
+35.100006 with request -0.1 ends its X pass 7.6E-6 inside the face, and
+the Z pass adds that depth, so the result is -0.10000763 and the box
+stores maxX 35.0. Contact distances at or below 1.0E-6 (the constants at
+0x14f16c2b0 and 0x14efbf048 in 0x142d34050) are not overlaps. Native
+1.26.60.5 stopped on that face in every capture, while initial-only
+admission left the body inside.
 
 A fresh local-player trace observes flags 0x10, an empty exclusion list
 and allowance 0.01 on all axes. Original callback controls cover mirrored
@@ -1096,10 +1108,10 @@ index 0000000000000000000000000000000000000000..2df5cf0f4aa6922d60aac39d9645c1c8
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CollisionContact.java b/src/main/java/net/raphimc/viabedrock/api/model/CollisionContact.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d27747160f7e34a422f6198d6efc17f2982009bc
+index 0000000000000000000000000000000000000000..dc54f57a5bfecd7882243cce09837b8c51003ce2
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/CollisionContact.java
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,156 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1120,22 +1132,13 @@ index 0000000000000000000000000000000000000000..d27747160f7e34a422f6198d6efc17f2
 +    }
 +
 +    /**
-+     * Resolves Y, X, then Z using native float stores when an initial overlap fits the supplied per-axis allowance.
-+     * Returns null otherwise so a caller can retain its ordinary contact path and its precise face boundaries.
++     * Resolves Y, X, then Z using native float stores when an overlap fits the supplied per-axis allowance at the
++     * start of any pass, including one that an earlier pass leaves just inside a face. Returns null otherwise so a
++     * caller can retain its ordinary contact path and its precise face boundaries.
 +     */
 +    public static Position3f recover(final Box body, final Position3f requested, final List<Box> obstacles,
 +                                     final Position3f allowance) {
-+        boolean admitted = false;
-+        for (final Box obstacle : obstacles) {
-+            final Overlap overlap = overlap(obstacle, body);
-+            if (overlap != null && overlap.depth <= component(allowance, overlap.axis)) {
-+                admitted = true;
-+                break;
-+            }
-+        }
-+        if (!admitted) {
-+            return null;
-+        }
++        boolean recovered = false;
 +        Box moving = body;
 +        Position3f result = Position3f.ZERO;
 +        for (final int axis : new int[]{1, 0, 2}) {
@@ -1147,6 +1150,7 @@ index 0000000000000000000000000000000000000000..d27747160f7e34a422f6198d6efc17f2
 +                if (overlap == null || overlap.depth > component(allowance, overlap.axis)) {
 +                    motion = clip(obstacle, moving, motion);
 +                } else {
++                    recovered = true;
 +                    final float current = component(motion, overlap.axis);
 +                    motion = with(motion, overlap.axis, overlap.amount > 0F
 +                            ? Math.max(current, overlap.amount) : Math.min(current, overlap.amount));
@@ -1156,7 +1160,7 @@ index 0000000000000000000000000000000000000000..d27747160f7e34a422f6198d6efc17f2
 +            moving = new Box(moving.minX + motion.x(), moving.minY + motion.y(), moving.minZ + motion.z(),
 +                    moving.maxX + motion.x(), moving.maxY + motion.y(), moving.maxZ + motion.z());
 +        }
-+        return result;
++        return recovered ? result : null;
 +    }
 +
 +    private static Overlap overlap(final Box obstacle, final Box moving) {
@@ -6605,10 +6609,10 @@ index 0000000000000000000000000000000000000000..a3173cc033a6bf5b527312573676302f
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CollisionContactTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CollisionContactTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..af59f504dd9ee283e2083b4cbc816c545448f54f
+index 0000000000000000000000000000000000000000..ca5fe8a1aae0f7299df167d9be8dccca78e803ba
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/CollisionContactTest.java
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,112 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -6647,6 +6651,21 @@ index 0000000000000000000000000000000000000000..af59f504dd9ee283e2083b4cbc816c54
 +                new Position3f(0.01F, 0.01F, 0.01F));
 +        // The zero Y pass first recovers X; the X pass then adds the movement away.
 +        assertEquals(new Position3f(Float.intBitsToFloat(0xBDD70A3D), 0F, 0F), result);
++    }
++
++    @Test
++    void snapsOntoTheFaceThatAnEarlierPassLeavesJustInside() {
++        // Original 1.26.60.5 ActorMove: a body pushed out of a stone column ends its X pass 7.6E-6 inside the face.
++        final CollisionContact.Box body = new CollisionContact.Box(Float.intBitsToFloat(0x420A0002), 121F, 10.3F,
++                Float.intBitsToFloat(0x420C6668), 122.8F, 10.9F);
++        final List<CollisionContact.Box> obstacles = List.of(
++                new CollisionContact.Box(34F, 120F, 10F, 35F, 121F, 11F),
++                new CollisionContact.Box(35F, 120F, 10F, 36F, 121F, 11F),
++                new CollisionContact.Box(35F, 121F, 10F, 36F, 122F, 11F),
++                new CollisionContact.Box(35F, 122F, 10F, 36F, 123F, 11F));
++        final Position3f result = CollisionContact.recover(body, new Position3f(-0.1F, -0.0784F, 0F), obstacles,
++                new Position3f(0.01F, 0.01F, 0.01F));
++        assertEquals(new Position3f(Float.intBitsToFloat(0xBDCCD0CD), 0F, 0F), result);
 +    }
 +
 +    @Test
