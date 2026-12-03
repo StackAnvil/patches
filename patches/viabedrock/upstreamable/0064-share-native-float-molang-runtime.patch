@@ -111,6 +111,26 @@ restart() begins each group with fresh temporaries. Particles evaluate a
 billboard group every frame, and copying the scope for each group took
 8.8% of render-thread samples in Galaxite's winter hub on a mini PC.
 
+Numeric expressions run over primitive floats. Constants, arithmetic,
+comparisons, logic, negation, equality between numbers and ternaries
+with numeric branches produce a float without boxing it. The result slot
+boxes a number only when a store or loop reads it, and a variable read
+records its property without allocating a closure. Before this, every
+operation allocated a NumberValue and every read allocated a lambda.
+
+The math extension defines the library's pure functions over the same
+MochaMath and Math methods. The library binds its math through
+reflection, so each boxed call also paid a reflective invocation. A call
+to one of these functions evaluates its arguments as floats, reads
+absent arguments as zero and skips arguments past its arity, like the
+library. A math binding other than this extension keeps the boxed call.
+Random functions and constants still come from the library.
+
+Performance: three vanilla 1.26.60 particle expressions, evaluated
+through the add-on's particle runtime on one desktop, took 75, 99 and
+171 ns per evaluation before and 36, 45 and 64 ns after. BDS 1.26.66.1
+evaluates the same expressions in under 2, 11 to 13 and 21 to 28 ns.
+
 diff --git a/build.gradle b/build.gradle
 index b433749a1f91b0684cdf3e74022caa33f6be569a..e6e7361d029f94e4371224102817b638c285cdae 100644
 --- a/build.gradle
@@ -271,10 +291,10 @@ index 0000000000000000000000000000000000000000..cafca05f88d60fdd5b562cbd9da6db32
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050b79eae47
+index 0000000000000000000000000000000000000000..d6f89218640ed3eced31799f3a6651e6f2d0e981
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangControlFlow.java
-@@ -0,0 +1,953 @@
+@@ -0,0 +1,1174 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -317,7 +337,6 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +import java.util.RandomAccess;
 +import java.util.Set;
 +import java.util.function.BiConsumer;
-+import java.util.function.Supplier;
 +
 +/** Compiles native Molang result slots and control flow into bounded host evaluation. */
 +final class MoLangControlFlow {
@@ -558,7 +577,7 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +                throw FlowSignal.UNDEFINED;
 +            }
 +            final Value value = property.value();
-+            result.reference = () -> requireProperty(binding, name);
++            result.reference(binding, name);
 +            return value;
 +        });
 +        bind.accept(STORE, (Function<Object>) (context, arguments) -> {
@@ -694,10 +713,7 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +    @SuppressWarnings("unchecked")
 +    private static Node compile(final Expression expression) {
 +        return switch (expression) {
-+            case FloatExpression number -> {
-+                final Value value = NumberValue.of(number.value());
-+                yield _ -> value;
-+            }
++            case FloatExpression number -> new Constant(number.value());
 +            case StringExpression string -> {
 +                final Value value = StringValue.of(string.value());
 +                yield _ -> value;
@@ -729,19 +745,29 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +                final Node index = compile(array.index());
 +                yield frame -> {
 +                    final Value source = values.eval(frame);
-+                    final Value position = index.eval(frame);
++                    final float position = index.number(frame);
 +                    if (!(source instanceof ArrayValue list)) {
 +                        return Value.nil();
 +                    }
 +                    final Value[] items = list.values();
-+                    return items[Math.max(0, (int) position.getAsNumber()) % items.length];
++                    return items[Math.max(0, (int) position) % items.length];
 +                };
 +            }
 +            case UnaryExpression unary -> {
 +                final Node value = compile(unary.expression());
 +                yield switch (unary.op()) {
-+                    case LOGICAL_NEGATION -> frame -> Value.of(!value.eval(frame).getAsBoolean());
-+                    case ARITHMETICAL_NEGATION -> frame -> NumberValue.of(-value.eval(frame).getAsNumber());
++                    case LOGICAL_NEGATION -> new NumberNode() {
++                        @Override
++                        public float number(final Frame frame) {
++                            return value.test(frame) ? 0F : 1F;
++                        }
++                    };
++                    case ARITHMETICAL_NEGATION -> new NumberNode() {
++                        @Override
++                        public float number(final Frame frame) {
++                            return -value.number(frame);
++                        }
++                    };
 +                    default -> interpreted(expression);
 +                };
 +            }
@@ -751,8 +777,16 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +                final Node whenFalse = compile(ternary.falseExpression());
 +                final boolean trueBlock = ternary.trueExpression() instanceof ExecutionScopeExpression;
 +                final boolean falseBlock = ternary.falseExpression() instanceof ExecutionScopeExpression;
++                if (!trueBlock && !falseBlock && whenTrue.numeric() && whenFalse.numeric()) {
++                    yield new NumberNode() {
++                        @Override
++                        public float number(final Frame frame) {
++                            return condition.test(frame) ? whenTrue.number(frame) : whenFalse.number(frame);
++                        }
++                    };
++                }
 +                yield frame -> {
-+                    final boolean test = condition.eval(frame).getAsBoolean();
++                    final boolean test = condition.test(frame);
 +                    final Value value = (test ? whenTrue : whenFalse).eval(frame);
 +                    return (test ? trueBlock : falseBlock) && value instanceof Function<?> block
 +                        ? Value.of(((Function<Object>) block).evaluate(frame)) : value;
@@ -787,26 +821,70 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +        final Node left = compile(binary.left());
 +        final Node right = compile(binary.right());
 +        return switch (binary.op()) {
-+            case AND -> frame -> Value.of(left.eval(frame).getAsBoolean() && right.eval(frame).getAsBoolean());
-+            case OR -> frame -> Value.of(left.eval(frame).getAsBoolean() || right.eval(frame).getAsBoolean());
-+            case LT -> frame -> Value.of(left.eval(frame).getAsNumber() < right.eval(frame).getAsNumber());
-+            case LTE -> frame -> Value.of(left.eval(frame).getAsNumber() <= right.eval(frame).getAsNumber());
-+            case GT -> frame -> Value.of(left.eval(frame).getAsNumber() > right.eval(frame).getAsNumber());
-+            case GTE -> frame -> Value.of(left.eval(frame).getAsNumber() >= right.eval(frame).getAsNumber());
-+            case ADD -> frame -> {
-+                final Value first = left.eval(frame);
-+                final Value second = right.eval(frame);
-+                return NumberValue.of(first.getAsNumber() + second.getAsNumber());
++            case AND -> new NumberNode() {
++                @Override
++                public float number(final Frame frame) {
++                    return left.test(frame) && right.test(frame) ? 1F : 0F;
++                }
 +            };
-+            case SUB -> frame -> NumberValue.of(left.eval(frame).getAsNumber() - right.eval(frame).getAsNumber());
-+            case MUL -> frame -> NumberValue.of(left.eval(frame).getAsNumber() * right.eval(frame).getAsNumber());
-+            case DIV -> frame -> {
-+                final float dividend = left.eval(frame).getAsNumber();
-+                final float divisor = right.eval(frame).getAsNumber();
-+                return NumberValue.of(divisor == 0F ? 0F : dividend / divisor);
++            case OR -> new NumberNode() {
++                @Override
++                public float number(final Frame frame) {
++                    return left.test(frame) || right.test(frame) ? 1F : 0F;
++                }
++            };
++            case LT -> new NumberNode() {
++                @Override
++                public float number(final Frame frame) {
++                    return left.number(frame) < right.number(frame) ? 1F : 0F;
++                }
++            };
++            case LTE -> new NumberNode() {
++                @Override
++                public float number(final Frame frame) {
++                    return left.number(frame) <= right.number(frame) ? 1F : 0F;
++                }
++            };
++            case GT -> new NumberNode() {
++                @Override
++                public float number(final Frame frame) {
++                    return left.number(frame) > right.number(frame) ? 1F : 0F;
++                }
++            };
++            case GTE -> new NumberNode() {
++                @Override
++                public float number(final Frame frame) {
++                    return left.number(frame) >= right.number(frame) ? 1F : 0F;
++                }
++            };
++            case ADD -> new NumberNode() {
++                @Override
++                public float number(final Frame frame) {
++                    return left.number(frame) + right.number(frame);
++                }
++            };
++            case SUB -> new NumberNode() {
++                @Override
++                public float number(final Frame frame) {
++                    return left.number(frame) - right.number(frame);
++                }
++            };
++            case MUL -> new NumberNode() {
++                @Override
++                public float number(final Frame frame) {
++                    return left.number(frame) * right.number(frame);
++                }
++            };
++            case DIV -> new NumberNode() {
++                @Override
++                public float number(final Frame frame) {
++                    final float dividend = left.number(frame);
++                    final float divisor = right.number(frame);
++                    return divisor == 0F ? 0F : dividend / divisor;
++                }
 +            };
 +            case CONDITIONAL -> frame -> {
-+                if (!left.eval(frame).getAsBoolean()) {
++                if (!left.test(frame)) {
 +                    return NumberValue.zero();
 +                }
 +                final Value value = right.eval(frame);
@@ -828,12 +906,21 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +            }
 +            case EQ, NEQ -> {
 +                final boolean equal = binary.op() == BinaryExpression.Op.EQ;
-+                yield frame -> {
-+                    final Value first = left.eval(frame);
-+                    final Value second = right.eval(frame);
-+                    final boolean same = first instanceof StringValue firstString && second instanceof StringValue secondString
-+                        ? firstString.value().equals(secondString.value()) : first.getAsNumber() == second.getAsNumber();
-+                    return Value.of(same == equal);
++                final boolean numbers = left.numeric() && right.numeric();
++                yield new NumberNode() {
++                    @Override
++                    public float number(final Frame frame) {
++                        final boolean same;
++                        if (numbers) {
++                            same = left.number(frame) == right.number(frame);
++                        } else {
++                            final Value first = left.eval(frame);
++                            final Value second = right.eval(frame);
++                            same = first instanceof StringValue firstString && second instanceof StringValue secondString
++                                ? firstString.value().equals(secondString.value()) : first.getAsNumber() == second.getAsNumber();
++                        }
++                        return same == equal ? 1F : 0F;
++                    }
 +                };
 +            }
 +            default -> interpreted(binary);
@@ -856,7 +943,7 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +        final Node function = compile(call.function());
 +        final Node[] values = compileAll(arguments);
 +        final Expression[] sources = arguments.toArray(Expression[]::new);
-+        return frame -> {
++        final Node generic = frame -> {
 +            final Value callee = function.eval(frame);
 +            if (!(callee instanceof Function<?> target)) {
 +                return Value.nil();
@@ -864,6 +951,10 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +            final Value value = ((Function<Object>) target).evaluate(frame, new Arguments(frame, values, sources));
 +            return value == null ? Value.nil() : value;
 +        };
++        if (math(call.function()) && call.function() instanceof AccessExpression access && MoLangMath.numeric(access.property())) {
++            return new MathCall(compile(access.object()), access.property(), values, generic);
++        }
++        return generic;
 +    }
 +
 +    /** The lowered control-flow calls with their bound semantics from {@link #functions} and the evaluation's equality. */
@@ -876,6 +967,16 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +                    return null;
 +                }
 +                final Node value = compile(arguments.getFirst());
++                if (value.numeric()) {
++                    return new NumberNode() {
++                        @Override
++                        public float number(final Frame frame) {
++                            final float result = value.number(frame);
++                            frame.result.number(result);
++                            return result;
++                        }
++                    };
++                }
 +                return frame -> {
 +                    final Value result = value.eval(frame);
 +                    frame.result.set(result);
@@ -903,7 +1004,7 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +                        throw FlowSignal.UNDEFINED;
 +                    }
 +                    final Value value = found.value();
-+                    frame.result.reference = () -> requireProperty(binding, key);
++                    frame.result.reference(binding, key);
 +                    return value;
 +                };
 +            }
@@ -915,9 +1016,16 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +                final String property = target.property();
 +                final MemberSlot slot = new MemberSlot(property);
 +                final Node value = compile(arguments.get(1));
++                final boolean number = value.numeric();
 +                return frame -> {
-+                    final Value evaluated = value.eval(frame);
-+                    final Value stored = evaluated instanceof NumberValue && !Float.isFinite(evaluated.getAsNumber()) ? NumberValue.zero() : evaluated;
++                    final Value stored;
++                    if (number) {
++                        final float evaluated = value.number(frame);
++                        stored = Float.isFinite(evaluated) ? NumberValue.of(evaluated) : NumberValue.zero();
++                    } else {
++                        final Value evaluated = value.eval(frame);
++                        stored = evaluated instanceof NumberValue && !Float.isFinite(evaluated.getAsNumber()) ? NumberValue.zero() : evaluated;
++                    }
 +                    final Value binding = object.eval(frame);
 +                    if (binding instanceof MoLangEngine.KeyedMembers keyed) {
 +                        keyed.set(slot.key(keyed), stored);
@@ -978,7 +1086,7 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +                final Node times = compile(arguments.get(0));
 +                final Node body = compile(arguments.get(1));
 +                return frame -> {
-+                    float remaining = times.eval(frame).getAsNumber();
++                    float remaining = times.number(frame);
 +                    final Value block = body.eval(frame);
 +                    while (remaining > 0F) {
 +                        if (!frame.runtime.iteration(frame, block)) {
@@ -1019,12 +1127,19 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +                }
 +                final Node left = compile(arguments.get(0));
 +                final Node right = compile(arguments.get(1));
-+                return frame -> {
-+                    final Value first = left.eval(frame);
-+                    final Value second = right.eval(frame);
-+                    return Value.of(first != null && second != null && (first.isString() || second.isString()
-+                        ? first.isString() && second.isString() && first.getAsString().equals(second.getAsString())
-+                        : first.getAsNumber() == second.getAsNumber()));
++                final boolean numbers = left.numeric() && right.numeric();
++                return new NumberNode() {
++                    @Override
++                    public float number(final Frame frame) {
++                        if (numbers) {
++                            return left.number(frame) == right.number(frame) ? 1F : 0F;
++                        }
++                        final Value first = left.eval(frame);
++                        final Value second = right.eval(frame);
++                        return first != null && second != null && (first.isString() || second.isString()
++                            ? first.isString() && second.isString() && first.getAsString().equals(second.getAsString())
++                            : first.getAsNumber() == second.getAsNumber()) ? 1F : 0F;
++                    }
 +                };
 +            }
 +            default -> {
@@ -1069,9 +1184,115 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +
 +    }
 +
++    /**
++     * A compiled expression. Numeric nodes produce their float without boxing it, so arithmetic over them allocates
++     * nothing. {@link #number} and {@link #test} always equal converting {@link #eval}, with the same side effects.
++     */
 +    @FunctionalInterface
 +    private interface Node {
 +        Value eval(Frame frame);
++
++        default float number(final Frame frame) {
++            return this.eval(frame).getAsNumber();
++        }
++
++        default boolean test(final Frame frame) {
++            return this.eval(frame).getAsBoolean();
++        }
++
++        /** Whether {@link #eval} always answers a number, so a float can stand for its value. */
++        default boolean numeric() {
++            return false;
++        }
++    }
++
++    private abstract static class NumberNode implements Node {
++        @Override
++        public Value eval(final Frame frame) {
++            return NumberValue.of(this.number(frame));
++        }
++
++        @Override
++        public abstract float number(Frame frame);
++
++        @Override
++        public boolean test(final Frame frame) {
++            return this.number(frame) != 0F;
++        }
++
++        @Override
++        public boolean numeric() {
++            return true;
++        }
++    }
++
++    private static final class Constant extends NumberNode {
++
++        private final float number;
++        private final Value value;
++
++        private Constant(final float number) {
++            this.number = number;
++            this.value = NumberValue.of(number);
++        }
++
++        @Override
++        public Value eval(final Frame frame) {
++            return this.value;
++        }
++
++        @Override
++        public float number(final Frame frame) {
++            return this.number;
++        }
++
++    }
++
++    /**
++     * A math call whose function can run over floats. The binding is resolved again only when the scope's math
++     * changes, and a binding that is not the library's math runs the boxed call.
++     */
++    private static final class MathCall extends NumberNode {
++
++        private final Node math;
++        private final String name;
++        private final Node[] arguments;
++        private final Node generic;
++        private MathBinding binding;
++
++        private MathCall(final Node math, final String name, final Node[] arguments, final Node generic) {
++            this.math = math;
++            this.name = name;
++            this.arguments = arguments;
++            this.generic = generic;
++        }
++
++        @Override
++        public float number(final Frame frame) {
++            final Value math = this.math.eval(frame);
++            MathBinding binding = this.binding;
++            if (binding == null || binding.math != math) {
++                binding = new MathBinding(math, math instanceof ObjectValue object ? MoLangMath.numeric(object, this.name) : null);
++                this.binding = binding;
++            }
++            final MoLangMath.Numeric function = binding.function;
++            if (function == null) {
++                return this.generic.eval(frame).getAsNumber();
++            }
++            final int arity = function.arity();
++            final float first = arity > 0 ? this.argument(frame, 0) : 0F;
++            final float second = arity > 1 ? this.argument(frame, 1) : 0F;
++            final float third = arity > 2 ? this.argument(frame, 2) : 0F;
++            return function.body().apply(first, second, third);
++        }
++
++        private float argument(final Frame frame, final int index) {
++            return index < this.arguments.length ? this.arguments[index].number(frame) : 0F;
++        }
++
++    }
++
++    private record MathBinding(Value math, MoLangMath.Numeric function) {
 +    }
 +
 +    /** The evaluation context of compiled closures. Host functions receive it like the interpreter. */
@@ -1162,17 +1383,37 @@ index 0000000000000000000000000000000000000000..17dd75925aef561e5fe8a76ac2c68050
 +    /** Keep the selected variable slot live while expression operands receive value snapshots. */
 +    static final class Result {
 +
++        // A number is boxed only when the slot is read as a value.
 +        private Value value = NumberValue.zero();
++        private float number;
 +        // A property read keeps its reference, so a later store sees the property's current value.
-+        private Supplier<Value> reference;
++        private ObjectValue referenceObject;
++        private String referenceName;
 +
 +        private void set(final Value value) {
 +            this.value = value;
-+            this.reference = null;
++            this.referenceObject = null;
++        }
++
++        private void number(final float number) {
++            this.value = null;
++            this.number = number;
++            this.referenceObject = null;
++        }
++
++        private void reference(final ObjectValue object, final String name) {
++            this.referenceObject = object;
++            this.referenceName = name;
 +        }
 +
 +        private Value value() {
-+            return this.reference != null ? this.reference.get() : this.value;
++            if (this.referenceObject != null) {
++                return requireProperty(this.referenceObject, this.referenceName);
++            }
++            if (this.value == null) {
++                this.value = NumberValue.of(this.number);
++            }
++            return this.value;
 +        }
 +
 +        void reset() {
@@ -1637,10 +1878,10 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..386eeb2c1deff26d71e37073a6541e27
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangMath.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangMath.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e39321555372893e05d8ca64b5b6fa05fcebaadb
+index 0000000000000000000000000000000000000000..1ca92954fb66c77283a3f3998ee847d2493e56d1
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangMath.java
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,338 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1648,6 +1889,7 @@ index 0000000000000000000000000000000000000000..e39321555372893e05d8ca64b5b6fa05
 + */
 +package net.raphimc.viabedrock.api.util;
 +
++import org.redlance.mocha.runtime.standard.MochaMath;
 +import org.redlance.mocha.runtime.value.Function;
 +import org.redlance.mocha.runtime.value.NumberValue;
 +import org.redlance.mocha.runtime.value.ObjectProperty;
@@ -1666,37 +1908,75 @@ index 0000000000000000000000000000000000000000..e39321555372893e05d8ca64b5b6fa05
 +
 +    private static final float PI = (float) Math.PI;
 +    private static final float TAU = 2F * PI;
++    /**
++     * The library's pure float functions under the names its math binding registers. The library binds them through
++     * reflection, so the extension defines them over the same methods.
++     */
++    private static final Map<String, Numeric> LIBRARY = Map.ofEntries(
++            Map.entry("abs", new Numeric(1, (value, _, _) -> Math.abs(value))),
++            Map.entry("acos", new Numeric(1, (value, _, _) -> MochaMath.acos(value))),
++            Map.entry("asin", new Numeric(1, (value, _, _) -> MochaMath.asin(value))),
++            Map.entry("atan", new Numeric(1, (value, _, _) -> MochaMath.atan(value))),
++            Map.entry("atan2", new Numeric(2, (y, x, _) -> MochaMath.atan2(y, x))),
++            Map.entry("ceil", new Numeric(1, (value, _, _) -> MochaMath.ceil(value))),
++            Map.entry("copy_sign", new Numeric(2, (magnitude, sign, _) -> MochaMath.copySign(magnitude, sign))),
++            Map.entry("cos", new Numeric(1, (value, _, _) -> MochaMath.cos(value))),
++            Map.entry("exp", new Numeric(1, (value, _, _) -> MochaMath.exp(value))),
++            Map.entry("floor", new Numeric(1, (value, _, _) -> MochaMath.floor(value))),
++            Map.entry("hermite_blend", new Numeric(1, (value, _, _) -> MochaMath.hermiteBlend(value))),
++            Map.entry("lerp", new Numeric(3, MochaMath::lerp)),
++            Map.entry("ln", new Numeric(1, (value, _, _) -> MochaMath.log(value))),
++            Map.entry("max", new Numeric(2, (first, second, _) -> Math.max(first, second))),
++            Map.entry("min", new Numeric(2, (first, second, _) -> Math.min(first, second))),
++            Map.entry("mod", new Numeric(2, (value, divisor, _) -> MochaMath.mod(value, divisor))),
++            Map.entry("pow", new Numeric(2, (base, exponent, _) -> MochaMath.pow(base, exponent))),
++            Map.entry("round", new Numeric(1, (value, _, _) -> MochaMath.round(value))),
++            Map.entry("sin", new Numeric(1, (value, _, _) -> MochaMath.sin(value))),
++            Map.entry("sqrt", new Numeric(1, (value, _, _) -> MochaMath.sqrt(value))),
++            Map.entry("trunc", new Numeric(1, (value, _, _) -> MochaMath.trunc(value))),
++            Map.entry("d2r", new Numeric(1, (value, _, _) -> MochaMath.d2r(value))),
++            Map.entry("r2d", new Numeric(1, (value, _, _) -> MochaMath.r2d(value))));
++    private static final Map<String, Numeric> NUMERIC = numeric();
 +    private static final Map<String, ObjectProperty> FUNCTIONS = functions();
 +
 +    private MoLangMath() {
 +    }
 +
 +    public static ObjectValue extend(final ObjectValue standard) {
-+        return name -> {
-+            final ObjectProperty property = FUNCTIONS.get(name.toLowerCase(Locale.ROOT));
-+            return property == null ? standard.getProperty(name) : property;
-+        };
++        return new Extended(standard);
++    }
++
++    /** Whether a math function name has a float form, before any binding resolves it. */
++    static boolean numeric(final String name) {
++        return NUMERIC.containsKey(name.toLowerCase(Locale.ROOT));
++    }
++
++    /** The float form of a math function as this binding resolves it, or null when the binding is not this extension. */
++    static Numeric numeric(final ObjectValue math, final String name) {
++        return math instanceof Extended ? NUMERIC.get(name.toLowerCase(Locale.ROOT)) : null;
++    }
++
++    private static Map<String, Numeric> numeric() {
++        final Map<String, Numeric> functions = new HashMap<>(LIBRARY);
++        functions.put("min_angle", new Numeric(1, (angle, _, _) -> minAngle(angle)));
++        functions.put("lerprotate", new Numeric(3, MoLangMath::lerpRotate));
++        // Native 1.26.60.5 results that differ from the library, measured with BDS 1.26.66.1 behavior pack probes.
++        functions.put("sign", new Numeric(1, (value, _, _) -> sign(value)));
++        functions.put("clamp", new Numeric(3, MoLangMath::clamp));
++        for (final Operation operation : Operation.values()) {
++            functions.put(operation.name().toLowerCase(Locale.ROOT), new Numeric(3, operation::evaluate));
++        }
++        return Map.copyOf(functions);
 +    }
 +
 +    private static Map<String, ObjectProperty> functions() {
 +        final Map<String, ObjectProperty> functions = new HashMap<>();
-+        functions.put("min_angle", ObjectProperty.property((Function<Object>) (_, arguments) ->
-+                NumberValue.of(minAngle(arguments.next().eval().getAsNumber())), true));
-+        functions.put("lerprotate", ObjectProperty.property((Function<Object>) (_, arguments) -> {
-+            final float start = arguments.next().eval().getAsNumber();
-+            final float end = arguments.next().eval().getAsNumber();
-+            final float progress = arguments.next().eval().getAsNumber();
-+            return NumberValue.of(lerpRotate(start, end, progress));
-+        }, true));
-+        // Native 1.26.60.5 results that differ from the library, measured with BDS 1.26.66.1 behavior pack probes.
-+        functions.put("sign", ObjectProperty.property((Function<Object>) (_, arguments) ->
-+                NumberValue.of(sign(arguments.next().eval().getAsNumber())), true));
-+        functions.put("clamp", ObjectProperty.property((Function<Object>) (_, arguments) -> {
-+            final float value = arguments.next().eval().getAsNumber();
-+            final float min = arguments.next().eval().getAsNumber();
-+            final float max = arguments.next().eval().getAsNumber();
-+            return NumberValue.of(clamp(value, min, max));
-+        }, true));
++        NUMERIC.forEach((name, numeric) -> functions.put(name, ObjectProperty.property((Function<Object>) (_, arguments) -> {
++            final float first = numeric.arity() > 0 ? arguments.next().eval().getAsNumber() : 0F;
++            final float second = numeric.arity() > 1 ? arguments.next().eval().getAsNumber() : 0F;
++            final float third = numeric.arity() > 2 ? arguments.next().eval().getAsNumber() : 0F;
++            return NumberValue.of(numeric.body().apply(first, second, third));
++        }, true)));
 +        functions.put("die_roll", ObjectProperty.property((Function<Object>) (_, arguments) -> {
 +            final float count = arguments.next().eval().getAsNumber();
 +            final float low = arguments.next().eval().getAsNumber();
@@ -1715,18 +1995,6 @@ index 0000000000000000000000000000000000000000..e39321555372893e05d8ca64b5b6fa05
 +            return NumberValue.of(randomInteger(low, high,
 +                    ThreadLocalRandom.current().nextLong((long) Math.floor(low), (long) Math.ceil(high) + 1L)));
 +        }, false));
-+        for (final Operation operation : Operation.values()) {
-+            final Function<Object> function =
-+                    (_, arguments) -> {
-+                        final float start = arguments.next().eval().getAsNumber();
-+                        final float end = arguments.next().eval().getAsNumber();
-+                        final float progress = arguments.next().eval().getAsNumber();
-+                        return NumberValue.of(operation.evaluate(start, end, progress));
-+                    };
-+            functions.put(
-+                    operation.name().toLowerCase(Locale.ROOT),
-+                    ObjectProperty.property(function, true));
-+        }
 +        return Map.copyOf(functions);
 +    }
 +
@@ -1932,6 +2200,23 @@ index 0000000000000000000000000000000000000000..e39321555372893e05d8ca64b5b6fa05
 +
 +    private static float elasticSine(final float phase) {
 +        return sine((phase - .075F) * TAU / .3F);
++    }
++
++    /** A pure math function over floats. Absent arguments read as zero and extra arguments are not evaluated. */
++    record Numeric(int arity, Body body) {
++    }
++
++    @FunctionalInterface
++    interface Body {
++        float apply(float first, float second, float third);
++    }
++
++    private record Extended(ObjectValue standard) implements ObjectValue {
++        @Override
++        public ObjectProperty getProperty(final String name) {
++            final ObjectProperty property = FUNCTIONS.get(name.toLowerCase(Locale.ROOT));
++            return property == null ? this.standard.getProperty(name) : property;
++        }
 +    }
 +
 +}
@@ -3342,10 +3627,10 @@ index 0000000000000000000000000000000000000000..74c4a6f1511ed498d15afd156f6a810c
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/util/MoLangMathTest.java b/src/test/java/net/raphimc/viabedrock/api/util/MoLangMathTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..502c337768d91ad76a7166096a9ea757cbbf485c
+index 0000000000000000000000000000000000000000..2378327a4c0aca4b920989a448d8a747a398e172
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/util/MoLangMathTest.java
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,205 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -3359,7 +3644,10 @@ index 0000000000000000000000000000000000000000..502c337768d91ad76a7166096a9ea757
 +import org.redlance.mocha.parser.ast.Expression;
 +import org.redlance.mocha.runtime.MolangInterpreter;
 +import org.redlance.mocha.runtime.Scope;
++import org.redlance.mocha.runtime.value.Function;
 +import org.redlance.mocha.runtime.value.MutableObjectBinding;
++import org.redlance.mocha.runtime.value.NumberValue;
++import org.redlance.mocha.runtime.value.ObjectValue;
 +import org.redlance.mocha.runtime.value.Value;
 +
 +import java.nio.file.Files;
@@ -3373,6 +3661,67 @@ index 0000000000000000000000000000000000000000..502c337768d91ad76a7166096a9ea757
 +import static org.junit.jupiter.api.Assertions.*;
 +
 +class MoLangMathTest {
++
++    @Test
++    void libraryMathKeepsTheLibraryResultsWithoutItsReflectiveCalls() throws Exception {
++        final Object[][] calls = {
++            {"abs", -2.5F}, {"acos", .5F}, {"asin", .5F}, {"atan", 2F}, {"atan2", 1F, -1F}, {"ceil", 1.2F},
++            {"copy_sign", 3F, -1F}, {"cos", 60F}, {"exp", 1.5F}, {"floor", -1.2F}, {"hermite_blend", .3F},
++            {"lerp", 2F, 6F, .25F}, {"ln", 10F}, {"max", 2F, 7F}, {"min", 2F, 7F}, {"mod", -7F, 3F},
++            {"pow", .7F, 2F}, {"round", 2.5F}, {"sin", 36F}, {"sqrt", 2F}, {"trunc", -2.7F}, {"d2r", 180F},
++            {"r2d", 1F}, {"pow", 3F}, {"lerp", 2F, 6F}, {"max", 1F, 2F, 9F}
++        };
++        final ObjectValue library = (ObjectValue) MolangInterpreter.standard().scope().get("math");
++        final Scope scope = Scope.create();
++        final MutableObjectBinding variables = new MutableObjectBinding();
++        scope.set("v", variables);
++        scope.set("math", library);
++        for (final Object[] call : calls) {
++            final String name = (String) call[0];
++            final float[] arguments = new float[call.length - 1];
++            final StringBuilder source = new StringBuilder("math.").append(name).append('(');
++            for (int index = 0; index < arguments.length; index++) {
++                arguments[index] = (Float) call[index + 1];
++                // Variable operands keep the call out of constant folding.
++                variables.set("a" + index, Value.of(arguments[index]));
++                source.append(index == 0 ? "" : ", ").append("v.a").append(index);
++            }
++            final String expression = source.append(')').toString();
++            assertEquals(library(library, name, arguments), MoLangEngine.eval(scope, expression).getAsNumber(), expression);
++        }
++        variables.set("n", Value.of(1F));
++        assertEquals(2F, MoLangEngine.eval(scope, "v.n = 1; return math.max(1, 2, v.n = 9) * v.n;").getAsNumber(),
++                "a call does not evaluate arguments beyond its arity");
++    }
++
++    @SuppressWarnings("unchecked")
++    private static float library(final ObjectValue math, final String name, final float... values) {
++        final Function<Object> function = (Function<Object>) math.getProperty(name).value();
++        return function.evaluate(null, new Function.Arguments() {
++            private int next;
++
++            @Override
++            public Function.Argument next() {
++                final int index = this.next++;
++                return new Function.Argument() {
++                    @Override
++                    public Expression expression() {
++                        return null;
++                    }
++
++                    @Override
++                    public Value eval() {
++                        return index < values.length ? NumberValue.of(values[index]) : NumberValue.zero();
++                    }
++                };
++            }
++
++            @Override
++            public int length() {
++                return values.length;
++            }
++        }).getAsNumber();
++    }
 +
 +    @Test
 +    void reducesHalfTurnsAndLargeFiniteAnglesWithoutIteration() {
