@@ -77,6 +77,17 @@ the gain cap; all native day/night vectors match this calculation within
 and the existing other-dimension, medium, and Darkness paths. Native
 sky sampling and broader effect combinations remain open.
 
+Actor models take their light from the native actor light function
+0x1457c9eb0, not from Java's eye cell. It samples the actor's x and z
+column twice: just above the box top (maxY + 0.01) and at the feet
+(minY), and keeps the block and sky maxima separately. A live trace of
+the 1.26.60.5 client on a local BDS confirmed the inputs for a player
+(position at eye height, box 121 to 122.8) and an armor stand
+(position at the feet, box 121 to 122.975). Two branches are not
+ported: actors with the component behind type hash 0x4f6ba419 sweep
+every cell of their box, and actors with the byte at +0x19d set add
+the box corners. Neither was set on the traced actors.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockLightmapState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockLightmapState.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..8614bbc5b425ae21c807b4c8cd835d987075cce1
@@ -113,6 +124,46 @@ index 0000000000000000000000000000000000000000..4ef4980d94061cdcc6ada8978a677f7b
 +public interface IBedrockLightmapWeather {
 +    float viaFabricPlusBedrock$thunder();
 +    int viaFabricPlusBedrock$skyFlash();
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockActorLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockActorLight.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d413c7b2c643587d644ebcb90c728a7f9c60e896
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockActorLight.java
+@@ -0,0 +1,34 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockActorLight;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockLightmapExtractor;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.renderer.entity.EntityRenderer;
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.entity.Entity;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
++
++/** Lights actors from the native top and feet cells instead of Java's eye cell. */
++@Mixin(EntityRenderer.class)
++public abstract class MixinBedrockActorLight<T extends Entity> {
++    @Shadow protected abstract int getBlockLightLevel(T entity, BlockPos pos);
++
++    @Shadow protected abstract int getSkyLightLevel(T entity, BlockPos pos);
++
++    @Inject(method = "getPackedLightCoords", at = @At("HEAD"), cancellable = true)
++    private void sampleNativeCells(final T entity, final float partialTicks, final CallbackInfoReturnable<Integer> cir) {
++        if (BedrockLightmapExtractor.dimension(Minecraft.getInstance()) == null) return;
++        // Renderer overrides such as burning entities keep their Java block and sky levels at each native cell.
++        cir.setReturnValue(BedrockActorLight.packedLight(entity.getX(), entity.getZ(), entity.getBoundingBox(),
++                pos -> this.getBlockLightLevel(entity, pos), pos -> this.getSkyLightLevel(entity, pos)));
++    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockLightmap.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockLightmap.java
 new file mode 100644
@@ -494,6 +545,48 @@ index 0000000000000000000000000000000000000000..3eff7e20302bc558ce3beda127a8067f
 +    }
 +
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockActorLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockActorLight.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2461b8cd30f8f6c34bb645f5a90dd09e2279b04
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockActorLight.java
+@@ -0,0 +1,36 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.light;
++
++import java.util.function.ToIntFunction;
++import net.minecraft.core.BlockPos;
++import net.minecraft.util.LightCoordsUtil;
++import net.minecraft.world.phys.AABB;
++
++/**
++ * The light of a classic actor model. The 1.26.60.5 actor light function 0x1457c9eb0 samples two cells in the actor's
++ * x and z column: one just above the top of its box ({@code maxY + 0.01}, 0x1457ca0bc-0x1457ca0dc) and its feet cell
++ * ({@code minY}, 0x1457ca102). It keeps the maximum block and the maximum sky level separately. Java samples one cell at
++ * the eye, so a lit feet cell or a lit cell above the head leaves a Java actor dark.
++ */
++public final class BedrockActorLight {
++    private static final double TOP_OFFSET = 0.01F;
++
++    private BedrockActorLight() {}
++
++    public static int packedLight(final double x, final double z, final AABB box, final ToIntFunction<BlockPos> block,
++                                  final ToIntFunction<BlockPos> sky) {
++        final BlockPos top = BlockPos.containing(x, box.maxY + TOP_OFFSET, z);
++        final BlockPos feet = BlockPos.containing(x, box.minY, z);
++        int blockLight = block.applyAsInt(top);
++        int skyLight = sky.applyAsInt(top);
++        if (feet.getY() != top.getY()) {
++            blockLight = Math.max(blockLight, block.applyAsInt(feet));
++            skyLight = Math.max(skyLight, sky.applyAsInt(feet));
++        }
++        return LightCoordsUtil.pack(blockLight, skyLight);
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapExtractor.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapExtractor.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..58687d8616bf25f92a9ac47ecb797a7a668f1e0d
@@ -844,16 +937,17 @@ index 0000000000000000000000000000000000000000..31e92b2014ffc46e4d88117ea015989e
 +    fragColor = vec4(color, 1.0);
 +}
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index 23b109f34ebd167c5f34f969996aae98ec5b809a..80e9a2327d816074d88a1d09d88e50680aca03d4 100644
+index 23b109f34ebd167c5f34f969996aae98ec5b809a..ebfe71e30471b88496b21df74a6c16e364d70400 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
-@@ -111,6 +111,16 @@
+@@ -111,6 +111,17 @@
      "features.render.MixinBedrockNameTags",
      "features.render.MixinBedrockNameTagMetadata",
      "features.render.MixinBedrockNameTagRenderer",
 +    "features.render.MixinBedrockRenderingResources",
 +    "features.render.MixinBedrockRenderingConnection",
 +    "features.render.MixinBedrockRenderingSession",
++    "features.render.MixinBedrockActorLight",
 +    "features.render.MixinBedrockVignette",
 +    "features.render.MixinBedrockLightmapWeather",
 +    "features.render.MixinBedrockLightmapState",
@@ -864,6 +958,49 @@ index 23b109f34ebd167c5f34f969996aae98ec5b809a..80e9a2327d816074d88a1d09d88e5068
      "features.render.MixinBedrockRidingMetadata",
      "features.render.MixinBedrockRidingPosition",
      "features.render.MixinEntityRenderDispatcher",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockActorLightTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockActorLightTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ffb363227e52e8e328e9d8c17883b33d0c6b1584
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockActorLightTest.java
+@@ -0,0 +1,37 @@
++package com.viaversion.viafabricplus.bedrock.render.light;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import net.minecraft.core.BlockPos;
++import net.minecraft.util.LightCoordsUtil;
++import net.minecraft.world.phys.AABB;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class BedrockActorLightTest {
++    // The armor stand box the native client used at 6.5 121 8.5.
++    private static final AABB ARMOR_STAND = new AABB(6.25, 121, 8.25, 6.75, 122.975, 8.75);
++
++    @Test
++    void keepsTheBrighterTopAndFeetLevelsSeparately() {
++        final Map<BlockPos, Integer> block = Map.of(new BlockPos(6, 122, 8), 9, new BlockPos(6, 121, 8), 4);
++        final Map<BlockPos, Integer> sky = Map.of(new BlockPos(6, 122, 8), 2, new BlockPos(6, 121, 8), 13);
++
++        // Java reads only the eye cell (y 122), so the bright sky at the feet would leave it at sky level 2.
++        assertEquals(LightCoordsUtil.pack(9, 13), BedrockActorLight.packedLight(6.5, 8.5, ARMOR_STAND,
++                pos -> block.getOrDefault(pos, 0), pos -> sky.getOrDefault(pos, 0)));
++    }
++
++    @Test
++    void samplesAOneCellActorOnce() {
++        final List<BlockPos> sampled = new ArrayList<>();
++        BedrockActorLight.packedLight(0.5, 0.5, new AABB(0.2, 64, 0.2, 0.8, 64.5, 0.8), pos -> {
++            sampled.add(pos);
++            return 0;
++        }, pos -> 0);
++
++        assertEquals(List.of(new BlockPos(0, 64, 0)), sampled);
++    }
++}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapMathTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockLightmapMathTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..12a3023b61e938ac7fb9efe5fad554c3ec6c58a2
