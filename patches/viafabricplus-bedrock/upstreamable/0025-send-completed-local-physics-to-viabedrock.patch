@@ -713,8 +713,9 @@ and cached views are supplied; registry discovery and component mutation
 are observed boundaries. Complete native scheduling is not emulated.
 
 Mark only unpaired positive native teleport positions for the current
-connected player. Local synchronization and historical corrections do
-not introduce a new marker. Apply live velocity immediately as before,
+connected player. Local synchronization and ordinary corrections do
+not introduce a new marker; near teleport commands do, as described
+below. Apply live velocity immediately as before,
 but omit travel while the actor is marked. Clear the marker after normal
 and replay-only physical ticks, including exceptional exits. Capture it
 as typed actor-owned physical state so replay retains the original phase
@@ -1003,6 +1004,24 @@ command. Keep the replay session and its history, write position and zero
 motion at the queued frame, leave ground to the replayed frame, and turn
 the live view to the packet rotation at once. Unpaired teleports still
 clear history and mark native teleport travel.
+
+Report a near teleport's target, without travel, in the input that
+acknowledges it. In paired BDS 1.26.66.1 runs, native 1.26.60.5 sent
+HandledTeleport with the exact MovePlayer position in 38 of 38
+teleports: near and far, standing and walking, and also when the
+MovePlayer tick equaled the latest sent input. MovePlayer command apply
+0x1410ea600 adds component 0x42cb24ca for mode Teleport (storage
+0x1410ea9e0, emplace 0x1402fa310). That is the component that
+RemoveFromAllEntitiesInViewSystem::HasTeleportedFlagComponent removes,
+so the command filters travel. The add-on kept a teleport for the
+latest input in the open frame until the next rewind. Its acknowledging
+input then carried the old position, and BDS corrected it: 9 stale
+acknowledgements in 37 teleports. Now a teleport placed in the open
+frame runs before that frame's physics. A teleport placed in a
+completed frame also filters travel in the acknowledging frame. Both
+stay in history for later rewinds. Other corrections keep their
+next-rewind placement. Teleports older than the previous input still
+replay the frames between with travel; no native capture covered them.
 
 Resolve the ordinary local player's shallow initial overlaps with the
 shared native contact kernel. Fresh 1.26.60.5 runtime captures establish
@@ -5400,10 +5419,10 @@ index 0000000000000000000000000000000000000000..9bd1657d33271c619614dd97c92e60b6
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPhysicalReplay.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPhysicalReplay.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1359a5c686820cca960cf523718c2e5463acc3ea
+index 0000000000000000000000000000000000000000..34e8962ebe35679bd35f4a92914a15f2eb466add
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPhysicalReplay.java
-@@ -0,0 +1,586 @@
+@@ -0,0 +1,621 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -5446,6 +5465,7 @@ index 0000000000000000000000000000000000000000..1359a5c686820cca960cf523718c2e54
 +import java.util.ArrayList;
 +import java.util.ArrayDeque;
 +import java.util.Map;
++import java.util.function.Predicate;
 +
 +/** Connection-owned recording and real execution of the client's historical physical tick graph. */
 +public final class BedrockPhysicalReplay {
@@ -5709,6 +5729,7 @@ index 0000000000000000000000000000000000000000..1359a5c686820cca960cf523718c2e54
 +        private boolean applyingMotion;
 +        private boolean positionSync;
 +        private PlayerAttributeTiming attributeTiming;
++        private final List<Runnable> liveCommands = new ArrayList<>();
 +
 +        private Session(final LocalPlayer player) {
 +            this.player = player;
@@ -5801,6 +5822,13 @@ index 0000000000000000000000000000000000000000..1359a5c686820cca960cf523718c2e54
 +                }
 +                if (this.history.before(frame) == null) this.history.begin(frame);
 +            }
++            this.applyLiveCommands();
++        }
++
++        /** Runs after any rewind, so the live state that the current input captures keeps these commands. */
++        private void applyLiveCommands() {
++            this.liveCommands.forEach(Runnable::run);
++            this.liveCommands.clear();
 +        }
 +
 +        private void scheduleCommands() {
@@ -5834,12 +5862,38 @@ index 0000000000000000000000000000000000000000..1359a5c686820cca960cf523718c2e54
 +            // A queued history command can change the comparison state during rewind.
 +            if (placement.dirty() && !this.history.hasHistoricalCommands(group) && !target.correction().differs(correction)) return;
 +            final long lease = this.controlLease;
-+            this.history.schedule(placement.frame(), state -> this.controlLease == lease
-+                            && state.correctionTarget(actor, this.player, correction, this.controlLease) != null,
-+                    () -> {
-+                        PhysicalMovementCorrection.apply(actor, correction);
-+                        this.positionSync = true;
-+                    }, placement.dirty(), group);
++            final Predicate<PhysicalGraphState> applicable = state -> this.controlLease == lease
++                    && state.correctionTarget(actor, this.player, correction, this.controlLease) != null;
++            final Runnable command = () -> {
++                PhysicalMovementCorrection.apply(actor, correction);
++                if (correction.teleport()) this.markTeleportTravel();
++                this.positionSync = true;
++            };
++            if (!correction.teleport()) {
++                this.history.schedule(placement.frame(), applicable, command, placement.dirty(), group);
++                return;
++            }
++            // Native 1.26.60.5 reports the teleport target, without travel, in the input that acknowledges it.
++            // A teleport for the input being captured runs now instead of on the next rewind.
++            final long live = this.history.completedFrame() + 1;
++            if (placement.pending()) {
++                if (this.history.schedule(live, applicable, command, false, group)) this.runLive(live, applicable, command);
++            } else if (this.history.schedule(placement.frame(), applicable, command, placement.dirty(), group)
++                    && this.history.schedule(live, state -> true, this::markTeleportTravel, false)) {
++                this.runLive(live, state -> true, this::markTeleportTravel);
++            }
++        }
++
++        private void runLive(final long frame, final Predicate<PhysicalGraphState> applicable, final Runnable command) {
++            this.liveCommands.add(() -> {
++                final PhysicalGraphState state = this.history.before(frame);
++                if (state != null && applicable.test(state)) command.run();
++            });
++        }
++
++        /** MovePlayer command apply 0x1410ea600 adds the travel filter marker for mode Teleport. */
++        private void markTeleportTravel() {
++            ((IBedrockTeleportTravel) this.player).viaFabricPlusBedrock$teleportTravel().markTeleported();
 +        }
 +
 +        private void scheduleMode(final PlayerModeMessage message) {
@@ -10789,10 +10843,10 @@ index 0000000000000000000000000000000000000000..5181e51be8b5768fc47d74e5b64e1d23
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/input/PhysicalCorrectionSchedulingTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/input/PhysicalCorrectionSchedulingTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1d90fbe53ae4ab2eff721220ef28216847b89d61
+index 0000000000000000000000000000000000000000..a7372bfa3a1792f15781eca9ad2d7bfe94df9d01
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/input/PhysicalCorrectionSchedulingTest.java
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,261 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -10800,6 +10854,8 @@ index 0000000000000000000000000000000000000000..1d90fbe53ae4ab2eff721220ef282168
 + */
 +package com.viaversion.viafabricplus.bedrock.input;
 +
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockTeleportTravel;
++import com.viaversion.viafabricplus.bedrock.movement.BedrockTeleportTravel;
 +import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalActorState;
 +import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalGraphState;
 +import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalReplayHistory;
@@ -10937,16 +10993,38 @@ index 0000000000000000000000000000000000000000..1d90fbe53ae4ab2eff721220ef282168
 +        }
 +    }
 +
++    /**
++     * Native 1.26.60.5 sent HandledTeleport with the exact MovePlayer target in 38 of 38 paired BDS teleports, also
++     * while walking. Tick 105 is the latest sent input and tick 104 the one before it.
++     */
++    @ParameterizedTest
++    @ValueSource(longs = {104, 105})
++    void reportsANearTeleportWithoutTravelInTheAcknowledgingInput(final long tick) throws ReflectiveOperationException {
++        try (var fixture = new Fixture()) {
++            fixture.scheduleTeleport(tick, 200.25F);
++            if (fixture.history.needsReplay()) assertTrue(fixture.history.replay());
++            fixture.applyLiveCommands();
++            verify(fixture.player).setPos(200.25D, 1D, 2D);
++            assertTrue(fixture.travel.skipsTravel());
++            fixture.history.complete(21);
++            fixture.history.begin(22);
++            assertFalse(fixture.history.needsReplay());
++        }
++    }
++
 +    private static final class Fixture implements AutoCloseable {
-+        private final LocalPlayer player = mock(LocalPlayer.class);
++        private final LocalPlayer player = mock(LocalPlayer.class, withSettings().extraInterfaces(IBedrockTeleportTravel.class));
++        private final BedrockTeleportTravel travel = new BedrockTeleportTravel();
 +        private final ClientLevel level = mock(ClientLevel.class);
 +        private final UUID uuid = UUID.randomUUID(), lifetime = UUID.randomUUID();
 +        private final MockedStatic<BedrockActorState> nativeState = mockStatic(BedrockActorState.class);
 +        private final PhysicalReplayHistory<PhysicalGraphState> history;
 +        private final Object session;
 +        private final Method schedule;
++        private final Method applyLiveCommands;
 +
 +        private Fixture() throws ReflectiveOperationException {
++            when(((IBedrockTeleportTravel) this.player).viaFabricPlusBedrock$teleportTravel()).thenReturn(this.travel);
 +            when(this.player.level()).thenReturn(this.level);
 +            when(this.player.getId()).thenReturn(1);
 +            when(this.player.getUUID()).thenReturn(this.uuid);
@@ -10970,11 +11048,15 @@ index 0000000000000000000000000000000000000000..1d90fbe53ae4ab2eff721220ef282168
 +            historyField.set(this.session, this.history);
 +            this.schedule = sessionType.getDeclaredMethod("scheduleCorrection", PlayerCorrection.class);
 +            this.schedule.setAccessible(true);
++            this.applyLiveCommands = sessionType.getDeclaredMethod("applyLiveCommands");
++            this.applyLiveCommands.setAccessible(true);
 +        }
 +
 +        private void seedHistory() {
 +            for (long frame = 15; frame <= 20; frame++) {
 +                this.history.begin(frame);
++                // Each retained frame is one physical tick, which ends the travel filter.
++                this.history.record(() -> this.travel.runTick(() -> {}));
 +                this.history.complete(frame);
 +            }
 +            this.history.begin(21);
@@ -10985,6 +11067,15 @@ index 0000000000000000000000000000000000000000..1d90fbe53ae4ab2eff721220ef282168
 +                    new MovementCorrectionTiming(tick, 105, 20, 100, -1),
 +                    new Position3f(position, 1F, 2F), new Position3f(.25F, .5F, .75F),
 +                    new Position2f(20F, 70F), null, 0F, 0F, ground));
++        }
++
++        private void scheduleTeleport(final long tick, final float position) throws ReflectiveOperationException {
++            this.schedule.invoke(this.session, PlayerCorrection.teleport(1, this.uuid, this.lifetime, 1,
++                    new MovementCorrectionTiming(tick, 105, 20, 100, -1), new Position3f(position, 1F, 2F), 0F, false));
++        }
++
++        private void applyLiveCommands() throws ReflectiveOperationException {
++            this.applyLiveCommands.invoke(this.session);
 +        }
 +
 +        @Override
