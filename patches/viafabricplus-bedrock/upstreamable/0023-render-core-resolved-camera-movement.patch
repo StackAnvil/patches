@@ -33,9 +33,9 @@ without changing the saved user view. Clear and disconnect release the
 override. Ordinary player movement and outbound aim remain unchanged.
 
 Restore settled targets for late subscriptions instead of synthesizing a
-new transition from an unknown old frame. Built-in first/third-person
-alignment currently uses Java's camera collision and distance rules, so
-activation works but those poses do not establish Bedrock camera parity.
+new transition from an unknown old frame. Built-in first-person
+alignment uses Java's rules, so activation works but that pose does not
+establish Bedrock camera parity.
 Native parity for audio/effects, follow cameras and attached targets remains incomplete.
 
 Subscribe to the independent tracking snapshot and update every free-camera
@@ -202,6 +202,34 @@ Fabric runs the play disconnect event from Netty's channelInactive as well
 as from the client tick. Run the camera clears on the client thread, which
 owns and iterates this state each frame; a transport failure otherwise
 cleared the follow-camera map during rendering and crashed the client.
+
+Keep the ordinary third-person camera off walls by the native clearance.
+The vanilla resource pack's cameras.brarchive (SHA-256 e2de4b5f...dfcc9)
+defines minecraft:third_person and minecraft:third_person_front with
+camera_orbit radius 4, allow_inside_block, and camera_avoidance with
+relax_distance_smoothing_spring 0, distance_constraint_min 0.25 and no
+feelers. CameraAvoidanceSystem (name 0x14f59d436, registered by
+0x146f84690, system vtable 0x14f2e7ba0, tick 0x146fe5540) runs the
+avoidance lambda 0x146f838e0. It casts eight rays from the pivot's
++-0.1 corners (0.1 at 0x14efd2410) along the pivot-to-camera vector,
+takes |pivot - hit| minus the camera's clearance (+0x54), floors that at
+the clearance, and then applies the minimum and the orbit radius. The
+clearance is the camera definition's 0.025 near plane, which the compiled
+death definition stores beside the same 66-degree FOV.
+
+Java's Camera.getMaxZoom stops at the nearest hit measured from the
+pivot, with no clearance and no minimum. At a wall 1.5 blocks behind a
+level eye, Java places the camera 1.5067 from the eye and native 1.4817.
+The add-on now runs the shared CameraAvoidance with the definition's
+settings through the translated world tracer. The definitions allow the
+camera inside blocks, and no native collapse rule for a buried pivot was
+established, so the camera does not collapse to the pivot.
+
+In a BDS scene with a stone wall face 1.5 blocks behind the eye, the
+add-on's head width ratio (wall over open, 854x480) moved from 102/36
+(2.83) to 104/36 (2.89); native measured 182/66 (2.76) at 1280x720. The
+0.025 step is within one pixel at these sizes, so the captures confirm
+the scale of the distance, not the clearance itself.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 6d024245312917421329c3922e8c817ed8ad25fb..0ed7ec9fe9d25ada9cab9343b362c3b7d48b2ebd 100644
@@ -975,6 +1003,62 @@ index 0000000000000000000000000000000000000000..92640becd584cc992a8c69c682385852
 +        return scoping ? .1F : modifier;
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockThirdPersonCamera.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockThirdPersonCamera.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..89845be3d0f197d6a5b38433cff575e32b99b87c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockThirdPersonCamera.java
+@@ -0,0 +1,50 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.camera;
++
++import net.minecraft.client.Camera;
++import net.minecraft.client.Minecraft;
++import net.raphimc.viabedrock.api.model.CameraAvoidance;
++import net.raphimc.viabedrock.api.model.CameraPose.Vector;
++
++/**
++ * The distance of the ordinary third-person camera from its pivot. The vanilla {@code minecraft:third_person} and
++ * {@code minecraft:third_person_front} definitions use camera avoidance with spring 0, minimum distance 0.25 and no
++ * feelers. Native avoidance keeps the camera's 0.025 near plane between the camera and a hit, measured from the pivot.
++ * Java's {@code Camera.getMaxZoom} stops at the hit itself.
++ */
++public final class BedrockThirdPersonCamera {
++    static final float CLEARANCE = .025F;
++    private CameraAvoidance avoidance;
++    private long previousFrame;
++
++    /**
++     * @param radius the orbit radius, which a seat's SEAT_THIRD_PERSON_CAMERA_RADIUS replaces
++     * @param spring a seat's SEAT_CAMERA_RELAX_DISTANCE_SMOOTHING, or 0 for the definition's spring
++     */
++    public float distance(final Camera camera, final float radius, final float spring) {
++        final long now = System.nanoTime();
++        final float delta = this.avoidance == null ? 0F : Math.max(0F, (now - this.previousFrame) / 1_000_000_000F);
++        this.previousFrame = now;
++        final var position = camera.position();
++        final var forwards = camera.forwardVector();
++        return this.distance(new Vector((float) position.x, (float) position.y, (float) position.z),
++                new Vector(-forwards.x(), -forwards.y(), -forwards.z()), radius, spring, delta,
++                new BedrockCameraWorld(Minecraft.getInstance().level));
++    }
++
++    float distance(final Vector pivot, final Vector backwards, final float radius, final float spring, final float delta,
++                   final CameraAvoidance.Raycast world) {
++        if (this.avoidance == null) {
++            this.avoidance = new CameraAvoidance(CameraAvoidance.Settings.boom(), new CameraAvoidance.State(radius, 0F));
++        }
++        final var camera = new Vector(pivot.x() + backwards.x() * radius, pivot.y() + backwards.y() * radius,
++                pivot.z() + backwards.z() * radius);
++        // The definitions allow the camera inside blocks, so a buried pivot does not collapse the camera.
++        this.avoidance.advance(delta, pivot, camera, radius, CLEARANCE, false, spring, world);
++        return this.avoidance.state().radius();
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/CameraAimAssistControlPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/CameraAimAssistControlPayload.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..609efae1cd802eaefbf91761e55a8c8926838021
@@ -1541,6 +1625,52 @@ index 0000000000000000000000000000000000000000..371ff8d1e5c0a04b2106f9e9f536238d
 +        original.call(player, yaw, pitch);
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockThirdPersonCamera.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockThirdPersonCamera.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..42496ec1fd8ccdfba003a61f7c8729967130de67
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockThirdPersonCamera.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
++import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
++import com.viaversion.viafabricplus.bedrock.camera.BedrockThirdPersonCamera;
++import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import net.minecraft.client.Camera;
++import net.minecraft.client.player.LocalPlayer;
++import net.minecraft.world.entity.Entity;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.Unique;
++import org.spongepowered.asm.mixin.injection.At;
++
++/** Replaces Java's third-person camera collision with the native camera avoidance of the vanilla third-person presets. */
++@Mixin(Camera.class)
++public abstract class MixinBedrockThirdPersonCamera {
++    @Shadow
++    private Entity entity;
++
++    @Unique
++    private BedrockThirdPersonCamera viaFabricPlusBedrock$thirdPerson;
++
++    @WrapOperation(method = "alignWithEntity", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Camera;getMaxZoom(F)F"))
++    private float nativeCameraAvoidance(final Camera camera, final float distance, final Operation<Float> original) {
++        if (!(this.entity instanceof LocalPlayer) || !BedrockInputPermissions.isBedrockConnection()) {
++            this.viaFabricPlusBedrock$thirdPerson = null;
++            return original.call(camera, distance);
++        }
++        if (this.viaFabricPlusBedrock$thirdPerson == null) {
++            this.viaFabricPlusBedrock$thirdPerson = new BedrockThirdPersonCamera();
++        }
++        return this.viaFabricPlusBedrock$thirdPerson.distance(camera, distance, 0F);
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMinecraftHudVisibility.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMinecraftHudVisibility.java
 index 9f4d7b57a45e77a8ea568d2b4cc5c16e4cd6df6b..1a2b60a953b05140f5d27b1fdef30cb735d62cbd 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMinecraftHudVisibility.java
@@ -1643,10 +1773,10 @@ index d1c2fccdbfd18bfe24ceee6da8ff071cdee3f123..9ca4f7bee1bb694efe4c468ad73323bc
    "bedrock_settings.viafabricplus.hide_own_captions": "Hide captions for your sounds",
    "bedrock_settings.viafabricplus.hide_ambient_captions": "Hide ambient and weather captions",
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index d034310f96b0c1e0b98af1a32dd7a74696f7be06..3678fabfa0b6a1a8dd10c316eca51fb5c24b2bba 100644
+index d034310f96b0c1e0b98af1a32dd7a74696f7be06..97cecd4540b8520fc18c7a762357807982ba604f 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
-@@ -146,6 +146,11 @@
+@@ -146,6 +146,12 @@
      "features.render.MixinBedrockFirstPersonVisibility",
      "features.render.MixinBedrockFirstPersonBobbing",
      "features.render.MixinBedrockFirstPersonProjection",
@@ -1655,10 +1785,11 @@ index d034310f96b0c1e0b98af1a32dd7a74696f7be06..3678fabfa0b6a1a8dd10c316eca51fb5
 +    "features.render.MixinBedrockCameraShake",
 +    "features.render.MixinBedrockCameraPerspective",
 +    "features.render.MixinBedrockFollowInput",
++    "features.render.MixinBedrockThirdPersonCamera",
      "features.render.MixinBedrockHandItemLifecycle",
      "features.render.MixinBedrockModelPartTransforms",
      "features.render.MixinPlayerSkinWidget",
-@@ -172,11 +177,13 @@
+@@ -172,11 +178,13 @@
      "features.sound.MixinBedrockSoundEngine",
      "features.sound.JOrbisStaticCodeBookAccess",
      "features.sound.MixinJOrbisCodeBook",
@@ -1955,5 +2086,64 @@ index 0000000000000000000000000000000000000000..4871b0609432b5950b4815cf69937aa0
 +
 +    private static void bits(final int expected, final float actual) {
 +        assertEquals(expected, Float.floatToRawIntBits(actual));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockThirdPersonCameraTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockThirdPersonCameraTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..61276c65af09d78206f80ae6eda8565c121eddf8
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockThirdPersonCameraTest.java
+@@ -0,0 +1,53 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.camera;
++
++import net.raphimc.viabedrock.api.model.CameraAvoidance;
++import net.raphimc.viabedrock.api.model.CameraPose.Vector;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++final class BedrockThirdPersonCameraTest {
++    private static final Vector EYE = new Vector(50.5F, 119.62F, 10.5F);
++    private static final Vector BEHIND = new Vector(0F, 0F, -1F);
++    private static final float FRAME = 1F / 60F;
++
++    @Test
++    void stopsTheNearPlaneClearanceShortOfAWallBehindThePlayer() {
++        // Every corner ray hits the wall face at a 0.1 side offset, so the hit is 1.506652 from the eye.
++        final float distance = new BedrockThirdPersonCamera().distance(EYE, BEHIND, 4F, 0F, FRAME, wall(EYE.z() - 1.5F));
++        assertEquals(1.481652F, distance, 1.0E-5F);
++    }
++
++    @Test
++    void keepsTheFullRadiusWithoutAHit() {
++        assertEquals(4F, new BedrockThirdPersonCamera().distance(EYE, BEHIND, 4F, 0F, FRAME, (start, end) -> null));
++    }
++
++    @Test
++    void keepsTheMinimumDistanceAtAWallTouchingTheHead() {
++        // The nearest hits are 0.14 from the eye, inside the definition's 0.25 minimum.
++        assertEquals(.25F, new BedrockThirdPersonCamera().distance(EYE, BEHIND, 4F, 0F, FRAME, wall(EYE.z() - .01F)));
++        // Hits just beyond the minimum keep their own distance.
++        assertEquals(.3F, new BedrockThirdPersonCamera().distance(EYE, BEHIND, 4F, 0F, FRAME, wall(EYE.z() - .29262F)), 1.0E-4F);
++    }
++
++    @Test
++    void returnsToTheRadiusAtOnceWhenTheWallIsGone() {
++        final var camera = new BedrockThirdPersonCamera();
++        camera.distance(EYE, BEHIND, 4F, 0F, FRAME, wall(EYE.z() - 1.5F));
++        assertEquals(4F, camera.distance(EYE, BEHIND, 4F, 0F, FRAME, (start, end) -> null));
++    }
++
++    private static CameraAvoidance.Raycast wall(final float z) {
++        return (start, end) -> {
++            if (start.z() < z || end.z() > z) return null;
++            final float t = (start.z() - z) / (start.z() - end.z());
++            return new Vector(start.x() + (end.x() - start.x()) * t, start.y() + (end.y() - start.y()) * t, z);
++        };
 +    }
 +}
