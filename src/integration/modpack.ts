@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { Schema } from "effect";
 import { isRecord, parseJson, required } from "../guards.ts";
 import { root } from "../model.ts";
+import { withTestClientOptions } from "../client-options.ts";
 import { zipEntries as archiveEntries } from "../zip.ts";
 import { print, printError } from "../output.ts";
 
@@ -399,12 +400,7 @@ export async function installModpack(
   }
   const optionsFile = join(minecraft, "options.txt");
   const options = existsSync(optionsFile) ? await readFile(optionsFile, "utf8") : "";
-  await writeFile(
-    optionsFile,
-    /^soundCategory_master:.*$/mu.test(options)
-      ? options.replace(/^soundCategory_master:.*$/mu, "soundCategory_master:0.0")
-      : `${options}${options.endsWith("\n") || !options ? "" : "\n"}soundCategory_master:0.0\n`,
-  );
+  await writeFile(optionsFile, withTestClientOptions(options));
   await writeFile(packMetadata, `${JSON.stringify(component, null, 2)}\n`);
   await writeFile(
     marker,

@@ -53,7 +53,7 @@ bun run capture ui list
 bun run capture mark "Open Realms hub"
 ```
 
-The lab starts a private headless Wayland display, a local Bedrock Dedicated Server, ViaProxy, and the patched Java client. The capture command starts mitmdump on `127.0.0.1:18080`, creates an isolated CA bundle, and launches BedrockOnLinux through that proxy on the private display. Set `STACKANVIL_PROXY_PORT` if the port is busy. `bun run capture start <name> --local` uses mitmproxy local capture mode when a regular proxy cannot see the target process. The game clients start with master volume at zero. An audio guard mutes and routes their streams to a silent sink without touching audio from other apps.
+The lab starts a private headless Wayland display, a local Bedrock Dedicated Server, ViaProxy, and the patched Java client. The capture command starts mitmdump on `127.0.0.1:18080`, creates an isolated CA bundle, and launches BedrockOnLinux through that proxy on the private display. Set `STACKANVIL_PROXY_PORT` if the port is busy. `bun run capture start <name> --local` uses mitmproxy local capture mode when a regular proxy cannot see the target process. The game clients start with master volume at zero. The Java client sets its inactivity FPS limit to minimized, so a run without input keeps its frame rate instead of dropping to the 30 FPS AFK cap. An audio guard mutes and routes their streams to a silent sink without touching audio from other apps.
 
 The UI command sends keyboard and pointer input only to the private display by default.
 Screenshots read that display too. Input does not change the active window on your desktop.

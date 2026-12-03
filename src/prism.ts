@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import { Schema } from "effect";
 import { parseJson } from "./guards.ts";
 import { root } from "./model.ts";
+import { withTestClientOptions } from "./client-options.ts";
 import { clientArtifacts, javaTarget } from "./client-artifacts.ts";
 import { execFileAsync as execute } from "./process.ts";
 import { installProfiler } from "./integration/profiler.ts";
@@ -145,12 +146,7 @@ export async function installPrism(instanceName = prismInstance): Promise<string
   }
   const optionsFile = join(destination, "minecraft", "options.txt");
   const options = existsSync(optionsFile) ? await readFile(optionsFile, "utf8") : "";
-  await writeFile(
-    optionsFile,
-    /^soundCategory_master:.*$/mu.test(options)
-      ? options.replace(/^soundCategory_master:.*$/mu, "soundCategory_master:0.0")
-      : `${options}${options.endsWith("\n") || !options ? "" : "\n"}soundCategory_master:0.0\n`,
-  );
+  await writeFile(optionsFile, withTestClientOptions(options));
   await writeFile(marker, `${JSON.stringify({ version, files }, null, 2)}\n`);
   // Test clients only. Release bundles come from prepareFiles and stay without the profiler.
   await installProfiler(join(destination, "minecraft"));

@@ -71,6 +71,7 @@ import {
   SceneFeaturesSchema,
   verifyRendering,
 } from "./verification.ts";
+import { withTestClientOptions } from "../client-options.ts";
 import { print, printError } from "../output.ts";
 import { execFileAsync as execute } from "../process.ts";
 
@@ -475,22 +476,16 @@ async function launchJava(
   {
     // Every recording client gets these, including live recordings without --gui-scale.
     const optionsFile = join(game, "options.txt");
-    let options = existsSync(optionsFile) ? await readFile(optionsFile, "utf8") : "";
-    for (const [key, value] of [
-      ...(guiScale === undefined ? [] : [["guiScale", String(guiScale)]]),
-      ["soundCategory_master", "0"],
+    const options = existsSync(optionsFile) ? await readFile(optionsFile, "utf8") : "";
+    const replayOptions: [string, string][] = [
+      ...(guiScale === undefined ? [] : [["guiScale", String(guiScale)] as [string, string]]),
       ["fullscreen", "false"],
       // Java's movement tutorial toast covers the top-right HUD that native comparisons inspect.
       ["tutorialStep", "none"],
       // The lab window starts unfocused; pausing on that would open the game menu on the first input.
       ["pauseOnLostFocus", "false"],
-    ]) {
-      const line = new RegExp(`^${key}:.*$`, "mu");
-      options = line.test(options)
-        ? options.replace(line, `${key}:${value}`)
-        : `${options.trimEnd()}\n${key}:${value}\n`;
-    }
-    await writeFile(optionsFile, options, { mode: 0o600 });
+    ];
+    await writeFile(optionsFile, withTestClientOptions(options, replayOptions), { mode: 0o600 });
   }
   const config = join(game, "config/viafabricplus");
   await mkdir(config, { recursive: true, mode: 0o700 });
