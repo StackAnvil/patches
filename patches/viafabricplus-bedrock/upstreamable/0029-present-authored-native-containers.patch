@@ -1461,7 +1461,13 @@ scene, and cursor-following controls are found once per scene instead of on
 every placement. With the pointer jumping to a new Creative cell on every
 frame, the pre-draw cost fell from 4.8 to 2.2 ms per frame. Chests, hoppers,
 dispensers, barrels, the anvil, grindstone, cartography table, enchanting
-table and crafter stay between 0.1 and 0.2 ms per frame under the same input.
+table, crafter, brewing stand, smithing table, stonecutter and loom stay
+between 0.1 and 0.2 ms per frame under the same input.
+Each pointer move over a furnace, blast furnace or smoker decoded the cooking
+message's JSON snapshot again to read the recipe book state. The screen now
+reads the view the presentation decoded when the message arrived, and a
+rebuilt geometry reuses each node's global input targets. With a 60-recipe
+book, frantic movement fell from about 2.1 to 0.6 ms per frame.
 
 A press on empty recipe book space sends button.destroy_selection or
 button.container_reset_held. Both act on the held stack, so with nothing held
@@ -2186,7 +2192,7 @@ index 0000000000000000000000000000000000000000..1583ce03e315d5fac1337faf5c8093b6
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..516c278753093aaddbfb2a42529f287facf32c0d
+index 0000000000000000000000000000000000000000..17ddceab4feb6da49665432c2eeaf814f4d26329
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
 @@ -0,0 +1,2804 @@
@@ -4439,7 +4445,7 @@ index 0000000000000000000000000000000000000000..516c278753093aaddbfb2a42529f287f
 +        }
 +        if (!(this.presentation instanceof NativeCookingPresentation cooking)) return controllerHandled;
 +        final var message = cooking.message();
-+        final var initial = NativeCookingPreferenceControl.snapshot(message.view().family(), message.view().book());
++        final var initial = NativeCookingPreferenceControl.snapshot(cooking.view().family(), cooking.view().book());
 +        FurnaceOptions desired = initial;
 +        boolean handled = controllerHandled;
 +        for (final var event : result.events()) {
@@ -4472,7 +4478,7 @@ index 0000000000000000000000000000000000000000..516c278753093aaddbfb2a42529f287f
 +            } else if (event.button() != null && NativeCookingNavigation.supports(event.button().target())) {
 +                if (cooking.idle() && this.nativeInput.enabled(event.node())
 +                        && message.updateSequence() == this.cookingUpdate && Minecraft.getInstance().gui.screen() == this) {
-+                    final var transition = NativeCookingNavigation.transition(desired, message.view().book(), event.button());
++                    final var transition = NativeCookingNavigation.transition(desired, cooking.view().book(), event.button());
 +                    desired = transition.options();
 +                    if (transition.refresh()) this.tooltipSources.clearHover();
 +                }
@@ -4541,14 +4547,14 @@ index 0000000000000000000000000000000000000000..516c278753093aaddbfb2a42529f287f
 +        final var message = cooking.message();
 +        if (message.updateSequence() != this.cookingUpdate) return current;
 +        try {
-+            return control.options(current, message.view().book().forcedRecipeBookLayout(), change);
++            return control.options(current, cooking.view().book().forcedRecipeBookLayout(), change);
 +        } catch (final RuntimeException error) { this.fallback(error); return current; }
 +    }
 +
 +    private boolean waitingForPreference() {
 +        if (this.preferenceChange == null || !(this.presentation instanceof NativeCookingPresentation cooking)) return false;
 +        final var message = cooking.message();
-+        final var book = message.view().book();
++        final var book = cooking.view().book();
 +        final var expected = this.preferenceChange.expected;
 +        if (message.updateSequence() > this.preferenceChange.update && book.tab() == expected.leftTab()
 +                && book.filtering() == expected.filtering() && book.effectiveLayout() == expected.layout()) {
@@ -6213,10 +6219,10 @@ index 0000000000000000000000000000000000000000..3387649e885fbcdfe4cdbe7ed3dafcd0
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerGeometry.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerGeometry.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f011d92a75478f76ca0994be682be4f13460fd73
+index 0000000000000000000000000000000000000000..1961c2e5b637c54eaa0624275646c86709de1fa7
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerGeometry.java
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,451 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -6251,6 +6257,7 @@ index 0000000000000000000000000000000000000000..f011d92a75478f76ca0994be682be4f1
 +    private final List<NativeUiPresentation.Draw> draws;
 +    private final Set<Integer> registered = new HashSet<>();
 +    private final Set<Integer> reinjected = new HashSet<>();
++    private final Map<NativeUiScene.Node, Set<Integer>> globalTargets = new IdentityHashMap<>();
 +    private final Map<NativeUiScene.Node, NodeControl> enabledControls = new IdentityHashMap<>();
 +    private final Map<NativeUiScene.Node, NodeControl> disabledControls = new IdentityHashMap<>();
 +    private final int slotCount;
@@ -6311,9 +6318,11 @@ index 0000000000000000000000000000000000000000..f011d92a75478f76ca0994be682be4f1
 +            if (cookingSearchEditor(draw.box().node())) this.collectSearchClear(draw.box().node());
 +        }
 +        if (cooking) for (final var draw : draws) {
-+            final var input = NativeUiInput.parse(draw.box().node().properties());
-+            for (final var mapping : input.mappings()) if (mapping.scope() == NativeUiInput.Scope.GLOBAL) this.reinjected.add(mapping.target());
-+            for (final var mapping : input.hoverBindings()) if (mapping.scope() == NativeUiInput.Scope.GLOBAL) this.reinjected.add(mapping.target());
++            final var node = draw.box().node();
++            var targets = previous != null ? previous.globalTargets.get(node) : null;
++            if (targets == null) targets = globalTargets(node);
++            this.globalTargets.put(node, targets);
++            this.reinjected.addAll(targets);
 +        }
 +        final boolean reuse = previous != null && this.sameContext(previous);
 +        final List<ControlRegion> regions = new ArrayList<>();
@@ -6340,6 +6349,14 @@ index 0000000000000000000000000000000000000000..f011d92a75478f76ca0994be682be4f1
 +        final var frontToBack = new ArrayList<>(regions.reversed());
 +        frontToBack.sort(Comparator.comparingDouble(ControlRegion::layer).reversed());
 +        this.controls = List.copyOf(frontToBack);
++    }
++
++    private static Set<Integer> globalTargets(final NativeUiScene.Node node) {
++        final var input = NativeUiInput.parse(node.properties());
++        final Set<Integer> targets = new HashSet<>();
++        for (final var mapping : input.mappings()) if (mapping.scope() == NativeUiInput.Scope.GLOBAL) targets.add(mapping.target());
++        for (final var mapping : input.hoverBindings()) if (mapping.scope() == NativeUiInput.Scope.GLOBAL) targets.add(mapping.target());
++        return Set.copyOf(targets);
 +    }
 +
 +    private boolean sameContext(final NativeContainerGeometry previous) {
@@ -8897,10 +8914,10 @@ index 0000000000000000000000000000000000000000..8bc6f50bf4525d3f2f95c996910be5d9
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeCookingPresentation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeCookingPresentation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..97f632ad533a951a8de7c28c6f0d780f2ad30051
+index 0000000000000000000000000000000000000000..26baf8e91a42034b346f25b4d465fcce3551e80d
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeCookingPresentation.java
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,271 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -9016,6 +9033,9 @@ index 0000000000000000000000000000000000000000..97f632ad533a951a8de7c28c6f0d780f
 +
 +    NativeCookingMessage message() { return this.message; }
 +
++    /** The current message's decoded view. Decoding parses the message's JSON snapshot again on every call. */
++    CookingUi.MenuView view() { return this.view; }
++
 +    CookingUi.Selection selectedSource() { return this.selection; }
 +
 +    void selectedSource(final CookingUi.Selection source) {
@@ -9097,7 +9117,7 @@ index 0000000000000000000000000000000000000000..97f632ad533a951a8de7c28c6f0d780f
 +    void restoreQuery(final String text) {
 +        if (this.query.equals(text)) return;
 +        this.query = text;
-+        this.queryDirty = !text.equals(this.message.view().book().searchText());
++        this.queryDirty = !text.equals(this.view.book().searchText());
 +        this.revision++;
 +    }
 +
@@ -9171,7 +9191,7 @@ index 0000000000000000000000000000000000000000..97f632ad533a951a8de7c28c6f0d780f
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeCookingPresentationController.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeCookingPresentationController.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d57202b5893495f80666087f0d81c8ce8bfa8538
+index 0000000000000000000000000000000000000000..3f5a66989cf09bbe8475fea6e66034a86fab1e34
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeCookingPresentationController.java
 @@ -0,0 +1,141 @@
@@ -9227,7 +9247,7 @@ index 0000000000000000000000000000000000000000..d57202b5893495f80666087f0d81c8ce
 +        if (update) {
 +            final var previous = this.presentation.message();
 +            if (message.updateSequence() <= previous.updateSequence()
-+                    || message.view().family() != previous.view().family()) return false;
++                    || message.view().family() != this.presentation.view().family()) return false;
 +        } else if (message.sequence() <= this.session.sequence()) return false;
 +        try {
 +            final Map<Integer, ItemStack> items = new HashMap<>();
@@ -9253,14 +9273,14 @@ index 0000000000000000000000000000000000000000..d57202b5893495f80666087f0d81c8ce
 +    }
 +
 +    private void restoreQuery(final NativeCookingPresentation presentation) {
-+        final String retained = this.queries.get(presentation.message().view().family());
++        final String retained = this.queries.get(presentation.view().family());
 +        if (retained != null) presentation.restoreQuery(retained);
 +    }
 +
 +    boolean query(final C owner, final M menu, final int menuId, final String text) {
 +        final var current = this.current(owner, menu, menuId);
 +        if (current == null || !current.query(text)) return false;
-+        this.queries.put(current.message().view().family(), text);
++        this.queries.put(current.view().family(), text);
 +        return true;
 +    }
 +
