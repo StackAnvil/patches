@@ -136,8 +136,12 @@ object resolves each member name to a slot once per implementing class,
 and MoLangSlots keeps numbers as floats in pages of 16 slots. A
 process-wide registry numbers the names, so compiled code keeps a slot
 without knowing which actor or particle owns the storage, and an owner
-allocates only the pages it uses. Temporaries use these slots instead
-of a hash map. The registries are bounded, and later names keep the map.
+allocates only the pages it uses. The first page also sits in fields,
+so a host that registers its per-frame names first, such as particle
+clocks, writes them without walking the page table. Particles touch
+their state once per frame, and each array on the way to a slot was
+another cache miss. Temporaries use these slots instead of a hash map.
+The registries are bounded, and later names keep the map.
 
 A lowered list that runs 64 times gets a generated hidden class. The
 class joins the nest of MoLangControlFlow and calls the same small
@@ -153,7 +157,13 @@ each one and never meets a method over its 8000-byte limit. The tree of
 methods stays shallow, because C2 stops inlining 15 calls deep. Members,
 calls and math functions that repeat share one constant, which keeps
 the constructor within the class file's size limit. A statement whose
-methods still exceed 7900 bytes keeps its closure. A top-level return leaves the generated method directly instead of
+methods still exceed 7900 bytes keeps its closure. Number literals live
+in a float array field instead of the code, so lists that differ only
+in their numbers or strings produce the same class bytes. Up to 4096
+classes are kept by their bytes and shared, and each instance keeps its
+own constants. Packs repeat one expression with different numbers, and
+each class costs its own JIT compilation and code cache space. A
+top-level return leaves the generated method directly instead of
 throwing its signal. The viabedrock.molang.interpretOnly property keeps
 only the closures.
 
@@ -163,6 +173,13 @@ slot before the load writes it, so the region skips the inner loads and
 the references its reads keep, and it resolves each root such as
 variable once. An undefined read still resets the result slot before
 it leaves, as the closures do.
+
+A layer over a RevisionedScope caches resolved root values until the
+scope changes, in a 16-entry table tagged with the root's slot. The
+table is allocated on first use, because every particle owns two
+layers. Root names get slots up to 65536 spellings: a server that loads
+many packs passed the former limit of 64, and every later name resolved
+through the scope on each read.
 
 Statements whose value nobody reads skip boxing it, evaluations reuse
 their frame, calls without arguments share one argument list, and a
@@ -190,6 +207,17 @@ further copy costs native under 1, 18 and 49 ns. Here it costs 3 to 7,
 6 to 10 and 10 to 17 ns from one copy to 512. Before the split methods
 and quiet regions, 512 copies cost 49, 72 and 113 ns each, because the
 statement was too large to generate.
+
+Sharing classes by shape, the first slot page in fields and the root
+cache took a mix of 300 distinct particle expressions over 2000
+particles from 117 to 63 ns per evaluation on the same mini PC, and 30
+expressions from 66 to 38 ns. In Galaxite's winter hub, idle FPS rose
+from 30.5 to 33.5 and looking around from 28.3 to 28.9. The time the
+slot writes and root lookups saved moved mostly to the first read of
+each particle's evaluation state, which is a cache miss wherever it
+happens. Evaluating one expression across an emitter's particles before
+the next was 13% to 36% slower in the same benchmarks, because each
+particle's state is then touched once per expression.
 
 diff --git a/build.gradle b/build.gradle
 index b433749a1f91b0684cdf3e74022caa33f6be569a..e6e7361d029f94e4371224102817b638c285cdae 100644
@@ -351,10 +379,10 @@ index 0000000000000000000000000000000000000000..cafca05f88d60fdd5b562cbd9da6db32
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangBytecode.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangBytecode.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1fa4b2a5dbea7ae2b4e8f22914cb54b4ecb04eb5
+index 0000000000000000000000000000000000000000..101439140d9d8612f0818a2eecd5308c2fcf728f
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangBytecode.java
-@@ -0,0 +1,1201 @@
+@@ -0,0 +1,1278 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -388,13 +416,16 @@ index 0000000000000000000000000000000000000000..1fa4b2a5dbea7ae2b4e8f22914cb54b4
 +import java.lang.constant.ClassDesc;
 +import java.lang.constant.ConstantDescs;
 +import java.lang.constant.MethodTypeDesc;
++import java.lang.invoke.MethodHandle;
 +import java.lang.invoke.MethodHandles;
 +import java.lang.invoke.MethodType;
 +import java.util.ArrayDeque;
 +import java.util.ArrayList;
++import java.util.Arrays;
 +import java.util.HashMap;
 +import java.util.HashSet;
 +import java.util.IdentityHashMap;
++import java.util.LinkedHashMap;
 +import java.util.List;
 +import java.util.Locale;
 +import java.util.Map;
@@ -437,6 +468,18 @@ index 0000000000000000000000000000000000000000..1fa4b2a5dbea7ae2b4e8f22914cb54b4
 +        return thread;
 +    });
 +    private static final AtomicBoolean REPORTED = new AtomicBoolean();
++    /**
++     * Constructors of generated classes by their bytes. Packs repeat the same expressions with different numbers
++     * and strings, and each class costs its own JIT compilation and code cache space. Lists whose code matches share
++     * a class, and each instance keeps its own constants.
++     */
++    private static final int MAX_SHAPES = 4096;
++    private static final Map<Shape, MethodHandle> SHAPES = new LinkedHashMap<>(16, 0.75F, true) {
++        @Override
++        protected boolean removeEldestEntry(final Map.Entry<Shape, MethodHandle> eldest) {
++            return this.size() > MAX_SHAPES;
++        }
++    };
 +
 +    private static final ClassDesc FLOW = ClassDesc.of(MoLangControlFlow.class.getName());
 +    private static final ClassDesc NODE = FLOW.nested("Node");
@@ -453,6 +496,9 @@ index 0000000000000000000000000000000000000000..1fa4b2a5dbea7ae2b4e8f22914cb54b4
 +    private static final ClassFile CLASS_FILE = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(
 +        ClassHierarchyResolver.defaultResolver().orElse(ClassHierarchyResolver.ofClassLoading(MoLangControlFlow.LOOKUP))));
 +    private static final int FRAME_LOCAL = 1;
++    private static final String LITERALS = "f";
++    private static final ClassDesc FLOATS = ConstantDescs.CD_float.arrayType();
++    private static final MethodTypeDesc CONSTRUCTOR = MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object.arrayType(), FLOATS);
 +
 +    private final List<Expression> statements;
 +    // Top-level statements that keep their closure, because their generated methods were too large.
@@ -460,6 +506,10 @@ index 0000000000000000000000000000000000000000..1fa4b2a5dbea7ae2b4e8f22914cb54b4
 +    private final List<Object> constants = new ArrayList<>();
 +    private final List<ClassDesc> constantTypes = new ArrayList<>();
 +    private final Map<Float, Integer> numbers = new HashMap<>();
++    // Number literals live in an array field instead of the code, so lists that differ only in their numbers
++    // produce the same class bytes and share one class.
++    private final Map<Float, Integer> literals = new HashMap<>();
++    private final List<Float> literalValues = new ArrayList<>();
 +    private final Map<List<Object>, Integer> shared = new HashMap<>();
 +    private final Queue<Outlined> outlined = new ArrayDeque<>();
 +    private final Map<String, Integer> owners = new HashMap<>();
@@ -515,6 +565,10 @@ index 0000000000000000000000000000000000000000..1fa4b2a5dbea7ae2b4e8f22914cb54b4
 +        while (true) {
 +            final MoLangBytecode generator = new MoLangBytecode(statements, interpreted);
 +            final byte[] bytes = generator.build();
++            final MethodHandle shared = shape(bytes);
++            if (shared != null) {
++                return generator.instantiate(shared);
++            }
 +            final Set<Integer> oversized = generator.oversized(bytes);
 +            if (oversized.isEmpty()) {
 +                return generator.define(bytes);
@@ -563,20 +617,23 @@ index 0000000000000000000000000000000000000000..1fa4b2a5dbea7ae2b4e8f22914cb54b4
 +            for (int index = 0; index < this.constants.size(); index++) {
 +                type.withField("k" + index, this.constantTypes.get(index), ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
 +            }
-+            type.withMethodBody(ConstantDescs.INIT_NAME, MethodTypeDesc.of(ConstantDescs.CD_void, ConstantDescs.CD_Object.arrayType()),
-+                ClassFile.ACC_PUBLIC, code -> {
++            type.withField(LITERALS, FLOATS, ClassFile.ACC_PRIVATE | ClassFile.ACC_FINAL);
++            type.withMethodBody(ConstantDescs.INIT_NAME, CONSTRUCTOR, ClassFile.ACC_PUBLIC, code -> {
++                code.aload(0);
++                code.invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void);
++                code.aload(0);
++                code.aload(2);
++                code.putfield(GENERATED, LITERALS, FLOATS);
++                for (int index = 0; index < this.constants.size(); index++) {
 +                    code.aload(0);
-+                    code.invokespecial(ConstantDescs.CD_Object, ConstantDescs.INIT_NAME, ConstantDescs.MTD_void);
-+                    for (int index = 0; index < this.constants.size(); index++) {
-+                        code.aload(0);
-+                        code.aload(1);
-+                        code.loadConstant(index);
-+                        code.aaload();
-+                        code.checkcast(this.constantTypes.get(index));
-+                        code.putfield(GENERATED, "k" + index, this.constantTypes.get(index));
-+                    }
-+                    code.return_();
-+                });
++                    code.aload(1);
++                    code.loadConstant(index);
++                    code.aaload();
++                    code.checkcast(this.constantTypes.get(index));
++                    code.putfield(GENERATED, "k" + index, this.constantTypes.get(index));
++                }
++                code.return_();
++            });
 +        });
 +    }
 +
@@ -635,9 +692,40 @@ index 0000000000000000000000000000000000000000..1fa4b2a5dbea7ae2b4e8f22914cb54b4
 +
 +    private MoLangControlFlow.Node define(final byte[] bytes) throws Throwable {
 +        final MethodHandles.Lookup lookup = MoLangControlFlow.LOOKUP.defineHiddenClass(bytes, true, MethodHandles.Lookup.ClassOption.NESTMATE);
-+        final Object[] values = this.constants.toArray();
-+        return (MoLangControlFlow.Node) lookup.findConstructor(lookup.lookupClass(), MethodType.methodType(void.class, Object[].class))
-+            .invoke(values);
++        final MethodHandle constructor = lookup.findConstructor(lookup.lookupClass(),
++            MethodType.methodType(void.class, Object[].class, float[].class));
++        synchronized (SHAPES) {
++            SHAPES.put(new Shape(bytes), constructor);
++        }
++        return this.instantiate(constructor);
++    }
++
++    private static MethodHandle shape(final byte[] bytes) {
++        synchronized (SHAPES) {
++            return SHAPES.get(new Shape(bytes));
++        }
++    }
++
++    private MoLangControlFlow.Node instantiate(final MethodHandle constructor) throws Throwable {
++        final float[] literals = new float[this.literalValues.size()];
++        for (int index = 0; index < literals.length; index++) {
++            literals[index] = this.literalValues.get(index);
++        }
++        return (MoLangControlFlow.Node) constructor.invoke(this.constants.toArray(), literals);
++    }
++
++    /** Loads a number literal from the instance's literal array. */
++    private void literal(final CodeBuilder code, final float number) {
++        Integer index = this.literals.get(number);
++        if (index == null) {
++            index = this.literalValues.size();
++            this.literals.put(number, index);
++            this.literalValues.add(number);
++        }
++        code.aload(0);
++        code.getfield(GENERATED, LITERALS, FLOATS);
++        code.loadConstant(index);
++        code.faload();
 +    }
 +
 +    private void constant(final CodeBuilder code, final Object value, final ClassDesc type) {
@@ -905,7 +993,7 @@ index 0000000000000000000000000000000000000000..1fa4b2a5dbea7ae2b4e8f22914cb54b4
 +                    this.numberValue(code, number.value());
 +                    return Context.VALUE;
 +                }
-+                code.loadConstant(number.value());
++                this.literal(code, number.value());
 +                return Context.NUMBER;
 +            }
 +            case StringExpression string -> {
@@ -1550,6 +1638,23 @@ index 0000000000000000000000000000000000000000..1fa4b2a5dbea7ae2b4e8f22914cb54b4
 +    @FunctionalInterface
 +    private interface Body {
 +        void emit(CodeBuilder code);
++    }
++
++    /** Class bytes compared by content. */
++    private record Shape(byte[] bytes, int hash) {
++        Shape(final byte[] bytes) {
++            this(bytes, Arrays.hashCode(bytes));
++        }
++
++        @Override
++        public boolean equals(final Object other) {
++            return other instanceof Shape shape && shape.hash == this.hash && Arrays.equals(shape.bytes, this.bytes);
++        }
++
++        @Override
++        public int hashCode() {
++            return this.hash;
++        }
 +    }
 +
 +    private record Outlined(String name, int statement, Context context, Body body, boolean quiet, Expression expression) {
@@ -3145,10 +3250,10 @@ index 0000000000000000000000000000000000000000..e2a6c09ad488491363d93285f8cff310
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
-index 8f4c4f89453ce16346661d3977b179c9784fcad4..78271891a255b828d4808269a3f4e45083ac38c7 100644
+index 8f4c4f89453ce16346661d3977b179c9784fcad4..f6281fcfb3c0aa3e707d8ece306b89a23e7f5d9a 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangEngine.java
-@@ -17,60 +17,506 @@
+@@ -17,60 +17,524 @@
   */
  package net.raphimc.viabedrock.api.util;
  
@@ -3180,7 +3285,11 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..78271891a255b828d4808269a3f4e450
  @SuppressWarnings("UnstableApiUsage")
  public final class MoLangEngine {
  
-+    private static final int MAX_ROOT_SLOTS = 64;
++    /*
++     * Root names are slotted as written, and servers that load many packs use more spellings than a small limit
++     * allows. A name past the limit resolves through the scope on every read.
++     */
++    private static final int MAX_ROOT_SLOTS = 1 << 16;
 +    private static final Map<String, Integer> ROOT_SLOTS = new ConcurrentHashMap<>();
 +
 +    public static void bindPropertyQueries(final MutableObjectBinding queries, final Map<String, Object> properties) {
@@ -3444,11 +3553,18 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..78271891a255b828d4808269a3f4e450
 +        static final int TEMP = 2;
 +        static final int MATH = 3;
 +        static final int THIS = 4;
++        private static final int ROOT_CACHE = 16;
 +
 +        private final Scope base;
 +        private final Map<String, ObjectProperty> functions;
 +        private final RevisionedScope revisioned;
-+        private final ObjectProperty[] roots;
++        /*
++         * Resolved root values in a small direct-mapped cache, tagged with their slot plus one. An expression reads a
++         * handful of roots, and particles own a layer each, so the cache stays small whatever the number of slots.
++         * Scope bindings are immutable properties, and every change bumps the revision.
++         */
++        private Value[] roots;
++        private int[] rootSlots;
 +        private long rootsRevision = -1;
 +        // Most expressions never touch temporary variables, so the binding is created on first use.
 +        private ObjectProperty temp;
@@ -3462,7 +3578,6 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..78271891a255b828d4808269a3f4e450
 +            this.base = base;
 +            this.functions = functions;
 +            this.revisioned = base instanceof RevisionedScope revisionedBase ? revisionedBase : null;
-+            this.roots = this.revisioned != null ? new ObjectProperty[MAX_ROOT_SLOTS] : null;
 +            this.math = base.get("math") instanceof ObjectValue standard ? ObjectProperty.property(MoLangMath.extend(standard), false) : null;
 +        }
 +
@@ -3509,19 +3624,27 @@ index 8f4c4f89453ce16346661d3977b179c9784fcad4..78271891a255b828d4808269a3f4e450
 +        Value lookupBase(final int slot, final String name) {
 +            if (slot >= 0 && this.revisioned != null) {
 +                final long revision = this.revisioned.revision();
++                int[] slots = this.rootSlots;
++                if (slots == null) {
++                    slots = this.rootSlots = new int[ROOT_CACHE];
++                    this.roots = new Value[ROOT_CACHE];
++                }
 +                if (revision != this.rootsRevision) {
-+                    Arrays.fill(this.roots, null);
++                    Arrays.fill(slots, 0);
 +                    this.rootsRevision = revision;
 +                }
-+                ObjectProperty property = this.roots[slot];
-+                if (property == null) {
-+                    property = this.base.getProperty(name);
-+                    if (property == null) {
-+                        return Value.nil();
-+                    }
-+                    this.roots[slot] = property;
++                final int index = slot & ROOT_CACHE - 1;
++                if (slots[index] == slot + 1) {
++                    return this.roots[index];
 +                }
-+                return property.value();
++                final ObjectProperty property = this.base.getProperty(name);
++                if (property == null) {
++                    return Value.nil();
++                }
++                final Value value = property.value();
++                this.roots[index] = value;
++                slots[index] = slot + 1;
++                return value;
 +            }
 +            final ObjectProperty property = this.base.getProperty(name);
 +            return property == null ? Value.nil() : property.value();
@@ -4438,10 +4561,10 @@ index 0000000000000000000000000000000000000000..613067ebe956eac7a37cdfc4c7f3fd71
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/MoLangSlots.java b/src/main/java/net/raphimc/viabedrock/api/util/MoLangSlots.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1e974e3dfb2d8b7f9275d979a7cf0f38b32b69a5
+index 0000000000000000000000000000000000000000..d48c9da6a0d447382a29ff9066ceaefaa7651aee
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/MoLangSlots.java
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,202 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -4462,7 +4585,8 @@ index 0000000000000000000000000000000000000000..1e974e3dfb2d8b7f9275d979a7cf0f38
 + * Members stored at fixed indices, for {@link MoLangEngine.SlottedMembers}. A {@link Registry} gives each member
 + * name one index for the whole process, so compiled expressions resolve a name once and then read an array.
 + * Storage is paged: an instance allocates only the pages of the indices it uses, which keeps short-lived owners
-+ * such as particles small even when many packs have registered names.
++ * such as particles small even when many packs have registered names. The first page also sits in fields, so hosts
++ * that register their per-frame names first, such as particle clocks, write them without walking the page table.
 + */
 +public final class MoLangSlots {
 +
@@ -4475,8 +4599,16 @@ index 0000000000000000000000000000000000000000..1e974e3dfb2d8b7f9275d979a7cf0f38
 +    private static final Value NUMBER = (ObjectValue) _ -> null;
 +    private float[][] numbers = NO_NUMBERS;
 +    private Value[][] values = NO_VALUES;
++    // The first page, also held in the page table. A particle touches its state once per frame, and each array
++    // on the way to a slot is another cache miss.
++    private float[] firstNumbers;
++    private Value[] firstValues;
 +
 +    private Value member(final int slot) {
++        if (slot < PAGE_SIZE) {
++            final Value[] first = this.firstValues;
++            return first == null ? null : first[slot];
++        }
 +        final int page = slot >>> PAGE_BITS;
 +        final Value[][] values = this.values;
 +        if (page >= values.length) {
@@ -4495,7 +4627,7 @@ index 0000000000000000000000000000000000000000..1e974e3dfb2d8b7f9275d979a7cf0f38
 +    public float number(final int slot) {
 +        final Value member = this.member(slot);
 +        if (member == NUMBER) {
-+            return this.numbers[slot >>> PAGE_BITS][slot & PAGE_MASK];
++            return this.storedNumber(slot);
 +        }
 +        return member == null ? 0F : member.getAsNumber();
 +    }
@@ -4504,7 +4636,7 @@ index 0000000000000000000000000000000000000000..1e974e3dfb2d8b7f9275d979a7cf0f38
 +    public boolean test(final int slot) {
 +        final Value member = this.member(slot);
 +        if (member == NUMBER) {
-+            return this.numbers[slot >>> PAGE_BITS][slot & PAGE_MASK] != 0F;
++            return this.storedNumber(slot) != 0F;
 +        }
 +        return member != null && member.getAsBoolean();
 +    }
@@ -4513,12 +4645,28 @@ index 0000000000000000000000000000000000000000..1e974e3dfb2d8b7f9275d979a7cf0f38
 +    public Value value(final int slot) {
 +        final Value member = this.member(slot);
 +        if (member == NUMBER) {
-+            return NumberValue.of(this.numbers[slot >>> PAGE_BITS][slot & PAGE_MASK]);
++            return NumberValue.of(this.storedNumber(slot));
 +        }
 +        return member;
 +    }
 +
++    private float storedNumber(final int slot) {
++        return slot < PAGE_SIZE ? this.firstNumbers[slot] : this.numbers[slot >>> PAGE_BITS][slot & PAGE_MASK];
++    }
++
 +    public void set(final int slot, final float number) {
++        if (slot < PAGE_SIZE) {
++            Value[] members = this.firstValues;
++            if (members == null) {
++                this.page(slot);
++                members = this.firstValues;
++            }
++            this.firstNumbers[slot] = number;
++            if (members[slot] != NUMBER) {
++                members[slot] = NUMBER;
++            }
++            return;
++        }
 +        final int page = this.page(slot);
 +        this.numbers[page][slot & PAGE_MASK] = number;
 +        // Hosts rewrite the same numbers every frame, and an unchanged reference needs no store or GC barrier.
@@ -4538,26 +4686,6 @@ index 0000000000000000000000000000000000000000..1e974e3dfb2d8b7f9275d979a7cf0f38
 +            this.values[page][slot & PAGE_MASK] = value;
 +        } else if (this.has(slot)) {
 +            this.values[slot >>> PAGE_BITS][slot & PAGE_MASK] = null;
-+        }
-+    }
-+
-+    /** Replaces this storage with the members of another, passing each non-number member through {@code copy}. */
-+    public void setAll(final MoLangSlots source, final UnaryOperator<Value> copy) {
-+        this.numbers = new float[source.numbers.length][];
-+        this.values = new Value[source.values.length][];
-+        for (int page = 0; page < source.values.length; page++) {
-+            final Value[] members = source.values[page];
-+            if (members == null) {
-+                continue;
-+            }
-+            this.numbers[page] = source.numbers[page].clone();
-+            final Value[] copied = members.clone();
-+            for (int index = 0; index < copied.length; index++) {
-+                if (copied[index] != null && copied[index] != NUMBER) {
-+                    copied[index] = copy.apply(copied[index]);
-+                }
-+            }
-+            this.values[page] = copied;
 +        }
 +    }
 +
@@ -4590,6 +4718,10 @@ index 0000000000000000000000000000000000000000..1e974e3dfb2d8b7f9275d979a7cf0f38
 +        if (this.values[page] == null) {
 +            this.values[page] = new Value[PAGE_SIZE];
 +            this.numbers[page] = new float[PAGE_SIZE];
++            if (page == 0) {
++                this.firstValues = this.values[0];
++                this.firstNumbers = this.numbers[0];
++            }
 +        }
 +        return page;
 +    }
@@ -4891,10 +5023,10 @@ index 0000000000000000000000000000000000000000..a1378a626168d17011ff745e906b46d6
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/util/MoLangBytecodeTest.java b/src/test/java/net/raphimc/viabedrock/api/util/MoLangBytecodeTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a87b189cf9fef3bba1e273c5f07239c8c559ee01
+index 0000000000000000000000000000000000000000..d7fb49c8f05ab3381d93bd5e8d5e0a8683daebda
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/util/MoLangBytecodeTest.java
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,325 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -4916,6 +5048,7 @@ index 0000000000000000000000000000000000000000..a87b189cf9fef3bba1e273c5f07239c8
 +import org.redlance.mocha.runtime.value.Value;
 +
 +import java.io.IOException;
++import java.lang.reflect.Field;
 +import java.util.ArrayList;
 +import java.util.List;
 +import java.util.Locale;
@@ -4924,6 +5057,7 @@ index 0000000000000000000000000000000000000000..a87b189cf9fef3bba1e273c5f07239c8
 +import java.util.function.Supplier;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertSame;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
 +
 +/** Generated classes must produce the closures' results and side effects, with map or slot variables. */
@@ -4996,6 +5130,24 @@ index 0000000000000000000000000000000000000000..a87b189cf9fef3bba1e273c5f07239c8
 +        compare("return " + sum(512, i -> "(v.a * 0.5 + t.x * v.b - math.pow(v.c, 2) + " + i + ")") + ";", true);
 +        compare("t.x = 2; v.r = " + sum(256, i -> "(v.a > " + i + " ? v.b * " + i + " : (v.c ?? 1) / v.zero)") + "; return v.r;", false);
 +        compare("loop(3, { v.k = (v.k ?? 0) + " + sum(128, i -> "(v.a + " + i + ")") + "; v.k > 9999 ? { break; }; }); return v.k;", true);
++    }
++
++    @Test
++    void listsThatDifferOnlyInNumbersShareOneClassAndKeepTheirNumbers() throws Exception {
++        final List<Expression> first = MoLangEngine.parse("v.a * 1.5 + (v.missing ?? 2)");
++        final List<Expression> second = MoLangEngine.parse("v.a * 0.25 + (v.missing ?? 7)");
++        assertTrue(MoLangBytecode.compile((MoLangControlFlow.Lowered) first));
++        assertTrue(MoLangBytecode.compile((MoLangControlFlow.Lowered) second));
++        assertSame(generatedClass(first), generatedClass(second));
++        final var evaluation = MoLangEngine.createReusableEvaluation(scope(true));
++        assertEquals(5F, evaluation.number(first));
++        assertEquals(7.5F, evaluation.number(second));
++    }
++
++    private static Class<?> generatedClass(final List<Expression> expressions) throws ReflectiveOperationException {
++        final Field compiled = MoLangControlFlow.Lowered.class.getDeclaredField("compiled");
++        compiled.setAccessible(true);
++        return ((Object[]) compiled.get(expressions))[0].getClass();
 +    }
 +
 +    private static String sum(final int count, final IntFunction<String> term) {
@@ -5202,10 +5354,10 @@ index 0000000000000000000000000000000000000000..a87b189cf9fef3bba1e273c5f07239c8
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/util/MoLangCompiledEvaluationTest.java b/src/test/java/net/raphimc/viabedrock/api/util/MoLangCompiledEvaluationTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..72a36d2a154cb4c833e6f0aa98e26db5f7a829a7
+index 0000000000000000000000000000000000000000..4e5b44d9a97c7d53a32fe86da7a465a370158408
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/util/MoLangCompiledEvaluationTest.java
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,280 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -5328,6 +5480,32 @@ index 0000000000000000000000000000000000000000..72a36d2a154cb4c833e6f0aa98e26db5
 +        second.set("x", NumberValue.of(5));
 +        scope.set("v", second);
 +        assertEquals(10, evaluation.eval(expression).getAsNumber());
++    }
++
++    @Test
++    void rootsThatShareOneCacheEntryReadTheirOwnBindings() throws Exception {
++        // Find two root names whose slots land in the same entry of a layer's root cache.
++        final String first = "collide_" + System.nanoTime();
++        final int slot = MoLangEngine.Layer.rootSlot(first);
++        String second = null;
++        for (int index = 0; second == null; index++) {
++            final String name = first + "_" + index;
++            final int other = MoLangEngine.Layer.rootSlot(name);
++            if (other != slot && (other & 15) == (slot & 15)) {
++                second = name;
++            }
++        }
++        final Revisioned scope = new Revisioned();
++        final MutableObjectBinding one = new MutableObjectBinding();
++        one.set("x", NumberValue.of(1));
++        final MutableObjectBinding two = new MutableObjectBinding();
++        two.set("x", NumberValue.of(20));
++        scope.set(first, one);
++        scope.set(second, two);
++        final var evaluation = MoLangEngine.createReusableEvaluation(scope);
++        final List<Expression> expression = MoLangEngine.parse(first + ".x + " + second + ".x * 2 + " + first + ".x");
++        assertEquals(42, evaluation.eval(expression).getAsNumber());
++        assertEquals(42, evaluation.eval(expression).getAsNumber());
 +    }
 +
 +    @Test
@@ -6162,6 +6340,47 @@ index 0000000000000000000000000000000000000000..2378327a4c0aca4b920989a448d8a747
 +                    8 * Math.ulp(expected) + .00001F, row.toString());
 +        }
 +        assertEquals(31, programs.size());
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/util/MoLangSlotsTest.java b/src/test/java/net/raphimc/viabedrock/api/util/MoLangSlotsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3648b6926e3cee8a6f2b673c75aeaf6bd89f5fe1
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/util/MoLangSlotsTest.java
+@@ -0,0 +1,35 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.util;
++
++import org.junit.jupiter.api.Test;
++import org.redlance.mocha.runtime.value.StringValue;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class MoLangSlotsTest {
++
++    @Test
++    void copiedMembersReadBackAndKeepTheTargetsOwnMembers() {
++        final MoLangSlots source = new MoLangSlots();
++        source.set(1, 2.5F);
++        source.set(2, StringValue.of("y"));
++        source.set(20, StringValue.of("x"));
++        final MoLangSlots target = new MoLangSlots();
++        target.set(3, 1F);
++
++        target.putAll(source, value -> value);
++        assertEquals(2.5F, target.number(1));
++        assertEquals(1F, target.number(3));
++        assertEquals("y", target.value(2).getAsString());
++        assertEquals("x", target.value(20).getAsString());
++
++        target.set(1, 4F);
++        assertEquals(4F, target.number(1));
++        assertEquals(2.5F, source.number(1));
 +    }
 +
 +}
