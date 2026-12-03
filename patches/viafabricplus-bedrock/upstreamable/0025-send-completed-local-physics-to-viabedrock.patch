@@ -1235,6 +1235,30 @@ player in one step, like native, instead of a gradual change followed
 by a server correction. Corrections in that walk fell from four to one
 or two, against one on native.
 
+Keep the native posture rule running for the dead local player. Java
+removes its dead local actor after 20 death ticks and stops ticking it,
+so the add-on's pose and eye froze at death. Native 1.26.60.5 keeps
+running SneakTriggerIntentSystem (system vtable 0x14f423d50, update
+0x14b32b7a0, posture callback 0x14b313690) for the dead player.
+
+In paired BDS 1.26.66.1 captures, a stone block or a bottom slab placed
+at the dead native player's head cell lowers the death camera pivot by
+the crawling eye drop. The platform's far edge moves from 0.337 to 0.312
+of the view height in both cases. The bottom slab leaves the standing
+eye in air, so the posture causes the drop, not camera collision. After
+the placement, the server sends no SetActorData for the dead player,
+and the client sends no PlayerAuthInput while dead. Its first input
+after respawn carries StartCrawling and StopCrawling together. A body
+enclosed in both cells keeps standing and shows the inside-block view.
+A player who crawled before death keeps crawling.
+
+The death camera now continues the rule without movement input from the
+posture Java reached and applies the result to the removed actor's
+pose. That also moves the eye that Java's in-wall overlay probes, which
+otherwise darkened the whole view. With the add-on, the far edge moves
+from 0.335 to 0.310 for the block, the slab and the earlier crawl, and
+the enclosed case stays dark, as on native.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index 7d9aea1a188944582acffa73a78dca43b209c66b..aaa4948537864b108b8de71216865f4286f1946b 100644
 --- a/build.gradle.kts
@@ -1340,6 +1364,86 @@ index 6e47d33f56d537098076181e98e77133de184933..f16b4a1db1d94f2c9c63ea15a62169f2
      /** Exact native runtime identity and properties for either block layer on the client thread. */
      public static NativeBlockIdentifiers.Name state(final int x, final int y, final int z, final int layer) {
          synchronizeLevel(Minecraft.getInstance());
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraPosition.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraPosition.java
+index 250ab8e50194cbc3d4179b83864de821d4413542..b7ed2b165fed8eee7b4ad51d77a4d72b44d00977 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraPosition.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraPosition.java
+@@ -7,7 +7,9 @@ package com.viaversion.viafabricplus.bedrock.camera;
+ 
+ import net.minecraft.client.CameraType;
+ import net.minecraft.client.player.LocalPlayer;
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockPlayerPosture;
+ import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import com.viaversion.viafabricplus.bedrock.movement.BedrockPlayerPosture;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
+ import net.raphimc.viabedrock.api.model.CameraTrackingState;
+ import net.raphimc.viabedrock.api.model.CameraSplineState;
+@@ -17,6 +19,7 @@ import net.raphimc.viabedrock.api.model.CameraTrackingRuntime;
+ import net.raphimc.viabedrock.api.model.CameraTargetTracker;
+ import net.raphimc.viabedrock.api.model.NativeActorBoundsMessage;
+ import net.minecraft.client.Minecraft;
++import net.minecraft.world.entity.Pose;
+ import net.raphimc.viabedrock.api.model.CameraAudioListener;
+ import net.raphimc.viabedrock.api.model.CameraPose;
+ import net.raphimc.viabedrock.api.model.CameraPoseTimeline;
+@@ -104,6 +107,12 @@ public final class BedrockCameraPosition {
+         }
+         // Java stops ticking its dead local actor. The native death counter continues on camera ticks.
+         DEATH.tick(player.getHealth() <= 0, player.deathTime);
++        if (DEATH.active() && player.isRemoved()) {
++            // Native posture keeps following the space around the dead body, which moves the death camera pivot.
++            final var posture = DEATH.tickPosture(((IBedrockPlayerPosture) player).viaFabricPlusBedrock$posture(),
++                    BedrockPlayerPosture.space(player), player.isInWater());
++            player.setPose(posture.crawling() || posture.swimming() ? Pose.SWIMMING : posture.sneaking() ? Pose.CROUCHING : Pose.STANDING);
++        }
+     }
+ 
+     public static boolean defaultDeathActive() {
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockDeathCamera.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockDeathCamera.java
+index 63d6f680db08184bdcdd059e11232ebf7424566d..f77238d4cb0cb31ab8f9a9e401270ec38eac9a54 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockDeathCamera.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockDeathCamera.java
+@@ -10,6 +10,7 @@ import net.raphimc.viabedrock.api.model.CameraFollowRuntime;
+ import net.raphimc.viabedrock.api.model.CameraOrbit;
+ import net.raphimc.viabedrock.api.model.CameraPose;
+ import net.raphimc.viabedrock.api.model.CameraPositionState;
++import net.raphimc.viabedrock.api.model.PlayerPosture;
+ import net.raphimc.viabedrock.api.util.BedrockTrigonometry;
+ 
+ /** The default death profile and counter in Bedrock 1.26.60.5. */
+@@ -20,6 +21,7 @@ final class BedrockDeathCamera {
+     private short ticks;
+     private CameraOrbit orbit;
+     private CameraAvoidance avoidance;
++    private PlayerPosture posture;
+ 
+     void tick(final boolean dead, final int initialDeathTicks) {
+         if (!dead) {
+@@ -36,6 +38,17 @@ final class BedrockDeathCamera {
+         return this.active;
+     }
+ 
++    /**
++     * Native SneakTriggerIntentSystem 0x14b313690 keeps evaluating the dead local player's posture without movement
++     * input. Java stops ticking its dead local actor after 20 ticks, so continue from the posture it reached.
++     */
++    PlayerPosture tickPosture(final PlayerPosture alive, final PlayerPosture.Space space, final boolean inWater) {
++        if (!this.active) return alive;
++        this.posture = (this.posture == null ? alive : this.posture).next(space,
++                new PlayerPosture.Input(false, false, false, inWater, 0F, true));
++        return this.posture;
++    }
++
+     float fieldOfView(final float partialTick) {
+         return fieldOfView(this.ticks, partialTick);
+     }
+@@ -75,5 +88,6 @@ final class BedrockDeathCamera {
+         this.ticks = 0;
+         this.orbit = null;
+         this.avoidance = null;
++        this.posture = null;
+     }
+ }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockFlightMotion.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockFlightMotion.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..c4cda67a10efb7a6987f54e146d1a33f4d171b49
@@ -9192,6 +9296,47 @@ index 97cecd4540b8520fc18c7a762357807982ba604f..f04026ab5c25a984937fcf537a06dec6
      "features.movement.MixinPlayer",
      "features.sound.MixinBedrockChannelAccess",
      "features.sound.MixinBedrockChannel",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockDeathCameraTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockDeathCameraTest.java
+index 7751a91a7f5b34deb444494d60a3fbf0de91a72f..c608632d8431e066485b3822a1a64a87e1cca242 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockDeathCameraTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockDeathCameraTest.java
+@@ -9,6 +9,7 @@ import com.google.gson.JsonObject;
+ import com.google.gson.JsonParser;
+ import net.raphimc.viabedrock.api.model.CameraFollowRuntime;
+ import net.raphimc.viabedrock.api.model.CameraPose;
++import net.raphimc.viabedrock.api.model.PlayerPosture;
+ import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+ 
+@@ -32,6 +33,28 @@ final class BedrockDeathCameraTest {
+         assertEquals(60F, camera.fieldOfView(0));
+     }
+ 
++    @Test
++    void deadPlayerKeepsTakingTheNativePostureForTheSpaceAroundItsBody() {
++        final var camera = new BedrockDeathCamera();
++        final var headBlocked = new PlayerPosture.Space(false, false, true);
++        final var enclosed = new PlayerPosture.Space(false, false, false);
++        final var open = new PlayerPosture.Space(true, true, true);
++        assertEquals(PlayerPosture.STANDING, camera.tickPosture(PlayerPosture.STANDING, headBlocked, false),
++                "A living player keeps its own posture");
++
++        camera.tick(true, 20);
++        assertEquals(PlayerPosture.STANDING, camera.tickPosture(PlayerPosture.STANDING, enclosed, false),
++                "A body without crawling space keeps its posture");
++        assertTrue(camera.tickPosture(PlayerPosture.STANDING, headBlocked, false).crawling());
++        assertEquals(PlayerPosture.STANDING, camera.tickPosture(PlayerPosture.STANDING, open, false));
++
++        camera.tick(false, 0);
++        camera.tick(true, 0);
++        final var crawlingAtDeath = new PlayerPosture(false, true, false);
++        assertEquals(crawlingAtDeath, camera.tickPosture(crawlingAtDeath, enclosed, false),
++                "A new death starts from the living posture");
++    }
++
+     @Test
+     void retainsTheSignedShortCounterWhenTheDeathScreenStaysOpen() {
+         final var camera = new BedrockDeathCamera();
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockBoatInputTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockBoatInputTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..b830b1b1c2ad2f0af57595b25848e23203099cf6
