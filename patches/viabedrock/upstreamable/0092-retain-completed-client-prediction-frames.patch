@@ -826,6 +826,38 @@ stops simulating such mounts, so it already applies their entity moves,
 and it treats an unpaired vehicle packet as a reason to clear its
 physical replay history.
 
+Bind a local UpdateAttributes to its server tick. In 1.26.60.5
+(sha256 988f6a61...), UpdateAttributes dispatches through
+NetEventCallback slot 180 (dispatcher 0x1523eb750, handle 0x1423a7a60).
+The ClientNetworkHandler handler 0x146ba8560 passes the packet to
+0x1410ca900. That function finds the actor's ReplayStateComponent
+(entt hash 0x9fc78512, lookup 0x1410c9e90) and accepts a non-zero tick
+at or after the oldest retained frame. It wraps the whole packet, with
+every attribute, in a replay command (0x1410caa10, constructor
+0x1410eacb0, vtable 0x14f0cbc30) and adds it at that tick through
+0x1410c9cf0 and 0x142cd9d60. An earlier tick marks the following frame
+for replay; a tick that is not simulated yet queues the command. The
+handler then marks the packet handled and skips the immediate apply.
+Ticks before the retained history apply at once. REA Evidence:
+ev_689222a2, ev_e67ac5ad, ev_cd83246a, ev_398d7418, ev_3648b844 and
+ev_2ec487aa.
+
+Core sends that binding on viabedrock:player_attribute_timing_v1
+before the Java attribute update, so a client with retained physics can
+place the update in its history and replay the later frames. The
+binding names packet tick + 1: placed at the input after the packet
+tick, Speed and Slowness changed the position one input earlier than
+native (+1.0975 and -1.0652 instead of +0.969 and -0.8596, one tick of
+the speed difference). With 150 ms added latency, native 1.26.60.5
+walked at 0.2159 blocks per tick, took one +0.969 step about 130 ms
+after Speed arrived and then walked at 0.3454 without a
+CorrectPlayerMovePrediction; Slowness gave one -0.8596 step and one
+correction. The add-on applied both at the arrival tick, accelerated
+over several ticks and needed four corrections. With the binding it
+takes one +0.969 (or +0.8413) step and one -0.8596 (or -0.6554) step.
+Speed needed a correction in one of four runs, and Slowness needed one
+correction in every run, as on native.
+
 diff --git a/build.gradle b/build.gradle
 index 4337f513cb6937a5a38f70e5f85946816585fcba..c14953cd387fb563c91e4ad9e858dd5f7d5ab1d9 100644
 --- a/build.gradle
@@ -2957,6 +2989,69 @@ index 0000000000000000000000000000000000000000..76bf5d59109ca3898a7c32b0805aea02
 +    }
 +
 +}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerAttributeTiming.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerAttributeTiming.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..40bb095f52b98fdbb92a636b150e02866f60f4d1
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerAttributeTiming.java
+@@ -0,0 +1,57 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import java.util.Objects;
++import java.util.UUID;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++/** The server tick of the local player's next Java attribute update, bound to retained input frames. */
++public record PlayerAttributeTiming(int entityId, UUID uuid, UUID lifetime, PlayerModeTiming timing) {
++
++    public static final String CHANNEL = "viabedrock:player_attribute_timing_v1";
++    public static final Type<PlayerAttributeTiming> TYPE = new Type<>(PlayerAttributeTiming.class) {
++        @Override
++        public PlayerAttributeTiming read(final ByteBuf buffer) {
++            if (Types.VAR_INT.readPrimitive(buffer) != 1
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported player attribute timing");
++            }
++            final var value = new PlayerAttributeTiming(Types.VAR_INT.readPrimitive(buffer), Types.UUID.read(buffer), Types.UUID.read(buffer),
++                    new PlayerModeTiming(Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer),
++                            Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer)));
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Trailing player attribute timing data");
++            }
++            return value;
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final PlayerAttributeTiming value) {
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_INT.writePrimitive(buffer, value.entityId);
++            Types.UUID.write(buffer, value.uuid);
++            Types.UUID.write(buffer, value.lifetime);
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.tick());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.inputTick());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.inputFrame());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.historyStartTick());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.sourceFrame());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.followingFrame());
++        }
++    };
++
++    public PlayerAttributeTiming {
++        Objects.requireNonNull(uuid);
++        Objects.requireNonNull(lifetime);
++        Objects.requireNonNull(timing);
++    }
++
++}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerCorrection.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerCorrection.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..7a4ecd49f863c48e6b29f25bad16718251577ea0
@@ -3351,7 +3446,7 @@ index 0000000000000000000000000000000000000000..8d74bae2d6ae8cc1c2e230d9a286c996
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerModeTiming.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerModeTiming.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0dd1030e228fe7df0eafb7c9121c4abe4e07b5b3
+index 0000000000000000000000000000000000000000..8cd81fa724841e91c095c1ca26aaa604261f0ac7
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerModeTiming.java
 @@ -0,0 +1,52 @@
@@ -3362,7 +3457,7 @@ index 0000000000000000000000000000000000000000..0dd1030e228fe7df0eafb7c9121c4abe
 + */
 +package net.raphimc.viabedrock.api.model;
 +
-+/** Exact input bindings for a native game-type event, including holes in retained history. */
++/** Exact input bindings for a native tick-bound player event, including holes in retained history. */
 +public record PlayerModeTiming(long tick, long inputTick, long inputFrame, long historyStartTick,
 +                               long sourceFrame, long followingFrame) {
 +
@@ -5122,7 +5217,7 @@ index 599b557294d4b81750882897d57165d56ec62bb6..82ee677761654be479b59911be1790d6
 +
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index 3f1caff8de297e76df5d86c317d44774ee8c1ef2..5401b022c373dab05176be1bc20dc63783ccbb3d 100644
+index 3f1caff8de297e76df5d86c317d44774ee8c1ef2..0f7db78d8182019974706a633ae50461f882a61c 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 @@ -37,7 +37,10 @@ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets
@@ -5136,7 +5231,7 @@ index 3f1caff8de297e76df5d86c317d44774ee8c1ef2..5401b022c373dab05176be1bc20dc637
  import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
  import net.raphimc.viabedrock.api.model.entity.CustomEntity;
  import net.raphimc.viabedrock.api.model.entity.Entity;
-@@ -62,6 +65,8 @@ import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
+@@ -62,8 +65,11 @@ import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
  import net.raphimc.viabedrock.protocol.storage.EntityPropertyTracker;
  import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
  import net.raphimc.viabedrock.protocol.storage.EntityTracker;
@@ -5144,8 +5239,11 @@ index 3f1caff8de297e76df5d86c317d44774ee8c1ef2..5401b022c373dab05176be1bc20dc637
 +import net.raphimc.viabedrock.protocol.storage.VehiclePredictionStorage;
  import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
  import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import net.raphimc.viabedrock.protocol.storage.PlayerModeStorage;
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
-@@ -82,7 +87,10 @@ public final class EntityPackets {
+ 
+ import java.util.ArrayList;
+@@ -82,7 +88,10 @@ public final class EntityPackets {
      }
  
      private static void sendServerVehiclePosition(final PacketWrapper wrapper, final EntityTracker entityTracker, final Entity vehicle) {
@@ -5157,7 +5255,7 @@ index 3f1caff8de297e76df5d86c317d44774ee8c1ef2..5401b022c373dab05176be1bc20dc637
              return;
          }
          final PacketWrapper moveVehicle = PacketWrapper.create(ClientboundPackets26_3.MOVE_VEHICLE, wrapper.user());
-@@ -263,11 +271,13 @@ public final class EntityPackets {
+@@ -263,11 +272,13 @@ public final class EntityPackets {
  
              entity.retainSpatialUpdate(position, new Position3f(pitch, yaw, headYaw), flags, 0);
  
@@ -5175,7 +5273,7 @@ index 3f1caff8de297e76df5d86c317d44774ee8c1ef2..5401b022c373dab05176be1bc20dc637
                  entity.setPosition(position);
  
                  if (teleported) {
-@@ -288,6 +298,7 @@ public final class EntityPackets {
+@@ -288,6 +299,7 @@ public final class EntityPackets {
                  return;
              }
  
@@ -5183,7 +5281,7 @@ index 3f1caff8de297e76df5d86c317d44774ee8c1ef2..5401b022c373dab05176be1bc20dc637
              entity.setPosition(position);
              entity.setRotation(new Position3f(pitch, yaw, headYaw));
              entity.setOnGround(onGround);
-@@ -345,11 +356,13 @@ public final class EntityPackets {
+@@ -345,11 +357,13 @@ public final class EntityPackets {
                      | (forceMoveLocalEntity ? 4 : 0) | (forceCompletion ? 8 : 0));
              entity.retainSpatialUpdate(position, rotation, flags, interpolationTicks);
  
@@ -5201,7 +5299,7 @@ index 3f1caff8de297e76df5d86c317d44774ee8c1ef2..5401b022c373dab05176be1bc20dc637
                  entity.setPosition(position);
                  if (teleported) {
                      wrapper.setPacketType(ClientboundPackets26_3.PLAYER_POSITION);
-@@ -369,6 +382,7 @@ public final class EntityPackets {
+@@ -369,6 +383,7 @@ public final class EntityPackets {
                  return;
              }
  
@@ -5209,7 +5307,7 @@ index 3f1caff8de297e76df5d86c317d44774ee8c1ef2..5401b022c373dab05176be1bc20dc637
              entity.setPosition(position);
              entity.setRotation(rotation);
              if (hasHeadYaw) {
-@@ -391,8 +405,8 @@ public final class EntityPackets {
+@@ -391,8 +406,8 @@ public final class EntityPackets {
          protocol.registerClientbound(ClientboundBedrockPackets.SET_ENTITY_MOTION, ClientboundPackets26_3.SET_ENTITY_MOTION, wrapper -> {
              final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
              final Position3f motion = wrapper.read(BedrockTypes.POSITION_3F); // motion
@@ -5220,7 +5318,17 @@ index 3f1caff8de297e76df5d86c317d44774ee8c1ef2..5401b022c373dab05176be1bc20dc637
          });
          // The Bedrock client only looks up the actor and marks this packet as handled. It ignores the motion and ground state.
          protocol.cancelClientbound(ClientboundBedrockPackets.MOTION_PREDICTION_HINTS);
-@@ -757,6 +771,39 @@ public final class EntityPackets {
+@@ -550,7 +565,8 @@ public final class EntityPackets {
+                 }
+                 attributes[i] = new EntityAttribute(name, currentValue, minValue, maxValue, defaultValue, defaultMinValue, defaultMaxValue, modifiers);
+             }
+-            wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // tick
++            final long tick = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // tick
++            PlayerModeStorage.sendAttributeTiming(wrapper.user(), entityRuntimeId, tick);
+ 
+             final Entity entity = entityTracker.getEntityByRid(entityRuntimeId);
+             if (entity instanceof LivingEntity livingEntity) {
+@@ -757,6 +773,39 @@ public final class EntityPackets {
          });
      }
  
@@ -5891,10 +5999,10 @@ index 95391851da0847a9213ded1f9bb1be8d0a7a0fde..f8bf20f857646c9a0bfdbdff41a04604
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerModeStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerModeStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7e4977e2f7aebd56df3d28b5f204e32b49b5bd69
+index 0000000000000000000000000000000000000000..ed3e57eed8afd26058d0b286ac244435cf389598
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerModeStorage.java
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,87 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -5910,6 +6018,7 @@ index 0000000000000000000000000000000000000000..7e4977e2f7aebd56df3d28b5f204e32b
 +import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
 +import java.util.Objects;
 +import java.util.UUID;
++import net.raphimc.viabedrock.api.model.PlayerAttributeTiming;
 +import net.raphimc.viabedrock.api.model.PlayerModeMessage;
 +import net.raphimc.viabedrock.api.model.PlayerModeTiming;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
@@ -5947,9 +6056,7 @@ index 0000000000000000000000000000000000000000..7e4977e2f7aebd56df3d28b5f204e32b
 +            return;
 +        }
 +        final PlayerPredictionStorage predictions = user.get(PlayerPredictionStorage.class);
-+        final PlayerModeTiming timing = change && predictions != null && predictions.inputFrame() >= 0 && predictions.acceptsCorrectionTick(tick)
-+                ? new PlayerModeTiming(tick, predictions.inputTick(), predictions.inputFrame(), predictions.oldestInputTick(),
-+                    predictions.clientFrame(tick), predictions.clientFrame(tick + 1)) : null;
++        final PlayerModeTiming timing = change && predictions != null ? predictions.timing(tick) : null;
 +        final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, user);
 +        packet.write(Types.STRING, PlayerModeMessage.CHANNEL);
 +        packet.write(PlayerModeMessage.TYPE, new PlayerModeMessage(player.javaId(), player.javaUuid(), lifetime, this.sequence++, state, change, timing));
@@ -5957,13 +6064,38 @@ index 0000000000000000000000000000000000000000..7e4977e2f7aebd56df3d28b5f204e32b
 +        this.previous = state;
 +    }
 +
++    /**
++     * Native clients store a local UpdateAttributes at its server tick in retained history and replay later
++     * frames. Send the binding before the Java update so that the client can place that update in its history.
++     */
++    public static void sendAttributeTiming(final UserConnection user, final long runtimeId, final long tick) {
++        final EntityTracker tracker = user.get(EntityTracker.class);
++        final ChannelStorage channels = user.get(ChannelStorage.class);
++        final PlayerPredictionStorage predictions = user.get(PlayerPredictionStorage.class);
++        if (tracker == null || tracker.getClientPlayer() == null || tracker.getClientPlayer().runtimeId() != runtimeId
++                || predictions == null || channels == null || !channels.hasChannel(PlayerAttributeTiming.CHANNEL)
++                || user.getProtocolInfo().getServerState() != State.PLAY || !tracker.nativeActorsJoined()) {
++            return;
++        }
++        // The changed value first moves the input after the one that follows the packet tick.
++        final PlayerModeTiming timing = predictions.timing(tick + 1);
++        if (timing == null) {
++            return;
++        }
++        final var player = tracker.getClientPlayer();
++        final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, user);
++        packet.write(Types.STRING, PlayerAttributeTiming.CHANNEL);
++        packet.write(PlayerAttributeTiming.TYPE, new PlayerAttributeTiming(player.javaId(), player.javaUuid(), player.nativeActorSnapshot().lifetime(), timing));
++        packet.send(BedrockProtocol.class);
++    }
++
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerPredictionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerPredictionStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e676aa716036f487e61517297b499435eaa487f0
+index 0000000000000000000000000000000000000000..b7bbcf6011c3418f7c17778a45956d0a35a1447c
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerPredictionStorage.java
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,142 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -5972,6 +6104,7 @@ index 0000000000000000000000000000000000000000..e676aa716036f487e61517297b499435
 +package net.raphimc.viabedrock.protocol.storage;
 +
 +import com.viaversion.viaversion.api.connection.StorableObject;
++import net.raphimc.viabedrock.api.model.PlayerModeTiming;
 +import net.raphimc.viabedrock.api.model.PlayerPrediction;
 +import net.raphimc.viabedrock.api.model.PlayerPosture;
 +import net.raphimc.viabedrock.api.model.SneakingInputState;
@@ -6056,6 +6189,14 @@ index 0000000000000000000000000000000000000000..e676aa716036f487e61517297b499435
 +        }
 +        final int oldest = (this.historyIndex - this.historyCount + this.inputTicks.length) % this.inputTicks.length;
 +        return Long.compareUnsigned(tick, this.inputTicks[oldest]) >= 0;
++    }
++
++    /** Bind a server tick to retained input frames, or return null when native history no longer holds it. */
++    public PlayerModeTiming timing(final long tick) {
++        if (this.inputFrame < 0 || !this.acceptsCorrectionTick(tick)) {
++            return null;
++        }
++        return new PlayerModeTiming(tick, this.inputTick, this.inputFrame, this.oldestInputTick(), this.clientFrame(tick), this.clientFrame(tick + 1));
 +    }
 +
 +    public long inputTick() {
@@ -12071,6 +12212,205 @@ index 0000000000000000000000000000000000000000..60fee7607b5f787a066076e9bcffcca7
 +            final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
 +            mapping.applyType(packet);
 +            mapping.handler().handle(packet);
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/LocalAttributeTimingPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/LocalAttributeTimingPacketTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9728e6133b7e6a9670e989553875b1bf277dc9fe
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/LocalAttributeTimingPacketTest.java
+@@ -0,0 +1,193 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.Via;
++import com.viaversion.viaversion.api.ViaManager;
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.ProtocolManager;
++import com.viaversion.viaversion.api.protocol.ProtocolPipeline;
++import com.viaversion.viaversion.api.protocol.packet.PacketType;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.packet.mapping.PacketMapping;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import io.netty.buffer.UnpooledByteBufAllocator;
++import io.netty.channel.Channel;
++import net.raphimc.viabedrock.api.model.PlayerAttributeTiming;
++import net.raphimc.viabedrock.api.model.PlayerPosture;
++import net.raphimc.viabedrock.api.model.PlayerPrediction;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++
++import java.lang.reflect.Proxy;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class LocalAttributeTimingPacketTest {
++
++    @Test
++    void localAttributeUpdatesBindTheirServerTickBeforeTheJavaUpdate() throws Exception {
++        final var fixture = new Fixture();
++        final PacketWrapper java = fixture.updateAttributes(fixture.local.runtimeId(), 101);
++        assertFalse(java.isCancelled());
++        assertEquals(ClientboundPackets26_3.UPDATE_ATTRIBUTES, java.getPacketType());
++        assertEquals(1, fixture.sent.size());
++        final var payload = Unpooled.wrappedBuffer(fixture.sent.getFirst());
++        try {
++            assertEquals(ClientboundPackets26_3.CUSTOM_PAYLOAD.getId(), Types.VAR_INT.readPrimitive(payload));
++            assertEquals(PlayerAttributeTiming.CHANNEL, Types.STRING.read(payload));
++            final var timing = PlayerAttributeTiming.TYPE.read(payload);
++            assertEquals(fixture.local.javaId(), timing.entityId());
++            assertEquals(fixture.local.javaUuid(), timing.uuid());
++            assertEquals(fixture.local.nativeActorSnapshot().lifetime(), timing.lifetime());
++            assertEquals(102, timing.timing().tick());
++            assertEquals(102, timing.timing().inputTick());
++            assertEquals(22, timing.timing().sourceFrame());
++            assertEquals(-1, timing.timing().followingFrame());
++        } finally {
++            payload.release();
++        }
++    }
++
++    @Test
++    void attributeUpdatesOutsideRetainedLocalHistoryKeepOnlyTheJavaUpdate() throws Exception {
++        final var fixture = new Fixture();
++        // Native applies these at once: tick zero, a tick before the oldest input, and an unregistered client.
++        assertFalse(fixture.updateAttributes(fixture.local.runtimeId(), 0).isCancelled());
++        assertFalse(fixture.updateAttributes(fixture.local.runtimeId(), 98).isCancelled());
++        fixture.channels.removeChannels(List.of(PlayerAttributeTiming.CHANNEL));
++        assertFalse(fixture.updateAttributes(fixture.local.runtimeId(), 101).isCancelled());
++        assertTrue(fixture.sent.isEmpty());
++    }
++
++    private static PlayerPrediction prediction(final long frame) {
++        return new PlayerPrediction(frame, Position3f.ZERO, Position3f.ZERO, PlayerPosture.STANDING, false, false, false, false, 1F);
++    }
++
++    private static final class Fixture {
++        private final Map<Class<?>, Object> storage = new HashMap<>();
++        private final List<byte[]> sent = new ArrayList<>();
++        private final ChannelStorage channels = new ChannelStorage();
++        private final TestProtocol protocol = new TestProtocol();
++        private final UserConnection user;
++        private final ClientPlayerEntity local;
++
++        private Fixture() throws Exception {
++            final ProtocolPipeline pipeline = (ProtocolPipeline) Proxy.newProxyInstance(ProtocolPipeline.class.getClassLoader(),
++                    new Class<?>[]{ProtocolPipeline.class}, (proxy, method, args) -> List.of());
++            final ProtocolInfo info = (ProtocolInfo) Proxy.newProxyInstance(ProtocolInfo.class.getClassLoader(),
++                    new Class<?>[]{ProtocolInfo.class}, (proxy, method, args) -> switch (method.getName()) {
++                        case "getPipeline" -> pipeline;
++                        case "getServerState", "getClientState", "getState" -> State.PLAY;
++                        default -> throw new UnsupportedOperationException(method.getName());
++                    });
++            final Channel channel = (Channel) Proxy.newProxyInstance(Channel.class.getClassLoader(),
++                    new Class<?>[]{Channel.class}, (proxy, method, args) -> UnpooledByteBufAllocator.DEFAULT);
++            this.user = (UserConnection) Proxy.newProxyInstance(UserConnection.class.getClassLoader(),
++                    new Class<?>[]{UserConnection.class}, (proxy, method, args) -> switch (method.getName()) {
++                        case "get" -> this.storage.get(args[0]);
++                        case "getProtocolInfo" -> info;
++                        case "getChannel" -> channel;
++                        case "sendRawPacket" -> {
++                            final ByteBuf buffer = (ByteBuf) args[0];
++                            try {
++                                final byte[] bytes = new byte[buffer.readableBytes()];
++                                buffer.readBytes(bytes);
++                                this.sent.add(bytes);
++                            } finally {
++                                buffer.release();
++                            }
++                            yield null;
++                        }
++                        default -> throw new UnsupportedOperationException(method.getName());
++                    });
++            this.channels.addChannels(List.of(PlayerAttributeTiming.CHANNEL));
++            this.storage.put(ChannelStorage.class, this.channels);
++            final var predictions = new PlayerPredictionStorage();
++            predictions.remember(100, prediction(20));
++            predictions.remember(101, prediction(21));
++            predictions.remember(102, prediction(22));
++            this.storage.put(PlayerPredictionStorage.class, predictions);
++            final var tracker = new EntityTracker(this.user);
++            this.storage.put(EntityTracker.class, tracker);
++            final var joined = EntityTracker.class.getDeclaredField("nativeActorsJoined");
++            joined.setAccessible(true);
++            joined.set(tracker, true);
++            this.local = tracker.addEntity(new ClientPlayerEntity(this.user, 100, UUID.randomUUID(),
++                    new PlayerAbilities(10, (byte) 0, (byte) 0)), false);
++        }
++
++        private PacketWrapper updateAttributes(final long runtimeId, final long tick) throws Exception {
++            final var input = Unpooled.buffer();
++            try {
++                BedrockTypes.UNSIGNED_VAR_LONG.write(input, runtimeId);
++                BedrockTypes.UNSIGNED_VAR_INT.write(input, 1); // attribute count
++                for (final float value : new float[]{0F, Float.MAX_VALUE, 0.16F, 0F, Float.MAX_VALUE, 0.1F}) {
++                    input.writeFloatLE(value);
++                }
++                // Mapped Java attributes need the full mapping data; this attribute has no Java equivalent.
++                BedrockTypes.STRING.write(input, "minecraft:lava_movement");
++                BedrockTypes.UNSIGNED_VAR_INT.write(input, 0); // modifier count
++                BedrockTypes.UNSIGNED_VAR_LONG.write(input, tick);
++                return this.translate(input);
++            } finally {
++                input.release();
++            }
++        }
++
++        private PacketWrapper translate(final ByteBuf input) throws Exception {
++            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.UPDATE_ATTRIBUTES, input, this.user);
++            final var mapping = this.protocol.clientbound(packet);
++            mapping.applyType(packet);
++            final ProtocolManager protocolManager = (ProtocolManager) Proxy.newProxyInstance(ProtocolManager.class.getClassLoader(),
++                    new Class<?>[]{ProtocolManager.class}, (proxy, method, args) ->
++                            new PacketWrapperImpl((PacketType) args[0], (ByteBuf) args[1], (UserConnection) args[2]));
++            final ViaManager manager = (ViaManager) Proxy.newProxyInstance(ViaManager.class.getClassLoader(),
++                    new Class<?>[]{ViaManager.class}, (proxy, method, args) -> protocolManager);
++            final var managerField = Via.class.getDeclaredField("manager");
++            managerField.setAccessible(true);
++            final Object previousManager = managerField.get(null);
++            try {
++                managerField.set(null, manager);
++                mapping.handler().handle(packet);
++            } finally {
++                managerField.set(null, previousManager);
++            }
++            assertFalse(input.isReadable());
++            return packet;
++        }
++    }
++
++    private static final class TestProtocol extends BedrockProtocol {
++        private TestProtocol() {
++            EntityPackets.register(this);
++        }
++
++        private PacketMapping clientbound(final PacketWrapper packet) {
++            return this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
 +        }
 +    }
 +
