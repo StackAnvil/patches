@@ -1527,6 +1527,27 @@ these hooks. A count of moves in progress lets those queries skip the
 thread-local move lookup when no move runs, which had cost about 2% of
 render-thread samples on Lifeboat.
 
+Native also ends a glide, at any age, after the previous move left the
+player on the ground. The landing frame keeps the glide step, and the next
+frame reports StopGliding and moves with ground physics. In a plain landing
+from eye Y 226.62, native and the add-on now report the same frames:
+landing at Z 1.302 with VerticalCollision, then StopGliding at Z 1.687.
+
+Hold travel and gravity while the player's column is missing. After a far
+teleport, native 1.26.60.5 on BDS 1.26.66.1 reports the target with zero
+delta until its column arrives, with VerticalCollision only when the
+teleport set onGround, and travels in the next frame. A correction that
+arrives during the hold replays the held frames. After /tp 6000 300 6000,
+native replayed correction 1622 (eye Y 290.813) to 287.066 in frame 1625
+and drew no further correction. BDS sends one correction for every 6 held
+frames, so native drew 3, 4 and 4 corrections for holds of 16, 22 and 23
+frames. Before this change the add-on drew 7 to 12 and resumed out of step
+with the server. It now holds and replays the same way and draws 5 or 6
+for holds of 23 to 31 frames, because BDS sent the add-on its column later. Java
+receives a column only after ViaBedrock has every requested subchunk, so
+above the subchunk request limit the add-on resumes about 2 frames after
+native would. That drew one more correction in 2 of 6 far falls.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index 7d9aea1a188944582acffa73a78dca43b209c66b..aaa4948537864b108b8de71216865f4286f1946b 100644
 --- a/build.gradle.kts
@@ -3302,10 +3323,10 @@ index 0000000000000000000000000000000000000000..b6ee81c530ac895e371010e4b62107b5
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLivingEntity.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLivingEntity.java
-index cb89991c2e1cfb5c6714517e78994f7390d03fee..420feb534a6c05377bca063edeed7fcf7134a187 100644
+index cb89991c2e1cfb5c6714517e78994f7390d03fee..e3c20256e457c213be8bb10f0ef04ce8fe09fde8 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLivingEntity.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLivingEntity.java
-@@ -21,27 +21,360 @@
+@@ -21,27 +21,362 @@
  
  package com.viaversion.viafabricplus.bedrock.injection.mixin.features.movement;
  
@@ -3332,6 +3353,7 @@ index cb89991c2e1cfb5c6714517e78994f7390d03fee..420feb534a6c05377bca063edeed7fcf
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockFlightPhysics;
 +import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockFlightMotion;
 +import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockTeleportTravel;
++import com.viaversion.viafabricplus.bedrock.movement.BedrockTeleportTravel;
 +import net.minecraft.client.player.LocalPlayer;
 +import net.minecraft.core.BlockPos;
  import net.minecraft.core.Holder;
@@ -3455,7 +3477,8 @@ index cb89991c2e1cfb5c6714517e78994f7390d03fee..420feb534a6c05377bca063edeed7fcf
 +    @Inject(method = "travel", at = @At("HEAD"), cancellable = true)
 +    private void applyNativeTravelState(final Vec3 input, final CallbackInfo ci) {
 +        if ((Object) this instanceof LocalPlayer player && BedrockInputPermissions.isBedrockConnection()) {
-+            if (((IBedrockTeleportTravel) player).viaFabricPlusBedrock$teleportTravel().skipsTravel()) ci.cancel();
++            if (((IBedrockTeleportTravel) player).viaFabricPlusBedrock$teleportTravel().skipsTravel()
++                    || BedrockTeleportTravel.waitsForChunk(player)) ci.cancel();
 +            else BedrockGeyserPhysics.apply(player);
 +        }
 +    }
@@ -3666,7 +3689,7 @@ index cb89991c2e1cfb5c6714517e78994f7390d03fee..420feb534a6c05377bca063edeed7fcf
      @Redirect(method = "getFluidFallingAdjustedMovement", at = @At(value = "INVOKE", target = "Lnet/minecraft/world/entity/LivingEntity;isSprinting()Z"))
      private boolean changeFluidGravityCondition(final LivingEntity instance) {
          return BedrockInputPermissions.isBedrockConnection() ? instance.isSwimming() : instance.isSprinting();
-@@ -55,4 +388,21 @@ public abstract class MixinLivingEntity {
+@@ -55,4 +390,21 @@ public abstract class MixinLivingEntity {
          }
      }
  
@@ -3840,10 +3863,10 @@ index 0000000000000000000000000000000000000000..3cad3f3a81e545446723cd6b9af1d702
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
-index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..7d70258ba93e897ae819583d2cea2b71a87fddf8 100644
+index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..0e890c5190fcf820e7841588a5f9fd326804d3cf 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
-@@ -21,22 +21,652 @@
+@@ -21,22 +21,653 @@
  
  package com.viaversion.viafabricplus.bedrock.injection.mixin.features.movement;
  
@@ -4203,8 +4226,9 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..7d70258ba93e897ae819583d2cea2b71
 +    @Inject(method = "aiStep", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/AbstractClientPlayer;aiStep()V"))
 +    private void applyNativeFlightInput(final CallbackInfo ci) {
 +        BedrockFlightPhysics.applyInput((LocalPlayer) (Object) this);
-+        // Native also ends a glide, at any glide age, once the previous move left the player in water.
-+        if (BedrockInputPermissions.isBedrockConnection() && this.isFallFlying() && this.isInWater()) {
++        // Native also ends a glide, at any glide age, once the previous move left the player in water or on the
++        // ground. The landing frame still glides; the next frame moves with ground physics and reports the stop.
++        if (BedrockInputPermissions.isBedrockConnection() && this.isFallFlying() && (this.isInWater() || this.onGround())) {
 +            this.viaFabricPlusBedrock$stopGlidingBeforeTravel();
 +        }
 +    }
@@ -8504,10 +8528,10 @@ index 0000000000000000000000000000000000000000..94ef26e698608e421eeb1aa8ee398d54
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockTeleportTravel.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockTeleportTravel.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..30ca53c04b984f6cf06cef9f49357af74a51eccb
+index 0000000000000000000000000000000000000000..d07c1d6921f3cc2e5c8e0f499073f6da4fef95b7
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockTeleportTravel.java
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,47 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -8516,6 +8540,8 @@ index 0000000000000000000000000000000000000000..30ca53c04b984f6cf06cef9f49357af7
 +package com.viaversion.viafabricplus.bedrock.movement;
 +
 +import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalState;
++import net.minecraft.core.SectionPos;
++import net.minecraft.world.entity.Entity;
 +
 +/** Native HasTeleportedFlagComponent filters travel until the physical tick completes. */
 +public final class BedrockTeleportTravel {
@@ -8527,6 +8553,16 @@ index 0000000000000000000000000000000000000000..30ca53c04b984f6cf06cef9f49357af7
 +
 +    public boolean skipsTravel() {
 +        return this.teleported;
++    }
++
++    /**
++     * Native 1.26.60.5 holds the local player, without travel or gravity, while its chunk is missing. It reports the
++     * same position with zero motion until the chunk arrives and then moves on the next tick. A replayed frame checks
++     * the chunk again, so a correction received during the wait replays the held frames as normal travel.
++     */
++    public static boolean waitsForChunk(final Entity player) {
++        return !player.level().getChunkSource().hasChunk(SectionPos.blockToSectionCoord(player.getBlockX()),
++                SectionPos.blockToSectionCoord(player.getBlockZ()));
 +    }
 +
 +    public void runTick(final Runnable tick) {
@@ -13600,10 +13636,10 @@ index 0000000000000000000000000000000000000000..436de24b39ac84e347a96aa4b925c89e
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockTeleportTravelTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockTeleportTravelTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..cf7318dbbd5c904df710e403c946b5e93b504857
+index 0000000000000000000000000000000000000000..3ceb86fd6fbffd1fee32ad449d282800da7d7a6e
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockTeleportTravelTest.java
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,125 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -13613,14 +13649,53 @@ index 0000000000000000000000000000000000000000..cf7318dbbd5c904df710e403c946b5e9
 +
 +import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalReplayHistory;
 +import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalState;
++import net.minecraft.SharedConstants;
++import net.minecraft.server.Bootstrap;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.chunk.ChunkSource;
++import org.junit.jupiter.api.BeforeAll;
 +import org.junit.jupiter.api.Test;
 +
 +import java.util.ArrayList;
 +import java.util.List;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.function.BooleanSupplier;
 +
 +import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.ArgumentMatchers.anyInt;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
 +
 +final class BedrockTeleportTravelTest {
++    @BeforeAll
++    static void initializeGame() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++    }
++
++    @Test
++    void heldFramesTravelWhenACorrectionReplaysThemAfterTheChunkArrives() {
++        final AtomicBoolean loaded = new AtomicBoolean();
++        final Entity player = mock(Entity.class);
++        final Level level = mock(Level.class);
++        final ChunkSource chunks = mock(ChunkSource.class);
++        when(player.level()).thenReturn(level);
++        when(player.getBlockX()).thenReturn(15000);
++        when(player.getBlockZ()).thenReturn(-15001);
++        when(level.getChunkSource()).thenReturn(chunks);
++        when(chunks.hasChunk(anyInt(), anyInt())).thenAnswer(call -> loaded.get()
++                && call.getArgument(0, Integer.class) == 937 && call.getArgument(1, Integer.class) == -938);
++        final var f = new Fixture(() -> BedrockTeleportTravel.waitsForChunk(player));
++        f.tick(40);
++        f.tick(41);
++        assertEquals(List.of(true, true), f.observations);
++        loaded.set(true);
++        assertTrue(f.history.markDirty(40));
++        assertTrue(f.history.replay());
++        assertEquals(List.of(true, true, false, false), f.observations);
++    }
++
 +    @Test
 +    void replaysTheTeleportFilterWithoutSuppressingLaterOrdinaryFrames() {
 +        final var f = new Fixture();
@@ -13661,10 +13736,19 @@ index 0000000000000000000000000000000000000000..cf7318dbbd5c904df710e403c946b5e9
 +
 +    private static final class Fixture {
 +        private final BedrockTeleportTravel travel = new BedrockTeleportTravel();
++        private final BooleanSupplier observed;
 +        private final List<Boolean> observations = new ArrayList<>();
 +        private final PhysicalReplayHistory<PhysicalState> history = new PhysicalReplayHistory<>(4,
 +                this::capture, ignored -> this.capture(), PhysicalState::restore,
 +                (previous, next) -> next.changesSince(previous)::apply, ignored -> true, ignored -> {}, ignored -> {});
++
++        private Fixture() {
++            this.observed = this.travel::skipsTravel;
++        }
++
++        private Fixture(final BooleanSupplier observed) {
++            this.observed = observed;
++        }
 +
 +        private PhysicalState capture() {
 +            final var state = PhysicalState.builder(this.travel);
@@ -13674,7 +13758,7 @@ index 0000000000000000000000000000000000000000..cf7318dbbd5c904df710e403c946b5e9
 +
 +        private void tick(final long frame) {
 +            this.history.begin(frame);
-+            final Runnable step = () -> this.travel.runTick(() -> this.observations.add(this.travel.skipsTravel()));
++            final Runnable step = () -> this.travel.runTick(() -> this.observations.add(this.observed.getAsBoolean()));
 +            this.history.record(step);
 +            step.run();
 +            this.history.complete(frame);
