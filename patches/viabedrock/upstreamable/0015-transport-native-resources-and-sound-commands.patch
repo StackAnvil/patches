@@ -193,6 +193,22 @@ Give the native payload push its own prompt message. Java asks about each pushed
 pack separately, and a second prompt without a message looked like an
 unexplained server request. Declining it keeps only the Java conversion.
 
+Performance: recent chunks stay in a 64-slot table indexed by the low bits
+of their coordinates instead of one last-chunk entry. Ambient block ticks
+read fluid state at random positions around the camera, so the single
+entry kept missing and each read boxed a key for the concurrent map. On
+a mini PC (Ryzen 7 5825U) in CosmicPE's spawn, these lookups took 1.1%
+of render time.
+
+Performance: native actor storage shares the layers' file bytes instead
+of cloning them. Each actor type builds its own storage over every
+animation, controller, render controller and material file, so
+Mineville's 64 loaded actor types held about 580 MB of copies. The
+client's 4 GB heap stayed full after each collection. On a mini PC
+(Ryzen 7 5825U), GC pauses took 18 s of a 41 s idle run and 33 s of a
+40 s camera-turning run, and FPS fell to 13.5 and 1.9. With shared
+bytes, pauses took 0.8 s in each run, and FPS rose to 27.7 and 30.3.
+
 diff --git a/build.gradle b/build.gradle
 index 2a9942963144355b6802f238e95767dd251bcee5..b433749a1f91b0684cdf3e74022caa33f6be569a 100644
 --- a/build.gradle
@@ -608,10 +624,10 @@ index 0000000000000000000000000000000000000000..ec18622630e28857c68a2827755d4a1a
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockView.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockView.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4260218af038b176f2f74ecadcdc78b6d3e489ce
+index 0000000000000000000000000000000000000000..a6838ce64c9796b94d95aad3a739e9452610c597
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockView.java
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,180 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -732,19 +748,22 @@ index 0000000000000000000000000000000000000000..4260218af038b176f2f74ecadcdc78b6
 +    }
 +
 +    /**
-+     * Fluid rendering reads the same chunk for neighbouring blocks, and each map lookup boxes its key. Writers
-+     * publish a chunk before advancing the version, and readers record the version they read before the lookup,
-+     * so a cached chunk from an older version is never reused.
++     * Fluid rendering reads the same chunk for neighbouring blocks, and ambient block ticks read random positions in
++     * the chunks around the camera. Each map lookup boxes its key, so recent chunks stay in a small table indexed by
++     * their low coordinate bits. Writers publish a chunk before advancing the version, and readers record the version
++     * they read before the lookup, so a cached chunk from an older version is never reused. Entries are immutable,
++     * so a reader on another thread sees either a complete entry or an older one.
 +     */
 +    private static NativeBlockSection[][] chunk(final Snapshot current, final int chunkX, final int chunkZ) {
 +        final long key = key(chunkX, chunkZ);
-+        final LastChunk last = current.last;
++        final int slot = (chunkX & 7) | (chunkZ & 7) << 3;
++        final LastChunk last = current.recent[slot];
 +        final int version = current.version;
 +        if (last != null && last.key == key && last.version == version) {
 +            return last.layers;
 +        }
 +        final var layers = current.chunks.get(key);
-+        current.last = new LastChunk(key, layers, version);
++        current.recent[slot] = new LastChunk(key, layers, version);
 +        return layers;
 +    }
 +
@@ -780,7 +799,7 @@ index 0000000000000000000000000000000000000000..4260218af038b176f2f74ecadcdc78b6
 +        private final Map<Integer, NativeBlockIdentifiers.Name> names = new ConcurrentHashMap<>();
 +        private int dictionaryBytes;
 +        private volatile int version;
-+        private volatile LastChunk last;
++        private final LastChunk[] recent = new LastChunk[64];
 +
 +        private Snapshot(final NativeBlockIdentifiers.Reset world) {
 +            this.world = world;
@@ -2498,7 +2517,7 @@ index 0000000000000000000000000000000000000000..f34e25a4dbee25b8706c4102d713c327
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java
-index d3dc43159e886b7003d7f34288a59c408d4e7154..e71e98953eb6b3f69658d86b8bbbac4e8db05f13 100644
+index d3dc43159e886b7003d7f34288a59c408d4e7154..5c05f180be5289f85777f57a9d3f0af829115847 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java
 @@ -19,6 +19,9 @@ package net.raphimc.viabedrock.protocol.storage;
@@ -2544,11 +2563,14 @@ index d3dc43159e886b7003d7f34288a59c408d4e7154..e71e98953eb6b3f69658d86b8bbbac4e
              for (int i = BedrockProtocol.MAPPINGS.getBedrockVanillaResourcePacks().size() - 1; i >= 0; i--) {
                  this.packStackTopToBottom.add(BedrockProtocol.MAPPINGS.getBedrockVanillaResourcePacks().get(i));
              }
-@@ -76,6 +86,33 @@ public class ResourcePackStorage implements StorableObject {
+@@ -76,6 +86,38 @@ public class ResourcePackStorage implements StorableObject {
          this.renderControllers = new RenderControllerDefinitions(this);
      }
  
-+    /** Reconstructs actor dependencies only. Complete source context remains available on the archive layers. */
++    /**
++     * Reconstructs actor dependencies only. Complete source context remains available on the archive layers.
++     * The storage shares the layers' file bytes, which callers must not modify.
++     */
 +    public static ResourcePackStorage nativeActors(final List<NativeActorLibrary.Layer> layers) throws IOException {
 +        final List<ResourcePack> topToBottom = new ArrayList<>();
 +        final Set<ResourcePack> servers = new HashSet<>();
@@ -2556,7 +2578,9 @@ index d3dc43159e886b7003d7f34288a59c408d4e7154..e71e98953eb6b3f69658d86b8bbbac4e
 +            for (int index = layers.size() - 1; index >= 0; index--) {
 +                final NativeActorLibrary.Layer layer = layers.get(index);
 +                final InMemoryContent content = new InMemoryContent();
-+                layer.resources().forEach((path, bytes) -> content.put(path, bytes.clone()));
++                // Each actor type builds its own storage over the same layers. Sharing the immutable file bytes
++                // keeps one copy of every animation and controller instead of one per actor type.
++                layer.resources().forEach(content::put);
 +                final ResourcePack pack = new ResourcePack(content);
 +                topToBottom.add(pack);
 +                if (layer.server()) {
@@ -3129,10 +3153,10 @@ index 0000000000000000000000000000000000000000..1969f2ca0f54626837777cdf50efb033
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/NativeActorLibraryTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/NativeActorLibraryTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7740c5238c7360a349d368259ffccdf03bbf1e93
+index 0000000000000000000000000000000000000000..1ca99d030085feec7cf15189b23fb3134c97617a
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/NativeActorLibraryTest.java
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,104 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -3227,9 +3251,6 @@ index 0000000000000000000000000000000000000000..7740c5238c7360a349d368259ffccdf0
 +        assertEquals(2, storage.getPackStackBottomToTop().size());
 +        assertEquals(upper.content().getString("entity/player.json"), packs.get(0).content().getString("entity/player.json"));
 +        assertEquals("textures/upper", storage.getEntities().get("minecraft:player").entityData().getTextures().get("default"));
-+        final byte first = packs.get(0).content().get("entity/player.json")[0];
-+        layers.get(layers.size() - 1).resources().get("entity/player.json")[0] = 0;
-+        assertEquals(first, packs.get(0).content().get("entity/player.json")[0]);
 +        assertThrows(IOException.class, () -> ResourcePackStorage.nativeActors(List.of(new NativeActorLibrary.Layer(true, Map.of()))));
 +    }
 +

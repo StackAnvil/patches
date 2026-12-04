@@ -285,6 +285,12 @@ Galaxite, Hive and Lifeboat matched all of 6.9 million sweeps. On the
 mini PC, particle collision fell from 4.7% to 1.7% of render time in a
 Hive lobby and from 3.6% to 1.2% in Galaxite's hub.
 
+Performance: Bedrock particle terrain keeps its state flags across
+frames while the custom block snapshot stays the same, since resolving
+palette states through the custom block hooks again each frame took
+1.6% of render time in Galaxite's hub on a mini PC (Ryzen 7 5825U), and
+0.5% after this change.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 006994c70081c24e9f91bd0f93fad2cc024ba5dc..18dc048e996d27ffa52db0662822090ec3c30834 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -306,7 +312,7 @@ index 006994c70081c24e9f91bd0f93fad2cc024ba5dc..18dc048e996d27ffa52db0662822090e
          Via.getManager().getProviders().use(SkinProvider.class, new ViaFabricPlusSkinProvider());
          Via.getManager().getProviders().use(EmoteProvider.class, new ViaFabricPlusEmoteProvider());
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTerrain.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTerrain.java
-index edf85ced5dba2a4a01bc2b4f5e8eda3a2a1a565f..75090bfa9e827b3bb2405c2e0fc5b1de010d3d95 100644
+index edf85ced5dba2a4a01bc2b4f5e8eda3a2a1a565f..c40f9db4a9e50a62a5c0019fb01fe2de533043be 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTerrain.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTerrain.java
 @@ -5,6 +5,7 @@
@@ -317,7 +323,18 @@ index edf85ced5dba2a4a01bc2b4f5e8eda3a2a1a565f..75090bfa9e827b3bb2405c2e0fc5b1de
  import it.unimi.dsi.fastutil.longs.Long2BooleanOpenHashMap;
  import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
  import it.unimi.dsi.fastutil.objects.Reference2ByteOpenHashMap;
-@@ -33,19 +34,22 @@ import java.util.List;
+@@ -21,8 +22,10 @@ import net.minecraft.world.phys.shapes.CollisionContext;
+ import net.minecraft.world.phys.shapes.Shapes;
+ import net.minecraft.world.phys.shapes.VoxelShape;
+ 
++import java.lang.ref.WeakReference;
+ import java.util.ArrayList;
+ import java.util.List;
++import java.util.function.Predicate;
+ 
+ /**
+  * Collision boxes for particle sweeps during one frame. A cell holds what {@code level.getBlockCollisions(null, cell)}
+@@ -33,19 +36,34 @@ import java.util.List;
   */
  final class BedrockParticleTerrain implements BedrockParticleCollision.Terrain {
      private static final int MAX_CELLS = 4096;
@@ -328,20 +345,34 @@ index edf85ced5dba2a4a01bc2b4f5e8eda3a2a1a565f..75090bfa9e827b3bb2405c2e0fc5b1de
      private final BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
      private final Long2ObjectOpenHashMap<List<BedrockParticleCollision.Box>> cells = new Long2ObjectOpenHashMap<>();
      private final Long2BooleanOpenHashMap sections = new Long2BooleanOpenHashMap();
-     private final Reference2ByteOpenHashMap<BlockState> flags = new Reference2ByteOpenHashMap<>();
+-    private final Reference2ByteOpenHashMap<BlockState> flags = new Reference2ByteOpenHashMap<>();
++    // State flags outlive a frame while the custom block snapshot stays the same. Each frame builds a new terrain, and
++    // resolving every palette state through the custom block hooks again took about 1% of render time.
++    private static WeakReference<Object> flagsGeneration = new WeakReference<>(null);
++    private static Reference2ByteOpenHashMap<BlockState> sharedFlags;
++    private final Reference2ByteOpenHashMap<BlockState> flags;
 +    // A custom block with large collision also joins edge and corner cells, as MixinCustomBlockCollisions does.
++    private final Predicate<BlockState> extendedCollisions;
 +    private final boolean extendedCollision;
      private BlockGetter chunk;
      private long chunkKey = Long.MIN_VALUE;
  
      BedrockParticleTerrain(final Level level) {
          this.level = level;
-         this.flags.defaultReturnValue((byte) -1);
-+        this.extendedCollision = BedrockCustomBlocks.hasExtendedCollision();
+-        this.flags.defaultReturnValue((byte) -1);
++        final Object generation = BedrockCustomBlocks.generation();
++        if (sharedFlags == null || flagsGeneration.get() != generation) {
++            sharedFlags = new Reference2ByteOpenHashMap<>();
++            sharedFlags.defaultReturnValue((byte) -1);
++            flagsGeneration = new WeakReference<>(generation);
++        }
++        this.flags = sharedFlags;
++        this.extendedCollisions = BedrockCustomBlocks.extendedCollisions();
++        this.extendedCollision = this.extendedCollisions != null;
      }
  
      @Override
-@@ -61,14 +65,17 @@ final class BedrockParticleTerrain implements BedrockParticleCollision.Terrain {
+@@ -61,14 +79,17 @@ final class BedrockParticleTerrain implements BedrockParticleCollision.Terrain {
              // Cursor3D order: x changes fastest, then y, then z.
              for (int blockZ = z - 2; blockZ <= z + 2; blockZ++) for (int blockY = y - 2; blockY <= y + 2; blockY++) for (int blockX = x - 2; blockX <= x + 2; blockX++) {
                  final int type = (Math.abs(blockX - x) == 2 ? 1 : 0) + (Math.abs(blockY - y) == 2 ? 1 : 0) + (Math.abs(blockZ - z) == 2 ? 1 : 0);
@@ -363,7 +394,7 @@ index edf85ced5dba2a4a01bc2b4f5e8eda3a2a1a565f..75090bfa9e827b3bb2405c2e0fc5b1de
                  this.add(boxes, state, blockX, blockY, blockZ, x, y, z);
              }
          }
-@@ -118,7 +125,7 @@ final class BedrockParticleTerrain implements BedrockParticleCollision.Terrain {
+@@ -118,7 +139,7 @@ final class BedrockParticleTerrain implements BedrockParticleCollision.Terrain {
          if (index < 0 || index >= chunk.getSectionsCount()) return false;
          final var section = chunk.getSection(index);
          // The palette can still list states that are gone, which only costs a full walk.
@@ -372,20 +403,17 @@ index edf85ced5dba2a4a01bc2b4f5e8eda3a2a1a565f..75090bfa9e827b3bb2405c2e0fc5b1de
      }
  
      private BlockState state(final int x, final int y, final int z) {
-@@ -135,11 +142,15 @@ final class BedrockParticleTerrain implements BedrockParticleCollision.Terrain {
+@@ -135,11 +156,12 @@ final class BedrockParticleTerrain implements BedrockParticleCollision.Terrain {
          return this.chunk;
      }
  
 -    /** Collision flags for a state, resolved once per frame. */
-+    /** Collision flags for a state, resolved once per frame because custom block hooks look up the session. */
++    /** Collision flags for a state, resolved once per custom block snapshot because custom block hooks look up the session. */
      private byte flags(final BlockState state) {
          byte flags = this.flags.getByte(state);
          if (flags >= 0) return flags;
          flags = (byte) ((state.hasLargeCollisionShape() ? LARGE : 0) | (state.is(Blocks.MOVING_PISTON) ? PISTON : 0));
-+        if (this.extendedCollision) {
-+            final var visual = BedrockCustomBlocks.current(state);
-+            if (visual != null && visual.largeCollision()) flags |= LARGE_CUSTOM;
-+        }
++        if (this.extendedCollision && this.extendedCollisions.test(state)) flags |= LARGE_CUSTOM;
          this.flags.put(state, flags);
          return flags;
      }
@@ -710,10 +738,10 @@ index 0000000000000000000000000000000000000000..2909f2da23c5cdb1186b2394f0679bba
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e7bebbc5bea2bce7d10d6a827433d36c594fb09
+index 0000000000000000000000000000000000000000..bce2ecf764fff29f3e98960e7374c0245d3f54fc
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,191 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -781,11 +809,6 @@ index 0000000000000000000000000000000000000000..4e7bebbc5bea2bce7d10d6a827433d36
 +
 +    public record CachedVisual(Object snapshot, @Nullable Visual visual) {}
 +
-+    public static boolean hasExtendedCollision() {
-+        final Snapshot current = currentSnapshot();
-+        return current != null && current.extendedCollision();
-+    }
-+
 +    /**
 +     * Whether a state's custom collision leaves its block, resolved against the current session once, or null when no
 +     * custom block's collision does. A collision query asks this for every cell it walks.
@@ -802,7 +825,7 @@ index 0000000000000000000000000000000000000000..4e7bebbc5bea2bce7d10d6a827433d36
 +    private static final Object NO_SESSION = new Object();
 +
 +    /** An object that changes whenever the custom block definitions do. */
-+    static Object generation() {
++    public static Object generation() {
 +        final Snapshot current = currentSnapshot();
 +        return current != null ? current : NO_SESSION;
 +    }

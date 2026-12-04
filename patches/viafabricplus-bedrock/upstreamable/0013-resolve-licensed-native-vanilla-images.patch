@@ -96,6 +96,11 @@ vanilla_trial (min_engine_version 1.2.6) became the top pack and selected
 legacy client entities: horses used horse_v2 and its five-entry armor
 array, so copper and netherite horse armor drew as none and leather.
 
+Performance: each entity file's client entity identifier is read once
+per resource generation. Resolving an actor type used to parse every
+entity file in every layer, which on Mineville meant 839 files for each
+of 64 actor types.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 18dc048e996d27ffa52db0662822090ec3c30834..0e09994db0213aafc56aebe120c82d575aac1179 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -219,10 +224,28 @@ index 0000000000000000000000000000000000000000..758739c42a98ccb1e52328195b2ca413
 +    record Resolved(BedrockResourceLibrary library, List<NativeActorLibrary.Layer> layers) {}
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java
-index b49b23dbe180372bbfbd692e9ee2857d2717af30..eed070b96fac29f5fc814332fede2d59d3de6c62 100644
+index b49b23dbe180372bbfbd692e9ee2857d2717af30..eeb7cc353eae5090eb614c7cb36c91980414b47d 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java
-@@ -30,11 +30,14 @@ public final class BedrockEntityResources {
+@@ -10,7 +10,9 @@ import com.google.gson.JsonObject;
+ import java.io.IOException;
+ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
++import java.util.Collections;
+ import java.util.HashMap;
++import java.util.IdentityHashMap;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+@@ -25,16 +27,23 @@ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ public final class BedrockEntityResources {
+     private static ResourcePackStorage source;
+     private static final Map<String, CompletableFuture<Definition>> ACTORS = new HashMap<>();
++    // The client entity identifier of each entity file, by its shared bytes. Every actor type scans all entity files, and
++    // parsing them again for each type dominated actor loading on servers with hundreds of entity files.
++    private static final Map<byte[], String> ENTITY_IDENTIFIERS = Collections.synchronizedMap(new IdentityHashMap<>());
+ 
+     private BedrockEntityResources() {}
  
      public static synchronized Definition get(final ResourcePackStorage accepted, final String identifier) {
          if (accepted == null) return null;
@@ -231,6 +254,7 @@ index b49b23dbe180372bbfbd692e9ee2857d2717af30..eed070b96fac29f5fc814332fede2d59
 +        if (source != accepted) {
 +            ACTORS.values().forEach(result -> result.cancel(false));
 +            ACTORS.clear();
++            ENTITY_IDENTIFIERS.clear();
 +            source = accepted;
 +        }
 +        final var result = ACTORS.computeIfAbsent(identifier, _ -> BedrockActorDependencies.get(accepted).thenApplyAsync(dependencies -> {
@@ -241,7 +265,7 @@ index b49b23dbe180372bbfbd692e9ee2857d2717af30..eed070b96fac29f5fc814332fede2d59
              } catch (IOException invalid) { throw new CompletionException(invalid); }
          }));
          // A failed actor keeps its Java fallback for this generation, without repeated log spam.
-@@ -43,17 +46,18 @@ public final class BedrockEntityResources {
+@@ -43,28 +52,26 @@ public final class BedrockEntityResources {
  
      static Definition merge(final BedrockResourceLibrary builtin,
                                       final List<NativeActorLibrary.Layer> accepted, final String identifier) throws IOException {
@@ -265,7 +289,21 @@ index b49b23dbe180372bbfbd692e9ee2857d2717af30..eed070b96fac29f5fc814332fede2d59
          final List<NativeActorLibrary.Layer> selected = new ArrayList<>();
          for (final var layer : layers) {
              final Map<String, byte[]> files = new LinkedHashMap<>();
-@@ -94,7 +98,7 @@ public final class BedrockEntityResources {
+             for (final var entry : layer.resources().entrySet()) {
+                 final String path = entry.getKey();
+-                if (path.startsWith("entity/") && path.endsWith(".json")) {
+-                    final var nativeEntity = com.google.gson.JsonParser.parseString(new String(entry.getValue(), StandardCharsets.UTF_8))
+-                            .getAsJsonObject().getAsJsonObject("minecraft:client_entity");
+-                    if (nativeEntity != null && identifier.equals(nativeEntity.getAsJsonObject("description").get("identifier").getAsString()))
+-                        files.put(path, entry.getValue());
+-                }
++                if (path.startsWith("entity/") && path.endsWith(".json")
++                        && identifier.equals(ENTITY_IDENTIFIERS.computeIfAbsent(entry.getValue(), BedrockEntityResources::entityIdentifier)))
++                    files.put(path, entry.getValue());
+                 if (path.equals("manifest.json") || path.startsWith("materials/") || path.startsWith("animations/")
+                         || path.startsWith("animation_controllers/") || path.startsWith("render_controllers/")
+                         || textures.stream().anyMatch(texture -> path.startsWith(texture + "."))) files.put(path, entry.getValue());
+@@ -94,7 +101,7 @@ public final class BedrockEntityResources {
          header.add("version", version); manifest.add("header", header);
          selected.add(new NativeActorLibrary.Layer(false, Map.of(
                  "manifest.json", bytes(manifest), "entity/resolved.json", bytes(definition), "models/entity/resolved.json", bytes(model))));
@@ -274,8 +312,16 @@ index b49b23dbe180372bbfbd692e9ee2857d2717af30..eed070b96fac29f5fc814332fede2d59
      }
  
      /** Actor-local geometry storage paired with the complete shared animation and effect library. */
-@@ -125,5 +129,10 @@ public final class BedrockEntityResources {
+@@ -123,7 +130,19 @@ public final class BedrockEntityResources {
+         }
+     }
  
++    private static String entityIdentifier(final byte[] bytes) {
++        final var nativeEntity = com.google.gson.JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8))
++                .getAsJsonObject().getAsJsonObject("minecraft:client_entity");
++        return nativeEntity == null ? "" : nativeEntity.getAsJsonObject("description").get("identifier").getAsString();
++    }
++
      private static byte[] bytes(final JsonObject json) { return json.toString().getBytes(StandardCharsets.UTF_8); }
  
 -    public static synchronized void clear() { source = null; ACTORS.clear(); }
@@ -283,6 +329,7 @@ index b49b23dbe180372bbfbd692e9ee2857d2717af30..eed070b96fac29f5fc814332fede2d59
 +        source = null;
 +        ACTORS.values().forEach(result -> result.cancel(false));
 +        ACTORS.clear();
++        ENTITY_IDENTIFIERS.clear();
 +        BedrockActorDependencies.clear();
 +    }
  }
