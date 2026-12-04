@@ -101,6 +101,14 @@ per resource generation. Resolving an actor type used to parse every
 entity file in every layer, which on Mineville meant 839 files for each
 of 64 actor types.
 
+Performance: a library indexes each model identifier to its file bytes
+and parses a model when an actor first reads it. A library that inherits
+vanilla models reads them from the vanilla library, so each stays parsed
+once. Mineville ships 48 MB of model JSON, and each connection builds
+two server libraries, which held about 300 MB of parsed geometry each.
+On a mini PC (Ryzen 7 5825U), the live heap after joining Mineville fell
+from 3.43 GB to 2.87 GB.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 18dc048e996d27ffa52db0662822090ec3c30834..0e09994db0213aafc56aebe120c82d575aac1179 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -334,7 +342,7 @@ index b49b23dbe180372bbfbd692e9ee2857d2717af30..eeb7cc353eae5090eb614c7cb36c9198
 +    }
  }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
-index b1893a6eebcbd8c7d2fe4b1ff0c60f9e58cfc7d8..601c56313e3d7bb6fae2bb7e24eb2d2390c1dd93 100644
+index b1893a6eebcbd8c7d2fe4b1ff0c60f9e58cfc7d8..cf0d5592ef3cd9b63f70988dfcaaca2bb890a0ed 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
 @@ -12,9 +12,9 @@ import com.google.gson.JsonElement;
@@ -348,7 +356,7 @@ index b1893a6eebcbd8c7d2fe4b1ff0c60f9e58cfc7d8..601c56313e3d7bb6fae2bb7e24eb2d23
  import java.io.IOException;
  import java.nio.charset.StandardCharsets;
  import java.util.ArrayList;
-@@ -32,17 +32,26 @@ final class BedrockResourceLibrary {
+@@ -32,18 +32,30 @@ final class BedrockResourceLibrary {
      /** Actor references inherit the verified native library before accepted pack overrides. */
      static BedrockResourceLibrary serverActors(final BedrockResourceLibrary builtin,
              final net.raphimc.viabedrock.protocol.storage.ResourcePackStorage stack) throws IOException {
@@ -370,13 +378,18 @@ index b1893a6eebcbd8c7d2fe4b1ff0c60f9e58cfc7d8..601c56313e3d7bb6fae2bb7e24eb2d23
 +    private final BedrockResourceLibrary inherited;
 +    private final Map<DefinitionKey, Map<String, Definition>> definitions = new java.util.HashMap<>();
      private final Map<String, JsonObject> entities = new java.util.concurrent.ConcurrentHashMap<>();
+-    private final Map<String, List<JsonObject>> models;
 +    private final Map<byte[], JsonObject> documents = new java.util.IdentityHashMap<>();
 +    private List<net.raphimc.viabedrock.api.resourcepack.ResourcePack> resourcePacks;
 +    private List<net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary.Layer> actorLayers;
-     private final Map<String, List<JsonObject>> models;
++    // Model identifiers index their source bytes, and only models an actor reads stay parsed. Keeping every parsed
++    // geometry held about 300 MB per library on Mineville, whose packs ship 48 MB of model JSON.
++    private final Map<String, List<ModelSource>> models;
++    private final Map<String, JsonObject> parsedModels = new java.util.concurrent.ConcurrentHashMap<>();
      private final Map<String, BedrockSoundEvent> sounds;
      private final net.raphimc.viabedrock.api.resourcepack.SoundTranslations translations;
-@@ -53,7 +62,16 @@ final class BedrockResourceLibrary {
+     private final Map<String, BedrockLevelSounds.Configured> levelSounds;
+@@ -53,35 +65,41 @@ final class BedrockResourceLibrary {
      }
  
      private BedrockResourceLibrary(final List<Pack> packs, final BedrockResourceLibrary builtin) throws IOException {
@@ -389,11 +402,60 @@ index b1893a6eebcbd8c7d2fe4b1ff0c60f9e58cfc7d8..601c56313e3d7bb6fae2bb7e24eb2d23
 +        this.baseGameVersion = version;
 +        this.vanillaSource = source == null ? this : source;
          this.packs = List.copyOf(packs);
+-        final Map<String, List<JsonObject>> models = new LinkedHashMap<>();
 +        this.inherited = builtin;
-         final Map<String, List<JsonObject>> models = new LinkedHashMap<>();
++        final Map<String, List<ModelSource>> models = new LinkedHashMap<>();
          if (builtin != null) models.putAll(builtin.models);
          for (int index = builtin == null ? 0 : builtin.packs.size(); index < packs.size(); index++) {
-@@ -98,7 +116,11 @@ final class BedrockResourceLibrary {
+             final Pack pack = packs.get(index);
+-            final Map<String, List<JsonObject>> local = new LinkedHashMap<>();
++            final Map<String, List<ModelSource>> local = new LinkedHashMap<>();
+             for (final var entry : pack.files.entrySet()) {
+                 if (!entry.getKey().startsWith("models/") || !entry.getKey().endsWith(".json"))
+                     continue;
+                 final JsonObject document = json(entry.getValue());
+                 if (document.has("minecraft:geometry")) {
+-                    for (final var element : document.getAsJsonArray("minecraft:geometry")) {
++                    final JsonArray elements = document.getAsJsonArray("minecraft:geometry");
++                    for (int element = 0; element < elements.size(); element++) {
+                         final String identifier =
+-                                element.getAsJsonObject()
++                                elements.get(element).getAsJsonObject()
+                                         .getAsJsonObject("description")
+                                         .get("identifier")
+                                         .getAsString();
+-                        final JsonArray geometries = new JsonArray();
+-                        geometries.add(element.deepCopy());
+-                        final JsonObject selected = format(document);
+-                        selected.add("minecraft:geometry", geometries);
+-                        addModel(local, identifier, selected);
++                        final ModelSource model = new ModelSource(entry.getValue(), null, element);
++                        addModel(local, identifier, model, model.select(document));
+                     }
+                 } else {
+                     for (final var definition : document.entrySet()) {
+                         if (!definition.getKey().startsWith("geometry.")) continue;
+-                        final JsonObject selected = format(document);
+-                        selected.add(definition.getKey(), definition.getValue().deepCopy());
+-                        addModel(local, definition.getKey().split(":", -1)[0], selected);
++                        final ModelSource model = new ModelSource(entry.getValue(), definition.getKey(), -1);
++                        addModel(local, definition.getKey().split(":", -1)[0], model, model.select(document));
+                     }
+                 }
+             }
+@@ -89,16 +107,20 @@ final class BedrockResourceLibrary {
+             // legacy (1.8.0) definition over a higher "minecraft:geometry" one. The vanilla_1.21.90 villager_v2 copy
+             // omits the brim's bind_pose_rotation, and native farmers keep the base pack's flat brim.
+             local.forEach((identifier, documents) -> {
+-                final List<JsonObject> lower = models.get(identifier);
+-                if (lower != null && lower.stream().noneMatch(document -> document.has("minecraft:geometry"))
+-                        && documents.stream().allMatch(document -> document.has("minecraft:geometry"))) return;
++                final List<ModelSource> lower = models.get(identifier);
++                if (lower != null && lower.stream().noneMatch(ModelSource::geometryArray)
++                        && documents.stream().allMatch(ModelSource::geometryArray)) return;
+                 models.put(identifier, documents);
+             });
+         }
          models.replaceAll((name, documents) -> List.copyOf(documents));
          this.models = Map.copyOf(models);
          this.sounds = this.readSounds();
@@ -502,11 +564,63 @@ index b1893a6eebcbd8c7d2fe4b1ff0c60f9e58cfc7d8..601c56313e3d7bb6fae2bb7e24eb2d23
      byte[] file(final String path) throws IOException {
          BedrockBuiltinAssets.validPath(path);
          for (int index = this.packs.size() - 1; index >= 0; index--) {
-@@ -272,16 +376,37 @@ final class BedrockResourceLibrary {
-         return definitions.getFirst();
+@@ -266,22 +370,87 @@ final class BedrockResourceLibrary {
+     record LevelSound(String name, float volume, float pitch) {}
+ 
+     JsonObject model(final String identifier) throws IOException {
+-        final List<JsonObject> definitions = this.models.get(identifier);
++        final List<ModelSource> definitions = this.models.get(identifier);
+         if (definitions == null) return null;
+         if (definitions.size() != 1) throw new IOException("The built-in model name is ambiguous");
+-        return definitions.getFirst();
++        // An inherited model keeps one parsed copy in the library that indexed it. Sources compare their bytes by identity.
++        if (this.inherited != null && definitions.equals(this.inherited.models.get(identifier))) return this.inherited.model(identifier);
++        final JsonObject cached = this.parsedModels.get(identifier);
++        if (cached != null) return cached;
++        final JsonObject parsed = definitions.getFirst().select(parsedDocument(definitions.getFirst().bytes()));
++        final JsonObject existing = this.parsedModels.putIfAbsent(identifier, parsed);
++        return existing == null ? parsed : existing;
      }
  
 -    Map<String, Definition> definitions(final String directory, final String field)
++    // Merged geometry files hold many models, so the latest few parsed files are kept while actors resolve theirs.
++    // Soft references let a full heap drop them, since one merged file can parse to hundreds of megabytes.
++    private static final int PARSED_MODEL_FILES = 4;
++    private static final Map<byte[], java.lang.ref.SoftReference<JsonObject>> PARSED_FILES = new java.util.IdentityHashMap<>();
++    private static final java.util.ArrayDeque<byte[]> PARSED_ORDER = new java.util.ArrayDeque<>();
++
++    private static JsonObject parsedDocument(final byte[] bytes) throws IOException {
++        synchronized (PARSED_FILES) {
++            final var reference = PARSED_FILES.get(bytes);
++            final JsonObject cached = reference == null ? null : reference.get();
++            if (cached != null) return cached;
++            final JsonObject document = json(bytes);
++            if (reference == null) {
++                if (PARSED_ORDER.size() == PARSED_MODEL_FILES) PARSED_FILES.remove(PARSED_ORDER.removeFirst());
++                PARSED_ORDER.addLast(bytes);
++            }
++            PARSED_FILES.put(bytes, new java.lang.ref.SoftReference<>(document));
++            return document;
++        }
++    }
++
++    /** One geometry in a model file: an element of its "minecraft:geometry" array, or a legacy top-level key. */
++    private record ModelSource(byte[] bytes, String key, int element) {
++        boolean geometryArray() { return this.element >= 0; }
++
++        JsonObject select(final JsonObject document) {
++            final JsonObject selected = format(document);
++            if (this.element >= 0) {
++                final JsonArray geometries = new JsonArray();
++                geometries.add(document.getAsJsonArray("minecraft:geometry").get(this.element).deepCopy());
++                selected.add("minecraft:geometry", geometries);
++            } else {
++                selected.add(this.key, document.get(this.key).deepCopy());
++            }
++            return selected;
++        }
++    }
++
 +    /** Shares parsed native documents even after an independent actor view copies their byte buffers.
 +     * Accepted documents that differ remain local to that resource generation. */
 +    synchronized JsonObject document(final String path, final byte[] bytes) throws IOException {
@@ -543,7 +657,7 @@ index b1893a6eebcbd8c7d2fe4b1ff0c60f9e58cfc7d8..601c56313e3d7bb6fae2bb7e24eb2d23
                      final JsonObject definitions = document.getAsJsonObject(field);
                      if (definitions == null) continue;
                      final String version =
-@@ -300,7 +425,9 @@ final class BedrockResourceLibrary {
+@@ -300,7 +469,9 @@ final class BedrockResourceLibrary {
                  }
                  resolved.putAll(local);
              }
@@ -554,7 +668,31 @@ index b1893a6eebcbd8c7d2fe4b1ff0c60f9e58cfc7d8..601c56313e3d7bb6fae2bb7e24eb2d23
          } catch (RuntimeException invalid) {
              throw new IOException("Invalid actor animation resource", invalid);
          }
-@@ -462,6 +589,8 @@ final class BedrockResourceLibrary {
+@@ -439,15 +610,20 @@ final class BedrockResourceLibrary {
+     }
+ 
+     private static void addModel(
+-            final Map<String, List<JsonObject>> models,
++            final Map<String, List<ModelSource>> models,
+             final String identifier,
++            final ModelSource source,
+             final JsonObject document)
+             throws IOException {
+         if (!MODEL_IDENTIFIER.matcher(identifier).matches())
+             throw new IOException("Invalid built-in model identifier");
+-        final List<JsonObject> definitions =
++        final List<ModelSource> definitions =
+                 models.computeIfAbsent(identifier, name -> new ArrayList<>());
+-        if (!definitions.contains(document)) definitions.add(document);
++        // An identical repeated definition is one model; differing ones make the identifier ambiguous.
++        for (final ModelSource existing : definitions) {
++            if (existing.select(parsedDocument(existing.bytes())).equals(document)) return;
++        }
++        definitions.add(source);
+     }
+ 
+     // The bytes are already in memory, so a size cap only drops content. SunRealms ships a 16 MB
+@@ -462,6 +638,8 @@ final class BedrockResourceLibrary {
          }
      }
  
