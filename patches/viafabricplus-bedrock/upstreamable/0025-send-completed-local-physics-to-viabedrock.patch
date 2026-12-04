@@ -1500,6 +1500,28 @@ whole flight. REA locates StartSpinAttackActionSystem (vtable
 0x14f423f80, update 0x14b336ee0), but its per-entity callback goes
 through a guarded indirect call, so this rule rests on the captures.
 
+End a glide locally where native StopGlidingIntentSystem does, before
+the frame's travel. Java reaches tryToStartFallFlying only on a jump
+press edge in the air. While gliding, that press now stops a glide
+whose fall-flying ticks exceed 10. Java counts those ticks from the
+start frame, so the limit matches native's 11 frames after
+StartGliding. Water contact from the previous move stops a glide at
+any age. The frame then travels with air or water physics, and its
+completed prediction reports the stop, so core sends StopGliding in
+that input. Native 1.26.60.5 on BDS 1.26.66.1 sent StopGliding in the
+press frame for 13 presses 11 to 22 frames after StartGliding. It
+ignored presses 5, 9 and 10 frames after the start and a held jump,
+and the next press started a new glide. Before this change the add-on
+kept gliding after the press and drew 2 CorrectPlayerMovePrediction
+packets.
+
+With the local stop, 10 add-on presses 20 or 21 frames into a glide
+sent StopGliding in the press frame with the native air step and drew
+no correction. Presses 5, 9 and 10 frames after the start and a jump
+held for 30 frames kept the glide, presses 11 and 12 frames after it
+ended it, and water entry ended it in the first water frame without a
+correction.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index 7d9aea1a188944582acffa73a78dca43b209c66b..aaa4948537864b108b8de71216865f4286f1946b 100644
 --- a/build.gradle.kts
@@ -3813,10 +3835,10 @@ index 0000000000000000000000000000000000000000..3cad3f3a81e545446723cd6b9af1d702
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
-index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..3e779c008b645b019a82ea64ee140a8b55881561 100644
+index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..7d70258ba93e897ae819583d2cea2b71a87fddf8 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinLocalPlayer.java
-@@ -21,22 +21,619 @@
+@@ -21,22 +21,652 @@
  
  package com.viaversion.viafabricplus.bedrock.injection.mixin.features.movement;
  
@@ -3849,6 +3871,7 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..3e779c008b645b019a82ea64ee140a8b
 +import net.minecraft.world.entity.MoverType;
 +import com.viaversion.viafabricplus.bedrock.input.BedrockPhysicalReplay;
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockFlightPhysics;
++import com.viaversion.viafabricplus.bedrock.movement.BedrockGlideStop;
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockPlayerPosture;
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockDepenetration;
 +import com.viaversion.viafabricplus.bedrock.movement.BedrockClimbingPhysics;
@@ -3962,6 +3985,9 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..3e779c008b645b019a82ea64ee140a8b
 +    private boolean viaFabricPlusBedrock$groundJump;
 +
 +    @Unique
++    private boolean viaFabricPlusBedrock$stopGliding;
++
++    @Unique
 +    private PlayerPosture viaFabricPlusBedrock$posture = PlayerPosture.STANDING;
 +
 +    @Unique
@@ -4045,6 +4071,7 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..3e779c008b645b019a82ea64ee140a8b
 +        this.viaFabricPlusBedrock$wasSwimming = this.isSwimming();
 +        this.viaFabricPlusBedrock$inputInWater = this.isInWater();
 +        this.viaFabricPlusBedrock$groundJump = false;
++        this.viaFabricPlusBedrock$stopGliding = false;
 +        this.viaFabricPlusBedrock$itemUseScale = 1F;
 +        if (BedrockInputPermissions.isBedrockConnection()) {
 +            final var swiftSneak = this.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.SWIFT_SNEAK);
@@ -4171,6 +4198,32 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..3e779c008b645b019a82ea64ee140a8b
 +    @Inject(method = "aiStep", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/AbstractClientPlayer;aiStep()V"))
 +    private void applyNativeFlightInput(final CallbackInfo ci) {
 +        BedrockFlightPhysics.applyInput((LocalPlayer) (Object) this);
++        // Native also ends a glide, at any glide age, once the previous move left the player in water.
++        if (BedrockInputPermissions.isBedrockConnection() && this.isFallFlying() && this.isInWater()) {
++            this.viaFabricPlusBedrock$stopGlidingBeforeTravel();
++        }
++    }
++
++    /**
++     * Java reaches this call only on a jump press edge in the air. Native uses the same press to end a glide that has
++     * lasted long enough, before this frame's travel; Java would only refuse to start another glide.
++     */
++    @WrapOperation(method = "aiStep", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/player/LocalPlayer;tryToStartFallFlying()Z"))
++    private boolean stopNativeGlideOnJumpPress(final LocalPlayer player, final Operation<Boolean> original) {
++        if (BedrockInputPermissions.isBedrockConnection() && player.isFallFlying()) {
++            if (BedrockGlideStop.stopsOnJumpPress(player.getFallFlyingTicks())) {
++                this.viaFabricPlusBedrock$stopGlidingBeforeTravel();
++            }
++            return false;
++        }
++        return original.call(player);
++    }
++
++    @Unique
++    private void viaFabricPlusBedrock$stopGlidingBeforeTravel() {
++        // Java has no glide stop command. Core reports StopGliding for the completed frame that carries this stop.
++        this.stopFallFlying();
++        this.viaFabricPlusBedrock$stopGliding = true;
 +    }
 +
 +    @Inject(method = "sendChanges", at = @At("RETURN"))
@@ -4198,7 +4251,8 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..3e779c008b645b019a82ea64ee140a8b
 +                new Position3f((float) player.getX(), (float) player.getY(), (float) player.getZ()),
 +                new Position3f((float) motion.x, (float) motion.y, (float) motion.z),
 +                this.viaFabricPlusBedrock$posture, player.horizontalCollision, player.verticalCollision, this.viaFabricPlusBedrock$groundJump,
-+                this.viaFabricPlusBedrock$inputInWater, this.viaFabricPlusBedrock$itemUseScale, this.viaFabricPlusBedrock$serverCrawling)));
++                this.viaFabricPlusBedrock$inputInWater, this.viaFabricPlusBedrock$itemUseScale, this.viaFabricPlusBedrock$serverCrawling,
++                this.viaFabricPlusBedrock$stopGliding)));
 +    }
  
      @Shadow
@@ -4417,6 +4471,7 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..3e779c008b645b019a82ea64ee140a8b
 +        state.capture(PhysicsField.WAS_SWIMMING, this.viaFabricPlusBedrock$wasSwimming, value -> this.viaFabricPlusBedrock$wasSwimming = value);
 +        state.capture(PhysicsField.INPUT_IN_WATER, this.viaFabricPlusBedrock$inputInWater, value -> this.viaFabricPlusBedrock$inputInWater = value);
 +        state.capture(PhysicsField.GROUND_JUMP, this.viaFabricPlusBedrock$groundJump, value -> this.viaFabricPlusBedrock$groundJump = value);
++        state.capture(PhysicsField.STOP_GLIDING, this.viaFabricPlusBedrock$stopGliding, value -> this.viaFabricPlusBedrock$stopGliding = value);
 +        state.capture(PhysicsField.SNEAKING_INPUT, this.viaFabricPlusBedrock$sneakingInput.snapshot(), this.viaFabricPlusBedrock$sneakingInput::restore);
 +        state.capture(PhysicsField.SNEAKING_SCALE, this.viaFabricPlusBedrock$sneakingScale, value -> this.viaFabricPlusBedrock$sneakingScale = value);
 +        state.capture(PhysicsField.ITEM_USE_SCALE, this.viaFabricPlusBedrock$itemUseScale, value -> this.viaFabricPlusBedrock$itemUseScale = value);
@@ -4432,7 +4487,7 @@ index 0e466e5bd9422b0dd55d16e0b147875b8854a2ae..3e779c008b645b019a82ea64ee140a8b
 +    }
 +
 +    private enum PhysicsField {
-+        PERMISSIONS, GAME_MODE, INPUT, POSTURE, SERVER_CRAWLING, WAS_SWIMMING, INPUT_IN_WATER, GROUND_JUMP, SNEAKING_INPUT, SNEAKING_SCALE, ITEM_USE_SCALE,
++        PERMISSIONS, GAME_MODE, INPUT, POSTURE, SERVER_CRAWLING, WAS_SWIMMING, INPUT_IN_WATER, GROUND_JUMP, STOP_GLIDING, SNEAKING_INPUT, SNEAKING_SCALE, ITEM_USE_SCALE,
 +        CROUCHING, SPRINT_TRIGGER_TIME, SPRINT_BLOCKED, JUMP_RIDING_TICKS, JUMP_RIDING_SCALE, AUTO_JUMP_ENABLED, AUTO_JUMP_TIME, WAS_FALL_FLYING,
 +        SCAFFOLDING_JUMP_TICKS
      }
@@ -8039,6 +8094,36 @@ index 0000000000000000000000000000000000000000..21ba2e9d84a3468579d294a74f5fea63
 +    private BedrockGeyserPhysics() {
 +    }
 +
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockGlideStop.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockGlideStop.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..33868f2e1ac0956a0fedea842ebeb0600b94b9df
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockGlideStop.java
+@@ -0,0 +1,24 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++/**
++ * Native StopGlidingIntentSystem (1.26.60.5, 0x14b3533b0) ends a glide before the frame's travel, so that frame
++ * already moves with air or water physics.
++ */
++public final class BedrockGlideStop {
++    private BedrockGlideStop() {
++    }
++
++    /**
++     * A jump press stops a glide only when the glide counter exceeds 10. Java's fall-flying ticks count the frames
++     * since the start frame, so native ignores a press up to the tenth frame after StartGliding, and Java's
++     * press-edge check keeps a held jump from stopping it later.
++     */
++    public static boolean stopsOnJumpPress(final int fallFlyingTicks) {
++        return fallFlyingTicks > 10;
++    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockGroundState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockGroundState.java
 new file mode 100644
@@ -13084,6 +13169,31 @@ index 0000000000000000000000000000000000000000..f4e2dbafcd257b9a17b6704a55c4f872
 +        return BedrockGeyserPhysics.cell(level, BlockPos.ZERO);
 +    }
 +
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockGlideStopTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockGlideStopTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1aa1d7e5cff9012f7e4648da135c1e3371c72815
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockGlideStopTest.java
+@@ -0,0 +1,19 @@
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockGlideStopTest {
++    @Test
++    void jumpPressStopsAGlideFromTheEleventhFrameAfterItsStart() {
++        // Paired 1.26.60.5 captures: presses 5, 9 and 10 frames after StartGliding kept the glide;
++        // presses 11, 20 and 22 frames after it sent StopGliding on the press frame.
++        for (final int frames : new int[]{0, 5, 9, 10}) {
++            assertFalse(BedrockGlideStop.stopsOnJumpPress(frames), "frame " + frames);
++        }
++        for (final int frames : new int[]{11, 20, 22}) {
++            assertTrue(BedrockGlideStop.stopsOnJumpPress(frames), "frame " + frames);
++        }
++    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockGroundStateTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockGroundStateTest.java
 new file mode 100644
