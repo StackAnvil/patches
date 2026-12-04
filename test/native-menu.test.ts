@@ -55,20 +55,67 @@ test("startup promotions are closed with Escape until Play shows", async () => {
   ).rejects.toThrow("native-title-blocked.png");
 });
 
+// Bottom rows at 1280 x 720, measured from screenshots: before 1.26.60.5, and two runs since.
+// Labels cross the buttons between top and bottom, and the y of My servers ends in a gap.
+interface Row {
+  add: number[];
+  servers: number[];
+  top: number;
+  bottom: number;
+}
+const olderRow: Row = {
+  add: [0.553, 0.74],
+  servers: [0.748, 0.886],
+  top: 0.909,
+  bottom: 0.96,
+};
+const currentRows: Row[] = [
+  { add: [0.577, 0.757], servers: [0.77, 0.904], top: 0.909, bottom: 0.96 },
+  { add: [0.557, 0.738], servers: [0.751, 0.884], top: 0.916, bottom: 0.965 },
+];
+const inside = (x: number, [from, to]: number[]) => x >= from! && x <= to!;
+const bottomRow =
+  ({ add, servers, top, bottom }: Row) =>
+  async (x: number, y: number) => {
+    if (y < top || y > bottom || !(inside(x, add) || inside(x, servers)))
+      return [36, 22, 9];
+    const label = y >= top + 0.016 && y <= top + 0.042;
+    return label &&
+      (inside(x, [add[0]! + 0.05, add[1]! - 0.05]) ||
+        inside(x, [servers[0]! + 0.04, servers[0]! + 0.045]))
+      ? [56, 56, 57]
+      : [208, 209, 212];
+  };
+
+test("Add server is found in the older and both 1.26.60.5 bottom rows", async () => {
+  for (const row of [olderRow, ...currentRows]) {
+    const button = await scrollToNativeAddServer(
+      bottomRow(row),
+      async () => {},
+      noWait,
+    );
+    expect(button.x).toBeGreaterThan(row.add[0]! + 0.02);
+    expect(button.x).toBeLessThan(row.add[1]! - 0.02);
+    expect(button.y).toBeGreaterThan(row.top);
+    expect(button.y).toBeLessThan(row.bottom);
+  }
+});
+
 test("Add server is clicked only after both bottom buttons scroll into view", async () => {
-  // A scrolling row can briefly pass the button color under one sample but not both.
-  const frames: [number[], number[]][] = [
-    [dialog, dialog],
-    [[183, 183, 183], [40, 40, 40]],
-    [[208, 209, 212], [208, 209, 212]],
+  // A light thumbnail or one button alone is not the bottom row.
+  const frames = [
+    async () => dialog,
+    async (x: number) => (x >= 0.5 && x <= 0.7 ? button : dialog),
+    bottomRow({ ...currentRows[0]!, servers: [2, 2] }),
+    bottomRow(currentRows[0]!),
   ];
   let presses = 0;
   await scrollToNativeAddServer(
-    async (x) => (frames[presses] ?? frames[2]!)[x < 0.6 ? 0 : 1],
+    async (x, y) => frames[presses]!(x, y),
     async () => void presses++,
     noWait,
   );
-  expect(presses).toBe(2);
+  expect(presses).toBe(3);
   await expect(
     scrollToNativeAddServer(
       async () => dialog,

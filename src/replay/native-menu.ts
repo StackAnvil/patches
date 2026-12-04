@@ -36,15 +36,63 @@ export async function revealNativeTitle(pixel: Pixel, escape: Press, wait: Wait)
   throw new Error("A dialog still covers the native title screen. Read native-title-blocked.png.");
 }
 
+/** Where the Servers tab's Add server button sits, as fractions of the content area. */
+export interface NativeButton {
+  x: number;
+  y: number;
+}
+
+// Rows that cross blank button padding above or below the labels. At UI scale 2 the buttons
+// cover 0.909 to 0.960 or, in another run, 0.916 to 0.965 of the content height, with labels and
+// descenders from 0.925 to 0.951. The buttons sit at fixed UI units above the content bottom, so
+// at scale 5 they would cover about 0.885 to 0.959 with labels from 0.908 to 0.94.
+const bottomButtonRows = [0.92, 0.958, 0.895];
+
+/**
+ * The bottom row has Add server directly left of My servers. Their positions differ between
+ * versions, runs and viewports: at 1280 x 720 the buttons spanned 0.553 to 0.740 and 0.748 to
+ * 0.886 before 1.26.60.5, and 0.557 to 0.738 or 0.577 to 0.757 for Add server since. Scan each
+ * row and accept only two adjacent button-wide runs, so a light thumbnail, a scrolling row or one
+ * button alone does not count. Returns the center of Add server.
+ */
+async function findNativeAddServer(pixel: Pixel): Promise<NativeButton | undefined> {
+  for (const y of bottomButtonRows) {
+    // A coarse pass first. Each button is at least 0.13 wide and covers two of these samples.
+    let coarse = 0;
+    for (let x = 0.45; x < 0.95; x += 0.06) if (menuButton(await pixel(x, y))) coarse++;
+    if (coarse < 4) continue;
+    // The gap between the buttons is about 1% of the width, so step below it.
+    const step = 0.005;
+    const runs: [number, number][] = [];
+    let start: number | undefined;
+    for (let index = 0; index <= 116; index++) {
+      const x = 0.4 + index * step;
+      if (menuButton(await pixel(x, y))) start ??= x;
+      else if (start !== undefined) {
+        runs.push([start, x - step]);
+        start = undefined;
+      }
+    }
+    if (start !== undefined) runs.push([start, 0.98]);
+    const wide = runs.filter(([from, to]) => to - from >= 0.08);
+    for (let index = wide.length - 1; index > 0; index--) {
+      const add = wide[index - 1];
+      const servers = wide[index];
+      if (add && servers && servers[0] - add[1] <= 0.03) return { x: (add[0] + add[1]) / 2, y };
+    }
+  }
+  return undefined;
+}
+
 /** Featured servers fill the tab, so move focus down until both bottom buttons are visible. */
 export async function scrollToNativeAddServer(
   pixel: Pixel,
   down: Press,
   wait: Wait,
-): Promise<void> {
+): Promise<NativeButton> {
   for (let presses = 0; presses <= 60; presses++) {
-    // Sample each button's blank padding, left of its label.
-    if (menuButton(await pixel(0.57, 0.938)) && menuButton(await pixel(0.755, 0.938))) return;
+    const button = await findNativeAddServer(pixel);
+    if (button) return button;
     await down();
     await wait(150);
   }
@@ -162,14 +210,14 @@ export async function joinNativeServer(
   await click(0.82, 0.11);
   await menu.wait(2500);
   await menu.ui(["move", "0.5", y(0.7)]);
-  await scrollToNativeAddServer(
+  const addServer = await scrollToNativeAddServer(
     pixel,
     async () => {
       await menu.ui(["key", "Down"]);
     },
     menu.wait,
   ).catch(screenshotOnFailure("native-servers"));
-  await click(0.646, 0.938);
+  await click(addServer.x, addServer.y);
   await menu.wait(2000);
   for (const [row, value] of [
     [0.17, server.name],
