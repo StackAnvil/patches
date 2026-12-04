@@ -977,6 +977,19 @@ history. After /tp 3000 201 3000 the add-on previously dropped five queued
 corrections, reported eye Y 202.62 while BDS was at 170.50, and then
 applied the oldest correction as its current state.
 
+Native 1.26.60.5 ends that hold in the first frame after the LevelChunk for
+the player's column is loaded. It does not wait for the column's subchunks.
+In 12 far teleports to y 300 and y 110, no subchunk of the player's column
+reached native before it moved, including a teleport whose feet subchunk
+was inside the request limit. Native moved on the next input after the
+LevelChunk in 7 of them. In the other 5 it held 6 to 17 more inputs, which
+its own chunk processing explains: in all 12 it requested its column's
+subchunks only in or after the frame in which it moved. NetworkChunkPublisherUpdate
+arrived 70 to 290 ms after each teleport, long before the hold ended. Java
+receives a column only after all requested subchunks, so core announces each
+loaded and unloaded Bedrock column on viabedrock:chunk_column_v1 to a client
+that registers that channel.
+
 diff --git a/build.gradle b/build.gradle
 index 4337f513cb6937a5a38f70e5f85946816585fcba..c14953cd387fb563c91e4ad9e858dd5f7d5ab1d9 100644
 --- a/build.gradle
@@ -1183,6 +1196,57 @@ index 0000000000000000000000000000000000000000..2df5cf0f4aa6922d60aac39d9645c1c8
 +            throw new IllegalArgumentException("Invalid actor spatial command");
 +        }
 +    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/ChunkColumnState.java b/src/main/java/net/raphimc/viabedrock/api/model/ChunkColumnState.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d2663688d96f0a70aeaef6180db463bd1b0b532
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/ChunkColumnState.java
+@@ -0,0 +1,45 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++/**
++ * A Bedrock LevelChunk column that the core loaded or unloaded. Java receives the column only after every requested
++ * subchunk, but a native client resumes a far-teleport hold as soon as the column itself is loaded.
++ */
++public record ChunkColumnState(int chunkX, int chunkZ, boolean loaded) {
++
++    public static final String CHANNEL = "viabedrock:chunk_column_v1";
++    public static final Type<ChunkColumnState> TYPE = new Type<>(ChunkColumnState.class) {
++        @Override
++        public ChunkColumnState read(final ByteBuf buffer) {
++            if (Types.VAR_INT.readPrimitive(buffer) != 1
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported chunk column state");
++            }
++            final ChunkColumnState state = new ChunkColumnState(Types.VAR_INT.readPrimitive(buffer),
++                    Types.VAR_INT.readPrimitive(buffer), buffer.readBoolean());
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Unexpected chunk column state fields");
++            }
++            return state;
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final ChunkColumnState value) {
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_INT.writePrimitive(buffer, value.chunkX);
++            Types.VAR_INT.writePrimitive(buffer, value.chunkZ);
++            buffer.writeBoolean(value.loaded);
++        }
++    };
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CollisionContact.java b/src/main/java/net/raphimc/viabedrock/api/model/CollisionContact.java
@@ -5957,7 +6021,7 @@ index 11c5ad883891f86937dc54c6aa2e50c3ddcf7fdb..d2ea871e3962f62de64a90746a99925e
          final long uniqueId = wrapper.read(BedrockTypes.VAR_LONG); // target actor unique id
          final int variant = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-index 5f3daa6024411490d4f04199c7ba0f8d0458d1e2..88a077022355573c114c0d8cd0bf6c3571787508 100644
+index 5f3daa6024411490d4f04199c7ba0f8d0458d1e2..7a8a0cfec419b1a7eaedabd593e8ac0f89a010cb 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 @@ -199,6 +199,7 @@ public final class WorldPackets {
@@ -5968,6 +6032,14 @@ index 5f3daa6024411490d4f04199c7ba0f8d0458d1e2..88a077022355573c114c0d8cd0bf6c35
              clientPlayer.sendPlayerPositionPacketToClient(Relative.NONE);
              clientPlayer.sendAttribute("minecraft:health"); // Java client always resets health on respawn, but Bedrock client keeps health when switching dimensions
              clientPlayer.sendEffects(); // Java client always resets effects on respawn. Resend them
+@@ -252,6 +253,7 @@ public final class WorldPackets {
+                 return;
+             }
+             chunk.setRequestSubChunks(requestSubChunks);
++            ChunkTracker.announceColumn(wrapper.user(), chunkX, chunkZ, true);
+ 
+             final int fRequestSectionCount = requestSectionCount;
+             final Consumer<byte[]> dataConsumer = combinedData -> {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
 index cde9ec04927365d7a0b07a6352e5f2c25f189df9..3b3ef3b920822d92dfdfd14dc1c62127136ba613 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockStateRewriter.java
@@ -6100,10 +6172,48 @@ index e4e80e7c84218790aae044ca5320b3e2380026ad..24a48c1fafc63ee1a505baf9307b736e
          javaItem.dataContainer().set(StructuredDataKey.CUSTOM_DATA,
                  ItemDataRewriter.withBedrockItemData(javaItem.dataContainer().get(StructuredDataKey.CUSTOM_DATA),
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-index d3fc36ae22f233d11e877d8efb3593482f6cfb2e..969da5c29734ad48b2eb146f3a68a01cfa72cd20 100644
+index d3fc36ae22f233d11e877d8efb3593482f6cfb2e..735f266e0be57ace7f5d46ff0eebd4ba4a5ff024 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-@@ -730,7 +730,9 @@ public class ChunkTracker extends StoredObject {
+@@ -52,6 +52,7 @@ import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
+ import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSectionImpl;
+ import net.raphimc.viabedrock.api.model.BedrockBlockState;
+ import net.raphimc.viabedrock.api.model.BlockState;
++import net.raphimc.viabedrock.api.model.ChunkColumnState;
+ import net.raphimc.viabedrock.api.model.CustomBlockVisual;
+ import net.raphimc.viabedrock.api.util.PacketFactory;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+@@ -216,12 +217,29 @@ public class ChunkTracker extends StoredObject {
+         this.user().get(EntityTracker.class).removeItemFrame(chunkPos);
+ 
+         this.sendNativeBlocks(new NativeBlockIdentifiers.Forget(this.dimension.ordinal(), chunkPos.chunkX(), chunkPos.chunkZ()));
++        announceColumn(this.user(), chunkPos.chunkX(), chunkPos.chunkZ(), false);
+         final PacketWrapper unloadChunk = PacketWrapper.create(ClientboundPackets26_3.FORGET_LEVEL_CHUNK, this.user());
+         unloadChunk.write(Types.CHUNK_POSITION, chunkPos); // chunk position
+         unloadChunk.send(BedrockProtocol.class);
+         this.refreshNeighboringConnectedBorders(chunkPos.chunkX(), chunkPos.chunkZ());
+     }
+ 
++    /**
++     * Native 1.26.60.5 ends a far-teleport hold in the first frame after the player's LevelChunk column is loaded,
++     * before any of its requested subchunks arrive. Java receives the column only after all of them, so a client that
++     * holds its own physics learns from this message when the Bedrock column exists.
++     */
++    public static void announceColumn(final UserConnection user, final int chunkX, final int chunkZ, final boolean loaded) {
++        final ChannelStorage channels = user.get(ChannelStorage.class);
++        if (channels == null || !channels.hasChannel(ChunkColumnState.CHANNEL) || user.getProtocolInfo().getServerState() != State.PLAY) {
++            return;
++        }
++        final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, user);
++        packet.write(Types.STRING, ChunkColumnState.CHANNEL);
++        packet.write(ChunkColumnState.TYPE, new ChunkColumnState(chunkX, chunkZ, loaded));
++        packet.send(BedrockProtocol.class);
++    }
++
+     public BedrockChunk getChunk(final int chunkX, final int chunkZ) {
+         if (!this.isInLoadDistance(chunkX, chunkZ)) {
+             return null;
+@@ -730,7 +748,9 @@ public class ChunkTracker extends StoredObject {
              return;
          }
          this.nativeBlockWorldSent = false;
@@ -6114,7 +6224,7 @@ index d3fc36ae22f233d11e877d8efb3593482f6cfb2e..969da5c29734ad48b2eb146f3a68a01c
          for (final BedrockChunk chunk : this.chunks.values()) {
              if (isChunkFullyLoaded(chunk)) {
                  this.sendNativeChunk(chunk);
-@@ -751,7 +753,9 @@ public class ChunkTracker extends StoredObject {
+@@ -751,7 +771,9 @@ public class ChunkTracker extends StoredObject {
              this.nativeBlockWorldSent = true;
              this.nativeBlockNames.clear();
          } else if (!this.nativeBlockWorldSent) {
@@ -6125,7 +6235,7 @@ index d3fc36ae22f233d11e877d8efb3593482f6cfb2e..969da5c29734ad48b2eb146f3a68a01c
          }
          final int[] states = message instanceof NativeBlockIdentifiers.Section section ? section.blocks().palette()
                  : message instanceof NativeBlockIdentifiers.Update update ? new int[]{update.state()} : new int[0];
-@@ -763,7 +767,8 @@ public class ChunkTracker extends StoredObject {
+@@ -763,7 +785,8 @@ public class ChunkTracker extends StoredObject {
              }
              final var block = this.user().get(BlockStateRewriter.class).blockState(state);
              final var name = new NativeBlockIdentifiers.Name(state, block == null ? "" : block.namespacedIdentifier(),
@@ -10837,6 +10947,210 @@ index 0000000000000000000000000000000000000000..66d8b2e0c3bd62ac76b96c56f78526c0
 +        assertFalse(new ItemUseModifiers(Math.nextDown(Math.nextDown(Math.nextDown(1F))), true).allowsSprinting());
 +        for (float invalid : new float[]{Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.MAX_VALUE}) {
 +            assertThrows(IllegalArgumentException.class, () -> new ItemUseModifiers(invalid, true));
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ChunkColumnAnnouncementTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ChunkColumnAnnouncementTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5ca0d8601afb7fa69852d1a23888e4680571a66
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ChunkColumnAnnouncementTest.java
+@@ -0,0 +1,198 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.vdurmont.semver4j.Semver;
++import com.viaversion.viaversion.api.Via;
++import com.viaversion.viaversion.api.ViaManager;
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.ProtocolManager;
++import com.viaversion.viaversion.api.protocol.ProtocolPipeline;
++import com.viaversion.viaversion.api.protocol.packet.PacketType;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import io.netty.buffer.UnpooledByteBufAllocator;
++import io.netty.channel.Channel;
++import net.raphimc.viabedrock.api.chunk.BedrockChunk;
++import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
++import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSectionImpl;
++import net.raphimc.viabedrock.api.model.ChunkColumnState;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.Dimension;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import java.lang.reflect.Proxy;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class ChunkColumnAnnouncementTest {
++
++    private static final int CHUNK_X = 937;
++    private static final int CHUNK_Z = -938;
++
++    @Test
++    void announcesRequestModeColumnBeforeItsSubchunksArrive() throws Exception {
++        final var fixture = new Fixture(true);
++        // BDS 1.26.66.1 after /tp 15000 300 -15000: a column without inline sections and a request limit of 9.
++        fixture.levelChunk(9);
++        verify(fixture.tracker).requestSubChunks(CHUNK_X, CHUNK_Z, -4, 5);
++        assertEquals(List.of(new ChunkColumnState(CHUNK_X, CHUNK_Z, true)), fixture.announcements());
++    }
++
++    @Test
++    void sendsNoAnnouncementToClientWithoutTheChannel() throws Exception {
++        final var fixture = new Fixture(false);
++        fixture.levelChunk(9);
++        assertTrue(fixture.sent.isEmpty());
++    }
++
++    @Test
++    void rejectsAnotherRevision() {
++        final ByteBuf buffer = Unpooled.buffer();
++        try {
++            ChunkColumnState.TYPE.write(buffer, new ChunkColumnState(CHUNK_X, CHUNK_Z, false));
++            buffer.setByte(0, 2);
++            assertThrows(IllegalArgumentException.class, () -> ChunkColumnState.TYPE.read(buffer));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    private static final class Fixture {
++        private final Map<Class<?>, Object> storage = new HashMap<>();
++        private final List<byte[]> sent = new ArrayList<>();
++        private final ChunkTracker tracker = mock(ChunkTracker.class);
++        private final UserConnection user;
++
++        private Fixture(final boolean registered) {
++            final ProtocolPipeline pipeline = (ProtocolPipeline) Proxy.newProxyInstance(ProtocolPipeline.class.getClassLoader(),
++                    new Class<?>[]{ProtocolPipeline.class}, (proxy, method, args) -> List.of());
++            final ProtocolInfo info = (ProtocolInfo) Proxy.newProxyInstance(ProtocolInfo.class.getClassLoader(),
++                    new Class<?>[]{ProtocolInfo.class}, (proxy, method, args) -> switch (method.getName()) {
++                        case "getPipeline" -> pipeline;
++                        case "getServerState", "getClientState", "getState" -> State.PLAY;
++                        default -> throw new UnsupportedOperationException(method.getName());
++                    });
++            final Channel channel = (Channel) Proxy.newProxyInstance(Channel.class.getClassLoader(),
++                    new Class<?>[]{Channel.class}, (proxy, method, args) -> UnpooledByteBufAllocator.DEFAULT);
++            this.user = (UserConnection) Proxy.newProxyInstance(UserConnection.class.getClassLoader(),
++                    new Class<?>[]{UserConnection.class}, (proxy, method, args) -> switch (method.getName()) {
++                        case "get" -> this.storage.get(args[0]);
++                        case "getProtocolInfo" -> info;
++                        case "getChannel" -> channel;
++                        case "sendRawPacket" -> {
++                            final ByteBuf buffer = (ByteBuf) args[0];
++                            try {
++                                final byte[] bytes = new byte[buffer.readableBytes()];
++                                buffer.readBytes(bytes);
++                                this.sent.add(bytes);
++                            } finally {
++                                buffer.release();
++                            }
++                            yield null;
++                        }
++                        default -> throw new UnsupportedOperationException(method.getName());
++                    });
++            final var channels = new ChannelStorage();
++            if (registered) {
++                channels.addChannels(List.of(ChunkColumnState.CHANNEL));
++            }
++            this.storage.put(ChannelStorage.class, channels);
++            final var session = mock(GameSessionStorage.class);
++            when(session.getBedrockVanillaVersion()).thenReturn(new Semver("1.26.60"));
++            this.storage.put(GameSessionStorage.class, session);
++            this.storage.put(ChunkTracker.class, this.tracker);
++            when(this.tracker.getDimension()).thenReturn(Dimension.OVERWORLD);
++            when(this.tracker.isInLoadDistance(CHUNK_X, CHUNK_Z)).thenReturn(true);
++            when(this.tracker.getMinY()).thenReturn(-64);
++            when(this.tracker.getMaxY()).thenReturn(320);
++            final var sections = new BedrockChunkSection[24];
++            for (int i = 0; i < sections.length; i++) {
++                sections[i] = new BedrockChunkSectionImpl(true);
++            }
++            final var chunk = new BedrockChunk(CHUNK_X, CHUNK_Z, sections);
++            when(this.tracker.createChunk(CHUNK_X, CHUNK_Z, 9)).thenReturn(chunk);
++            when(this.tracker.getChunk(CHUNK_X, CHUNK_Z)).thenReturn(null, chunk);
++        }
++
++        private void levelChunk(final int requestLimit) throws Exception {
++            final var protocol = mock(BedrockProtocol.class);
++            WorldPackets.register(protocol);
++            final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++            verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.LEVEL_CHUNK), isNull(), handler.capture());
++            final ByteBuf packet = Unpooled.buffer();
++            try {
++                BedrockTypes.VAR_INT.writePrimitive(packet, CHUNK_X);
++                BedrockTypes.VAR_INT.writePrimitive(packet, CHUNK_Z);
++                BedrockTypes.VAR_INT.writePrimitive(packet, Dimension.OVERWORLD.ordinal());
++                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(packet, 0); // inline sections
++                Types.BOOLEAN.write(packet, true); // client request limit
++                BedrockTypes.VAR_INT.writePrimitive(packet, requestLimit);
++                Types.BOOLEAN.write(packet, false); // caching
++                BedrockTypes.LONG_ARRAY.write(packet, new Long[0]);
++                final ByteBuf data = Unpooled.buffer();
++                for (int i = 0; i < 24; i++) {
++                    data.writeByte(i == 0 ? 1 : 255); // one biome palette, then "previous palette" markers
++                    if (i == 0) {
++                        BedrockTypes.VAR_INT.writePrimitive(data, 1);
++                    }
++                }
++                data.writeByte(0); // border block columns
++                final byte[] bytes = new byte[data.readableBytes()];
++                data.readBytes(bytes);
++                data.release();
++                BedrockTypes.BYTE_ARRAY.write(packet, bytes);
++                Types.BOOLEAN.write(packet, false); // biome update
++                final ProtocolManager protocolManager = (ProtocolManager) Proxy.newProxyInstance(ProtocolManager.class.getClassLoader(),
++                        new Class<?>[]{ProtocolManager.class}, (proxy, method, args) ->
++                                new PacketWrapperImpl((PacketType) args[0], (ByteBuf) args[1], (UserConnection) args[2]));
++                final ViaManager manager = (ViaManager) Proxy.newProxyInstance(ViaManager.class.getClassLoader(),
++                        new Class<?>[]{ViaManager.class}, (proxy, method, args) -> protocolManager);
++                final var managerField = Via.class.getDeclaredField("manager");
++                managerField.setAccessible(true);
++                final Object previousManager = managerField.get(null);
++                try {
++                    managerField.set(null, manager);
++                    handler.getValue().handle(new PacketWrapperImpl(ClientboundBedrockPackets.LEVEL_CHUNK, packet, this.user));
++                } finally {
++                    managerField.set(null, previousManager);
++                }
++                assertFalse(packet.isReadable());
++            } finally {
++                packet.release();
++            }
++        }
++
++        private List<ChunkColumnState> announcements() {
++            final List<ChunkColumnState> states = new ArrayList<>();
++            for (final byte[] bytes : this.sent) {
++                final ByteBuf payload = Unpooled.wrappedBuffer(bytes);
++                assertEquals(ClientboundPackets26_3.CUSTOM_PAYLOAD.getId(), Types.VAR_INT.readPrimitive(payload));
++                assertEquals(ChunkColumnState.CHANNEL, Types.STRING.read(payload));
++                states.add(ChunkColumnState.TYPE.read(payload));
++            }
++            return states;
 +        }
 +    }
 +
