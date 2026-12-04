@@ -1497,6 +1497,23 @@ Bedrock pattern mask in Bedrock's white dye color 0xF0F0F0, matching
 native's flat (240, 240, 240) pattern pixels; Java's sprite kept its
 cloth texture.
 
+The beacon presents its native beacon_screen scene through the geometry
+command path: a press on an effect, confirm or cancel button names its
+collection (#collection_name), and NativeBeaconSelection applies the
+native rules. A 1.26.60.5 capture shows that an effect press changes only
+the local selection, that confirm sends BeaconPayment(primary,
+secondary) with a Destroy of the payment slot and keeps the screen open
+with confirm locked until the selection changes, and that cancel closes
+the screen. Confirm sends Java's set-beacon packet, which ViaBedrock
+turns into the same request: speed with speed II sent
+02 08 0a 02 02 04 04 01 08 00 1b ... on both clients (the payment action
+and a Destroy of BeaconPaymentContainer slot 27), differing only in the
+request and stack network IDs. The scene's payment row draws the legacy
+#item_id_aux images. The screen refreshes when the core's beacon data
+changes, because the pyramid level can arrive after the scene resolved.
+The beacon's toggles stay out of the authored presentation, so its
+buttons use the command path instead of the authored keyboard actions.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 6bfe8624d626820e3c2da0350b3b0db8d688d328..60b321d5e179c72ca8585a2e8a679f8469ec4e26 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -2319,10 +2336,10 @@ index 0000000000000000000000000000000000000000..1583ce03e315d5fac1337faf5c8093b6
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ffb55390d7901f164659e66032d4077c41b554d5
+index 0000000000000000000000000000000000000000..2d5c34b78ec91a05a5e474eb2e8f6b4a746e1270
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
-@@ -0,0 +1,2815 @@
+@@ -0,0 +1,2901 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2360,6 +2377,7 @@ index 0000000000000000000000000000000000000000..ffb55390d7901f164659e66032d4077c
 +import java.util.List;
 +import java.util.Map;
 +import java.util.Objects;
++import java.util.Optional;
 +import java.util.Set;
 +import java.util.function.BooleanSupplier;
 +import java.util.function.LongSupplier;
@@ -2383,6 +2401,10 @@ index 0000000000000000000000000000000000000000..ffb55390d7901f164659e66032d4077c
 +import net.minecraft.world.inventory.CrafterMenu;
 +import net.minecraft.world.inventory.LoomMenu;
 +import net.minecraft.world.inventory.AnvilMenu;
++import net.minecraft.world.inventory.BeaconMenu;
++import net.minecraft.world.effect.MobEffect;
++import net.minecraft.world.effect.MobEffects;
++import net.minecraft.network.protocol.game.ServerboundSetBeaconPacket;
 +import net.minecraft.network.protocol.game.ServerboundRenameItemPacket;
 +import net.minecraft.util.Mth;
 +import com.viaversion.viaversion.libs.gson.JsonPrimitive;
@@ -2394,6 +2416,9 @@ index 0000000000000000000000000000000000000000..ffb55390d7901f164659e66032d4077c
 +import net.minecraft.core.registries.Registries;
 +import net.minecraft.network.chat.CommonComponents;
 +import net.minecraft.resources.Identifier;
++import net.minecraft.core.registries.BuiltInRegistries;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.model.SavedItemStack;
 +import net.minecraft.world.item.enchantment.Enchantment;
 +import net.minecraft.world.inventory.StonecutterMenu;
 +import net.minecraft.client.model.geom.ModelLayers;
@@ -2585,6 +2610,7 @@ index 0000000000000000000000000000000000000000..ffb55390d7901f164659e66032d4077c
 +
 +    /** The name in the native anvil's edit box, which starts as the input item's name. */
 +    private String anvilName = "";
++    private final NativeBeaconSelection beaconSelection = new NativeBeaconSelection();
 +    private ItemStack anvilInput = ItemStack.EMPTY;
 +
 +    /** Java's AnvilScreen.onNameChanged: the unchanged default name clears the rename. */
@@ -2597,8 +2623,63 @@ index 0000000000000000000000000000000000000000..ffb55390d7901f164659e66032d4077c
 +    }
 +
 +    private static final String ENCHANT_SELECT = "button.menu_ok";
++    private static final String BEACON_PRESS = "button.menu_ok";
 +    private static final Identifier ENCHANTING_BOOK = Identifier.withDefaultNamespace("textures/entity/enchantment/enchanting_table_book.png");
 +    private BookModel bookModel;
++
++    private boolean beacon() {
++        return this.presentation instanceof NativeContainerPresentation container && container.kind() == ContainerUi.Kind.BEACON;
++    }
++
++    /** Java's beacon effects in the order of {@link ContainerUi.Kind#BEACON_EFFECTS}. */
++    private static final List<Holder<MobEffect>> BEACON_EFFECTS = List.of(MobEffects.SPEED, MobEffects.HASTE, MobEffects.RESISTANCE,
++            MobEffects.JUMP_BOOST, MobEffects.STRENGTH, MobEffects.REGENERATION);
++
++    private static int beaconEffect(final Holder<MobEffect> effect) {
++        return effect == null ? 0 : BEACON_EFFECTS.indexOf(effect) + 1;
++    }
++
++    private static Optional<Holder<MobEffect>> beaconEffect(final int code) {
++        return code == 0 ? Optional.empty() : Optional.of(BEACON_EFFECTS.get(code - 1));
++    }
++
++    /**
++     * The item an authored renderer names through a numeric #item_id_aux (legacy item ID shifted by 16, plus the
++     * auxiliary value), or null without one. The beacon screen draws its payment items this way.
++     */
++    private static ItemStack legacyItem(final NativeUiScene.Node node) {
++        final var bag = node.get("property_bag");
++        final var value = bag != null && bag.isJsonObject() ? bag.getAsJsonObject().get("#item_id_aux") : null;
++        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) return null;
++        final int idAux = value.getAsInt();
++        final String bedrock = SavedItemStack.legacyIdentifier((short) (idAux >> 16));
++        final var variants = bedrock == null ? null : BedrockProtocol.MAPPINGS.getBedrockToJavaMetaItems().get(bedrock);
++        // A null meta key maps every auxiliary value of the item.
++        final var mapping = variants == null ? null : variants.getOrDefault(idAux & 0xFFFF, variants.get(null));
++        if (mapping == null) throw new IllegalArgumentException("Unknown legacy item in native inventory UI");
++        return new ItemStack(BuiltInRegistries.ITEM.getValue(Identifier.parse(mapping.identifier())));
++    }
++
++    /** The beacon data the scene shows; the pyramid level and the block's effects arrive as menu data after opening. */
++    private List<Integer> beaconData(final BeaconMenu beacon) {
++        this.beaconSelection.block(beaconEffect(beacon.getPrimaryEffect()), beaconEffect(beacon.getSecondaryEffect()));
++        return this.beaconSelection.data(beacon.getLevels());
++    }
++
++    /** Applies a native beacon button, which names itself through its collection details. */
++    private void beaconButton(final String button) {
++        if (!(this.menu instanceof BeaconMenu beacon)) return;
++        switch (this.beaconSelection.press(button, beacon.getLevels(), beacon.hasPayment())) {
++            case CLOSE -> this.onClose();
++            case CONFIRM -> {
++                // Native sends BeaconPayment and destroys the payment, then keeps the screen open, unlike Java's screen.
++                this.minecraft.getConnection().send(new ServerboundSetBeaconPacket(beaconEffect(this.beaconSelection.primary()),
++                        beaconEffect(this.beaconSelection.secondary())));
++                this.refreshSafely();
++            }
++            case NONE -> this.refreshSafely();
++        }
++    }
 +
 +    private boolean enchanting() {
 +        return this.presentation instanceof NativeContainerPresentation container && container.kind() == ContainerUi.Kind.ENCHANTING;
@@ -3014,6 +3095,9 @@ index 0000000000000000000000000000000000000000..ffb55390d7901f164659e66032d4077c
 +                this.anvilName = input.isEmpty() ? "" : input.getHoverName().getString();
 +            }
 +            container.data(List.of(anvil.getCost(), this.minecraft.player.experienceLevel, this.minecraft.player.hasInfiniteMaterials() ? 1 : 0));
++        }
++        if (this.beacon() && this.menu instanceof BeaconMenu beacon) {
++            ((NativeContainerPresentation) this.presentation).data(this.beaconData(beacon));
 +        }
 +        if (this.enchanting() && this.menu instanceof EnchantmentMenu enchanting) {
 +            // Each option row follows the Java slots as an entry that carries its rune text.
@@ -3526,7 +3610,7 @@ index 0000000000000000000000000000000000000000..ffb55390d7901f164659e66032d4077c
 +                this.help() != null, this.crafter() ? Set.copyOf(CRAFTER_SLOT_BUTTONS)
 +                        : this.stonecutter() ? Set.of(STONE_SELECT, "button.container_slot_hovered")
 +                        : this.loom() ? Set.of(PATTERN_SELECT, "button.container_slot_hovered")
-+                        : this.enchanting() ? Set.of(ENCHANT_SELECT) : Set.of(), this.geometry);
++                        : this.enchanting() ? Set.of(ENCHANT_SELECT) : this.beacon() ? Set.of(BEACON_PRESS) : Set.of(), this.geometry);
 +        this.requireCoverage();
 +    }
 +
@@ -3681,6 +3765,9 @@ index 0000000000000000000000000000000000000000..ffb55390d7901f164659e66032d4077c
 +            || !ItemStack.matches(this.previousCarried, this.menu.getCarried());
 +        for (int i = 0; !changed && i < this.previous.size(); i++)
 +            changed = !ItemStack.matches(this.previous.get(i), this.sceneSlots.get(i).getItem());
++        // Menu data, such as the beacon's pyramid level, changes without a slot update.
++        if (!changed && this.beacon() && this.menu instanceof BeaconMenu beacon && this.presentation instanceof NativeContainerPresentation container)
++            changed = !container.data().equals(this.beaconData(beacon));
 +        return changed || !Objects.equals(this.showTags, this.showTags()) || this.images.revision() != this.imageRevision;
 +    }
 +
@@ -3842,6 +3929,17 @@ index 0000000000000000000000000000000000000000..ffb55390d7901f164659e66032d4077c
 +                graphics.pose().translate(box.bounds().x(), box.bounds().y());
 +                graphics.pose().scale(box.bounds().width() / 16, box.bounds().height() / 16);
 +                NativeInventoryItemStyle.extract((IBedrockGuiItemStyle) graphics, NativeInventoryItemStyle.from(box.node(), alpha), () -> graphics.item(stack, 0, 0));
++            } finally { graphics.pose().popMatrix(); }
++            return;
++        }
++        final var legacy = legacyItem(box.node());
++        if (legacy != null) {
++            // Authored static icons, such as the beacon's payment items, name a legacy numeric item ID.
++            graphics.pose().pushMatrix();
++            try {
++                graphics.pose().translate(box.bounds().x(), box.bounds().y());
++                graphics.pose().scale(box.bounds().width() / 16, box.bounds().height() / 16);
++                NativeInventoryItemStyle.extract((IBedrockGuiItemStyle) graphics, NativeInventoryItemStyle.from(box.node(), alpha), () -> graphics.item(legacy, 0, 0));
 +            } finally { graphics.pose().popMatrix(); }
 +            return;
 +        }
@@ -4191,6 +4289,11 @@ index 0000000000000000000000000000000000000000..ffb55390d7901f164659e66032d4077c
 +        final String command = this.geometry.command(event.x(), event.y(), input);
 +        if (STONE_SELECT.equals(command) && this.stonecutter()) {
 +            this.selectStone(this.geometry.commandIndex(event.x(), event.y(), input));
++            this.nativeButtons.add(event.button());
++            return true;
++        }
++        if (BEACON_PRESS.equals(command) && this.beacon()) {
++            this.beaconButton(this.geometry.commandCollection(event.x(), event.y(), input));
 +            this.nativeButtons.add(event.button());
 +            return true;
 +        }
@@ -5140,10 +5243,10 @@ index 0000000000000000000000000000000000000000..ffb55390d7901f164659e66032d4077c
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainers.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainers.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..744524ee36792424356d7a46457e81f10b92eb67
+index 0000000000000000000000000000000000000000..c870b7c8b74135a53ca4c004cca974ecf6a03944
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainers.java
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,354 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -5173,6 +5276,7 @@ index 0000000000000000000000000000000000000000..744524ee36792424356d7a46457e81f1
 +import net.minecraft.world.inventory.HopperMenu;
 +import net.minecraft.world.inventory.LoomMenu;
 +import net.minecraft.world.inventory.AnvilMenu;
++import net.minecraft.world.inventory.BeaconMenu;
 +import net.minecraft.world.inventory.EnchantmentMenu;
 +import net.minecraft.world.inventory.ShulkerBoxMenu;
 +import net.minecraft.world.inventory.SmithingMenu;
@@ -5453,6 +5557,7 @@ index 0000000000000000000000000000000000000000..744524ee36792424356d7a46457e81f1
 +            case LOOM -> menu instanceof LoomMenu;
 +            case ENCHANTING -> menu instanceof EnchantmentMenu;
 +            case ANVIL -> menu instanceof AnvilMenu;
++            case BEACON -> menu instanceof BeaconMenu;
 +            case DISPENSER, DROPPER -> menu instanceof DispenserMenu;
 +            case LOGICAL_CHEST -> false;
 +        };
@@ -6081,6 +6186,74 @@ index 0000000000000000000000000000000000000000..a51ee8cb7cbb30a0001f970900b29652
 +        packet.sendToServer(BedrockProtocol.class);
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeBeaconSelection.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeBeaconSelection.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..635b8a93ab2744c30d73ea8a877c2cdab6baece5
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeBeaconSelection.java
+@@ -0,0 +1,62 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.container;
++
++import java.util.List;
++import net.raphimc.viabedrock.api.resourcepack.ui.ContainerUi;
++
++/**
++ * The native beacon screen's local effect selection. A native 1.26.60.5 beacon starts from the block's effects,
++ * changes the selection on each effect press and leaves the secondary effect unchanged when the primary changes.
++ * Confirm sends the selection, consumes the payment and keeps the screen open; it stays locked until the selection
++ * changes again. Effects use the {@link ContainerUi.Kind#BEACON_EFFECTS} codes.
++ */
++final class NativeBeaconSelection {
++    /** What a button press asks the screen to do. */
++    enum Action { NONE, CLOSE, CONFIRM }
++
++    private boolean local;
++    private boolean dirty;
++    private int primary;
++    private int secondary;
++
++    /** Follows the block's effects until the player selects one. */
++    void block(final int primary, final int secondary) {
++        if (this.local) return;
++        this.primary = primary;
++        this.secondary = secondary;
++    }
++
++    int primary() { return this.primary; }
++
++    int secondary() { return this.secondary; }
++
++    List<Integer> data(final int level) {
++        return List.of(Math.clamp(level, 0, 4), this.primary, this.secondary, this.dirty ? 1 : 0);
++    }
++
++    /**
++     * Applies a press of a named native button. Only an active button acts; a selected effect, a locked effect and the
++     * hidden extra button ignore the press, as native does.
++     */
++    Action press(final String button, final int level, final boolean payment) {
++        final int index = ContainerUi.BEACON_BUTTONS.indexOf(button);
++        if (index < 0 || ContainerUi.beaconState(index, this.data(level), payment) != 0) return Action.NONE;
++        if (index == 1) return Action.CLOSE;
++        if (index == 0) {
++            // Native drops the effects the pyramid cannot power before it sends the request.
++            if (level < ContainerUi.beaconLevel(this.primary)) this.primary = 0;
++            if (level != 4) this.secondary = 0;
++            this.dirty = false;
++            return Action.CONFIRM;
++        }
++        this.local = true;
++        this.dirty = true;
++        if (index <= 6) this.primary = index - 1;
++        else this.secondary = index == 7 ? 6 : this.primary;
++        return Action.NONE;
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeBundleActionPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeBundleActionPayload.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..3d3ed7ec39efe5d711e04439fd2da1b5227068e6
@@ -6357,10 +6530,10 @@ index 0000000000000000000000000000000000000000..3387649e885fbcdfe4cdbe7ed3dafcd0
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerGeometry.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerGeometry.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1961c2e5b637c54eaa0624275646c86709de1fa7
+index 0000000000000000000000000000000000000000..c82d4897a7b26093309515a9d058f6e42e2a4915
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerGeometry.java
-@@ -0,0 +1,451 @@
+@@ -0,0 +1,467 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -6521,11 +6694,11 @@ index 0000000000000000000000000000000000000000..1961c2e5b637c54eaa0624275646c867
 +            throw new IllegalArgumentException("Native navigation cannot also own an inventory or recipe action");
 +        final Set<String> clearInputs = searchClear ? searchClearInputs(node) : Set.of();
 +        if (!mappedSlot && !command && recipe == null && preference == null && !navigation && clearInputs.isEmpty())
-+            return new NodeControl(false, navigation, -1, Set.of(), Set.of(), Map.of(), -1, Set.of(), null, null);
++            return new NodeControl(false, navigation, -1, Set.of(), Set.of(), Map.of(), -1, "", Set.of(), null, null);
 +        final int slot = mappedSlot ? node.get("inventory_slot").getAsInt() : -1;
 +        if (mappedSlot && (slot < 0 || slot >= this.slotCount))
 +            throw new IllegalArgumentException("Invalid native inventory slot");
-+        return new NodeControl(true, navigation, slot, closeInputs(node), help, commandInputs, commandIndex(node), clearInputs, recipe, preference);
++        return new NodeControl(true, navigation, slot, closeInputs(node), help, commandInputs, commandIndex(node), commandCollection(node), clearInputs, recipe, preference);
 +    }
 +
 +    /** Box identity retains bounds, clipping, layers and the prepared scene's action mappings. */
@@ -6599,7 +6772,7 @@ index 0000000000000000000000000000000000000000..1961c2e5b637c54eaa0624275646c867
 +    }
 +
 +    private static Map<String, String> commandInputs(final NativeUiScene.Node node, final Set<String> commands) {
-+        if (commands.isEmpty() || !node.type().equals("button") || !node.has("button_mappings")) return Map.of();
++        if (commands.isEmpty() || !Set.of("button", "toggle").contains(node.type()) || !node.has("button_mappings")) return Map.of();
 +        final Map<String, String> inputs = new HashMap<>();
 +        for (final var value : node.properties().getAsJsonArray("button_mappings")) {
 +            final var mapping = value.getAsJsonObject();
@@ -6622,6 +6795,21 @@ index 0000000000000000000000000000000000000000..1961c2e5b637c54eaa0624275646c867
 +    int commandIndex(final double x, final double y, final String input) {
 +        for (final var region : this.controls) if (region.contains(x, y)) return region.commandInputs().containsKey(input) ? region.commandIndex() : -1;
 +        return -1;
++    }
++
++    /**
++     * The collection a command button names through its collection_details binding, or "". The native beacon
++     * controller tells its buttons apart by this name.
++     */
++    String commandCollection(final double x, final double y, final String input) {
++        for (final var region : this.controls) if (region.contains(x, y)) return region.commandInputs().containsKey(input) ? region.commandCollection() : "";
++        return "";
++    }
++
++    private static String commandCollection(final NativeUiScene.Node node) {
++        final var bag = node.get("property_bag");
++        final var name = bag != null && bag.isJsonObject() ? bag.getAsJsonObject().get("#collection_name") : null;
++        return name != null && name.isJsonPrimitive() && name.getAsJsonPrimitive().isString() ? name.getAsString() : "";
 +    }
 +
 +    private static int commandIndex(final NativeUiScene.Node node) {
@@ -6797,7 +6985,7 @@ index 0000000000000000000000000000000000000000..1961c2e5b637c54eaa0624275646c867
 +    }
 +
 +    private record NodeControl(boolean control, boolean navigation, int slot, Set<String> closeInputs, Set<String> helpInputs,
-+                               Map<String, String> commandInputs, int commandIndex, Set<String> searchClearInputs, RecipeControl recipe,
++                               Map<String, String> commandInputs, int commandIndex, String commandCollection, Set<String> searchClearInputs, RecipeControl recipe,
 +                               NativeCookingPreferenceControl preference) { }
 +
 +    private record ControlRegion(NodeControl control, NativeUiLayout.Rect bounds, NativeUiLayout.Rect clip, float layer) {
@@ -6806,6 +6994,7 @@ index 0000000000000000000000000000000000000000..1961c2e5b637c54eaa0624275646c867
 +        Set<String> helpInputs() { return this.control.helpInputs; }
 +        Map<String, String> commandInputs() { return this.control.commandInputs; }
 +        int commandIndex() { return this.control.commandIndex; }
++        String commandCollection() { return this.control.commandCollection; }
 +        Set<String> searchClearInputs() { return this.control.searchClearInputs; }
 +        RecipeControl recipe() { return this.control.recipe; }
 +        NativeCookingPreferenceControl preference() { return this.control.preference; }
@@ -7631,10 +7820,10 @@ index 0000000000000000000000000000000000000000..e6b663a4284bfd2fbcc09491188f5d86
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerPresentation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerPresentation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..79401d495e8b57d1112f141eb62166e90fea8645
+index 0000000000000000000000000000000000000000..8bbd4d95a68d7a2bc6f1a31e9d0c6b299bfc4932
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerPresentation.java
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,132 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -7686,6 +7875,8 @@ index 0000000000000000000000000000000000000000..79401d495e8b57d1112f141eb62166e9
 +
 +    ContainerUi.Kind kind() { return this.kind; }
 +
++    List<Integer> data() { return this.data; }
++
 +    void data(final List<Integer> values) {
 +        this.kind.validateData(values);
 +        if (!values.equals(this.data)) {
@@ -7731,7 +7922,8 @@ index 0000000000000000000000000000000000000000..79401d495e8b57d1112f141eb62166e9
 +
 +    private boolean defaults(final JsonObject node) {
 +        boolean added = false;
-+        if (node.has("type") && node.get("type").getAsString().equals("toggle")) {
++        // The beacon's effect toggles show the controller's selection, which the screen applies on each press.
++        if (node.has("type") && node.get("type").getAsString().equals("toggle") && this.kind != ContainerUi.Kind.BEACON) {
 +            final String alias = node.has("toggle_view_binding_name") && !node.get("toggle_view_binding_name").getAsString().isEmpty()
 +                    ? node.get("toggle_view_binding_name").getAsString() : node.get("name").getAsString();
 +            if (!alias.isEmpty() && !this.toggles.containsKey(alias)) {
@@ -13577,6 +13769,55 @@ index 0000000000000000000000000000000000000000..80372b420a61335616bb873555a125cc
 +                new NativeUiScene.Node("slot", "button", properties, List.of(), Integer.MIN_VALUE);
 +        final var rect = new NativeUiLayout.Rect(x, y, 18, 18);
 +        return new NativeUiPresentation.Draw(new NativeUiLayout.Box(node, rect, rect, new NativeUiLayout.Size(18, 18), rect, 0, List.of()), 1, 1, true);
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeBeaconSelectionTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeBeaconSelectionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f98b582b312d8d2d03eb86c01a29e0436546581
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeBeaconSelectionTest.java
+@@ -0,0 +1,43 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.container;
++
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class NativeBeaconSelectionTest {
++
++    @Test
++    void confirmSendsTheSelectionAndStaysLockedUntilItChanges() {
++        // A native 1.26.60.5 capture sent BeaconPayment(1, 1) for speed with speed II, then kept the screen open with
++        // confirm locked despite a second payment.
++        final var selection = new NativeBeaconSelection();
++        assertEquals(NativeBeaconSelection.Action.NONE, selection.press("speed", 4, true));
++        assertEquals(NativeBeaconSelection.Action.NONE, selection.press("extra", 4, true));
++        assertEquals(List.of(4, 1, 1, 1), selection.data(4));
++        assertEquals(NativeBeaconSelection.Action.CONFIRM, selection.press("confirm", 4, true));
++        assertEquals(List.of(4, 1, 1, 0), selection.data(4));
++        assertEquals(NativeBeaconSelection.Action.NONE, selection.press("confirm", 4, true));
++        selection.press("haste", 4, true);
++        // The stale secondary stays until the player picks a secondary effect again.
++        assertEquals(List.of(4, 2, 1, 1), selection.data(4));
++        assertEquals(NativeBeaconSelection.Action.CLOSE, selection.press("cancel", 4, true));
++    }
++
++    @Test
++    void lockedEffectsAndAMissingPaymentIgnoreThePress() {
++        final var selection = new NativeBeaconSelection();
++        selection.block(0, 0);
++        assertEquals(NativeBeaconSelection.Action.NONE, selection.press("strength", 2, true));
++        assertEquals(NativeBeaconSelection.Action.NONE, selection.press("extra", 2, true));
++        assertEquals(List.of(2, 0, 0, 0), selection.data(2));
++        selection.press("jump", 2, true);
++        assertEquals(NativeBeaconSelection.Action.NONE, selection.press("confirm", 2, false));
++        assertEquals(NativeBeaconSelection.Action.CONFIRM, selection.press("confirm", 2, true));
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerButtonTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerButtonTest.java
