@@ -275,6 +275,16 @@ it saved in Lifeboat's fenced lobby. On a mini PC (Ryzen 7 5825U),
 Lifeboat campfire smoke fell from 23-24% to 15-16% of render-thread
 samples, and idle FPS rose from 51 to 54-56 with more players in view.
 
+Performance: when a custom block's collision leaves its block, every
+outer cell can collide, so particle sweeps used to fall back to the full
+walk on servers with such blocks. The walk now marks those custom states
+in the same bit sets and keeps them in any outer cell. The collision
+hook also resolves the custom block snapshot once per collision query
+instead of once per block. A comparison against the full walk on
+Galaxite, Hive and Lifeboat matched all of 6.9 million sweeps. On the
+mini PC, particle collision fell from 4.7% to 1.7% of render time in a
+Hive lobby and from 3.6% to 1.2% in Galaxite's hub.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 006994c70081c24e9f91bd0f93fad2cc024ba5dc..18dc048e996d27ffa52db0662822090ec3c30834 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -700,10 +710,10 @@ index 0000000000000000000000000000000000000000..2909f2da23c5cdb1186b2394f0679bba
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ef5e830dad2ba7e746f03b75ae7251de3419fbfa
+index 0000000000000000000000000000000000000000..4e7bebbc5bea2bce7d10d6a827433d36c594fb09
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,196 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -728,6 +738,7 @@ index 0000000000000000000000000000000000000000..ef5e830dad2ba7e746f03b75ae7251de
 +import java.util.HashMap;
 +import java.util.List;
 +import java.util.Map;
++import java.util.function.Predicate;
 +
 +/** Session-specific shapes for block states reserved by the resource-pack converter. */
 +public final class BedrockCustomBlocks {
@@ -747,7 +758,10 @@ index 0000000000000000000000000000000000000000..ef5e830dad2ba7e746f03b75ae7251de
 +
 +    public static @Nullable Visual current(final BlockState state) {
 +        final Snapshot current = currentSnapshot();
-+        if (current == null) return null;
++        return current == null ? null : visual(current, state);
++    }
++
++    private static @Nullable Visual visual(final Snapshot current, final BlockState state) {
 +        // Chunk meshing asks every state for its shapes and light, so each state remembers its lookup per snapshot.
 +        // One immutable holder keeps the snapshot and its result together across meshing threads.
 +        final var holder = (CachedState) state;
@@ -770,6 +784,19 @@ index 0000000000000000000000000000000000000000..ef5e830dad2ba7e746f03b75ae7251de
 +    public static boolean hasExtendedCollision() {
 +        final Snapshot current = currentSnapshot();
 +        return current != null && current.extendedCollision();
++    }
++
++    /**
++     * Whether a state's custom collision leaves its block, resolved against the current session once, or null when no
++     * custom block's collision does. A collision query asks this for every cell it walks.
++     */
++    public static @Nullable Predicate<BlockState> extendedCollisions() {
++        final Snapshot current = currentSnapshot();
++        if (current == null || !current.extendedCollision()) return null;
++        return state -> {
++            final Visual visual = visual(current, state);
++            return visual != null && visual.largeCollision();
++        };
 +    }
 +
 +    private static final Object NO_SESSION = new Object();
@@ -1084,10 +1111,10 @@ index 0000000000000000000000000000000000000000..bef891650b57a1771579b9588eeec58e
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisions.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..66c0fe1da00b348337a5514fe78284b36d294743
+index 0000000000000000000000000000000000000000..bf957ac68897f27f2ef74cb93dfa77a42d5bc3ff
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisions.java
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,165 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1114,25 +1141,26 @@ index 0000000000000000000000000000000000000000..66c0fe1da00b348337a5514fe78284b3
 +
 +import java.util.ArrayList;
 +import java.util.List;
++import java.util.function.Predicate;
 +
 +/**
 + * Block collisions for Java particle movement during one particle tick. BlockCollisions walks one block past the swept
 + * box on every side and reads every cell of that layer, but it keeps a face cell only for a state with
-+ * hasLargeCollisionShape, an edge cell only for a moving piston, and no corner cell. The custom block hooks also
-+ * resolve the session for each of those states. This walks the same cells in the same order and returns the same
++ * hasLargeCollisionShape, an edge cell only for a moving piston, and no corner cell, unless a custom block's collision
++ * leaves its block, which joins any outer cell. The custom block hooks resolve the session for each of those states. This walks the same cells in the same order and returns the same
 + * shapes, but it reads an outer cell only where that cell holds such a state. A section whose palette may hold one is
 + * scanned into a bit set, which the section keeps until one of its blocks changes, it reads chunk data, or the custom
 + * block snapshot that decides the custom flags changes. Other sections need no scan.
 + */
 +public final class ParticleBlockCollisions {
-+    private static final byte LARGE = 1, PISTON = 2;
++    private static final byte LARGE = 1, PISTON = 2, LARGE_CUSTOM = 4;
 +    /** A section without large states. */
 +    private static final long[] NONE = new long[0];
 +    private static @Nullable ParticleBlockCollisions current;
 +
 +    private final Level level;
-+    // Custom blocks that extend their collision also join edge and corner cells through MixinCustomBlockCollisions.
-+    private final boolean extendedCollision = BedrockCustomBlocks.hasExtendedCollision();
++    // Whether any custom block's collision leaves its block, so that MixinCustomBlockCollisions applies.
++    private final @Nullable Predicate<BlockState> extendedCollisions = BedrockCustomBlocks.extendedCollisions();
 +    private final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
 +    private final Object generation = BedrockCustomBlocks.generation();
 +    private final Reference2ByteOpenHashMap<BlockState> flags = new Reference2ByteOpenHashMap<>();
@@ -1156,7 +1184,7 @@ index 0000000000000000000000000000000000000000..66c0fe1da00b348337a5514fe78284b3
 +    /** The block collisions of {@code box}, or null when BlockCollisions has to walk it. */
 +    public static @Nullable List<VoxelShape> collect(final Level level, final CollisionContext context, final AABB box) {
 +        final ParticleBlockCollisions scope = current;
-+        return scope != null && scope.level == level && !scope.extendedCollision ? scope.walk(context, box) : null;
++        return scope != null && scope.level == level ? scope.walk(context, box) : null;
 +    }
 +
 +    private @Nullable List<VoxelShape> walk(final CollisionContext context, final AABB box) {
@@ -1168,7 +1196,7 @@ index 0000000000000000000000000000000000000000..66c0fe1da00b348337a5514fe78284b3
 +        // Cursor3D order: x changes fastest, then y, then z.
 +        for (int z = z0; z <= z1; z++) for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
 +            final int type = (x == x0 || x == x1 ? 1 : 0) + (y == y0 || y == y1 ? 1 : 0) + (z == z0 || z == z1 ? 1 : 0);
-+            if (type == 3) continue;
++            if (type == 3 && this.extendedCollisions == null) continue;
 +            final BlockGetter chunk = this.chunk(x >> 4, z >> 4);
 +            if (chunk == null) continue;
 +            if (type != 0) {
@@ -1178,7 +1206,11 @@ index 0000000000000000000000000000000000000000..66c0fe1da00b348337a5514fe78284b3
 +                if (large == NONE || (large[index >> 6] & 1L << index) == 0) continue;
 +            }
 +            final BlockState state = chunk.getBlockState(this.pos.set(x, y, z));
-+            if (type == 1 && (this.flags(state) & LARGE) == 0 || type == 2 && (this.flags(state) & PISTON) == 0) continue;
++            if (type != 0) {
++                final byte flags = this.flags(state);
++                // A custom block whose collision leaves its block joins every outer cell, as MixinCustomBlockCollisions does.
++                if ((flags & LARGE_CUSTOM) == 0 && (type == 3 || type == 1 && (flags & LARGE) == 0 || type == 2 && (flags & PISTON) == 0)) continue;
++            }
 +            final VoxelShape shape = context.getCollisionShape(state, this.level, this.pos);
 +            final VoxelShape moved;
 +            if (shape == Shapes.block()) {
@@ -1233,6 +1265,7 @@ index 0000000000000000000000000000000000000000..66c0fe1da00b348337a5514fe78284b3
 +        byte flags = this.flags.getByte(state);
 +        if (flags < 0) {
 +            flags = (byte) ((state.hasLargeCollisionShape() ? LARGE : 0) | (state.is(Blocks.MOVING_PISTON) ? PISTON : 0));
++            if (this.extendedCollisions != null && this.extendedCollisions.test(state)) flags |= LARGE_CUSTOM;
 +            this.flags.put(state, flags);
 +        }
 +        return flags;
@@ -1642,10 +1675,10 @@ index 0000000000000000000000000000000000000000..4c0a97a4fa6837c978faa0e8d52d2cae
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCustomBlockCollisions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCustomBlockCollisions.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..042e5f18d90e5b1e878807b6dfa7ae0cc516a628
+index 0000000000000000000000000000000000000000..0776ee0541367b8aa653b052a3ab15a793d29a86
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCustomBlockCollisions.java
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,55 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1659,11 +1692,14 @@ index 0000000000000000000000000000000000000000..042e5f18d90e5b1e878807b6dfa7ae0c
 +import net.minecraft.core.Cursor3D;
 +import net.minecraft.world.level.BlockCollisions;
 +import net.minecraft.world.level.BlockGetter;
++import net.minecraft.world.level.block.state.BlockState;
 +import org.spongepowered.asm.mixin.Final;
 +import org.spongepowered.asm.mixin.Mixin;
 +import org.spongepowered.asm.mixin.Shadow;
 +import org.spongepowered.asm.mixin.Unique;
 +import org.spongepowered.asm.mixin.injection.At;
++
++import java.util.function.Predicate;
 +
 +@Mixin(BlockCollisions.class)
 +public abstract class MixinCustomBlockCollisions {
@@ -1678,21 +1714,24 @@ index 0000000000000000000000000000000000000000..042e5f18d90e5b1e878807b6dfa7ae0c
 +     * One query walks every cell of its box, and resolving the custom block snapshot looks up the Via connection.
 +     * Campfire smoke on Lifeboat spent 7% of the render thread here, so a query resolves it once.
 +     */
-+    @Unique private byte viaFabricPlusBedrock$extendedCollision = -1;
++    @Unique private boolean viaFabricPlusBedrock$resolved;
++    @Unique private Predicate<BlockState> viaFabricPlusBedrock$extendedCollisions;
 +
 +    @ModifyExpressionValue(method = "computeNext", at = @At(value = "INVOKE", target = "Lnet/minecraft/core/Cursor3D;getNextType()I"))
 +    private int customCollisionBoundary(final int original) {
 +        if (original == 0) return original;
-+        if (this.viaFabricPlusBedrock$extendedCollision < 0)
-+            this.viaFabricPlusBedrock$extendedCollision = (byte) (BedrockCustomBlocks.hasExtendedCollision() ? 1 : 0);
-+        if (this.viaFabricPlusBedrock$extendedCollision == 0) return original;
++        if (!this.viaFabricPlusBedrock$resolved) {
++            this.viaFabricPlusBedrock$extendedCollisions = BedrockCustomBlocks.extendedCollisions();
++            this.viaFabricPlusBedrock$resolved = true;
++        }
++        final Predicate<BlockState> extended = this.viaFabricPlusBedrock$extendedCollisions;
++        if (extended == null) return original;
 +        final BlockGetter chunk = this.getChunk(this.cursor.nextX(), this.cursor.nextZ());
 +        if (chunk == null) return original;
 +        this.pos.set(this.cursor.nextX(), this.cursor.nextY(), this.cursor.nextZ());
-+        final var visual = BedrockCustomBlocks.current(chunk.getBlockState(this.pos));
 +        // Java excludes edge/corner cells except moving pistons. Native custom
 +        // components can extend into these cells on several axes simultaneously.
-+        return visual != null && visual.largeCollision() ? 0 : original;
++        return extended.test(chunk.getBlockState(this.pos)) ? 0 : original;
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCustomBlockConnection.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCustomBlockConnection.java

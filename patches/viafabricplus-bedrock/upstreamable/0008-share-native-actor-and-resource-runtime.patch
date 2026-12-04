@@ -919,6 +919,15 @@ render pass of every frame. It now layers the particle fields and effect
 counts over its actor's immutable queries instead of copying all of them
 into a new map each time.
 
+Performance: a live actor sample layers its state over the rendered
+queries and hides the rendered keys it must answer itself, instead of
+copying the rendered map and removing them. Attachments keep that layer
+instead of copying it again. Hive samples every rendered actor for its
+attached emitters each frame. On a mini PC (Ryzen 7 5825U), sampling
+there fell from 4.6% to 0.8% of render time, and flattening from 2.6% to
+none. First-person hand frames also layer
+their item queries over the actor queries instead of copying them.
+
 diff --git a/.gitignore b/.gitignore
 index d845caa57c02a0321c45fd6ffd10c2e7f1ded60e..e1f9fb539aa782676017e3d5b8ed9fd089281a76 100644
 --- a/.gitignore
@@ -2211,10 +2220,10 @@ index 0000000000000000000000000000000000000000..c72a52e98b8817730ce97bb8676460fc
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..eeca65db6c9841e7e68f5aeb62b46c95c717cee6
+index 0000000000000000000000000000000000000000..96904a04b20049ed4c93ef186c4eafb7687e2da2
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
-@@ -0,0 +1,488 @@
+@@ -0,0 +1,500 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2226,6 +2235,7 @@ index 0000000000000000000000000000000000000000..eeca65db6c9841e7e68f5aeb62b46c95
 +import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
 +import java.lang.ref.WeakReference;
 +import java.util.HashMap;
++import java.util.HashSet;
 +import java.util.List;
 +import java.util.Map;
 +import java.util.Set;
@@ -2270,15 +2280,26 @@ index 0000000000000000000000000000000000000000..eeca65db6c9841e7e68f5aeb62b46c95
 +public final class BedrockActorQueries {
 +    private BedrockActorQueries() {}
 +
++    /**
++     * Rendered-frame queries that a sample answers only from its own state. Native state adds only set flags, so flags
++     * from the rendered frame must not outlive it.
++     */
++    private static final Set<String> SAMPLED_ONLY = sampledOnly();
++
++    private static Set<String> sampledOnly() {
++        final Set<String> names = new HashSet<>(NativeActorIntegerQueries.names());
++        names.addAll(NativeActorFlagQueries.FLAGS.keySet());
++        names.addAll(List.of("has_target", "has_head_gear", "is_riding_any_entity_of_type"));
++        return Set.copyOf(names);
++    }
++
++    /**
++     * The rendered queries with live actor state on top. The result layers the new state over {@code rendered}
++     * instead of copying it, since attached emitters sample every rendered actor each frame.
++     */
 +    public static Map<String, Object> sample(final Entity actor, final NativeActorMessage.Snapshot state,
 +                                              final Map<String, ?> rendered) {
-+        final Map<String, Object> queries = new HashMap<>(rendered);
-+        queries.remove("has_target");
-+        queries.remove("has_head_gear");
-+        queries.remove("is_riding_any_entity_of_type");
-+        NativeActorIntegerQueries.names().forEach(queries::remove);
-+        // Native state now adds only set flags, so flags from the rendered frame must not outlive it.
-+        NativeActorFlagQueries.FLAGS.keySet().forEach(queries::remove);
++        final Map<String, Object> queries = HashMap.newHashMap(64);
 +        queries.putAll(nativeState(state));
 +        queries.putAll(actorState(actor, state));
 +        queries.put("is_alive", actor.isAlive());
@@ -2299,7 +2320,7 @@ index 0000000000000000000000000000000000000000..eeca65db6c9841e7e68f5aeb62b46c95
 +            queries.put("is_sneaking", actor.isShiftKeyDown());
 +            queries.put("is_swimming", actor.isSwimming());
 +        }
-+        return Map.copyOf(queries);
++        return BedrockQueryLayer.owning(rendered, SAMPLED_ONLY, queries);
 +    }
 +
 +    /**
@@ -6333,7 +6354,7 @@ index 0000000000000000000000000000000000000000..6e47d33f56d537098076181e98e77133
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleAttachment.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleAttachment.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..414df47f328f35e935e5d13dfb622b88cb2ff2f4
+index 0000000000000000000000000000000000000000..8ffb49b4b53ba9e2bd80fd0d68135642702168c1
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleAttachment.java
 @@ -0,0 +1,167 @@
@@ -6370,7 +6391,7 @@ index 0000000000000000000000000000000000000000..414df47f328f35e935e5d13dfb622b88
 +        this.fixed = fixed;
 +        this.locator = locator == null ? null : new Matrix(locator.get(new float[16]));
 +        this.bounds = bounds;
-+        this.queries = Map.copyOf(queries);
++        this.queries = BedrockQueryLayer.frozen(queries) ? queries : Map.copyOf(queries);
 +        this.offset = Vec3.ZERO;
 +        this.actor = actor;
 +    }
@@ -11154,10 +11175,10 @@ index 0000000000000000000000000000000000000000..71b1e4c1e852b532e4752eec40588bf8
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockQueryLayer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockQueryLayer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..afc84d26eb172e10bd28858c09b564db2bd8ea7f
+index 0000000000000000000000000000000000000000..5bf3d96b5d4b1a10acdc71a69054e6ac54b10fb8
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockQueryLayer.java
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,103 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -11176,15 +11197,18 @@ index 0000000000000000000000000000000000000000..afc84d26eb172e10bd28858c09b564db
 + *
 + * <p>Each rendered actor builds many frames per draw, such as one per equipment slot. Those frames differ from the
 + * actor's queries in only a few entries, so copying the full query map for each one dominated render time. Lookups
-+ * check the top layer first. Iteration, which Molang evaluation does not need, merges the layers once on demand.
++ * check the top layer first. A layer can also hide base keys that the frame no longer answers. Iteration, which Molang
++ * evaluation does not need, merges the layers once on demand.
 + */
 +public final class BedrockQueryLayer extends AbstractMap<String, Object> {
 +    private final Map<String, ?> base;
 +    private final Map<String, ?> top;
++    private final Set<String> hidden;
 +    private Map<String, Object> merged;
 +
-+    private BedrockQueryLayer(final Map<String, ?> base, final Map<String, ?> top) {
++    private BedrockQueryLayer(final Map<String, ?> base, final Set<String> hidden, final Map<String, ?> top) {
 +        this.base = base;
++        this.hidden = hidden;
 +        this.top = top;
 +    }
 +
@@ -11192,7 +11216,7 @@ index 0000000000000000000000000000000000000000..afc84d26eb172e10bd28858c09b564db
 +    public static Map<String, Object> of(final Map<String, ?> base, final Map<String, ?> top) {
 +        final Map<String, ?> frozenBase = immutable(base);
 +        if (top.isEmpty()) return frozenBase instanceof BedrockQueryLayer layer ? layer : Map.copyOf(frozenBase);
-+        return new BedrockQueryLayer(frozenBase, Map.copyOf(top));
++        return new BedrockQueryLayer(frozenBase, Set.of(), Map.copyOf(top));
 +    }
 +
 +    /**
@@ -11202,7 +11226,15 @@ index 0000000000000000000000000000000000000000..afc84d26eb172e10bd28858c09b564db
 +    public static Map<String, Object> owning(final Map<String, ?> base, final Map<String, ?> top) {
 +        final Map<String, ?> frozenBase = immutable(base);
 +        if (top.isEmpty()) return frozenBase instanceof BedrockQueryLayer layer ? layer : Map.copyOf(frozenBase);
-+        return new BedrockQueryLayer(frozenBase, Collections.unmodifiableMap(top));
++        return new BedrockQueryLayer(frozenBase, Set.of(), Collections.unmodifiableMap(top));
++    }
++
++    /**
++     * Like {@link #owning}, but keys in {@code hidden} that {@code top} does not set are absent instead of read from
++     * {@code base}. {@code hidden} must not change afterwards.
++     */
++    public static Map<String, Object> owning(final Map<String, ?> base, final Set<String> hidden, final Map<String, ?> top) {
++        return new BedrockQueryLayer(immutable(base), hidden, Collections.unmodifiableMap(top));
 +    }
 +
 +    /** Whether {@code queries} can be shared without a defensive copy. */
@@ -11217,17 +11249,17 @@ index 0000000000000000000000000000000000000000..afc84d26eb172e10bd28858c09b564db
 +    @Override
 +    public Object get(final Object key) {
 +        final Object value = this.top.get(key);
-+        return value != null ? value : this.base.get(key);
++        return value != null || this.hidden.contains(key) ? value : this.base.get(key);
 +    }
 +
 +    @Override
 +    public boolean containsKey(final Object key) {
-+        return this.top.containsKey(key) || this.base.containsKey(key);
++        return this.top.containsKey(key) || !this.hidden.contains(key) && this.base.containsKey(key);
 +    }
 +
 +    @Override
 +    public boolean isEmpty() {
-+        return false;
++        return this.top.isEmpty() && this.merged().isEmpty();
 +    }
 +
 +    @Override
@@ -11243,6 +11275,7 @@ index 0000000000000000000000000000000000000000..afc84d26eb172e10bd28858c09b564db
 +    private Map<String, Object> merged() {
 +        if (this.merged == null) {
 +            final Map<String, Object> merged = new HashMap<>(this.base);
++            merged.keySet().removeAll(this.hidden);
 +            merged.putAll(this.top);
 +            this.merged = Map.copyOf(merged);
 +        }
@@ -15551,10 +15584,10 @@ index 0000000000000000000000000000000000000000..32d6cd849b09a0392c073a9294b817ad
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonInput.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonInput.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..27d46f425b6b38a090aa67697084bc32ea528ff9
+index 0000000000000000000000000000000000000000..088b309336d8664e65890f736c245e3ef65ba8d2
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonInput.java
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,43 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -15564,6 +15597,7 @@ index 0000000000000000000000000000000000000000..27d46f425b6b38a090aa67697084bc32
 +
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockActorAnimation;
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockItemAnimation;
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockQueryLayer;
 +import java.util.HashMap;
 +import java.util.List;
 +
@@ -15576,9 +15610,8 @@ index 0000000000000000000000000000000000000000..27d46f425b6b38a090aa67697084bc32
 +                                            final float oldMainHeight, final float mainHeight,
 +                                            final float oldOffHeight, final float offHeight,
 +                                            final float partialTick) {
-+        final var queries = new HashMap<>(actor.queries());
 +        // Hand rendering retains the previous stack while the equipped slot changes.
-+        queries.putAll(items.queries());
++        final var queries = new HashMap<String, Object>(items.queries());
 +        final var variables = new HashMap<>(actor.variables());
 +        final var context = new HashMap<>(actor.context());
 +        // Java's hand submission has no native VR pose source.
@@ -15594,7 +15627,8 @@ index 0000000000000000000000000000000000000000..27d46f425b6b38a090aa67697084bc32
 +            variables.put("short_arm_offset_right", 22F - ((Number) pivot.evaluate(List.of("rightarm", 1))).floatValue());
 +            variables.put("short_arm_offset_left", 22F - ((Number) pivot.evaluate(List.of("leftarm", 1))).floatValue());
 +        }
-+        return new BedrockActorAnimation.Frame(queries, variables, context);
++        // Layered over the actor queries, which every first-person frame would otherwise copy.
++        return new BedrockActorAnimation.Frame(BedrockQueryLayer.owning(actor.queries(), queries), variables, context);
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonItemRendering.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonItemRendering.java
