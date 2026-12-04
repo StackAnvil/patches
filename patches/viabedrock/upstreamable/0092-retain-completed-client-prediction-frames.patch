@@ -854,7 +854,7 @@ Ticks before the retained history apply at once. REA Evidence:
 ev_689222a2, ev_e67ac5ad, ev_cd83246a, ev_398d7418, ev_3648b844 and
 ev_2ec487aa.
 
-Core sends that binding on viabedrock:player_attribute_timing_v1
+Core sends that binding on viabedrock:player_update_timing_v1
 before the Java attribute update, so a client with retained physics can
 place the update in its history and replay the later frames. The
 binding names the packet tick itself, the placement that a correction
@@ -889,6 +889,37 @@ replay flag only when the command's slot 1 (called from 0x142cd98e0)
 reports a change. This change does not establish the slot 1 function of
 the attribute command, so the MobEffect condition comes from the
 captures.
+
+Bind the local MobEffect itself to its tick in the same way, and send
+that binding before the Java effect update. Native 1.26.60.5 on BDS
+1.26.66.1 starts Levitation II and Slow Falling from the input after
+the packet tick: the first input that rises or falls slowly is tick + 2,
+because both act on the velocity after the move. In 16 local Levitation
+applications, standing and walking, and 16 Slow Falling applications,
+this also held for the 4 effects that arrived after input tick + 1. With
+75 ms added each way, 8 Levitation effects arrived after input tick + 4
+or + 5, and that input already moved by the replayed rise of all earlier
+inputs (+0.1016 at tick + 4, +0.1581 at tick + 5). Without the binding,
+the add-on started one tick late in 6 of 16 local Levitation and 1 of
+16 Slow Falling applications, when the effect arrived after input
+tick + 1 or up to 9 ms before it, and BDS corrected it 13 to 21 ticks
+later. With it, the add-on matched native in
+22 local and 8 delayed applications with no corrections.
+
+Admit a local glide boost when the player uses a rocket during a glide,
+as native does before the server confirms it. The client sends the use
+after input T, and BDS answers with a MovementEffect for tick T. In 18
+native boosts, 12 local and 6 with 75 ms added each way, inputs T + 1 to
+T + d moved with the boost for a confirmed duration d, also when the
+MovementEffect arrived after input T + 2. With 1000 ms added each way,
+BDS confirmed none of 5 native uses, and each boosted exactly inputs
+T + 1 to T + 19 (Flight 1 rockets from /give). The add-on waited for the
+MovementEffect, sent input T + 1 without the boost and replayed it into
+T + 2. The admission now boosts from input T + 1 and carries the
+timestamp of input T, so the confirmation replaces it at once with its
+own duration and needs no replay. Replay restores a local admission
+with its own timestamp and remaining duration, which leaves geyser
+admissions unchanged.
 
 Report posture edges of ticks that send no input in the next input.
 Native 1.26.60.5 posture callback 0x14b313690 (REA Evidence
@@ -2244,10 +2275,10 @@ index 0000000000000000000000000000000000000000..28720bcdf23db4a82331bf74300238d3
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MovementEffectTimeline.java b/src/main/java/net/raphimc/viabedrock/api/model/MovementEffectTimeline.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a47b0a2de35c5d17f6e01660e9d609aacc7f8cbc
+index 0000000000000000000000000000000000000000..f1b4b75649de41880b78dc3d933c3205eaaba680
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/MovementEffectTimeline.java
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,459 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2451,6 +2482,26 @@ index 0000000000000000000000000000000000000000..a47b0a2de35c5d17f6e01660e9d609aa
 +        }
 +    }
 +
++    /**
++     * Native admits a local glide boost when a rocket is used during a glide, before the server confirms it. Without a
++     * confirmation it moves the 19 inputs from {@code frame}, the first input after the use. Its timestamp is the input
++     * before, which carries the server's MovementEffect tick, so that confirmation replaces it at once with the
++     * rocket's real duration.
++     */
++    public void predictGlideBoost(final int entityId, final long frame) {
++        final long previousInput = frame - 1;
++        final MovementEffectType type = MovementEffectType.GLIDE_BOOST;
++        final Map<MovementEffectType, EffectState> actorEffects = this.effects.computeIfAbsent(entityId, ignored -> new EnumMap<>(MovementEffectType.class));
++        final EffectState state = actorEffects.get(type);
++        final MovementEffect admission = new MovementEffect(entityId, type.getValue(), 20,
++                state == null ? 0 : state.effect().serverTick(), previousInput, 0, -1, 0);
++        actorEffects.put(type, this.state(admission, previousInput, previousInput));
++        final Frame input = this.history.get(frame);
++        if (input != null) {
++            input.inputs.add(admission);
++        }
++    }
++
 +    private EffectState state(final MovementEffect effect, final long predictedFrame) {
 +        return this.state(effect, predictedFrame, this.completedFrame);
 +    }
@@ -2542,7 +2593,8 @@ index 0000000000000000000000000000000000000000..a47b0a2de35c5d17f6e01660e9d609aa
 +                }
 +                for (MovementEffect input : frame.inputs) {
 +                    if (input.entityId() == entityId) {
-+                        values.put(MovementEffectType.getByValue(input.type()), new ReplayValue(input, frame.id, input.duration(), true));
++                        // A local admission keeps its own timestamp, which can precede the frame that admitted it.
++                        values.put(MovementEffectType.getByValue(input.type()), new ReplayValue(input, input.clientFrame(), input.remainingAt(frame.id), true));
 +                    }
 +                }
 +                // An open frame still has to run physical movement, which consumes the duration
@@ -3164,69 +3216,6 @@ index 0000000000000000000000000000000000000000..76bf5d59109ca3898a7c32b0805aea02
 +    }
 +
 +}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerAttributeTiming.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerAttributeTiming.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..40bb095f52b98fdbb92a636b150e02866f60f4d1
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerAttributeTiming.java
-@@ -0,0 +1,57 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2026 RK_01/RaphiMC and contributors
-+ * SPDX-License-Identifier: GPL-3.0-or-later
-+ */
-+package net.raphimc.viabedrock.api.model;
-+
-+import com.viaversion.viaversion.api.type.Type;
-+import com.viaversion.viaversion.api.type.Types;
-+import io.netty.buffer.ByteBuf;
-+import java.util.Objects;
-+import java.util.UUID;
-+import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
-+
-+/** The server tick of the local player's next Java attribute update, bound to retained input frames. */
-+public record PlayerAttributeTiming(int entityId, UUID uuid, UUID lifetime, PlayerModeTiming timing) {
-+
-+    public static final String CHANNEL = "viabedrock:player_attribute_timing_v1";
-+    public static final Type<PlayerAttributeTiming> TYPE = new Type<>(PlayerAttributeTiming.class) {
-+        @Override
-+        public PlayerAttributeTiming read(final ByteBuf buffer) {
-+            if (Types.VAR_INT.readPrimitive(buffer) != 1
-+                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
-+                throw new IllegalArgumentException("Unsupported player attribute timing");
-+            }
-+            final var value = new PlayerAttributeTiming(Types.VAR_INT.readPrimitive(buffer), Types.UUID.read(buffer), Types.UUID.read(buffer),
-+                    new PlayerModeTiming(Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer),
-+                            Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer)));
-+            if (buffer.isReadable()) {
-+                throw new IllegalArgumentException("Trailing player attribute timing data");
-+            }
-+            return value;
-+        }
-+
-+        @Override
-+        public void write(final ByteBuf buffer, final PlayerAttributeTiming value) {
-+            Types.VAR_INT.writePrimitive(buffer, 1);
-+            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
-+            Types.VAR_INT.writePrimitive(buffer, value.entityId);
-+            Types.UUID.write(buffer, value.uuid);
-+            Types.UUID.write(buffer, value.lifetime);
-+            Types.VAR_LONG.writePrimitive(buffer, value.timing.tick());
-+            Types.VAR_LONG.writePrimitive(buffer, value.timing.inputTick());
-+            Types.VAR_LONG.writePrimitive(buffer, value.timing.inputFrame());
-+            Types.VAR_LONG.writePrimitive(buffer, value.timing.historyStartTick());
-+            Types.VAR_LONG.writePrimitive(buffer, value.timing.sourceFrame());
-+            Types.VAR_LONG.writePrimitive(buffer, value.timing.followingFrame());
-+        }
-+    };
-+
-+    public PlayerAttributeTiming {
-+        Objects.requireNonNull(uuid);
-+        Objects.requireNonNull(lifetime);
-+        Objects.requireNonNull(timing);
-+    }
-+
-+}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerCorrection.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerCorrection.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..7a4ecd49f863c48e6b29f25bad16718251577ea0
@@ -3839,6 +3828,69 @@ index 0000000000000000000000000000000000000000..c4a7fcd7eade73950acb6d56335559cf
 +        buffer.writeFloat(vector.x());
 +        buffer.writeFloat(vector.y());
 +        buffer.writeFloat(vector.z());
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerUpdateTiming.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerUpdateTiming.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f5e69355e4ab65fd0e9bd728eee68ba66d2d61d
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerUpdateTiming.java
+@@ -0,0 +1,57 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import java.util.Objects;
++import java.util.UUID;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++/** The server tick of the local player's next Java attribute or mob effect update, bound to retained input frames. */
++public record PlayerUpdateTiming(int entityId, UUID uuid, UUID lifetime, PlayerModeTiming timing) {
++
++    public static final String CHANNEL = "viabedrock:player_update_timing_v1";
++    public static final Type<PlayerUpdateTiming> TYPE = new Type<>(PlayerUpdateTiming.class) {
++        @Override
++        public PlayerUpdateTiming read(final ByteBuf buffer) {
++            if (Types.VAR_INT.readPrimitive(buffer) != 1
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported player update timing");
++            }
++            final var value = new PlayerUpdateTiming(Types.VAR_INT.readPrimitive(buffer), Types.UUID.read(buffer), Types.UUID.read(buffer),
++                    new PlayerModeTiming(Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer),
++                            Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer)));
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Trailing player update timing data");
++            }
++            return value;
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final PlayerUpdateTiming value) {
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_INT.writePrimitive(buffer, value.entityId);
++            Types.UUID.write(buffer, value.uuid);
++            Types.UUID.write(buffer, value.lifetime);
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.tick());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.inputTick());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.inputFrame());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.historyStartTick());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.sourceFrame());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.followingFrame());
++        }
++    };
++
++    public PlayerUpdateTiming {
++        Objects.requireNonNull(uuid);
++        Objects.requireNonNull(lifetime);
++        Objects.requireNonNull(timing);
 +    }
 +
 +}
@@ -5550,7 +5602,7 @@ index 599b557294d4b81750882897d57165d56ec62bb6..92069b4016e4934f239ff550ce6c6048
 +
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index db14d022033813f4cc75f41855f0072d31dc9ae5..9a71ab613ede8f13a7446c4c8978c0bed7df7a1f 100644
+index db14d022033813f4cc75f41855f0072d31dc9ae5..094efd8b54a07cb9bd88c83731afd2b9acc74093 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 @@ -37,7 +37,10 @@ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets
@@ -5670,15 +5722,24 @@ index db14d022033813f4cc75f41855f0072d31dc9ae5..9a71ab613ede8f13a7446c4c8978c0be
              final boolean ambient = wrapper.read(Types.BOOLEAN); // ambient
  
              final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByRid(entityRuntimeId);
-@@ -645,6 +661,7 @@ public final class EntityPackets {
+@@ -645,12 +661,15 @@ public final class EntityPackets {
                  wrapper.cancel();
                  return;
              }
-+            PlayerModeStorage.effectChanged(wrapper.user(), entityRuntimeId, tick);
- 
+-
              final String bedrockIdentifier = BedrockProtocol.MAPPINGS.getBedrockEffects().inverse().get(effectId);
              if (bedrockIdentifier == null) { // Bedrock client crashes
-@@ -758,6 +775,39 @@ public final class EntityPackets {
+                 throw new IllegalStateException("Unknown bedrock effect: " + effectId);
+             }
+             final EntityEffect effect = new EntityEffect(bedrockIdentifier, amplifier, duration, showParticles, ambient);
++            if (event != MobEffectPacketPayload_Event.Invalid) {
++                // Bind the Java update that follows to the packet tick.
++                PlayerModeStorage.effectChanged(wrapper.user(), entityRuntimeId, tick);
++            }
+             switch (event) {
+                 case Invalid -> wrapper.cancel();
+                 case Add -> livingEntity.updateEffect(effect, wrapper, true);
+@@ -758,6 +777,39 @@ public final class EntityPackets {
          });
      }
  
@@ -6425,10 +6486,10 @@ index 95391851da0847a9213ded1f9bb1be8d0a7a0fde..8b7ee4b83528b673c43f29842f54c8a2
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerModeStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerModeStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1b07d7247326704347d3eb3d68c34b5ba3fcb476
+index 0000000000000000000000000000000000000000..08214f826865a1fc9203f2743164ac3396b56800
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerModeStorage.java
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,111 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -6444,7 +6505,7 @@ index 0000000000000000000000000000000000000000..1b07d7247326704347d3eb3d68c34b5b
 +import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ClientboundPackets26_3;
 +import java.util.Objects;
 +import java.util.UUID;
-+import net.raphimc.viabedrock.api.model.PlayerAttributeTiming;
++import net.raphimc.viabedrock.api.model.PlayerUpdateTiming;
 +import net.raphimc.viabedrock.api.model.PlayerModeMessage;
 +import net.raphimc.viabedrock.api.model.PlayerModeTiming;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
@@ -6491,29 +6552,39 @@ index 0000000000000000000000000000000000000000..1b07d7247326704347d3eb3d68c34b5b
 +        this.previous = state;
 +    }
 +
-+    /** Remembers the server tick of the local player's latest MobEffect, which native replays from that tick. */
++    /**
++     * Native clients store a local MobEffect at its server tick in retained history and replay the later frames, so
++     * a Levitation or Slow Falling change first acts on the input after that tick, even when it arrives later. Send
++     * the binding before the Java effect update so that the client can place that update in its history.
++     */
 +    public static void effectChanged(final UserConnection user, final long runtimeId, final long tick) {
 +        final EntityTracker tracker = user.get(EntityTracker.class);
 +        final PlayerModeStorage modes = user.get(PlayerModeStorage.class);
 +        if (modes != null && tracker != null && tracker.getClientPlayer() != null && tracker.getClientPlayer().runtimeId() == runtimeId) {
 +            modes.effectTick = tick;
++            sendUpdateTiming(user, tick);
 +        }
 +    }
 +
 +    /**
-+     * Native clients store a MobEffect at its server tick in retained history and replay later frames, so the
-+     * movement values of an UpdateAttributes for that tick first move the input after it. Send the binding before the
-+     * Java update so that the client can place that update in its history. An UpdateAttributes without an effect
-+     * change, such as the powder snow freeze modifier, moves only the inputs simulated after it arrives.
++     * The movement values of an UpdateAttributes for the tick of the latest local MobEffect also replay from the input
++     * after that tick. An UpdateAttributes without an effect change, such as the powder snow freeze modifier, moves only
++     * the inputs simulated after it arrives.
 +     */
 +    public static void sendAttributeTiming(final UserConnection user, final long runtimeId, final long tick) {
 +        final EntityTracker tracker = user.get(EntityTracker.class);
++        final PlayerModeStorage modes = user.get(PlayerModeStorage.class);
++        if (tracker != null && tracker.getClientPlayer() != null && tracker.getClientPlayer().runtimeId() == runtimeId
++                && modes != null && modes.effectTick == tick) {
++            sendUpdateTiming(user, tick);
++        }
++    }
++
++    private static void sendUpdateTiming(final UserConnection user, final long tick) {
++        final EntityTracker tracker = user.get(EntityTracker.class);
 +        final ChannelStorage channels = user.get(ChannelStorage.class);
 +        final PlayerPredictionStorage predictions = user.get(PlayerPredictionStorage.class);
-+        final PlayerModeStorage modes = user.get(PlayerModeStorage.class);
-+        if (tracker == null || tracker.getClientPlayer() == null || tracker.getClientPlayer().runtimeId() != runtimeId
-+                || predictions == null || channels == null || !channels.hasChannel(PlayerAttributeTiming.CHANNEL)
-+                || modes == null || modes.effectTick != tick
++        if (predictions == null || channels == null || !channels.hasChannel(PlayerUpdateTiming.CHANNEL)
 +                || user.getProtocolInfo().getServerState() != State.PLAY || !tracker.nativeActorsJoined()) {
 +            return;
 +        }
@@ -6524,8 +6595,8 @@ index 0000000000000000000000000000000000000000..1b07d7247326704347d3eb3d68c34b5b
 +        }
 +        final var player = tracker.getClientPlayer();
 +        final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_3.CUSTOM_PAYLOAD, user);
-+        packet.write(Types.STRING, PlayerAttributeTiming.CHANNEL);
-+        packet.write(PlayerAttributeTiming.TYPE, new PlayerAttributeTiming(player.javaId(), player.javaUuid(), player.nativeActorSnapshot().lifetime(), timing));
++        packet.write(Types.STRING, PlayerUpdateTiming.CHANNEL);
++        packet.write(PlayerUpdateTiming.TYPE, new PlayerUpdateTiming(player.javaId(), player.javaUuid(), player.nativeActorSnapshot().lifetime(), timing));
 +        packet.send(BedrockProtocol.class);
 +    }
 +
@@ -8302,10 +8373,10 @@ index 0000000000000000000000000000000000000000..dffd3d959e3526ffc0817297f2082cb5
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/MovementEffectTimelineTest.java b/src/test/java/net/raphimc/viabedrock/api/model/MovementEffectTimelineTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4ff00ed1af197638303a52055ca6497d1d11c439
+index 0000000000000000000000000000000000000000..f13e8246f2ead629fed2b7c96cb9853df0ef6fb0
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/MovementEffectTimelineTest.java
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,307 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -8318,6 +8389,9 @@ index 0000000000000000000000000000000000000000..4ff00ed1af197638303a52055ca6497d
 +
 +import java.nio.file.Files;
 +import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.List;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.MovementEffectType;
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -8370,6 +8444,37 @@ index 0000000000000000000000000000000000000000..4ff00ed1af197638303a52055ca6497d
 +                predicted.completeFrame();
 +            }
 +        }
++    }
++
++    @Test
++    void aRocketUseBoostsNineteenInputsUntilTheServerConfirmsItsDuration() {
++        // Native 1.26.60.5 on BDS 1.26.66.1: with no MovementEffect in reach, a rocket boosted the 19 inputs after the
++        // use. A MovementEffect for the input before the use, with duration 23, boosted exactly the 23 inputs after it.
++        assertEquals(List.of(10, 28), boostedFrames(-1));
++        assertEquals(List.of(10, 32), boostedFrames(23));
++    }
++
++    private static List<Integer> boostedFrames(final int confirmedDuration) {
++        final MovementEffectTimeline timeline = new MovementEffectTimeline();
++        final List<Integer> boosted = new ArrayList<>();
++        for (int frame = 0; frame < 60; frame++) {
++            timeline.beginFrame();
++            if (frame == 10) {
++                timeline.predictGlideBoost(1, frame);
++            }
++            if (timeline.hasGlideBoost(1)) {
++                boosted.add(frame);
++            }
++            timeline.completeFrame();
++            if (frame == 11 && confirmedDuration >= 0) {
++                // Server tick 109 belongs to input frame 9; the confirmation arrives after input 111 (frame 11).
++                timeline.accept(new MovementEffect(1, MovementEffectType.GLIDE_BOOST.getValue(), confirmedDuration, 109, 9, 111, 11, 100));
++            }
++        }
++        for (int index = 1; index < boosted.size(); index++) {
++            assertEquals(boosted.get(index - 1) + 1, boosted.get(index));
++        }
++        return List.of(boosted.getFirst(), boosted.getLast());
 +    }
 +
 +    @Test
@@ -13051,12 +13156,12 @@ index 0000000000000000000000000000000000000000..60fee7607b5f787a066076e9bcffcca7
 +    }
 +
 +}
-diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/LocalAttributeTimingPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/LocalAttributeTimingPacketTest.java
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/LocalUpdateTimingPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/LocalUpdateTimingPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..532f5aa8d2808355dab66ebc332f3c4bf00e67bb
+index 0000000000000000000000000000000000000000..06be0f494addac0d018255e231ad8aae78fee736
 --- /dev/null
-+++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/LocalAttributeTimingPacketTest.java
-@@ -0,0 +1,244 @@
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/LocalUpdateTimingPacketTest.java
+@@ -0,0 +1,260 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -13083,7 +13188,7 @@ index 0000000000000000000000000000000000000000..532f5aa8d2808355dab66ebc332f3c4b
 +import io.netty.buffer.UnpooledByteBufAllocator;
 +import io.netty.channel.Channel;
 +import net.raphimc.viabedrock.api.model.MovementCorrectionTiming;
-+import net.raphimc.viabedrock.api.model.PlayerAttributeTiming;
++import net.raphimc.viabedrock.api.model.PlayerUpdateTiming;
 +import net.raphimc.viabedrock.api.model.PlayerPosture;
 +import net.raphimc.viabedrock.api.model.PlayerPrediction;
 +import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
@@ -13110,29 +13215,28 @@ index 0000000000000000000000000000000000000000..532f5aa8d2808355dab66ebc332f3c4b
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +
-+final class LocalAttributeTimingPacketTest {
++final class LocalUpdateTimingPacketTest {
++
++    @Test
++    void localEffectChangesReplayFromTheInputAfterTheirServerTick() throws Exception {
++        final var fixture = new Fixture();
++        // Native 1.26.60.5 with 75 ms latency: a Levitation effect of tick 517 arrived after input 522, and input 522
++        // already held the rise of inputs 519 to 522. Its timing must reach the client before the Java effect update.
++        assertEquals(ClientboundPackets26_3.UPDATE_MOB_EFFECT, fixture.mobEffect(fixture.local.runtimeId(), 101).getPacketType());
++        assertEquals(1, fixture.sent.size());
++        fixture.assertTimingPlacedBeforeFrame(22);
++    }
 +
 +    @Test
 +    void effectAttributeUpdatesFirstMoveTheInputAfterTheirServerTick() throws Exception {
 +        final var fixture = new Fixture();
-+        assertEquals(ClientboundPackets26_3.UPDATE_MOB_EFFECT, fixture.mobEffect(fixture.local.runtimeId(), 101).getPacketType());
++        fixture.mobEffect(fixture.local.runtimeId(), 101);
++        fixture.sent.clear();
 +        final PacketWrapper java = fixture.updateAttributes(fixture.local.runtimeId(), 101);
 +        assertFalse(java.isCancelled());
 +        assertEquals(ClientboundPackets26_3.UPDATE_ATTRIBUTES, java.getPacketType());
 +        assertEquals(1, fixture.sent.size());
-+        final var payload = Unpooled.wrappedBuffer(fixture.sent.getFirst());
-+        try {
-+            assertEquals(ClientboundPackets26_3.CUSTOM_PAYLOAD.getId(), Types.VAR_INT.readPrimitive(payload));
-+            assertEquals(PlayerAttributeTiming.CHANNEL, Types.STRING.read(payload));
-+            final var timing = PlayerAttributeTiming.TYPE.read(payload);
-+            assertEquals(fixture.local.javaId(), timing.entityId());
-+            assertEquals(fixture.local.javaUuid(), timing.uuid());
-+            assertEquals(fixture.local.nativeActorSnapshot().lifetime(), timing.lifetime());
-+            // Input 102 was simulated in frame 22, so replay applies the new value before that frame.
-+            assertEquals(new MovementCorrectionTiming.Placement(22, true, false), timing.timing().locate(20, 22));
-+        } finally {
-+            payload.release();
-+        }
++        fixture.assertTimingPlacedBeforeFrame(22);
 +    }
 +
 +    @Test
@@ -13141,20 +13245,21 @@ index 0000000000000000000000000000000000000000..532f5aa8d2808355dab66ebc332f3c4b
 +        // Native 1.26.60.5 in powder snow: the freeze modifier of tick 8800 arrived after input 8801 and first slowed
 +        // input 8802, without replaying 8801. A Speed effect of an earlier tick does not bind it either.
 +        fixture.mobEffect(fixture.local.runtimeId(), 100);
++        fixture.sent.clear();
 +        assertFalse(fixture.updateAttributes(fixture.local.runtimeId(), 101).isCancelled());
 +        assertTrue(fixture.sent.isEmpty());
 +    }
 +
 +    @Test
-+    void attributeUpdatesOutsideRetainedLocalHistoryKeepOnlyTheJavaUpdate() throws Exception {
++    void updatesOutsideRetainedLocalHistoryKeepOnlyTheJavaUpdate() throws Exception {
 +        final var fixture = new Fixture();
 +        // Native applies these at once: tick zero, a tick before the oldest input, and an unregistered client.
 +        fixture.mobEffect(fixture.local.runtimeId(), 0);
 +        assertFalse(fixture.updateAttributes(fixture.local.runtimeId(), 0).isCancelled());
 +        fixture.mobEffect(fixture.local.runtimeId(), 98);
 +        assertFalse(fixture.updateAttributes(fixture.local.runtimeId(), 98).isCancelled());
++        fixture.channels.removeChannels(List.of(PlayerUpdateTiming.CHANNEL));
 +        fixture.mobEffect(fixture.local.runtimeId(), 101);
-+        fixture.channels.removeChannels(List.of(PlayerAttributeTiming.CHANNEL));
 +        assertFalse(fixture.updateAttributes(fixture.local.runtimeId(), 101).isCancelled());
 +        assertTrue(fixture.sent.isEmpty());
 +    }
@@ -13200,7 +13305,7 @@ index 0000000000000000000000000000000000000000..532f5aa8d2808355dab66ebc332f3c4b
 +                        }
 +                        default -> throw new UnsupportedOperationException(method.getName());
 +                    });
-+            this.channels.addChannels(List.of(PlayerAttributeTiming.CHANNEL));
++            this.channels.addChannels(List.of(PlayerUpdateTiming.CHANNEL));
 +            this.storage.put(ChannelStorage.class, this.channels);
 +            final var predictions = new PlayerPredictionStorage();
 +            predictions.remember(100, prediction(20));
@@ -13215,6 +13320,22 @@ index 0000000000000000000000000000000000000000..532f5aa8d2808355dab66ebc332f3c4b
 +            joined.set(tracker, true);
 +            this.local = tracker.addEntity(new ClientPlayerEntity(this.user, 100, UUID.randomUUID(),
 +                    new PlayerAbilities(10, (byte) 0, (byte) 0)), false);
++        }
++
++        private void assertTimingPlacedBeforeFrame(final long frame) {
++            final var payload = Unpooled.wrappedBuffer(this.sent.getFirst());
++            try {
++                assertEquals(ClientboundPackets26_3.CUSTOM_PAYLOAD.getId(), Types.VAR_INT.readPrimitive(payload));
++                assertEquals(PlayerUpdateTiming.CHANNEL, Types.STRING.read(payload));
++                final var timing = PlayerUpdateTiming.TYPE.read(payload);
++                assertEquals(this.local.javaId(), timing.entityId());
++                assertEquals(this.local.javaUuid(), timing.uuid());
++                assertEquals(this.local.nativeActorSnapshot().lifetime(), timing.lifetime());
++                // Input 102 was simulated in frame 22, so replay applies the update before that frame.
++                assertEquals(new MovementCorrectionTiming.Placement(frame, true, false), timing.timing().locate(20, 22));
++            } finally {
++                payload.release();
++            }
 +        }
 +
 +        private PacketWrapper updateAttributes(final long runtimeId, final long tick) throws Exception {
