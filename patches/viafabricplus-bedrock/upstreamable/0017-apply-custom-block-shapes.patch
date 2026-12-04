@@ -261,6 +261,20 @@ It asks whether any custom block extends once per frame and resolves each
 state's custom collision once per frame, so a particle sweep no longer
 resolves the Via connection for each block it reads.
 
+Performance: Java particles that move read block collisions for their
+swept box. BlockCollisions reads every cell one block past that box and
+asks each one for its large-collision flag, which these hooks resolve
+through the session, but it keeps an outer cell only for a large state
+or a moving piston. During a particle tick, the walk visits the same
+cells in the same order and returns the same shapes, but reads an outer
+cell only where a bit set marks such a state. A section whose palette
+may hold one is scanned into that set and keeps it until one of its
+blocks changes, it reads chunk data, or the custom block snapshot
+changes. Scanning flagged sections again on every tick cost more than
+it saved in Lifeboat's fenced lobby. On a mini PC (Ryzen 7 5825U),
+Lifeboat campfire smoke fell from 23-24% to 15-16% of render-thread
+samples, and idle FPS rose from 51 to 54-56 with more players in view.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 006994c70081c24e9f91bd0f93fad2cc024ba5dc..18dc048e996d27ffa52db0662822090ec3c30834 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -686,10 +700,10 @@ index 0000000000000000000000000000000000000000..2909f2da23c5cdb1186b2394f0679bba
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..05860fb93dc0724025de64a1448df1b90d83e6fe
+index 0000000000000000000000000000000000000000..ef5e830dad2ba7e746f03b75ae7251de3419fbfa
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,179 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -756,6 +770,14 @@ index 0000000000000000000000000000000000000000..05860fb93dc0724025de64a1448df1b9
 +    public static boolean hasExtendedCollision() {
 +        final Snapshot current = currentSnapshot();
 +        return current != null && current.extendedCollision();
++    }
++
++    private static final Object NO_SESSION = new Object();
++
++    /** An object that changes whenever the custom block definitions do. */
++    static Object generation() {
++        final Snapshot current = currentSnapshot();
++        return current != null ? current : NO_SESSION;
 +    }
 +
 +    private static @Nullable Snapshot currentSnapshot() {
@@ -1059,6 +1081,171 @@ index 0000000000000000000000000000000000000000..bef891650b57a1771579b9588eeec58e
 +
 +    }
 +
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..66c0fe1da00b348337a5514fe78284b36d294743
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisions.java
+@@ -0,0 +1,159 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.block;
++
++import it.unimi.dsi.fastutil.objects.Reference2ByteOpenHashMap;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.SectionPos;
++import net.minecraft.util.Mth;
++import net.minecraft.world.level.BlockGetter;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.ChunkAccess;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.shapes.BooleanOp;
++import net.minecraft.world.phys.shapes.CollisionContext;
++import net.minecraft.world.phys.shapes.Shapes;
++import net.minecraft.world.phys.shapes.VoxelShape;
++import org.jetbrains.annotations.Nullable;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Block collisions for Java particle movement during one particle tick. BlockCollisions walks one block past the swept
++ * box on every side and reads every cell of that layer, but it keeps a face cell only for a state with
++ * hasLargeCollisionShape, an edge cell only for a moving piston, and no corner cell. The custom block hooks also
++ * resolve the session for each of those states. This walks the same cells in the same order and returns the same
++ * shapes, but it reads an outer cell only where that cell holds such a state. A section whose palette may hold one is
++ * scanned into a bit set, which the section keeps until one of its blocks changes, it reads chunk data, or the custom
++ * block snapshot that decides the custom flags changes. Other sections need no scan.
++ */
++public final class ParticleBlockCollisions {
++    private static final byte LARGE = 1, PISTON = 2;
++    /** A section without large states. */
++    private static final long[] NONE = new long[0];
++    private static @Nullable ParticleBlockCollisions current;
++
++    private final Level level;
++    // Custom blocks that extend their collision also join edge and corner cells through MixinCustomBlockCollisions.
++    private final boolean extendedCollision = BedrockCustomBlocks.hasExtendedCollision();
++    private final BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
++    private final Object generation = BedrockCustomBlocks.generation();
++    private final Reference2ByteOpenHashMap<BlockState> flags = new Reference2ByteOpenHashMap<>();
++    private @Nullable BlockGetter chunk;
++    private long chunkKey = Long.MIN_VALUE;
++
++    private ParticleBlockCollisions(final Level level) {
++        this.level = level;
++        this.flags.defaultReturnValue((byte) -1);
++    }
++
++    /** Opens the scope for one particle tick on the render thread. */
++    public static void begin(final @Nullable Level level) {
++        current = level == null ? null : new ParticleBlockCollisions(level);
++    }
++
++    public static void end() {
++        current = null;
++    }
++
++    /** The block collisions of {@code box}, or null when BlockCollisions has to walk it. */
++    public static @Nullable List<VoxelShape> collect(final Level level, final CollisionContext context, final AABB box) {
++        final ParticleBlockCollisions scope = current;
++        return scope != null && scope.level == level && !scope.extendedCollision ? scope.walk(context, box) : null;
++    }
++
++    private @Nullable List<VoxelShape> walk(final CollisionContext context, final AABB box) {
++        final int x0 = Mth.floor(box.minX - 1.0E-7) - 1, x1 = Mth.floor(box.maxX + 1.0E-7) + 1;
++        final int y0 = Mth.floor(box.minY - 1.0E-7) - 1, y1 = Mth.floor(box.maxY + 1.0E-7) + 1;
++        final int z0 = Mth.floor(box.minZ - 1.0E-7) - 1, z1 = Mth.floor(box.maxZ + 1.0E-7) + 1;
++        List<VoxelShape> shapes = List.of();
++        VoxelShape swept = null;
++        // Cursor3D order: x changes fastest, then y, then z.
++        for (int z = z0; z <= z1; z++) for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
++            final int type = (x == x0 || x == x1 ? 1 : 0) + (y == y0 || y == y1 ? 1 : 0) + (z == z0 || z == z1 ? 1 : 0);
++            if (type == 3) continue;
++            final BlockGetter chunk = this.chunk(x >> 4, z >> 4);
++            if (chunk == null) continue;
++            if (type != 0) {
++                final long[] large = this.section(chunk, y);
++                if (large == null) return null;
++                final int index = (y & 15) << 8 | (z & 15) << 4 | (x & 15);
++                if (large == NONE || (large[index >> 6] & 1L << index) == 0) continue;
++            }
++            final BlockState state = chunk.getBlockState(this.pos.set(x, y, z));
++            if (type == 1 && (this.flags(state) & LARGE) == 0 || type == 2 && (this.flags(state) & PISTON) == 0) continue;
++            final VoxelShape shape = context.getCollisionShape(state, this.level, this.pos);
++            final VoxelShape moved;
++            if (shape == Shapes.block()) {
++                if (!box.intersects(x, y, z, x + 1D, y + 1D, z + 1D)) continue;
++                moved = shape.move(this.pos);
++            } else {
++                moved = shape.move(this.pos);
++                if (moved.isEmpty()) continue;
++                if (swept == null) swept = Shapes.create(box);
++                if (!Shapes.joinIsNotEmpty(moved, swept, BooleanOp.AND)) continue;
++            }
++            if (shapes.isEmpty()) shapes = new ArrayList<>(2);
++            shapes.add(moved);
++        }
++        return shapes;
++    }
++
++    /** The positions in a section whose state has a large shape or is a moving piston, or null for an unknown chunk. */
++    private long @Nullable [] section(final BlockGetter getter, final int y) {
++        // Unknown chunk types take the full walk.
++        if (!(getter instanceof ChunkAccess chunk)) return null;
++        final int index = chunk.getSectionIndexFromSectionY(y >> 4);
++        if (index < 0 || index >= chunk.getSectionsCount()) return NONE;
++        final LevelChunkSection section = chunk.getSection(index);
++        if (!(section instanceof Cache cache)) return this.scan(section);
++        final Cached cached = cache.viaFabricPlusBedrock$largeCollisions();
++        if (cached != null && cached.generation() == this.generation) return cached.positions();
++        final long[] positions = this.scan(section);
++        cache.viaFabricPlusBedrock$largeCollisions(new Cached(this.generation, positions));
++        return positions;
++    }
++
++    private long[] scan(final LevelChunkSection section) {
++        // The palette can still list states that are gone, which only costs a scan.
++        if (section.hasOnlyAir() || !section.maybeHas(state -> this.flags(state) != 0)) return NONE;
++        final long[] positions = new long[64];
++        for (int i = 0; i < 4096; i++)
++            if (this.flags(section.getBlockState(i & 15, i >> 8, i >> 4 & 15)) != 0) positions[i >> 6] |= 1L << i;
++        return positions;
++    }
++
++    /** Large-collision positions that a section keeps, implemented on LevelChunkSection. */
++    public interface Cache {
++        @Nullable Cached viaFabricPlusBedrock$largeCollisions();
++
++        void viaFabricPlusBedrock$largeCollisions(@Nullable Cached cached);
++    }
++
++    public record Cached(Object generation, long[] positions) {}
++
++    private byte flags(final BlockState state) {
++        byte flags = this.flags.getByte(state);
++        if (flags < 0) {
++            flags = (byte) ((state.hasLargeCollisionShape() ? LARGE : 0) | (state.is(Blocks.MOVING_PISTON) ? PISTON : 0));
++            this.flags.put(state, flags);
++        }
++        return flags;
++    }
++
++    private @Nullable BlockGetter chunk(final int chunkX, final int chunkZ) {
++        final long key = (long) chunkX << 32 | chunkZ & 0xFFFFFFFFL;
++        if (key != this.chunkKey) {
++            this.chunk = this.level.getChunkForCollisions(chunkX, chunkZ);
++            this.chunkKey = key;
++        }
++        return this.chunk;
++    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumBlockLighting.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumBlockLighting.java
 new file mode 100644
@@ -1915,6 +2102,127 @@ index 0000000000000000000000000000000000000000..20c691c5ca75a7967b70bc406d5e4547
 +        return original;
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinLevelChunkSectionCollisions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinLevelChunkSectionCollisions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa9b22cd764ad5cc0108717498306bd5149a7a09
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinLevelChunkSectionCollisions.java
+@@ -0,0 +1,46 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.block;
++
++import com.viaversion.viafabricplus.bedrock.block.ParticleBlockCollisions;
++import net.minecraft.network.FriendlyByteBuf;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Unique;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.ModifyVariable;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++/** Keeps a section's large-collision positions for particle collisions until its blocks change. */
++@Mixin(LevelChunkSection.class)
++public abstract class MixinLevelChunkSectionCollisions implements ParticleBlockCollisions.Cache {
++    @Unique private ParticleBlockCollisions.Cached viaFabricPlusBedrock$largeCollisions;
++
++    @Override
++    public ParticleBlockCollisions.Cached viaFabricPlusBedrock$largeCollisions() {
++        return this.viaFabricPlusBedrock$largeCollisions;
++    }
++
++    @Override
++    public void viaFabricPlusBedrock$largeCollisions(final ParticleBlockCollisions.Cached cached) {
++        this.viaFabricPlusBedrock$largeCollisions = cached;
++    }
++
++    // World generation sets blocks through here, so this avoids allocating a callback for each one.
++    @ModifyVariable(method = "setBlockState(IIILnet/minecraft/world/level/block/state/BlockState;Z)Lnet/minecraft/world/level/block/state/BlockState;",
++        at = @At("HEAD"), argsOnly = true)
++    private BlockState forgetLargeCollisions(final BlockState state) {
++        this.viaFabricPlusBedrock$largeCollisions = null;
++        return state;
++    }
++
++    @Inject(method = "read", at = @At("HEAD"))
++    private void forgetLargeCollisionsOnRead(final FriendlyByteBuf buffer, final CallbackInfo ci) {
++        this.viaFabricPlusBedrock$largeCollisions = null;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinParticleBlockCollisions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinParticleBlockCollisions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6bb3a3994583e4c16308bdc0aba2b1920967ba36
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinParticleBlockCollisions.java
+@@ -0,0 +1,28 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.block;
++
++import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
++import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
++import com.viaversion.viafabricplus.bedrock.block.ParticleBlockCollisions;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.shapes.CollisionContext;
++import net.minecraft.world.phys.shapes.VoxelShape;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++
++@Mixin(Entity.class)
++public abstract class MixinParticleBlockCollisions {
++    @WrapOperation(method = "collectCollidersIgnoringWorldBorder(Lnet/minecraft/world/phys/shapes/CollisionContext;Lnet/minecraft/world/level/Level;Ljava/util/List;Lnet/minecraft/world/phys/AABB;)Ljava/util/List;",
++        at = @At(value = "INVOKE", target = "Lnet/minecraft/world/level/Level;getBlockCollisionsFromContext(Lnet/minecraft/world/phys/shapes/CollisionContext;Lnet/minecraft/world/phys/AABB;)Ljava/lang/Iterable;"))
++    private static Iterable<VoxelShape> collectParticleBlockCollisions(final Level level, final CollisionContext context, final AABB box,
++                                                                     final Operation<Iterable<VoxelShape>> original) {
++        final var shapes = ParticleBlockCollisions.collect(level, context, box);
++        return shapes != null ? shapes : original.call(level, context, box);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinParticleCollisionScope.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinParticleCollisionScope.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5687229e08d318c61eb8104b47266fa479754cf6
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinParticleCollisionScope.java
+@@ -0,0 +1,29 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.block;
++
++import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
++import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
++import com.viaversion.viafabricplus.bedrock.block.ParticleBlockCollisions;
++import net.minecraft.client.multiplayer.ClientLevel;
++import net.minecraft.client.particle.ParticleEngine;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
++
++@Mixin(ParticleEngine.class)
++public abstract class MixinParticleCollisionScope {
++    @Shadow protected ClientLevel level;
++
++    @WrapMethod(method = "tick")
++    private void shareBlockCollisionsDuringTick(final Operation<Void> original) {
++        ParticleBlockCollisions.begin(this.level);
++        try {
++            original.call();
++        } finally {
++            ParticleBlockCollisions.end();
++        }
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinRedstoneWireBlock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinRedstoneWireBlock.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..c05289da082318f27c4bcd40b01862e8e1125b67
@@ -2005,7 +2313,7 @@ index e9a2b713c3246e52b036e87c7ea51e1660f7691e..eda7303c07e9e7dac5bcf3300d5dc76c
        "com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock"
      ]
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index d724c259b9a2137a55cccb229ba5f669da35e787..23b109f34ebd167c5f34f969996aae98ec5b809a 100644
+index d724c259b9a2137a55cccb229ba5f669da35e787..028078942472b746fd03304354dfa1b23b36cc7d 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
 @@ -35,6 +35,10 @@
@@ -2019,7 +2327,7 @@ index d724c259b9a2137a55cccb229ba5f669da35e787..23b109f34ebd167c5f34f969996aae98
      "jjwt.MixinClasses",
      "jjwt.MixinDefaultJwtParserBuilder",
      "core.access.MixinConfirmScreen",
-@@ -57,10 +61,22 @@
+@@ -57,10 +61,25 @@
      "features.block.MixinBambooStalkBlock",
      "features.block.MixinBedBlock",
      "features.block.MixinBlockBehaviour_Properties",
@@ -2030,6 +2338,9 @@ index d724c259b9a2137a55cccb229ba5f669da35e787..23b109f34ebd167c5f34f969996aae98
      "features.block.MixinConduitBlock",
 +    "features.block.MixinCustomBlockState",
 +    "features.block.MixinCustomBlockCollisions",
++    "features.block.MixinParticleBlockCollisions",
++    "features.block.MixinParticleCollisionScope",
++    "features.block.MixinLevelChunkSectionCollisions",
 +    "features.block.MixinCustomBlockResources",
 +    "features.block.MixinBlockFace",
 +    "features.block.MixinBlockFaceDeserializer",
@@ -2042,7 +2353,7 @@ index d724c259b9a2137a55cccb229ba5f669da35e787..23b109f34ebd167c5f34f969996aae98
      "features.block.MixinDoorBlock",
      "features.block.MixinDragonEggBlock",
      "features.block.MixinEndPortalFrameBlock",
-@@ -68,6 +84,7 @@
+@@ -68,6 +87,7 @@
      "features.block.MixinLadderBlock",
      "features.block.MixinLanternBlock",
      "features.block.MixinLecternBlock",
@@ -2740,4 +3051,137 @@ index 0000000000000000000000000000000000000000..59ab0cf70c93dd6f99d75c5d00dd80d8
 +
 +    }
 +
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisionsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisionsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..870fdb4d190331c0851268f98f8918e5bdaaf03c
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisionsTest.java
+@@ -0,0 +1,127 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.block;
++
++import net.minecraft.SharedConstants;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.SectionPos;
++import net.minecraft.server.Bootstrap;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.SlabBlock;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.block.state.properties.SlabType;
++import net.minecraft.world.level.chunk.ChunkAccess;
++import net.minecraft.world.level.chunk.LevelChunkSection;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.shapes.CollisionContext;
++import net.minecraft.world.phys.shapes.VoxelShape;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.function.Predicate;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.anyInt;
++import static org.mockito.Mockito.doCallRealMethod;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++final class ParticleBlockCollisionsTest {
++    @BeforeAll
++    static void bootstrap() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++    }
++
++    @AfterEach
++    void closeScope() {
++        ParticleBlockCollisions.end();
++    }
++
++    @Test
++    void particleSweepsMatchJavaBlockCollisions() {
++        final Map<BlockPos, BlockState> blocks = new HashMap<>();
++        // A floor whose sections hold no large shapes, so sweeps read only the cells they cover.
++        for (int x = -3; x <= 3; x++) for (int z = -3; z <= 3; z++) blocks.put(new BlockPos(x, -21, z), Blocks.STONE.defaultBlockState());
++        blocks.put(new BlockPos(0, -20, 0), Blocks.STONE_SLAB.defaultBlockState());
++        blocks.put(new BlockPos(1, -20, 0), Blocks.STONE_SLAB.defaultBlockState().setValue(SlabBlock.TYPE, SlabType.TOP));
++        blocks.put(new BlockPos(-1, -20, 1), Blocks.MOSS_CARPET.defaultBlockState());
++        // Fences and walls reach 1.5 blocks up, so a sweep above one keeps it from the outer layer.
++        for (int x = -3; x <= 3; x++) for (int z = -3; z <= 3; z++) blocks.put(new BlockPos(x, -1, z), Blocks.STONE.defaultBlockState());
++        blocks.put(new BlockPos(0, 0, 0), Blocks.OAK_FENCE.defaultBlockState());
++        blocks.put(new BlockPos(1, 0, 0), Blocks.COBBLESTONE_WALL.defaultBlockState());
++        blocks.put(new BlockPos(-1, 1, -1), Blocks.OAK_FENCE.defaultBlockState());
++        final Level level = level(blocks);
++        ParticleBlockCollisions.begin(level);
++        int hits = 0;
++        for (final double y : new double[] {-20.15, -20.0, -19.55, -19.5, -19.45, -0.4, 0.5, 1.45}) for (double x = -2.1; x <= 2.1; x += 0.35) for (double z = -2.1; z <= 2.1; z += 0.35) {
++            final AABB particle = new AABB(x - 0.1, y, z - 0.1, x + 0.1, y + 0.2, z + 0.1);
++            // A falling, drifting particle and a rising one, the way smoke moves.
++            for (final AABB swept : new AABB[] {particle.expandTowards(0.03, -0.6, -0.02), particle.expandTowards(-0.01, 0.07, 0.04)}) {
++                for (final CollisionContext context : new CollisionContext[] {CollisionContext.empty(), CollisionContext.positionContext(y)}) {
++                    final List<List<AABB>> expected = boxes(level.getBlockCollisionsFromContext(context, swept));
++                    final List<VoxelShape> fast = ParticleBlockCollisions.collect(level, context, swept);
++                    assertNotNull(fast, swept.toString());
++                    assertEquals(expected, boxes(fast), swept + " " + context);
++                    if (!expected.isEmpty()) hits++;
++                }
++            }
++        }
++        // Sweeps reach both floors, the slabs, the carpet, and the fences and wall.
++        assertEquals(3280, hits);
++    }
++
++    @Test
++    void anotherLevelOrNoTickTakesJavaWalk() {
++        final Level level = level(Map.of());
++        final AABB box = new AABB(0, 0, 0, 0.2, 0.2, 0.2);
++        assertNull(ParticleBlockCollisions.collect(level, CollisionContext.empty(), box));
++        ParticleBlockCollisions.begin(level(Map.of()));
++        assertNull(ParticleBlockCollisions.collect(level, CollisionContext.empty(), box));
++    }
++
++    private static List<List<AABB>> boxes(final Iterable<VoxelShape> shapes) {
++        final List<List<AABB>> boxes = new ArrayList<>();
++        for (final VoxelShape shape : shapes) boxes.add(shape.toAabbs());
++        return boxes;
++    }
++
++    private static Level level(final Map<BlockPos, BlockState> blocks) {
++        final Level level = mock(Level.class);
++        when(level.getChunkForCollisions(anyInt(), anyInt())).thenAnswer(call -> chunk(blocks, call.getArgument(0), call.getArgument(1)));
++        when(level.getBlockState(any())).thenAnswer(call -> blocks.getOrDefault(call.getArgument(0), Blocks.AIR.defaultBlockState()));
++        doCallRealMethod().when(level).getBlockCollisionsFromContext(any(), any());
++        return level;
++    }
++
++    private static ChunkAccess chunk(final Map<BlockPos, BlockState> blocks, final int chunkX, final int chunkZ) {
++        final ChunkAccess chunk = mock(ChunkAccess.class);
++        when(chunk.getBlockState(any())).thenAnswer(call -> blocks.getOrDefault(call.getArgument(0), Blocks.AIR.defaultBlockState()));
++        when(chunk.getSectionsCount()).thenReturn(24);
++        when(chunk.getSectionIndexFromSectionY(anyInt())).thenAnswer(call -> (int) call.getArgument(0) + 4);
++        when(chunk.getSection(anyInt())).thenAnswer(call -> {
++            final int sectionY = (int) call.getArgument(0) - 4;
++            final LevelChunkSection section = mock(LevelChunkSection.class);
++            when(section.maybeHas(any())).thenAnswer(test -> blocks.entrySet().stream()
++                    .anyMatch(entry -> SectionPos.of(entry.getKey()).equals(SectionPos.of(chunkX, sectionY, chunkZ))
++                            && test.<Predicate<BlockState>>getArgument(0).test(entry.getValue())));
++            when(section.getBlockState(anyInt(), anyInt(), anyInt())).thenAnswer(read -> blocks.getOrDefault(
++                    new BlockPos(chunkX * 16 + (int) read.getArgument(0), sectionY * 16 + (int) read.getArgument(1), chunkZ * 16 + (int) read.getArgument(2)),
++                    Blocks.AIR.defaultBlockState()));
++            return section;
++        });
++        return chunk;
++    }
 +}
