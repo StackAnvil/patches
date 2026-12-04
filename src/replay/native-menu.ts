@@ -14,6 +14,14 @@ function menuButton(rgb: readonly number[]): boolean {
   return rgb.length === 3 && rgb.every((value) => value >= 190 && value <= 220);
 }
 
+// Some 1.26.60.5 title screens draw Play in green (33 131 6) instead. A dialog's dark backdrop
+// dims it well below these bounds.
+function titlePlayButton(rgb: readonly number[]): boolean {
+  if (menuButton(rgb)) return true;
+  const [red = 0, green = 0, blue = 0] = rgb;
+  return rgb.length === 3 && red >= 20 && red <= 50 && green >= 115 && green <= 150 && blue <= 20;
+}
+
 /**
  * Startup promotions can cover the title screen. Escape closes a dialog, but on a clear title
  * screen it opens the exit prompt, so press it only while the Play button is hidden. A stray exit
@@ -21,7 +29,7 @@ function menuButton(rgb: readonly number[]): boolean {
  */
 export async function revealNativeTitle(pixel: Pixel, escape: Press, wait: Wait): Promise<void> {
   for (let attempt = 0; attempt < 6; attempt++) {
-    if (menuButton(await pixel(0.42, 0.5))) return;
+    if (titlePlayButton(await pixel(0.42, 0.5))) return;
     await escape();
     await wait(2000);
   }

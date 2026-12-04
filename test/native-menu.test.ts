@@ -20,6 +20,23 @@ test("a clear title screen gets no Escape, which would open the exit prompt", as
   expect(escapes).toBe(0);
 });
 
+test("a title screen with the green Play button counts as clear", async () => {
+  let escapes = 0;
+  await revealNativeTitle(
+    async () => [33, 131, 6],
+    async () => void escapes++,
+    noWait,
+  );
+  expect(escapes).toBe(0);
+  await expect(
+    revealNativeTitle(
+      async () => [16, 65, 3],
+      async () => {},
+      noWait,
+    ),
+  ).rejects.toThrow("native-title-blocked.png");
+});
+
 test("startup promotions are closed with Escape until Play shows", async () => {
   const screens = [dialog, dialog, button];
   let escapes = 0;
