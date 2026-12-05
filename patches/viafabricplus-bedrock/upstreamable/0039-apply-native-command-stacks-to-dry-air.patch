@@ -84,8 +84,8 @@ match native at noon and midnight with the modulation, so it stays.
 
 Native brightens the rendered underwater fog color by the light at the
 camera instead (0x14538ffe0, writing the shader color at +0x424 after the
-fog state). Each underwater frame it samples the camera's raw light,
-floors it at 2, scales it by 1 - (darken + 1) / 13 when the sky darkening
+fog state). Each underwater frame it samples the raw sky light of the
+camera block, floors it at 2, scales it by 1 - (darken + 1) / 13 when the sky darkening
 is above 1, and smooths it twice: s = 0.1 light + 0.9 s, then
 v += (s / 15 - v) * 0.167446. The color is multiplied by
 1 + (1 / max(r, g, b, 1/255) - 1) * v * 0.55 and clamped to 0..1. A gdb
@@ -93,7 +93,11 @@ trace of the running client underwater at noon read light 15, sky
 darkening 0, s = 15, v = 1 and the taiga water color #287082 brightened
 to (0.2398, 0.6715, 0.7794); at midnight it read darkening 11 and
 v = 0.0769. A later factor from vtable +0x100 read 1.0 in both scenes and
-is not modeled.
+is not modeled. The sample comes from the brightness pair reader
+0x1432d0fd0 (REA ev_ffb97a28), which returns the sky light in its low
+byte and the block light, raised to a minimum, in its high byte.
+0x14538ffe0 (ev_eea60b7e) keeps only the low byte, so block light at the
+camera does not brighten the fog or the light image.
 
 The fog reader also multiplies the target color by a submerged dim before
 the blend (0x145373c6e, lerping +0x41c and +0x420). The tick updater
@@ -200,10 +204,23 @@ add-on before -> after against native:
   (55, 57, 86)
 - midnight, sealed water: (20, 23, 24) -> (25, 27, 28), native (25, 27, 28)
 Depths 4 and 6 at noon and 2 and 4 at midnight, the dry floors, and a
-dark covered channel also match within 3 levels. A floor lit by an
-underwater glowstone stays warmer than native, (192, 191, 175) at noon
-and (172, 171, 155) at midnight where native draws (193, 199, 198) at
-both, so block light under water remains open.
+dark covered channel also match within 3 levels.
+
+The add-on first sampled Java's raw brightness, the larger of block and
+sky light, so a glowstone near the camera lifted sealed water at noon and
+the night sky darkening removed that lift at midnight. Paired Fancy frames
+in a roofed water box with glowstone on the floor, the camera 6.5 blocks
+away (block light 8, sky light 0), the floor tile at block light 10,
+add-on before -> after against native:
+- noon: (176, 169, 144) -> (152, 145, 121), native (165, 162, 143)
+- midnight: (146, 139, 114) -> (144, 136, 112), native (160, 157, 138)
+- water minus the same tile in a dry box at noon: (+29, +32, +34) ->
+  (+5, +8, +11), native (0, +3, +6)
+A sea lantern gives the same frames as glowstone in both clients. Night
+vision frames do not change between noon and midnight in either client.
+The remaining offset is the same in the dry box, where the add-on draws
+(147, 137, 110) and native (165, 159, 137), so it belongs to terrain
+block-light shading, not to the underwater lift.
 
 Performance: fog keeps its camera biome samples while the camera stays
 in the same block, for up to a second so loaded chunk biomes still
@@ -574,7 +591,7 @@ index 0000000000000000000000000000000000000000..09d62f3ed404ff047bfef746a6e22559
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b7104a3278f32ad718cddd60607b2ac429e1a82f
+index 0000000000000000000000000000000000000000..e7e054b1e2d9564875a7a4a6823e43f7c68b3a88
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/BedrockFog.java
 @@ -0,0 +1,364 @@
@@ -710,7 +727,7 @@ index 0000000000000000000000000000000000000000..b7104a3278f32ad718cddd60607b2ac4
 +        frameWater = water;
 +        final var color = new Vector3f(frame.red(), frame.green(), frame.blue());
 +        if (water) {
-+            UNDERWATER.advance(level.getRawBrightness(camera.blockPosition(), 0), level.getSkyDarken());
++            UNDERWATER.advance(level, camera.blockPosition(), level.getSkyDarken());
 +            UNDERWATER.brighten(color);
 +        }
 +        if (dimension == Dimension.OVERWORLD && fluid == FogType.NONE) {
@@ -1384,10 +1401,10 @@ index 0000000000000000000000000000000000000000..72f28c3365615081bfdcac81886d4003
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/UnderwaterLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/UnderwaterLight.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e3d6a1662ab4c75e46efbb8405bffca2b0747a88
+index 0000000000000000000000000000000000000000..dbf3c51cd894ab88e9866ec79494d3cc42ecbb9a
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/fog/UnderwaterLight.java
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,61 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1395,7 +1412,10 @@ index 0000000000000000000000000000000000000000..e3d6a1662ab4c75e46efbb8405bffca2
 + */
 +package com.viaversion.viafabricplus.bedrock.render.fog;
 +
++import net.minecraft.core.BlockPos;
 +import net.minecraft.util.Mth;
++import net.minecraft.world.level.BlockAndLightGetter;
++import net.minecraft.world.level.LightLayer;
 +import org.joml.Vector3f;
 +
 +/**
@@ -1413,13 +1433,21 @@ index 0000000000000000000000000000000000000000..e3d6a1662ab4c75e46efbb8405bffca2
 +    }
 +
 +    /**
++     * Advances one frame from the light at the camera block. Native reads the brightness pair there (0x1432d0fd0)
++     * and keeps only its sky byte, so block light near the camera does not raise the visibility.
++     */
++    void advance(final BlockAndLightGetter level, final BlockPos camera, final int skyDarken) {
++        this.advance(level.getBrightness(LightLayer.SKY, camera), skyDarken);
++    }
++
++    /**
 +     * Advances one frame.
 +     *
-+     * @param light the camera's raw light level, 0 to 15
++     * @param skyLight the camera's raw sky light level, 0 to 15
 +     * @param skyDarken the level's sky darkening, 0 at noon and 11 at night
 +     */
-+    void advance(final int light, final int skyDarken) {
-+        float sample = Math.max(light, 2F);
++    void advance(final int skyLight, final int skyDarken) {
++        float sample = Math.max(skyLight, 2F);
 +        if (skyDarken > 1) sample *= (skyDarken + 1F) / -13F + 1F;
 +        this.smoothed = sample * 0.1F + this.smoothed * 0.9F;
 +        this.vision += (this.smoothed / 15F - this.vision) * 0.167446F;
@@ -2121,10 +2149,10 @@ index 0000000000000000000000000000000000000000..ec0d93f43d95cead0799921527747ec5
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/UnderwaterLightTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/UnderwaterLightTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..26bb71abcbf41dbb750fe998d6e5d101f8570886
+index 0000000000000000000000000000000000000000..373f27ce3c4e59136de426c76434c8ef59cd37ad
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/fog/UnderwaterLightTest.java
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,75 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2132,6 +2160,10 @@ index 0000000000000000000000000000000000000000..26bb71abcbf41dbb750fe998d6e5d101
 + */
 +package com.viaversion.viafabricplus.bedrock.render.fog;
 +
++import java.lang.reflect.Proxy;
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.level.BlockAndLightGetter;
++import net.minecraft.world.level.LightLayer;
 +import org.joml.Vector3f;
 +import org.junit.jupiter.api.Test;
 +
@@ -2172,6 +2204,22 @@ index 0000000000000000000000000000000000000000..26bb71abcbf41dbb750fe998d6e5d101
 +        final var light = new UnderwaterLight();
 +        light.advance(15, 0);
 +        assertEquals(TAIGA_WATER.x * 1.00888F, light.brighten(new Vector3f(TAIGA_WATER)).x, 0.0002F);
++    }
++
++    @Test
++    void blockLightAtTheCameraDoesNotBrightenSealedWater() {
++        // Paired 1.26.60.5 Fancy frames in a roofed water box lit by glowstone stay nearly unchanged from noon to
++        // midnight, as with the minimum sample of 2. The sky byte is 0 there while block light reaches 8.
++        final BlockAndLightGetter level = (BlockAndLightGetter) Proxy.newProxyInstance(
++            BlockAndLightGetter.class.getClassLoader(), new Class<?>[]{BlockAndLightGetter.class},
++            (_, method, arguments) -> switch (method.getName()) {
++                case "getBrightness" -> arguments[0] == LightLayer.SKY ? 0 : 8;
++                case "getRawBrightness" -> 8;
++                default -> throw new UnsupportedOperationException(method.getName());
++            });
++        final var light = new UnderwaterLight();
++        for (int frame = 0; frame < 400; frame++) light.advance(level, BlockPos.ZERO, 0);
++        assertEquals(2F / 15F, light.vision(), 0.0001F);
 +    }
 +
 +    private static UnderwaterLight settle(final int light, final int skyDarken) {
