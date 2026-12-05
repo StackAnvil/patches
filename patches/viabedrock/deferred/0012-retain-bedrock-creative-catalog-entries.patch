@@ -618,8 +618,30 @@ inventory tick. No intermediate state was ever visible, since publication
 waits for the settled collections. In 60 fps lab recordings on 1.26.60.5,
 the native crafting table appeared 250 to 317 ms (15 to 19 frames) after
 the click with spread budgets, and 133 to 283 ms (8 to 17 frames) after
-this change, once the client had warmed up. One settle costs about 70 ms
-on the Netty thread with the full creative catalog.
+this change, once the client had warmed up.
+
+Recipe preparation counts the inventory once per state tick. A
+preparation wraps each tick and caches the player sources, the output
+candidates and one NativeRecipeCounter.Inventory per cursor and order
+variant. The inventory groups stacks by descriptor hash and memoizes each
+recipe's count and each ingredient match, keyed by the resolved
+ingredient descriptor, so tags, aux values and legacy name:aux
+ingredients are matched once per stack. The tracker keeps those
+inventories across openings while the sources, the catalog revision and
+the registries stay the same, and the creative catalog caches its first
+identity match per entry, so a second opening rebuilds neither the
+catalog nor the counts. Grouping keeps the first-seen hash order and the
+same NativeSort input, so rows and availability stay identical to the
+reference counter. Before this, every candidate copied the sources and
+matched every ingredient again: one settle took about 70 ms, and JFR
+sampled 150 to 190 ms of Netty work per warm opening and about 520 ms
+on the first. With a full survival inventory and every recipe unlocked
+on 1.26.60.5, the whole state tick now takes 16 to 29 ms warm (settle 4
+to 6 ms, snapshot 6 to 13 ms, the rest is message encoding), with no
+recount on a repeated opening. The native crafting table appears 167 to
+183 ms (10 to 11 frames) after the click, the first opening included,
+against 367 to 467 ms warm and about 1100 ms first before. The client
+scene resolve, about 130 ms on the render thread, now dominates.
 
 A deferred player screen therefore becomes ready only after the first publication for its opening, or once publication is unavailable. The client keeps the world visible until the native screen can present, as native does, instead of showing the Java inventory first.
 
@@ -2111,10 +2133,97 @@ index 0000000000000000000000000000000000000000..2c54f3b3510c09883e65152a4e6debe7
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeCounter.java b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeCounter.java
-index 06746721445a710012f3c349843941208932f890..63c3102cbea33b988d0ac55a48bd39e33052e117 100644
+index 06746721445a710012f3c349843941208932f890..9be04f69590e4705bbb154ae9c84b3785cc5ecc4 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeCounter.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeCounter.java
-@@ -158,6 +158,45 @@ public final class NativeRecipeCounter {
+@@ -35,32 +35,38 @@ public final class NativeRecipeCounter {
+ 
+     private static Result count(final Recipe recipe, final int ingredientCount, final List<Source> sources,
+                                 final ToIntFunction<BedrockItem> descriptorHash) {
+-        final Map<Integer, Group> byHash = new HashMap<>();
+-        final List<Group> groups = new ArrayList<>();
+-        for (final Source source : sources) {
+-            for (int slot = 0; slot < source.items.size(); slot++) {
+-                final BedrockItem item = source.items.get(slot);
+-                if (item.amount() == 0) {
+-                    continue;
+-                }
+-                final int hash = descriptorHash.applyAsInt(item);
+-                Group group = byHash.get(hash);
+-                if (group == null) {
+-                    group = new Group();
+-                    for (int index = 0; index < ingredientCount; index++) {
+-                        if (recipe.matchesIngredient(index, item)) {
+-                            group.ingredients.add(index);
+-                        }
+-                    }
+-                    byHash.put(hash, group);
+-                    groups.add(group);
+-                }
+-                // Even an empty match set is cached for all later stacks with this hash.
+-                if (!group.ingredients.isEmpty()) {
+-                    group.amount += item.amount();
+-                    group.sources.add(new Location(source.collection, slot));
++        return count(recipe, ingredientCount, Inventory.of(sources, descriptorHash));
++    }
++
++    private static Result count(final Recipe recipe, final int ingredientCount, final Inventory inventory) {
++        final Object identity = recipe.identity();
++        if (identity == null) {
++            return countUncached(recipe, ingredientCount, inventory);
++        }
++        Result result = inventory.results.get(identity);
++        if (result == null) {
++            result = countUncached(recipe, ingredientCount, inventory);
++            inventory.results.put(identity, result);
++        }
++        return result;
++    }
++
++    private static Result countUncached(final Recipe recipe, final int ingredientCount, final Inventory inventory) {
++        final List<Group> groups = new ArrayList<>(inventory.stacks.size());
++        for (int stack = 0; stack < inventory.stacks.size(); stack++) {
++            final Stack source = inventory.stacks.get(stack);
++            final Group group = new Group();
++            for (int index = 0; index < ingredientCount; index++) {
++                if (inventory.matches(recipe, index, stack)) {
++                    group.ingredients.add(index);
+                 }
+             }
++            // Even an empty match set is retained for every stack with this hash.
++            if (!group.ingredients.isEmpty()) {
++                group.amount = source.amount;
++                group.sources.addAll(source.locations);
++            }
++            groups.add(group);
+         }
+         final List<Group> ordered = NativeSort.sorted(groups, Comparator
+                 .comparingInt((Group group) -> group.ingredients.size())
+@@ -131,6 +137,14 @@ public final class NativeRecipeCounter {
+     public static int availability(final boolean validOutput, final boolean workbench, final boolean filtering,
+                                    final List<Candidate> candidates, final Supplier<List<Source>> sources,
+                                    final ToIntFunction<BedrockItem> descriptorHash, final BooleanSupplier selectedOutput) {
++        return availability(validOutput, workbench, filtering, candidates,
++                () -> Inventory.of(sources.get(), descriptorHash), selectedOutput);
++    }
++
++    /** Counts each candidate against one prepared source capture, which may already hold its count. */
++    public static int availability(final boolean validOutput, final boolean workbench, final boolean filtering,
++                                   final List<Candidate> candidates, final Supplier<Inventory> sources,
++                                   final BooleanSupplier selectedOutput) {
+         if (!validOutput) {
+             return 3;
+         }
+@@ -143,7 +157,7 @@ public final class NativeRecipeCounter {
+             if (!hasIngredient(candidate.recipe, ingredientCount)) {
+                 continue;
+             }
+-            final Result result = count(candidate.recipe, ingredientCount, sources.get(), descriptorHash);
++            final Result result = count(candidate.recipe, ingredientCount, sources.get());
+             if (result.count > 0) {
+                 return filtering ? 0 : 1;
+             }
+@@ -158,6 +172,45 @@ public final class NativeRecipeCounter {
          return partial || selectedOutput.getAsBoolean() ? 2 : 3;
      }
  
@@ -2160,24 +2269,18 @@ index 06746721445a710012f3c349843941208932f890..63c3102cbea33b988d0ac55a48bd39e3
      private static boolean hasIngredient(final Recipe recipe, final int ingredientCount) {
          for (int position = 0; position < ingredientCount; position++) {
              if (!recipe.emptyIngredient(position)) {
-@@ -167,6 +206,80 @@ public final class NativeRecipeCounter {
+@@ -167,6 +220,73 @@ public final class NativeRecipeCounter {
          return false;
      }
  
 +    /** Count outputs across candidates without spending the same source descriptor twice. */
 +    public static Quantity quantity(final List<Production> candidates,
 +                                    final List<Source> sources, final ToIntFunction<BedrockItem> descriptorHash) {
-+        final Map<Location, BedrockItem> stacks = new HashMap<>();
-+        final Map<Integer, Integer> available = new HashMap<>();
-+        for (final Source source : sources) {
-+            for (int slot = 0; slot < source.items.size(); slot++) {
-+                final BedrockItem item = source.items.get(slot);
-+                stacks.put(new Location(source.collection, slot), item);
-+                if (item.amount() != 0 && RecipeIngredientMatcher.eligible(item)) {
-+                    available.merge(descriptorHash.applyAsInt(item), item.amount(), Integer::sum);
-+                }
-+            }
-+        }
++        return quantity(candidates, Inventory.of(sources, descriptorHash));
++    }
++
++    public static Quantity quantity(final List<Production> candidates, final Inventory inventory) {
++        final Map<Integer, Integer> available = inventory.available();
 +        final Map<Integer, Integer> spent = new HashMap<>();
 +        int outputCount = 0;
 +        int craftCount = 0;
@@ -2188,7 +2291,7 @@ index 06746721445a710012f3c349843941208932f890..63c3102cbea33b988d0ac55a48bd39e3
 +            if (!hasIngredient(candidate.recipe, ingredientCount)) {
 +                continue;
 +            }
-+            for (final List<IngredientCount> round : count(candidate.recipe, ingredientCount, sources, descriptorHash).rounds) {
++            for (final List<IngredientCount> round : count(candidate.recipe, ingredientCount, inventory).rounds) {
 +                int crafts = Integer.MAX_VALUE;
 +                final Map<Integer, Integer> positions = new HashMap<>();
 +                final Map<Integer, Integer> consumption = new HashMap<>();
@@ -2202,8 +2305,7 @@ index 06746721445a710012f3c349843941208932f890..63c3102cbea33b988d0ac55a48bd39e3
 +                        crafts = 0;
 +                        break;
 +                    }
-+                    final BedrockItem item = Objects.requireNonNull(stacks.get(ingredient.sources.getFirst()));
-+                    final int hash = descriptorHash.applyAsInt(item);
++                    final int hash = Objects.requireNonNull(inventory.hashes().get(ingredient.sources.getFirst()));
 +                    positions.merge(hash, 1, Integer::sum);
 +                    consumption.merge(hash, candidate.recipe.ingredientAmount(index), Integer::sum);
 +                }
@@ -2241,7 +2343,7 @@ index 06746721445a710012f3c349843941208932f890..63c3102cbea33b988d0ac55a48bd39e3
      /** Output lookup owns candidate admission, concrete grid requirements and priority. */
      public record Candidate(int priority, boolean requiresCraftingTable, Recipe recipe) {
          public Candidate {
-@@ -181,6 +294,10 @@ public final class NativeRecipeCounter {
+@@ -181,6 +301,23 @@ public final class NativeRecipeCounter {
          boolean emptyIngredient(int index);
  
          boolean matchesIngredient(int index, BedrockItem item);
@@ -2249,9 +2351,128 @@ index 06746721445a710012f3c349843941208932f890..63c3102cbea33b988d0ac55a48bd39e3
 +        default int ingredientAmount(final int index) {
 +            return 1;
 +        }
++
++        /**
++         * A non-null value identifies this recipe's count within one {@link Inventory}. Equal values must count the
++         * same ingredients the same way.
++         */
++        default Object identity() {
++            return null;
++        }
++
++        /** A non-null value shares one position's match results with every position that has an equal value. */
++        default Object ingredientKey(final int index) {
++            return null;
++        }
      }
  
      /** A captured native collection. Slots in results are relative to this collection. */
+@@ -196,6 +333,105 @@ public final class NativeRecipeCounter {
+         }
+     }
+ 
++    /**
++     * One capture of the source collections, grouped by descriptor hash in first-seen order as {@link #count} reads
++     * them. Matching reads the first stack of each hash, so a group's match against an ingredient position is fixed
++     * for the capture. Recipes and positions that supply keys share those matches and counts.
++     */
++    public static final class Inventory {
++        private final List<Source> sources;
++        private final List<Stack> stacks;
++        private final Map<Location, Integer> hashes;
++        private final Map<Object, boolean[]> matches = new HashMap<>();
++        private final Map<Object, Result> results = new HashMap<>();
++        private Map<Integer, Integer> available;
++
++        private Inventory(final List<Source> sources, final List<Stack> stacks, final Map<Location, Integer> hashes) {
++            this.sources = sources;
++            this.stacks = stacks;
++            this.hashes = hashes;
++        }
++
++        public static Inventory of(final List<Source> sources, final ToIntFunction<BedrockItem> descriptorHash) {
++            final List<Source> captured = List.copyOf(sources);
++            final Map<Integer, Stack> byHash = new HashMap<>();
++            final List<Stack> stacks = new ArrayList<>();
++            final Map<Location, Integer> hashes = new HashMap<>();
++            for (final Source source : captured) {
++                for (int slot = 0; slot < source.items.size(); slot++) {
++                    final BedrockItem item = source.items.get(slot);
++                    final Location location = new Location(source.collection, slot);
++                    if (item.amount() == 0) {
++                        continue;
++                    }
++                    final int hash = descriptorHash.applyAsInt(item);
++                    hashes.put(location, hash);
++                    Stack stack = byHash.get(hash);
++                    if (stack == null) {
++                        stack = new Stack(item);
++                        byHash.put(hash, stack);
++                        stacks.add(stack);
++                    }
++                    stack.amount += item.amount();
++                    stack.locations.add(location);
++                }
++            }
++            return new Inventory(captured, List.copyOf(stacks), hashes);
++        }
++
++        /** The captured collections. Equal captures count the same way. */
++        public List<Source> sources() {
++            return this.sources;
++        }
++
++        private boolean matches(final Recipe recipe, final int index, final int stack) {
++            final Object key = recipe.ingredientKey(index);
++            if (key == null) {
++                return recipe.matchesIngredient(index, this.stacks.get(stack).item);
++            }
++            boolean[] known = this.matches.get(key);
++            if (known == null) {
++                known = new boolean[this.stacks.size() * 2];
++                this.matches.put(key, known);
++            }
++            if (!known[stack * 2]) {
++                known[stack * 2] = true;
++                known[stack * 2 + 1] = recipe.matchesIngredient(index, this.stacks.get(stack).item);
++            }
++            return known[stack * 2 + 1];
++        }
++
++        private Map<Location, Integer> hashes() {
++            return this.hashes;
++        }
++
++        private Map<Integer, Integer> available() {
++            if (this.available == null) {
++                final Map<Integer, Integer> available = new HashMap<>();
++                for (final Source source : this.sources) {
++                    for (int slot = 0; slot < source.items.size(); slot++) {
++                        final BedrockItem item = source.items.get(slot);
++                        if (item.amount() != 0 && RecipeIngredientMatcher.eligible(item)) {
++                            available.merge(this.hashes.get(new Location(source.collection, slot)), item.amount(), Integer::sum);
++                        }
++                    }
++                }
++                this.available = available;
++            }
++            return this.available;
++        }
++    }
++
++    private static final class Stack {
++        private final BedrockItem item;
++        private final List<Location> locations = new ArrayList<>();
++        private int amount;
++
++        private Stack(final BedrockItem item) {
++            this.item = item;
++        }
++    }
++
+     public record Location(ContainerEnumName collection, int slot) { }
+ 
+     public record IngredientCount(int amount, List<Location> sources) {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeCrafting.java b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeCrafting.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..381dcbb2337c9cee9d309722532303701bd6b2eb
@@ -2545,13 +2766,18 @@ index 0000000000000000000000000000000000000000..381dcbb2337c9cee9d30972253230370
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeDescriptor.java b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeDescriptor.java
-index 271d9fadb3a4283340d77ae92a362b931ecd96af..ca2d004b09e5d56177a6ef9957665363bf293bf7 100644
+index 271d9fadb3a4283340d77ae92a362b931ecd96af..870cbd0c54d9f7f5f942f525bc5036cd363ca2ce 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeDescriptor.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeDescriptor.java
-@@ -64,6 +64,48 @@ public sealed interface NativeRecipeDescriptor permits NativeRecipeDescriptor.Em
+@@ -64,6 +64,53 @@ public sealed interface NativeRecipeDescriptor permits NativeRecipeDescriptor.Em
  
      boolean isEmpty(Registry registry);
  
++    /** The value that matches for this position. Equal values match the same sources. */
++    default NativeRecipeDescriptor resolved(final Registry registry) {
++        return this instanceof Deferred deferred ? deferred.value(registry) : this;
++    }
++
 +    /** Preview descriptors never carry a source stack or its network identity. */
 +    default Preview preview(final Registry registry, final String preferred, final int amount) {
 +        return switch (this) {
@@ -2597,7 +2823,7 @@ index 271d9fadb3a4283340d77ae92a362b931ecd96af..ca2d004b09e5d56177a6ef9957665363
      /** Match the default concrete descriptor produced from a source stack after native source guards. */
      default boolean matchesSource(final BedrockItem source, final Registry registry,
                                    final Function<BedrockItem, ItemRecipeDescriptor> descriptor) {
-@@ -105,6 +147,8 @@ public sealed interface NativeRecipeDescriptor permits NativeRecipeDescriptor.Em
+@@ -105,6 +152,8 @@ public sealed interface NativeRecipeDescriptor permits NativeRecipeDescriptor.Em
          };
      }
  
@@ -3152,10 +3378,10 @@ index 2df19c64517383671af9c2f196c8320188b03173..c2661f1cedf30a5c5e727ecbb2c4faea
          user.put(new InventoryTransactionRewriter(user));
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/CreativeCatalog.java b/src/main/java/net/raphimc/viabedrock/protocol/model/CreativeCatalog.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..842f5c70f88314fa10642d3e3b1556aa87aad8d3
+index 0000000000000000000000000000000000000000..a398323d5d68a56f6d7efb57c8962178ae7e34b3
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/CreativeCatalog.java
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,292 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -3190,6 +3416,7 @@ index 0000000000000000000000000000000000000000..842f5c70f88314fa10642d3e3b1556aa
 +import java.util.EnumMap;
 +import java.util.HashMap;
 +import java.util.HashSet;
++import java.util.IdentityHashMap;
 +import java.util.List;
 +import java.util.Map;
 +import java.util.Objects;
@@ -3211,6 +3438,8 @@ index 0000000000000000000000000000000000000000..842f5c70f88314fa10642d3e3b1556aa
 +    private final Map<CreativeItemCategory, List<Entry>> categoryEntries;
 +    private final Int2ObjectMap<Entry> byEntryId = new Int2ObjectOpenHashMap<>();
 +    private final Int2ObjectMap<Entry> byJavaItemId = new Int2ObjectOpenHashMap<>();
++    private final Map<Entry, Entry> firstMatches = new IdentityHashMap<>();
++    private BiPredicate<BedrockItem, BedrockItem> firstMatchIdentity;
 +
 +    public CreativeCatalog(final List<Group> groups, final List<Entry> entries, final ItemRegistry registry) {
 +        this.registry = Objects.requireNonNull(registry);
@@ -3374,12 +3603,35 @@ index 0000000000000000000000000000000000000000..842f5c70f88314fa10642d3e3b1556aa
 +        /** Copy the source stack and retain the first matching catalog entry once, before evaluation. */
 +        public CollectionEntry populate(final BedrockItem item) {
 +            final BedrockItem snapshot = Objects.requireNonNull(item).copy();
++            return new CollectionEntry(snapshot, this.firstMatch(snapshot));
++        }
++
++        /**
++         * {@link #populate(BedrockItem)} for one of this catalog's entries. The catalog keeps each entry's first match
++         * for the identity comparator, so later models reuse it instead of scanning the catalog again.
++         */
++        public CollectionEntry populate(final Entry source) {
++            final BedrockItem snapshot = source.bedrockItem().copy();
++            final CreativeCatalog catalog = CreativeCatalog.this;
++            if (catalog.firstMatchIdentity != this.identity) {
++                catalog.firstMatches.clear();
++                catalog.firstMatchIdentity = this.identity;
++            }
++            if (catalog.firstMatches.containsKey(source)) {
++                return new CollectionEntry(snapshot, catalog.firstMatches.get(source));
++            }
++            final Entry match = this.firstMatch(snapshot);
++            catalog.firstMatches.put(source, match);
++            return new CollectionEntry(snapshot, match);
++        }
++
++        private Entry firstMatch(final BedrockItem snapshot) {
 +            for (final Entry entry : CreativeCatalog.this.entries) {
 +                if (this.identity.test(entry.bedrockItem(), snapshot)) {
-+                    return new CollectionEntry(snapshot, entry);
++                    return entry;
 +                }
 +            }
-+            return new CollectionEntry(snapshot, null);
++            return null;
 +        }
 +
 +        @Override
@@ -3424,7 +3676,7 @@ index 0000000000000000000000000000000000000000..842f5c70f88314fa10642d3e3b1556aa
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/CreativeInventoryModel.java b/src/main/java/net/raphimc/viabedrock/protocol/model/CreativeInventoryModel.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..33cc38fbddc239d8d94ea838287f3e714a463bf1
+index 0000000000000000000000000000000000000000..17dacc58a1bb15ade922b2eab0114cd3a783713d
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/CreativeInventoryModel.java
 @@ -0,0 +1,215 @@
@@ -3528,7 +3780,7 @@ index 0000000000000000000000000000000000000000..33cc38fbddc239d8d94ea838287f3e71
 +                final List<CreativeCatalog.Entry> search = collection.groups.getFirst();
 +                final int count = Math.min(remaining, search.size() - this.rowIndex);
 +                for (int index = 0; index < count; index++) {
-+                    collection.entries.set(this.rowIndex, collection.source.populate(search.get(this.rowIndex).bedrockItem()));
++                    collection.entries.set(this.rowIndex, collection.source.populate(search.get(this.rowIndex)));
 +                    this.rowIndex++;
 +                }
 +                remaining -= count;
@@ -3536,7 +3788,7 @@ index 0000000000000000000000000000000000000000..33cc38fbddc239d8d94ea838287f3e71
 +                while (remaining > 0 && this.groupIndex < collection.groups.size()) {
 +                    final List<CreativeCatalog.Entry> group = collection.groups.get(this.groupIndex);
 +                    while (remaining > 0 && this.memberIndex < group.size()) {
-+                        collection.entries.set(this.rowIndex, collection.source.populate(group.get(this.memberIndex).bedrockItem()));
++                        collection.entries.set(this.rowIndex, collection.source.populate(group.get(this.memberIndex)));
 +                        this.memberIndex++;
 +                        this.rowIndex++;
 +                        remaining--;
@@ -3733,10 +3985,10 @@ index 82ae5edec24c448f32bf8f6c4a676b6c22ac0abb..96a30b6e8ac51f31d19611ef21c490f7
          return definition != null ? definition.receiver().category() : 0;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerRecipeContext.java b/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerRecipeContext.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..98f8cd412be40c779a35056207672377e0f7bfeb
+index 0000000000000000000000000000000000000000..4c2c8fe2adbbd09abea91543aec564f6c2159679
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerRecipeContext.java
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,156 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -3749,11 +4001,14 @@ index 0000000000000000000000000000000000000000..98f8cd412be40c779a35056207672377
 +import net.raphimc.viabedrock.api.model.container.NativeRecipeCounter;
 +import net.raphimc.viabedrock.api.model.container.block.CraftingTableContainer;
 +import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
++import net.raphimc.viabedrock.protocol.storage.CraftingDataStorage;
 +import net.raphimc.viabedrock.protocol.storage.CraftingDataTracker;
 +import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
 +import net.raphimc.viabedrock.protocol.storage.PlayerInventoryScreenTracker;
 +
++import java.util.IdentityHashMap;
 +import java.util.List;
++import java.util.Map;
 +import java.util.Objects;
 +import java.util.function.BooleanSupplier;
 +import java.util.function.Supplier;
@@ -3767,6 +4022,7 @@ index 0000000000000000000000000000000000000000..98f8cd412be40c779a35056207672377
 +    private final BooleanSupplier current;
 +    private final Supplier<Container> anchor;
 +    private final Container acknowledged;
++    private Preparation preparation;
 +
 +    private PlayerRecipeContext(final UserConnection user, final boolean workbench, final BooleanSupplier current,
 +                                final Supplier<Container> anchor, final Container acknowledged) {
@@ -3823,22 +4079,78 @@ index 0000000000000000000000000000000000000000..98f8cd412be40c779a35056207672377
 +        if (this.acknowledged == null) {
 +            this.requireCurrent();
 +        }
++        if (this.preparation != null) {
++            if (this.preparation.tags == null) {
++                this.preparation.tags = recipes.recipeContexts(this.anchor.get());
++            }
++            return this.preparation.tags;
++        }
 +        return recipes.recipeContexts(this.anchor.get());
 +    }
 +
 +    public List<NativeRecipeCounter.Source> sources(final boolean includeCursor) {
 +        this.requireCurrent();
++        if (this.preparation != null) {
++            final int index = includeCursor ? 1 : 0;
++            if (this.preparation.sources[index] == null) {
++                this.preparation.sources[index] = this.captureSources(includeCursor);
++            }
++            return this.preparation.sources[index];
++        }
++        return this.captureSources(includeCursor);
++    }
++
++    private List<NativeRecipeCounter.Source> captureSources(final boolean includeCursor) {
 +        return this.acknowledged != null ? this.inventory.craftingSources(this.acknowledged, includeCursor)
 +                : this.inventory.playerCraftingSources(includeCursor);
++    }
++
++    /**
++     * Reads sources, tags and output candidates once until {@link #release}. The caller holds the preparation only
++     * while nothing can change the inventory, recipes, rules or abilities, such as one inventory tick on the network
++     * thread.
++     */
++    public void prepare() {
++        this.requireCurrent();
++        this.preparation = new Preparation();
++    }
++
++    public void release() {
++        this.preparation = null;
++    }
++
++    /** Null outside {@link #prepare}. */
++    public Preparation preparation() {
++        return this.preparation;
++    }
++
++    public static final class Preparation {
++        @SuppressWarnings("unchecked")
++        private final List<NativeRecipeCounter.Source>[] sources = new List[2];
++        private final Map<BedrockItem, List<CraftingDataStorage>> candidates = new IdentityHashMap<>();
++        private final NativeRecipeCounter.Inventory[] inventories = new NativeRecipeCounter.Inventory[4];
++        private List<String> tags;
++
++        private Preparation() {
++        }
++
++        /** Output lookup is keyed by the queried stack object, which nothing changes during a preparation. */
++        public Map<BedrockItem, List<CraftingDataStorage>> candidates() {
++            return this.candidates;
++        }
++
++        public NativeRecipeCounter.Inventory[] inventories() {
++            return this.inventories;
++        }
 +    }
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerRecipeModel.java b/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerRecipeModel.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..54035ef6d1a1d2279d85d31e990a264a4b2e1f66
+index 0000000000000000000000000000000000000000..ae53a1c29fec8f3b30a19bc5f62dfbfe123f0489
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerRecipeModel.java
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,174 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -3854,6 +4166,8 @@ index 0000000000000000000000000000000000000000..54035ef6d1a1d2279d85d31e990a264a
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
 +
 +import java.util.Arrays;
++import java.util.IdentityHashMap;
++import java.util.Map;
 +import java.util.Objects;
 +
 +/** One backend's recipe query, selected output and collections, independent of screen presentation. */
@@ -3868,6 +4182,8 @@ index 0000000000000000000000000000000000000000..54035ef6d1a1d2279d85d31e990a264a
 +    private boolean filtering;
 +    private byte[] query;
 +    private BedrockItem selectedOutput = BedrockItem.empty();
++    private Map<BedrockItem, Integer> searchStates;
++    private Map<BedrockItem, Integer> categoryStates;
 +
 +    /** Filtering is the effective backend policy; profile preferences belong to the screen controller. */
 +    public PlayerRecipeModel(final ItemRewriter items, final CraftingDataTracker recipes, final Container owner,
@@ -3891,19 +4207,57 @@ index 0000000000000000000000000000000000000000..54035ef6d1a1d2279d85d31e990a264a
 +    /** New catalog sources do not reconstruct the backend or recapture its installed ability policies. */
 +    public void replaceCatalog(final ItemRewriter items) {
 +        this.requireCurrentOwner();
++        this.forgetStates();
 +        this.collections = items.creativeInventoryModel(this::availability);
 +    }
 +
 +    public int availability(final CreativeInventoryModel.View view, final BedrockItem output) {
 +        this.requireCurrentOwner();
-+        return view == CreativeInventoryModel.View.SEARCH
++        final Map<BedrockItem, Integer> states = view == CreativeInventoryModel.View.SEARCH ? this.searchStates : this.categoryStates;
++        if (states != null) {
++            final Integer state = states.get(output);
++            if (state != null) {
++                return state;
++            }
++        }
++        final int state = view == CreativeInventoryModel.View.SEARCH
 +                ? this.search.availability(output, this.selectedOutput, this.owner, this.filtering, this.includeCursor)
 +                : this.recipes.playerRecipeCategoryAvailability(output, this.selectedOutput, this.owner, this.filtering, this.includeCursor);
++        if (states != null) {
++            states.put(output, state);
++        }
++        return state;
++    }
++
++    /**
++     * Reads sources, tags and output candidates once, and keeps each row's state, until {@link #release}. A row
++     * repeats in collection refreshes, tab counts and published cells. The caller holds the preparation only while
++     * no inventory, recipe, rule or ability can change, such as one inventory tick on the network thread.
++     */
++    public void prepare() {
++        this.requireCurrentOwner();
++        this.owner.prepare();
++        this.searchStates = new IdentityHashMap<>();
++        this.categoryStates = new IdentityHashMap<>();
++    }
++
++    public void release() {
++        this.owner.release();
++        this.searchStates = null;
++        this.categoryStates = null;
++    }
++
++    private void forgetStates() {
++        if (this.searchStates != null) {
++            this.searchStates.clear();
++            this.categoryStates.clear();
++        }
 +    }
 +
 +    /** Explicit callback installation captures current search abilities without replacing collection sources or expansion. */
 +    public void reinstallPolicies(final boolean filtering) {
 +        this.requireCurrentOwner();
++        this.forgetStates();
 +        this.filtering = filtering;
 +        this.search = this.recipes.playerRecipeSearch(this.query);
 +    }
@@ -3934,6 +4288,7 @@ index 0000000000000000000000000000000000000000..54035ef6d1a1d2279d85d31e990a264a
 +            return false;
 +        }
 +        this.requireCurrentOwner();
++        this.forgetStates();
 +        this.selectedOutput = BedrockItem.empty();
 +        this.query = query.clone();
 +        this.search.updateQuery(this.query);
@@ -3947,6 +4302,7 @@ index 0000000000000000000000000000000000000000..54035ef6d1a1d2279d85d31e990a264a
 +
 +    public void selectOutput(final BedrockItem output) {
 +        this.requireCurrentOwner();
++        this.forgetStates();
 +        this.selectedOutput = Objects.requireNonNull(output).copy();
 +    }
 +
@@ -4342,7 +4698,7 @@ index 9cc20fd80762f6456fcb04c5cd58c95cdf90ae61..308e547ee389ce0eb4311338296029b5
              if (wrapper.user().getProtocolInfo().getClientState() == State.PLAY
                      && NativeCookingUiState.holdsEnabled(wrapper.user())) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
-index 6e548448e99ba4869c2eb525d635b832f5582b0c..14fa13d836239940fc03190b7b4b20e7756307e8 100644
+index 6e548448e99ba4869c2eb525d635b832f5582b0c..c031ad216707fdd4566d48a91fd0ea9c630af0e2 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
 @@ -56,9 +56,9 @@ import net.raphimc.viabedrock.api.model.NativeContainerMessage;
@@ -4375,28 +4731,30 @@ index 6e548448e99ba4869c2eb525d635b832f5582b0c..14fa13d836239940fc03190b7b4b20e7
  import net.raphimc.viabedrock.protocol.model.ItemStackHeader;
  import net.raphimc.viabedrock.protocol.model.recipe.ItemRecipeKey;
  import net.raphimc.viabedrock.protocol.model.recipe.ItemRecipeDescriptor;
-@@ -112,9 +117,10 @@ import java.util.HashMap;
+@@ -112,9 +117,11 @@ import java.util.HashMap;
  import java.util.List;
  import java.util.HashSet;
  import java.util.Map;
 -import java.util.Objects;
  import java.util.Set;
++import java.util.function.BiPredicate;
  import java.util.function.Supplier;
 +import java.util.function.ToIntFunction;
 +import java.util.function.ToIntBiFunction;
  import java.util.logging.Level;
  
  public class ItemRewriter extends StoredObject implements NetworkItemStackContext {
-@@ -146,7 +152,7 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -146,7 +153,8 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
      private final Type<BedrockItem> optionalNewItemType;
      private final Type<BedrockItem[]> newItemArrayType;
      private final Type<BedrockItem> stackRequestResultType;
 -    private final Int2ObjectMap<BedrockItem> creativeItemStacks = new Int2ObjectOpenHashMap<>();
 +    private volatile CreativeCatalog creativeCatalog = CreativeCatalog.empty();
++    private BiPredicate<BedrockItem, BedrockItem> stackIdentity;
  
      static {
          // TODO: Add missing item nbt rewriters
-@@ -694,29 +700,31 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -694,29 +702,35 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
                  "Translating Java items to Bedrock is not yet supported");
      }
  
@@ -4424,12 +4782,15 @@ index 6e548448e99ba4869c2eb525d635b832f5582b0c..14fa13d836239940fc03190b7b4b20e7
 -        final BedrockItem creativeItem = this.creativeItemStacks.get(item.identifier());
 -        if (creativeItem == null) {
 -            return null;
--        }
++    public CreativeInventoryModel creativeInventoryModel(final ToIntBiFunction<CreativeInventoryModel.View, BedrockItem> evaluation) {
++        // One comparator per connection lets the catalog keep its first matches for every later model.
++        if (this.stackIdentity == null) {
++            this.stackIdentity = this::matchesStackIdentity;
+         }
 -        final BedrockItem result = creativeItem.copy();
 -        result.setAmount(item.amount());
 -        return result;
-+    public CreativeInventoryModel creativeInventoryModel(final ToIntBiFunction<CreativeInventoryModel.View, BedrockItem> evaluation) {
-+        return new CreativeInventoryModel(this.creativeCatalog, evaluation, this::matchesStackIdentity);
++        return new CreativeInventoryModel(this.creativeCatalog, evaluation, this.stackIdentity);
 +    }
 +
 +    public PlayerRecipeModel playerRecipeModel(final Container owner, final boolean filtering, final boolean includeCursor, final byte[] query) {
@@ -4447,7 +4808,7 @@ index 6e548448e99ba4869c2eb525d635b832f5582b0c..14fa13d836239940fc03190b7b4b20e7
      }
  
      public BedrockItem[] bedrockItems(final Item[] javaItems) {
-@@ -767,6 +775,18 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -767,6 +781,18 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
                  (selected, auxiliary) -> this.associatedBlock(blocks, selected, auxiliary));
      }
  
@@ -4466,7 +4827,7 @@ index 6e548448e99ba4869c2eb525d635b832f5582b0c..14fa13d836239940fc03190b7b4b20e7
      public BedrockItem createNamedItem(final String name, final int metadata, final int amount) {
          final var blocks = this.user().get(BlockStateRewriter.class);
          return this.registry.createNamedItem(name, metadata, amount,
-@@ -817,11 +837,18 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -817,11 +843,18 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
      public int playerRecipeAvailability(final Supplier<List<NativeRecipeCounter.Candidate>> candidates,
                                          final BedrockItem output, final BedrockItem selectedOutput,
                                          final Container owner, final boolean filtering, final boolean includeCursor) {
@@ -4487,7 +4848,7 @@ index 6e548448e99ba4869c2eb525d635b832f5582b0c..14fa13d836239940fc03190b7b4b20e7
                  item -> {
                      final ItemRecipeKey key = this.recipeKey(item);
                      return key != null ? key.descriptorHash() : 0;
-@@ -929,6 +956,10 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -929,6 +962,10 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
          return this.registry;
      }
  
@@ -4499,10 +4860,10 @@ index 6e548448e99ba4869c2eb525d635b832f5582b0c..14fa13d836239940fc03190b7b4b20e7
      public boolean matchesStackQuery(final BedrockItem query, final BedrockItem candidate) {
          if (!this.registry.sameItem(query, candidate)) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
-index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b369a743f0 100644
+index eaeace62fa769007138dbfc04879772d6209fbc2..17c065a41b489a19303a521ba868b17e16d32d34 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
-@@ -26,16 +26,19 @@ import net.raphimc.viabedrock.api.model.container.NativeRecipeCounter;
+@@ -26,16 +26,20 @@ import net.raphimc.viabedrock.api.model.container.NativeRecipeCounter;
  import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
  import net.raphimc.viabedrock.api.util.Fnv1;
  import net.raphimc.viabedrock.api.util.NativeStringMap;
@@ -4514,6 +4875,7 @@ index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b3
  import net.raphimc.viabedrock.api.resourcepack.ui.NativeRecipeSearch;
  import net.raphimc.viabedrock.api.io.NbtUtf8;
  import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.ItemRegistry;
 +import net.raphimc.viabedrock.protocol.model.PlayerRecipeContext;
  import net.raphimc.viabedrock.protocol.model.NativeRecipeRegistry;
  import net.raphimc.viabedrock.protocol.model.NativeCraftingContext;
@@ -4523,7 +4885,7 @@ index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b3
  import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
  
  import java.util.ArrayList;
-@@ -50,6 +53,10 @@ import java.util.Set;
+@@ -50,6 +54,10 @@ import java.util.Set;
  import java.util.IdentityHashMap;
  import java.util.Collections;
  import java.util.Collection;
@@ -4534,7 +4896,13 @@ index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b3
  import java.util.function.Predicate;
  import java.util.function.ToIntFunction;
  import java.util.function.Supplier;
-@@ -70,6 +77,10 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -65,11 +73,16 @@ public final class CraftingDataTracker extends StoredObject {
+     private Map<Integer, RecipeDisplay> displayedRecipes = Map.of();
+     private int nextDisplayId;
+     private OutputCatalog outputCatalog;
++    private PlayerSources playerSources;
+ 
+     public CraftingDataTracker(final UserConnection user) {
          super(user);
      }
  
@@ -4545,19 +4913,62 @@ index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b3
      public List<CraftingDataStorage> getCraftingDataList() {
          return this.recipes;
      }
-@@ -146,6 +157,11 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -95,11 +108,34 @@ public final class CraftingDataTracker extends StoredObject {
+     }
+ 
+     private boolean isOutputUnlocked(final BedrockItem query, final Supplier<List<String>> contexts) {
++        return this.outputUnlocked(() -> this.outputCandidates(query, contexts.get()));
++    }
++
++    /** The player model's unlock query, through its prepared output lookup. */
++    public boolean isPlayerOutputUnlocked(final BedrockItem query, final PlayerRecipeContext owner) {
++        return this.outputUnlocked(() -> this.playerOutputCandidates(query, owner));
++    }
++
++    private boolean outputUnlocked(final Supplier<List<CraftingDataStorage>> candidates) {
+         final var rules = this.user().get(GameRulesStorage.class);
+         if (rules == null || !Boolean.TRUE.equals(rules.getGameRule("recipesUnlock"))) {
+             return true;
+         }
+-        return this.outputCandidates(query, contexts.get()).stream().anyMatch(this::isRecipeUnlocked);
++        return candidates.get().stream().anyMatch(this::isRecipeUnlocked);
++    }
++
++    /** {@link #outputCandidates} for the owner's recipe tags, read once per output during a preparation. */
++    public List<CraftingDataStorage> playerOutputCandidates(final BedrockItem query, final PlayerRecipeContext owner) {
++        final var preparation = owner.preparation();
++        if (preparation == null) {
++            return this.outputCandidates(query, owner.recipeTags(this));
++        }
++        List<CraftingDataStorage> candidates = preparation.candidates().get(query);
++        if (candidates == null) {
++            candidates = this.outputCandidates(query, owner.recipeTags(this));
++            preparation.candidates().put(query, candidates);
++        }
++        return candidates;
+     }
+ 
+     /** Retain native output-index order, context order and recipe-ID deduplication before caller filtering. */
+@@ -146,15 +182,30 @@ public final class CraftingDataTracker extends StoredObject {
       */
      public int playerRecipeAvailability(final BedrockItem output, final BedrockItem selectedOutput,
                                          final Container owner, final boolean filtering, final boolean includeCursor) {
+-        return this.user().get(ItemRewriter.class).playerRecipeAvailability(
+-                () -> this.playerRecipeCandidates(output, owner), output, selectedOutput, owner, filtering, includeCursor);
 +        return this.playerRecipeAvailability(output, selectedOutput, PlayerRecipeContext.forContainer(this.user(), owner), filtering, includeCursor);
 +    }
 +
 +    public int playerRecipeAvailability(final BedrockItem output, final BedrockItem selectedOutput,
 +                                        final PlayerRecipeContext owner, final boolean filtering, final boolean includeCursor) {
-         return this.user().get(ItemRewriter.class).playerRecipeAvailability(
-                 () -> this.playerRecipeCandidates(output, owner), output, selectedOutput, owner, filtering, includeCursor);
++        final var items = this.user().get(ItemRewriter.class);
++        if (!items.isValidRecipeOutput(output)) {
++            return 3;
++        }
++        return NativeRecipeCounter.availability(true, owner.workbench(), filtering,
++                this.playerRecipeCandidates(output, owner), () -> this.playerInventory(owner, includeCursor, false),
++                () -> items.matchesStackQuery(selectedOutput, output));
      }
-@@ -153,8 +169,13 @@ public final class CraftingDataTracker extends StoredObject {
+ 
      /** Evaluate a player category using current abilities, unlocks and every output candidate's grid requirement. */
      public int playerRecipeCategoryAvailability(final BedrockItem output, final BedrockItem selectedOutput,
                                                  final Container owner, final boolean filtering, final boolean includeCursor) {
@@ -4568,11 +4979,11 @@ index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b3
 +                                                final PlayerRecipeContext owner, final boolean filtering, final boolean includeCursor) {
          if (!this.isInstabuild()) {
 -            if (!this.isOutputUnlocked(output, () -> this.recipeContexts(owner))) {
-+            if (!this.isOutputUnlocked(output, () -> owner.recipeTags(this))) {
++            if (!this.isPlayerOutputUnlocked(output, owner)) {
                  return 3;
              }
              if (!filtering && !this.playerRecipeCandidatesFit(output, owner)) {
-@@ -178,9 +199,9 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -178,9 +229,9 @@ public final class CraftingDataTracker extends StoredObject {
          return this.user().get(EntityTracker.class).getClientPlayer().abilities().getBooleanValue(AbilitiesIndex.Instabuild);
      }
  
@@ -4580,12 +4991,12 @@ index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b3
 -        final List<CraftingDataStorage> candidates = this.outputCandidates(output, this.recipeContexts(owner));
 -        return !candidates.isEmpty() && (owner instanceof CraftingTableContainer || candidates.stream().noneMatch(this::requiresCraftingTable));
 +    private boolean playerRecipeCandidatesFit(final BedrockItem output, final PlayerRecipeContext owner) {
-+        final List<CraftingDataStorage> candidates = this.outputCandidates(output, owner.recipeTags(this));
++        final List<CraftingDataStorage> candidates = this.playerOutputCandidates(output, owner);
 +        return !candidates.isEmpty() && (owner.workbench() || candidates.stream().noneMatch(this::requiresCraftingTable));
      }
  
      private boolean requiresCraftingTable(final CraftingDataStorage data) {
-@@ -188,28 +209,142 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -188,28 +239,207 @@ public final class CraftingDataTracker extends StoredObject {
                  ? shaped.getWidth() >= 3 || shaped.getHeight() >= 3 : this.recipeIngredients(data).size() >= 5;
      }
  
@@ -4610,24 +5021,13 @@ index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b3
 +            return output.amount();
 +        }
 +        final List<NativeRecipeCounter.Production> candidates = new ArrayList<>();
-+        for (final CraftingDataStorage data : this.outputCandidates(output, owner.recipeTags(this))) {
++        for (final CraftingDataStorage data : this.playerOutputCandidates(output, owner)) {
 +            final BedrockItem result = firstOutput(data.recipe());
 +            if (result != null && result.amount() != 0) {
-+                candidates.add(new NativeRecipeCounter.Production(this.playerRecipeCandidate(data), result.amount()));
++                candidates.add(new NativeRecipeCounter.Production(this.preparedRecipeCandidate(data), result.amount()));
 +            }
 +        }
-+        final List<NativeRecipeCounter.Source> sources = owner.sources(includeCursor).stream()
-+                .sorted(Comparator.comparingInt(source -> switch (source.collection()) {
-+                    case CraftingInputContainer -> 0;
-+                    case CursorContainer -> 1;
-+                    case HotbarContainer -> 2;
-+                    case InventoryContainer -> 3;
-+                    default -> throw new IllegalArgumentException("Unsupported player count source");
-+                })).toList();
-+        return NativeRecipeCounter.quantity(candidates, sources, item -> {
-+            final ItemRecipeKey key = items.recipeKey(item);
-+            return key == null ? 0 : key.descriptorHash();
-+        }).outputCount();
++        return NativeRecipeCounter.quantity(candidates, this.playerInventory(owner, includeCursor, true)).outputCount();
 +    }
  
 -                @Override
@@ -4635,12 +5035,46 @@ index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b3
 -                    return positions.get(index).isEmpty(CraftingDataTracker.this.recipeRegistry());
 -                }
 +    private List<NativeRecipeCounter.Candidate> playerRecipeCandidates(final BedrockItem output, final PlayerRecipeContext owner) {
-+        return this.outputCandidates(output, owner.recipeTags(this)).stream().map(this::playerRecipeCandidate).toList();
++        return this.playerOutputCandidates(output, owner).stream().map(this::preparedRecipeCandidate).toList();
 +    }
  
 -                @Override
 -                public boolean matchesIngredient(final int index, final BedrockItem item) {
 -                    return CraftingDataTracker.this.matchesRetainedIngredient(positions.get(index), item);
++    /**
++     * Retains one source capture per collection order across preparations and openings. An equal capture of the same
++     * recipe revision and registries counts the same way, so its matches and counts carry over until a source,
++     * recipe or registry changes.
++     */
++    private NativeRecipeCounter.Inventory playerInventory(final PlayerRecipeContext owner, final boolean includeCursor,
++                                                          final boolean quantityOrder) {
++        final int slot = (includeCursor ? 1 : 0) | (quantityOrder ? 2 : 0);
++        final var preparation = owner.preparation();
++        if (preparation != null && preparation.inventories()[slot] != null) {
++            return preparation.inventories()[slot];
++        }
++        List<NativeRecipeCounter.Source> sources = owner.sources(includeCursor);
++        if (quantityOrder) {
++            sources = sources.stream().sorted(Comparator.comparingInt(source -> switch (source.collection()) {
++                case CraftingInputContainer -> 0;
++                case CursorContainer -> 1;
++                case HotbarContainer -> 2;
++                case InventoryContainer -> 3;
++                default -> throw new IllegalArgumentException("Unsupported player count source");
++            })).toList();
++        }
++        final var items = this.user().get(ItemRewriter.class);
++        final var blocks = this.user().get(BlockStateRewriter.class);
++        if (this.playerSources == null || !this.playerSources.current(this.catalogRevision, items, blocks)) {
++            this.playerSources = new PlayerSources(this.catalogRevision, items, items.getItemRegistry(), blocks);
++        }
++        final NativeRecipeCounter.Inventory inventory = this.playerSources.inventory(slot, sources);
++        if (preparation != null) {
++            preparation.inventories()[slot] = inventory;
++        }
++        return inventory;
++    }
++
 +    /** Select and snapshot a recipe without moving any source or granting it a request identity. */
 +    public RecipePreview playerRecipePreview(final BedrockItem output, final PlayerRecipeContext owner) {
 +        owner.requireCurrent();
@@ -4740,13 +5174,55 @@ index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b3
 +        });
 +    }
 +
++    /**
++     * {@link #playerRecipeCandidate} for a retained source capture. It shares counts by recipe and matches by resolved
++     * descriptor value, and reads each captured stack's descriptor once.
++     */
++    private NativeRecipeCounter.Candidate preparedRecipeCandidate(final CraftingDataStorage data) {
++        final NativeRecipeCounter.Candidate candidate = this.playerRecipeCandidate(data);
++        final List<NativeRecipeDescriptor> positions = this.recipeIngredients(data);
++        final NativeRecipeCounter.Recipe recipe = candidate.recipe();
++        return new NativeRecipeCounter.Candidate(candidate.priority(), candidate.requiresCraftingTable(), new NativeRecipeCounter.Recipe() {
++            @Override
++            public int ingredientCount() {
++                return recipe.ingredientCount();
++            }
++
++            @Override
++            public boolean emptyIngredient(final int index) {
++                return recipe.emptyIngredient(index);
++            }
++
++            @Override
++            public boolean matchesIngredient(final int index, final BedrockItem item) {
++                final PlayerSources sources = CraftingDataTracker.this.playerSources;
++                return positions.get(index).matchesSource(item, sources.registry, sources::descriptor);
++            }
++
++            @Override
++            public int ingredientAmount(final int index) {
++                return recipe.ingredientAmount(index);
++            }
++
++            @Override
++            public Object identity() {
++                return data;
++            }
++
++            @Override
++            public Object ingredientKey(final int index) {
++                return positions.get(index).resolved(CraftingDataTracker.this.playerSources.registry);
++            }
++        });
++    }
++
 +    public ItemRecipeDescriptor craftDescriptor(final CraftingDataStorage data, final int index,
 +                                                final ItemRecipeDescriptor source) {
 +        return this.recipeIngredients(data).get(index).craftDescriptor(source, this.recipeRegistry());
      }
  
      private static BedrockItem firstOutput(final Recipe recipe) {
-@@ -971,6 +1106,11 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -971,6 +1201,11 @@ public final class CraftingDataTracker extends StoredObject {
          /** Bind both real item producers; the search preserves their native short-circuit order. */
          public int availability(final BedrockItem output, final BedrockItem selectedOutput, final Container owner,
                                  final boolean filtering, final boolean includeCursor) {
@@ -4758,7 +5234,7 @@ index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b3
              return this.availability(output, selectedOutput, owner, filtering, includeCursor,
                      () -> NbtUtf8.encode(CraftingDataTracker.this.user().get(ItemRewriter.class).itemSecondaryDescription(output)));
          }
-@@ -978,6 +1118,11 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -978,6 +1213,11 @@ public final class CraftingDataTracker extends StoredObject {
          /** Bind the connection's selected-definition name while leaving secondary description production lazy. */
          public int availability(final BedrockItem output, final BedrockItem selectedOutput, final Container owner,
                                  final boolean filtering, final boolean includeCursor, final Supplier<byte[]> secondaryDescription) {
@@ -4770,7 +5246,7 @@ index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b3
              return this.availability(output, selectedOutput, owner, filtering, includeCursor,
                      () -> NbtUtf8.encode(CraftingDataTracker.this.user().get(ItemRewriter.class).itemPrimaryName(output)), secondaryDescription);
          }
-@@ -986,6 +1131,12 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -986,6 +1226,12 @@ public final class CraftingDataTracker extends StoredObject {
          public int availability(final BedrockItem output, final BedrockItem selectedOutput, final Container owner,
                                  final boolean filtering, final boolean includeCursor,
                                  final Supplier<byte[]> primaryName, final Supplier<byte[]> secondaryDescription) {
@@ -4783,18 +5259,70 @@ index eaeace62fa769007138dbfc04879772d6209fbc2..8c8e83093c3c33fcf042cef7f60300b3
              if (!this.instabuild && !this.unlocked(output, owner)) {
                  final var rules = CraftingDataTracker.this.user().get(GameRulesStorage.class);
                  if (rules != null && Boolean.TRUE.equals(rules.getGameRule("recipesUnlock"))
-@@ -1013,8 +1164,8 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -1013,8 +1259,60 @@ public final class CraftingDataTracker extends StoredObject {
              return searchState == 0 || countState == 0 ? 0 : 1;
          }
  
 -        private boolean unlocked(final BedrockItem output, final Container owner) {
 -            return CraftingDataTracker.this.isOutputUnlocked(output, () -> CraftingDataTracker.this.recipeContexts(owner));
 +        private boolean unlocked(final BedrockItem output, final PlayerRecipeContext owner) {
-+            return CraftingDataTracker.this.isOutputUnlocked(output, () -> owner.recipeTags(CraftingDataTracker.this));
++            return CraftingDataTracker.this.isPlayerOutputUnlocked(output, owner);
++        }
++    }
++
++    /** Source captures counted against one recipe revision and one pair of item and block registries. */
++    private static final class PlayerSources {
++        private final long revision;
++        private final ItemRewriter items;
++        private final ItemRegistry itemRegistry;
++        private final BlockStateRewriter blocks;
++        private final NativeRecipeRegistry registry;
++        private final NativeRecipeCounter.Inventory[] inventories = new NativeRecipeCounter.Inventory[4];
++        // Keys are the captured copies inside retained inventories, which nothing else can reach or change.
++        private final Map<BedrockItem, ItemRecipeDescriptor> descriptors = new IdentityHashMap<>();
++
++        private PlayerSources(final long revision, final ItemRewriter items, final ItemRegistry itemRegistry,
++                              final BlockStateRewriter blocks) {
++            this.revision = revision;
++            this.items = items;
++            this.itemRegistry = itemRegistry;
++            this.blocks = blocks;
++            this.registry = new NativeRecipeRegistry(itemRegistry, blocks);
++        }
++
++        private boolean current(final long revision, final ItemRewriter items, final BlockStateRewriter blocks) {
++            return this.revision == revision && this.items == items && this.itemRegistry == items.getItemRegistry()
++                    && this.blocks == blocks;
++        }
++
++        private NativeRecipeCounter.Inventory inventory(final int slot, final List<NativeRecipeCounter.Source> sources) {
++            final NativeRecipeCounter.Inventory retained = this.inventories[slot];
++            if (retained != null && retained.sources().equals(sources)) {
++                return retained;
++            }
++            if (retained != null) {
++                // Other captures read their descriptors again on demand.
++                this.descriptors.clear();
++            }
++            final NativeRecipeCounter.Inventory inventory = NativeRecipeCounter.Inventory.of(sources, item -> {
++                final ItemRecipeDescriptor descriptor = this.descriptor(item);
++                return descriptor != null ? descriptor.key().descriptorHash() : 0;
++            });
++            this.inventories[slot] = inventory;
++            return inventory;
++        }
++
++        private ItemRecipeDescriptor descriptor(final BedrockItem item) {
++            if (this.descriptors.containsKey(item)) {
++                return this.descriptors.get(item);
++            }
++            final ItemRecipeDescriptor descriptor = this.items.recipeDescriptor(item);
++            this.descriptors.put(item, descriptor);
++            return descriptor;
          }
      }
  
-@@ -1027,4 +1178,20 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -1027,4 +1325,20 @@ public final class CraftingDataTracker extends StoredObject {
  
      public record RecipeMatch(CraftingDataStorage data, int[] amounts) { }
  
@@ -5030,10 +5558,10 @@ index a0ccfdae879de3516aa7e6f4f5a699e35af81b1f..338dff987742743897050463a77e1392
          this.cursorItems = null;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativePlayerRecipeState.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativePlayerRecipeState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7a8fe6135fcadaabdf47844b97fd9e7a02030cf9
+index 0000000000000000000000000000000000000000..29c27fe488c316da9ff4d543b57e5aaf2748efcb
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativePlayerRecipeState.java
-@@ -0,0 +1,750 @@
+@@ -0,0 +1,760 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -5195,9 +5723,20 @@ index 0000000000000000000000000000000000000000..7a8fe6135fcadaabdf47844b97fd9e7a
 +
 +    public void tick() {
 +        this.refreshCapability();
-+        if (this.model() == null) {
++        final var model = this.model();
++        if (model == null) {
 +            return;
 +        }
++        // Nothing changes the inventory, recipes or rules during one tick, so every row reads one source capture.
++        model.prepare();
++        try {
++            this.prepared();
++        } finally {
++            model.release();
++        }
++    }
++
++    private void prepared() {
 +        final var items = this.user().get(ItemRewriter.class);
 +        final var preferences = this.user().get(InventoryOptionsStorage.class).inventoryOptions();
 +        if (items.creativeCatalog() != this.catalog) {
@@ -5643,7 +6182,6 @@ index 0000000000000000000000000000000000000000..7a8fe6135fcadaabdf47844b97fd9e7a
 +        final var rules = this.user().get(GameRulesStorage.class);
 +        final boolean unlockGated = !creative && rules != null && Boolean.TRUE.equals(rules.getGameRule("recipesUnlock"));
 +        final boolean instabuild = this.user().get(EntityTracker.class).getClientPlayer().abilities().getBooleanValue(AbilitiesIndex.Instabuild);
-+        final List<String> tabContexts = this.context.recipeTags(recipes);
 +        final var counts = new ArrayList<Integer>();
 +        for (final var view : List.of(CreativeInventoryModel.View.CONSTRUCTION, CreativeInventoryModel.View.EQUIPMENT,
 +                CreativeInventoryModel.View.ITEMS, CreativeInventoryModel.View.NATURE)) {
@@ -5654,8 +6192,8 @@ index 0000000000000000000000000000000000000000..7a8fe6135fcadaabdf47844b97fd9e7a
 +                counts.add(Math.toIntExact(this.model.collections().entries(view).stream()
 +                        .map(CreativeCatalog.CollectionEntry::item)
 +                        .filter(output -> !output.isEmpty() && items.getItemRegistry().definition(output) != null)
-+                        .filter(output -> instabuild || !recipes.outputCandidates(output, tabContexts).isEmpty()
-+                                && recipes.isOutputUnlocked(output, tabContexts))
++                        .filter(output -> instabuild || !recipes.playerOutputCandidates(output, this.context).isEmpty()
++                                && recipes.isPlayerOutputUnlocked(output, this.context))
 +                        .count()));
 +            } else {
 +                // An ungated tab is always shown, even when its category is empty.
@@ -5697,7 +6235,7 @@ index 0000000000000000000000000000000000000000..7a8fe6135fcadaabdf47844b97fd9e7a
 +                                && items.matchesStackQuery(representative.item(), header.bedrockIcon());
 +                    }
 +                });
-+                final boolean needsTable = !this.context.workbench() && recipes.outputCandidates(output, this.context.recipeTags(recipes)).stream()
++                final boolean needsTable = !this.context.workbench() && recipes.playerOutputCandidates(output, this.context).stream()
 +                        .anyMatch(data -> data.recipe() instanceof ShapedRecipe shaped
 +                                ? shaped.getWidth() >= 3 || shaped.getHeight() >= 3 : recipes.recipeIngredients(data).size() >= 5);
 +                final var preview = items.javaItem(output.copy());
@@ -8592,6 +9130,292 @@ index 0000000000000000000000000000000000000000..f7030131f98fbcf7dbd7f378a6c17c24
 +
 +    private record Context(PlayerRecipeAvailabilityTest.Context inventory, ItemRewriter items, PlayerAbilities abilities,
 +                           PlayerRecipeModel model, AtomicInteger primary, AtomicInteger secondary) { }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/PreparedPlayerRecipeTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/PreparedPlayerRecipeTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..320facd076ef9bf5d37a91079e18849546942970
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/PreparedPlayerRecipeTest.java
+@@ -0,0 +1,280 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.rewriter;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.ListTag;
++import com.viaversion.nbt.tag.StringTag;
++import com.viaversion.viaversion.api.data.FullMappings;
++import com.viaversion.viaversion.api.minecraft.data.StructuredDataContainer;
++import com.viaversion.viaversion.api.minecraft.item.StructuredItem;
++import net.raphimc.viabedrock.api.model.container.NativeRecipeCounter;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.GameType;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ItemVersion;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.CreativeCatalog;
++import net.raphimc.viabedrock.protocol.model.CreativeInventoryModel;
++import net.raphimc.viabedrock.protocol.model.ItemEntry;
++import net.raphimc.viabedrock.protocol.model.ItemRegistry;
++import net.raphimc.viabedrock.protocol.model.PlayerRecipeContext;
++import net.raphimc.viabedrock.protocol.model.recipe.ItemDescriptor;
++import net.raphimc.viabedrock.protocol.model.recipe.ItemRecipeKey;
++import net.raphimc.viabedrock.protocol.model.recipe.Recipe;
++import net.raphimc.viabedrock.protocol.model.recipe.RecipeType;
++import net.raphimc.viabedrock.protocol.model.recipe.ShapedRecipe;
++import net.raphimc.viabedrock.protocol.model.recipe.ShapelessRecipe;
++import net.raphimc.viabedrock.protocol.storage.CraftingDataStorage;
++import net.raphimc.viabedrock.protocol.storage.CraftingDataTracker;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Set;
++import java.util.TreeSet;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.atLeastOnce;
++import static org.mockito.Mockito.clearInvocations;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++
++class PreparedPlayerRecipeTest {
++
++    private static final int BASE = 31000;
++    private static final int CENTER = 1;
++    private static final int AROUND = 2;
++    private static final int LEGACY = 3;
++    private static final int RING = 4;
++    private static final int PLANK_A = 9;
++    private static final int PLANK_B = 10;
++
++    @Test
++    void preparedAvailabilityAndCountsMatchTheReferenceCounterForEveryOutput() throws Exception {
++        final Set<Integer> states = new TreeSet<>();
++        for (final boolean workbench : List.of(false, true)) {
++            final var context = fixture(workbench);
++            final var tracker = context.items().user().get(CraftingDataTracker.class);
++            states.addAll(compare(context, tracker));
++            // Moving part of a split stack changes every count that reads it in the next preparation.
++            context.inventory().getInventoryContainer().setItem(20, BedrockItem.empty());
++            context.inventory().getInventoryContainer().setItem(2, item(PLANK_A, 0, 3));
++            context.inventory().getInventoryContainer().setItem(30, BedrockItem.empty());
++            states.addAll(compare(context, tracker));
++        }
++        // The fixture reaches craftable, partial and unavailable rows.
++        assertEquals(Set.of(0, 1, 2, 3), states);
++    }
++
++    @Test
++    void secondOpeningReusesCatalogPopulationAndSourceCounts() throws Exception {
++        final var context = fixture(true);
++        final var items = context.items();
++        final var tracker = items.user().get(CraftingDataTracker.class);
++        final var entries = new ArrayList<CreativeCatalog.Entry>();
++        for (final int output : List.of(AROUND, 5, 6, 7, 8)) {
++            entries.add(new CreativeCatalog.Entry(entries.size() + 1, 0, item(output, 0, 1), javaItem(), false, false));
++        }
++        final var catalog = new CreativeCatalog(List.of(new CreativeCatalog.Group(1, "g", item(AROUND, 0, 1), javaItem())),
++                entries, items.getItemRegistry());
++        final var field = ItemRewriter.class.getDeclaredField("creativeCatalog");
++        field.setAccessible(true);
++        field.set(items, catalog);
++
++        final var first = items.creativeInventoryModel((view, output) -> 1);
++        first.settle(6, false, false);
++        verify(items, atLeastOnce()).matchesStackIdentity(any(), any());
++        final int availability = tracker.playerRecipeAvailability(item(AROUND, 0, 1), BedrockItem.empty(), opening(context), false, true);
++        clearInvocations(items);
++
++        final var second = items.creativeInventoryModel((view, output) -> 1);
++        second.settle(6, false, false);
++        verify(items, never()).matchesStackIdentity(any(), any());
++        for (final var view : CreativeInventoryModel.View.values()) {
++            assertEquals(first.entries(view), second.entries(view), view.name());
++        }
++        assertEquals(availability, tracker.playerRecipeAvailability(item(AROUND, 0, 1), BedrockItem.empty(), opening(context), false, true));
++        verify(items, never()).recipeDescriptor(any());
++
++        // A changed source is read again.
++        context.inventory().getInventoryContainer().setItem(13, BedrockItem.empty());
++        tracker.playerRecipeAvailability(item(AROUND, 0, 1), BedrockItem.empty(), opening(context), false, true);
++        verify(items, atLeastOnce()).recipeDescriptor(any());
++    }
++
++    private static Set<Integer> compare(final PlayerRecipeAvailabilityTest.Context context, final CraftingDataTracker tracker) {
++        final var items = context.items();
++        final var prepared = opening(context);
++        prepared.prepare();
++        final Set<Integer> states = new TreeSet<>();
++        try {
++            for (final var output : outputs()) {
++                for (final boolean includeCursor : List.of(false, true)) {
++                    for (final boolean filtering : List.of(false, true)) {
++                        for (final var selected : List.of(BedrockItem.empty(), output)) {
++                            final int reference = items.playerRecipeAvailability(() -> tracker.outputCandidates(output,
++                                            tracker.recipeContexts(context.owner())).stream().map(tracker::playerRecipeCandidate).toList(),
++                                    output, selected, context.owner(), filtering, includeCursor);
++                            final String row = output + " cursor=" + includeCursor + " filtering=" + filtering + " selected=" + selected;
++                            assertEquals(reference, tracker.playerRecipeAvailability(output, selected, prepared, filtering, includeCursor), row);
++                            // Without a preparation every call reads the sources again.
++                            assertEquals(reference, tracker.playerRecipeAvailability(output, selected, opening(context), filtering, includeCursor), row);
++                            states.add(reference);
++                        }
++                    }
++                    assertEquals(referenceCount(context, tracker, output, includeCursor),
++                            tracker.playerRecipeOutputCount(output, prepared, includeCursor), output + " cursor=" + includeCursor);
++                }
++            }
++        } finally {
++            prepared.release();
++        }
++        return states;
++    }
++
++    private static int referenceCount(final PlayerRecipeAvailabilityTest.Context context, final CraftingDataTracker tracker,
++                                      final BedrockItem output, final boolean includeCursor) {
++        final var items = context.items();
++        if (!items.isValidRecipeOutput(output)) {
++            return 0;
++        }
++        final List<NativeRecipeCounter.Production> candidates = new ArrayList<>();
++        for (final CraftingDataStorage data : tracker.outputCandidates(output, tracker.recipeContexts(context.owner()))) {
++            final List<BedrockItem> results = data.recipe() instanceof ShapedRecipe shaped ? shaped.getResults()
++                    : ((ShapelessRecipe) data.recipe()).getResults();
++            candidates.add(new NativeRecipeCounter.Production(tracker.playerRecipeCandidate(data), results.getFirst().amount()));
++        }
++        final var sources = context.inventory().craftingSources(context.owner(), includeCursor).stream()
++                .sorted(Comparator.comparingInt(source -> switch (source.collection()) {
++                    case CraftingInputContainer -> 0;
++                    case CursorContainer -> 1;
++                    case HotbarContainer -> 2;
++                    default -> 3;
++                })).toList();
++        return NativeRecipeCounter.quantity(candidates, sources, item -> {
++            final ItemRecipeKey key = items.recipeKey(item);
++            return key == null ? 0 : key.descriptorHash();
++        }).outputCount();
++    }
++
++    private static PlayerRecipeContext opening(final PlayerRecipeAvailabilityTest.Context context) {
++        return PlayerRecipeContext.forContainer(context.items().user(), context.owner());
++    }
++
++    private static List<BedrockItem> outputs() {
++        final List<BedrockItem> outputs = new ArrayList<>();
++        for (int id = 1; id <= 10; id++) {
++            outputs.add(item(id, 0, 1));
++        }
++        outputs.add(item(6, 0, 4));
++        outputs.add(item(LEGACY, 1, 1));
++        outputs.add(BedrockItem.empty());
++        return outputs;
++    }
++
++    /**
++     * Recipes with tags, auxiliary values, a legacy {@code name:aux} ingredient and two eight-around-center grids,
++     * over planks and legacy items split across stacks and collections.
++     */
++    private static PlayerRecipeAvailabilityTest.Context fixture(final boolean workbench) throws Exception {
++        final var context = PlayerRecipeAvailabilityTest.context(workbench, BASE);
++        final var items = context.items();
++        final var entries = new ArrayList<ItemEntry>();
++        for (int id = 1; id <= 8; id++) {
++            entries.add(new ItemEntry("test:ordinary_" + id, BASE + id, false, ItemVersion.Legacy, null));
++        }
++        final var components = new CompoundTag();
++        components.put("item_tags", new ListTag<>(List.of(new StringTag("test:planks"))));
++        final var data = new CompoundTag();
++        data.put("components", components);
++        entries.add(new ItemEntry("test:plank_a", BASE + PLANK_A, true, ItemVersion.DataDriven, data));
++        entries.add(new ItemEntry("test:plank_b", BASE + PLANK_B, true, ItemVersion.DataDriven, data.copy()));
++        final var registry = ItemRewriter.class.getDeclaredField("registry");
++        registry.setAccessible(true);
++        registry.set(items, new ItemRegistry(entries.toArray(ItemEntry[]::new)));
++
++        final var user = items.user();
++        final var tracker = new CraftingDataTracker(user);
++        when(user.get(CraftingDataTracker.class)).thenReturn(tracker);
++        RegisteredPlayerRecipeAvailabilityTest.playerAbilities(context);
++        when(user.get(EntityTracker.class).getClientPlayer().gameType()).thenReturn(GameType.Survival);
++        final var session = mock(GameSessionStorage.class);
++        when(session.getLevelGameType()).thenReturn(GameType.Survival);
++        when(user.get(GameSessionStorage.class)).thenReturn(session);
++
++        final var planks = new ItemDescriptor.ItemTagDescriptor("test:planks");
++        final var center = name("test:ordinary_" + CENTER);
++        final var legacy = name("test:ordinary_" + LEGACY + ":1");
++        final var ring = name("test:ordinary_" + RING);
++        tracker.updateCraftingDataList(List.of(
++                shaped(1, 0, 3, 3, List.of(planks, planks, planks, planks, center, planks, planks, planks, planks), AROUND, 1),
++                shapeless(2, 1, List.of(new ItemDescriptor.ItemTagDescriptor("test:planks", 2)), AROUND, 1),
++                shapeless(3, 0, List.of(legacy, ring), 5, 1),
++                shaped(4, 0, 2, 1, List.of(new ItemDescriptor.ItemNameDescriptor("test:ordinary_" + LEGACY, 0), planks), 6, 4),
++                shaped(5, 1, 2, 2, List.of(planks, planks, planks, planks), 6, 4),
++                shaped(6, 0, 3, 3, List.of(ring, ring, ring, ring, legacy, ring, ring, ring, ring), 7, 1),
++                shaped(7, 0, 1, 2, List.of(name("test:ordinary_8"), center), 8, 1)), true);
++
++        final var inventory = context.inventory().getInventoryContainer();
++        inventory.setItem(0, item(PLANK_B, 0, 4));
++        inventory.setItem(1, item(CENTER, 0, 1));
++        inventory.setItem(9, item(PLANK_A, 0, 5));
++        inventory.setItem(20, item(PLANK_A, 0, 3));
++        inventory.setItem(11, item(LEGACY, 1, 2));
++        inventory.setItem(12, item(LEGACY, 0, 1));
++        inventory.setItem(13, item(RING, 0, 5));
++        inventory.setItem(30, item(RING, 0, 3));
++        final var enchanted = item(CENTER, 0, 1);
++        final var tag = new CompoundTag();
++        tag.put("ench", new ListTag<>(CompoundTag.class));
++        enchanted.setTag(tag);
++        inventory.setItem(14, enchanted);
++        context.inventory().getHudContainer().setItem(0, item(RING, 0, 1));
++        if (workbench) {
++            context.owner().setItem(32, item(PLANK_A, 0, 1));
++        } else {
++            context.inventory().getHudContainer().setItem(28, item(PLANK_A, 0, 1));
++        }
++        return context;
++    }
++
++    private static ItemDescriptor name(final String name) {
++        return new ItemDescriptor.ItemNameDescriptor(name, 0);
++    }
++
++    private static CraftingDataStorage shaped(final int id, final int priority, final int width, final int height,
++                                              final List<ItemDescriptor> ingredients, final int output, final int amount) {
++        final Recipe recipe = new ShapedRecipe("test:recipe_" + id, new UUID(0, id), "crafting_table", priority,
++                width, height, ingredients, List.of(item(output, 0, amount)), false);
++        return new CraftingDataStorage(RecipeType.SHAPED, id, recipe, true);
++    }
++
++    private static CraftingDataStorage shapeless(final int id, final int priority, final List<ItemDescriptor> ingredients,
++                                                 final int output, final int amount) {
++        final Recipe recipe = new ShapelessRecipe("test:recipe_" + id, new UUID(0, id), "crafting_table", priority,
++                ingredients, List.of(item(output, 0, amount)));
++        return new CraftingDataStorage(RecipeType.SHAPELESS, id, recipe, true);
++    }
++
++    private static StructuredItem javaItem() throws ReflectiveOperationException {
++        final var data = new StructuredDataContainer();
++        final var lookup = StructuredDataContainer.class.getDeclaredField("lookup");
++        lookup.setAccessible(true);
++        lookup.set(data, mock(FullMappings.class));
++        return new StructuredItem(1, 1, data);
++    }
++
++    private static BedrockItem item(final int id, final int data, final int amount) {
++        return new BedrockItem(BASE + id, (short) data, (byte) amount);
++    }
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/RegisteredPlayerRecipeAvailabilityTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/RegisteredPlayerRecipeAvailabilityTest.java
