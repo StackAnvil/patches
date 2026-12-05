@@ -1596,16 +1596,23 @@ and a crafting table, also with 150 ms added latency, show no black
 frame and no Java screen before the native scene.
 
 Seed each opening with the converged recipe windows of the previous
-opening of the same context, workbench and layout. Without them every
-opening resolved the whole JsonUiProgram scene on the render thread once
-without windows and again with them. JFR on the lab client showed 60 to
-100 ms of render-thread samples per warm survival inventory opening,
-mostly in JsonUiProgram$Session.expand, split across those two resolves.
-With the seed, scene resolve samples per warm opening fell from 4 to 6 to
-2 to 4 for the inventory and from 4 to 5 to 1 to 3 for the crafting table,
-and from 15 to 8 for the first opening after a client start. The screen
-still lays out every opening until its windows converge, so a stale seed
-costs one extra pass, as before.
+opening of the same context, workbench and layout. Keep one seed per
+screen, so a player who alternates between the inventory and a crafting
+table keeps both seeded. Without a seed, an opening resolves the whole
+JsonUiProgram scene on the render thread once without windows and again
+with them. A stale seed costs one extra pass.
+
+With windows that ignore the screen edge, a seeded opening resolves its
+scene once, also through the entrance slide. Before, a trace of every
+scene refresh showed two per warm opening on BDS 1.26.60.5 with a full
+survival inventory and all recipes: the build before the first frame, and
+a second one in that frame because the recipe windows changed. Warm
+render-thread scene work per opening fell from 118 to 166 ms (medians 126
+to 134) to 62 to 120 ms (medians 64 to 90) for the inventory and the
+crafting table. 60 fps recordings show the warm crafting table 133 to
+200 ms after the click (median 150) instead of 150 to 200 ms (median 167).
+Settled screenshots differ from the previous build only in text and arrow
+pixels that also differ between two openings of the same build.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 6bfe8624d626820e3c2da0350b3b0db8d688d328..60b321d5e179c72ca8585a2e8a679f8469ec4e26 100644
@@ -12006,10 +12013,10 @@ index 0000000000000000000000000000000000000000..8482173ddd0052ce35db50aec19ca006
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c862d2c7f8ee0aed65903773e94f4ac2f27fbe0c
+index 0000000000000000000000000000000000000000..066fd1849a286dbbaac1d02084e72c3c11ae2fbf
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentation.java
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,310 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -12025,6 +12032,7 @@ index 0000000000000000000000000000000000000000..c862d2c7f8ee0aed65903773e94f4ac2
 +import com.viaversion.viaversion.libs.gson.JsonPrimitive;
 +import java.util.HashMap;
 +import java.util.HashSet;
++import java.util.LinkedHashMap;
 +import java.util.List;
 +import java.util.Map;
 +import java.util.Set;
@@ -12045,10 +12053,17 @@ index 0000000000000000000000000000000000000000..c862d2c7f8ee0aed65903773e94f4ac2
 +/** One installed menu retains its actual catalog and serializes edits against acknowledged snapshots. */
 +final class NativePlayerPresentation implements NativeInventoryPresentation {
 +    /**
-+     * The first converged recipe windows of the latest opening. Without them, every opening resolved its scene once
-+     * without windows and again with the windows of that layout, which doubled the render-thread work of opening.
++     * The first converged recipe windows of the latest opening of each context, family and layout. Without them, every
++     * opening resolved its scene once without windows and again with the windows of that layout, which doubled the
++     * render-thread work of opening. Players alternate between the inventory and a crafting table, so one entry per
++     * screen keeps both seeded. Connections publish new contexts, so only the latest few entries are kept.
 +     */
-+    private static Seed seed;
++    private static final Map<Seed, Map<String, UiBindings.Window>> SEEDS = new LinkedHashMap<>(8, 0.75F, true) {
++        @Override
++        protected boolean removeEldestEntry(final Map.Entry<Seed, Map<String, UiBindings.Window>> eldest) {
++            return this.size() > 8;
++        }
++    };
 +    private final LongSupplier clock;
 +    private boolean seeded;
 +    private NativePlayerInventoryMessage message;
@@ -12074,12 +12089,16 @@ index 0000000000000000000000000000000000000000..c862d2c7f8ee0aed65903773e94f4ac2
 +                             final Map<Integer, ItemStack> craftingPreview, final LongSupplier clock) {
 +        this.clock = clock;
 +        this.replace(message, message.state(), previews, craftingPreview);
-+        final Seed last = seed;
-+        if (last != null && last.equals(new Seed(message.context(), this.state.workbench(), this.state.effectiveLayout(), last.windows())))
-+            this.windows = last.windows();
++        synchronized (SEEDS) {
++            this.windows = SEEDS.getOrDefault(this.seed(), Map.of());
++        }
 +    }
 +
-+    private record Seed(int context, boolean workbench, int layout, Map<String, UiBindings.Window> windows) {}
++    private record Seed(int context, boolean workbench, int layout) {}
++
++    private Seed seed() {
++        return new Seed(this.message.context(), this.state.workbench(), this.state.effectiveLayout());
++    }
 +
 +    private void replace(final NativePlayerInventoryMessage message, final PlayerInventoryUi.State state,
 +                         final Map<Integer, ItemStack> previews,
@@ -12143,7 +12162,9 @@ index 0000000000000000000000000000000000000000..c862d2c7f8ee0aed65903773e94f4ac2
 +        final var replacement = Map.copyOf(windows);
 +        if (this.windows.equals(replacement)) {
 +            // A seed only skips a pass; the screen still lays out every opening until its windows converge.
-+            if (!this.seeded) seed = new Seed(this.message.context(), this.state.workbench(), this.state.effectiveLayout(), replacement);
++            if (!this.seeded) synchronized (SEEDS) {
++                SEEDS.put(this.seed(), replacement);
++            }
 +            this.seeded = true;
 +            return false;
 +        }
@@ -22449,10 +22470,10 @@ index 0000000000000000000000000000000000000000..8092cddb88bb6067a100da1540c97031
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerScreenTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerScreenTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2548c671aff8a86dbbd11077658efd4a73b2b601
+index 0000000000000000000000000000000000000000..37e7b3909a07e784fbe7bde069abd1407a98e69f
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerScreenTest.java
-@@ -0,0 +1,1435 @@
+@@ -0,0 +1,1456 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -23492,7 +23513,7 @@ index 0000000000000000000000000000000000000000..2548c671aff8a86dbbd11077658efd4a
 +    }
 +
 +    @Test
-+    void aReopenedInventoryResolvesItsSceneOnceWithThePreviousRecipeWindows() throws Exception {
++    void reopenedInventoriesResolveTheirScenesOnceThroughTheEntranceSlideAndAnIdenticalRepublish() throws Exception {
 +        final var game = mock(Minecraft.class);
 +        final var player = mock(LocalPlayer.class);
 +        final var inventory = new Inventory(player, new EntityEquipment());
@@ -23501,7 +23522,8 @@ index 0000000000000000000000000000000000000000..2548c671aff8a86dbbd11077658efd4a
 +        final var ordinary = mock(AbstractContainerScreen.class);
 +        final var options = mock(Options.class);
 +        final var font = mock(Font.class, RETURNS_DEEP_STUBS);
-+        final LongSupplier clock = () -> 0;
++        final var time = new AtomicLong();
++        final LongSupplier clock = time::get;
 +        final var logger = mock(Logger.class);
 +        final var impl = mock(ViaFabricPlusBedrock.class);
 +        when(impl.logger()).thenReturn(logger);
@@ -23514,19 +23536,29 @@ index 0000000000000000000000000000000000000000..2548c671aff8a86dbbd11077658efd4a
 +            set(Options.class, options, name, mock(KeyMapping.class));
 +        set(Minecraft.class, game, "options", options);
 +        set(Minecraft.class, game, "gui", mock(Gui.class));
++        final var layout = BedrockNativeContainerScreen.class.getDeclaredMethod("layout", long.class, double.class, double.class);
++        final var windows = BedrockNativeContainerScreen.class.getDeclaredMethod("updateWindows");
++        final var tick = BedrockNativeContainerScreen.class.getDeclaredMethod("containerTick");
++        layout.setAccessible(true);
++        windows.setAccessible(true);
++        tick.setAccessible(true);
 +        try (final var singleton = mockStatic(Minecraft.class); final var entrypoint = mockStatic(ViaFabricPlusBedrock.class)) {
 +            singleton.when(Minecraft::getInstance).thenReturn(game);
 +            entrypoint.when(ViaFabricPlusBedrock::impl).thenReturn(impl);
 +            final int program = UiProgramFixtures.publish(UiProgramFixtures.program(UiProgramFixtures.definitions(UiProgramFixtures.defaults())));
-+            final var cells = IntStream.range(0, 2).mapToObj(id ->
++            // Enough recipes that the scroll view shows only some rows of the recipe grid.
++            final int recipes = 400;
++            final var cells = IntStream.range(0, recipes).mapToObj(id ->
 +                    new PlayerInventoryUi.Cell(id, id + 10, -1, 0, 0, 1, false, false, "", Map.of())).toList();
-+            final var state = new PlayerInventoryUi.State(false, false, 2, 2, 5, 2, false, "", "All", "Crafting",
-+                    List.of(2, 0, 0, 0), cells, "", -1);
-+            final Map<Integer, Item> items = IntStream.range(0, 2).boxed().collect(Collectors.toMap(id -> id,
++            final Map<Integer, Item> items = IntStream.range(0, recipes).boxed().collect(Collectors.toMap(id -> id,
 +                    id -> new StructuredItem(320, 1, new StructuredDataContainer())));
-+            final var previews = IntStream.range(0, 2).boxed().collect(Collectors.toMap(id -> id, id -> new ItemStack(Items.IRON_INGOT)));
++            final var previews = IntStream.range(0, recipes).boxed().collect(Collectors.toMap(id -> id, id -> new ItemStack(Items.IRON_INGOT)));
 +            final List<Integer> resolves = new ArrayList<>();
-+            for (long opening = 1; opening <= 2; opening++) {
++            // The player alternates between two recipe layouts, as between the inventory and a crafting table.
++            final List<Integer> layouts = List.of(2, 3, 2, 3);
++            for (long opening = 1; opening <= layouts.size(); opening++) {
++                final var state = new PlayerInventoryUi.State(false, false, layouts.get((int) opening - 1), 2, 5, 2, false, "", "All",
++                        "Crafting", List.of(recipes, 0, 0, 0), cells, "", -1);
 +                final var source = new NativePlayerInventoryMessage(program, 0, opening, 8, 1, GsonUtil.getGson().toJson(state), items);
 +                final var presentation = spy(new NativePlayerPresentation(source, previews, Map.of(), clock));
 +                final var screen = new BedrockNativeContainerScreen(owner, ordinary, inventory, Component.empty(), presentation,
@@ -23535,12 +23567,22 @@ index 0000000000000000000000000000000000000000..2548c671aff8a86dbbd11077658efd4a
 +                set(Screen.class, screen, "font", font);
 +                try {
 +                    screen.prepare(font, 640, 360);
++                    // Each frame of the entrance slide lays out the moved panel and reads its recipe windows again.
++                    for (long frame = 1; frame <= 60; frame++) {
++                        time.addAndGet(16_000_000);
++                        layout.invoke(screen, time.get(), 9.0, 9.0);
++                        assertFalse((boolean) windows.invoke(screen), "frame " + frame + " of opening " + opening);
++                    }
++                    // The translator republishes the unchanged snapshot under a newer revision.
++                    assertTrue(presentation.update(new NativePlayerInventoryMessage(program, 0, opening, 8, 2,
++                            GsonUtil.getGson().toJson(state), items), previews, Map.of()));
++                    tick.invoke(screen);
 +                    resolves.add(mockingDetails(presentation).getInvocations().stream()
 +                            .filter(call -> call.getMethod().getName().equals("resolve")).toList().size());
 +                } finally { screen.discard(); }
 +            }
-+            // The first opening resolves again once its layout supplies the recipe windows; a reopening starts with them.
-+            assertEquals(List.of(2, 1), resolves);
++            // Only the first opening of each layout after a client start lays out once without recipe windows.
++            assertEquals(List.of(2, 2, 1, 1), resolves);
 +            assertTrue(mockingDetails(logger).getInvocations().isEmpty());
 +        }
 +    }
