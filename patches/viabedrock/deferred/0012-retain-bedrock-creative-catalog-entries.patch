@@ -610,11 +610,16 @@ resent an unchanged inventory whose previews had components, and the
 client rebuilt its whole native screen for each message.
 
 The native controller tick that spends each population budget runs once per
-rendered frame, so native settles its collections within nine frames, about
-150 ms at 60 fps. ViaBedrock's recipe state ticks with the 50 ms game tick,
-so it runs three population steps per tick to match a 60 fps client rather
-than taking 450 ms. The native inventory is published only after
-population settles, so this wait showed the Java inventory in its place.
+rendered frame, and native presents the collections only after they settle.
+The recipe state therefore runs every remaining budget in one call instead
+of three budgets per 50 ms game tick, and a workbench opening ticks the
+state right after the Java open-screen packet instead of on the next
+inventory tick. No intermediate state was ever visible, since publication
+waits for the settled collections. In 60 fps lab recordings on 1.26.60.5,
+the native crafting table appeared 250 to 317 ms (15 to 19 frames) after
+the click with spread budgets, and 133 to 283 ms (8 to 17 frames) after
+this change, once the client had warmed up. One settle costs about 70 ms
+on the Netty thread with the full creative catalog.
 
 A deferred player screen therefore becomes ready only after the first publication for its opening, or once publication is unavailable. The client keeps the world visible until the native screen can present, as native does, instead of showing the Java inventory first.
 
@@ -3419,10 +3424,10 @@ index 0000000000000000000000000000000000000000..842f5c70f88314fa10642d3e3b1556aa
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/CreativeInventoryModel.java b/src/main/java/net/raphimc/viabedrock/protocol/model/CreativeInventoryModel.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1276a133f780c1dd5eb0ceb65d881760fc9bb6f1
+index 0000000000000000000000000000000000000000..33cc38fbddc239d8d94ea838287f3e714a463bf1
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/CreativeInventoryModel.java
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,215 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -3480,7 +3485,7 @@ index 0000000000000000000000000000000000000000..1276a133f780c1dd5eb0ceb65d881760
 +    }
 +
 +    /** Population completion dirties the active tab once, on the call after the final write phase. */
-+    public boolean tick(final int leftTab, final boolean grouping, final boolean filtering) {
++    boolean tick(final int leftTab, final boolean grouping, final boolean filtering) {
 +        final int bit = 1 << (leftTab - 1 & 31);
 +        if (this.populate()) {
 +            this.dirty |= bit;
@@ -3496,6 +3501,15 @@ index 0000000000000000000000000000000000000000..1276a133f780c1dd5eb0ceb65d881760
 +            this.dirty &= ~bit;
 +        }
 +        return true;
++    }
++
++    /** Runs the remaining population budgets in one call, then the same active-tab refresh as {@link #tick}. */
++    public boolean settle(final int leftTab, final boolean grouping, final boolean filtering) {
++        boolean changed = this.tick(leftTab, grouping, filtering);
++        while (!this.settled()) {
++            changed |= this.tick(leftTab, grouping, filtering);
++        }
++        return changed;
 +    }
 +
 +    private boolean populate() {
@@ -3821,10 +3835,10 @@ index 0000000000000000000000000000000000000000..98f8cd412be40c779a35056207672377
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerRecipeModel.java b/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerRecipeModel.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5b3cdb3b66a4619175bfed4ce4c1661767e12ef9
+index 0000000000000000000000000000000000000000..54035ef6d1a1d2279d85d31e990a264a4b2e1f66
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerRecipeModel.java
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,130 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -3894,9 +3908,14 @@ index 0000000000000000000000000000000000000000..5b3cdb3b66a4619175bfed4ce4c16617
 +        this.search = this.recipes.playerRecipeSearch(this.query);
 +    }
 +
-+    public boolean tick(final int leftTab) {
++    /**
++     * Runs every remaining population budget at once. Native spends one budget per rendered frame and presents the
++     * collections only after they settle. Spreading the budgets over 50 ms game ticks delayed every workbench and
++     * player presentation by three to four ticks without showing any intermediate state.
++     */
++    public boolean settle(final int leftTab) {
 +        this.requireCurrentOwner();
-+        return this.collections.tick(leftTab, this.categoryGrouping && leftTab != CreativeInventoryModel.View.SEARCH.leftTab(), this.filtering);
++        return this.collections.settle(leftTab, this.categoryGrouping && leftTab != CreativeInventoryModel.View.SEARCH.leftTab(), this.filtering);
 +    }
 +
 +    public void refresh(final CreativeInventoryModel.View view, final boolean resetExpansion) {
@@ -5011,10 +5030,10 @@ index a0ccfdae879de3516aa7e6f4f5a699e35af81b1f..338dff987742743897050463a77e1392
          this.cursorItems = null;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativePlayerRecipeState.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativePlayerRecipeState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ba95993cbb3f7885e3f31f2f63d5d264f941f153
+index 0000000000000000000000000000000000000000..7a8fe6135fcadaabdf47844b97fd9e7a02030cf9
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativePlayerRecipeState.java
-@@ -0,0 +1,743 @@
+@@ -0,0 +1,750 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -5087,8 +5106,6 @@ index 0000000000000000000000000000000000000000..ba95993cbb3f7885e3f31f2f63d5d264
 +/** Retains the installed player/workbench model without granting it item-request ownership. */
 +public final class NativePlayerRecipeState extends StoredObject {
 +
-+    static final int FRAMES_PER_GAME_TICK = 3;
-+
 +    private long opening;
 +    private PlayerRecipeContext context;
 +    private PlayerRecipeModel model;
@@ -5122,6 +5139,20 @@ index 0000000000000000000000000000000000000000..ba95993cbb3f7885e3f31f2f63d5d264
 +            this.clear();
 +        } else if (container instanceof CraftingTableContainer) {
 +            this.begin(PlayerRecipeContext.forContainer(this.user(), container));
++            // Publish right after the Java open-screen packet instead of on the next inventory tick, up to 50 ms later.
++            final var channel = this.user().getChannel();
++            if (channel != null) {
++                channel.eventLoop().execute(() -> {
++                    if (!channel.isActive()) {
++                        return;
++                    }
++                    try {
++                        this.tick();
++                    } catch (final Throwable e) {
++                        BedrockProtocol.kickForIllegalState(this.user(), "Error ticking inventory tracker. See console for details.", e);
++                    }
++                });
++            }
 +        } else if (!(container instanceof InventoryContainer)) {
 +            this.clear();
 +        }
@@ -5198,13 +5229,8 @@ index 0000000000000000000000000000000000000000..ba95993cbb3f7885e3f31f2f63d5d264
 +            this.presentationDirty = true;
 +            this.publicationFailed = false;
 +        }
-+        // Population advances against the retained native player-profile tab. Native spends one budget per
-+        // controller tick, which runs every rendered frame; a 60 fps client runs three frames per game tick.
-+        boolean changed = false;
-+        for (int frame = 0; frame < FRAMES_PER_GAME_TICK; frame++) {
-+            changed |= this.model.tick(preferences.leftTab());
-+        }
-+        if (changed) {
++        // Population advances against the retained native player-profile tab.
++        if (this.model.settle(preferences.leftTab())) {
 +            this.presentationDirty = true;
 +        }
 +        this.publish();
@@ -6801,10 +6827,10 @@ index 0000000000000000000000000000000000000000..5ae85fde32d3026a7d7ecb652bb5acfe
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/model/CreativeCatalogTest.java b/src/test/java/net/raphimc/viabedrock/protocol/model/CreativeCatalogTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..47baf1488b608e58a0de19105e6005ef77a55c8e
+index 0000000000000000000000000000000000000000..f5b308e07db27c83834cecf5b4ad434b89713348
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/model/CreativeCatalogTest.java
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,402 @@
 +package net.raphimc.viabedrock.protocol.model;
 +
 +import com.viaversion.nbt.tag.CompoundTag;
@@ -7095,6 +7121,23 @@ index 0000000000000000000000000000000000000000..47baf1488b608e58a0de19105e6005ef
 +        assertTrue(model.ready());
 +        assertEquals(1, model.collection(CreativeInventoryModel.View.CONSTRUCTION).snapshot().rows().size());
 +        assertFalse(model.tick(1, true, false));
++    }
++
++    @Test
++    void playerModelSettlesEveryPopulationBudgetInOneCallWithTheSameRowsAsSteppedPopulation() throws ReflectiveOperationException {
++        final var stepped = playerModel(playerCatalog(16));
++        while (!stepped.ready()) {
++            stepped.tick(1, true, false);
++        }
++        final var settled = playerModel(playerCatalog(16));
++        assertTrue(settled.settle(1, true, false));
++        assertTrue(settled.ready());
++        for (final CreativeInventoryModel.View view : CreativeInventoryModel.View.values()) {
++            assertEquals(stepped.entries(view).stream().map(row -> row.item().identifier()).toList(),
++                    settled.entries(view).stream().map(row -> row.item().identifier()).toList(), view.name());
++        }
++        assertEquals(1, settled.collection(CreativeInventoryModel.View.CONSTRUCTION).snapshot().rows().size());
++        assertFalse(settled.settle(1, true, false));
 +    }
 +
 +    @Test
@@ -7759,10 +7802,10 @@ index 0000000000000000000000000000000000000000..a3451b969c70339a97d8a2b336736687
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/PlayerRecipeModelTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/PlayerRecipeModelTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2528564187aa8950d5a12d6c8c3cde9c014703ae
+index 0000000000000000000000000000000000000000..f7030131f98fbcf7dbd7f378a6c17c246481710d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/PlayerRecipeModelTest.java
-@@ -0,0 +1,790 @@
+@@ -0,0 +1,788 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -8172,8 +8215,8 @@ index 0000000000000000000000000000000000000000..2528564187aa8950d5a12d6c8c3cde9c
 +        assertTrue(model.selectedOutput().isEmpty());
 +        assertEquals(12, context.primary.get());
 +        assertEquals(1, model.collections().collection(CreativeInventoryModel.View.SEARCH).snapshot().eligibleCount());
-+        assertTrue(model.tick(5));
-+        assertFalse(model.tick(5));
++        assertTrue(model.settle(5));
++        assertFalse(model.settle(5));
 +    }
 +
 +    @Test
@@ -8198,7 +8241,7 @@ index 0000000000000000000000000000000000000000..2528564187aa8950d5a12d6c8c3cde9c
 +        context.inventory.inventory().setCurrentContainerClosed(false);
 +        context.inventory.inventory().setCurrentContainer(context.inventory.owner());
 +        assertThrows(IllegalStateException.class, () -> model.updateQuery("stone"));
-+        assertThrows(IllegalStateException.class, () -> model.tick(5));
++        assertThrows(IllegalStateException.class, () -> model.settle(5));
 +        assertThrows(IllegalStateException.class, () -> model.reinstallPolicies(false));
 +        assertNotNull(context.items.playerRecipeModel(context.inventory.owner(), false, true, new byte[0]));
 +    }
@@ -8324,7 +8367,7 @@ index 0000000000000000000000000000000000000000..2528564187aa8950d5a12d6c8c3cde9c
 +            f.screens.request(new PlayerInventoryScreenRequest(2, true));
 +            final var replacement = f.state.model();
 +            assertNotSame(retired, replacement);
-+            assertThrows(IllegalStateException.class, () -> retired.tick(5));
++            assertThrows(IllegalStateException.class, () -> retired.settle(5));
 +            // The first answer cannot be told apart, so it belongs to the replacement.
 +            f.acknowledge();
 +            assertSame(replacement, f.state.model());
@@ -8401,7 +8444,7 @@ index 0000000000000000000000000000000000000000..2528564187aa8950d5a12d6c8c3cde9c
 +        assertNotNull(retired);
 +        retired.updateQuery("Honey Block");
 +        retired.selectOutput(new BedrockItem(IDENTIFIER));
-+        assertThrows(IllegalStateException.class, () -> player.tick(5));
++        assertThrows(IllegalStateException.class, () -> player.settle(5));
 +        f.screens.request(new PlayerInventoryScreenRequest(1, false));
 +        assertSame(retired, f.state.model());
 +        inventory.setCurrentContainerClosed(false);
@@ -8411,7 +8454,7 @@ index 0000000000000000000000000000000000000000..2528564187aa8950d5a12d6c8c3cde9c
 +        assertNotSame(retired, f.state.model());
 +        assertArrayEquals(NbtUtf8.encode("Honey Block"), f.state.model().query());
 +        assertTrue(f.state.model().selectedOutput().isEmpty());
-+        assertThrows(IllegalStateException.class, () -> retired.tick(5));
++        assertThrows(IllegalStateException.class, () -> retired.settle(5));
 +        assertThrows(IllegalStateException.class, () -> retired.updateQuery("late edit"));
 +        assertArrayEquals(NbtUtf8.encode("Honey Block"), f.state.model().query());
 +    }
@@ -8480,9 +8523,7 @@ index 0000000000000000000000000000000000000000..2528564187aa8950d5a12d6c8c3cde9c
 +    }
 +
 +    private static void populate(final PlayerRecipeModel model) {
-+        for (int frame = 0; frame < 20 && !model.collections().ready(); frame++) {
-+            model.tick(6);
-+        }
++        model.settle(6);
 +        assertTrue(model.collections().ready());
 +    }
 +
