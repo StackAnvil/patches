@@ -16,8 +16,23 @@ disconnect or rejected submission. Weak scheduling keys do not retain an
 abandoned tracker after an event-loop shutdown. Tests stall 1,000 ticks,
 replace the dimension tracker and reject a submission before retrying.
 
+Continue a tracker tick that ends at its 30 ms budget with ready chunks
+still queued. The next slice is scheduled on the connection event loop
+and keeps the coalesced slot. A timer tick therefore adds no duplicate
+slice. Netty moves scheduled tasks into the run queue only at the start
+of a task batch, so channel I/O runs between slices. Before, the loop
+waited for the next 100 ms timer tick. On the lab BDS every tick hit the
+budget, the event loop was busy about 30% of the time, and sends were
+capped at about 100 chunks per second. A view of 545 chunks took 5 s to
+drain after the server had delivered it. After teleports to cached
+terrain, the Java client held 99% of the view chunks after 5.7 to
+7.2 s before this change, and after 2.3 to 3.5 s with it. A JFR profile
+showed light computation and remapping as the per-chunk cost, about
+3 ms per chunk. A test drains a three-slice backlog from one timer tick
+without duplicate slices.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-index 34f877b9e5e48f3cc547f91c2b07218b392b505f..907c46b2d9384882d21b4ba9ddd01068f31ba56b 100644
+index 34f877b9e5e48f3cc547f91c2b07218b392b505f..0c11fd8a104bc3d36912a63979e05fb9a2a89819 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 @@ -1105,7 +1105,7 @@ public class ChunkTracker extends StoredObject {
@@ -29,11 +44,33 @@ index 34f877b9e5e48f3cc547f91c2b07218b392b505f..907c46b2d9384882d21b4ba9ddd01068
                      return;
                  }
                  if (error != null) {
+@@ -1268,7 +1268,12 @@ public class ChunkTracker extends StoredObject {
+         return empty;
+     }
+ 
+-    public void tick() {
++    /**
++     * Runs one time-limited slice of chunk work.
++     *
++     * @return whether ready chunks are still waiting for the Java client after this slice
++     */
++    public boolean tick() {
+         final int acknowledgedSequence = this.blockPredictions.pollAcknowledgement(System.nanoTime());
+         if (acknowledgedSequence > 0) {
+             PacketFactory.sendJavaBlockChangedAck(this.user(), acknowledgedSequence);
+@@ -1344,6 +1349,7 @@ public class ChunkTracker extends StoredObject {
+                 throw failure;
+             }
+         }
++        return !this.dirtyChunks.isEmpty();
+     }
+ 
+     static OptionalLong takeLightUpdate(final LongSet dirty, final LongSet pending, final LongPredicate loaded) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/task/ChunkTrackerTickTask.java b/src/main/java/net/raphimc/viabedrock/protocol/task/ChunkTrackerTickTask.java
-index fe5c0a7099dad75c051885a0dee17c45ecfcf1eb..a065107bfc64a9959d75f33ee2ee886f4dd3ac81 100644
+index fe5c0a7099dad75c051885a0dee17c45ecfcf1eb..545c1f535020979095ff185ce8faab6721f4ee80 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/task/ChunkTrackerTickTask.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/task/ChunkTrackerTickTask.java
-@@ -22,24 +22,38 @@ import com.viaversion.viaversion.api.connection.UserConnection;
+@@ -22,24 +22,54 @@ import com.viaversion.viaversion.api.connection.UserConnection;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
  
@@ -41,6 +78,7 @@ index fe5c0a7099dad75c051885a0dee17c45ecfcf1eb..a065107bfc64a9959d75f33ee2ee886f
 +import java.util.Set;
 +import java.util.WeakHashMap;
 +import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.TimeUnit;
 +
  public class ChunkTrackerTickTask implements Runnable {
  
@@ -56,40 +94,54 @@ index fe5c0a7099dad75c051885a0dee17c45ecfcf1eb..a065107bfc64a9959d75f33ee2ee886f
 -                    if (!info.getChannel().isActive()) {
 -                        return;
 -                    }
--
++            if (chunkTracker != null && this.scheduled.add(chunkTracker)) {
++                try {
++                    info.getChannel().eventLoop().execute(() -> this.tick(info, chunkTracker));
++                } catch (final RejectedExecutionException stopped) {
++                    this.scheduled.remove(chunkTracker);
++                }
++            }
++        }
++    }
+ 
 -                    try {
 -                        chunkTracker.tick();
 -                    } catch (final Throwable e) {
 -                        BedrockProtocol.kickForIllegalState(info, "Error ticking chunk tracker. See console for details.", e);
 -                    }
 -                });
-+            if (chunkTracker != null && this.scheduled.add(chunkTracker)) {
++    private void tick(final UserConnection info, final ChunkTracker chunkTracker) {
++        boolean continued = false;
++        try {
++            // A dimension change can replace this tracker while its tick is queued.
++            if (!info.getChannel().isActive() || info.get(ChunkTracker.class) != chunkTracker) {
++                return;
++            }
++            if (chunkTracker.tick()) {
++                // A slice that ends with chunks still waiting continues once the event loop has handled pending I/O.
++                // Waiting for the next 100 ms tick left the loop idle and capped a full view at about 100 chunks per second.
++                // A scheduled task runs only after the I/O step that follows the current task batch.
 +                try {
-+                    info.getChannel().eventLoop().execute(() -> {
-+                        try {
-+                            // A dimension change can replace this tracker while its tick is queued.
-+                            if (!info.getChannel().isActive() || info.get(ChunkTracker.class) != chunkTracker) {
-+                                return;
-+                            }
-+                            chunkTracker.tick();
-+                        } catch (final Throwable e) {
-+                            BedrockProtocol.kickForIllegalState(info, "Error ticking chunk tracker. See console for details.", e);
-+                        } finally {
-+                            this.scheduled.remove(chunkTracker);
-+                        }
-+                    });
++                    info.getChannel().eventLoop().schedule(() -> this.tick(info, chunkTracker), 0L, TimeUnit.NANOSECONDS);
++                    continued = true;
 +                } catch (final RejectedExecutionException stopped) {
-+                    this.scheduled.remove(chunkTracker);
++                    // The channel is closing; nothing is left to deliver.
 +                }
++            }
++        } catch (final Throwable e) {
++            BedrockProtocol.kickForIllegalState(info, "Error ticking chunk tracker. See console for details.", e);
++        } finally {
++            if (!continued) {
++                this.scheduled.remove(chunkTracker);
              }
          }
      }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/task/ChunkTrackerTickTaskTest.java b/src/test/java/net/raphimc/viabedrock/protocol/task/ChunkTrackerTickTaskTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7a52d13c0dc5e7b9264cf81e6c0f79d41f8cf341
+index 0000000000000000000000000000000000000000..8f45a533c2181063fcd92e478876afbc76fa258b
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/task/ChunkTrackerTickTaskTest.java
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,138 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -110,6 +162,7 @@ index 0000000000000000000000000000000000000000..7a52d13c0dc5e7b9264cf81e6c0f79d4
 +import java.util.Queue;
 +import java.util.Set;
 +import java.util.concurrent.RejectedExecutionException;
++import java.util.concurrent.TimeUnit;
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +import static org.mockito.Mockito.*;
@@ -158,6 +211,49 @@ index 0000000000000000000000000000000000000000..7a52d13c0dc5e7b9264cf81e6c0f79d4
 +            when(channel.isActive()).thenReturn(false);
 +            pending.remove().run();
 +            verify(replacement, times(1)).tick();
++        }
++    }
++
++    @Test
++    void backloggedChunksContinueBeforeTheNextTickWithoutDuplicateSlices() {
++        final UserConnection user = mock(UserConnection.class);
++        final Channel channel = mock(Channel.class);
++        final EventLoop loop = mock(EventLoop.class);
++        final ViaManager manager = mock(ViaManager.class);
++        final ConnectionManager connections = mock(ConnectionManager.class);
++        final ChunkTracker tracker = mock(ChunkTracker.class);
++        final Queue<Runnable> pending = new ArrayDeque<>();
++        when(user.getChannel()).thenReturn(channel);
++        when(channel.eventLoop()).thenReturn(loop);
++        when(channel.isActive()).thenReturn(true);
++        when(user.get(ChunkTracker.class)).thenReturn(tracker);
++        when(manager.getConnectionManager()).thenReturn(connections);
++        when(connections.getConnections()).thenReturn(Set.of(user));
++        doAnswer(call -> {
++            pending.add(call.getArgument(0));
++            return null;
++        }).when(loop).execute(any(Runnable.class));
++        doAnswer(call -> {
++            pending.add(call.getArgument(0));
++            return null;
++        }).when(loop).schedule(any(Runnable.class), anyLong(), any(TimeUnit.class));
++        // Three slices end at the time budget with chunks left; the fourth drains the queue.
++        when(tracker.tick()).thenReturn(true, true, true, false);
++        try (var via = mockStatic(Via.class)) {
++            via.when(Via::getManager).thenReturn(manager);
++            final ChunkTrackerTickTask task = new ChunkTrackerTickTask();
++            task.run();
++            for (int slice = 1; slice <= 3; slice++) {
++                pending.remove().run();
++                assertEquals(1, pending.size(), "A slice that ends with chunks left continues without the next scheduler tick");
++                task.run();
++                assertEquals(1, pending.size(), "A scheduler tick adds no second slice while one is queued");
++            }
++            pending.remove().run();
++            verify(tracker, times(4)).tick();
++            assertTrue(pending.isEmpty(), "A drained queue waits for the next scheduler tick");
++            task.run();
++            assertEquals(1, pending.size());
 +        }
 +    }
 +
