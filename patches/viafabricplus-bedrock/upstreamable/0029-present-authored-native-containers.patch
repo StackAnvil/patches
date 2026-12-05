@@ -1581,6 +1581,20 @@ table. Cells before and after: lectern 55.5 -> 65.1%, end portal frame
 59.8 -> 90.7%, calibrated sculk sensor 65.1 -> 64.7%; the others are
 in ViaBedrock's native view patch.
 
+Presentation swaps install the native screen with Gui.setScreen. Minecraft
+setScreenAndShow renders a forced frame with shouldRenderLevel false, so
+4 of 5 lab openings of the E inventory and the creative inventory showed
+one 16 ms black frame with the scene's first entrance frame before the
+world returned. Core publishes the authored workbench only after its
+recipe collections settle, 210 to 650 ms after Java opened the crafting
+screen, so the ordinary Java crafting screen drew for that time and then
+jumped to the native layout. That ordinary screen now stays undrawn for
+up to 20 ticks while the workbench presentation is due, like other
+containers that wait for contents; a presentation that never arrives
+restores it. 60 fps lab recordings of survival and creative E, a chest
+and a crafting table, also with 150 ms added latency, show no black
+frame and no Java screen before the native scene.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 6bfe8624d626820e3c2da0350b3b0db8d688d328..60b321d5e179c72ca8585a2e8a679f8469ec4e26 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -5407,10 +5421,10 @@ index 0000000000000000000000000000000000000000..2d5c34b78ec91a05a5e474eb2e8f6b4a
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainers.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainers.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c870b7c8b74135a53ca4c004cca974ecf6a03944
+index 0000000000000000000000000000000000000000..dbe491d1e11f3d5676c68f29cbe8136c08e19a0c
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainers.java
-@@ -0,0 +1,354 @@
+@@ -0,0 +1,356 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -5629,7 +5643,8 @@ index 0000000000000000000000000000000000000000..c870b7c8b74135a53ca4c004cca974ec
 +        if (!(screen instanceof AbstractContainerScreen<?> ordinary) || screen instanceof BedrockNativeContainerScreen
 +                || client.player == null || ordinary.getMenu() != client.player.containerMenu || !enabled()) return false;
 +        final var menu = ordinary.getMenu();
-+        return PRESENTATIONS.awaiting(client.getConnection(), menu, menu.containerId, ticks, AWAITING_CONTENTS_TICKS);
++        return PRESENTATIONS.awaiting(client.getConnection(), menu, menu.containerId, ticks, AWAITING_CONTENTS_TICKS)
++                || BedrockNativePlayerInventory.awaitingWorkbench(ordinary, ticks);
 +    }
 +
 +    /** Called after vanilla applied a real content packet on the client thread. */
@@ -5744,7 +5759,8 @@ index 0000000000000000000000000000000000000000..c870b7c8b74135a53ca4c004cca974ec
 +        final Minecraft client = Minecraft.getInstance();
 +        if (client.player == null || client.player.containerMenu != screen.getMenu()) return;
 +        replacing = screen.getMenu();
-+        try { client.setScreenAndShow(screen); }
++        // setScreenAndShow forces a frame without the level, which flashed black behind the opening scene.
++        try { client.gui.setScreen(screen); }
 +        finally { replacing = null; }
 +    }
 +
@@ -5992,10 +6008,10 @@ index 0000000000000000000000000000000000000000..776b9593aafe94e282a38f0645672115
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativePlayerInventory.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativePlayerInventory.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d529fea7f921c399fa2cbe59c0811bc792ca9b4c
+index 0000000000000000000000000000000000000000..27fb978d0ad375d0b291b0c3af29a3b3699f15ef
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativePlayerInventory.java
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,211 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -6034,6 +6050,7 @@ index 0000000000000000000000000000000000000000..d529fea7f921c399fa2cbe59c0811bc7
 +    private static AbstractContainerMenu retiredMenu;
 +    private static long retiredOpening;
 +    private static long retiredGeneration;
++    private static final NativeWorkbenchWait<AbstractContainerMenu> WORKBENCH = new NativeWorkbenchWait<>(20);
 +
 +    private BedrockNativePlayerInventory() {}
 +
@@ -6111,6 +6128,14 @@ index 0000000000000000000000000000000000000000..d529fea7f921c399fa2cbe59c0811bc7
 +        } catch (final RuntimeException unsupported) {
 +            ViaFabricPlusBedrock.impl().logger().warn("Unsupported native player inventory presentation", unsupported);
 +        }
++    }
++
++    /** Whether an ordinary crafting screen should stay undrawn while its authored workbench presentation is due. */
++    static boolean awaitingWorkbench(final AbstractContainerScreen<?> ordinary, final long now) {
++        final var client = Minecraft.getInstance();
++        return ordinary.getMenu() instanceof CraftingMenu && owner != null && client.getConnection() == owner
++                && ClientPlayNetworking.canSend(NativePlayerInventoryActionPayload.TYPE)
++                && WORKBENCH.hides(ordinary.getMenu(), now);
 +    }
 +
 +    /** Replaces the installed ordinary screen with the current presentation; runs every tick and on deferred admission. */
@@ -12282,6 +12307,41 @@ index 0000000000000000000000000000000000000000..2f68b40ef45b00e003e1acc2c48c583c
 +    }
 +
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeWorkbenchWait.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeWorkbenchWait.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e5193f14a2a859c5397b6ac731e40184827b279e
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeWorkbenchWait.java
+@@ -0,0 +1,29 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.container;
++
++/**
++ * Java opens the ordinary crafting screen when the workbench container opens, but core publishes the authored workbench
++ * only after its recipe collections settle a few ticks later. Each menu keeps the ordinary screen undrawn for a bounded
++ * wait, so native presentation does not follow a Java frame; a presentation that never arrives restores the ordinary screen.
++ */
++final class NativeWorkbenchWait<M> {
++    private final long limit;
++    private M menu;
++    private long start;
++
++    NativeWorkbenchWait(final long limit) {
++        this.limit = limit;
++    }
++
++    boolean hides(final M menu, final long now) {
++        if (this.menu != menu) {
++            this.menu = menu;
++            this.start = now;
++        }
++        return now - this.start < this.limit;
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/PlayerInventoryScreenClosePayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/PlayerInventoryScreenClosePayload.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..806cc978b145c89120fdf0f8f6e8016bc68e0f3b
@@ -12786,10 +12846,10 @@ index 0000000000000000000000000000000000000000..80bc87ae6c2dd7b3143010f2531f940d
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreenTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreenTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..80372b420a61335616bb873555a125ccadf71aba
+index 0000000000000000000000000000000000000000..b572b2c3130a249f561ebed142f9ef7547fbca34
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreenTest.java
-@@ -0,0 +1,1311 @@
+@@ -0,0 +1,1315 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -12942,7 +13002,7 @@ index 0000000000000000000000000000000000000000..80372b420a61335616bb873555a125cc
 +        doAnswer(call -> { ((Runnable) call.getArgument(0)).run(); return null; })
 +            .when(game).execute(any(Runnable.class));
 +        doAnswer(call -> { displayed.set(call.getArgument(0)); return null; })
-+            .when(game).setScreenAndShow(any());
++            .when(gui).setScreen(any());
 +        final var implementation = mock(ViaFabricPlusBedrock.class);
 +        final var settings = mock(BedrockSettings.class);
 +        final var enabled = mock(BooleanSetting.class);
@@ -13441,7 +13501,7 @@ index 0000000000000000000000000000000000000000..80372b420a61335616bb873555a125cc
 +    }
 +
 +    @Test
-+    void presentationReplacementNeverLeaksItsSameMenuRemovalGuard() {
++    void presentationReplacementNeverLeaksItsSameMenuRemovalGuard() throws Exception {
 +        SharedConstants.tryDetectVersion();
 +        Bootstrap.bootStrap();
 +        final var player = mock(LocalPlayer.class);
@@ -13451,6 +13511,10 @@ index 0000000000000000000000000000000000000000..80372b420a61335616bb873555a125cc
 +        player.containerMenu = menu;
 +        final var game = mock(Minecraft.class);
 +        game.player = player;
++        final var gui = mock(Gui.class);
++        final var guiField = Minecraft.class.getField("gui");
++        guiField.setAccessible(true);
++        guiField.set(game, gui);
 +        try (final var singleton = mockStatic(Minecraft.class)) {
 +            singleton.when(Minecraft::getInstance).thenReturn(game);
 +            final var screen = new ContainerScreen(menu, inventory, Component.empty());
@@ -13458,12 +13522,12 @@ index 0000000000000000000000000000000000000000..80372b420a61335616bb873555a125cc
 +                assertTrue(BedrockNativeContainers.replacing(menu));
 +                assertFalse(BedrockNativeContainers.replacing(foreign));
 +                throw new IllegalStateException("Screen initialization failed");
-+            }).when(game).setScreenAndShow(screen);
++            }).when(gui).setScreen(screen);
 +            assertThrows(IllegalStateException.class, () -> BedrockNativeContainers.replace(screen));
 +            assertFalse(BedrockNativeContainers.replacing(menu));
 +            player.containerMenu = foreign;
 +            BedrockNativeContainers.replace(screen);
-+            verify(game, times(1)).setScreenAndShow(screen);
++            verify(gui, times(1)).setScreen(screen);
 +            assertFalse(BedrockNativeContainers.replacing(foreign));
 +        }
 +    }
@@ -13626,8 +13690,8 @@ index 0000000000000000000000000000000000000000..80372b420a61335616bb873555a125cc
 +                    current.set(false);
 +                    if (!sameMenu) player.containerMenu = ChestMenu.threeRows(8, inventory);
 +                    assertDoesNotThrow(() -> screen.resize(512, 300));
-+                    if (sameMenu) verify(game).setScreenAndShow(ordinary);
-+                    else verify(game, never()).setScreenAndShow(any());
++                    if (sameMenu) verify(gui).setScreen(ordinary);
++                    else verify(gui, never()).setScreen(any());
 +                    assertSame(carried, menu.getCarried());
 +                    assertEquals(3, menu.getCarried().getCount());
 +                    verify(player, never()).closeContainer();
@@ -15676,6 +15740,75 @@ index 0000000000000000000000000000000000000000..4e518ba9c11ef0a5ca9d8a64258194ed
 +        input.layout(root, draws, 100, 100);
 +    }
 +}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerOpeningFrameTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerOpeningFrameTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c9c7c02ed23cb91cb0dee6e36b9a0093dac3ebc
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerOpeningFrameTest.java
+@@ -0,0 +1,63 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.container;
++
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.Gui;
++import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
++import net.minecraft.client.player.LocalPlayer;
++import net.minecraft.world.entity.player.Player;
++import net.minecraft.world.inventory.AbstractContainerMenu;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++class NativeContainerOpeningFrameTest {
++    @BeforeAll
++    static void bootstrap() throws Exception {
++        NativePlayerPresentationTest.bootstrap();
++    }
++
++    @Test
++    void presentationSwapDrawsNoFrameWithoutTheLevel() throws Exception {
++        final var game = mock(Minecraft.class);
++        final var gui = mock(Gui.class);
++        final var player = mock(LocalPlayer.class);
++        final var menu = mock(AbstractContainerMenu.class);
++        final var screen = mock(AbstractContainerScreen.class);
++        when(screen.getMenu()).thenReturn(menu);
++        set(Minecraft.class, game, "gui", gui);
++        set(Minecraft.class, game, "player", player);
++        set(Player.class, player, "containerMenu", menu);
++        try (final var singleton = mockStatic(Minecraft.class)) {
++            singleton.when(Minecraft::getInstance).thenReturn(game);
++            BedrockNativeContainers.replace(screen);
++        }
++        // Minecraft.setScreenAndShow renders a frame without the level, which showed black behind the opening scene.
++        verify(game, never()).setScreenAndShow(any());
++        verify(gui).setScreen(screen);
++    }
++
++    @Test
++    void ordinaryWorkbenchStaysUndrawnOnlyForItsBoundedWait() {
++        final var wait = new NativeWorkbenchWait<Object>(10);
++        final Object first = new Object();
++        assertTrue(wait.hides(first, 100));
++        assertTrue(wait.hides(first, 109));
++        assertFalse(wait.hides(first, 110), "A presentation that never arrives must restore the ordinary screen");
++        final Object reopened = new Object();
++        assertTrue(wait.hides(reopened, 111), "Another opening starts its own wait");
++        assertFalse(wait.hides(reopened, 121));
++    }
++
++    private static void set(final Class<?> type, final Object owner, final String name, final Object value) throws Exception {
++        final var field = type.getDeclaredField(name);
++        field.setAccessible(true);
++        field.set(owner, value);
++    }
++}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerPresentationControllerTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerPresentationControllerTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..7ce2c247238ba44a8278a8d1437cf6b1b1dabcaf
@@ -17365,7 +17498,7 @@ index 0000000000000000000000000000000000000000..cc3769df0666a93e2335eaa20f9c0400
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeCookingScreenTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeCookingScreenTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..57acd79524f310a2e74d199bde4ea16cf4dd2bde
+index 0000000000000000000000000000000000000000..55ff7cbdf36d489369f5c2b1e6333edc47f2dbeb
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeCookingScreenTest.java
 @@ -0,0 +1,2851 @@
@@ -19092,7 +19225,7 @@ index 0000000000000000000000000000000000000000..57acd79524f310a2e74d199bde4ea16c
 +                    List.of(0, 2), f.sent.stream().map(NativeCookingAction::eventPhase).toList());
 +            f.screen.containerTick();
 +            assertEquals(2, f.sent.size());
-+            verify(f.game, times(1)).setScreenAndShow(f.ordinary);
++            verify(f.game.gui, times(1)).setScreen(f.ordinary);
 +            verify(f.player, never()).closeContainer();
 +            assertFalse(BedrockNativeContainers.replacing(f.menu));
 +        }
@@ -19110,7 +19243,7 @@ index 0000000000000000000000000000000000000000..57acd79524f310a2e74d199bde4ea16c
 +            f.screen.containerTick();
 +            assertSame(other, f.displayed.get());
 +            assertEquals(1, f.sent.size());
-+            verify(f.game, never()).setScreenAndShow(any());
++            verify(f.game.gui, never()).setScreen(any());
 +        }
 +    }
 +
@@ -19714,8 +19847,8 @@ index 0000000000000000000000000000000000000000..57acd79524f310a2e74d199bde4ea16c
 +                                    BedrockNativeContainers.screenInstalled(call.getArgument(0));
 +                                    return null;
 +                                })
-+                        .when(this.game)
-+                        .setScreenAndShow(any());
++                        .when(gui)
++                        .setScreen(any());
 +                final var implementation = mock(ViaFabricPlusBedrock.class);
 +                final var settings = mock(com.viaversion.viafabricplus.bedrock.settings.impl.BedrockSettings.class);
 +                @SuppressWarnings("unchecked")

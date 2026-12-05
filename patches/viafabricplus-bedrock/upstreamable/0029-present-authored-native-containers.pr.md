@@ -21,6 +21,10 @@ Prerequisites:
 
 Regression coverage includes `BedrockNativeContainerScreenTest`, `NativeContainerButtonTest`, `NativeContainerGeometryTest`, `NativeContainerInputTest`, and `NativeContainerDrawsTest`.
 
+Opening a presentation no longer draws a frame without the level. `NativeContainerOpeningFrameTest` covers the swap and the bounded workbench wait.
+60 fps BDS recordings, also with 150 ms added latency, show no black frame for survival and creative inventories, chests and crafting tables, and no ordinary crafting screen before the native one.
+The crafting table still shows nothing for 240 to 650 ms while core settles its recipe collections; native opens it within one frame.
+
 Three receiver regressions cover malformed replacements, unsupported preparation, and failure after replacement.
 Recovery restores the original ordinary screen with the same menu, carried stack, and slot contents.
 Installed direct and ViaProxy controls inject a supported legacy replacement and a render failure into a real chest.
