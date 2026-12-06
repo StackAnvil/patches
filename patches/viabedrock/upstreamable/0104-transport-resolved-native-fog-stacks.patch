@@ -5,7 +5,7 @@ Subject: [PATCH] feat(fog): transport resolved native fog settings
 
 Retain complete PLAYER_FOG snapshots and resolve commands, biome bindings,
 and data defaults against the connection-selected packs. Publish immutable
-version-3 snapshots after join and channel negotiation, including empty
+version-4 snapshots after join and channel negotiation, including empty
 command resets and late registrations. Preserve distance units and colors
 without inferring partial-field inheritance.
 
@@ -30,18 +30,25 @@ also establish blue 48-block air beneath an inherited water-only legacy
 binding, green 24-block data-default air after replacement, and restoration
 of modern red 32-block fog after legacy clearing. Captures stay private.
 
+Each snapshot also carries the surface_opacity that a biome's
+minecraft:water_appearance sets. The 1.26.60 vanilla client biomes set it
+only for warm oceans (0.55) and swamps (0.65); other biomes keep the
+native default, so the payload omits them. Paired native pools at 12
+blocks show the same contrast in plains, swamps, mangrove swamps and
+frozen oceans, and warm oceans draw at the lower opacity.
+
 Regressions cover composed resource-to-snapshot behavior, replacement,
 immutable ownership, command removal, codec bounds, late registration, and
-the compiled defaults under water-only and color-only default entries.
-Biome-boundary blending, remote legacy name cutoffs, and other render modes
-remain separate acceptance work.
+the compiled defaults under water-only and color-only default entries,
+and the vanilla water opacities. Biome-boundary blending, remote legacy
+name cutoffs, and other render modes remain separate acceptance work.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/FogState.java b/src/main/java/net/raphimc/viabedrock/api/model/FogState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4fb49af91be965d47bd50a2fbc067e9395964d23
+index 0000000000000000000000000000000000000000..a80a2de3ba50e931c6a64104d4c5028bc6c01df4
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/FogState.java
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,233 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -59,15 +66,18 @@ index 0000000000000000000000000000000000000000..4fb49af91be965d47bd50a2fbc067e93
 +import java.util.List;
 +import java.util.Map;
 +
-+/** Atomic command and biome settings resolved against this connection's selected resource packs. */
-+public record FogState(List<Layer> layers, Map<String, Layer> biomes, Map<String, Distance> defaults) {
++/**
++ * Atomic command and biome settings resolved against this connection's selected resource packs. It also carries each
++ * biome's client {@code surface_opacity}, which native blends across biome borders like the water surface color.
++ */
++public record FogState(List<Layer> layers, Map<String, Layer> biomes, Map<String, Distance> defaults, Map<String, Float> waterOpacity) {
 +
 +    public static final String CHANNEL = "viabedrock:fog";
-+    public static final int VERSION = 3;
++    public static final int VERSION = 4;
 +    public static final int MAX_LAYERS = 16;
 +    public static final int MAX_BIOMES = 1024;
 +    private static final int MAX_SETTINGS = 16;
-+    public static final FogState EMPTY = new FogState(List.of(), Map.of(), Map.of());
++    public static final FogState EMPTY = new FogState(List.of(), Map.of(), Map.of(), Map.of());
 +    public static final Type<FogState> TYPE = new Type<>(FogState.class) {
 +        @Override
 +        public FogState read(final ByteBuf buffer) {
@@ -88,10 +98,17 @@ index 0000000000000000000000000000000000000000..4fb49af91be965d47bd50a2fbc067e93
 +                }
 +            }
 +            final Map<String, Distance> defaults = readDistances(buffer);
++            final int opacityCount = boundedCount(buffer, MAX_BIOMES);
++            final Map<String, Float> waterOpacity = new LinkedHashMap<>();
++            for (int i = 0; i < opacityCount; i++) {
++                if (waterOpacity.put(Types.STRING.read(buffer), buffer.readFloat()) != null) {
++                    throw new IllegalArgumentException("Duplicate water opacity biome");
++                }
++            }
 +            if (buffer.isReadable()) {
 +                throw new IllegalArgumentException("Unexpected fog payload fields");
 +            }
-+            return new FogState(layers, biomes, defaults);
++            return new FogState(layers, biomes, defaults, waterOpacity);
 +        }
 +
 +        @Override
@@ -107,6 +124,11 @@ index 0000000000000000000000000000000000000000..4fb49af91be965d47bd50a2fbc067e93
 +                writeLayer(buffer, entry.getValue());
 +            }
 +            writeDistances(buffer, state.defaults);
++            Types.VAR_INT.writePrimitive(buffer, state.waterOpacity.size());
++            for (final Map.Entry<String, Float> entry : state.waterOpacity.entrySet()) {
++                Types.STRING.write(buffer, entry.getKey());
++                buffer.writeFloat(entry.getValue());
++            }
 +        }
 +
 +        private static Layer readLayer(final ByteBuf buffer) {
@@ -179,6 +201,25 @@ index 0000000000000000000000000000000000000000..4fb49af91be965d47bd50a2fbc067e93
 +        }
 +        biomes = Map.copyOf(canonical);
 +        defaults = immutableDistances(defaults);
++        if (waterOpacity.size() > MAX_BIOMES) {
++            throw new IllegalArgumentException("Too many water opacity biomes");
++        }
++        final Map<String, Float> opacity = new LinkedHashMap<>();
++        for (final Map.Entry<String, Float> entry : waterOpacity.entrySet()) {
++            final float value = entry.getValue();
++            if (entry.getKey().isEmpty() || entry.getKey().length() > 256 || !(value >= 0 && value <= 1)) {
++                throw new IllegalArgumentException("Invalid water opacity");
++            }
++            if (opacity.put(Key.namespaced(entry.getKey()), value) != null) {
++                throw new IllegalArgumentException("Duplicate water opacity biome");
++            }
++        }
++        waterOpacity = Map.copyOf(opacity);
++    }
++
++    /** A state without per-biome water opacity, so every biome takes the native default. */
++    public FogState(final List<Layer> layers, final Map<String, Layer> biomes, final Map<String, Distance> defaults) {
++        this(layers, biomes, defaults, Map.of());
 +    }
 +
 +    private static Map<String, Distance> immutableDistances(final Map<String, Distance> distances) {
@@ -242,7 +283,7 @@ index 0000000000000000000000000000000000000000..4fb49af91be965d47bd50a2fbc067e93
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BiomeDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BiomeDefinitions.java
-index 01876acf277fe17a6fd991356a1bf33e38930712..fdbd8d48cd04de57ad807b89f8df2dc318e2625e 100644
+index 01876acf277fe17a6fd991356a1bf33e38930712..86298d4d2bf8319b644fcc4e88eaa8e327eae1bf 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BiomeDefinitions.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BiomeDefinitions.java
 @@ -39,13 +39,26 @@ public class BiomeDefinitions {
@@ -275,7 +316,25 @@ index 01876acf277fe17a6fd991356a1bf33e38930712..fdbd8d48cd04de57ad807b89f8df2dc3
              }
              for (String biomePath : pack.content().getFilesDeep("biomes/", ".json")) {
                  try {
-@@ -83,6 +96,39 @@ public class BiomeDefinitions {
+@@ -58,7 +71,16 @@ public class BiomeDefinitions {
+                             biomeDefinition.skyColor = Integer.parseInt(components.getAsJsonObject("minecraft:sky_color").get("sky_color").getAsString().substring(1, 7), 16);
+                         }
+                         if (components.has("minecraft:water_appearance")) {
+-                            biomeDefinition.waterSurfaceColor = Integer.parseInt(components.getAsJsonObject("minecraft:water_appearance").get("surface_color").getAsString().substring(1, 7), 16);
++                            final JsonObject water = components.getAsJsonObject("minecraft:water_appearance");
++                            if (water.has("surface_color")) {
++                                biomeDefinition.waterSurfaceColor = Integer.parseInt(water.get("surface_color").getAsString().substring(1, 7), 16);
++                            }
++                            if (water.has("surface_opacity")) {
++                                final float opacity = water.get("surface_opacity").getAsFloat();
++                                if (Float.isFinite(opacity) && opacity >= 0 && opacity <= 1) {
++                                    biomeDefinition.waterSurfaceOpacity = opacity;
++                                }
++                            }
+                         }
+                         if (components.has("minecraft:fog_appearance")) {
+                             biomeDefinition.fog = Key.namespaced(components.getAsJsonObject("minecraft:fog_appearance").get("fog_identifier").getAsString());
+@@ -83,6 +105,39 @@ public class BiomeDefinitions {
          this.fogBindings = Map.copyOf(bindings);
      }
  
@@ -315,7 +374,7 @@ index 01876acf277fe17a6fd991356a1bf33e38930712..fdbd8d48cd04de57ad807b89f8df2dc3
      private void loadLegacyFog(final ResourcePack pack, final Map<String, List<String>> bindings) {
          try {
              final JsonObject biomes = pack.content().getJson("biomes_client.json").getAsJsonObject("biomes");
-@@ -116,6 +162,21 @@ public class BiomeDefinitions {
+@@ -116,6 +171,21 @@ public class BiomeDefinitions {
          return this.defaultFog;
      }
  
@@ -337,6 +396,26 @@ index 01876acf277fe17a6fd991356a1bf33e38930712..fdbd8d48cd04de57ad807b89f8df2dc3
      public BiomeDefinition get(final String name) {
          return this.biomes.get(Key.namespaced(name));
      }
+@@ -129,6 +199,7 @@ public class BiomeDefinitions {
+         private final String name;
+         private Integer skyColor;
+         private Integer waterSurfaceColor;
++        private Float waterSurfaceOpacity;
+         private String fog;
+ 
+         public BiomeDefinition(final String name) {
+@@ -147,6 +218,11 @@ public class BiomeDefinitions {
+             return this.waterSurfaceColor;
+         }
+ 
++        /** The {@code surface_opacity} of {@code minecraft:water_appearance}, or null when the biome does not set one. */
++        public Float waterSurfaceOpacity() {
++            return this.waterSurfaceOpacity;
++        }
++
+         public String fog() {
+             return this.fog;
+         }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java
 index 00e7f86d3ce0e4c594ea2d714e92c2b35708ff85..3ad4c9b80910bda8ac0873de6bb2f68a47d81c67 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java
@@ -553,10 +632,10 @@ index 776b18d59efa6e5d1d282ac3cfdd1930cbb832fa..06514dfb03ca4b6658ca99dc8c331168
          protocol.cancelClientbound(ClientboundBedrockPackets.LESSON_PROGRESS); // Not relevant (Education Edition)
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/FogStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/FogStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..65135705973eef6ab6f31f64fabf8fe5ad5a0c9e
+index 0000000000000000000000000000000000000000..a2a09a4acdb909a392a535e231d6ec44b9d69efa
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/FogStorage.java
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,118 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -622,7 +701,17 @@ index 0000000000000000000000000000000000000000..65135705973eef6ab6f31f64fabf8fe5
 +        return new FogState(this.identifiers.stream().map(identifier -> {
 +            final FogDefinitions.FogDefinition definition = definitions.get(identifier);
 +            return new FogState.Layer(identifier, definition == null ? Map.of() : definition.distances());
-+        }).toList(), biomes, defaults(resources.getBiomes(), defaults));
++        }).toList(), biomes, defaults(resources.getBiomes(), defaults), waterOpacity(resources.getBiomes()));
++    }
++
++    private static Map<String, Float> waterOpacity(final BiomeDefinitions biomes) {
++        final Map<String, Float> opacity = new LinkedHashMap<>();
++        for (final BiomeDefinitions.BiomeDefinition biome : biomes.biomes().values()) {
++            if (biome.waterSurfaceOpacity() != null) {
++                opacity.put(biome.name(), biome.waterSurfaceOpacity());
++            }
++        }
++        return opacity;
 +    }
 +
 +    /**
@@ -667,10 +756,10 @@ index 0000000000000000000000000000000000000000..65135705973eef6ab6f31f64fabf8fe5
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/FogStateTest.java b/src/test/java/net/raphimc/viabedrock/api/model/FogStateTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1314057d8fa9f2e2b8812ab0ee923be802d24fa5
+index 0000000000000000000000000000000000000000..93e43bee2201d8239de19f357aca465cf1fba327
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/FogStateTest.java
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,112 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -739,7 +828,7 @@ index 0000000000000000000000000000000000000000..1314057d8fa9f2e2b8812ab0ee923be8
 +        final var defaults = new HashMap<String, FogState.Distance>();
 +        biomes.put("the_end", new FogState.Layer("test:red", Map.of("air", distance)));
 +        defaults.put("water", new FogState.Distance(0, 8, 0, false));
-+        final var state = new FogState(List.of(), biomes, defaults);
++        final var state = new FogState(List.of(), biomes, defaults, Map.of("warm_ocean", 0.55F));
 +        biomes.clear();
 +        defaults.clear();
 +        final var buffer = Unpooled.buffer();
@@ -749,6 +838,8 @@ index 0000000000000000000000000000000000000000..1314057d8fa9f2e2b8812ab0ee923be8
 +            assertEquals(state, decoded);
 +            assertEquals(distance, decoded.biomes().get("minecraft:the_end").distances().get("air"));
 +            assertEquals(8, decoded.defaults().get("water").end(192));
++            assertEquals(Map.of("minecraft:warm_ocean", 0.55F), decoded.waterOpacity());
++            assertThrows(IllegalArgumentException.class, () -> new FogState(List.of(), Map.of(), Map.of(), Map.of("warm_ocean", 1.5F)));
 +            biomes.put("the_end", state.biomes().get("minecraft:the_end"));
 +            biomes.put("minecraft:the_end", state.biomes().get("minecraft:the_end"));
 +            assertThrows(IllegalArgumentException.class, () -> new FogState(List.of(), biomes, Map.of()));
@@ -918,10 +1009,10 @@ index 05383c57dc6afc18acd154b90f6b6939781bdbdf..658e165229284dae6b49bd3a2330c4e5
  
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/FogStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/FogStorageTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6f727482b99b1cfc5f198af640f308d1ef35d6d2
+index 0000000000000000000000000000000000000000..0307f56b570205700f119d7bba3195c8b5d4effd
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/FogStorageTest.java
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,226 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -1063,6 +1154,14 @@ index 0000000000000000000000000000000000000000..6f727482b99b1cfc5f198af640f308d1
 +        assertFalse(state.biomes().get("minecraft:plains").distances().containsKey("air"));
 +        assertTrue(state.biomes().get("minecraft:meadow").distances().containsKey("air"));
 +        assertEquals(new FogState.Distance(0.92F, 1F, 0xABD2FF, true), state.defaults().get("air"));
++    }
++
++    @Test
++    void vanillaWarmOceanPublishesItsLowerWaterOpacityAndUnsetBiomesKeepTheDefault() throws IOException, URISyntaxException {
++        final var opacity = new FogStorage(mock(UserConnection.class)).snapshot(vanillaResources()).waterOpacity();
++        assertEquals(0.55F, opacity.get("minecraft:warm_ocean"));
++        assertEquals(0.65F, opacity.get("minecraft:swampland"));
++        assertFalse(opacity.containsKey("minecraft:plains"));
 +    }
 +
 +    private static FogState.Distance command(final FogState state, final String medium) {
