@@ -31,6 +31,6 @@ The recordings verify cancellation after 20 server ticks and restoration of the 
 
 Paired native Fancy frames at noon and midnight cover night vision, blindness and darkness, alone and combined, in air, water, lava with fire resistance and powder snow. 30 fps captures cover the darkness pulse, effect fades and the night vision flicker before expiry.
 
-Paired frames of white concrete under uniform block light, a line light, a point light and a sky light slit establish the terrain sampling rule. The vanilla and Indigo terrain paths take the rule. Java still samples the image per vertex where native samples per pixel, and Sodium's terrain pipeline is not covered.
+Paired frames of white concrete under uniform block light, a line light, a point light and a sky light slit establish the terrain sampling rule. The vanilla, Indigo and Sodium terrain paths take the rule; Iris with shaders off uses Sodium's path. Java still samples the image per vertex where native samples per pixel.
 The builders' caller-supplied remap flag and brightening term, enhanced lighting, resource-pack lighting overrides, and full sky sampling remain open.
 The [owning patch](0014-reproduce-the-native-bedrock-classic-lightmap.patch) retains implementation rationale and versioned evidence.
