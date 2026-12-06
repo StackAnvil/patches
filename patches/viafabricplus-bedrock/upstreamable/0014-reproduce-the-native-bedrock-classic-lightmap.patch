@@ -122,10 +122,18 @@ parts:
   native draws (165, 158, 136).
 - Face shading matches: pillar faces at sky light 15 give 0.8 for north
   and south and 0.6 for east and west in both clients.
-- Ambient occlusion next to one wall matches Java's four-cell average
-  (0.6 to 1.0 across the tile, within 2.5 RGB). Native two-wall corners
-  draw up to 7 RGB brighter. That rule is not established, so Java's
-  ambient occlusion stays.
+- Ambient occlusion corner values match Java's four-cell average (0.6
+  to 1.0 across the tile, within 2.5 RGB). The corners that differed
+  came from the triangle split, not from the corner rule. Fitting each
+  shaded face of white concrete pillars, steps and inner corners against
+  bilinear and both diagonal splits gives rms 0.3 to 0.55 RGB for one
+  diagonal and 2.4 to 3.9 for the others. Sum-based and darkest-vertex
+  splits contradict the east and south cases. Native splits each face
+  along a fixed diagonal:
+  up (minX, minZ)-(maxX, maxZ) and down (maxX, minZ)-(minX, maxZ),
+  like Java; south (minX, maxY)-(maxX, minY), like Java;
+  north (minX, maxY)-(maxX, minY), east (minZ, maxY)-(maxZ, minY) and
+  west (maxZ, maxY)-(minZ, minY), the other diagonal from Java's.
 
 The renderchunk shader is in an encrypted material.bin, so the sampling
 coordinate comes from the captures. The image builder 0x145aee4c0 (REA
@@ -140,9 +148,26 @@ linear, clamp to edge) reads at level / 15. Other draws keep Java's
 coordinates. Activating or leaving the native light image rebuilds
 compiled sections. Across 100 paired samples the rms difference fell
 from 11.1 to 1.5 RGB, and the point light tile now draws
-(165, 159, 137). Java still samples the image per vertex where native
-samples per pixel, so a face with a steep gradient near levels 12 and
-13 can still differ by up to 11 RGB.
+(165, 159, 137).
+
+Terrain samples the light image per pixel, like native. Section
+pipelines use bedrock_terrain shaders that pass the light coordinate to
+the fragment stage instead of the sampled color. Java's per-vertex
+sample blended the vertex colors and drew a face with a steep gradient
+near levels 12 and 13 up to 11 RGB darker. Paired frames of a light
+gradient fell from 2.09 to 0.28 RGB rms, and a floor lit by wall
+torches from 1.78 to 0.33.
+
+Java splits every quad between vertices 0 and 2. For north, east and
+west faces the meshes now start each quad one vertex later, so the
+split takes native's diagonal with unchanged corner values. Indigo
+remaps the vertex index in QuadViewImpl.buffer, and Sodium remaps it
+in BlockRenderer.bufferQuad. Paired frames of corner-shaded walls fell
+from up to 2.68 to at most 0.32 RGB rms on the vanilla renderer (north
+pillar face 2.68 to 0.24, worst pixel window -16.4 before). Up and down faces stay
+unchanged. Water surfaces keep Java's light for each face: a smoothed
+fluid light made dark-room water differ more from native (8.2 to 13.6
+RGB rms), so it is not ported.
 
 Sodium 0.9.2 (the Fabulously Optimized 26.3 pin) meshes sections without
 BlockModelLighter or BufferBuilder, so optional compat mixins apply the
@@ -159,6 +184,15 @@ frames of the same floors with Fabulously Optimized against native
 14.7 to 1.95 RGB rms (point light 22.7 to 3.0); block light 12 now
 draws (190, 191, 183) like native, and Sodium matches the vanilla
 renderer within 0.09 RGB rms.
+
+Sodium's chunk shader is derived from Sodium's own source at load: the
+vertex stage passes _vert_tex_light_coord on, and the fragment stage
+samples u_LightTex per pixel. The new varying takes the next free
+location in each stage, because Sodium Extra adds locations 4 and 5
+and an overlap fails to link. If the source changes, the original
+shader stays. With Fabulously Optimized the light gradient fell from
+2.09 to 0.28 RGB rms, and corner-shaded walls match native within 0.6
+RGB rms (worst pixel window 2.5 RGB).
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockLightmapState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockLightmapState.java
 new file mode 100644
@@ -197,6 +231,98 @@ index 0000000000000000000000000000000000000000..4ef4980d94061cdcc6ada8978a677f7b
 +    float viaFabricPlusBedrock$thunder();
 +    int viaFabricPlusBedrock$skyFlash();
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/indigo/MixinIndigoTerrainQuadSplit.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/indigo/MixinIndigoTerrainQuadSplit.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..db5cd302df4f7112a59f8c3038f9b8d4cc20c774
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/indigo/MixinIndigoTerrainQuadSplit.java
+@@ -0,0 +1,86 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.compat.indigo;
++
++import com.mojang.blaze3d.vertex.VertexConsumer;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockTerrainLight;
++import net.minecraft.core.Direction;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Pseudo;
++import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.Unique;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.ModifyArg;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++/** Emits Indigo's terrain quads in the native triangle split by reading each emitted vertex from its rotated index. */
++@Pseudo
++@Mixin(targets = "net.fabricmc.fabric.impl.client.indigo.renderer.mesh.QuadViewImpl", remap = false)
++public abstract class MixinIndigoTerrainQuadSplit {
++    @Unique
++    private static final String BUFFER = "buffer(ILcom/mojang/blaze3d/vertex/VertexConsumer;)V";
++    @Unique
++    private Direction bedrock$splitFace;
++
++    @Shadow
++    public abstract Direction lightFace();
++
++    @Inject(method = BUFFER, at = @At("HEAD"))
++    private void nativeSplitFace(final int flags, final VertexConsumer consumer, final CallbackInfo ci) {
++        bedrock$splitFace = BedrockTerrainLight.active() ? this.lightFace() : null;
++    }
++
++    @ModifyArg(method = BUFFER, at = @At(value = "INVOKE", target = "Lnet/fabricmc/fabric/impl/client/indigo/renderer/mesh/QuadViewImpl;x(I)F"), index = 0)
++    private int nativeXVertex(final int vertex) {
++        return bedrock$vertex(vertex);
++    }
++
++    @ModifyArg(method = BUFFER, at = @At(value = "INVOKE", target = "Lnet/fabricmc/fabric/impl/client/indigo/renderer/mesh/QuadViewImpl;y(I)F"), index = 0)
++    private int nativeYVertex(final int vertex) {
++        return bedrock$vertex(vertex);
++    }
++
++    @ModifyArg(method = BUFFER, at = @At(value = "INVOKE", target = "Lnet/fabricmc/fabric/impl/client/indigo/renderer/mesh/QuadViewImpl;z(I)F"), index = 0)
++    private int nativeZVertex(final int vertex) {
++        return bedrock$vertex(vertex);
++    }
++
++    @ModifyArg(method = BUFFER, at = @At(value = "INVOKE", target = "Lnet/fabricmc/fabric/impl/client/indigo/renderer/mesh/QuadViewImpl;color(I)I"), index = 0)
++    private int nativeColorVertex(final int vertex) {
++        return bedrock$vertex(vertex);
++    }
++
++    @ModifyArg(method = BUFFER, at = @At(value = "INVOKE", target = "Lnet/fabricmc/fabric/impl/client/indigo/renderer/mesh/QuadViewImpl;u(I)F"), index = 0)
++    private int nativeUVertex(final int vertex) {
++        return bedrock$vertex(vertex);
++    }
++
++    @ModifyArg(method = BUFFER, at = @At(value = "INVOKE", target = "Lnet/fabricmc/fabric/impl/client/indigo/renderer/mesh/QuadViewImpl;v(I)F"), index = 0)
++    private int nativeVVertex(final int vertex) {
++        return bedrock$vertex(vertex);
++    }
++
++    @ModifyArg(method = BUFFER, at = @At(value = "INVOKE", target = "Lnet/fabricmc/fabric/impl/client/indigo/renderer/mesh/QuadViewImpl;lightmap(I)I"), index = 0)
++    private int nativeLightVertex(final int vertex) {
++        return bedrock$vertex(vertex);
++    }
++
++    @ModifyArg(method = BUFFER, at = @At(value = "INVOKE", target = "Lnet/fabricmc/fabric/impl/client/indigo/renderer/mesh/QuadViewImpl;hasNormal(I)Z"), index = 0)
++    private int nativeHasNormalVertex(final int vertex) {
++        return bedrock$vertex(vertex);
++    }
++
++    @ModifyArg(method = BUFFER, at = @At(value = "INVOKE", target = "Lnet/fabricmc/fabric/impl/client/indigo/renderer/mesh/QuadViewImpl;copyNormal(ILorg/joml/Vector3f;)Lorg/joml/Vector3f;"), index = 0)
++    private int nativeNormalVertex(final int vertex) {
++        return bedrock$vertex(vertex);
++    }
++
++    @Unique
++    private int bedrock$vertex(final int vertex) {
++        return bedrock$splitFace == null ? vertex : BedrockTerrainLight.quadVertex(bedrock$splitFace, vertex);
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/indigo/MixinIndigoTerrainVertexLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/indigo/MixinIndigoTerrainVertexLight.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d5aa1f8816e6f17435572566d485dfa208cd5adc
@@ -232,6 +358,27 @@ index 0000000000000000000000000000000000000000..d5aa1f8816e6f17435572566d485dfa2
 +        return BedrockTerrainLight.vertexLight(first, second, third, fourth);
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumQuadFace.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumQuadFace.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6f53a2a69b8c7b4491babb403a295d0dd9d22c5
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumQuadFace.java
+@@ -0,0 +1,15 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.compat.sodium;
++
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockSodiumQuadFace;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Pseudo;
++
++@Pseudo
++@Mixin(targets = "net.caffeinemc.mods.sodium.client.render.model.QuadViewImpl", remap = false)
++public abstract class MixinSodiumQuadFace implements BedrockSodiumQuadFace {
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainLightCoords.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainLightCoords.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..81ebfa1e8d316f776e30362b1e136b183f10e044
@@ -262,6 +409,113 @@ index 0000000000000000000000000000000000000000..81ebfa1e8d316f776e30362b1e136b18
 +    @ModifyVariable(method = "encodeLight(I)I", at = @At("HEAD"), argsOnly = true)
 +    private static int nativeSampleCoords(final int lightCoords) {
 +        return BedrockTerrainLight.active() ? BedrockTerrainLight.sampleCoords(lightCoords) : lightCoords;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainPixelLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainPixelLight.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e520bf340b9f5c16f4b768510cd8681d1e6052e1
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainPixelLight.java
+@@ -0,0 +1,23 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.compat.sodium;
++
++import com.llamalad7.mixinextras.injector.ModifyReturnValue;
++import com.mojang.renderpearl.api.pipeline.RenderPipeline;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockTerrainPipelines;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Pseudo;
++import org.spongepowered.asm.mixin.injection.At;
++
++/** Sodium's chunk shaders also sample the light image per vertex; draw with the per-fragment variant instead. */
++@Pseudo
++@Mixin(targets = "net.caffeinemc.mods.sodium.client.render.chunk.ShaderChunkRenderer", remap = false)
++public abstract class MixinSodiumTerrainPixelLight {
++    @ModifyReturnValue(method = "compileProgram", at = @At("RETURN"))
++    private RenderPipeline nativePixelLight(final RenderPipeline pipeline) {
++        return BedrockTerrainPipelines.select(pipeline);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainQuadSplit.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainQuadSplit.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b79020e22320e6649f23bfa9ebd60136b14464bf
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainQuadSplit.java
+@@ -0,0 +1,37 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.compat.sodium;
++
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockSodiumQuadFace;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockTerrainLight;
++import net.minecraft.core.Direction;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Pseudo;
++import org.spongepowered.asm.mixin.Unique;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Coerce;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.ModifyArg;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++/** Emits Sodium's terrain quads in the native triangle split. */
++@Pseudo
++@Mixin(targets = "net.caffeinemc.mods.sodium.client.render.chunk.compile.pipeline.BlockRenderer", remap = false)
++public abstract class MixinSodiumTerrainQuadSplit {
++    @Unique
++    private Direction bedrock$splitFace;
++
++    @Inject(method = "bufferQuad", at = @At("HEAD"))
++    private void nativeSplitFace(@Coerce final Object quad, final float[] brightness, @Coerce final Object material, final CallbackInfo ci) {
++        bedrock$splitFace = BedrockTerrainLight.active() ? ((BedrockSodiumQuadFace) quad).getLightFace() : null;
++    }
++
++    @ModifyArg(method = "bufferQuad", at = @At(value = "INVOKE",
++            target = "Lnet/caffeinemc/mods/sodium/client/model/quad/properties/ModelQuadOrientation;getVertexIndex(I)I"))
++    private int nativeVertex(final int vertex) {
++        return bedrock$splitFace == null ? vertex : BedrockTerrainLight.quadVertex(bedrock$splitFace, vertex);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainShaderSource.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainShaderSource.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe92b01bb80a7a0f3c2d067266f144628ed21e5b
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainShaderSource.java
+@@ -0,0 +1,29 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.compat.sodium;
++
++import com.llamalad7.mixinextras.injector.ModifyReturnValue;
++import com.mojang.renderpearl.api.pipeline.ShaderType;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockTerrainPipelines;
++import net.minecraft.client.renderer.ShaderManager;
++import net.minecraft.resources.Identifier;
++import org.jspecify.annotations.Nullable;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.injection.At;
++
++/** Builds the per-fragment Sodium chunk shader from the loaded Sodium source. */
++@Mixin(ShaderManager.Configs.class)
++public abstract class MixinSodiumTerrainShaderSource {
++    @Shadow public abstract @Nullable String getShader(Identifier id, ShaderType type);
++
++    @ModifyReturnValue(method = "getShader", at = @At("RETURN"))
++    private @Nullable String nativePixelLight(final @Nullable String source, final Identifier id, final ShaderType type) {
++        if (source != null || !BedrockTerrainPipelines.SODIUM_PIXEL_LIGHT.equals(id)) return source;
++        final String sodium = this.getShader(BedrockTerrainPipelines.SODIUM, type);
++        return sodium == null ? null : BedrockTerrainPipelines.sodiumSource(sodium, type);
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainVertexLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/sodium/MixinSodiumTerrainVertexLight.java
@@ -438,10 +692,10 @@ index 0000000000000000000000000000000000000000..e7ea2739377874bd09e9218b5f93ccb8
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockLightmapPipelines.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockLightmapPipelines.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e6ec4dc7f67b922c8f09d404085a4f07b19a45e
+index 0000000000000000000000000000000000000000..7d6f53822a95cea83afb4d8fcecebb6cde11e99c
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockLightmapPipelines.java
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,28 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -452,6 +706,7 @@ index 0000000000000000000000000000000000000000..4e6ec4dc7f67b922c8f09d404085a4f0
 +import com.llamalad7.mixinextras.injector.ModifyReturnValue;
 +import com.mojang.renderpearl.api.pipeline.RenderPipeline;
 +import com.viaversion.viafabricplus.bedrock.render.light.BedrockLightmapRenderer;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockTerrainPipelines;
 +import net.minecraft.client.renderer.RenderPipelines;
 +import org.spongepowered.asm.mixin.Mixin;
 +import org.spongepowered.asm.mixin.injection.At;
@@ -465,6 +720,7 @@ index 0000000000000000000000000000000000000000..4e6ec4dc7f67b922c8f09d404085a4f0
 +    private static List<RenderPipeline> includeNative(final List<RenderPipeline> pipelines) {
 +        final var result = new ArrayList<>(pipelines);
 +        result.add(BedrockLightmapRenderer.PIPELINE);
++        result.addAll(BedrockTerrainPipelines.required());
 +        return result;
 +    }
 +}
@@ -654,6 +910,62 @@ index 0000000000000000000000000000000000000000..f877174f47cbd427e650c235e33f06b8
 +    @ModifyVariable(method = "addVertex(FFFIFFIIFFF)V", at = @At("HEAD"), argsOnly = true, ordinal = 2)
 +    private int nativeSampleCoords(final int lightCoords) {
 +        return this.blockFormat && BedrockTerrainLight.active() ? BedrockTerrainLight.sampleCoords(lightCoords) : lightCoords;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainOitPixelLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainOitPixelLight.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ce7ce78d6c9dcc8a9bebd1985b45ed82e1a6895
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainOitPixelLight.java
+@@ -0,0 +1,23 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
++import com.mojang.renderpearl.api.pipeline.RenderPipeline;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockTerrainPipelines;
++import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++
++@Mixin(ChunkSectionsToRender.class)
++public abstract class MixinBedrockTerrainOitPixelLight {
++    // Order-independent transparency draws translucent terrain through its own pipeline set.
++    @ModifyExpressionValue(method = "renderOit", at = @At(value = "INVOKE",
++            target = "Lnet/minecraft/client/renderer/oit/OitPipelineSet;getPipeline(Lnet/minecraft/client/renderer/oit/OitStage;)Lcom/mojang/renderpearl/api/pipeline/RenderPipeline;"))
++    private RenderPipeline nativePixelLight(final RenderPipeline pipeline) {
++        return BedrockTerrainPipelines.select(pipeline);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainPixelLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainPixelLight.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5c247d3b05430f57c8a452109405de5f712ed81d
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainPixelLight.java
+@@ -0,0 +1,21 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.llamalad7.mixinextras.injector.ModifyReturnValue;
++import com.mojang.renderpearl.api.pipeline.RenderPipeline;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockTerrainPipelines;
++import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++
++@Mixin(ChunkSectionLayer.class)
++public abstract class MixinBedrockTerrainPixelLight {
++    @ModifyReturnValue(method = "pipeline", at = @At("RETURN"))
++    private RenderPipeline nativePixelLight(final RenderPipeline pipeline) {
++        return BedrockTerrainPipelines.select(pipeline);
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainVertexLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainVertexLight.java
@@ -1143,18 +1455,39 @@ index 0000000000000000000000000000000000000000..87d80cf1dc1b75e48dae08fdb222d1df
 +        this.uniforms.close();
 +    }
 +}
-diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLight.java
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockSodiumQuadFace.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockSodiumQuadFace.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6d2d681bf340cea64b05d0a72b2650636bb61919
+index 0000000000000000000000000000000000000000..e939701c2886fc018f3e7e0d99dc2f083b08a640
 --- /dev/null
-+++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLight.java
-@@ -0,0 +1,60 @@
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockSodiumQuadFace.java
+@@ -0,0 +1,13 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
 + * SPDX-License-Identifier: GPL-3.0-or-later
 + */
 +package com.viaversion.viafabricplus.bedrock.render.light;
++
++import net.minecraft.core.Direction;
++
++/** Sodium's quad light face, which Sodium's quad view already provides under this name. */
++public interface BedrockSodiumQuadFace {
++    Direction getLightFace();
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLight.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1a5513ab6159e8716c643fe1157e4baea5197e3
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLight.java
+@@ -0,0 +1,72 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.light;
++
++import net.minecraft.core.Direction;
 +
 +/**
 + * How native classic terrain reads the light image. Each vertex keeps the per-channel maximum of the cells around it,
@@ -1193,6 +1526,16 @@ index 0000000000000000000000000000000000000000..6d2d681bf340cea64b05d0a72b265063
 +                emissive(fourth, fourthEmissive));
 +    }
 +
++    /**
++     * The quad vertex to emit at {@code vertex}. Quads draw as two triangles split between their first and third
++     * vertices, so the split decides how corner shading spreads across a face. Native classic terrain splits north,
++     * east and west faces along the other diagonal than Java's face vertex order, so those faces start one vertex
++     * later. The same rule keeps the winding.
++     */
++    public static int quadVertex(final Direction face, final int vertex) {
++        return face == Direction.NORTH || face == Direction.EAST || face == Direction.WEST ? vertex + 1 & 3 : vertex;
++    }
++
 +    private static int emissive(final int light, final boolean emissive) {
 +        return emissive ? light & 0xFF0000 | FULL_BLOCK_LIGHT : light;
 +    }
@@ -1207,6 +1550,124 @@ index 0000000000000000000000000000000000000000..6d2d681bf340cea64b05d0a72b265063
 +
 +    private static int coordinate(final int value) {
 +        return Math.clamp(Math.round(value * 16F / 15F) - 8, 0, 255);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPipelines.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPipelines.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..293c453cac3aba95f4c316caccb341f99758de20
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPipelines.java
+@@ -0,0 +1,112 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.light;
++
++import com.mojang.renderpearl.api.pipeline.ColorTargetState;
++import com.mojang.renderpearl.api.pipeline.RenderPipeline;
++import com.mojang.renderpearl.api.pipeline.ShaderType;
++import com.mojang.renderpearl.api.vertex.VertexFormat;
++import java.util.EnumMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.regex.Pattern;
++import net.minecraft.client.renderer.RenderPipelines;
++import net.minecraft.resources.Identifier;
++import org.apache.logging.log4j.LogManager;
++import org.apache.logging.log4j.Logger;
++
++/**
++ * Terrain pipelines that read the light image per fragment. Native classic terrain samples the image per pixel from
++ * interpolated light levels, while Java's terrain shaders sample it per vertex and interpolate the colors, which
++ * darkens steep gradients. The variants keep every pipeline setting and swap only the shaders.
++ */
++public final class BedrockTerrainPipelines {
++    private static final String NAMESPACE = "viafabricplus-bedrock";
++    private static final Logger LOGGER = LogManager.getLogger("Bedrock terrain light");
++    public static final Identifier SODIUM = Identifier.fromNamespaceAndPath("sodium", "blocks/block_layer_opaque");
++    public static final Identifier SODIUM_PIXEL_LIGHT = Identifier.fromNamespaceAndPath(NAMESPACE, "sodium/block_layer_opaque");
++    private static final Map<Identifier, Identifier> SHADERS = Map.of(
++        Identifier.withDefaultNamespace("core/terrain"), Identifier.fromNamespaceAndPath(NAMESPACE, "core/bedrock_terrain"),
++        SODIUM, SODIUM_PIXEL_LIGHT);
++    private static final Pattern SODIUM_VERTEX_OUT = Pattern.compile("(?m)^(\\s*layout\\s*\\(\\s*location\\s*=\\s*\\d+\\s*\\)\\s*out\\s+vec2\\s+v_TexCoord\\s*;)");
++    private static final Pattern SODIUM_FRAGMENT_IN = Pattern.compile("(?m)^(\\s*layout\\s*\\(\\s*location\\s*=\\s*\\d+\\s*\\)\\s*in\\s+vec2\\s+v_TexCoord\\s*;)");
++    private static final Pattern INTERFACE_LOCATION = Pattern.compile("layout\\s*\\(\\s*location\\s*=\\s*(\\d+)\\s*\\)\\s*(in|out)\\b");
++    private static final String SODIUM_VERTEX_LIGHT = "_vert_color * texture(u_LightTex, _vert_tex_light_coord)";
++    private static final String SODIUM_FRAGMENT_COLOR = "color *= v_Color;";
++    private static final Map<RenderPipeline, RenderPipeline> VARIANTS = new ConcurrentHashMap<>();
++
++    private BedrockTerrainPipelines() {
++    }
++
++    /** Returns the per-fragment variant while the native light image is active. */
++    public static RenderPipeline select(final RenderPipeline pipeline) {
++        return BedrockTerrainLight.active() ? variant(pipeline) : pipeline;
++    }
++
++    /** Vanilla section pipelines, compiled with the other required pipelines so a shader error shows on reload. */
++    public static List<RenderPipeline> required() {
++        return List.of(RenderPipelines.SOLID_TERRAIN, RenderPipelines.SOLID_TERRAIN_MULTIDRAW, RenderPipelines.CUTOUT_TERRAIN,
++            RenderPipelines.CUTOUT_TERRAIN_MULTIDRAW, RenderPipelines.TRANSLUCENT_TERRAIN, RenderPipelines.TRANSLUCENT_TERRAIN_MULTIDRAW)
++            .stream().map(BedrockTerrainPipelines::variant).toList();
++    }
++
++    /**
++     * Derives the per-fragment Sodium chunk shader from Sodium's own source instead of shipping a copy: the vertex
++     * stage passes the light coordinate on, and the fragment stage samples the light image with it. The new varying
++     * takes the location after the last one in the source, since other mods add varyings too: Sodium Extra adds
++     * locations 4 and 5 to both stages. If the source no longer has the expected lines, the original shader is kept.
++     */
++    public static String sodiumSource(final String source, final ShaderType type) {
++        final int location = nextLocation(source, type == ShaderType.VERTEX ? "out" : "in");
++        final String result = switch (type) {
++            case VERTEX -> SODIUM_VERTEX_OUT.matcher(source).find() && source.contains(SODIUM_VERTEX_LIGHT)
++                ? SODIUM_VERTEX_OUT.matcher(source).replaceFirst("$1\nlayout(location = " + location + ") out vec2 bedrock_LightCoord;")
++                    .replace(SODIUM_VERTEX_LIGHT, "_vert_color;\n    bedrock_LightCoord = _vert_tex_light_coord")
++                : null;
++            case FRAGMENT -> SODIUM_FRAGMENT_IN.matcher(source).find() && source.contains(SODIUM_FRAGMENT_COLOR)
++                ? SODIUM_FRAGMENT_IN.matcher(source).replaceFirst("$1\nlayout(location = " + location + ") in vec2 bedrock_LightCoord;\n#ifndef OIT_ALPHA_ONLY\nuniform sampler2D u_LightTex;\n#endif")
++                    .replace(SODIUM_FRAGMENT_COLOR, SODIUM_FRAGMENT_COLOR + "\n#ifndef OIT_ALPHA_ONLY\n    color *= texture(u_LightTex, bedrock_LightCoord);\n#endif")
++                : null;
++            default -> source;
++        };
++        if (result != null) return result;
++        LOGGER.warn("Sodium's {} terrain shader changed; its light image stays sampled per vertex", type);
++        return source;
++    }
++
++    private static int nextLocation(final String source, final String direction) {
++        int next = 0;
++        for (final var matcher = INTERFACE_LOCATION.matcher(source); matcher.find(); ) {
++            if (matcher.group(2).equals(direction)) next = Math.max(next, Integer.parseInt(matcher.group(1)) + 1);
++        }
++        return next;
++    }
++
++    static RenderPipeline variant(final RenderPipeline pipeline) {
++        return VARIANTS.computeIfAbsent(pipeline, BedrockTerrainPipelines::create);
++    }
++
++    private static RenderPipeline create(final RenderPipeline pipeline) {
++        final Map<ShaderType, Identifier> shaders = new EnumMap<>(ShaderType.class);
++        boolean replaced = false;
++        for (final var entry : pipeline.getShaders().entrySet()) {
++            final Identifier replacement = SHADERS.get(entry.getValue());
++            replaced |= replacement != null;
++            shaders.put(entry.getKey(), replacement != null ? replacement : entry.getValue());
++        }
++        if (!replaced) return pipeline;
++        final var snippet = new RenderPipeline.Snippet(shaders, Optional.of(pipeline.getShaderDefines()), Optional.of(pipeline.getBindGroupLayouts()),
++            pipeline.getColorTargetStates().toArray(ColorTargetState[]::new), pipeline.getColorTargetStates().size(),
++            Optional.ofNullable(pipeline.getDepthStencilState()), Optional.of(pipeline.getPolygonMode()), Optional.of(pipeline.isCull()),
++            pipeline.getVertexFormatBindings().toArray(VertexFormat[]::new), Optional.of(pipeline.getPrimitiveTopology()), pipeline.pushConstantSize());
++        final Identifier location = pipeline.getLocation();
++        return RenderPipeline.builder(snippet)
++            .withLocation(Identifier.fromNamespaceAndPath(NAMESPACE, "pixel_light/" + location.getNamespace() + "/" + location.getPath()))
++            .build();
 +    }
 +}
 diff --git a/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_lightmap.fsh b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_lightmap.fsh
@@ -1271,11 +1732,128 @@ index 0000000000000000000000000000000000000000..31e92b2014ffc46e4d88117ea015989e
 +    color = floor(clamp(color, 0.0, 1.0) * 255.0) / 255.0;
 +    fragColor = vec4(color, 1.0);
 +}
+diff --git a/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_terrain.fsh b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_terrain.fsh
+new file mode 100644
+index 0000000000000000000000000000000000000000..e92efd7960b87864c718d64936f124127dc040a7
+--- /dev/null
++++ b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_terrain.fsh
+@@ -0,0 +1,62 @@
++#version 330
++#extension GL_ARB_separate_shader_objects : require
++
++// Java's core/terrain fragment shader, except that it samples the light image per fragment, like native classic
++// terrain, with the coordinate that Java's sample_lightmap would read at a vertex.
++
++#include <minecraft:fog.glsl>
++#include <minecraft:globals.glsl>
++#include <minecraft:texture_sampling.glsl>
++#include <minecraft:oit.glsl>
++#include <minecraft:terrainglobals.glsl>
++#ifndef MULTIDRAW_TERRAIN
++    #include <minecraft:chunksection.glsl>
++#endif
++
++uniform sampler2D Sampler0;
++#ifndef OIT_ALPHA_ONLY
++uniform sampler2D Sampler2;
++#endif
++
++layout(location = 0) in float sphericalVertexDistance;
++layout(location = 1) in float cylindricalVertexDistance;
++layout(location = 2) in vec4 vertexColor;
++layout(location = 3) in vec2 texCoord0;
++layout(location = 4) in float chunkVisibility;
++layout(location = 5) in vec2 lightCoord;
++
++#ifndef OIT_ALPHA_ONLY
++layout(location = 0) out vec4 fragColor;
++#endif
++
++vec4 calculateFinalColor(vec4 color) {
++    #ifdef OIT_ACCUMULATE
++    color = sampleColorForAccumulation(color);
++    vec4 fogColor = vec4(FogColor.rgb * color.a, FogColor.a);
++    #else
++    vec4 fogColor = FogColor;
++    #endif
++    return apply_fog(color, sphericalVertexDistance, cylindricalVertexDistance, FogEnvironmentalStart, FogEnvironmentalEnd, FogRenderDistanceStart, FogRenderDistanceEnd, fogColor);
++}
++
++void main() {
++    vec4 light = vec4(1.0);
++    #ifndef OIT_ALPHA_ONLY
++    light = texture(Sampler2, clamp(lightCoord / 256.0 + 0.5 / 16.0, vec2(0.5 / 16.0), vec2(15.5 / 16.0)));
++    #endif
++    vec4 color = (UseRgss == 1 ? sampleRGSS(Sampler0, texCoord0, 1.0f / TextureSize) : sampleNearest(Sampler0, texCoord0, 1.0f / TextureSize)) * vertexColor * light;
++    #ifndef OIT_ALPHA_ONLY
++    color = mix(FogColor * vec4(1, 1, 1, color.a), color, chunkVisibility);
++    #endif
++    #ifdef ALPHA_CUTOUT
++    if (color.a < ALPHA_CUTOUT) {
++        discard;
++    }
++    #endif
++
++    #ifdef OIT_ALPHA_ONLY
++    executeAlphaOnlyPhase(gl_FragCoord.z, color.a);
++    #else
++    fragColor = calculateFinalColor(color);
++    #endif
++}
+diff --git a/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_terrain.vsh b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_terrain.vsh
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f115e53e24dd42149e08202568a374711c85434
+--- /dev/null
++++ b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_terrain.vsh
+@@ -0,0 +1,43 @@
++#version 330
++#extension GL_ARB_separate_shader_objects : require
++
++// Java's core/terrain vertex shader, except that the light coordinate reaches the fragment shader unsampled.
++
++#include <minecraft:fog.glsl>
++#include <minecraft:globals.glsl>
++#include <minecraft:projection.glsl>
++#include <minecraft:terrainglobals.glsl>
++#ifndef MULTIDRAW_TERRAIN
++    #include <minecraft:chunksection.glsl>
++#endif
++
++layout(location = 0) in vec3 Position;
++layout(location = 1) in vec4 Color;
++layout(location = 2) in vec2 UV0;
++layout(location = 3) in ivec2 UV2;
++#ifdef MULTIDRAW_TERRAIN
++layout(location = 4) in ivec3 ChunkPosition;
++layout(location = 5) in float ChunkVisibility;
++#endif
++
++layout(location = 0) out float sphericalVertexDistance;
++layout(location = 1) out float cylindricalVertexDistance;
++layout(location = 2) out vec4 vertexColor;
++layout(location = 3) out vec2 texCoord0;
++layout(location = 4) out float chunkVisibility;
++layout(location = 5) out vec2 lightCoord;
++
++void main() {
++    vec3 pos = Position + (ChunkPosition - CameraBlockPos) + CameraOffset;
++    gl_Position = ProjMat * ModelViewMat * vec4(pos, 1.0);
++
++    sphericalVertexDistance = fog_spherical_distance(pos);
++    cylindricalVertexDistance = fog_cylindrical_distance(pos);
++    vertexColor = Color;
++    lightCoord = vec2(UV2);
++    texCoord0 = UV0;
++
++    const float chunkFullyVisibleRange = 16.0;
++    float dist = length(pos);
++    chunkVisibility = mix(1.0, ChunkVisibility, clamp((dist - chunkFullyVisibleRange) / chunkFullyVisibleRange, 0.0, 1.0));
++}
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index 028078942472b746fd03304354dfa1b23b36cc7d..56cb64387a8504bb85be652fed57c8b269fea185 100644
+index 028078942472b746fd03304354dfa1b23b36cc7d..612a6262e8795d1121514ca4c79931d43d9c7dcb 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
-@@ -114,6 +114,22 @@
+@@ -114,6 +114,29 @@
      "features.render.MixinBedrockNameTags",
      "features.render.MixinBedrockNameTagMetadata",
      "features.render.MixinBedrockNameTagRenderer",
@@ -1292,8 +1870,15 @@ index 028078942472b746fd03304354dfa1b23b36cc7d..56cb64387a8504bb85be652fed57c8b2
 +    "features.render.MixinBedrockTerrainVertexLight",
 +    "compat.indigo.MixinIndigoTerrainVertexLight",
 +    "compat.sodium.MixinSodiumTerrainVertexLight",
++    "compat.indigo.MixinIndigoTerrainQuadSplit",
++    "compat.sodium.MixinSodiumQuadFace",
++    "compat.sodium.MixinSodiumTerrainQuadSplit",
 +    "features.render.MixinBedrockTerrainLightCoords",
 +    "compat.sodium.MixinSodiumTerrainLightCoords",
++    "features.render.MixinBedrockTerrainPixelLight",
++    "features.render.MixinBedrockTerrainOitPixelLight",
++    "compat.sodium.MixinSodiumTerrainPixelLight",
++    "compat.sodium.MixinSodiumTerrainShaderSource",
 +    "features.render.MixinBedrockVisionFog",
      "features.render.MixinBedrockRidingMetadata",
      "features.render.MixinBedrockRidingPosition",
@@ -1664,12 +2249,15 @@ index 0000000000000000000000000000000000000000..aaf11d6235cbb1cee646012b3dfc4610
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLightTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLightTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2670d6286d68353c7773e3195892471b64601175
+index 0000000000000000000000000000000000000000..ce887d7ba7f39b95e7af2228951dc7646f533046
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLightTest.java
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,99 @@
 +package com.viaversion.viafabricplus.bedrock.render.light;
 +
++import java.util.Set;
++import net.minecraft.client.renderer.FaceInfo;
++import net.minecraft.core.Direction;
 +import net.minecraft.util.LightCoordsUtil;
 +import org.junit.jupiter.api.Test;
 +
@@ -1717,6 +2305,38 @@ index 0000000000000000000000000000000000000000..2670d6286d68353c7773e3195892471b
 +        assertEquals(5, LightCoordsUtil.block(unflagged));
 +    }
 +
++    @Test
++    void eachFaceSplitsAlongTheDiagonalNativeTerrainUses() {
++        // Measured on head-on native captures of corner-shaded faces: the triangle split that fits each face's shading.
++        assertSplit(Direction.UP, "-x-z", "+x+z");
++        assertSplit(Direction.DOWN, "+x-z", "-x+z");
++        assertSplit(Direction.NORTH, "-x+y", "+x-y");
++        assertSplit(Direction.SOUTH, "-x+y", "+x-y");
++        assertSplit(Direction.EAST, "-z+y", "+z-y");
++        assertSplit(Direction.WEST, "+z+y", "-z-y");
++    }
++
++    /** Checks that emitted vertices 0 and 2, which share the triangle split, sit on the given face corners. */
++    private static void assertSplit(final Direction face, final String first, final String second) {
++        final FaceInfo info = FaceInfo.fromFacing(face);
++        final String start = corner(face, info.getVertexInfo(BedrockTerrainLight.quadVertex(face, 0)));
++        final String end = corner(face, info.getVertexInfo(BedrockTerrainLight.quadVertex(face, 2)));
++        assertEquals(Set.of(first, second), Set.of(start, end), face.toString());
++    }
++
++    /** Names a face corner by the sign of each in-plane axis, in x, z, y order. */
++    private static String corner(final Direction face, final FaceInfo.VertexInfo vertex) {
++        final StringBuilder name = new StringBuilder();
++        if (face.getAxis() != Direction.Axis.X) name.append(sign(vertex.xFace())).append('x');
++        if (face.getAxis() != Direction.Axis.Z) name.append(sign(vertex.zFace())).append('z');
++        if (face.getAxis() != Direction.Axis.Y) name.append(sign(vertex.yFace())).append('y');
++        return name.toString();
++    }
++
++    private static char sign(final FaceInfo.Extent extent) {
++        return extent.name().startsWith("MAX") ? '+' : '-';
++    }
++
 +    /** Texel-space position of vanilla sample_lightmap: clamp(uv / 256 + 0.5 / 16, 0.5 / 16, 15.5 / 16). */
 +    private static float javaTexel(final int coordinate) {
 +        return Math.clamp(coordinate / 256F + 0.5F / 16F, 0.5F / 16F, 15.5F / 16F) * 16F - 0.5F;
@@ -1730,5 +2350,243 @@ index 0000000000000000000000000000000000000000..2670d6286d68353c7773e3195892471b
 +    /** Native classic terrain samples level / 15 with clamp-to-edge bilinear filtering. */
 +    private static float nativeTexel(final int coordinate) {
 +        return Math.clamp(coordinate / 240F * 16F - 0.5F, 0F, 15F);
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPipelinesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPipelinesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa9e87a4859f95d8732710a5ea3eb723220e7511
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPipelinesTest.java
+@@ -0,0 +1,46 @@
++package com.viaversion.viafabricplus.bedrock.render.light;
++
++import com.mojang.renderpearl.api.pipeline.ShaderType;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class BedrockTerrainPipelinesTest {
++    // The varying lines of Sodium 0.9.2's chunk shader after Sodium Extra's fog transform adds locations 4 and 5.
++    private static final String VERTEX = """
++        layout(location = 0) out vec4 v_Color;
++        layout(location = 1) out vec2 v_TexCoord;
++        layout(location = 4) out float v_PlanarDistance;
++        layout(location = 5) out vec2 v_SodiumExtraCylindricalDistance;
++        void main() {
++            v_Color = _vert_color * texture(u_LightTex, _vert_tex_light_coord);
++        }
++        """;
++    private static final String FRAGMENT = """
++        layout(location = 0) in vec4 v_Color;
++        layout(location = 1) in vec2 v_TexCoord;
++        layout(location = 4) in float v_PlanarDistance;
++        layout(location = 5) in vec2 v_SodiumExtraCylindricalDistance;
++        layout(location = 0) out vec4 fragColor;
++        void main() {
++            vec4 color = texture(u_BlockTex, v_TexCoord);
++            color *= v_Color;
++        }
++        """;
++
++    @Test
++    void sodiumLightCoordinateTakesTheSameFreeLocationInBothStagesAfterOtherModsVaryings() {
++        final String vertex = BedrockTerrainPipelines.sodiumSource(VERTEX, ShaderType.VERTEX);
++        final String fragment = BedrockTerrainPipelines.sodiumSource(FRAGMENT, ShaderType.FRAGMENT);
++        assertTrue(vertex.contains("layout(location = 6) out vec2 bedrock_LightCoord;"), vertex);
++        assertTrue(vertex.contains("v_Color = _vert_color;\n    bedrock_LightCoord = _vert_tex_light_coord;"), vertex);
++        assertTrue(fragment.contains("layout(location = 6) in vec2 bedrock_LightCoord;"), fragment);
++        assertTrue(fragment.contains("color *= texture(u_LightTex, bedrock_LightCoord);"), fragment);
++    }
++
++    @Test
++    void changedSodiumSourceKeepsPerVertexLight() {
++        final String changed = VERTEX.replace("texture(u_LightTex, _vert_tex_light_coord)", "light(_vert_tex_light_coord)");
++        assertEquals(changed, BedrockTerrainPipelines.sodiumSource(changed, ShaderType.VERTEX));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPixelLightGpuTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPixelLightGpuTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..78fff077378570ba33bb443d1fa3e28f0d91e622
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPixelLightGpuTest.java
+@@ -0,0 +1,180 @@
++package com.viaversion.viafabricplus.bedrock.render.light;
++
++import com.viaversion.viafabricplus.bedrock.render.EglTestContext;
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.ByteBuffer;
++import java.nio.FloatBuffer;
++import java.nio.charset.StandardCharsets;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++import net.minecraft.util.LightCoordsUtil;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++import org.lwjgl.system.MemoryStack;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.lwjgl.opengl.GL33C.*;
++
++/**
++ * Draws a 16-pixel terrain quad through the add-on's terrain shaders, with block light 12 on its left vertices and 13
++ * on its right ones. Native classic terrain samples the light image per pixel at the interpolated level / 15, so a
++ * light image with a step between texels 12 and 13 must reach full brightness well before the right edge, where a
++ * per-vertex sample would still blend the two vertex colors.
++ */
++@EnabledIfEnvironmentVariable(named = "STACKANVIL_LIGHTMAP_GPU_TESTS", matches = "1")
++final class BedrockTerrainPixelLightGpuTest {
++    private static final int WIDTH = 16;
++
++    @Test
++    void terrainSamplesTheLightImageAtEachPixelsInterpolatedLevel() {
++        EglTestContext.run(() -> {
++            final int program = program();
++            final int vao = glGenVertexArrays(), vertices = glGenBuffers(), framebuffer = glGenFramebuffers();
++            final int target = glGenTextures(), atlas = glGenTextures(), lightmap = glGenTextures();
++            final int[] blocks = new int[5];
++            glGenBuffers(blocks);
++            try (final var stack = MemoryStack.stackPush()) {
++                glUseProgram(program);
++                block(program, "Globals", blocks[0], 0, stack.callocFloat(12));
++                final FloatBuffer fog = stack.callocFloat(12);
++                fog.put(4, 1000).put(5, 2000).put(6, 1000).put(7, 2000);
++                block(program, "Fog", blocks[1], 1, fog);
++                block(program, "Projection", blocks[2], 2, identity(stack.callocFloat(16)));
++                final FloatBuffer terrain = identity(stack.callocFloat(20));
++                glBindBuffer(GL_UNIFORM_BUFFER, blocks[3]);
++                glBufferData(GL_UNIFORM_BUFFER, 80, GL_STATIC_DRAW);
++                glBufferSubData(GL_UNIFORM_BUFFER, 0, terrain.limit(16));
++                glBufferSubData(GL_UNIFORM_BUFFER, 64, stack.ints(1, 1));
++                bind(program, "TerrainUniform", blocks[3], 3);
++                block(program, "ChunkSection", blocks[4], 4, stack.floats(0, 0, 0, 1));
++
++                image(atlas, 1, 1, stack.bytes((byte) -1, (byte) -1, (byte) -1, (byte) -1), GL_NEAREST);
++                glUniform1i(glGetUniformLocation(program, "Sampler0"), 0);
++                // Red steps from 0 to 255 between block texels 12 and 13 of the image.
++                final ByteBuffer light = stack.calloc(16 * 16 * 4);
++                for (int sky = 0; sky < 16; sky++) for (int block = 13; block < 16; block++) light.put((sky * 16 + block) * 4, (byte) -1);
++                glActiveTexture(GL_TEXTURE1);
++                image(lightmap, 16, 16, light, GL_LINEAR);
++                glUniform1i(glGetUniformLocation(program, "Sampler2"), 1);
++
++                final int left = BedrockTerrainLight.sampleCoords(LightCoordsUtil.pack(12, 0));
++                final int right = BedrockTerrainLight.sampleCoords(LightCoordsUtil.pack(13, 0));
++                final ByteBuffer quad = stack.calloc(4 * 32);
++                for (final float[] corner : new float[][] {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}}) {
++                    final int coords = corner[0] < 0 ? left : right;
++                    quad.putFloat(corner[0]).putFloat(corner[1]).putFloat(0).putFloat(1).putFloat(1).putFloat(1).putFloat(1)
++                        .putShort((short) (coords & 0xFFFF)).putShort((short) (coords >>> 16));
++                }
++                quad.flip();
++                glBindVertexArray(vao);
++                glBindBuffer(GL_ARRAY_BUFFER, vertices);
++                glBufferData(GL_ARRAY_BUFFER, quad, GL_STATIC_DRAW);
++                glEnableVertexAttribArray(0);
++                glVertexAttribPointer(0, 3, GL_FLOAT, false, 32, 0);
++                glEnableVertexAttribArray(1);
++                glVertexAttribPointer(1, 4, GL_FLOAT, false, 32, 12);
++                glVertexAttrib2f(2, .5F, .5F);
++                glEnableVertexAttribArray(3);
++                glVertexAttribIPointer(3, 2, GL_SHORT, 32, 28);
++
++                glActiveTexture(GL_TEXTURE2);
++                image(target, WIDTH, 1, null, GL_NEAREST);
++                glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
++                assertEquals(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
++                glViewport(0, 0, WIDTH, 1);
++                glDisable(GL_CULL_FACE);
++                glDisable(GL_DEPTH_TEST);
++                glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
++
++                final ByteBuffer pixels = stack.malloc(WIDTH * 4);
++                glReadPixels(0, 0, WIDTH, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++                // Light coordinates round to a sixteenth of a texel, up to 8 of 255 here. A per-vertex sample would
++                // still be about 60 darker at pixel 10, where the per-pixel sample has reached full brightness.
++                for (int x = 0; x < WIDTH; x++) {
++                    final float level = 12 + (x + .5F) / WIDTH;
++                    final float texel = level * 16 / 15 - .5F;
++                    final float expected = Math.clamp(texel - 12, 0, 1) * 255;
++                    assertEquals(expected, pixels.get(x * 4) & 0xFF, 8, "pixel " + x + " at block light " + level);
++                }
++            } finally {
++                glUseProgram(0);
++                glBindFramebuffer(GL_FRAMEBUFFER, 0);
++                glBindVertexArray(0);
++                glDeleteBuffers(blocks);
++                glDeleteBuffers(vertices);
++                glDeleteTextures(target);
++                glDeleteTextures(atlas);
++                glDeleteTextures(lightmap);
++                glDeleteFramebuffers(framebuffer);
++                glDeleteVertexArrays(vao);
++                glDeleteProgram(program);
++            }
++        });
++    }
++
++    private static FloatBuffer identity(final FloatBuffer matrix) {
++        return matrix.put(0, 1).put(5, 1).put(10, 1).put(15, 1);
++    }
++
++    private static void image(final int texture, final int width, final int height, final ByteBuffer pixels, final int filter) {
++        glBindTexture(GL_TEXTURE_2D, texture);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    }
++
++    private static void block(final int program, final String name, final int buffer, final int binding, final FloatBuffer data) {
++        glBindBuffer(GL_UNIFORM_BUFFER, buffer);
++        glBufferData(GL_UNIFORM_BUFFER, data, GL_STATIC_DRAW);
++        bind(program, name, buffer, binding);
++    }
++
++    private static void bind(final int program, final String name, final int buffer, final int binding) {
++        final int index = glGetUniformBlockIndex(program, name);
++        assertNotEquals(GL_INVALID_INDEX, index, name);
++        glBindBufferBase(GL_UNIFORM_BUFFER, binding, buffer);
++        glUniformBlockBinding(program, index, binding);
++    }
++
++    private static int program() {
++        final int vertex = shader(GL_VERTEX_SHADER, expand(resource("/assets/viafabricplus-bedrock/shaders/core/bedrock_terrain.vsh")));
++        final int fragment = shader(GL_FRAGMENT_SHADER, expand(resource("/assets/viafabricplus-bedrock/shaders/core/bedrock_terrain.fsh")));
++        final int program = glCreateProgram();
++        try {
++            glAttachShader(program, vertex);
++            glAttachShader(program, fragment);
++            glLinkProgram(program);
++            assertEquals(GL_TRUE, glGetProgrami(program, GL_LINK_STATUS), glGetProgramInfoLog(program));
++            return program;
++        } finally {
++            glDeleteShader(vertex);
++            glDeleteShader(fragment);
++        }
++    }
++
++    private static int shader(final int type, final String source) {
++        final int shader = glCreateShader(type);
++        glShaderSource(shader, source);
++        glCompileShader(shader);
++        assertEquals(GL_TRUE, glGetShaderi(shader, GL_COMPILE_STATUS), glGetShaderInfoLog(shader));
++        return shader;
++    }
++
++    private static String expand(final String source) {
++        return Pattern.compile("#include <([^:>]+):([^>]+)>").matcher(source).replaceAll(match ->
++            Matcher.quoteReplacement(expand(resource("/assets/" + match.group(1) + "/shaders/include/" + match.group(2)))));
++    }
++
++    private static String resource(final String path) {
++        try (final InputStream stream = BedrockTerrainPixelLightGpuTest.class.getResourceAsStream(path)) {
++            assertNotNull(stream, path);
++            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
++        } catch (final IOException exception) {
++            throw new AssertionError(exception);
++        }
 +    }
 +}

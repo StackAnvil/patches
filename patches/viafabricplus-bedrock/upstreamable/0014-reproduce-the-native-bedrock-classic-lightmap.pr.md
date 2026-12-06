@@ -4,7 +4,7 @@
 
 Use native classic lighting for accepted Bedrock Overworld, Nether and End sessions on direct and ViaProxy routes.
 Remove Java's extra low-light vignette and preserve gradual blindness expiry with night vision.
-Light vanilla terrain like native classic terrain: each smooth vertex keeps the brightest block and sky level around it, and the image is read at level / 15.
+Light vanilla and Sodium terrain like native classic terrain: each smooth vertex keeps the brightest block and sky level around it, each pixel reads the image at level / 15, and north, east and west faces split along native's diagonal.
 
 ## Design constraints
 
@@ -31,6 +31,6 @@ The recordings verify cancellation after 20 server ticks and restoration of the 
 
 Paired native Fancy frames at noon and midnight cover night vision, blindness and darkness, alone and combined, in air, water, lava with fire resistance and powder snow. 30 fps captures cover the darkness pulse, effect fades and the night vision flicker before expiry.
 
-Paired frames of white concrete under uniform block light, a line light, a point light and a sky light slit establish the terrain sampling rule. The vanilla, Indigo and Sodium terrain paths take the rule; Iris with shaders off uses Sodium's path. Java still samples the image per vertex where native samples per pixel.
+Paired frames of white concrete under uniform block light, a line light, a point light and a sky light slit establish the terrain sampling rule. The vanilla, Indigo and Sodium terrain paths take the rule; Iris with shaders off uses Sodium's path. Per-pixel sampling and the per-face triangle split bring light gradients and corner-shaded walls within 0.6 RGB rms of native on both renderers. Water surfaces keep Java's light for each face.
 The builders' caller-supplied remap flag and brightening term, enhanced lighting, resource-pack lighting overrides, and full sky sampling remain open.
 The [owning patch](0014-reproduce-the-native-bedrock-classic-lightmap.patch) retains implementation rationale and versioned evidence.
