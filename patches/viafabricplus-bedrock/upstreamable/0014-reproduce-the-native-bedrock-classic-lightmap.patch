@@ -100,6 +100,50 @@ ported: actors with the component behind type hash 0x4f6ba419 sweep
 every cell of their box, and actors with the byte at +0x19d set add
 the box corners. Neither was set on the traced actors.
 
+Terrain is lit like native classic terrain. Paired 1.26.60.5 Fancy
+frames of white concrete at gfx_gamma 0.5 (Java gamma 0.5) separate the
+parts:
+- The light image is right. Under uniform block light (a light_block
+  layer over the floor, sky light 0) the add-on drew exactly the image
+  texel for each level, while native draws the bilinear sample at
+  level / 15 of the same 16x16 image (rms 0.3 RGB over levels 0 to 15,
+  against 3.2 for the texel). Block light 12 drew (184, 184, 172)
+  against native (190, 191, 183), and block light 1 (33, 29, 26)
+  against (27, 26, 24). The same holds on the block axis at sky
+  light 15 and at midnight.
+- Native vertex light is the per-channel maximum of the four cells
+  around the vertex, sampled per pixel. A line light and a single point
+  light fit this rule within 0.5 RGB rms (worst 1.5); Java's four-cell
+  average misses by 6 to 19 rms. The custom block per-vertex sampler
+  0x146acea60 (REA
+  ev_cc7ed24ddb7a08050444727c88ed8a51eddd7cf132baba2157438698b6148ce9)
+  keeps the same maximum. Java's average made glowstone-lit floors
+  darker: a tile 5 blocks from a point light drew (148, 137, 110) where
+  native draws (165, 158, 136).
+- Face shading matches: pillar faces at sky light 15 give 0.8 for north
+  and south and 0.6 for east and west in both clients.
+- Ambient occlusion next to one wall matches Java's four-cell average
+  (0.6 to 1.0 across the tile, within 2.5 RGB). Native two-wall corners
+  draw up to 7 RGB brighter. That rule is not established, so Java's
+  ambient occlusion stays.
+
+The renderchunk shader is in an encrypted material.bin, so the sampling
+coordinate comes from the captures. The image builder 0x145aee4c0 (REA
+ev_707e09158523209d41597cb94d1a0032439649d67d46a44a4b2e0b62cabcb130)
+stores block light along x and sky light along y.
+
+Section meshes keep the brightest cell per channel at each smooth
+vertex, both in BlockModelLighter and in Fabric API's Indigo renderer,
+which blends terrain light in its own AoCalculator. Block-format
+vertices carry light coordinates that Java's sampler (uv / 256 + 1 / 32,
+linear, clamp to edge) reads at level / 15. Other draws keep Java's
+coordinates. Activating or leaving the native light image rebuilds
+compiled sections. Across 100 paired samples the rms difference fell
+from 11.1 to 1.5 RGB, and the point light tile now draws
+(165, 159, 137). Java still samples the image per vertex where native
+samples per pixel, so a face with a steep gradient near levels 12 and
+13 can still differ by up to 11 RGB.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockLightmapState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockLightmapState.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..8614bbc5b425ae21c807b4c8cd835d987075cce1
@@ -136,6 +180,41 @@ index 0000000000000000000000000000000000000000..4ef4980d94061cdcc6ada8978a677f7b
 +public interface IBedrockLightmapWeather {
 +    float viaFabricPlusBedrock$thunder();
 +    int viaFabricPlusBedrock$skyFlash();
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/indigo/MixinIndigoTerrainVertexLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/indigo/MixinIndigoTerrainVertexLight.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d5aa1f8816e6f17435572566d485dfa208cd5adc
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/indigo/MixinIndigoTerrainVertexLight.java
+@@ -0,0 +1,29 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.compat.indigo;
++
++import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
++import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockTerrainLight;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Pseudo;
++import org.spongepowered.asm.mixin.injection.At;
++
++/**
++ * Fabric API's Indigo renderer meshes terrain with its own smooth light blend instead of {@code BlockModelLighter}, so
++ * it needs the same native vertex rule.
++ */
++@Pseudo
++@Mixin(targets = "net.fabricmc.fabric.impl.client.indigo.renderer.aocalc.AoCalculator", remap = false)
++public abstract class MixinIndigoTerrainVertexLight {
++    @WrapOperation(method = "computeFace(Lnet/fabricmc/fabric/impl/client/indigo/renderer/aocalc/AoFaceData;Lnet/minecraft/core/Direction;ZLnet/minecraft/core/Direction;)V",
++            at = @At(value = "INVOKE", target = "Lnet/fabricmc/fabric/impl/client/indigo/renderer/aocalc/AoCalculator;meanLight(IIIIZZZZ)I"))
++    private int nativeVertexLight(final int first, final int second, final int third, final int fourth, final boolean firstFlag,
++                                  final boolean secondFlag, final boolean thirdFlag, final boolean fourthFlag, final Operation<Integer> original) {
++        if (!BedrockTerrainLight.active()) return original.call(first, second, third, fourth, firstFlag, secondFlag, thirdFlag, fourthFlag);
++        return BedrockTerrainLight.vertexLight(first, second, third, fourth);
++    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockActorLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockActorLight.java
 new file mode 100644
@@ -228,10 +307,10 @@ index 0000000000000000000000000000000000000000..434c76770c82ea3a9c2d211ed1af48f5
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockLightmapExtractor.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockLightmapExtractor.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e55c47fb8424677dd9d08156cbd2512099ca7a5f
+index 0000000000000000000000000000000000000000..e7ea2739377874bd09e9218b5f93ccb8a73a7b7b
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockLightmapExtractor.java
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,39 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -242,6 +321,7 @@ index 0000000000000000000000000000000000000000..e55c47fb8424677dd9d08156cbd25120
 +import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockLightmapState;
 +import com.viaversion.viafabricplus.bedrock.render.light.BedrockLightmapExtractor;
 +import com.viaversion.viafabricplus.bedrock.render.light.BedrockLightmapParameters;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockTerrainLight;
 +import java.util.Objects;
 +import net.minecraft.client.Minecraft;
 +import net.minecraft.client.renderer.LightmapRenderStateExtractor;
@@ -266,6 +346,8 @@ index 0000000000000000000000000000000000000000..e55c47fb8424677dd9d08156cbd25120
 +        state.needsUpdate |= !Objects.equals(parameters, this.viaFabricPlusBedrock$lastParameters);
 +        this.viaFabricPlusBedrock$lastParameters = parameters;
 +        ((IBedrockLightmapState) state).viaFabricPlusBedrock$lightmap(parameters);
++        // Terrain bakes its light coordinates, so sections compiled for the other light image must be rebuilt.
++        if (BedrockTerrainLight.active(parameters != null) && this.minecraft.level != null) this.minecraft.levelExtractor.allChanged();
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockLightmapPipelines.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockLightmapPipelines.java
@@ -455,6 +537,66 @@ index 0000000000000000000000000000000000000000..2e61f599fc5f4d366eeb78cdc713bd14
 +    @Inject(method = "disconnect(Lnet/minecraft/client/gui/screens/Screen;ZZ)V", at = @At("RETURN"))
 +    private void clearNativeMetadata(final Screen screen, final boolean keepServerPacks, final boolean resetRenderer, final CallbackInfo ci) {
 +        if (!keepServerPacks) BedrockRenderingMetadata.clear();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainLightCoords.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainLightCoords.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f877174f47cbd427e650c235e33f06b8f97f4ee0
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainLightCoords.java
+@@ -0,0 +1,25 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.mojang.blaze3d.vertex.BufferBuilder;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockTerrainLight;
++import org.spongepowered.asm.mixin.Final;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.ModifyVariable;
++
++@Mixin(BufferBuilder.class)
++public abstract class MixinBedrockTerrainLightCoords {
++    @Shadow @Final private boolean blockFormat;
++
++    // Section meshes, including fluids, write the block vertex format through this method.
++    @ModifyVariable(method = "addVertex(FFFIFFIIFFF)V", at = @At("HEAD"), argsOnly = true, ordinal = 2)
++    private int nativeSampleCoords(final int lightCoords) {
++        return this.blockFormat && BedrockTerrainLight.active() ? BedrockTerrainLight.sampleCoords(lightCoords) : lightCoords;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainVertexLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainVertexLight.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..75763e9609b905430b7777fc3427d365011d94c5
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockTerrainVertexLight.java
+@@ -0,0 +1,23 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
++import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockTerrainLight;
++import net.minecraft.client.renderer.block.BlockModelLighter;
++import net.minecraft.util.LightCoordsUtil;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++
++@Mixin(BlockModelLighter.class)
++public abstract class MixinBedrockTerrainVertexLight {
++    @WrapOperation(method = "prepareQuadAmbientOcclusion", at = @At(value = "INVOKE", target = "Lnet/minecraft/util/LightCoordsUtil;smoothBlend(IIII)I"))
++    private int nativeVertexLight(final int first, final int second, final int corner, final int center, final Operation<Integer> original) {
++        if (!BedrockTerrainLight.active()) return original.call(first, second, corner, center);
++        return BedrockTerrainLight.vertexLight(first, second, corner, center);
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockVignette.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockVignette.java
@@ -915,6 +1057,60 @@ index 0000000000000000000000000000000000000000..87d80cf1dc1b75e48dae08fdb222d1df
 +        this.uniforms.close();
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLight.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ecf7ef1cbf47dd569b96375d4335daf1796dadd0
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLight.java
+@@ -0,0 +1,48 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.light;
++
++/**
++ * How native classic terrain reads the light image. Each vertex keeps the per-channel maximum of the cells around it,
++ * and the terrain shader samples the 16x16 image at level / 15 with bilinear filtering. Java averages the cells and
++ * samples at texel centers, so block-lit and partly sky-lit terrain drew darker and warmer than native.
++ */
++public final class BedrockTerrainLight {
++    private static volatile boolean active;
++
++    private BedrockTerrainLight() {
++    }
++
++    public static boolean active() {
++        return active;
++    }
++
++    /** Returns true when the state changed, so compiled terrain must be rebuilt. */
++    public static boolean active(final boolean value) {
++        final boolean changed = active != value;
++        active = value;
++        return changed;
++    }
++
++    /** Native vertex light: the brightest block and sky level of the cells around the vertex, taken separately. */
++    public static int vertexLight(final int first, final int second, final int third, final int fourth) {
++        final int block = Math.max(Math.max(first & 0xFF, second & 0xFF), Math.max(third & 0xFF, fourth & 0xFF));
++        final int sky = Math.max(Math.max(first >>> 16 & 0xFF, second >>> 16 & 0xFF), Math.max(third >>> 16 & 0xFF, fourth >>> 16 & 0xFF));
++        return block | sky << 16;
++    }
++
++    /**
++     * Moves Java light coordinates (16 per level) to where Java's sampler, uv / 256 + 1 / 32, reads the native
++     * coordinate level / 15. Levels 0 and 15 land on the edge texels, like native clamp-to-edge sampling.
++     */
++    public static int sampleCoords(final int lightCoords) {
++        return coordinate(lightCoords & 0xFFFF) | coordinate(lightCoords >>> 16 & 0xFFFF) << 16;
++    }
++
++    private static int coordinate(final int value) {
++        return Math.clamp(Math.round(value * 16F / 15F) - 8, 0, 255);
++    }
++}
 diff --git a/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_lightmap.fsh b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_lightmap.fsh
 new file mode 100644
 index 0000000000000000000000000000000000000000..31e92b2014ffc46e4d88117ea015989e52b5ae07
@@ -978,10 +1174,10 @@ index 0000000000000000000000000000000000000000..31e92b2014ffc46e4d88117ea015989e
 +    fragColor = vec4(color, 1.0);
 +}
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index 028078942472b746fd03304354dfa1b23b36cc7d..4d9123092e2589d48c8c38ca52446a7013f942a9 100644
+index 028078942472b746fd03304354dfa1b23b36cc7d..ff0b8d4fd31dfc6a0eaf14b7f8eb6449ddde0bcb 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
-@@ -114,6 +114,17 @@
+@@ -114,6 +114,20 @@
      "features.render.MixinBedrockNameTags",
      "features.render.MixinBedrockNameTagMetadata",
      "features.render.MixinBedrockNameTagRenderer",
@@ -995,6 +1191,9 @@ index 028078942472b746fd03304354dfa1b23b36cc7d..4d9123092e2589d48c8c38ca52446a70
 +    "features.render.MixinBedrockLightmapExtractor",
 +    "features.render.MixinBedrockLightmap",
 +    "features.render.MixinBedrockLightmapPipelines",
++    "features.render.MixinBedrockTerrainVertexLight",
++    "compat.indigo.MixinIndigoTerrainVertexLight",
++    "features.render.MixinBedrockTerrainLightCoords",
 +    "features.render.MixinBedrockVisionFog",
      "features.render.MixinBedrockRidingMetadata",
      "features.render.MixinBedrockRidingPosition",
@@ -1195,5 +1394,213 @@ index 0000000000000000000000000000000000000000..417e7671468c510dc30ef959a2d119f3
 +        assertEquals(1F, buffer.getFloat(100));
 +        assertEquals(0.25F, buffer.getFloat(104));
 +        assertEquals(0F, buffer.getFloat(108));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLightGpuTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLightGpuTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..aaf11d6235cbb1cee646012b3dfc4610021730ce
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLightGpuTest.java
+@@ -0,0 +1,160 @@
++package com.viaversion.viafabricplus.bedrock.render.light;
++
++import com.viaversion.viafabricplus.bedrock.render.EglTestContext;
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.charset.StandardCharsets;
++import net.minecraft.util.LightCoordsUtil;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++import org.lwjgl.system.MemoryStack;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.lwjgl.opengl.GL33C.*;
++
++/**
++ * Samples the classic Overworld light image through vanilla sample_lightmap, as Java terrain does, at the coordinates
++ * that section meshes carry in Bedrock sessions. The expected bytes are light-image values that paired 1.26.60.5 Fancy
++ * frames give for white concrete on uniform block light without sky light: frame pixel divided by the full-light pixel.
++ */
++@EnabledIfEnvironmentVariable(named = "STACKANVIL_LIGHTMAP_GPU_TESTS", matches = "1")
++final class BedrockTerrainLightGpuTest {
++    private static final int[][] NATIVE = {
++        {1, 33, 31, 29}, {5, 101, 81, 60}, {10, 194, 179, 148}, {12, 234, 229, 219}
++    };
++
++    @Test
++    void terrainSamplerReadsBlockLightLikeNativeFrames() {
++        EglTestContext.run(() -> {
++            final var sky = BedrockLightmapMath.sky(false, 6000L, 0F, 0F);
++            final var parameters = new BedrockLightmapParameters(BedrockLightmapMath.levels(false), sky.color(), sky.factor(),
++                0.5F, 0F, 0F, false, false, 0F, 0F);
++            final int lightmap = glGenTextures(), target = glGenTextures(), framebuffer = glGenFramebuffers();
++            final int vao = glGenVertexArrays(), uniforms = glGenBuffers();
++            final int builder = program(resource("/assets/viafabricplus-bedrock/shaders/core/bedrock_lightmap.fsh"));
++            final int sampler = program(samplerShader());
++            try (final var stack = MemoryStack.stackPush()) {
++                glBindVertexArray(vao);
++                texture(lightmap, 16, 16, GL_LINEAR);
++                draw(framebuffer, lightmap, 16, 16);
++                glUseProgram(builder);
++                final ByteBuffer data = ByteBuffer.allocateDirect(BedrockLightmapParameters.UNIFORM_SIZE).order(ByteOrder.nativeOrder());
++                parameters.write(data);
++                data.rewind();
++                glBindBuffer(GL_UNIFORM_BUFFER, uniforms);
++                glBufferData(GL_UNIFORM_BUFFER, data, GL_STATIC_DRAW);
++                glBindBufferBase(GL_UNIFORM_BUFFER, 0, uniforms);
++                glUniformBlockBinding(builder, glGetUniformBlockIndex(builder, "BedrockLightmapInfo"), 0);
++                glDrawArrays(GL_TRIANGLES, 0, 3);
++
++                texture(target, NATIVE.length, 1, GL_NEAREST);
++                draw(framebuffer, target, NATIVE.length, 1);
++                glUseProgram(sampler);
++                glActiveTexture(GL_TEXTURE0);
++                glBindTexture(GL_TEXTURE_2D, lightmap);
++                glUniform1i(glGetUniformLocation(sampler, "Sampler2"), 0);
++                for (int i = 0; i < NATIVE.length; i++) {
++                    final int coords = BedrockTerrainLight.sampleCoords(LightCoordsUtil.pack(NATIVE[i][0], 0));
++                    glUniform2i(glGetUniformLocation(sampler, "Coords[" + i + "]"), coords & 0xFFFF, coords >>> 16);
++                }
++                glDrawArrays(GL_TRIANGLES, 0, 3);
++                final ByteBuffer pixels = stack.malloc(NATIVE.length * 4);
++                glReadPixels(0, 0, NATIVE.length, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
++                for (int i = 0; i < NATIVE.length; i++) {
++                    final String context = "block light " + NATIVE[i][0];
++                    for (int channel = 0; channel < 3; channel++) {
++                        assertEquals(NATIVE[i][channel + 1], pixels.get(i * 4 + channel) & 0xFF, 2, context);
++                    }
++                }
++            } finally {
++                glUseProgram(0);
++                glBindFramebuffer(GL_FRAMEBUFFER, 0);
++                glBindVertexArray(0);
++                glDeleteBuffers(uniforms);
++                glDeleteTextures(lightmap);
++                glDeleteTextures(target);
++                glDeleteFramebuffers(framebuffer);
++                glDeleteVertexArrays(vao);
++                glDeleteProgram(builder);
++                glDeleteProgram(sampler);
++            }
++        });
++    }
++
++    private static String samplerShader() {
++        return """
++            #version 330
++            #extension GL_ARB_separate_shader_objects : require
++            """ + resource("/assets/minecraft/shaders/include/sample_lightmap.glsl") + """
++
++            uniform sampler2D Sampler2;
++            uniform ivec2 Coords[%d];
++            layout(location = 0) in vec2 texCoord;
++            layout(location = 0) out vec4 fragColor;
++
++            void main() {
++                fragColor = vec4(sample_lightmap(Sampler2, Coords[int(gl_FragCoord.x)]).rgb, 1.0);
++            }
++            """.formatted(NATIVE.length);
++    }
++
++    private static void texture(final int texture, final int width, final int height, final int filter) {
++        glBindTexture(GL_TEXTURE_2D, texture);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, (ByteBuffer) null);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    }
++
++    private static void draw(final int framebuffer, final int texture, final int width, final int height) {
++        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
++        assertEquals(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
++        glViewport(0, 0, width, height);
++    }
++
++    private static int program(final String fragmentSource) {
++        final int vertex = shader(GL_VERTEX_SHADER, """
++            #version 330
++            #extension GL_ARB_separate_shader_objects : require
++            layout(location = 0) out vec2 texCoord;
++            void main() {
++                vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
++                texCoord = corner;
++                gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
++            }
++            """);
++        final int fragment = shader(GL_FRAGMENT_SHADER, fragmentSource);
++        final int program = glCreateProgram();
++        try {
++            glAttachShader(program, vertex);
++            glAttachShader(program, fragment);
++            glLinkProgram(program);
++            assertEquals(GL_TRUE, glGetProgrami(program, GL_LINK_STATUS), glGetProgramInfoLog(program));
++            return program;
++        } finally {
++            glDeleteShader(vertex);
++            glDeleteShader(fragment);
++        }
++    }
++
++    private static int shader(final int type, final String source) {
++        final int shader = glCreateShader(type);
++        glShaderSource(shader, source);
++        glCompileShader(shader);
++        assertEquals(GL_TRUE, glGetShaderi(shader, GL_COMPILE_STATUS), glGetShaderInfoLog(shader));
++        return shader;
++    }
++
++    private static String resource(final String path) {
++        try (final InputStream stream = BedrockTerrainLightGpuTest.class.getResourceAsStream(path)) {
++            assertNotNull(stream, path);
++            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
++        } catch (final IOException exception) {
++            throw new AssertionError(exception);
++        }
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLightTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLightTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bcccafc698263da6fe43cd3c491a83c3c094d6e
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainLightTest.java
+@@ -0,0 +1,36 @@
++package com.viaversion.viafabricplus.bedrock.render.light;
++
++import net.minecraft.util.LightCoordsUtil;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class BedrockTerrainLightTest {
++    @Test
++    void javaSamplerReadsTheNativeLevelOverFifteenCoordinate() {
++        // Java smooth light can sit between levels, so check every coordinate a section mesh can carry.
++        for (int value = 0; value <= 240; value++) {
++            final int coords = BedrockTerrainLight.sampleCoords(LightCoordsUtil.smoothPack(value, 240 - value));
++            assertEquals(nativeTexel(value), javaTexel(coords & 0xFFFF), 1F / 32F, "block " + value);
++            assertEquals(nativeTexel(240 - value), javaTexel(coords >>> 16), 1F / 32F, "sky " + value);
++        }
++    }
++
++    @Test
++    void vertexKeepsTheBrightestBlockAndSkyLevelsOfDifferentCells() {
++        final int light = BedrockTerrainLight.vertexLight(LightCoordsUtil.pack(12, 0), LightCoordsUtil.pack(3, 15),
++            0, LightCoordsUtil.pack(11, 14));
++        assertEquals(12, LightCoordsUtil.block(light));
++        assertEquals(15, LightCoordsUtil.sky(light));
++    }
++
++    /** Texel-space position of vanilla sample_lightmap: clamp(uv / 256 + 0.5 / 16, 0.5 / 16, 15.5 / 16). */
++    private static float javaTexel(final int coordinate) {
++        return Math.clamp(coordinate / 256F + 0.5F / 16F, 0.5F / 16F, 15.5F / 16F) * 16F - 0.5F;
++    }
++
++    /** Native classic terrain samples level / 15 with clamp-to-edge bilinear filtering. */
++    private static float nativeTexel(final int coordinate) {
++        return Math.clamp(coordinate / 240F * 16F - 0.5F, 0F, 15F);
 +    }
 +}

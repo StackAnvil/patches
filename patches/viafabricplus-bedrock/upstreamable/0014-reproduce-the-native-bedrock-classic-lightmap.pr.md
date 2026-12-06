@@ -4,6 +4,7 @@
 
 Use native classic lighting for accepted Bedrock Overworld, Nether and End sessions on direct and ViaProxy routes.
 Remove Java's extra low-light vignette and preserve gradual blindness expiry with night vision.
+Light vanilla terrain like native classic terrain: each smooth vertex keeps the brightest block and sky level around it, and the image is read at level / 15.
 
 ## Design constraints
 
@@ -30,5 +31,6 @@ The recordings verify cancellation after 20 server ticks and restoration of the 
 
 Paired native Fancy frames at noon and midnight cover night vision, blindness and darkness, alone and combined, in air, water, lava with fire resistance and powder snow. 30 fps captures cover the darkness pulse, effect fades and the night vision flicker before expiry.
 
+Paired frames of white concrete under uniform block light, a line light, a point light and a sky light slit establish the terrain sampling rule. The vanilla and Indigo terrain paths take the rule. Java still samples the image per vertex where native samples per pixel, and Sodium's terrain pipeline is not covered.
 The builders' caller-supplied remap flag and brightening term, enhanced lighting, resource-pack lighting overrides, and full sky sampling remain open.
 The [owning patch](0014-reproduce-the-native-bedrock-classic-lightmap.patch) retains implementation rationale and versioned evidence.
