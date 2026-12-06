@@ -27,7 +27,7 @@ The patch body gives the addresses, file names and digests.
 
 - `BedrockDeathScreenUpdatesTest`: stage timing, widget rebuilds, hardcore order, progress text, menu re-entry, and holding a form through death and terrain loading.
 - `BedrockDeathScreenTextTest`: palette colors and shadows, reset, literal unknown codes, obfuscation, bold and italic removal, whitespace collapsing, and non-breaking boundary spaces.
-- `BedrockDeathScreenMotionTest`: overlay fade and background shrink, the 400 ms secondary delay, return from the game menu, and respawn progress.
+- `BedrockDeathScreenMotionTest`: overlay fade and background shrink, the 400 ms secondary delay, return from the game menu, respawn progress, and the schedule without screen animations.
 - `BedrockDeathScreenViewTest`: the 3:5:2 layout, button hit boxes, gradient colors, and the native scale-2 viewport for a 1280x720 window.
 - `OreUiAssetsTest`: OreUI language lookup with the `en_US` fallback.
 
@@ -39,7 +39,7 @@ A paired 1280x720 capture compared the native client and the add-on in the same 
 
 - Authoritative server respawn, exact native network timing, and early-join admission with transient zero health are unverified.
 - Gameface's own gradient interpolation has not been checked.
-- The default of the screen animations option is not established, and the animations-off schedule is not drawn.
+- The Screen animations setting follows the shipped bundle with the option off, but no native capture with the option off confirms it, including the 400 ms secondary delay.
 - The gamepad layout, input legend, narration, the HUD behind the route (it keeps Java's GUI scale) and the immediate-respawn wrapper are not reproduced.
 - Behind Java's game menu, the death background is not drawn.
 - The dialog, native-form and mixin hooks need a running client to test.
