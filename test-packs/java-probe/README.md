@@ -6,7 +6,7 @@ The Paper plugin prepares and verifies gameplay cases. The Geyser extension repl
 
 ## Run the suite
 
-The live `java-geyser` route is disabled. The pinned Geyser fixture does not provide NetherNet, so the integration runner rejects that route before it starts servers. See [Geyser fixtures](../../docs/bedrock-test-packs.md#geyser-fixtures). Use the `java-bedrock` route for live gameplay tests.
+Run the suite with the `java-geyser` route. See [Geyser fixtures](../../docs/bedrock-test-packs.md#geyser-fixtures).
 
 The fixture builds and compiles. The build needs JDK 25, including `javac` and `jar`. See [Build and version pins](#build-and-version-pins).
 
@@ -46,7 +46,7 @@ bun run test-pack:java:build
 
 This command builds the plugin and extension. It installs them, the mappings, and the resource pack under `dist/test-packs/java-probe/plugins/`. An optional positional argument selects another destination. The integration runner builds and installs the same files automatically.
 
-[The fixture manifest](../../integration/geyser.json) pins Paper 26.2 build 129, Geyser 2.11.3 build 1247, and ViaVersion 5.12.0. Downloads require matching SHA-256 checksums. Paperclip resolves the pinned server's runtime dependencies, which also supply the plugin compilation classpath. ViaVersion accepts the Java 26.3 client on the Paper 26.2 server. Geyser exposes Bedrock 1.26.51, which is older than the current ViaBedrock target.
+[The fixture manifest](../../integration/geyser.json) pins Paper 26.3 build 273, Geyser 2.12.1 build 1318, and the Boar extension. Downloads require matching SHA-256 checksums. Paperclip resolves the pinned server's runtime dependencies, which also supply the plugin compilation classpath. Geyser 2.12.1 targets Java 26.3 and Bedrock 1.26.60, the current ViaBedrock target, and serves it over NetherNet. The pinned Boar build targets the Geyser 2.12.1 API.
 
 The suite uses the official Geyser JAR without source changes. The plugin and extension provide test content and assertions. Protocol fixes belong in ViaBedrock.
 

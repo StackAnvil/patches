@@ -42,6 +42,7 @@ import {
   geyserBedrockVersion,
   geyserCaseIds,
   geyserEntityUpdatesMatch,
+  geyserStartedPattern,
   installJavaProbe,
 } from "./geyser.ts";
 import {
@@ -248,7 +249,7 @@ const javaServerEffect = Effect.fn("Integration.javaServer")(function* (
     yield* waitForLogEffect(log, /\[StackAnvil Java Probe\] ready/u, child);
     yield* waitForLogEffect(log, /\[StackAnvil Geyser Probe\] ready/u, child);
     yield* waitForLogEffect(log, /Enabled extension Boar/u, child);
-    yield* waitForLogEffect(log, /Started Geyser on.*127\.0\.0\.1/u, child);
+    yield* waitForLogEffect(log, geyserStartedPattern, child);
   }
   return { child, log, port, bedrockPort };
 });
@@ -901,14 +902,6 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
       new Error("Use --route java-java, java-bedrock, bedrock-bedrock, or java-geyser."),
     );
   }
-  // Reject the route before building the route list so the retained Geyser paths stay type-checked.
-  if (requestedRoute === "java-geyser")
-    return yield* labError(
-      "main",
-      new Error(
-        "The pinned Geyser fixture does not provide NetherNet. Use the java-bedrock route.",
-      ),
-    );
   const routes: JoinRoute[] =
     requestedRoute !== undefined
       ? [requestedRoute]

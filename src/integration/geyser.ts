@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import { cp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { delimiter, join, resolve } from "node:path";
+import { inflateSync } from "node:zlib";
 import { isRecord } from "../guards.ts";
 import { root } from "../model.ts";
 import pins from "../../integration/geyser.json";
 import { print, printError } from "../output.ts";
 import { execFileAsync as execute } from "../process.ts";
+import { zipEntries } from "../zip.ts";
 
 const source = join(root, "test-packs", "java-probe");
 const cache = join(root, ".stackanvil", "integration", "geyser-build");
@@ -60,8 +62,75 @@ export function geyserEntityUpdatesMatch(id: string, observed: unknown, log: str
 }
 
 const texture = async (name: string) =>
-  Buffer.from(await Bun.file(join(source, "resource_pack", "textures", name)).arrayBuffer());
+  rgbaPixels(await Bun.file(join(source, "resource_pack", "textures", name)).bytes());
 
+const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * Decodes an 8-bit RGBA, non-interlaced PNG, the format of the fixture textures. The converter re-encodes
+ * textures, so the check compares pixels instead of file bytes. Other formats return undefined.
+ */
+export function rgbaPixels(bytes: Uint8Array): Uint8Array | undefined {
+  const data = Buffer.from(bytes);
+  if (!data.subarray(0, 8).equals(pngSignature)) return undefined;
+  let width = 0;
+  let height = 0;
+  const compressed: Buffer[] = [];
+  for (let offset = 8; offset + 8 <= data.length;) {
+    const length = data.readUInt32BE(offset);
+    const type = data.toString("latin1", offset + 4, offset + 8);
+    const body = data.subarray(offset + 8, offset + 8 + length);
+    if (type === "IHDR") {
+      if (body[8] !== 8 || body[9] !== 6 || body[12] !== 0) return undefined;
+      width = body.readUInt32BE(0);
+      height = body.readUInt32BE(4);
+    } else if (type === "IDAT") compressed.push(body);
+    else if (type === "IEND") break;
+    offset += length + 12;
+  }
+  const stride = width * 4;
+  const rows = inflateSync(Buffer.concat(compressed));
+  if (width === 0 || rows.length !== (stride + 1) * height) return undefined;
+  const pixels = new Uint8Array(stride * height);
+  for (let y = 0; y < height; y++) {
+    const filter = rows[y * (stride + 1)];
+    for (let x = 0; x < stride; x++) {
+      const left = x >= 4 ? (pixels[y * stride + x - 4] ?? 0) : 0;
+      const up = y > 0 ? (pixels[(y - 1) * stride + x] ?? 0) : 0;
+      const upLeft = x >= 4 && y > 0 ? (pixels[(y - 1) * stride + x - 4] ?? 0) : 0;
+      let predicted = 0;
+      if (filter === 1) predicted = left;
+      else if (filter === 2) predicted = up;
+      else if (filter === 3) predicted = Math.floor((left + up) / 2);
+      else if (filter === 4) {
+        const estimate = left + up - upLeft;
+        const toLeft = Math.abs(estimate - left);
+        const toUp = Math.abs(estimate - up);
+        const toUpLeft = Math.abs(estimate - upLeft);
+        if (toLeft <= toUp && toLeft <= toUpLeft) predicted = left;
+        else predicted = toUp <= toUpLeft ? up : upLeft;
+      } else if (filter !== 0) return undefined;
+      pixels[y * stride + x] = ((rows[y * (stride + 1) + 1 + x] ?? 0) + predicted) % 256;
+    }
+  }
+  return pixels;
+}
+
+/** Fully transparent pixels match whatever color the encoder stored for them. */
+function samePixels(actual: Uint8Array | undefined, expected: Uint8Array | undefined): boolean {
+  if (!actual || !expected || actual.length !== expected.length) return false;
+  for (let index = 0; index < actual.length; index += 4) {
+    if (actual[index + 3] === 0 && expected[index + 3] === 0) continue;
+    for (let channel = 0; channel < 4; channel++)
+      if (actual[index + channel] !== expected[index + channel]) return false;
+  }
+  return true;
+}
+
+/**
+ * Core converts the base stack and the custom block supplement into separate packs, so the item, entity,
+ * and block textures can come from different archives.
+ */
 export async function convertedGeyserTexturesMatch(proxyHome: string): Promise<boolean> {
   const converted = join(proxyHome, "viabedrock", "server_packs", "converted");
   const [expectedItem, expectedEntity, expectedBlock] = await Promise.all([
@@ -69,42 +138,40 @@ export async function convertedGeyserTexturesMatch(proxyHome: string): Promise<b
     texture("entity/probe.png"),
     texture("blocks/probe_block.png"),
   ]);
+  let item = false;
+  let entity = false;
+  let block = false;
   for (const file of await readdir(converted)) {
     if (!file.endsWith(".zip")) continue;
-    const zip = join(converted, file);
-    const { stdout } = await execute("unzip", ["-Z1", zip]);
-    const entries = stdout.trim().split("\n");
-    const item = "assets/viabedrock/textures/item/item_textures/items/probe_token.png";
-    const entity = "assets/viabedrock/textures/item/entities/entity/probe.png";
-    const blocks = entries.filter((name) =>
-      /^assets\/viabedrock\/textures\/block\/custom\/slot_\d+\.png$/u.test(name),
+    const entries = zipEntries(Buffer.from(await Bun.file(join(converted, file)).bytes()));
+    const pixels = (path: string) => {
+      const read = entries.get(path);
+      return read ? rgbaPixels(read()) : undefined;
+    };
+    item ||= samePixels(
+      pixels("assets/viabedrock/textures/item/item_textures/items/probe_token.png"),
+      expectedItem,
     );
-    if (
-      !entries.includes(item) ||
-      !entries.includes(entity) ||
-      !entries.includes(
+    entity ||=
+      entries.has(
         "assets/viabedrock/models/entities/stackanvil/probe_entity/default_default.json",
-      )
-    )
-      continue;
-    const read = async (path: string) =>
-      (
-        await execute("unzip", ["-p", zip, path], {
-          encoding: "buffer",
-          maxBuffer: 16 * 1024 * 1024,
-        })
-      ).stdout;
-    if (!(await read(item)).equals(expectedItem) || !(await read(entity)).equals(expectedEntity))
-      continue;
-    for (const block of blocks) {
-      if (
-        (await read(block)).equals(expectedBlock) &&
-        entries.includes(block.replace("/textures/", "/models/").replace(/\.png$/u, ".json"))
-      )
-        return true;
-    }
+      ) &&
+      samePixels(
+        pixels("assets/viabedrock/textures/item/entities/entity/probe.png"),
+        expectedEntity,
+      );
+    const names = [...entries.keys()];
+    block ||=
+      names.some((name) =>
+        /^assets\/viabedrock\/models\/block\/custom\/slot_\d+\.json$/u.test(name),
+      ) &&
+      names.some(
+        (name) =>
+          /^assets\/viabedrock\/textures\/block\/custom\/.+\.png$/u.test(name) &&
+          samePixels(pixels(name), expectedBlock),
+      );
   }
-  return false;
+  return item && entity && block;
 }
 
 function sha256(bytes: Uint8Array): string {
@@ -149,16 +216,14 @@ async function files(dir: string, suffix: string): Promise<string[]> {
 export async function buildJavaProbe(): Promise<{
   paper: string;
   geyser: string;
-  viaversion: string;
   boar: string;
   plugin: string;
   extension: string;
 }> {
   await mkdir(cache, { recursive: true, mode: 0o700 });
-  const [paper, geyser, viaversion, boar] = await Promise.all([
+  const [paper, geyser, boar] = await Promise.all([
     artifact("paper"),
     artifact("geyser"),
-    artifact("viaversion"),
     artifact("boar"),
   ]);
   const runtime = join(cache, `paper-${pins.artifacts.paper.sha256}`);
@@ -211,12 +276,14 @@ export async function buildJavaProbe(): Promise<{
   return {
     paper,
     geyser,
-    viaversion,
     boar,
     plugin: join(cache, "plugin.jar"),
     extension: join(cache, "extension.jar"),
   };
 }
+
+/** Geyser 2.12 logs this line once its loopback NetherNet signaling endpoint accepts joins. */
+export const geyserStartedPattern = /Built-in signaling started on http:\/\/127\.0\.0\.1:\d+/u;
 
 export function geyserConfig(port: number): string {
   if (!Number.isInteger(port) || port < 1 || port > 65_535)
@@ -224,7 +291,11 @@ export function geyserConfig(port: number): string {
   return `bedrock:
   address: 127.0.0.1
   port: ${port}
+  transport: nethernet
   clone-remote-port: false
+  signaling:
+    mode: builtin
+    stun-discovery: false
 java:
   auth-type: offline
 gameplay:
@@ -234,7 +305,7 @@ advanced:
   bedrock:
     broadcast-port: ${port}
     validate-bedrock-login: false
-config-version: 8
+config-version: 12
 `;
 }
 
@@ -246,7 +317,6 @@ export async function installJavaProbe(home: string, port: number): Promise<stri
   await mkdir(join(geyserHome, "packs"), { recursive: true });
   for (const [name, file] of Object.entries({
     "Geyser-Spigot": artifacts.geyser,
-    ViaVersion: artifacts.viaversion,
     StackAnvilProbe: artifacts.plugin,
   })) {
     await cp(file, join(plugins, `${name}.jar`));

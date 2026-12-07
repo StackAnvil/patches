@@ -1,17 +1,22 @@
 import { expect, spyOn, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { crc32, deflateSync } from "node:zlib";
 import {
   cachedGeyserArtifact,
+  convertedGeyserTexturesMatch,
   geyserConfig,
   geyserEntityUpdatesMatch,
+  geyserStartedPattern,
+  rgbaPixels,
 } from "../src/integration/geyser.ts";
 import { connectionFailure, joinedPlayer, waitForJoin } from "../src/integration/join.ts";
 import { runGameplayCases, waitForGameplayEvent } from "../src/integration/gameplay-probe.ts";
 import { expectRejection } from "./helpers/expect-rejection.ts";
+import { fixtureZip } from "./helpers/fixture-zip.ts";
 
 test("Geyser joins and disconnects use the Java backend log, including colored names", async () => {
   const player = ".Bedrock_Tester";
@@ -118,7 +123,10 @@ test("a disconnected client stops gameplay and records untouched cases as skippe
 test("fixture downloads replace a truncated cached artifact and reject corrupted bytes", async () => {
   const dir = await mkdtemp(join(tmpdir(), "stackanvil-geyser-cache-"));
   const bytes = new Uint8Array([1, 2, 3, 4]);
-  const pin = { url: "https://example.invalid/geyser.jar", sha256: createHash("sha256").update(bytes).digest("hex") };
+  const pin = {
+    url: "https://example.invalid/geyser.jar",
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  };
   const file = join(dir, `geyser-${pin.sha256}.jar`);
   let body = bytes;
   let downloads = 0;
@@ -139,6 +147,19 @@ test("fixture downloads replace a truncated cached artifact and reject corrupted
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("Geyser startup waits for its loopback NetherNet signaling endpoint", () => {
+  expect(
+    geyserStartedPattern.test(
+      "[02:48:46 INFO]: [Geyser-Spigot] Built-in signaling started on http://127.0.0.1:19460",
+    ),
+  ).toBe(true);
+  expect(
+    geyserStartedPattern.test(
+      "[02:48:46 INFO]: [Geyser-Spigot] Built-in signaling started on http://0.0.0.0:19460",
+    ),
+  ).toBe(false);
 });
 
 test("Geyser rejects invalid ports before creating a server configuration", () => {
@@ -175,4 +196,75 @@ test("stress checks require repeated phase updates for every fixture entity", ()
       records.join("\n"),
     ),
   ).toBe(false);
+});
+
+/** Encodes RGBA rows with the Sub filter, unlike the fixture files, as a re-encoding converter might. */
+function subFilteredPng(pixels: Uint8Array, width: number): Buffer {
+  const stride = width * 4;
+  const rows: number[] = [];
+  for (let y = 0; y < pixels.length / stride; y++) {
+    rows.push(1);
+    for (let x = 0; x < stride; x++)
+      rows.push(
+        ((pixels[y * stride + x] ?? 0) - (x >= 4 ? (pixels[y * stride + x - 4] ?? 0) : 0) + 256) %
+          256,
+      );
+  }
+  const chunk = (type: string, body: Buffer) => {
+    const header = Buffer.alloc(8);
+    header.writeUInt32BE(body.length);
+    header.write(type, 4, "latin1");
+    const checksum = Buffer.alloc(4);
+    checksum.writeUInt32BE(crc32(Buffer.concat([header.subarray(4), body])));
+    return Buffer.concat([header, body, checksum]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(pixels.length / stride, 4);
+  header.set([8, 6, 0, 0, 0], 8);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", header),
+    chunk("IDAT", deflateSync(Buffer.from(rows))),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+test("converted Geyser textures match across the base pack and the block supplement", async () => {
+  const textures = join(
+    import.meta.dir,
+    "..",
+    "test-packs",
+    "java-probe",
+    "resource_pack",
+    "textures",
+  );
+  const read = async (name: string) => new Uint8Array(await readFile(join(textures, name)));
+  const block = rgbaPixels(await read("blocks/probe_block.png"));
+  if (!block) throw new Error("The probe block texture is not 8-bit RGBA.");
+  const base = fixtureZip({
+    "assets/viabedrock/textures/item/item_textures/items/probe_token.png":
+      await read("items/probe_token.png"),
+    "assets/viabedrock/textures/item/entities/entity/probe.png": await read("entity/probe.png"),
+    "assets/viabedrock/models/entities/stackanvil/probe_entity/default_default.json": "{}",
+  });
+  const supplement = (pixels: Uint8Array) =>
+    fixtureZip({
+      "assets/viabedrock/models/block/custom/slot_680.json": "{}",
+      "assets/viabedrock/textures/block/custom/shared/0123.png": subFilteredPng(pixels, 16),
+    });
+  const changed = block.slice();
+  changed[3] = changed[3] === 255 ? 254 : 255;
+  const dir = await mkdtemp(join(tmpdir(), "stackanvil-geyser-packs-"));
+  const converted = join(dir, "viabedrock", "server_packs", "converted");
+  try {
+    await mkdir(converted, { recursive: true });
+    await writeFile(join(converted, "base.zip"), base);
+    await writeFile(join(converted, "blocks.zip"), supplement(block));
+    expect(await convertedGeyserTexturesMatch(dir)).toBe(true);
+    await writeFile(join(converted, "blocks.zip"), supplement(changed));
+    expect(await convertedGeyserTexturesMatch(dir)).toBe(false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

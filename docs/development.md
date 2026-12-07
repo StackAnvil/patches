@@ -121,7 +121,7 @@ For Windows and macOS launcher tests on a Linux host, use the [manual platform t
 
 ## Run join integration tests
 
-StackAnvil uses NetherNet for all Bedrock connections. The [Geyser fixture](bedrock-test-packs.md#geyser-fixtures) has no supported live route.
+StackAnvil uses NetherNet for all Bedrock connections, including the [Geyser fixture](bedrock-test-packs.md#geyser-fixtures).
 
 The offline Geyser fixture installs the checksum-pinned [Boar extension](https://github.com/opencollab-incubator/Boar) from `integration/geyser.json`.
 Startup requires its enabled-extension message before client tests begin.

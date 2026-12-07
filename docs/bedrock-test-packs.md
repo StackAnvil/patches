@@ -36,7 +36,7 @@ The table lists every case in the default gameplay run. To print every case ID t
 bun run test:integration -- --route java-bedrock --gameplay-cases list
 ```
 
-That list also contains the [complex gameplay](#complex-gameplay) cases and the `offhand-block-place`, `custom-*`, and `complex-world` cases of the disabled [Geyser route](#geyser-fixtures). In a probe world, `/scriptevent vbprobe:cases` lists the cases that the behavior pack defines.
+That list also contains the [complex gameplay](#complex-gameplay) cases and the `offhand-block-place`, `custom-*`, and `complex-world` cases of the [Geyser route](#geyser-fixtures). In a probe world, `/scriptevent vbprobe:cases` lists the cases that the behavior pack defines.
 
 | Case | Java action | Bedrock result |
 | --- | --- | --- |
@@ -195,7 +195,10 @@ The game integration suite needs signed-in clients and a private Wayland display
 
 ## Geyser fixtures
 
-The pinned Geyser fixture does not provide NetherNet. The integration runner rejects the `java-geyser` route before starting servers.
-Use the `java-bedrock` route for live gameplay tests. StackAnvil does not restore legacy transport support for fixtures.
+The Geyser fixture runs Paper with Geyser and the [Java probe](../test-packs/java-probe/README.md). Geyser serves Bedrock 1.26.60 over NetherNet with its built-in HTTP signaling on loopback. Run the join, or add `--geyser-probe` for the custom entity, item, and block cases:
 
-The [Java probe](../test-packs/java-probe/README.md) remains available for compilation and offline fixture checks.
+```bash
+bun run test:integration -- --route java-geyser --reuse-build --plain-only --geyser-probe
+```
+
+The runner downloads the checksum-pinned server and plugin JARs from `integration/geyser.json`, starts Paper, and waits for Geyser's signaling endpoint. The Java client joins through ViaProxy. Geyser registers built-in custom blocks on every server, so the fixture also covers a stock Geyser join.
