@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Apply world-resolved air, water, lava, and powder snow fog through the matching version-3 core fog payload.
+Apply world-resolved air, water, lava, and powder snow fog through the matching version-4 core fog payload.
 Commands take priority over the camera biome and pack-defined data defaults. Empty commands retain base resources.
 Like native, the biome layer averages 27 samples around the camera by weight, and air fog moves 1% toward its target each frame.
 Entering water starts the pack's timed `transition_fog`. Water fog shortens with depth and caps at a shorter submerged fog distance.

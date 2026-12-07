@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Publish commands, biome settings, and pack-defined defaults through `viabedrock:fog` payload version 3.
+Publish commands, biome settings, and pack-defined defaults through `viabedrock:fog` payload version 4.
 Each complete distance setting carries its optional `transition_fog`.
 Empty commands retain world resources. World changes replace the entire snapshot.
 
@@ -13,7 +13,7 @@ Resolve inherited legacy bindings before transport. Clearing legacy bindings exp
 Seed the data-default layer from native 1.26.60.5's compiled distances and let the world's default entry override their colors.
 Preserve fixed and render-relative distances. Partial color-only definitions retain their registry role.
 Publication requires join completion and channel registration, including late registration.
-Core, proxy, and client distributions must share the version-3 payload contract.
+Core, proxy, and client distributions must share the version-4 payload contract.
 
 ## Validation and remaining limits
 
