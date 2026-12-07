@@ -128,7 +128,7 @@ const isReaCapture = Schema.is(
     normalized_result: Schema.Struct({
       exit: Schema.Struct({
         code: Schema.NullOr(Schema.Finite),
-        signal: Schema.optional(Schema.NullOr(Schema.Finite)),
+        signal: Schema.Finite.pipe(Schema.NullOr, Schema.optional),
       }),
       cleanup: Schema.Struct({ owned_process_group: Schema.Literal("verified") }),
     }),

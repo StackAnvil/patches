@@ -29,7 +29,7 @@ type PackLock = typeof PackLockSchema.Type;
 
 export const PackFileSchema = Schema.Struct({
   path: Schema.String,
-  downloads: Schema.mutable(Schema.Array(Schema.String)),
+  downloads: Schema.String.pipe(Schema.Array, Schema.mutable),
   hashes: Schema.Struct({ sha512: Schema.String }),
   env: Schema.optionalKey(Schema.Struct({ client: Schema.optionalKey(Schema.String) })),
 });
@@ -45,7 +45,7 @@ const PackIndexSchema = Schema.Struct({
   game: Schema.String,
   versionId: Schema.String,
   dependencies: Schema.Record(Schema.String, Schema.String),
-  files: Schema.mutable(Schema.Array(PackFileSchema)),
+  files: PackFileSchema.pipe(Schema.Array, Schema.mutable),
 });
 interface PackIndex {
   formatVersion: number;
@@ -57,15 +57,11 @@ interface PackIndex {
 
 const InstalledFilesSchema = Schema.Struct({ files: Schema.Array(Schema.String) });
 const MinecraftComponentsSchema = Schema.Struct({
-  components: Schema.mutable(
-    Schema.Array(
-      Schema.Struct({
-        uid: Schema.String,
-        version: Schema.String,
-        cachedVersion: Schema.optionalKey(Schema.String),
-      }),
-    ),
-  ),
+  components: Schema.Struct({
+    uid: Schema.String,
+    version: Schema.String,
+    cachedVersion: Schema.optionalKey(Schema.String),
+  }).pipe(Schema.Array, Schema.mutable),
 });
 interface MinecraftComponents {
   components: { uid: string; version: string; cachedVersion?: string }[];

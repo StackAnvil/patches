@@ -39,7 +39,7 @@ const JenkinsBuildSchema = Schema.Struct({
   actions: Schema.Array(
     Schema.Struct({
       lastBuiltRevision: Schema.optionalKey(Schema.Struct({ SHA1: Schema.String })),
-      remoteUrls: Schema.optionalKey(Schema.Array(Schema.String)),
+      remoteUrls: Schema.String.pipe(Schema.Array, Schema.optionalKey),
     }),
   ),
 });

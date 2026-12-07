@@ -48,10 +48,10 @@ export interface Series {
 }
 
 const TargetSchema = Schema.Struct({
-  dependsOn: Schema.mutable(Schema.Array(Schema.String)),
+  dependsOn: Schema.String.pipe(Schema.Array, Schema.mutable),
   upstream: Schema.String,
   fork: Schema.String,
-  prAssignees: Schema.mutable(Schema.Array(Schema.String)),
+  prAssignees: Schema.String.pipe(Schema.Array, Schema.mutable),
   baseBranch: Schema.String,
   baseSha: Schema.String,
   java: Schema.String,
@@ -62,29 +62,20 @@ const TargetSchema = Schema.Struct({
 const TargetsSchema = Schema.Record(Schema.String, TargetSchema);
 
 const SeriesSchema = Schema.Struct({
-  setup: Schema.mutable(Schema.Array(Schema.String)),
-  upstreamable: Schema.mutable(
-    Schema.Array(
-      Schema.Struct({
-        file: Schema.String,
-        title: Schema.String,
-        prerequisites: Schema.optionalKey(
-          Schema.mutable(
-            Schema.Array(
-              Schema.Struct({
-                project: Schema.String,
-                patch: Schema.String,
-                reason: Schema.String,
-                testOnly: Schema.optionalKey(Schema.Boolean),
-              }),
-            ),
-          ),
-        ),
-      }),
-    ),
-  ),
-  deferred: Schema.mutable(
-    Schema.Array(Schema.Struct({ file: Schema.String, reason: Schema.String })),
+  setup: Schema.String.pipe(Schema.Array, Schema.mutable),
+  upstreamable: Schema.Struct({
+    file: Schema.String,
+    title: Schema.String,
+    prerequisites: Schema.Struct({
+      project: Schema.String,
+      patch: Schema.String,
+      reason: Schema.String,
+      testOnly: Schema.optionalKey(Schema.Boolean),
+    }).pipe(Schema.Array, Schema.mutable, Schema.optionalKey),
+  }).pipe(Schema.Array, Schema.mutable),
+  deferred: Schema.Struct({ file: Schema.String, reason: Schema.String }).pipe(
+    Schema.Array,
+    Schema.mutable,
   ),
 });
 

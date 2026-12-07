@@ -34,21 +34,18 @@ export const ValidationReportSchema = Schema.Struct({
   finishedAt: Schema.optionalKey(Schema.String),
   status: Schema.Literals(["running", "passed", "failed"]),
   environment: Schema.Struct({ platform: Schema.String, arch: Schema.String, bun: Schema.String }),
-  steps: Schema.mutable(
-    Schema.Array(
-      Schema.Struct({
-        id: Schema.String,
-        args: Schema.mutable(Schema.Array(Schema.String)),
-        status: Schema.Literals(["not-run", "running", "passed", "failed"]),
-        durationMs: Schema.optionalKey(Schema.Finite),
-        exitCode: Schema.optionalKey(Schema.Finite),
-      }),
-    ),
+  steps: Schema.Struct({
+    id: Schema.String,
+    args: Schema.String.pipe(Schema.Array, Schema.mutable),
+    status: Schema.Literals(["not-run", "running", "passed", "failed"]),
+    durationMs: Schema.optionalKey(Schema.Finite),
+    exitCode: Schema.optionalKey(Schema.Finite),
+  }).pipe(Schema.Array, Schema.mutable),
+  artifacts: Schema.Struct({ file: Schema.String, sha256: Schema.String }).pipe(
+    Schema.Array,
+    Schema.mutable,
   ),
-  artifacts: Schema.mutable(
-    Schema.Array(Schema.Struct({ file: Schema.String, sha256: Schema.String })),
-  ),
-  limitations: Schema.mutable(Schema.Array(Schema.String)),
+  limitations: Schema.String.pipe(Schema.Array, Schema.mutable),
   failure: Schema.optionalKey(Schema.String),
 });
 export interface ValidationReport {

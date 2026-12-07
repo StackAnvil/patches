@@ -42,10 +42,10 @@ function stackError(cause: unknown): StackError {
 
 const EditSessionSchema = Schema.Struct({
   patchIndex: Schema.Finite,
-  remaining: Schema.mutable(Schema.Array(Schema.String)),
+  remaining: Schema.String.pipe(Schema.Array, Schema.mutable),
   applied: Schema.Finite,
   backupRef: Schema.String,
-  dropped: Schema.optionalKey(Schema.mutable(Schema.Array(Schema.String))),
+  dropped: Schema.String.pipe(Schema.Array, Schema.mutable, Schema.optionalKey),
 });
 interface EditSession {
   patchIndex: number;
@@ -58,7 +58,7 @@ interface EditSession {
 
 const ApplySessionSchema = Schema.Struct({
   baseSha: Schema.String,
-  patches: Schema.mutable(Schema.Array(Schema.String)),
+  patches: Schema.String.pipe(Schema.Array, Schema.mutable),
   nextIndex: Schema.Finite,
   prPatch: Schema.optionalKey(Schema.String),
 });

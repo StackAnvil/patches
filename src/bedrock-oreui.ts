@@ -40,8 +40,8 @@ const isOreUiDescriptor = Schema.is(
       }),
     ),
     languages: Schema.Array(Schema.String),
-    images: Schema.optionalKey(Schema.Array(Schema.String)),
-    themes: Schema.optionalKey(Schema.Array(Schema.String)),
+    images: Schema.String.pipe(Schema.Array, Schema.optionalKey),
+    themes: Schema.String.pipe(Schema.Array, Schema.optionalKey),
   }),
 );
 

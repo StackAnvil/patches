@@ -19,18 +19,14 @@ export interface WindowInfo {
   height: number;
 }
 const bedrockTitle = /^minecraft(?: for windows| bedrock)?$/iu;
-const WindowListSchema = Schema.mutable(
-  Schema.Array(
-    Schema.Struct({
-      id: Schema.String,
-      title: Schema.String,
-      x: Schema.Finite,
-      y: Schema.Finite,
-      width: Schema.Finite,
-      height: Schema.Finite,
-    }),
-  ),
-);
+const WindowListSchema = Schema.Struct({
+  id: Schema.String,
+  title: Schema.String,
+  x: Schema.Finite,
+  y: Schema.Finite,
+  width: Schema.Finite,
+  height: Schema.Finite,
+}).pipe(Schema.Array, Schema.mutable);
 export type Client = "bedrock" | "java";
 export interface DragPoint {
   x: number;

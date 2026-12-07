@@ -21,7 +21,7 @@ const GraphicsLockSchema = Schema.Struct({
   replacements: Schema.Record(Schema.String, PackFileSchema),
   shader: Schema.Struct({
     filename: Schema.String,
-    downloads: Schema.mutable(Schema.Array(Schema.String)),
+    downloads: Schema.String.pipe(Schema.Array, Schema.mutable),
     sha512: Schema.String,
     options: Schema.Record(Schema.String, Schema.String),
   }),

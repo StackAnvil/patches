@@ -58,7 +58,7 @@ interface ControllerAudit {
   failures: string[];
 }
 
-const Strings = Schema.mutable(Schema.Array(Schema.String));
+const Strings = Schema.String.pipe(Schema.Array, Schema.mutable);
 const Counts = Schema.Record(Schema.String, Schema.Finite);
 
 export const SceneFeaturesSchema = Schema.Struct({

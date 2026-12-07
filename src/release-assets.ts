@@ -22,8 +22,9 @@ const ArtifactManifestSchema = Schema.Struct({
   baseSha: Schema.optionalKey(Schema.String),
   jenkinsBuild: Schema.optionalKey(Schema.Finite),
   apiSha256: Schema.optionalKey(Schema.String),
-  artifacts: Schema.mutable(
-    Schema.Array(Schema.Struct({ file: Schema.String, sha256: Schema.String })),
+  artifacts: Schema.Struct({ file: Schema.String, sha256: Schema.String }).pipe(
+    Schema.Array,
+    Schema.mutable,
   ),
 });
 

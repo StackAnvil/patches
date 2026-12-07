@@ -12,7 +12,7 @@ const cacheDirectory = join(root, ".stackanvil", "integration", "cache", "profil
 
 const ProfilerLockSchema = Schema.Struct({
   minecraft: Schema.String,
-  mods: Schema.mutable(Schema.Array(PackFileSchema)),
+  mods: PackFileSchema.pipe(Schema.Array, Schema.mutable),
   config: Schema.Record(Schema.String, Schema.Unknown),
   keys: Schema.Record(Schema.String, Schema.String),
 });

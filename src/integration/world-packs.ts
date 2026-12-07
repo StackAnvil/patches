@@ -6,7 +6,7 @@ import { Schema } from "effect";
 export const PackManifestSchema = Schema.Struct({
   header: Schema.Struct({
     uuid: Schema.String,
-    version: Schema.mutable(Schema.Array(Schema.Finite)),
+    version: Schema.Finite.pipe(Schema.Array, Schema.mutable),
   }),
 });
 
@@ -17,7 +17,10 @@ export interface WorldPackDeclaration {
 
 const isWorldPackDeclarations = Schema.is(
   Schema.Array(
-    Schema.Struct({ pack_id: Schema.String, version: Schema.mutable(Schema.Array(Schema.Finite)) }),
+    Schema.Struct({
+      pack_id: Schema.String,
+      version: Schema.Finite.pipe(Schema.Array, Schema.mutable),
+    }),
   ),
 );
 

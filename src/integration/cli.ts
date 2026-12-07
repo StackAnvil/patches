@@ -1228,8 +1228,10 @@ function capture(args: string[], env = process.env) {
 }
 if (import.meta.main) {
   try {
-    await runLabCommand(
-      Effect.scoped(mainEffect().pipe(Effect.provide(integrationResourcesLayer(stopDisplay)))),
+    await mainEffect().pipe(
+      Effect.provide(integrationResourcesLayer(stopDisplay)),
+      Effect.scoped,
+      runLabCommand,
     );
   } catch (error: unknown) {
     printError(error instanceof Error ? error.message : error);
