@@ -84,9 +84,9 @@ SDK water probes admit the fixture before mounted input.
 Real vehicle corrections replace historical positions before physics while separate rewind baselines remain available.
 Completed vehicle frame IDs advance, and the same vehicle returns under a fresh context epoch after dismount.
 Horizontal client and server endpoints settle within 0.0001 blocks in the recorded quiet windows.
-These controls use server mounting. Other seats and adverse networks remain unverified.
+These controls use server mounting. Other seats and boats on adverse networks remain unverified.
 
-Paired native and add-on captures of a tamed, saddled horse walking for 1.5 s and then jumping after a 0.7 s charge match tick by tick on flat stone, with no correction while riding. The horse reads the rider's input from the same tick at full strength, and a released jump launches on its release tick, as on native. The horse also coasts without Java's speed cutoffs, so runs at yaw 1.5 match native within 2.7E-5 blocks through the walk, coast and rest.
+Paired native and add-on captures of a tamed, saddled horse walking for 1.5 s and then jumping after a 0.7 s charge match tick by tick on flat stone, with no correction while riding. The horse reads the rider's input from the same tick at full strength, and a released jump launches on its release tick, as on native. The horse also coasts without Java's speed cutoffs, so runs at yaw 1.5 match native within 2.7E-5 blocks through the walk, coast and rest. Horses, donkeys and mules use the native 1.4 block collision width, so they stop against a wall at the native position. Paired rides under 75 ms one-way latency with 10% of packets delivered one retransmission late match native per input frame, with no correction on either client.
 
 Native 1.26.60.5 has client-prediction systems only for boats and horse-flag mounts, and a horse is predicted only while tamed and saddled.
 Java no longer simulates other ridden mounts on Bedrock, such as saddled pigs, striders, camels, nautili and happy ghasts.
