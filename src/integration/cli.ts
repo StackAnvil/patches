@@ -1229,6 +1229,7 @@ function capture(args: string[], env = process.env) {
 if (import.meta.main) {
   try {
     await mainEffect().pipe(
+      // oxlint-disable-next-line effecttsgo/strict-effect-provide -- CLI entry point
       Effect.provide(integrationResourcesLayer(stopDisplay)),
       Effect.scoped,
       runLabCommand,
