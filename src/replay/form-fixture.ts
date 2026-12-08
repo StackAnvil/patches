@@ -517,12 +517,11 @@ export const prepareFormFixture = (
         maxJournalBytes,
         plan.sourceSha256,
       );
-      const forms = await Promise.all(
-        plan.forms.map(async (form) => ({
-          id: form.id,
-          json: (await checked(form.source, maxFormBytes, form.sha256)).toString("utf8"),
-        })),
-      );
+      const forms: FormFixtureRequest[] = [];
+      for (const form of plan.forms) {
+        const json = (await checked(form.source, maxFormBytes, form.sha256)).toString("utf8");
+        forms.push({ id: form.id, json });
+      }
       const overrides = new Map(plan.packs.map((pack) => [pack.from, pack]));
       if (overrides.size !== plan.packs.length)
         throw new Error("Duplicate fixture pack replacement.");

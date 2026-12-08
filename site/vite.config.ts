@@ -18,12 +18,12 @@ const SeriesSchema = Schema.Record(
   ),
 );
 
-const docs = readdirSync(new URL("./content/docs", import.meta.url))
+const docs = readdirSync(new URL("content/docs", import.meta.url))
   .filter((file) => file.endsWith(".mdx"))
   .map((file) => `/${file.slice(0, -4)}/`);
 
 export default defineConfig({
-  resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
+  resolve: { alias: { "@": fileURLToPath(new URL("src", import.meta.url)) } },
   plugins: [
     {
       name: "stackanvil-release",
@@ -33,7 +33,7 @@ export default defineConfig({
       load(id) {
         if (id !== "\0virtual:stackanvil-release") return null;
         try {
-          return `export default ${readFileSync(new URL("./.generated/release.json", import.meta.url), "utf8")};`;
+          return `export default ${readFileSync(new URL(".generated/release.json", import.meta.url), "utf8")};`;
         } catch (error) {
           if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
           return "export default null;";
