@@ -16,8 +16,8 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, delimiter } from "node:path";
-import { createServer, isIP } from "node:net";
-import { Effect, Schema } from "effect";
+import { isIP } from "node:net";
+import { Effect, Number as Num, Record, Schema } from "effect";
 import { isRecord, JsonObjectSchema, parseJson, required } from "../guards.ts";
 import { root } from "../model.ts";
 import { artifact, javaTarget } from "../client-artifacts.ts";
@@ -25,6 +25,7 @@ import { pause, trapCancellation } from "./cancellation.ts";
 import { writeReplayArtifactEvidence } from "./artifact-evidence.ts";
 import { installModpack } from "../integration/modpack.ts";
 import { installProfiler } from "../integration/profiler.ts";
+import { tcpPortEffect } from "../integration/ports.ts";
 import { findPrismProcess } from "../prism.ts";
 import {
   configureShaders,
@@ -76,8 +77,8 @@ import { print, printError } from "../output.ts";
 import { execFileAsync as execute } from "../process.ts";
 
 const privateRoot = join(root, ".stackanvil", "replay");
-const servers = new Map(
-  Object.entries({
+const servers = new Map<string, string>(
+  Record.toEntries({
     // NetherNet HTTP signaling hosts. CubeCraft's certificate names only mco.cubecraft.net, and
     // geo.hivebedrock.cloud has no signaling listener.
     cubecraft: "mco.cubecraft.net:19132",
@@ -130,20 +131,7 @@ function service(
   if (javaCleanup && child.pid) javaCleanup.capture(child.pid);
   return child;
 }
-async function port(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((done) => {
-    server.listen(0, "127.0.0.1", done);
-  });
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Could not reserve a port.");
-  await new Promise<void>((done) => {
-    server.close(() => {
-      done();
-    });
-  });
-  return address.port;
-}
+const port = () => Effect.runPromise(tcpPortEffect);
 async function ready(child: ChildProcess, file: string, pattern: RegExp): Promise<void> {
   const until = Date.now() + 60_000;
   while (Date.now() < until) {
@@ -200,7 +188,7 @@ export async function waitForGameplayScene(
       scene.onReady();
     }
     if (now >= until) return sceneReady ? "complete" : "not-ready";
-    await clock.sleep(Math.min(500, Math.max(0, until - clock.now())));
+    await clock.sleep(Num.clamp(until - clock.now(), { minimum: 0, maximum: 500 }));
   }
 }
 
@@ -220,7 +208,7 @@ export function fixtureTimelineSeconds(
   const defaultSeconds =
     fixturePlaybackSeconds === undefined
       ? 120
-      : Math.min(maxSeconds, Math.max(120, requiredSeconds + 60));
+      : Num.clamp(requiredSeconds + 60, { minimum: 120, maximum: maxSeconds });
   const seconds = Number(configuredSeconds ?? defaultSeconds);
   if (!Number.isInteger(seconds) || seconds < 20 || seconds > maxSeconds)
     throw new Error(`--seconds must be between 20 and ${maxSeconds}.`);

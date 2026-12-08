@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join, relative } from "node:path";
-import { Effect } from "effect";
+import { Effect, Record } from "effect";
 import { getSeries, getTargets, root, type Target } from "./model.ts";
 import { command, gitCommand } from "./process.ts";
 
@@ -24,8 +24,8 @@ const scratchConfig = [
 ];
 
 function scratchEnvironment(): NodeJS.ProcessEnv {
-  return Object.fromEntries(
-    Object.entries(process.env).filter(([name]) => !repositoryVariables.has(name)),
+  return Record.fromEntries(
+    Record.toEntries(process.env).filter(([name]) => !repositoryVariables.has(name)),
   );
 }
 
@@ -138,7 +138,7 @@ export async function verifyStacks(files: readonly string[], revision = "HEAD"):
     await Effect.runPromise(command("tar", ["-xf", archiveFile, "-C", snapshotDir], scratch));
     const targets = await getTargets(snapshot);
     const failures: string[] = [];
-    for (const id of affectedProjects(files, Object.keys(targets))) {
+    for (const id of affectedProjects(files, Record.keys(targets))) {
       const target = targets[id];
       if (!target) continue;
       const failed = await replayStack(id, target, snapshot, scratch);

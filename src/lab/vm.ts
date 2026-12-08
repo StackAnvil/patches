@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import {
@@ -28,7 +28,7 @@ import {
   withNamedQmpEffect,
   type QmpCommand,
 } from "./qmp.ts";
-import { Effect, Schema } from "effect";
+import { Effect, Number as Num, Record, Schema } from "effect";
 import { labError, labIO, labValue } from "./effect-runtime.ts";
 import { errorCode, parseJson } from "../guards.ts";
 import { print } from "../output.ts";
@@ -304,7 +304,7 @@ export async function guestAnswers(socket: string, name: string): Promise<boolea
     await withNamedQmp(socket, name, (command) => command("query-status"));
     return true;
   } catch (error) {
-    const code = errorCode(error instanceof QmpError ? error.cause : error);
+    const code = errorCode(Schema.is(QmpError)(error) ? error.cause : error);
     if (code === "ENOENT" || code === "ECONNREFUSED") return false;
     throw error;
   }
@@ -323,20 +323,29 @@ async function runQuickemu(spec: VmSpec): Promise<void> {
         stdio: ["ignore", log.fd, log.fd],
       },
     );
-    await new Promise<void>((settle, reject) => {
-      child.on("error", reject);
-      child.on("exit", (code) => {
-        if (code === 0) settle();
-        else reject(new Error(`Quickemu exited with ${code}. Read ${path}/launch.log.`));
-      });
-    });
+    const code = await exitCode(child);
+    if (code !== 0) throw new Error(`Quickemu exited with ${code}. Read ${path}/launch.log.`);
   } finally {
     await log.close();
   }
 }
 
+/** Waits for the child to exit and returns its exit code, or rejects when it cannot start. */
+function exitCode(child: ChildProcess): Promise<number | null> {
+  return Effect.runPromise(
+    Effect.callback<number | null, Error>((resume) => {
+      child.on("error", (error) => {
+        resume(Effect.fail(error));
+      });
+      child.on("exit", (code) => {
+        resume(Effect.succeed(code));
+      });
+    }),
+  );
+}
+
 async function doctor(): Promise<void> {
-  const binaries = Object.fromEntries(
+  const binaries = Record.fromEntries(
     [
       "quickemu",
       "quickget",
@@ -430,7 +439,7 @@ export const vmMain = Effect.fn("Lab.vm")(function* (args: string[]) {
       "main",
       new Error(`${selected} is stopped. Run bun run lab vm start ${selected}.`),
     );
-  if (rest.length < 2 || rest.length > 4)
+  if (!Num.between(rest.length, { minimum: 2, maximum: 4 }))
     return yield* labError(
       "main",
       new Error("Usage: bun run lab vm click <guest> <x> <y> [left|right|middle] [hold-ms]"),
@@ -510,14 +519,9 @@ async function vmMainLegacy(args: string[]): Promise<void> {
             cwd,
             stdio: ["inherit", log.fd, log.fd],
           });
-          await new Promise<void>((settle, reject) => {
-            child.on("error", reject);
-            child.on("exit", (code) => {
-              if (code === 0) settle();
-              else
-                reject(new Error(`Quickget exited with ${code}. Read the private download log.`));
-            });
-          });
+          const code = await exitCode(child);
+          if (code !== 0)
+            throw new Error(`Quickget exited with ${code}. Read the private download log.`);
         } finally {
           await log.close();
         }
@@ -603,10 +607,16 @@ async function vmMainLegacy(args: string[]): Promise<void> {
       ["--uri", uri, "--title", spec.name, "--spice-disable-audio", "--spice-disable-usbredir"],
       { env, stdio: "ignore", detached: true },
     );
-    await new Promise<void>((settle, reject) => {
-      child.on("error", reject);
-      child.on("spawn", settle);
-    });
+    await Effect.runPromise(
+      Effect.callback<undefined, Error>((resume) => {
+        child.on("error", (error) => {
+          resume(Effect.fail(error));
+        });
+        child.on("spawn", () => {
+          resume(Effect.undefined);
+        });
+      }),
+    );
     child.unref();
     print(
       `Opened silent ${selected} viewer on ${rest.includes("--allow-focus") ? "your desktop" : "the private lab display"}.`,

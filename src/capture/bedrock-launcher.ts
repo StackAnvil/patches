@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { displayEnv } from "../lab/display.ts";
 import { nativeWaylandEnvironment } from "../lab/wayland.ts";
 import { root } from "../model.ts";
+import { Effect } from "effect";
 
 export const launcher =
   process.env["BEDROCK_LAUNCHER"] ??
@@ -119,10 +120,16 @@ export async function prepareLauncher(): Promise<string> {
     stdio: ["ignore", log, log],
   });
   closeSync(log);
-  const code = await new Promise<number | null>((resolveCode, reject) => {
-    child.once("error", reject);
-    child.once("close", resolveCode);
-  });
+  const code = await Effect.runPromise(
+    Effect.callback<number | null, Error>((resume) => {
+      child.once("error", (error) => {
+        resume(Effect.fail(error));
+      });
+      child.once("close", (exitCode) => {
+        resume(Effect.succeed(exitCode));
+      });
+    }),
+  );
   if (code !== 0 || !existsSync(join(appDir, "usr", "python", "bin", "python3.12"))) {
     throw new Error(
       `BedrockOnLinux extraction failed. Read ${join(extractedLauncher, "extract.log")}.`,

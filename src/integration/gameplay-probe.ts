@@ -1,11 +1,11 @@
 import type { ChildProcess } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Schema } from "effect";
+import { Number as Num, Schema } from "effect";
 import { isOneOf, isRecord, parseJson } from "../guards.ts";
 import { root } from "../model.ts";
 import { geyserCaseIds, geyserNegativeControlIds } from "./geyser.ts";
-import { complexGameplayCaseIds } from "./ranged-observation.ts";
+import { complexGameplayCaseIds, spread } from "./ranged-observation.ts";
 import type { IncomingProjectileObservation } from "./projectile-observation.ts";
 import { chestViewport, containerPoint, type ContainerWindow } from "./container-viewport.ts";
 import { authoredInventoryCaseIds, isAuthoredInventoryCase } from "./inventory-ui-probe.ts";
@@ -301,8 +301,8 @@ async function javaDeathScreenVisible(ui: Ui): Promise<boolean> {
     heading.length === 3 &&
     heading.every((channel) => channel >= 240) &&
     button.length === 3 &&
-    button.every((channel) => channel >= 40 && channel <= 130) &&
-    Math.max(...button) - Math.min(...button) <= 4
+    button.every(Num.between({ minimum: 40, maximum: 130 })) &&
+    spread(button) <= 4
   );
 }
 
@@ -477,14 +477,8 @@ async function rejectIneligibleOffhandBlock(ui: Ui): Promise<void> {
       .every(
         (pixel) => pixel.length === 3 && pixel.every((channel) => Math.abs(channel - 198) <= 2),
       );
-    const empty = pixels
-      .slice(0, 3)
-      .every((pixel) => pixel.length === 3 && Math.max(...pixel) - Math.min(...pixel) <= 2);
-    if (
-      visible &&
-      empty &&
-      pixels.slice(3, 6).some((pixel) => Math.max(...pixel) - Math.min(...pixel) > 15)
-    ) {
+    const empty = pixels.slice(0, 3).every((pixel) => pixel.length === 3 && spread(pixel) <= 2);
+    if (visible && empty && pixels.slice(3, 6).some((pixel) => spread(pixel) > 15)) {
       baseline = pixels.slice(0, 6);
       break;
     }

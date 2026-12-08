@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import JSON5 from "json5";
 import { root } from "../model.ts";
 import { print, printError } from "../output.ts";
+import { Record as EffectRecord } from "effect";
 
 const catalogPath = join(root, "test-packs", "entity-probe", "src", "catalog.ts");
 
@@ -62,14 +63,14 @@ export function catalogEntry(source: EntityDefinition): CatalogEntry | undefined
   const entity = source["minecraft:entity"];
   const description = entity?.description;
   if (!entity || !description?.identifier) return undefined;
-  const properties = Object.entries(description.properties ?? {})
+  const properties = EffectRecord.toEntries(description.properties ?? {})
     .toSorted(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
     .filter(([, definition]) => definition.client_sync)
     .map(([id, definition]) => ({ id, type: definition.type ?? null, values: values(definition) }));
   return {
     type: description.identifier,
     summonable: description.is_summonable ?? true,
-    events: Object.keys(entity.events ?? {}).toSorted(),
+    events: EffectRecord.keys(entity.events ?? {}).toSorted(),
     properties,
   };
 }

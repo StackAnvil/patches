@@ -1,5 +1,6 @@
 import { stat, readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
+import { Number as Num } from "effect";
 
 export const journalMagic = 0x53_42_52_31;
 export const maxJournalBytes = 512 * 1024 * 1024;
@@ -19,7 +20,10 @@ export interface PacketSummary {
 
 /** Read packet boundaries without exposing player, chat, skin, or token payloads. */
 export function summarizeJournal(bytes: Buffer): PacketSummary {
-  if (bytes.length < 8 || bytes.length > maxJournalBytes || bytes.readUInt32BE(0) !== journalMagic)
+  if (
+    !Num.between(bytes.length, { minimum: 8, maximum: maxJournalBytes }) ||
+    bytes.readUInt32BE(0) !== journalMagic
+  )
     throw new Error("Invalid packet journal header.");
   const result: PacketSummary = {
     protocol: bytes.readUInt32BE(4),

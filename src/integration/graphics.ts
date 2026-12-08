@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { root } from "../model.ts";
 import { installPrism } from "../prism.ts";
 import { javaTarget } from "../client-artifacts.ts";
-import { Schema } from "effect";
+import { Record as EffectRecord, Schema } from "effect";
 import { parseJson } from "../guards.ts";
 import { installModpack, PackFileSchema, verifiedDownload, type PackFile } from "./modpack.ts";
 import { print, printError } from "../output.ts";
@@ -58,12 +58,14 @@ export async function readGraphicsLock(): Promise<GraphicsLock> {
 export function updateProperties(text: string, values: Readonly<Record<string, string>>): string {
   const lines = text.split(/\r?\n/u).filter((line) => {
     const key = /^\s*([^#!\s=:]+)\s*[=:]/u.exec(line)?.[1];
-    return !key || !Object.hasOwn(values, key);
+    return !key || !EffectRecord.has(values, key);
   });
   while (lines.at(-1) === "") lines.pop();
-  return [...lines, ...Object.entries(values).map(([key, value]) => `${key}=${value}`), ""].join(
-    "\n",
-  );
+  return [
+    ...lines,
+    ...EffectRecord.toEntries(values).map(([key, value]) => `${key}=${value}`),
+    "",
+  ].join("\n");
 }
 
 export async function configureShaders(

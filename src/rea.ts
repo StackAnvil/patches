@@ -145,7 +145,7 @@ class ReaError extends Schema.TaggedError<ReaError, { readonly brand: unique sym
 ) {}
 
 function error(cause: unknown): ReaError {
-  return cause instanceof ReaError
+  return Schema.is(ReaError)(cause)
     ? cause
     : ReaError.make({ message: cause instanceof Error ? cause.message : String(cause), cause });
 }

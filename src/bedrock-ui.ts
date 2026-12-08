@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
-import { Schema } from "effect";
+import { Record, Schema } from "effect";
 import { nestedJarLimit, zipEntries } from "./zip.ts";
 import { isRecord } from "./guards.ts";
 
@@ -73,7 +73,7 @@ export async function verifyBuiltinUi(path: string, version: string): Promise<st
   const actual = builtinUiManifest(version, bytes);
   if (
     actual.size > 64 * 1024 * 1024 ||
-    Object.entries(actual).some(([key, value]) => metadata[key] !== value)
+    Record.toEntries(actual).some(([key, value]) => metadata[key] !== value)
   ) {
     throw new Error("Bundled Bedrock UI identity mismatch");
   }

@@ -14,7 +14,7 @@ export class LabError extends Schema.TaggedError<LabError, { readonly brand: uni
 ) {}
 
 export function labError(operation: string, cause: unknown) {
-  return cause instanceof LabError
+  return Schema.is(LabError)(cause)
     ? cause
     : LabError.make({
         operation,

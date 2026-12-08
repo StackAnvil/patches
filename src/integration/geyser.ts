@@ -8,6 +8,7 @@ import pins from "../../integration/geyser.json";
 import { print, printError } from "../output.ts";
 import { execFileAsync as execute } from "../process.ts";
 import { zipEntries } from "../zip.ts";
+import { Record } from "effect";
 
 const source = join(root, "test-packs", "java-probe");
 const cache = join(root, ".stackanvil", "integration", "geyser-build");
@@ -315,7 +316,7 @@ export async function installJavaProbe(home: string, port: number): Promise<stri
   const geyserHome = join(plugins, "Geyser-Spigot");
   await mkdir(join(geyserHome, "extensions"), { recursive: true, mode: 0o700 });
   await mkdir(join(geyserHome, "packs"), { recursive: true });
-  for (const [name, file] of Object.entries({
+  for (const [name, file] of Record.toEntries({
     "Geyser-Spigot": artifacts.geyser,
     StackAnvilProbe: artifacts.plugin,
   })) {

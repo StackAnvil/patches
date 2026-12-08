@@ -1,5 +1,6 @@
 import type { KnockbackFrame } from "./knockback-observation.ts";
 import type { RangedAction } from "./ranged-observation.ts";
+import { Number as Num } from "effect";
 
 export interface PlayerUseObservation {
   kind: "pearl-wind" | "pearl-wind-moving" | "food";
@@ -135,8 +136,8 @@ export function movingFoodUsePasses(observation: PlayerUseObservation): boolean 
     else if (event.action === "complete") {
       if (start === undefined || event.tick - start < 30) return false;
       const startTick = start;
-      const frames = observation.frames.filter(
-        (frame) => frame.tick >= startTick && frame.tick <= event.tick,
+      const frames = observation.frames.filter((frame) =>
+        Num.between(frame.tick, { minimum: startTick, maximum: event.tick }),
       );
       const first = frames[0];
       const last = frames.at(-1);

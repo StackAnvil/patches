@@ -1,5 +1,5 @@
 import { readFile, stat } from "node:fs/promises";
-import { Schema } from "effect";
+import { Record, Schema } from "effect";
 import { builtinUiManifest } from "./bedrock-ui.ts";
 import { isRecord } from "./guards.ts";
 import { zipEntries } from "./zip.ts";
@@ -181,7 +181,10 @@ export async function verifyBuiltinOreUi(path: string, version: string): Promise
   const declared: unknown = JSON.parse(await readFile(`${path}.manifest.json`, "utf8"));
   const bytes = await readFile(path);
   const actual = builtinUiManifest(version, bytes);
-  if (!isRecord(declared) || Object.entries(actual).some(([key, value]) => declared[key] !== value))
+  if (
+    !isRecord(declared) ||
+    Record.toEntries(actual).some(([key, value]) => declared[key] !== value)
+  )
     throw new Error("Bundled OreUI identity mismatch");
   verifyBuiltinOreUiContents(bytes, version);
   return path;

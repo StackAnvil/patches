@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
 import { verifyBuiltinAssets } from "./bedrock-assets.ts";
 import { nestedJarLimit, zipEntries } from "./zip.ts";
+import { Number as Num } from "effect";
 
 export const builtinImagesResource = "assets/viabedrock/builtin_images.zip";
 export const preparedUiImagesResource = "assets/viabedrock/builtin_ui_images.zip";
@@ -129,7 +130,11 @@ export function verifyPreparedUiImages(catalog: Buffer, source: Buffer) {
   )
     throw new Error("Prepared UI image source or format does not match");
   const count = index.readInt32BE(40);
-  if (count < 0 || count > 32_768 || index.length !== 44 + count * 68 || entries.size !== count + 1)
+  if (
+    !Num.between(count, { minimum: 0, maximum: 32_768 }) ||
+    index.length !== 44 + count * 68 ||
+    entries.size !== count + 1
+  )
     throw new Error("Invalid prepared UI image index");
   const sources = new Map<string, Buffer>();
   for (const [path, read] of zipEntries(source))

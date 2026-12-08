@@ -2,7 +2,7 @@ import { waylandToolEnvironment } from "../lab/wayland.ts";
 import { spawn } from "node:child_process";
 import { chmod, link, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { Schema } from "effect";
+import { Effect, Number as Num, Schema } from "effect";
 import { errorCode, parseJson } from "../guards.ts";
 import { root } from "../model.ts";
 import { displayEnv } from "../lab/display.ts";
@@ -56,11 +56,13 @@ const spawnRecorder: UiRecorder = (program, args, env) => {
   child.stderr.on("data", (chunk: Buffer) => {
     stderr = (stderr + chunk.toString()).slice(-4000);
   });
-  const exited = new Promise<number | null>((done) => {
-    child.once("exit", (code) => {
-      done(code);
-    });
-  });
+  const exited = Effect.runPromise(
+    Effect.callback<number | null>((resume) => {
+      child.once("exit", (code) => {
+        resume(Effect.succeed(code));
+      });
+    }),
+  );
   return {
     stop: async () => {
       child.kill("SIGINT");
@@ -98,8 +100,7 @@ export function checkKeyName(name: string): void {
 
 export function checkDrag(points: readonly DragPoint[], dwellMs: number): void {
   if (
-    points.length < 2 ||
-    points.length > 64 ||
+    !Num.between(points.length, { minimum: 2, maximum: 64 }) ||
     !points.every((point) =>
       [point.x, point.y].every((value) => Number.isFinite(value) && value >= 0 && value <= 1),
     )

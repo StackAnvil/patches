@@ -168,7 +168,7 @@ function legacyOperation<A>(operation: (command: QmpCommand) => Promise<A>) {
     Effect.tryPromise({
       try: () => operation((execute, args) => Effect.runPromise(command(execute, args))),
       catch: (cause) =>
-        cause instanceof QmpError
+        Schema.is(QmpError)(cause)
           ? cause
           : QmpError.make({
               message: cause instanceof Error ? cause.message : String(cause),

@@ -4,7 +4,7 @@ import { readFile, stat } from "node:fs/promises";
 import { availableParallelism } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { Schema } from "effect";
+import { Number as Num, Schema } from "effect";
 import { zipEntries } from "./zip.ts";
 import { isOneOf, parseJson } from "./guards.ts";
 import { print } from "./output.ts";
@@ -55,8 +55,7 @@ export function verifyOreUiShaperBinary(bytes: Buffer, target: OreUiShaperPlatfo
     if (bytes.length >= 64 && bytes.readUInt16LE(0) === 0x5a_4d) {
       const pe = bytes.readUInt32LE(60);
       matches =
-        pe >= 64 &&
-        pe <= bytes.length - 26 &&
+        Num.between(pe, { minimum: 64, maximum: bytes.length - 26 }) &&
         bytes.readUInt32LE(pe) === 0x45_50 &&
         bytes.readUInt16LE(pe + 4) === (arm ? 0xaa_64 : 0x86_64) &&
         (bytes.readUInt16LE(pe + 22) & 0x20_00) !== 0 &&

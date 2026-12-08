@@ -1,7 +1,10 @@
 import { Config, Effect, Option, Schema } from "effect";
 
+// oxlint-disable-next-line effecttsgo/schema-sync -- the stack tooling is mostly plain async code, so these JSON helpers stay synchronous.
 export const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+// oxlint-disable-next-line effecttsgo/schema-sync -- the stack tooling is mostly plain async code, so these JSON helpers stay synchronous.
 export const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+// oxlint-disable-next-line effecttsgo/schema-sync -- the stack tooling is mostly plain async code, so these JSON helpers stay synchronous.
 export const encodeIndentedJson = Schema.encodeSync(
   Schema.fromJsonString(Schema.Unknown, { space: 2 }),
 );
@@ -32,6 +35,7 @@ export function parseJson<S extends Schema.Decoder<unknown>>(schema: S, text: st
   const value: unknown = JSON.parse(text);
   if (Schema.is(schema)(value)) return value;
   // Decode only to throw an error that names the failing path.
+  // oxlint-disable-next-line effecttsgo/schema-sync -- parseJson is a synchronous helper for plain async callers.
   Schema.decodeSync(schema)(value);
   throw new Error("JSON does not match the expected shape.");
 }

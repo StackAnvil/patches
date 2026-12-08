@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { Schema } from "effect";
+import { Record as EffectRecord, Schema } from "effect";
 import { isRecord, parseJson } from "../guards.ts";
 import { javaTarget } from "../client-artifacts.ts";
 import { root } from "../model.ts";
@@ -36,7 +36,7 @@ export async function readProfilerLock(): Promise<ProfilerLock> {
     )
       throw new Error(`Invalid profiler mod entry: ${mod.path}`);
   }
-  for (const [name, key] of Object.entries(lock.keys)) {
+  for (const [name, key] of EffectRecord.toEntries(lock.keys)) {
     if (!/^key\.[a-z0-9_.]+$/u.test(name) || !/^key\.(?:keyboard|mouse)\.[a-z0-9_.]+$/u.test(key))
       throw new Error(`Invalid profiler key binding: ${name}`);
   }
@@ -46,7 +46,7 @@ export async function readProfilerLock(): Promise<ProfilerLock> {
 /** Sets each binding once, replacing an earlier value and keeping unrelated options. */
 export function withKeyBindings(options: string, keys: Readonly<Record<string, string>>): string {
   let result = options;
-  for (const [name, key] of Object.entries(keys)) {
+  for (const [name, key] of EffectRecord.toEntries(keys)) {
     const option = `key_${name}`;
     const line = new RegExp(`^${option.replaceAll(".", String.raw`\.`)}:.*$`, "mu");
     result = line.test(result)

@@ -30,8 +30,10 @@ function contactTime(target: Bounds, projectile: Bounds, velocity: Vector): numb
     }
     const first = (-extent - distance) / speed;
     const last = (extent - distance) / speed;
-    enter = Math.max(enter, Math.min(first, last));
-    exit = Math.min(exit, Math.max(first, last));
+    const near = Math.min(first, last);
+    const far = Math.max(first, last);
+    enter = Math.max(enter, near);
+    exit = Math.min(exit, far);
     if (enter > exit) return undefined;
   }
   return Number.isFinite(enter) && Number.isFinite(exit) && exit > 0 ? enter : undefined;

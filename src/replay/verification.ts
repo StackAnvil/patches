@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Record as EffectRecord, Schema } from "effect";
 
 /** Only the exact normal transfer notice is expected in a transfer-enabled live session. */
 export function clientSessionFailed(log: string, allowTransfers = false): boolean {
@@ -125,10 +125,12 @@ export function verifyRendering(
       audit.failures.length > 0 ||
       typeof audit.identifiers !== "object" ||
       Array.isArray(audit.identifiers) ||
-      Object.values(audit.identifiers).some((count) => !Number.isSafeInteger(count) || count <= 0)
+      EffectRecord.values(audit.identifiers).some(
+        (count) => !Number.isSafeInteger(count) || count <= 0,
+      )
     ) {
       failures.push("The proxy produced no valid controller evaluation audit.");
-    } else proxyActors = Object.keys(audit.identifiers);
+    } else proxyActors = EffectRecord.keys(audit.identifiers);
   }
 
   if (expected.skinUpdates || expected.customActorIdentifiers.length > 0) {
@@ -145,8 +147,10 @@ export function verifyRendering(
       failures.push("Installed skin dimensions or pixels differ from the recording.");
     const records = actual.fullSkinRecords;
     if (
-      Object.entries(expected.fullSkinRecords).some(([hash, count]) => records[hash] !== count) ||
-      Object.keys(records).length !== Object.keys(expected.fullSkinRecords).length
+      EffectRecord.toEntries(expected.fullSkinRecords).some(
+        ([hash, count]) => records[hash] !== count,
+      ) ||
+      EffectRecord.keys(records).length !== EffectRecord.keys(expected.fullSkinRecords).length
     )
       failures.push("Installed skin records differ from the recording.");
     if (hasOtherPlayers && !actual.nativePlayerRendererSelections)

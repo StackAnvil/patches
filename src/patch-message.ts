@@ -46,7 +46,7 @@ export function parsePatchMessage(patch: string): PatchMessage {
   const separator = normalized.indexOf("\n---\n", bodyStart);
   const diffStart = normalized.search(/^diff --git /mu);
   const bodyEnd =
-    separator !== -1 && (diffStart < 0 || separator < diffStart) ? separator : diffStart;
+    separator !== -1 && (diffStart === -1 || separator < diffStart) ? separator : diffStart;
   if (bodyEnd < bodyStart) throw new Error(`Patch ${title} has no file changes`);
   return { title, description: normalized.slice(bodyStart, bodyEnd).trim() };
 }

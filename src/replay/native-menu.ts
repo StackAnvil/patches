@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Number as Num, Schema } from "effect";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { parseJson } from "../guards.ts";
@@ -11,7 +11,7 @@ type Wait = (milliseconds: number) => Promise<void>;
 // Bedrock 1.26.60 draws its unfocused menu buttons in light grey: Play is 198 198 198 and the
 // Servers tab's Add server is 208 209 212. Dialogs, artwork and scrolling rows never pass.
 function menuButton(rgb: readonly number[]): boolean {
-  return rgb.length === 3 && rgb.every((value) => value >= 190 && value <= 220);
+  return rgb.length === 3 && rgb.every(Num.between({ minimum: 190, maximum: 220 }));
 }
 
 // Some 1.26.60.5 title screens draw Play in green (33 131 6) instead. A dialog's dark backdrop

@@ -2,6 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { errorCode } from "../guards.ts";
+import { Effect } from "effect";
 
 export interface ProcessIdentity {
   pid: number;
@@ -238,13 +239,17 @@ export async function publishStartedProcess(
   let identity: ProcessIdentity | undefined;
   let childError: Error | undefined;
   try {
-    await new Promise<void>((resolve, reject) => {
-      child.on("error", (error: Error) => {
-        childError = error;
-        reject(error);
-      });
-      child.once("spawn", resolve);
-    });
+    await Effect.runPromise(
+      Effect.callback<undefined, Error>((resume) => {
+        child.on("error", (error: Error) => {
+          childError = error;
+          resume(Effect.fail(error));
+        });
+        child.once("spawn", () => {
+          resume(Effect.undefined);
+        });
+      }),
+    );
     const entry = readChild();
     if (!entry) throw new Error("The capture process exited before its identity was recorded.");
     identity = { pid: entry.pid, startTicks: entry.startTicks };

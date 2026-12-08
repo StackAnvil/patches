@@ -1,3 +1,5 @@
+import { Number as Num, Record } from "effect";
+
 interface Vector3 {
   x: number;
   y: number;
@@ -68,7 +70,7 @@ export function fishingRetrievalPasses(
       (frame) =>
         !Number.isInteger(frame.tick) ||
         [frame.position, frame.velocity, frame.player].some(
-          (vector) => !Object.values(vector).every((value) => Number.isFinite(value)),
+          (vector) => !Record.values(vector).every((value) => Number.isFinite(value)),
         ),
     )
   )
@@ -86,7 +88,9 @@ export function fishingRetrievalPasses(
   const toward = { x: before.player.x - before.position.x, z: before.player.z - before.position.z };
   const distance = Math.hypot(toward.x, toward.z);
   if (distance <= 1) return false;
-  const after = target.frames.filter((frame) => frame.tick >= reel && frame.tick <= reel + 12);
+  const after = target.frames.filter((frame) =>
+    Num.between(frame.tick, { minimum: reel, maximum: reel + 12 }),
+  );
   return (
     after.some(
       (frame) =>

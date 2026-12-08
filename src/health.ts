@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect } from "effect";
+import { Effect, Record as EffectRecord } from "effect";
 import { buildOrder } from "./dependencies.ts";
 import {
   getSeries,
@@ -49,7 +49,7 @@ export interface HealthReport {
 export function prerequisiteCycles(series: Record<string, Series>): string[][] {
   // Test-only prerequisites never block PR preparation, so a later patch may supply a patch's local test setup.
   const graph = new Map<string, readonly string[]>(
-    Object.entries(series).flatMap(([project, stack]) =>
+    EffectRecord.toEntries(series).flatMap(([project, stack]) =>
       stack.upstreamable.map(
         (patch) =>
           [
@@ -253,7 +253,7 @@ export async function patchHealth(
 ): Promise<HealthReport> {
   const repository = options.repository ?? root;
   const targets = await getTargets(repository);
-  const ids = requested === "all" ? Object.keys(targets) : [requested];
+  const ids = requested === "all" ? EffectRecord.keys(targets) : [requested];
   if (ids.some((id) => !targets[id])) throw new Error(`Unknown target ${requested}`);
   const report: HealthReport = {
     schema: 1,
@@ -267,7 +267,7 @@ export async function patchHealth(
   } catch (error) {
     report.errors.push(error instanceof Error ? error.message : String(error));
   }
-  for (const id of Object.keys(targets)) {
+  for (const id of EffectRecord.keys(targets)) {
     try {
       stacks[id] = await getSeries(id, repository);
     } catch {
@@ -276,7 +276,7 @@ export async function patchHealth(
   }
   for (const cycle of prerequisiteCycles(stacks))
     report.errors.push(`Patch prerequisite cycle: ${cycle.join(" -> ")}`);
-  for (const [id, stack] of Object.entries(stacks)) {
+  for (const [id, stack] of EffectRecord.toEntries(stacks)) {
     for (const patch of stack.upstreamable) {
       for (const dependency of patch.prerequisites ?? []) {
         if (

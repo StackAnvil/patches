@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Record as EffectRecord } from "effect";
 import { parseArgs } from "node:util";
 import { resolve } from "node:path";
 import { getSeries, getTarget, prPatchFile, targetIds } from "./model.ts";
@@ -95,7 +95,7 @@ async function main(): Promise<void> {
   const options = action === undefined ? undefined : areaOptions[action];
   if (action === undefined || !options) {
     const commands = [
-      ...Object.keys(areaOptions),
+      ...EffectRecord.keys(areaOptions),
       ...(area === "stack" ? ["health", "verify"] : []),
     ];
     throw new Error(`Choose a ${area} command: ${commands.join(", ")}`);

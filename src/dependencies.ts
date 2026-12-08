@@ -1,4 +1,5 @@
 import type { Target } from "./model.ts";
+import { Record as EffectRecord } from "effect";
 
 export function buildOrder(targets: Record<string, Target>, requested: string): string[] {
   if (requested !== "all" && !targets[requested]) throw new Error(`Unknown target ${requested}`);
@@ -18,6 +19,6 @@ export function buildOrder(targets: Record<string, Target>, requested: string): 
     ordered.push(id);
   }
 
-  for (const id of requested === "all" ? Object.keys(targets) : [requested]) visit(id);
+  for (const id of requested === "all" ? EffectRecord.keys(targets) : [requested]) visit(id);
   return ordered;
 }

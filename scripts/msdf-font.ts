@@ -111,6 +111,8 @@ export function encodePng(width: number, height: number, rgba: Uint8Array): Buff
   ]);
 }
 
+// Effect's Number.clamp allocates per call and makes this per-sample loop about 15 times slower.
+/* oxlint-disable effecttsgo/prefer-effect-number -- hot loop, see above */
 function bilinear(image: Image, u: number, v: number, channel: number): number {
   const x0 = Math.min(Math.max(Math.floor(u), 0), image.width - 1);
   const y0 = Math.min(Math.max(Math.floor(v), 0), image.height - 1);
@@ -124,6 +126,7 @@ function bilinear(image: Image, u: number, v: number, channel: number): number {
   const bottom = at(x0, y1) * (1 - fx) + at(x1, y1) * fx;
   return top * (1 - fy) + bottom * fy;
 }
+/* oxlint-enable effecttsgo/prefer-effect-number */
 
 /**
  * Converts a native 16x16 MSDF glyph page into a white coverage page with half-size cells. A sample is
@@ -147,6 +150,7 @@ export function rasterizeMsdfPage(png: Uint8Array): Buffer {
           const r = bilinear(source, u, v, 0);
           const g = bilinear(source, u, v, 1);
           const b = bilinear(source, u, v, 2);
+          // oxlint-disable-next-line effecttsgo/prefer-effect-number -- per-sample median; Number.clamp makes this loop about 15 times slower.
           if (Math.max(Math.min(r, g), Math.min(Math.max(r, g), b)) >= NATIVE_EDGE) inside++;
         }
       }

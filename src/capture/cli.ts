@@ -13,7 +13,7 @@ import { existsSync, openSync, closeSync } from "node:fs";
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { Schema } from "effect";
+import { Effect, Number as Num, Schema } from "effect";
 import { parseJson } from "../guards.ts";
 import { root } from "../model.ts";
 import { displayEnv } from "../lab/display.ts";
@@ -186,20 +186,22 @@ async function waitForPort(port: number, pid: number, startTicks?: string): Prom
       throw new Error(
         "mitmdump stopped during startup. Read the private proxy.log in this session.",
       );
-    const ready = await new Promise<boolean>((resolveReady) => {
-      const socket = createConnection({ host: "127.0.0.1", port });
-      socket.once("connect", () => {
-        socket.destroy();
-        resolveReady(true);
-      });
-      socket.once("error", () => {
-        resolveReady(false);
-      });
-      socket.setTimeout(250, () => {
-        socket.destroy();
-        resolveReady(false);
-      });
-    });
+    const ready = await Effect.runPromise(
+      Effect.callback<boolean>((resume) => {
+        const socket = createConnection({ host: "127.0.0.1", port });
+        socket.once("connect", () => {
+          socket.destroy();
+          resume(Effect.succeed(true));
+        });
+        socket.once("error", () => {
+          resume(Effect.succeed(false));
+        });
+        socket.setTimeout(250, () => {
+          socket.destroy();
+          resume(Effect.succeed(false));
+        });
+      }),
+    );
     if (ready) return;
     await Bun.sleep(250);
   }
@@ -511,7 +513,7 @@ async function stopVideoLocked(session: Session, client: Client): Promise<void> 
         root,
         process.env,
         // `run` treats a zero timeout as no limit.
-        Math.max(1, Math.min(5000, deadline - Date.now())),
+        Num.clamp(deadline - Date.now(), { minimum: 1, maximum: 5000 }),
       );
     } catch {
       await Bun.sleep(250);

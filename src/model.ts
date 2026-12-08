@@ -1,6 +1,6 @@
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { Schema } from "effect";
+import { Record as EffectRecord, Schema } from "effect";
 import { parseJson } from "./guards.ts";
 import { parsePatchMessage } from "./patch-message.ts";
 
@@ -92,12 +92,13 @@ export async function getTargets(repository = root): Promise<Record<string, Targ
 export async function getTarget(id: string): Promise<Target> {
   const targets = await getTargets();
   const target = targets[id];
-  if (!target) throw new Error(`Unknown target ${id}. Choose: ${Object.keys(targets).join(", ")}`);
+  if (!target)
+    throw new Error(`Unknown target ${id}. Choose: ${EffectRecord.keys(targets).join(", ")}`);
   return target;
 }
 
 export async function targetIds(): Promise<string[]> {
-  return Object.keys(await getTargets());
+  return EffectRecord.keys(await getTargets());
 }
 
 /** Selecting the first upstreamable patch by name means its north-star PR, checkout, and branch. */

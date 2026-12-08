@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { Schema } from "effect";
+import { Record as EffectRecord, Schema } from "effect";
 import { isRecord, parseJson, required } from "../guards.ts";
 import { root } from "../model.ts";
 import { withTestClientOptions } from "../client-options.ts";
@@ -310,7 +310,7 @@ export function replacePackFiles(
   index: PackIndex,
   replacements: Readonly<Record<string, PackFile>>,
 ): PackIndex {
-  for (const path of Object.keys(replacements)) {
+  for (const path of EffectRecord.keys(replacements)) {
     if (!index.files.some((file) => file.path === path))
       throw new Error(`The pinned modpack has no replacement target: ${path}`);
   }

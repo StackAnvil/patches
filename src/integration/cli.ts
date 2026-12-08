@@ -20,7 +20,7 @@ import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { Clock, DateTime, Effect, Schema } from "effect";
+import { Clock, DateTime, Effect, Record, Schema } from "effect";
 import { isOneOf, parseJson, encodeJson, optionalEnv } from "../guards.ts";
 import { createCaptureUi } from "../capture/ui.ts";
 import { activeDisplay, displayEnv, ensureDisplay, stopDisplay } from "../lab/display.ts";
@@ -278,7 +278,7 @@ const bedrockServerEffect = Effect.fn("Integration.bedrockServer")(function* (
   const port = yield* udpPort;
   const properties = yield* textFileEffect(join(source, "server.properties"));
   let changed = properties;
-  for (const [key, value] of Object.entries({
+  for (const [key, value] of Record.toEntries({
     "server-name": "StackAnvil Integration",
     transport: "nethernet",
     "server-port": String(port),

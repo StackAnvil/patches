@@ -1,3 +1,5 @@
+import { Array as Arr, Number as Num } from "effect";
+
 export const complexGameplayCaseIds = [
   "pearl-wind-charge",
   "pearl-wind-charge-moving",
@@ -92,6 +94,13 @@ export interface ServerSlotUse {
 }
 
 /** A forced switch must cancel charging and preserve use of the newly selected stack. */
+/** Distance between the largest and smallest value. Like `Math.max() - Math.min()`, no values give `-Infinity`. */
+export function spread(values: readonly number[]): number {
+  return Arr.isReadonlyArrayNonEmpty(values)
+    ? Arr.max(values, Num.Order) - Arr.min(values, Num.Order)
+    : -Infinity;
+}
+
 export function serverSlotUsePasses(
   ranged: RangedObservation,
   switched: ServerSlotUse | undefined,
@@ -289,9 +298,7 @@ export function rangedObservationPasses(
     projectiles.every(
       (projectile) => projectile.type === expectedType && projectile.tick >= tick,
     ) &&
-    Math.max(...projectiles.map((projectile) => projectile.tick)) -
-      Math.min(...projectiles.map((projectile) => projectile.tick)) <=
-      1;
+    spread(projectiles.map((projectile) => projectile.tick)) <= 1;
   const chargePasses = (end: { tick: number } | undefined): end is { tick: number } =>
     !!end &&
     !!started &&

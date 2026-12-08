@@ -9,14 +9,11 @@ export const tcpPortEffect = Effect.scoped(
     const server = yield* Effect.acquireRelease(
       Effect.sync(() => createServer()),
       (opened) =>
-        Effect.promise(
-          () =>
-            new Promise<void>((resolve) => {
-              opened.close(() => {
-                resolve();
-              });
-            }),
-        ),
+        Effect.callback<undefined>((resume) => {
+          opened.close(() => {
+            resume(Effect.undefined);
+          });
+        }),
     );
     yield* Effect.callback<undefined, ReturnType<typeof labError>>((resume) => {
       const error = (cause: Error) => {
@@ -42,18 +39,15 @@ export const udpPortEffect = Effect.scoped(
     const socket = yield* Effect.acquireRelease(
       Effect.sync(() => createSocket("udp4")),
       (opened) =>
-        Effect.promise(
-          () =>
-            new Promise<void>((resolve) => {
-              try {
-                opened.close(() => {
-                  resolve();
-                });
-              } catch {
-                resolve();
-              }
-            }),
-        ),
+        Effect.callback<undefined>((resume) => {
+          try {
+            opened.close(() => {
+              resume(Effect.undefined);
+            });
+          } catch {
+            resume(Effect.undefined);
+          }
+        }),
     );
     yield* Effect.callback<undefined, ReturnType<typeof labError>>((resume) => {
       const error = (cause: Error) => {

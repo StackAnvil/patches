@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Record, Schema } from "effect";
 import { parseJson } from "../guards.ts";
 import { printError } from "../output.ts";
 import { execFileAsync as execute } from "../process.ts";
@@ -37,7 +37,7 @@ async function mute(silentSink: string): Promise<void> {
     if (properties["stackanvil.lab"] !== identity) continue;
     const id = String(input.index);
     if (input.sink !== sinkId) await pactl(["move-sink-input", id, silentSink]);
-    if (Object.values(input.volume ?? {}).some(({ value_percent }) => value_percent !== "0%")) {
+    if (Record.values(input.volume ?? {}).some(({ value_percent }) => value_percent !== "0%")) {
       await pactl(["set-sink-input-volume", id, "0%"]);
     }
     if (!input.mute) await pactl(["set-sink-input-mute", id, "1"]);

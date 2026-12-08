@@ -1,6 +1,6 @@
 import { cp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { Schema } from "effect";
+import { Record, Schema } from "effect";
 import { root } from "../model.ts";
 import { parseJson } from "../guards.ts";
 import { PackManifestSchema, registerWorldPack } from "./world-packs.ts";
@@ -93,7 +93,7 @@ export async function convertedTextureMatches(
     const blockstateData = await zipEntry(zip, blockstatePath);
     if (!blockstateData) continue;
     const blockstate = parseJson(BlockstateSchema, blockstateData.toString());
-    const modelName = Object.values(blockstate.variants)
+    const modelName = Record.values(blockstate.variants)
       .map((entry) => entry.model)
       .find((name) => name.startsWith("viabedrock:block/custom/slot_"));
     if (!modelName) continue;

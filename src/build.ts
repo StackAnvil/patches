@@ -3,7 +3,7 @@ import { basename, delimiter, join } from "node:path";
 import { createHash } from "node:crypto";
 import { constants, existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { Effect, Schema } from "effect";
+import { Effect, Record as EffectRecord, Schema } from "effect";
 import { parseJson, encodeIndentedJson, required } from "./guards.ts";
 import { buildOrder } from "./dependencies.ts";
 import { getTarget, getTargets, listArtifacts, root, type Target } from "./model.ts";
@@ -223,7 +223,10 @@ export async function buildEnvironment(version: string): Promise<NodeJS.ProcessE
   const jdk = await javaHome(version);
   const javaBin = join(jdk, "bin");
   // Windows spells the variable `Path`; replace that key instead of adding a second one.
-  const pathKey = Object.keys(process.env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+  const pathKey =
+    EffectRecord.keys<string, string | undefined>(process.env).find(
+      (key) => key.toUpperCase() === "PATH",
+    ) ?? "PATH";
   const hostPath = process.env[pathKey];
   return {
     ...process.env,
