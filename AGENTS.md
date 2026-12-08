@@ -79,6 +79,7 @@ If `stack sync` stops at a conflict, resolve it in the generated checkout, stage
 - Style site elements with classes and tokens from `site/src/styles/app.css`. Do not use raw palette colors, arbitrary values, or inline styles. Pass dynamic values as CSS custom properties, such as `style={{ "--index": index }}`, and use them in the stylesheet.
 - Do not use arbitrary variants (`[&>li]:mt-0`) or the important modifier (`mt-0!`).
 - Every lint exception needs a reason comment. `test/ui-lint-exceptions.test.ts` fails when the shadcn exception counts in `.oxlintrc.json` grow. Lower its baseline when you remove one.
+- The lint rules cannot see CSS `@apply`. The same test counts arbitrary values and raw palette colors inside `@apply` in `site/src/styles/app.css`; these counts may only go down too.
 
 ## Reverse engineering
 
