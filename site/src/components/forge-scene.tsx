@@ -74,7 +74,7 @@ interface Lane {
 
 function Packets({ lane }: { lane: Lane }) {
   return (
-    <g className="lane">
+    <g>
       <line
         className={`lane-track ${lane.tone}`}
         x1={lane.from}
@@ -90,7 +90,7 @@ function Packets({ lane }: { lane: Lane }) {
             "--from": `${lane.from}px`,
             "--to": `${lane.to}px`,
             "--rest": `${lane.from + ((lane.to - lane.from) * (index + 0.5)) / 3}px`,
-            animationDelay: `${(-index * 2.4) / 3}s`,
+            "--index": index,
           }}
         >
           <Box x={0} y={lane.y} half={9} height={7} tone={lane.tone} />
@@ -118,7 +118,7 @@ function Client({ docked }: { docked: boolean }) {
   const left = (a: number, b: number) => leftPoint(x, top, half, height, a, b);
   const screen = faceRect(right, 0.14, 0.12, 0.9, 0.62);
   return (
-    <g className="station station-client">
+    <g>
       <ellipse className="contact-shadow" cx={x + 8} cy="306" rx="82" ry="16" />
       <Box x={x} y={268} half={68} height={10} tone="graphite" />
       <Box x={x} y={top} half={half} height={height} tone="java" />
@@ -155,7 +155,7 @@ function Anvil({ hidden }: { hidden: boolean }) {
   const x = ANVIL;
   const body = { y: 204, half: 56, height: 22 };
   return (
-    <g className="station station-anvil" data-hidden={hidden}>
+    <g className="station-anvil" data-hidden={hidden}>
       <ellipse className="contact-shadow" cx={x + 6} cy="310" rx="76" ry="15" />
       <ellipse className="forge-pool" cx={x} cy="314" rx="92" ry="20" />
       <ellipse className="forge-glow" cx={x} cy="202" rx="98" ry="52" />
@@ -186,7 +186,7 @@ function Anvil({ hidden }: { hidden: boolean }) {
             style={{
               "--dx": `${(index % 2 ? 1 : -1) * (14 + ((index * 23) % 48))}px`,
               "--dy": `${-52 - ((index * 37) % 58)}px`,
-              animationDelay: `${index * 0.23}s`,
+              "--index": index,
             }}
           />
         ))}
@@ -202,7 +202,7 @@ function Server() {
   const height = 112;
   const right = (a: number, b: number) => rightPoint(x, top, half, height, a, b);
   return (
-    <g className="station station-server">
+    <g>
       <ellipse className="contact-shadow" cx={x + 8} cy="306" rx="76" ry="15" />
       <Box x={x} y={268} half={58} height={10} tone="graphite" />
       <Box x={x} y={top} half={half} height={height} tone="bedrock" />
@@ -214,7 +214,7 @@ function Server() {
           <polygon
             className="led"
             points={faceRect(right, 0.07, b + 0.03, 0.12, b + 0.08)}
-            style={{ animationDelay: `${row * 0.42}s` }}
+            style={{ "--index": row }}
           />
         </g>
       ))}
@@ -260,9 +260,9 @@ export function ForgeScene({ setup, minecraft }: { setup: Setup; minecraft?: str
             <path d="M0 16L32 0L64 16L32 32Z" fill="none" className="floor-line" />
           </pattern>
           <radialGradient id="floor-fade" cx="50%" cy="74%" r="58%">
-            <stop offset="0" stopColor="#fff" stopOpacity="0.9" />
-            <stop offset="0.65" stopColor="#fff" stopOpacity="0.35" />
-            <stop offset="1" stopColor="#fff" stopOpacity="0" />
+            <stop offset="0" className="mask-stop" stopOpacity="0.9" />
+            <stop offset="0.65" className="mask-stop" stopOpacity="0.35" />
+            <stop offset="1" className="mask-stop" stopOpacity="0" />
           </radialGradient>
           <mask id="floor-mask">
             <rect width="960" height="360" fill="url(#floor-fade)" />
@@ -277,8 +277,8 @@ export function ForgeScene({ setup, minecraft }: { setup: Setup; minecraft?: str
             <stop offset="1" className="glow-stop" stopOpacity="0" />
           </radialGradient>
           <linearGradient id="client-screen-fill" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stopColor="#0d3a25" />
-            <stop offset="1" stopColor="#07131b" />
+            <stop offset="0" className="client-screen-stop-start" />
+            <stop offset="1" className="client-screen-stop-end" />
           </linearGradient>
           <clipPath id="client-screen-clip">
             <polygon

@@ -73,6 +73,13 @@ If `stack sync` stops at a conflict, resolve it in the generated checkout, stage
 - Do not commit `.worktrees/`, `.stackanvil/`, `dist/`, downloaded servers, credentials, or traffic captures.
 - Treat the patches repository as GPL-3.0-or-later tooling. Keep upstream projects' license and copyright notices in generated source and builds.
 
+## UI lint policy
+
+- The site runs `@shadcn/lint` through the root `.oxlintrc.json`. Run `bun run site:check` after site changes and fix every error.
+- Style site elements with classes and tokens from `site/src/styles/app.css`. Do not use raw palette colors, arbitrary values, or inline styles. Pass dynamic values as CSS custom properties, such as `style={{ "--index": index }}`, and use them in the stylesheet.
+- Do not use arbitrary variants (`[&>li]:mt-0`) or the important modifier (`mt-0!`).
+- Every lint exception needs a reason comment. `test/ui-lint-exceptions.test.ts` fails when the shadcn exception counts in `.oxlintrc.json` grow. Lower its baseline when you remove one.
+
 ## Reverse engineering
 
 - Use REA for binary inspection, decompilation, and runtime evidence. Ghidra or other analysis providers must run through REA.
