@@ -9,7 +9,7 @@ test("accepts the documented recording and replay options", () => {
     ["--client", "proxy", "--transport-only", "--shaders", "--gui-scale", "2"],
     ["--allow-hive", "--allow-transfers", "--native-manual-connect", "--native-home", "/b"],
     ["--modpack", "--software-rendering"],
-    ["--client", "native", "--latency-ms", "75"],
+    ["--client", "native", "--latency-ms", "75", "--loss-percent", "10"],
     [],
   ])
     expect(() => {

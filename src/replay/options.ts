@@ -3,6 +3,7 @@ const valueOptions = new Set([
   "--client",
   "--gui-scale",
   "--latency-ms",
+  "--loss-percent",
   "--native-home",
   "--native-ice-address",
   "--seconds",

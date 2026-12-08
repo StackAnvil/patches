@@ -1,6 +1,7 @@
 package net.pistonmaster.stackanvil.replay.fabric;
 
 import net.pistonmaster.stackanvil.replay.CameraPresetAudit;
+import net.pistonmaster.stackanvil.replay.NetworkDelay;
 import net.pistonmaster.stackanvil.replay.PacketJournal;
 import net.pistonmaster.stackanvil.replay.PrivateFiles;
 import net.pistonmaster.stackanvil.replay.RecordingConnections;
@@ -37,8 +38,11 @@ public final class FabricRecorder {
     public static void install(ChannelHandlerContext context) throws IOException {
         Path root = Path.of(Files.readString(Path.of("stackanvil-replay-directory.txt")).trim());
         Path directory = nextDirectory(root);
-        // Added one-way delay in both directions, for recordings that emulate a slower network.
+        // Added one-way delay and retransmitted loss in both directions, for recordings that emulate a slower network.
         long latency = Files.exists(root.resolve("latency-ms")) ? Long.parseLong(Files.readString(root.resolve("latency-ms")).trim()) : 0;
+        int loss = Files.exists(root.resolve("loss-percent")) ? Integer.parseInt(Files.readString(root.resolve("loss-percent")).trim()) : 0;
+        NetworkDelay toClient = new NetworkDelay(latency, loss, 2);
+        NetworkDelay toServer = new NetworkDelay(latency, loss, 1);
         Path identityFile = directory.resolve("replay-self-uuid.txt");
         UUID replayIdentity = Files.exists(identityFile) ? UUID.fromString(Files.readString(identityFile).trim()) : null;
         PacketJournal journal = new PacketJournal(directory.resolve("packets.sbr"), ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
@@ -107,7 +111,7 @@ public final class FabricRecorder {
                     }
                 }
                 catch (Exception error) { ReferenceCountUtil.release(message); ctx.close(); throw error; }
-                if (latency > 0) ctx.executor().schedule(() -> ctx.fireChannelRead(message), latency, TimeUnit.MILLISECONDS);
+                if (toClient.active()) toClient.send(ctx.executor(), () -> ctx.fireChannelRead(message));
                 else super.channelRead(ctx, message);
                 if (presets != null) pendingPresets = presets;
                 auditPresets(ctx);
@@ -116,7 +120,7 @@ public final class FabricRecorder {
             @Override public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) throws Exception {
                 try { record(false, message); }
                 catch (Exception error) { ReferenceCountUtil.release(message); promise.setFailure(error); ctx.close(); throw error; }
-                if (latency > 0) ctx.executor().schedule(() -> { ctx.write(message, promise); ctx.flush(); }, latency, TimeUnit.MILLISECONDS);
+                if (toServer.active()) toServer.send(ctx.executor(), () -> { ctx.write(message, promise); ctx.flush(); });
                 else super.write(ctx, message, promise);
             }
 

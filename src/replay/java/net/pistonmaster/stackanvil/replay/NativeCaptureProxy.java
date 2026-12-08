@@ -60,6 +60,8 @@ public final class NativeCaptureProxy {
     private final AtomicReference<InetSocketAddress> transferred = new AtomicReference<>();
     /** Added one-way delay for each relayed game packet, in both directions; 0 relays at once. */
     long latencyMs;
+    /** Percentage of relayed game packets that arrive one retransmission late, in both directions. */
+    int lossPercent;
     private volatile int localPort;
     private final ChannelGroup connections = new DefaultChannelGroup(ImmediateEventExecutor.INSTANCE, true);
 
@@ -75,11 +77,12 @@ public final class NativeCaptureProxy {
     public static void main(String[] args) {
         try {
             if (args.length < 5) {
-                throw new IllegalArgumentException("NativeCaptureProxy <private-directory> <loopback-port> <host> <port> <account-json|offline> [--ice-address <local-ip>] [--allow-transfers] [--latency-ms <1-1000>]");
+                throw new IllegalArgumentException("NativeCaptureProxy <private-directory> <loopback-port> <host> <port> <account-json|offline> [--ice-address <local-ip>] [--allow-transfers] [--latency-ms <1-1000>] [--loss-percent <1-50>]");
             }
             InetAddress iceAddress = null;
             boolean transfers = false;
             long latency = 0;
+            int loss = 0;
             for (int index = 5; index < args.length; index++) {
                 if (args[index].equals("--ice-address") && iceAddress == null && index + 1 < args.length)
                     iceAddress = InetAddress.ofLiteral(args[++index]);
@@ -87,6 +90,10 @@ public final class NativeCaptureProxy {
                 else if (args[index].equals("--latency-ms") && latency == 0 && index + 1 < args.length) {
                     latency = Long.parseLong(args[++index]);
                     if (latency < 1 || latency > 1000) throw new IllegalArgumentException("Latency must be 1 to 1000 ms");
+                }
+                else if (args[index].equals("--loss-percent") && loss == 0 && index + 1 < args.length) {
+                    loss = Integer.parseInt(args[++index]);
+                    if (loss < 1 || loss > 50) throw new IllegalArgumentException("Loss must be 1 to 50 percent");
                 }
                 else throw new IllegalArgumentException("Unknown or repeated native capture option");
             }
@@ -100,6 +107,7 @@ public final class NativeCaptureProxy {
             try {
                 NativeCaptureProxy proxy = new NativeCaptureProxy(directory, target, args[4], loops, transfers);
                 proxy.latencyMs = latency;
+                proxy.lossPercent = loss;
                 Channel server = proxy.bind(Integer.parseInt(args[1]), iceAddress);
                 Runtime.getRuntime().addShutdownHook(new Thread(() -> closeCapture(server, proxy.connections, loops), "native-capture-shutdown"));
                 System.out.println("StackAnvil native capture ready on " + server.localAddress());
@@ -219,6 +227,8 @@ public final class NativeCaptureProxy {
         private volatile int phase;
         private boolean closing;
         private InetSocketAddress backend = target;
+        private final NetworkDelay toServer = new NetworkDelay(latencyMs, lossPercent, 1);
+        private final NetworkDelay toClient = new NetworkDelay(latencyMs, lossPercent, 2);
 
         @Override public void handlerAdded(ChannelHandlerContext ctx) throws Exception {
             upstream = ctx.channel();
@@ -291,10 +301,11 @@ public final class NativeCaptureProxy {
             }
         }
 
-        /** Forwards a game packet; a fixed delay on the channel's event loop keeps the packet order. */
+        /** Forwards a game packet; the emulated network keeps each direction's packet order. */
         private void relay(Channel to, ByteBuf packet) {
-            if (latencyMs <= 0) to.writeAndFlush(packet);
-            else to.eventLoop().schedule(() -> to.writeAndFlush(packet), latencyMs, TimeUnit.MILLISECONDS);
+            NetworkDelay delay = to == upstream ? toClient : toServer;
+            if (!delay.active()) to.writeAndFlush(packet);
+            else delay.send(to.eventLoop(), () -> to.writeAndFlush(packet));
         }
 
         private void connect(Identity identity, String clientJwt) {

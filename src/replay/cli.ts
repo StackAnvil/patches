@@ -325,6 +325,7 @@ async function buildFabricRecorder(jar: string, build: string): Promise<string> 
     join(root, "src/replay/java/net/pistonmaster/stackanvil/replay/CameraPresetAudit.java"),
     join(root, "src/replay/java/net/pistonmaster/stackanvil/replay/RecordingConnections.java"),
     join(root, "src/replay/java/net/pistonmaster/stackanvil/replay/RecordingReadiness.java"),
+    join(root, "src/replay/java/net/pistonmaster/stackanvil/replay/NetworkDelay.java"),
     ...files,
   ]);
   await writeFile(
@@ -760,7 +761,7 @@ async function main(): Promise<void> {
   const [mode, input, ...args] = Bun.argv.slice(2);
   if (mode === "--help" || mode === "help" || (mode === "form-fixture" && input === "--help")) {
     print(`Usage: bun run server-replay <record server|replay directory|inspect directory> [--seconds 120]
-       bun run server-replay record public --target host:port [--client addon|native] [--allow-transfers] [--latency-ms N]
+       bun run server-replay record public --target host:port [--client addon|native] [--allow-transfers] [--latency-ms N] [--loss-percent N]
        bun run server-replay form-fixture /absolute/plan.json [--dry-run] [--verbose]
        bun run server-replay form-fixture /absolute/plan.json --apply --reviewed-preview <sha256> [--verbose]
 
@@ -770,7 +771,9 @@ Fixture replay defaults to at least the journal timeline plus 60 seconds for req
 An explicit fixture replay timeout must cover the journal timeline and is capped at 1200 seconds.
 Java replay options: --gui-scale 1..4 --software-rendering. Virtual display and zero audio remain enabled.
 Live add-on and native recordings accept --allow-transfers to save each connection separately.
-Live native recordings accept --native-ice-address <local-ip> for a specific host interface.`);
+Live native recordings accept --native-ice-address <local-ip> for a specific host interface.
+Live add-on and native recordings accept --latency-ms 1..1000 to delay each direction and
+--loss-percent 1..50 to deliver that share of packets one retransmission late, in order.`);
     return;
   }
   if (mode === "selftest") {
@@ -781,6 +784,7 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
       "ReplaySelfTest",
       "NativeCaptureSelfTest",
       "NativeShutdownSelfTest",
+      "NetworkDelaySelfTest",
       "PrivateFilesSelfTest",
       "RecordingConnectionsSelfTest",
       "RecordingReadinessSelfTest",
@@ -856,6 +860,12 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
       latency > 1000)
   )
     throw new Error("--latency-ms requires a live add-on or native recording and 1 to 1000 ms.");
+  const loss = option("--loss-percent") === undefined ? 0 : Number(option("--loss-percent"));
+  if (
+    args.includes("--loss-percent") &&
+    (mode !== "record" || client === "proxy" || !Number.isInteger(loss) || loss < 1 || loss > 50)
+  )
+    throw new Error("--loss-percent requires a live add-on or native recording and 1 to 50.");
   if (allowTransfers && (mode !== "record" || client === "java"))
     throw new Error("--allow-transfers requires a live add-on or native recording.");
   if (guiScale !== undefined && (!Number.isInteger(guiScale) || guiScale < 1 || guiScale > 4))
@@ -918,6 +928,8 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
   // The add-on recorder delays each direction by this many milliseconds.
   if (latency > 0)
     await writeFile(join(directory, "latency-ms"), `${latency}\n`, { mode: 0o600, flag: "wx" });
+  if (loss > 0)
+    await writeFile(join(directory, "loss-percent"), `${loss}\n`, { mode: 0o600, flag: "wx" });
   const proxyHome = join(directory, "proxy");
   await mkdir(proxyHome, { mode: 0o700 });
   await writeFile(
@@ -1051,6 +1063,7 @@ Live native recordings accept --native-ice-address <local-ip> for a specific hos
           ...(nativeIceAddress ? ["--ice-address", nativeIceAddress] : []),
           ...(allowTransfers ? ["--allow-transfers"] : []),
           ...(latency > 0 ? ["--latency-ms", String(latency)] : []),
+          ...(loss > 0 ? ["--loss-percent", String(loss)] : []),
         ],
         directory,
         proxyLog,
