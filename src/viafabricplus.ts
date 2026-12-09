@@ -1,9 +1,11 @@
 import { Schema } from "effect";
+import { HttpClientRequest } from "effect/http";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { root } from "./model.ts";
 import { parseJson } from "./guards.ts";
+import { sendRequest } from "./http.ts";
 
 const jenkins = "https://ci.viaversion.com/job/ViaFabricPlus";
 const maven = "https://repo.viaversion.com/com/viaversion/viafabricplus";
@@ -97,9 +99,9 @@ function verifyBuild(build: JenkinsBuild, pin: ViaFabricPlusPin, artifactPath: s
 }
 
 async function download(url: string, expectedSha: string): Promise<Buffer> {
-  const response = await fetch(url);
+  const response = await sendRequest(HttpClientRequest.get(url), (result) => result.arrayBuffer);
   if (!response.ok) throw new Error(`Could not download ${url}: HTTP ${response.status}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
+  const bytes = Buffer.from(response.body);
   const digest = createHash("sha256").update(bytes).digest("hex");
   if (digest !== expectedSha)
     throw new Error(`Checksum mismatch for ${url}: expected ${expectedSha}, got ${digest}`);
@@ -110,12 +112,15 @@ export async function prepareViaFabricPlus(): Promise<{ output: string; pin: Via
   const pin = await readViaFabricPlusPin();
   const jarName = `ViaFabricPlus-${pin.version}.jar`;
   const artifactPath = `build/libs/${jarName}`;
-  const metadataResponse = await fetch(`${jenkins}/${pin.build}/api/json`);
+  const metadataResponse = await sendRequest(
+    HttpClientRequest.get(`${jenkins}/${pin.build}/api/json`),
+    (result) => result.text,
+  );
   if (!metadataResponse.ok)
     throw new Error(
       `Could not read ViaFabricPlus Jenkins build ${pin.build}: HTTP ${metadataResponse.status}`,
     );
-  verifyBuild(parseJson(JenkinsBuildSchema, await metadataResponse.text()), pin, artifactPath);
+  verifyBuild(parseJson(JenkinsBuildSchema, metadataResponse.body), pin, artifactPath);
 
   const [jar, pom, apiJar, apiPom] = await Promise.all([
     download(`${jenkins}/${pin.build}/artifact/${artifactPath}`, pin.sha256),

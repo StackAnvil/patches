@@ -1,36 +1,41 @@
 import { mkdir, readdir, writeFile } from "node:fs/promises";
-import { Effect, Schema } from "effect";
+import { Config, Effect, Option, Schema } from "effect";
+import { FetchHttpClient, HttpClient } from "effect/http";
 import { parseRelease } from "../src/lib/releases";
 import { pageUrl, site } from "../src/lib/site";
 
-async function fetchRelease() {
-  try {
-    const token = process.env["GITHUB_TOKEN"];
-    const response = await fetch(
-      "https://api.github.com/repos/StackAnvil/patches/releases/latest",
-      {
-        signal: AbortSignal.timeout(10_000),
-        headers: {
-          Accept: "application/vnd.github+json",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
+const fetchRelease = Effect.gen(function* () {
+  const token = yield* Config.option(Config.String("GITHUB_TOKEN")).pipe(
+    Effect.map(Option.getOrUndefined),
+  );
+  const response = yield* HttpClient.get(
+    "https://api.github.com/repos/StackAnvil/patches/releases/latest",
+    {
+      headers: {
+        Accept: "application/vnd.github+json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
+    },
+  );
+  if (response.status < 200 || response.status >= 300) {
+    process.stderr.write(
+      `Release snapshot unavailable (HTTP ${response.status}); using GitHub release links.\n`,
     );
-    if (!response.ok) {
-      process.stderr.write(
-        `Release snapshot unavailable (HTTP ${response.status}); using GitHub release links.\n`,
-      );
-      return null;
-    }
-    const release = parseRelease(await response.json());
-    if (!release)
-      process.stderr.write("Release metadata is invalid; using GitHub release links.\n");
-    return release;
-  } catch {
-    process.stderr.write("Release snapshot unavailable; using GitHub release links.\n");
     return null;
   }
-}
+  const json = yield* response.json;
+  const release = parseRelease(json);
+  if (!release) process.stderr.write("Release metadata is invalid; using GitHub release links.\n");
+  return release;
+}).pipe(
+  Effect.timeout(10_000),
+  Effect.catchCause(() =>
+    Effect.sync(() => {
+      process.stderr.write("Release snapshot unavailable; using GitHub release links.\n");
+      return null;
+    }),
+  ),
+);
 
 /** Preparing the release snapshot, sitemap, or page list failed. */
 // oxlint-disable-next-line unicorn/throw-new-error -- Schema.TaggedError is a class factory.
@@ -51,7 +56,7 @@ function prepareStep<A>(step: () => Promise<A>) {
 }
 
 const prepare = Effect.gen(function* () {
-  const release = yield* prepareStep(fetchRelease);
+  const release = yield* fetchRelease;
   yield* prepareStep(() => mkdir(".generated", { recursive: true }));
   yield* prepareStep(() =>
     writeFile(".generated/release.json", `${JSON.stringify(release, null, 2)}\n`),
@@ -71,4 +76,4 @@ const prepare = Effect.gen(function* () {
   );
 });
 
-if (import.meta.main) await Effect.runPromise(prepare);
+if (import.meta.main) await Effect.runPromise(prepare.pipe(Effect.provide(FetchHttpClient.layer)));

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 import {
   assertNoPatchedModCollisions,
   assertPackDestinations,
@@ -17,6 +17,7 @@ import {
 import { root } from "../src/model.ts";
 import { zipEntries } from "../src/zip.ts";
 import { fixtureZip } from "./helpers/fixture-zip.ts";
+import { stubHttpClient } from "./helpers/http.ts";
 
 const target = { minecraft: "26.3", fabricLoader: "0.19.5" };
 
@@ -218,16 +219,14 @@ test("a downloaded modpack that fails validation leaves no file in the tracked m
           },
         ],
       };
-      const fetch = spyOn(globalThis, "fetch").mockImplementation((async (
-        url: string | URL | Request,
-      ) =>
-        String(url).startsWith("https://api.modrinth.com/")
-          ? Response.json([version])
-          : new Response(bytes)) as typeof globalThis.fetch);
+      const http = stubHttpClient((url) =>
+        url.origin === "https://api.modrinth.com" ? Response.json([version]) : new Response(bytes),
+      );
       try {
-        await expect(updateModpack()).rejects.toThrow("does not specify a Fabric loader");
+        await expect(updateModpack(undefined, http)).rejects.toThrow(
+          "does not specify a Fabric loader",
+        );
       } finally {
-        fetch.mockRestore();
         await rm(cached, { force: true });
       }
     },
@@ -269,16 +268,12 @@ test("a downloaded modpack with clashing destinations never replaces the pinned 
         },
       ],
     };
-    const fetch = spyOn(globalThis, "fetch").mockImplementation((async (
-      url: string | URL | Request,
-    ) =>
-      String(url).startsWith("https://api.modrinth.com/")
-        ? Response.json([version])
-        : new Response(bytes)) as typeof globalThis.fetch);
+    const http = stubHttpClient((url) =>
+      url.origin === "https://api.modrinth.com" ? Response.json([version]) : new Response(bytes),
+    );
     try {
-      await expect(updateModpack()).rejects.toThrow("collide on Windows");
+      await expect(updateModpack(undefined, http)).rejects.toThrow("collide on Windows");
     } finally {
-      fetch.mockRestore();
       await rm(cached, { force: true });
     }
   });

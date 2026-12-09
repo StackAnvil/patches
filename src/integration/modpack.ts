@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { Record as EffectRecord, Schema } from "effect";
+import { Record as EffectRecord, Schema, type Layer } from "effect";
+import { FetchHttpClient, type HttpClient, HttpClientRequest } from "effect/http";
 import { isRecord, parseJson, required } from "../guards.ts";
 import { root } from "../model.ts";
 import { withTestClientOptions } from "../client-options.ts";
 import { zipEntries as archiveEntries } from "../zip.ts";
 import { print, printError } from "../output.ts";
+import { sendRequest } from "../http.ts";
 
 const project = "fabulously-optimized";
 const packDirectory = join(root, "integration", "modpacks");
@@ -202,6 +204,7 @@ export async function verifiedDownload(
   urls: string[],
   destination: string,
   hash: string,
+  client: Layer.Layer<HttpClient.HttpClient> = FetchHttpClient.layer,
 ): Promise<void> {
   // Pack indexes may spell hexadecimal digests in either case.
   const expected = hash.toLowerCase();
@@ -211,9 +214,13 @@ export async function verifiedDownload(
   for (const url of urls) {
     try {
       if (new URL(url).protocol !== "https:") continue;
-      const response = await fetch(url, { headers: { "User-Agent": userAgent } });
+      const response = await sendRequest(
+        HttpClientRequest.get(url, { headers: { "User-Agent": userAgent } }),
+        (result) => result.arrayBuffer,
+        client,
+      );
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const bytes = new Uint8Array(await response.arrayBuffer());
+      const bytes = new Uint8Array(response.body);
       if (sha512(bytes) !== expected) throw new Error("SHA-512 mismatch");
       await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
       await writeFile(destination, bytes, { mode: 0o600 });
@@ -420,18 +427,25 @@ const ModrinthVersionsSchema = Schema.Array(
   }),
 );
 
-export async function updateModpack(versionNumber?: string): Promise<void> {
+export async function updateModpack(
+  versionNumber?: string,
+  client: Layer.Layer<HttpClient.HttpClient> = FetchHttpClient.layer,
+): Promise<void> {
   const current = parseJson(PackLockSchema, await readFile(lockFile, "utf8"));
   const params = new URLSearchParams({
     game_versions: JSON.stringify([current.minecraft]),
     loaders: JSON.stringify(["fabric"]),
     include_changelog: "false",
   });
-  const response = await fetch(`https://api.modrinth.com/v2/project/${project}/version?${params}`, {
-    headers: { "User-Agent": userAgent },
-  });
+  const response = await sendRequest(
+    HttpClientRequest.get(`https://api.modrinth.com/v2/project/${project}/version?${params}`, {
+      headers: { "User-Agent": userAgent },
+    }),
+    (result) => result.text,
+    client,
+  );
   if (!response.ok) throw new Error(`Modrinth lookup failed: HTTP ${response.status}`);
-  const versions = parseJson(ModrinthVersionsSchema, await response.text());
+  const versions = parseJson(ModrinthVersionsSchema, response.body);
   const version = versionNumber
     ? versions.find((entry) => entry.version_number === versionNumber)
     : versions[0];
@@ -442,7 +456,7 @@ export async function updateModpack(versionNumber?: string): Promise<void> {
     );
   // Download into the private cache so a pack that fails validation never lands in the repository.
   const downloaded = join(cacheDirectory, file.hashes.sha512);
-  await verifiedDownload([file.url], downloaded, file.hashes.sha512);
+  await verifiedDownload([file.url], downloaded, file.hashes.sha512, client);
   const archive = archiveEntries(await readFile(downloaded));
   const indexFile = archive.get("modrinth.index.json");
   if (!indexFile) throw new Error("The modpack has no index.");

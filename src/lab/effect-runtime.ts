@@ -1,5 +1,6 @@
 import type { ExecFileOptionsWithStringEncoding } from "node:child_process";
-import { Effect, Schema } from "effect";
+import { Effect, Schema, Stream } from "effect";
+import { FetchHttpClient, HttpClient } from "effect/http";
 import { parseJson } from "../guards.ts";
 import { execFileAsync as executeFile } from "../process.ts";
 
@@ -36,7 +37,7 @@ export function labValue<A>(operation: string, work: () => A) {
 }
 
 /** SIGINT/SIGTERM interrupt the root fiber and wait for scoped cleanup. */
-export async function runLabCommand<A, E>(program: Effect.Effect<A, E>) {
+export async function runLabCommand<A, E>(program: Effect.Effect<A, E, HttpClient.HttpClient>) {
   const controller = new AbortController();
   const interrupt = () => {
     controller.abort();
@@ -44,7 +45,9 @@ export async function runLabCommand<A, E>(program: Effect.Effect<A, E>) {
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
   try {
-    return await Effect.runPromise(program, { signal: controller.signal });
+    return await Effect.runPromise(Effect.provide(program, FetchHttpClient.layer), {
+      signal: controller.signal,
+    });
   } finally {
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", interrupt);
@@ -55,55 +58,38 @@ export async function runLabCommand<A, E>(program: Effect.Effect<A, E>) {
 export function labRequestBytes(url: string, maximumBytes = 512 * 1024 * 1024) {
   return Effect.scoped(
     Effect.gen(function* () {
-      const owner = yield* Effect.acquireRelease(
-        Effect.sync(() => ({
-          controller: new AbortController(),
-          reader: undefined as ReadableStreamDefaultReader<Uint8Array> | undefined,
-          response: undefined as Response | undefined,
-        })),
-        (held) =>
-          Effect.promise(async () => {
-            held.controller.abort();
-            if (held.reader) {
-              await held.reader.cancel().catch(() => {});
-              held.reader.releaseLock();
-            } else await held.response?.body?.cancel().catch(() => {});
-          }),
-      );
-      const response = yield* labIO("request headers", async () => {
-        const fetched = await fetch(url, { signal: owner.controller.signal });
-        if (owner.controller.signal.aborted) {
-          await fetched.body?.cancel().catch(() => {});
-          owner.controller.signal.throwIfAborted();
-        }
-        owner.response = fetched;
-        return fetched;
-      });
-      if (!response.ok)
+      // Closing the scope aborts the request, which also cancels an unread body.
+      const http = yield* HttpClient.HttpClient;
+      const client = HttpClient.withScope(http);
+      const response = yield* client
+        .get(url)
+        .pipe(Effect.mapError((cause) => labError("request headers", cause)));
+      if (response.status < 200 || response.status >= 300)
         return yield* LabError.make({
           operation: "download",
           message: `Download failed: ${response.status} ${url}`,
         });
-      owner.reader = response.body?.getReader();
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      if (owner.reader) {
-        const reader = owner.reader;
-        while (true) {
-          const chunk = yield* labIO("read response", () => reader.read());
-          if (chunk.done) break;
-          size += chunk.value.byteLength;
-          if (size > maximumBytes)
-            return yield* LabError.make({
-              operation: "download",
-              message: "Download exceeds the size limit.",
-            });
-          chunks.push(chunk.value);
-        }
-      }
-      const bytes = new Uint8Array(size);
+      const chunks = yield* response.stream.pipe(
+        Stream.mapError((cause) => labError("read response", cause)),
+        Stream.runFoldEffect(
+          () => ({ chunks: [] as Uint8Array[], size: 0 }),
+          (read, chunk) => {
+            read.size += chunk.byteLength;
+            if (read.size > maximumBytes)
+              return Effect.fail(
+                LabError.make({
+                  operation: "download",
+                  message: "Download exceeds the size limit.",
+                }),
+              );
+            read.chunks.push(chunk);
+            return Effect.succeed(read);
+          },
+        ),
+      );
+      const bytes = new Uint8Array(chunks.size);
       let offset = 0;
-      for (const chunk of chunks) {
+      for (const chunk of chunks.chunks) {
         bytes.set(chunk, offset);
         offset += chunk.byteLength;
       }

@@ -3,7 +3,9 @@ import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { Schema } from "effect";
+import { HttpBody, HttpClientRequest } from "effect/http";
 import { parseJson } from "./guards.ts";
+import { sendRequest } from "./http.ts";
 import { print, printError } from "./output.ts";
 
 const addon = "viafabricplus-bedrock";
@@ -159,11 +161,13 @@ async function upload(
   const form = new FormData();
   form.append(metadataField, JSON.stringify(metadata));
   form.append("file", Bun.file(artifact.path), artifact.file);
-  const response = await fetch(url, { method: "POST", headers, body: form });
-  const body = await response.text();
+  const response = await sendRequest(
+    HttpClientRequest.post(url, { headers, body: HttpBody.formData(form) }),
+    (result) => result.text,
+  );
   if (!response.ok)
-    throw new Error(`Upload failed with HTTP ${response.status}: ${body.slice(0, 1000)}`);
-  return JSON.parse(body) as unknown;
+    throw new Error(`Upload failed with HTTP ${response.status}: ${response.body.slice(0, 1000)}`);
+  return JSON.parse(response.body) as unknown;
 }
 
 export async function publishModrinth(
