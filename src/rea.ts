@@ -917,8 +917,9 @@ export async function reaMain(args: string[]): Promise<void> {
       JSON.stringify(
         {
           home,
+          // readReaPins returns fresh objects, so each pin can take the extra field in place.
           artifacts: pins.map((pin) =>
-            Object.assign({}, pin, {
+            Object.assign(pin, {
               imported: existsSync(join(home, "artifacts", pin.sha256.toLowerCase(), "artifact")),
             }),
           ),

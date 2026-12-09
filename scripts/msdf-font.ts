@@ -37,7 +37,9 @@ export function decodePng(bytes: Uint8Array): Image {
     if (type === "IHDR") {
       width = body.readUInt32BE(0);
       height = body.readUInt32BE(4);
-      const [depth, color, , , interlace] = body.subarray(8, 13);
+      const depth = body[8];
+      const color = body[9];
+      const interlace = body[12];
       channels = color === 6 ? 4 : color === 2 ? 3 : 0;
       if (depth !== 8 || channels === 0 || interlace !== 0)
         throw new Error("Unsupported PNG layout");

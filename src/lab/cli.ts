@@ -18,9 +18,11 @@ import { pinnedBedrockRelease } from "../bedrock-release.ts";
 
 const privateRoot = join(root, ".stackanvil", "lab");
 const processFile = join(privateRoot, "processes.json");
-const serverHome = resolve(process.env["BEDROCK_SERVER_HOME"] ?? join(homedir(), "bedrock-server"));
-const bedrockHome = resolve(
-  process.env["BEDROCK_ON_LINUX_HOME"] ?? join(homedir(), ".local", "share", "bedrock-on-linux"),
+const serverHomeEffect = optionalEnv("BEDROCK_SERVER_HOME").pipe(
+  Effect.map((home) => resolve(home ?? join(homedir(), "bedrock-server"))),
+);
+const bedrockHomeEffect = optionalEnv("BEDROCK_ON_LINUX_HOME").pipe(
+  Effect.map((home) => resolve(home ?? join(homedir(), ".local", "share", "bedrock-on-linux"))),
 );
 const prismHome = join(
   homedir(),
@@ -127,6 +129,7 @@ const serviceCommandEffect = Effect.fn("Lab.serviceCommand")(function* (
   LabError | Config.ConfigError
 > {
   if (service === "server") {
+    const serverHome = yield* serverHomeEffect;
     const program = join(serverHome, "bedrock_server");
     if (!existsSync(program))
       return yield* labError("serviceCommand", new Error(`Bedrock server missing: ${program}`));
@@ -314,6 +317,7 @@ const credentialFiles = [
 ];
 const snapshotCredentialsEffect = Effect.fn("Lab.snapshotCredentials")(function* () {
   const destination = join(privateRoot, "credentials", "bedrock-on-linux");
+  const bedrockHome = yield* bedrockHomeEffect;
   yield* labIO("snapshotCredentials", async () =>
     mkdir(destination, { recursive: true, mode: 0o700 }),
   );
@@ -438,6 +442,8 @@ const jvmEffect = Effect.fn("Lab.jvm")(function* (args: string[]) {
 });
 const doctorEffect = Effect.fn("Lab.doctor")(function* () {
   const viaProxy = yield* Effect.orElseSucceed(viaProxyJarEffect(), () => "missing");
+  const serverHome = yield* serverHomeEffect;
+  const bedrockHome = yield* bedrockHomeEffect;
   print(
     encodeIndentedJson({
       server: existsSync(join(serverHome, "bedrock_server")) ? serverHome : "missing",

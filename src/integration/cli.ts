@@ -90,8 +90,6 @@ const prismData = join(
   "data",
   "PrismLauncher",
 );
-const bdsSource = resolve(process.env["BEDROCK_SERVER_HOME"] ?? join(homedir(), "bedrock-server"));
-const proxyBdsSource = resolve(process.env["STACKANVIL_JAVA_BEDROCK_SERVER_HOME"] ?? bdsSource);
 const textFileEffect = Effect.fn("Integration.textFile")(function* (path: string) {
   return yield* existsSync(path)
     ? labIO("textFile", async () => readFile(path, "utf8"))
@@ -871,6 +869,12 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
     print(integrationHelp);
     return;
   }
+  const bdsSource = resolve(
+    (yield* optionalEnv("BEDROCK_SERVER_HOME")) ?? join(homedir(), "bedrock-server"),
+  );
+  const proxyBdsSource = resolve(
+    (yield* optionalEnv("STACKANVIL_JAVA_BEDROCK_SERVER_HOME")) ?? bdsSource,
+  );
   const plainOnly = options["plain-only"];
   const modpackOnly = options["modpack-only"];
   const shaders = options.shaders;
