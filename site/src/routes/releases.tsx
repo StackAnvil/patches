@@ -2,7 +2,7 @@ import { createFileRoute, Link, useHydrated } from "@tanstack/react-router";
 import release from "virtual:stackanvil-release";
 import { Suspense } from "react";
 import { requireDocument } from "../lib/documents";
-import { documentLoader } from "../lib/document-content";
+import { DocumentDetails } from "../lib/document-content";
 import { pageHead } from "../lib/metadata";
 import { NextSteps, SetupStage } from "../components/downloads";
 import { releaseLink, type Setup } from "../lib/releases";
@@ -21,7 +21,7 @@ export const Route = createFileRoute("/releases")({
         : undefined,
   }),
   loader: async () => {
-    await (await import("../lib/document-content")).documentLoader.preload(page.path);
+    await (await import("../lib/collections")).preloadDocument(page.slug);
   },
   head: () => pageHead(page, "releases", release),
   component: Downloads,
@@ -34,7 +34,6 @@ function Downloads() {
   // hydration, then apply the setup from a shared download link.
   const setup = hydrated ? (search.setup ?? defaultSetup) : defaultSetup;
   const navigate = Route.useNavigate();
-  const details = documentLoader.useContent(page.path, { slug: "releases", details: true });
   return (
     <main id="main-content" className="downloads">
       <div className="page-heading shell-width">
@@ -85,7 +84,9 @@ function Downloads() {
         <NextSteps setup={setup} release={release} />
       </section>
       <section className="download-details shell-width" aria-label="Download and library details">
-        <Suspense>{details}</Suspense>
+        <Suspense>
+          <DocumentDetails slug={page.slug} />
+        </Suspense>
       </section>
     </main>
   );
