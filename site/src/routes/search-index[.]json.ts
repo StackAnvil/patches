@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { createFromSource } from "fumadocs-core/search/server";
 import { loader } from "fumadocs-core/source";
-import { docs } from "../../.source/server";
+import { docs } from "../lib/collections";
 import { homePage, site } from "../lib/site";
 
 const content = docs.toFumadocsSource();

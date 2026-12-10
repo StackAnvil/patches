@@ -4,7 +4,7 @@ import { MessageCircle } from "lucide-react";
 import { Suspense } from "react";
 import { GuideMenuButton } from "../components/guide-menu";
 import { getDocument, pageTree } from "../lib/documents";
-import { documentLoader } from "../lib/document-content";
+import { DocumentContent } from "../lib/document-content";
 import { pageHead } from "../lib/metadata";
 import { site } from "../lib/site";
 
@@ -13,8 +13,8 @@ export const Route = createFileRoute("/$slug")({
     const page = getDocument(params.slug);
     // oxlint-disable-next-line typescript/only-throw-error -- TanStack Router expects the notFound() object to be thrown
     if (!page) throw notFound();
-    await (await import("../lib/document-content")).documentLoader.preload(page.path);
-    return { path: page.path, slug: page.slug, title: page.title, description: page.description };
+    await (await import("../lib/collections")).preloadDocument(page.slug);
+    return { slug: page.slug, title: page.title, description: page.description };
   },
   head: ({ loaderData }) =>
     loaderData
@@ -26,7 +26,6 @@ export const Route = createFileRoute("/$slug")({
 
 function DocumentPage() {
   const page = Route.useLoaderData();
-  const content = documentLoader.useContent(page.path, { slug: page.slug });
   return (
     <div className="docs-shell">
       <DocsLayout
@@ -45,7 +44,9 @@ function DocumentPage() {
           ),
         }}
       >
-        <Suspense fallback={<p>Loading guide…</p>}>{content}</Suspense>
+        <Suspense fallback={<p>Loading guide…</p>}>
+          <DocumentContent slug={page.slug} title={page.title} description={page.description} />
+        </Suspense>
       </DocsLayout>
     </div>
   );
