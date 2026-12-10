@@ -83,7 +83,7 @@ If `stack sync` stops at a conflict, resolve it in the generated checkout, stage
 
 ## Reverse engineering
 
-- Use REA for binary inspection, decompilation, and runtime evidence. Ghidra or other analysis providers must run through REA.
+- Use REA for binary inspection, decompilation, and runtime evidence. Ghidra or other analysis providers must run through REA. The one exception is a whole-program REA checkpoint that you [build in stages](docs/rea-staged-checkpoint.md).
 - Use `bun run rea` and the shared helpers in `native/rea-controls/` for repository-owned artifact verification and comparison controls. Follow the [REA workflow](docs/bedrock-development-sources.md#analyze-a-native-artifact-with-rea).
 - Select game builds by version from `rea-artifacts.json` with `bun run rea use`. Reuse the shared REA home instead of importing again. Look up earlier Evidence with `bun run rea find`; `rea analyze` reuses a stored run of the same function.
 - Do not open a whole Bedrock executable in the REA MCP server. Trace and decompile single functions with `bun run rea`.
