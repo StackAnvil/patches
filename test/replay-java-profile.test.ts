@@ -2,12 +2,25 @@ import { afterEach, expect, test } from "bun:test";
 import { lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { prepareReplayInstanceCleanup, prepareReplayPrismData, privateReplayJavaPath, rebindReplayJavaConfig, validateReplayProfile } from "../src/replay/java-profile.ts";
+import { enableReplayFlightRecording, prepareReplayInstanceCleanup, prepareReplayPrismData, privateReplayJavaPath, rebindReplayJavaConfig, validateReplayProfile } from "../src/replay/java-profile.ts";
 import { requirePrivateCopySpace } from "../src/copy-space.ts";
 
 const roots: string[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+test("flight recording keeps instance JVM arguments and overrides Prism's global arguments", async () => {
+  const root = await mkdtemp(join(tmpdir(), "stackanvil-jfr-"));
+  roots.push(root);
+  const cfg = join(root, "instance.cfg");
+  await writeFile(cfg, "[General]\nJvmArgs=-Xss4m\nOverrideJavaArgs=false\nMaxMemAlloc=4096\n");
+  await enableReplayFlightRecording(cfg, join(root, "client.jfr"));
+  const updated = await readFile(cfg, "utf8");
+  expect(updated).toContain(`JvmArgs="-Xss4m -XX:StartFlightRecording=settings=profile,dumponexit=true,filename=${join(root, "client.jfr")}"\n`);
+  expect(updated).toContain("OverrideJavaArgs=true\n");
+  expect(updated).toContain("MaxMemAlloc=4096\n");
+  await expect(enableReplayFlightRecording(cfg, join(root, "a b.jfr"))).rejects.toThrow();
 });
 
 test("releases private game dependencies and downloads while retaining settings, worlds and evidence", async () => {

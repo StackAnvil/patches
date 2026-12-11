@@ -108,6 +108,27 @@ export async function rebindReplayJavaConfig(
   await writeFile(path, cfg.replace(/^JavaPath=.+$/mu, `JavaPath=${java}`), { mode: 0o600 });
 }
 
+/**
+ * Start a JDK Flight Recording with the profiling settings when the client launches and keep it at
+ * exit. The instance overrides Prism's global JVM arguments, so keep any instance arguments.
+ */
+export async function enableReplayFlightRecording(path: string, recording: string): Promise<void> {
+  if (/[\s,="\\]/u.test(recording))
+    throw new Error("The flight recording path cannot contain spaces, commas, quotes, or '='.");
+  const cfg = await readFile(path, "utf8");
+  // Prism stores settings with QSettings, which reads an unquoted value with commas as a list.
+  const existing = (/^JvmArgs=(.*)$/mu.exec(cfg)?.[1]?.trim() ?? "").replace(/^"(.*)"$/u, "$1");
+  const flag = `-XX:StartFlightRecording=settings=profile,dumponexit=true,filename=${recording}`;
+  const args = `"${[existing, flag].filter(Boolean).join(" ")}"`;
+  let updated = /^JvmArgs=.*$/mu.test(cfg)
+    ? cfg.replace(/^JvmArgs=.*$/mu, `JvmArgs=${args}`)
+    : `${cfg.trimEnd()}\nJvmArgs=${args}\n`;
+  updated = /^OverrideJavaArgs=.*$/mu.test(updated)
+    ? updated.replace(/^OverrideJavaArgs=.*$/mu, "OverrideJavaArgs=true")
+    : `${updated.trimEnd()}\nOverrideJavaArgs=true\n`;
+  await writeFile(path, updated, { mode: 0o600 });
+}
+
 /** Register only a newly created private game; call its release after owned processes stop. */
 export async function prepareReplayInstanceCleanup(
   prism: string,

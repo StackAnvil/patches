@@ -136,6 +136,16 @@ Every Java test client includes the pinned [TaskManager](https://modrinth.com/mo
 
 TaskManager's default keys collide with the inventory and StackAnvil emotes, so the test clients use F8 for its screen, F9 for a session, and F10 for its HUD. A session records for 30 seconds and then writes its report to `taskmanager-sessions/` in the client's game directory. A replay or record session keeps it under `prism/instances/<instance>/minecraft/taskmanager-sessions/` in its private directory. To profile a screen, start the session with `bun run capture ui key F9 --client java`, then open the screen before the session ends.
 
+Every Java replay and recording writes a private `performance-audit.jsonl` with one row per second. A row has the frame count, FPS, median, 95th and 99th percentile and longest frame time, frames over 50 ms, process CPU in cores, heap use, and garbage collections with their pause time.
+
+To compare frame times, add `--profile`:
+
+```bash
+bun run server-replay replay .stackanvil/replay/<recording> --seconds 240 --profile
+```
+
+This turns off vsync and sets the frame cap to 260, so the display refresh rate does not hide frame time. It also writes a JDK Flight Recording with the `profile` settings to `client.jfr` in the private directory. Minecraft's render thread is named `main` in that recording. Compare runs of the same recording, and compare the rows after the join separately from the join itself.
+
 Each Java session saves `graphics-profile.json` alongside its private logs and screenshot.
 The shader replay requires an Iris activation message for the pinned pack.
 Missing Bedrock pipeline overrides and shader compilation errors fail rendering verification, even after a complete scene replay.
@@ -174,7 +184,7 @@ After the supplied local avatar has an actual native third-person submission, th
 
 These assertions cover asset installation and model resolution. They cannot prove every animation frame, shader effect, or camera view matches the official client. Inspect the saved screenshot and add a focused regression for those behaviors.
 
-Private `camera-audit.jsonl` observations include frame time, world clocks, player light levels, gamma, and Java’s skylight factor. They also record sky, fog, cloud, and sunrise environment colors. When the native lightmap is active, the audit records its actual render-state sky factor, gamma, darkness pulse, night vision, and sunrise color. They also cover scenes that omit the local-player skin. Match world time and camera position when comparing lighting. A running world clock continues after the recorded scene ends. A later `doDayLightCycle` change pauses or resumes the legacy day clock at its current time. Explicit `SyncWorldClocks` updates retain their own rates.
+Private `camera-audit.jsonl` observations include world clocks, player light levels, gamma, and Java’s skylight factor. They also record sky, fog, cloud, and sunrise environment colors. When the native lightmap is active, the audit records its actual render-state sky factor, gamma, darkness pulse, night vision, and sunrise color. They also cover scenes that omit the local-player skin. Match world time and camera position when comparing lighting. A running world clock continues after the recorded scene ends. A later `doDayLightCycle` change pauses or resumes the legacy day clock at its current time. Explicit `SyncWorldClocks` updates retain their own rates.
 
 Private `held-item-light-audit.jsonl` observations record actual first-person submissions. They include packed light, quad normals, tint layers, material emission, and the selected pipeline. Observations do not change the item or camera. Compare them with the screenshot timestamp; startup light values can change while chunks load.
 

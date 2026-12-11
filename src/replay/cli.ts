@@ -39,6 +39,7 @@ import { activeDisplay, displayEnv, silentModuleArgs, stopDisplay } from "../lab
 import { inspectJournal } from "./journal.ts";
 import { prepareFormFixture, readFormFixturePlaybackSeconds } from "./form-fixture.ts";
 import {
+  enableReplayFlightRecording,
   prepareReplayInstanceCleanup,
   prepareReplayPrismData,
   rebindReplayJavaConfig,
@@ -365,6 +366,7 @@ async function launchJava(
   account?: string,
   guiScale?: number,
   softwareRendering = false,
+  profile = false,
 ): Promise<{ pid: number; log: string }> {
   const softwareIcd = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json";
   if (softwareRendering) {
@@ -425,6 +427,7 @@ async function launchJava(
     await cp(join(source, file), join(instance, file));
   const cfgPath = join(instance, "instance.cfg");
   await rebindReplayJavaConfig(cfgPath, prismData, prism);
+  if (profile) await enableReplayFlightRecording(cfgPath, join(directory, "client.jfr"));
   if (address.includes("://")) {
     // Prism's host/port launcher option appends a Java port to URI addresses.
     const pack = parseJson(
@@ -473,6 +476,13 @@ async function launchJava(
       ["tutorialStep", "none"],
       // The lab window starts unfocused; pausing on that would open the game menu on the first input.
       ["pauseOnLostFocus", "false"],
+      // Profiling compares frame times, so neither the display refresh nor a cap may hide them.
+      ...(profile
+        ? ([
+            ["enableVsync", "false"],
+            ["maxFps", "260"],
+          ] as [string, string][])
+        : []),
     ];
     await writeFile(optionsFile, withTestClientOptions(options, replayOptions), { mode: 0o600 });
   }
@@ -757,7 +767,8 @@ Form fixtures combine a protocol-2193 bootstrap, captured form JSON, and declare
 The default is a read-only verbose preview. Apply creates a fresh private directory only.
 Fixture replay defaults to at least the journal timeline plus 60 seconds for request waits.
 An explicit fixture replay timeout must cover the journal timeline and is capped at 1200 seconds.
-Java replay options: --gui-scale 1..4 --software-rendering. Virtual display and zero audio remain enabled.
+Java replay options: --gui-scale 1..4 --software-rendering --profile. Virtual display and zero audio remain enabled.
+--profile records client.jfr and turns off vsync and the frame cap for comparable frame times.
 Live add-on and native recordings accept --allow-transfers to save each connection separately.
 Live native recordings accept --native-ice-address <local-ip> for a specific host interface.
 Live add-on and native recordings accept --latency-ms 1..1000 to delay each direction and
@@ -858,7 +869,10 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
     throw new Error("--allow-transfers requires a live add-on or native recording.");
   if (guiScale !== undefined && (!Number.isInteger(guiScale) || guiScale < 1 || guiScale > 4))
     throw new Error("--gui-scale must be between 1 and 4.");
-  if (client === "native" && (guiScale !== undefined || softwareRendering))
+  if (
+    client === "native" &&
+    (guiScale !== undefined || softwareRendering || args.includes("--profile"))
+  )
     throw new Error("Java GUI/rendering options cannot change the native client guard.");
   const graphics = args.includes("--shaders")
     ? "shaders"
@@ -1083,6 +1097,7 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
             assetAccount ? resolve(assetAccount) : undefined,
             guiScale,
             softwareRendering,
+            args.includes("--profile"),
           );
     gamePid = game.pid;
     print(`Private ${mode} session: ${directory}`);

@@ -14,6 +14,7 @@ const flagOptions = new Set([
   "--allow-transfers",
   "--modpack",
   "--native-manual-connect",
+  "--profile",
   "--shaders",
   "--software-rendering",
   "--transport-only",
