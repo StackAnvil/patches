@@ -1,6 +1,6 @@
 import { site } from "./site";
 
-export interface ReleaseAsset {
+interface ReleaseAsset {
   name: string;
   url: string;
   size: number;
@@ -14,7 +14,7 @@ export interface Release {
   minecraft?: string;
 }
 
-export type Setup = "proxy" | "fabric" | "modpack";
+export type Setup = "proxy" | "fabric";
 
 function parsedUrl(value: unknown): URL | null {
   if (typeof value !== "string") return null;
@@ -93,23 +93,56 @@ function only(assets: ReleaseAsset[], pattern: RegExp) {
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-export function setupDownloads(release: Release | null, setup: Setup) {
+interface DownloadOption {
+  label: string;
+  hint: string;
+  files: { title: string; asset: ReleaseAsset }[];
+}
+
+/** The ways to get a setup's files. The page offers each option it can fill from one release. */
+export function setupDownloads(release: Release | null, setup: Setup): DownloadOption[] {
   const assets = release?.assets ?? [];
-  const proxy = only(assets, /^ViaProxy-.+-StackAnvil\.jar$/u);
+  if (setup === "proxy") {
+    const proxy = only(assets, /^ViaProxy-.+-StackAnvil\.jar$/u);
+    return proxy
+      ? [
+          {
+            label: "Download ViaProxy",
+            hint: "Run it in its own folder beside your Java client.",
+            files: [{ title: "ViaProxy", asset: proxy }],
+          },
+        ]
+      : [];
+  }
   const viafabricplus = only(
     assets,
     /^ViaFabricPlus-(?!.*(?:-sources|-javadoc|-api)\.jar$).+\.jar$/u,
   );
   const addon = only(assets, /^viafabricplus-bedrock-.+-StackAnvil\.jar$/u);
   const modpack = only(assets, modpackPattern);
-  if (setup === "proxy") return proxy ? [{ title: "ViaProxy", asset: proxy }] : [];
-  if (setup === "modpack") return modpack ? [{ title: "Client modpack", asset: modpack }] : [];
-  return viafabricplus && addon
-    ? [
-        { title: "ViaFabricPlus", asset: viafabricplus },
-        { title: "Bedrock add-on", asset: addon },
-      ]
-    : [];
+  return [
+    ...(viafabricplus && addon
+      ? [
+          {
+            label: "Download both mods",
+            hint: "Put them in your Fabric mods folder. Keep only one ViaFabricPlus JAR there.",
+            files: [
+              { title: "ViaFabricPlus", asset: viafabricplus },
+              { title: "Bedrock add-on", asset: addon },
+            ],
+          },
+        ]
+      : []),
+    ...(modpack
+      ? [
+          {
+            label: "Download the modpack",
+            hint: "It has both mods. Import it into Modrinth App, Prism Launcher, or ATLauncher.",
+            files: [{ title: "Client modpack", asset: modpack }],
+          },
+        ]
+      : []),
+  ];
 }
 
 export function releaseLink(release: Release | null) {

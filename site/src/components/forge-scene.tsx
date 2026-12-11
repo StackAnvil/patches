@@ -72,7 +72,11 @@ interface Lane {
   tone: "java" | "bedrock";
 }
 
+/** Java packets are cubes and Bedrock packets are flat tiles, so the lanes differ without color. */
+const packetShape = { java: { half: 8, height: 9 }, bedrock: { half: 11, height: 4 } } as const;
+
 function Packets({ lane }: { lane: Lane }) {
+  const { half, height } = packetShape[lane.tone];
   return (
     <g>
       <line
@@ -93,9 +97,47 @@ function Packets({ lane }: { lane: Lane }) {
             "--index": index,
           }}
         >
-          <Box x={0} y={lane.y} half={9} height={7} tone={lane.tone} />
+          <Box x={0} y={lane.y} half={half} height={height} tone={lane.tone} />
         </g>
       ))}
+    </g>
+  );
+}
+
+function LaneCaption({ x, tone }: { x: number; tone: "java" | "bedrock" }) {
+  return (
+    <text className={`lane-caption ${tone}`} x={x} y={LANE_OUT - 16} textAnchor="middle">
+      {tone === "java" ? "Java packets" : "Bedrock packets"}
+    </text>
+  );
+}
+
+/** The edge of the player's game. The Fabric setups move the translator inside it. */
+function GameBoundary({ docked }: { docked: boolean }) {
+  const left = CLIENT - 92;
+  const top = 100;
+  const bottom = 352;
+  return (
+    <g className="game-boundary" data-docked={docked}>
+      <rect
+        className="boundary proxy-boundary"
+        x={left}
+        y={top}
+        width={CLIENT + 104 - left}
+        height={bottom - top}
+        rx="22"
+      />
+      <rect
+        className="boundary docked-boundary"
+        x={left}
+        y={top}
+        width={ANVIL + 98 - left}
+        height={bottom - top}
+        rx="22"
+      />
+      <text className="boundary-caption" x={left + 16} y={top + 22}>
+        Your game
+      </text>
     </g>
   );
 }
@@ -151,11 +193,11 @@ function Client({ docked }: { docked: boolean }) {
   );
 }
 
-function Anvil({ hidden }: { hidden: boolean }) {
+function Anvil() {
   const x = ANVIL;
   const body = { y: 204, half: 56, height: 22 };
   return (
-    <g className="station-anvil" data-hidden={hidden}>
+    <g>
       <ellipse className="contact-shadow" cx={x + 6} cy="310" rx="76" ry="15" />
       <ellipse className="forge-pool" cx={x} cy="314" rx="92" ry="20" />
       <ellipse className="forge-glow" cx={x} cy="202" rx="98" ry="52" />
@@ -230,22 +272,20 @@ function Server() {
 }
 
 /**
- * The route a connection takes. ViaProxy sits between the client and the
- * server; the Fabric setups move the same translation inside the client.
+ * The route a connection takes. Java packets always travel from the client to
+ * the translator and Bedrock packets from the translator to the server.
+ * ViaProxy runs beside the game; the Fabric setups run it inside the game.
  */
 export function ForgeScene({ setup, minecraft }: { setup: Setup; minecraft?: string | undefined }) {
-  const docked = setup !== "proxy";
-  const lanes: Lane[] = docked
-    ? [
-        { from: CLIENT + 78, to: SERVER - 62, y: LANE_OUT, tone: "bedrock" },
-        { from: SERVER - 62, to: CLIENT + 78, y: LANE_IN, tone: "bedrock" },
-      ]
-    : [
-        { from: CLIENT + 78, to: ANVIL - 66, y: LANE_OUT, tone: "java" },
-        { from: ANVIL + 66, to: SERVER - 62, y: LANE_OUT, tone: "bedrock" },
-        { from: SERVER - 62, to: ANVIL + 66, y: LANE_IN, tone: "bedrock" },
-        { from: ANVIL - 66, to: CLIENT + 78, y: LANE_IN, tone: "java" },
-      ];
+  const docked = setup === "fabric";
+  const java = { from: CLIENT + 78, to: ANVIL - 66 };
+  const bedrock = { from: ANVIL + 66, to: SERVER - 62 };
+  const lanes: Lane[] = [
+    { ...java, y: LANE_OUT, tone: "java" },
+    { ...bedrock, y: LANE_OUT, tone: "bedrock" },
+    { from: bedrock.to, to: bedrock.from, y: LANE_IN, tone: "bedrock" },
+    { from: java.to, to: java.from, y: LANE_IN, tone: "java" },
+  ];
   return (
     <figure className="forge-scene" data-setup={setup}>
       <svg viewBox="0 72 960 288" aria-hidden="true" focusable="false">
@@ -295,33 +335,24 @@ export function ForgeScene({ setup, minecraft }: { setup: Setup; minecraft?: str
 
         <rect width="960" height="360" fill="url(#iso-floor)" mask="url(#floor-mask)" />
 
+        <GameBoundary docked={docked} />
         <Client docked={docked} />
-        <Anvil hidden={docked} />
+        <Anvil />
         <Server />
 
+        <LaneCaption x={(java.from + java.to) / 2} tone="java" />
+        <LaneCaption x={(bedrock.from + bedrock.to) / 2} tone="bedrock" />
         {lanes.map((lane) => (
-          <Packets key={`${lane.tone}-${lane.y}-${lane.from}`} lane={lane} />
+          <Packets key={`${lane.tone}-${lane.y}`} lane={lane} />
         ))}
-        {!docked && (
-          <>
-            <Port x={CLIENT + 78} y={LANE_OUT} tone="java" />
-            <Port x={CLIENT + 78} y={LANE_IN} tone="java" />
-            <Port x={ANVIL - 66} y={LANE_OUT} tone="java" />
-            <Port x={ANVIL - 66} y={LANE_IN} tone="java" />
-            <Port x={ANVIL + 66} y={LANE_OUT} tone="bedrock" />
-            <Port x={ANVIL + 66} y={LANE_IN} tone="bedrock" />
-            <Port x={SERVER - 62} y={LANE_OUT} tone="bedrock" />
-            <Port x={SERVER - 62} y={LANE_IN} tone="bedrock" />
-          </>
-        )}
-        {docked && (
-          <>
-            <Port x={CLIENT + 78} y={LANE_OUT} tone="bedrock" />
-            <Port x={CLIENT + 78} y={LANE_IN} tone="bedrock" />
-            <Port x={SERVER - 62} y={LANE_OUT} tone="bedrock" />
-            <Port x={SERVER - 62} y={LANE_IN} tone="bedrock" />
-          </>
-        )}
+        {[LANE_OUT, LANE_IN].map((y) => (
+          <g key={y}>
+            <Port x={java.from} y={y} tone="java" />
+            <Port x={java.to} y={y} tone="java" />
+            <Port x={bedrock.from} y={y} tone="bedrock" />
+            <Port x={bedrock.to} y={y} tone="bedrock" />
+          </g>
+        ))}
       </svg>
       <figcaption className="scene-labels">
         <span className="scene-label label-client">
@@ -331,12 +362,12 @@ export function ForgeScene({ setup, minecraft }: { setup: Setup; minecraft?: str
           </strong>
           <span>Java Edition{minecraft && docked ? ` ${minecraft}` : ""}</span>
         </span>
-        <span className="scene-label label-anvil" data-mode={docked ? "docked" : "proxy"}>
+        <span className="scene-label label-anvil">
           <strong>
             <i className="scene-swatch molten" aria-hidden="true" />
-            {docked ? "ViaFabricPlus" : "ViaProxy"}
+            {docked ? "ViaFabricPlus + add-on" : "ViaProxy"}
           </strong>
-          <span>{docked ? "Inside your client" : "Runs beside your game"}</span>
+          <span>{docked ? "Translates inside your game" : "Translates beside your game"}</span>
         </span>
         <span className="scene-label label-server">
           <strong>

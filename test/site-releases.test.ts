@@ -20,7 +20,11 @@ function release(assets: ReturnType<typeof asset>[]) {
   };
 }
 
-test("Fabric downloads contain only the tested pair from one release", () => {
+function fileNames(options: ReturnType<typeof setupDownloads>) {
+  return options.map(({ files }) => files.map(({ asset }) => asset.name));
+}
+
+test("Fabric offers the tested pair from one release or the modpack", () => {
   const parsed = parseRelease(
     release([
       asset("ViaFabricPlus-5.1.4-SNAPSHOT.jar"),
@@ -30,18 +34,21 @@ test("Fabric downloads contain only the tested pair from one release", () => {
       asset("StackAnvil-26.3.mrpack"),
     ]),
   );
-  expect(setupDownloads(parsed, "fabric").map(({ asset }) => asset.name)).toEqual([
-    "ViaFabricPlus-5.1.4-SNAPSHOT.jar",
-    "viafabricplus-bedrock-1.0-StackAnvil.jar",
+  expect(fileNames(setupDownloads(parsed, "fabric"))).toEqual([
+    ["ViaFabricPlus-5.1.4-SNAPSHOT.jar", "viafabricplus-bedrock-1.0-StackAnvil.jar"],
+    ["StackAnvil-26.3.mrpack"],
   ]);
-  expect(setupDownloads(parsed, "proxy")[0]?.title).toBe("ViaProxy");
-  expect(setupDownloads(parsed, "modpack")[0]?.asset.name).toBe("StackAnvil-26.3.mrpack");
+  expect(fileNames(setupDownloads(parsed, "proxy"))).toEqual([["ViaProxy-3.4-StackAnvil.jar"]]);
   expect(parsed?.minecraft).toBe("26.3");
 });
 
-test("an incomplete or ambiguous Fabric pair falls back to the release assets", () => {
+test("an incomplete or ambiguous Fabric pair leaves only the modpack or the release assets", () => {
   const incomplete = parseRelease(release([asset("ViaFabricPlus-5.1.4.jar")]));
   expect(setupDownloads(incomplete, "fabric")).toEqual([]);
+  const packOnly = parseRelease(
+    release([asset("ViaFabricPlus-5.1.4.jar"), asset("StackAnvil-26.3.mrpack")]),
+  );
+  expect(fileNames(setupDownloads(packOnly, "fabric"))).toEqual([["StackAnvil-26.3.mrpack"]]);
   expect(releaseLink(incomplete)).toBe(`https://github.com/StackAnvil/patches/releases/tag/${tag}`);
   const ambiguous = parseRelease(
     release([
@@ -83,7 +90,7 @@ test("two modpacks or an invalid publish date leave the page without guessed det
     published_at: "not a date",
   });
   expect(parsed?.minecraft).toBeUndefined();
-  expect(setupDownloads(parsed, "modpack")).toEqual([]);
+  expect(setupDownloads(parsed, "fabric")).toEqual([]);
   expect(parsed?.publishedAt).toBe("");
   expect(parseRelease(release([]))?.publishedAt).toBe("2026-11-14T12:00:00Z");
 });

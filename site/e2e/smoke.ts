@@ -10,11 +10,11 @@ test("shared download links hydrate, select a setup, and survive browser history
   await page.goto("/releases/?setup=fabric");
   await expect(page.getByRole("radio", { name: /Fabric mods/u })).toBeChecked();
   await expect(
-    page.getByRole("heading", { name: "Two matching mods. One tested setup.", exact: true }),
+    page.getByRole("heading", { name: "Two matching mods, or one modpack.", exact: true }),
   ).toBeVisible();
-  await page.getByRole("radio", { name: /Client modpack/u }).check();
+  await page.getByRole("radio", { name: /ViaProxy/u }).check();
   await expect(
-    page.getByRole("heading", { name: "A Fabric client, ready to import.", exact: true }),
+    page.getByRole("heading", { name: "Your regular client. One proxy.", exact: true }),
   ).toBeVisible();
   await page.goBack();
   await expect(page.getByRole("radio", { name: /Fabric mods/u })).toBeChecked();
@@ -40,6 +40,21 @@ test("an unknown shared setup falls back to the Fabric mods", async ({ page }) =
   expect(errors).toEqual([]);
 });
 
+test("the Fabric setup offers both mods or the modpack, also from old modpack links", async ({
+  page,
+}) => {
+  await page.goto("/releases/?setup=modpack");
+  await expect(page.getByRole("radio", { name: /Fabric mods/u })).toBeChecked();
+  await expect(page).toHaveURL(/\?setup=fabric$/u);
+  const mods = page.getByRole("region", { name: "Download both mods", exact: true });
+  await expect(mods.getByRole("link")).toHaveText([/ViaFabricPlus-.+\.jar/u, /\.jar/u]);
+  const modpack = page.getByRole("region", { name: "Download the modpack", exact: true });
+  await expect(modpack.getByRole("link", { name: /^Download Client modpack/u })).toHaveAttribute(
+    "href",
+    /\.mrpack$/u,
+  );
+});
+
 test("static search opens the matching guide section without a server", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
@@ -62,11 +77,6 @@ test("theme preferences persist and missing pages remain useful", async ({ page 
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto("/");
   await expect(page.locator("html")).toHaveClass("dark");
-  await page.getByRole("radio", { name: /Client modpack/u }).check();
-  await expect(page.getByRole("link", { name: "Download Client modpack" })).toHaveAttribute(
-    "href",
-    /\.mrpack$/u,
-  );
   await page.getByRole("button", { name: "Toggle color theme", exact: true }).click();
   await expect(page.locator("html")).toHaveClass("light");
   await page.reload();

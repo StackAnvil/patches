@@ -137,7 +137,7 @@ function Home() {
         <div className="section-heading">
           <h2 id="first-join">Three steps to your first join</h2>
           <p>
-            Steps for {setupGuides[setup].name}. Switch the setup above to see the others.{" "}
+            Steps for {setupGuides[setup].name}. Switch the setup above to see the other one.{" "}
             <Link
               to="/$slug/"
               params={{ slug: "getting-started" }}

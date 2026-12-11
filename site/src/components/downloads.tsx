@@ -1,10 +1,11 @@
 import { Link } from "@tanstack/react-router";
-import { ArrowDownToLine, Cable, ExternalLink, Package, Puzzle } from "lucide-react";
+import { ArrowDownToLine, Cable, ExternalLink, Puzzle } from "lucide-react";
+import { Fragment } from "react";
 import { releaseLink, setupDownloads, type Release, type Setup } from "../lib/releases";
 import { formatSize, setupGuides, setupOrder } from "../lib/setups";
 import { ForgeScene } from "./forge-scene";
 
-const icons = { proxy: Cable, fabric: Puzzle, modpack: Package } as const;
+const icons = { proxy: Cable, fabric: Puzzle } as const;
 
 function SetupSwitch({
   setup,
@@ -21,7 +22,7 @@ function SetupSwitch({
     <fieldset
       className="setup-switch"
       disabled={disabled}
-      style={{ "--index": setupOrder.indexOf(setup) }}
+      style={{ "--index": setupOrder.indexOf(setup), "--count": setupOrder.length }}
     >
       <legend className="sr-only">Connection setup</legend>
       <span className="switch-thumb" aria-hidden="true" />
@@ -52,8 +53,8 @@ function SetupSwitch({
 }
 
 function DownloadFiles({ release, setup }: { release: Release | null; setup: Setup }) {
-  const downloads = setupDownloads(release, setup);
-  if (downloads.length === 0)
+  const options = setupDownloads(release, setup);
+  if (options.length === 0)
     return (
       <div className="download-fallback">
         <p>
@@ -68,25 +69,42 @@ function DownloadFiles({ release, setup }: { release: Release | null; setup: Set
       </div>
     );
   return (
-    <ul className="download-files">
-      {downloads.map(({ title, asset }) => (
-        <li key={asset.name}>
-          <a className="download-chip" href={asset.url}>
-            <span className="chip-icon">
-              <ArrowDownToLine size={20} aria-hidden="true" />
-            </span>
-            <span className="chip-text">
-              <strong>
-                <span className="sr-only">Download </span>
-                {title}
-              </strong>
-              <span className="mono">{asset.name}</span>
-            </span>
-            <span className="chip-size">{formatSize(asset.size)}</span>
-          </a>
-        </li>
+    <div className="download-options">
+      {options.map(({ label, hint, files }, index) => (
+        <Fragment key={label}>
+          {index > 0 && (
+            <p className="download-or">
+              <span>or</span>
+            </p>
+          )}
+          <section aria-label={label}>
+            <p className="download-label">
+              <strong>{label}</strong>
+              <span>{hint}</span>
+            </p>
+            <ul className="download-files">
+              {files.map(({ title, asset }) => (
+                <li key={asset.name}>
+                  <a className="download-chip" href={asset.url}>
+                    <span className="chip-icon">
+                      <ArrowDownToLine size={20} aria-hidden="true" />
+                    </span>
+                    <span className="chip-text">
+                      <strong>
+                        <span className="sr-only">Download </span>
+                        {title}
+                      </strong>
+                      <span className="mono">{asset.name}</span>
+                    </span>
+                    <span className="chip-size">{formatSize(asset.size)}</span>
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </section>
+        </Fragment>
       ))}
-    </ul>
+    </div>
   );
 }
 
@@ -138,13 +156,13 @@ export function SetupStage({
         <div className="stage-copy" key={setup}>
           <h3>{guide.title}</h3>
           <p>{guide.description}</p>
-          {release?.minecraft && setup !== "proxy" && (
+          {release?.minecraft && setup === "fabric" && (
             <p className="compatibility-line">
               For Minecraft Java Edition <strong>{release.minecraft}</strong>. The release notes
               list the required Fabric Loader.
             </p>
           )}
-          {setup !== "proxy" && (
+          {setup === "fabric" && (
             <p className="compatibility-line">
               The download is large because the Bedrock add-on carries Bedrock&apos;s own sounds,
               music, textures, and interface.

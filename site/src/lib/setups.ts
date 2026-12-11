@@ -31,36 +31,21 @@ export const setupGuides: Record<Setup, SetupGuide> = {
   fabric: {
     id: "fabric",
     name: "Fabric mods",
-    short: "ViaFabricPlus + add-on",
-    client: "Fabric client with the add-on",
-    title: "Two matching mods. One tested setup.",
+    short: "Two mods or a modpack",
+    client: "Your Fabric client",
+    title: "Two matching mods, or one modpack.",
     description:
-      "Use ViaFabricPlus and the Bedrock add-on from the same StackAnvil release. The add-on includes the patched ViaBedrock and CubeConverter libraries.",
+      "Put ViaFabricPlus and the Bedrock add-on from the same StackAnvil release in your Fabric client. Or import the client modpack, which has both mods and sets up Minecraft and Fabric Loader for you.",
     guideHash: "use-viafabricplus-and-the-bedrock-add-on",
     steps: (minecraft) => [
-      `Install Fabric Loader for Minecraft${minecraft ? ` ${minecraft}` : " Java Edition"}.`,
-      "Put both JARs in the mods folder. Keep only one ViaFabricPlus JAR there.",
-      "In Multiplayer, add the Bedrock server and set its ViaFabricPlus version to Bedrock.",
-    ],
-  },
-  modpack: {
-    id: "modpack",
-    name: "Client modpack",
-    short: "Prepared Fabric client",
-    client: "Modpack instance",
-    title: "A Fabric client, ready to import.",
-    description:
-      "The client modpack includes the tested ViaFabricPlus and Bedrock add-on JARs. It also selects Minecraft and Fabric Loader for you.",
-    guideHash: "import-the-client-modpack",
-    steps: () => [
-      "Import the .mrpack into Modrinth App, Prism Launcher, or ATLauncher.",
-      "Launch the new instance and sign in with your Java Edition account.",
+      `Install Fabric Loader for Minecraft${minecraft ? ` ${minecraft}` : " Java Edition"} and put both JARs in its mods folder. Or import the modpack into your launcher.`,
+      "Launch the game and sign in with your Java Edition account.",
       "In Multiplayer, add the Bedrock server and set its ViaFabricPlus version to Bedrock.",
     ],
   },
 };
 
-export const setupOrder = ["fabric", "modpack", "proxy"] as const satisfies readonly Setup[];
+export const setupOrder = ["fabric", "proxy"] as const satisfies readonly Setup[];
 
 /** The setup most players should start with. */
 export const defaultSetup: Setup = "fabric";

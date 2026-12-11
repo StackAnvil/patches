@@ -14,11 +14,14 @@ const page = requireDocument("releases");
 export const Route = createFileRoute("/releases")({
   // TanStack merges the validated result over the raw query, so an unknown
   // setup must be overwritten. Omitting it would keep `?setup=bogus`.
+  // The Fabric setup offers the modpack, so older `?setup=modpack` links open it.
   validateSearch: (search: Record<string, unknown>): { setup?: Setup | undefined } => ({
     setup:
-      search["setup"] === "proxy" || search["setup"] === "fabric" || search["setup"] === "modpack"
-        ? search["setup"]
-        : undefined,
+      search["setup"] === "proxy"
+        ? "proxy"
+        : search["setup"] === "fabric" || search["setup"] === "modpack"
+          ? "fabric"
+          : undefined,
   }),
   loader: async () => {
     await (await import("../lib/collections")).preloadDocument(page.slug);
