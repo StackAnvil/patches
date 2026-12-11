@@ -38,6 +38,17 @@ final class ScenePlayback {
         started = now;
     }
 
+    /**
+     * The scene clock starts when the recording client answered the resource pack stack. Packets after the stack wait
+     * for that answer, so starting at the stack itself would replay the recording client's own pack loading time
+     * before every later packet.
+     */
+    static long origin(List<PacketJournal.Entry> entries, PacketJournal.Entry stack) {
+        for (var entry : entries)
+            if (!entry.clientbound() && entry.id() == 8 && entry.nanos() >= stack.nanos()) return entry.nanos();
+        return stack.nanos();
+    }
+
     /** The caller has already consumed the SubChunkRequest packet ID. */
     void request(ByteBuf input) {
         ByteBuf body = input.duplicate();

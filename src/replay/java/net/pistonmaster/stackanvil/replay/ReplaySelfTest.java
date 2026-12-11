@@ -121,6 +121,13 @@ public final class ReplaySelfTest {
         require(!playback.advance(129, emitted::add) && emitted.size() == 3);
         require(playback.advance(130, emitted::add) && emitted.size() == 4);
         for (int i = 0; i < scene.size(); i++) require(Arrays.equals(scene.get(i).payload(), emitted.get(i)));
+
+        // The clock starts at the recording client's answer to the stack, not at the stack.
+        PacketJournal.Entry stack = new PacketJournal.Entry(true, 4, new byte[]{7});
+        List<PacketJournal.Entry> recorded = List.of(new PacketJournal.Entry(false, 2, new byte[]{8, 3}), stack,
+                new PacketJournal.Entry(false, packReady, new byte[]{8, 4}), new PacketJournal.Entry(true, packReady + 20, new byte[]{11, 0}));
+        require(ScenePlayback.origin(recorded, stack) == packReady);
+        require(ScenePlayback.origin(List.of(stack, recorded.get(3)), stack) == 4);
     }
 
     private static void requestPacing() {
