@@ -23,6 +23,7 @@ import { root } from "./model.ts";
 import { command, execFileAsync as execute } from "./process.ts";
 import { errorCode, parseJson, stringProperty, decodeJson, optionalEnv } from "./guards.ts";
 import { print, printError } from "./output.ts";
+import { backupReaCheckpoints, restoreReaCheckpoint, type CheckpointBackup } from "./rea-backup.ts";
 
 const reader = join(root, "native", "rea-controls", "pe.py");
 /** Each checkout keeps its own selection, so agents in other worktrees cannot switch it. */
@@ -841,6 +842,32 @@ export function checkpointDirectory(home = reaHome()): string {
   return join(home, "ghidra-checkpoints");
 }
 
+function checkpointBackupDirectory(home: string): string {
+  return join(home, "checkpoint-backups");
+}
+
+/**
+ * Back up the checkpoints before REA uses them. A version that is already backed up is verified at
+ * most once a day. A damaged checkpoint stops the command, so REA does not build on it.
+ */
+async function guardCheckpoints(home: string, force = false): Promise<CheckpointBackup[]> {
+  const results = await backupReaCheckpoints({
+    checkpoints: checkpointDirectory(home),
+    backups: checkpointBackupDirectory(home),
+    force,
+  });
+  const damaged = results.find((result) => result.status === "damaged");
+  if (damaged)
+    throw new Error(
+      `REA checkpoint ${damaged.checkpoint} does not match its current.json. ${
+        damaged.backup
+          ? `Stop every REA process, then run bun run rea restore to restore ${damaged.backup}.`
+          : "No backup of it exists."
+      }`,
+    );
+  return results;
+}
+
 /**
  * REA places the Ghidra project in the temporary directory. Ghidra rejects paths with dot-prefixed
  * elements such as ~/.cache, and REA then falls back to /tmp, which is often a size-limited RAM
@@ -903,6 +930,7 @@ export const decompileReaWhole = Effect.fn("decompileReaWhole")(function* (optio
       };
   }
   yield* checkGhidraInstall();
+  yield* Effect.tryPromise({ try: () => guardCheckpoints(home), catch: error });
   const analysis = yield* Effect.tryPromise({
     try: async (signal) => {
       await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -1220,6 +1248,7 @@ export const applyReaNames = Effect.fn("applyReaNames")(function* (options: {
         `applied-names-${target.artifact.sha256.toLowerCase()}.json`,
       );
       const checkpoint = await checkpointEnvironment(home);
+      await guardCheckpoints(home);
       const applied = await readAppliedNames(record);
       const named = (await readReaNotes(options.notes)).filter(
         (note): note is ReaNote & { name: string } =>
@@ -1259,6 +1288,8 @@ export const applyReaNames = Effect.fn("applyReaNames")(function* (options: {
         await writeAppliedNames(record, applied);
         report.push({ va: note.va, name: note.name, evidence: id });
       }
+      // REA saved a new checkpoint for the names, so back it up now.
+      if (report.length > 0) await guardCheckpoints(home);
       return { applied: report, unchanged: named.length - pending.length };
     },
     catch: error,
@@ -1370,6 +1401,8 @@ const help = `REA-backed binary research in StackAnvil.
   bun run rea note --va HEX [--name NAME] [--summary TEXT] [--evidence ID] [--source PATH]
   bun run rea decompile --va HEX [--fresh]
   bun run rea names [--va HEX]
+  bun run rea backup
+  bun run rea restore [--backup NAME]
   bun run rea migrate [--checkout PATH]
   bun run rea inspect
   bun run rea function --va HEX
@@ -1391,7 +1424,10 @@ searches notes, cited findings and stored pseudocode. note records a finding for
 version in rea-notes.json; analyze and decompile list the notes for addresses their pseudocode cites.
 decompile analyzes the whole executable and keeps a REA Ghidra checkpoint in the shared home.
 The first decompile of a game build imports the complete image and runs for hours; later calls
-restore the checkpoint. names applies note names to that checkpoint. migrate copies an older checkout's .stackanvil/rea store into the shared
+restore the checkpoint. names applies note names to that checkpoint. decompile and names back up
+each new checkpoint version to checkpoint-backups/ in the shared home and verify it once a day;
+backup verifies and backs up now. restore replaces the checkpoint of the selected target with its
+newest backup, or the named one, and keeps the replaced directory. Stop every REA process first. migrate copies an older checkout's .stackanvil/rea store into the shared
 home and selects the shared artifact; it does not delete the old store.
 Addresses are linked hexadecimal VAs. A manual --end makes no function-boundary claim.
 Analysis runs REA with Ghidra. Set GHIDRA_INSTALL_DIR for an existing Ghidra install.
@@ -1434,6 +1470,7 @@ export async function reaMain(args: string[]): Promise<void> {
       summary: { type: "string" },
       evidence: { type: "string" },
       source: { type: "string" },
+      backup: { type: "string" },
     },
   });
   if (positionals.length > 0)
@@ -1533,6 +1570,24 @@ export async function reaMain(args: string[]): Promise<void> {
     print(
       JSON.stringify(
         await runLabCommand(applyReaNames({ target: values.target, only: values.va })),
+        null,
+        2,
+      ),
+    );
+  } else if (action === "backup") {
+    const results = await guardCheckpoints(reaHome(), true);
+    print(JSON.stringify(results, null, 2));
+  } else if (action === "restore") {
+    const home = reaHome();
+    const target = await targetFrom(values.target);
+    print(
+      JSON.stringify(
+        await restoreReaCheckpoint({
+          checkpoints: checkpointDirectory(home),
+          backups: checkpointBackupDirectory(home),
+          targetSha256: target.artifact.sha256,
+          backup: values.backup,
+        }),
         null,
         2,
       ),

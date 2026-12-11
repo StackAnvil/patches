@@ -197,6 +197,21 @@ Later `decompile` runs then show those names at call sites. Pass `--va VA` to ap
 The command records the names it applied and sends only new or changed names.
 Earlier stored runs keep the old names. Pass `--fresh` to `decompile` to see the new ones.
 
+#### Back up the checkpoint
+
+A whole-program checkpoint takes many hours to build, so the tooling keeps copies of it.
+Before `decompile` and `names` use a checkpoint, they back up every new checkpoint version to `checkpoint-backups/<key>/` in the shared home.
+Each backup is a full copy of the `.gzf` with its `current.json` and the record of applied names.
+The tooling keeps the newest 7 versions.
+Once a day, it also makes sure that the live `.gzf` still has the SHA-256 in `current.json`.
+If the file is different, the command stops before REA uses the checkpoint.
+
+Run `bun run rea backup` to verify and back up all checkpoints immediately.
+To restore a damaged checkpoint, stop every REA process, then run `bun run rea restore`.
+The command restores the newest backup for the selected target. Pass `--backup NAME` to restore an older one.
+It moves the damaged directory to `<key>.replaced-<time>` and does not delete it.
+The backups are on the same disk as the checkpoint, so they do not protect against a disk failure.
+
 ### Hook the Windows client with Frida
 
 Frida can read arguments and return values in the running Wine client without breakpoints.
