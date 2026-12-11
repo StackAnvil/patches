@@ -14,7 +14,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Effect, Schema } from "effect";
@@ -32,8 +32,16 @@ const controlsPython = join(
   controlsRoot,
   process.platform === "win32" ? "Scripts/python.exe" : "bin/python",
 );
-const reaVersion = "6.7.0";
+const reaVersion = "7.0.0";
 const shaPattern = /^[a-f0-9]{64}$/iu;
+const notesPath = join(root, "rea-notes.json");
+/** Sources whose prose records earlier native findings by address. */
+const mentionRoots = [join(root, "docs"), join(root, "patches")];
+const jsonEvidence = ["--format", "json", "--no-retain"];
+/** REA 7 summarizes large results unless asked for the complete Evidence. */
+const completeEvidence = [...jsonEvidence, "--detail", "complete"];
+/** A cold whole-program import of a game executable runs for hours. */
+const checkpointStartupTimeoutMs = String(24 * 60 * 60 * 1000);
 
 /**
  * Artifacts and analyses live outside every checkout, so worktrees share one verified copy of each
@@ -106,12 +114,30 @@ type Slice = typeof SliceSchema.Type;
 const isReaEvidence = Schema.is(
   Schema.Struct({
     evidence_id: Schema.String,
-    subject: Schema.Struct({ digest: Schema.Struct({ sha256: Schema.String }) }),
+    subject: Schema.Struct({ identity: Schema.Struct({ sha256: Schema.String }) }),
     analysis_profile: Schema.Struct({ digest: Schema.String }),
     operation: Schema.Literal("analyze_function"),
     predicate_type: Schema.Literal("rea.analysis"),
     normalized_result: Schema.Struct({
       procedure: Schema.Struct({ address: Schema.String }),
+    }),
+  }),
+);
+
+const isWholeEvidence = Schema.is(
+  Schema.Struct({
+    evidence_id: Schema.String,
+    subject: Schema.Struct({ identity: Schema.Struct({ sha256: Schema.String }) }),
+    analysis_profile: Schema.Struct({ digest: Schema.String }),
+    operation: Schema.Literal("analyze_function"),
+    predicate_type: Schema.Literal("rea.analysis"),
+    normalized_result: Schema.Struct({
+      procedure: Schema.Struct({
+        address: Schema.String,
+        body: Schema.Struct({
+          ranges: Schema.Array(Schema.Struct({ start: Schema.String, end: Schema.String })),
+        }),
+      }),
     }),
   }),
 );
@@ -468,14 +494,66 @@ export const setupReaControls = Effect.fn("setupReaControls")(function* () {
 export function validateReaEvidence(value: unknown, slice: Slice): { id: string; profile: string } {
   if (
     !isReaEvidence(value) ||
-    value.subject.digest.sha256 !== slice.derivedSha256 ||
+    value.subject.identity.sha256 !== slice.derivedSha256 ||
     value.normalized_result.procedure.address !== slice.procedureAddress
   )
     throw new Error("REA Evidence does not bind to the extracted bytes");
   return { id: value.evidence_id, profile: value.analysis_profile.digest };
 }
 
-async function invokeRea(args: string[], run: string, signal: AbortSignal): Promise<unknown> {
+function va(address: string): bigint {
+  return BigInt(address.startsWith("0x") ? address : `0x${address}`);
+}
+
+function hex(value: bigint): string {
+  return `0x${value.toString(16)}`;
+}
+
+/**
+ * Whole-program Evidence must describe the pinned executable and a function body that contains the
+ * requested address. Ghidra resolves an interior address to the containing function's entry.
+ */
+export function validateWholeEvidence(
+  value: unknown,
+  sha256: string,
+  address: string,
+): {
+  id: string;
+  profile: string;
+  procedureAddress: string;
+  endExclusive: string;
+  ranges: { start: string; endExclusive: string }[];
+} {
+  if (!isWholeEvidence(value) || value.subject.identity.sha256 !== sha256.toLowerCase())
+    throw new Error("REA Evidence does not describe the selected artifact");
+  const { procedure } = value.normalized_result;
+  const requested = va(address);
+  const entry = va(procedure.address);
+  // Ghidra body ranges are inclusive.
+  const ranges = procedure.body.ranges.map((range) => [va(range.start), va(range.end)] as const);
+  if (!ranges.some(([start, end]) => start <= requested && requested <= end))
+    throw new Error(`REA returned ${procedure.address}, whose body does not contain ${address}`);
+  // MSVC places cold chunks far from the entry. The stored span covers only the entry's own range,
+  // so reuse never claims an unrelated function that sits between chunks.
+  const [, entryEnd] = ranges.find(([start, end]) => start <= entry && entry <= end) ?? [
+    entry,
+    entry,
+  ];
+  return {
+    id: value.evidence_id,
+    profile: value.analysis_profile.digest,
+    procedureAddress: hex(entry),
+    endExclusive: hex(entryEnd + 1n),
+    ranges: ranges.map(([start, end]) => ({ start: hex(start), endExclusive: hex(end + 1n) })),
+  };
+}
+
+async function invokeRea(
+  args: string[],
+  run: string,
+  signal: AbortSignal,
+  extraEnvironment: NodeJS.ProcessEnv = {},
+): Promise<unknown> {
   const cli = process.env["REA_CLI"];
   const path = process.env["PATH"];
   const executable = Bun.which(cli ?? "bunx", path === undefined ? {} : { PATH: path });
@@ -485,7 +563,7 @@ async function invokeRea(args: string[], run: string, signal: AbortSignal): Prom
   try {
     result = await execute(executable, [...(cli ? [] : [`rea-agents@${reaVersion}`]), ...args], {
       cwd: root,
-      env: environment(),
+      env: { ...environment(), ...extraEnvironment },
       signal,
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
@@ -511,6 +589,7 @@ async function invokeRea(args: string[], run: string, signal: AbortSignal): Prom
 }
 
 const manualScope = "Caller-supplied raw range";
+const wholeScope = "Whole-program Ghidra checkpoint";
 
 /** Save the pseudocode beside the result so readers need not dig through the Evidence JSON. */
 async function writePseudocode(
@@ -555,6 +634,8 @@ export interface StoredReaAnalysis {
   endExclusive: string;
   /** A caller-supplied range rather than an exception-table function span. */
   manualRange: boolean;
+  /** Decompiled inside the whole-program checkpoint rather than from an extracted slice. */
+  wholeProgram: boolean;
   modified: number;
 }
 
@@ -582,6 +663,7 @@ export async function storedReaAnalyses(directory: string): Promise<StoredReaAna
       procedureAddress: value.slice.procedureAddress,
       endExclusive: value.slice.endExclusive,
       manualRange: value.slice.scope.startsWith(manualScope),
+      wholeProgram: value.slice.scope === wholeScope,
       modified: (await stat(result)).mtimeMs,
     });
   }
@@ -593,8 +675,10 @@ export function analysesCovering(
   runs: readonly StoredReaAnalysis[],
   address: string,
 ): StoredReaAnalysis[] {
-  const va = BigInt(address.startsWith("0x") ? address : `0x${address}`);
-  return runs.filter((run) => BigInt(run.procedureAddress) <= va && va < BigInt(run.endExclusive));
+  const requested = va(address);
+  return runs.filter(
+    (run) => va(run.procedureAddress) <= requested && requested < va(run.endExclusive),
+  );
 }
 
 /** Older runs kept the pseudocode only inside evidence.json. */
@@ -624,6 +708,7 @@ export async function describeReaAnalysis(run: StoredReaAnalysis) {
     procedureAddress: run.procedureAddress,
     endExclusive: run.endExclusive,
     manualRange: run.manualRange,
+    wholeProgram: run.wholeProgram,
     result: join(run.directory, "result.json"),
     evidence: join(run.directory, "evidence.json"),
     pseudocode: await storedPseudocode(run),
@@ -648,19 +733,19 @@ export const analyzeReaFunction = Effect.fn("analyzeReaFunction")(function* (opt
     // The artifact is checksum-pinned, so an earlier run over the same span analyzed the same bytes.
     const earlier = yield* Effect.tryPromise({
       try: async () => {
-        const covering = analysesCovering(await storedReaAnalyses(directory), options.address);
-        const va = BigInt(
-          options.address.startsWith("0x") ? options.address : `0x${options.address}`,
-        );
+        const covering = analysesCovering(
+          await storedReaAnalyses(directory),
+          options.address,
+        ).filter((run) => !run.wholeProgram);
+        const { end } = options;
         const match =
-          options.end === undefined
+          end === undefined
             ? covering.find((run) => !run.manualRange)
             : covering.find(
                 (run) =>
                   run.manualRange &&
-                  BigInt(run.procedureAddress) === va &&
-                  BigInt(run.endExclusive) ===
-                    BigInt(options.end?.startsWith("0x") ? options.end : `0x${options.end}`),
+                  va(run.procedureAddress) === va(options.address) &&
+                  va(run.endExclusive) === va(end),
               );
         return match ? describeReaAnalysis(match) : undefined;
       },
@@ -672,6 +757,7 @@ export const analyzeReaFunction = Effect.fn("analyzeReaFunction")(function* (opt
         result: earlier.result,
         pseudocode: earlier.pseudocode,
         reused: true,
+        names: yield* knownNamesIn(earlier.pseudocode, target.artifact.version),
       };
   }
   const run = join(directory, randomUUID());
@@ -712,16 +798,10 @@ export const analyzeReaFunction = Effect.fn("analyzeReaFunction")(function* (opt
     slice.procedureAddress,
     "--provider",
     "ghidra",
-    "--format",
-    "json",
+    ...completeEvidence,
   ];
-  const ghidra = yield* optionalEnv("GHIDRA_INSTALL_DIR");
-  if (ghidra)
-    yield* Effect.tryPromise({
-      try: () => independentPath(ghidra),
-      catch: error,
-    });
-  return yield* Effect.tryPromise({
+  yield* checkGhidraInstall();
+  const analysis = yield* Effect.tryPromise({
     try: async (signal) => {
       const evidence = await invokeRea(reaArgs, run, signal);
       let identity: { id: string; profile: string };
@@ -742,6 +822,444 @@ export const analyzeReaFunction = Effect.fn("analyzeReaFunction")(function* (opt
         pseudocode,
       });
       return { directory: run, result: join(run, "result.json"), pseudocode, reused: false };
+    },
+    catch: error,
+  });
+  return {
+    ...analysis,
+    names: yield* knownNamesIn(analysis.pseudocode, target.artifact.version),
+  };
+});
+
+const checkGhidraInstall = Effect.fn("checkGhidraInstall")(function* () {
+  const ghidra = yield* optionalEnv("GHIDRA_INSTALL_DIR");
+  if (ghidra) yield* Effect.tryPromise({ try: () => independentPath(ghidra), catch: error });
+});
+
+/** One private directory holds every artifact's checkpoint; REA keys each by target and profile. */
+export function checkpointDirectory(home = reaHome()): string {
+  return join(home, "ghidra-checkpoints");
+}
+
+/**
+ * REA places the Ghidra project in the temporary directory. Ghidra rejects paths with dot-prefixed
+ * elements such as ~/.cache, and REA then falls back to /tmp, which is often a size-limited RAM
+ * disk. A whole game import needs gigabytes, so keep it in a private disk-backed directory.
+ */
+function checkpointTemporaryDirectory(): string {
+  return process.platform === "linux"
+    ? `/var/tmp/stackanvil-rea-${process.getuid?.() ?? "user"}`
+    : tmpdir();
+}
+
+async function checkpointEnvironment(home: string): Promise<NodeJS.ProcessEnv> {
+  const directory = checkpointDirectory(home);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await independentPath(directory);
+  const temporary = process.env["STACKANVIL_REA_TMPDIR"] ?? checkpointTemporaryDirectory();
+  await mkdir(temporary, { recursive: true, mode: 0o700 });
+  await chmod(temporary, 0o700);
+  return {
+    TMPDIR: temporary,
+    REA_GHIDRA_CHECKPOINT_DIR: directory,
+    REA_GHIDRA_STARTUP_TIMEOUT_MS:
+      process.env["REA_GHIDRA_STARTUP_TIMEOUT_MS"] ?? checkpointStartupTimeoutMs,
+  };
+}
+
+/**
+ * Decompile one function inside the whole executable. The first call imports and auto-analyzes the
+ * complete image and saves a REA Ghidra checkpoint, which takes hours for a game build. Later calls
+ * restore that checkpoint, so callees, cross references and analyst names have whole-program context.
+ */
+export const decompileReaWhole = Effect.fn("decompileReaWhole")(function* (options: {
+  address: string;
+  target?: string | undefined;
+  /** The REA home that holds analyses and the checkpoint. */
+  home?: string;
+  fresh?: boolean;
+}) {
+  const target = yield* Effect.tryPromise({ try: () => targetFrom(options.target), catch: error });
+  const home = resolve(options.home ?? reaHome());
+  independentName(home);
+  const directory = join(home, "analyses", target.artifact.sha256.toLowerCase());
+  if (!options.fresh) {
+    const earlier = yield* Effect.tryPromise({
+      try: async () => {
+        const match = analysesCovering(await storedReaAnalyses(directory), options.address).find(
+          (run) => run.wholeProgram,
+        );
+        return match ? describeReaAnalysis(match) : undefined;
+      },
+      catch: error,
+    });
+    if (earlier)
+      return {
+        directory: earlier.directory,
+        result: earlier.result,
+        pseudocode: earlier.pseudocode,
+        reused: true,
+        names: yield* knownNamesIn(earlier.pseudocode, target.artifact.version),
+      };
+  }
+  yield* checkGhidraInstall();
+  const analysis = yield* Effect.tryPromise({
+    try: async (signal) => {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      await independentPath(directory);
+      const run = join(directory, randomUUID());
+      await mkdir(run, { mode: 0o700 });
+      await privateJson(join(run, "source.json"), { target, scope: wholeScope });
+      const evidence = await invokeRea(
+        [
+          "function",
+          target.artifact.path,
+          hex(va(options.address)),
+          "--provider",
+          "ghidra",
+          ...completeEvidence,
+        ],
+        run,
+        signal,
+        await checkpointEnvironment(home),
+      );
+      let identity: ReturnType<typeof validateWholeEvidence>;
+      try {
+        identity = validateWholeEvidence(evidence, target.artifact.sha256, options.address);
+      } catch (evidenceError) {
+        throw new Error(`Invalid REA Evidence. Preserved its output in ${run}`, {
+          cause: evidenceError,
+        });
+      }
+      const slice = {
+        sourceSha256: target.artifact.sha256.toLowerCase(),
+        procedureAddress: identity.procedureAddress,
+        endExclusive: identity.endExclusive,
+        scope: wholeScope,
+      };
+      const pseudocode = hasPseudocode(evidence)
+        ? await writePseudocode(run, identity.id, slice, evidence.normalized_result.pseudocode)
+        : null;
+      await privateJson(join(run, "result.json"), {
+        id: identity.id,
+        profile: identity.profile,
+        slice,
+        ranges: identity.ranges,
+        evidence: join(run, "evidence.json"),
+        pseudocode,
+      });
+      return { directory: run, result: join(run, "result.json"), pseudocode, reused: false };
+    },
+    catch: error,
+  });
+  return {
+    ...analysis,
+    names: yield* knownNamesIn(analysis.pseudocode, target.artifact.version),
+  };
+});
+
+const NoteSchema = Schema.Struct({
+  version: Schema.String,
+  va: Schema.String,
+  name: Schema.optionalKey(Schema.String),
+  summary: Schema.String,
+  evidence: Schema.optionalKey(Schema.String),
+  sources: Schema.String.pipe(Schema.Array, Schema.optionalKey),
+});
+export type ReaNote = typeof NoteSchema.Type;
+const NotesSchema = Schema.Struct({ notes: Schema.Array(NoteSchema) });
+
+export async function readReaNotes(path = notesPath): Promise<ReaNote[]> {
+  const text = await readFile(path, "utf8").catch((readError: unknown) => {
+    if (errorCode(readError) === "ENOENT") return undefined;
+    throw readError;
+  });
+  return text === undefined ? [] : [...parseJson(NotesSchema, text).notes];
+}
+
+/**
+ * Record or update the finding for one address of one game version. Names must suit Ghidra symbols,
+ * so the same name can label the function in the whole-program checkpoint.
+ */
+export async function writeReaNote(
+  note: {
+    version: string;
+    va: string;
+    summary?: string | undefined;
+    name?: string | undefined;
+    evidence?: string | undefined;
+    source?: string | undefined;
+  },
+  path = notesPath,
+): Promise<ReaNote> {
+  if (!/^(0x)?[a-f0-9]+$/iu.test(note.va)) throw new Error("Supply a hexadecimal VA");
+  if (note.name !== undefined && !/^[A-Za-z_][\w:]*$/u.test(note.name))
+    throw new Error("Names may use letters, digits, underscores and :: only");
+  const address = hex(va(note.va));
+  const notes = await readReaNotes(path);
+  const index = notes.findIndex(
+    (existing) => existing.version === note.version && existing.va === address,
+  );
+  const previous = index === -1 ? undefined : notes[index];
+  const summary = note.summary ?? previous?.summary;
+  if (!summary?.trim()) throw new Error("Supply --summary for a new note");
+  const name = note.name ?? previous?.name;
+  const evidence = note.evidence ?? previous?.evidence;
+  const sources = [
+    ...new Set([...(previous?.sources ?? []), ...(note.source ? [note.source] : [])]),
+  ];
+  const updated: ReaNote = {
+    version: note.version,
+    va: address,
+    ...(name === undefined ? {} : { name }),
+    summary: summary.trim(),
+    ...(evidence === undefined ? {} : { evidence }),
+    ...(sources.length === 0 ? {} : { sources }),
+  };
+  if (index === -1) notes.push(updated);
+  else notes[index] = updated;
+  notes.sort((a, b) =>
+    a.version === b.version ? (va(a.va) < va(b.va) ? -1 : 1) : a.version.localeCompare(b.version),
+  );
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  await writeFile(temporary, `${JSON.stringify({ notes }, null, 2)}\n`);
+  await rename(temporary, path);
+  return updated;
+}
+
+const addressPattern = /(?:FUN_|LAB_|DAT_|func_0x|0x)([0-9a-f]{6,16})\b/giu;
+
+function addressesIn(text: string): bigint[] {
+  return [...text.matchAll(addressPattern)].map((match) => BigInt(`0x${match[1] ?? "0"}`));
+}
+
+/** Notes whose addresses the pseudocode mentions, such as named callees. */
+export function knownNames(pseudocode: string, notes: readonly ReaNote[], version: string) {
+  const mentioned = new Set(addressesIn(pseudocode).map((address) => hex(address)));
+  const found: { va: string; name?: string; summary: string }[] = [];
+  for (const note of notes) {
+    if (note.version !== version || !mentioned.has(note.va)) continue;
+    const entry: { va: string; name?: string; summary: string } = {
+      va: note.va,
+      summary: note.summary,
+    };
+    if (note.name !== undefined) entry.name = note.name;
+    found.push(entry);
+  }
+  return found;
+}
+
+const knownNamesIn = Effect.fn("knownNamesIn")(function* (path: string | null, version: string) {
+  if (path === null) return [];
+  return yield* Effect.tryPromise({
+    try: async () => knownNames(await readFile(path, "utf8"), await readReaNotes(), version),
+    catch: error,
+  });
+});
+
+export interface ReaMention {
+  path: string;
+  line: number;
+  text: string;
+}
+
+async function filesUnder(directory: string): Promise<string[]> {
+  const entries = await readdir(directory, { recursive: true, withFileTypes: true }).catch(
+    (readError: unknown) => {
+      if (errorCode(readError) === "ENOENT") return [];
+      throw readError;
+    },
+  );
+  return entries
+    .filter((entry) => entry.isFile() && /\.(?:md|patch)$/u.test(entry.name))
+    .map((entry) => join(entry.parentPath, entry.name))
+    .toSorted();
+}
+
+/** A window around the first match, because audit tables keep whole paragraphs on one line. */
+function excerpt(line: string, at: number): string {
+  const start = Math.max(0, at - 160);
+  const end = Math.min(line.length, at + 240);
+  return `${start > 0 ? "…" : ""}${line.slice(start, end).trim()}${end < line.length ? "…" : ""}`;
+}
+
+/**
+ * Lines in docs and patches that cite a native address and satisfy the predicate. Mentions carry no
+ * game version, so confirm each against Evidence for the selected build.
+ */
+export async function referenceMentions(
+  matches: (line: string) => number | undefined,
+  roots: readonly string[] = mentionRoots,
+): Promise<ReaMention[]> {
+  const found: ReaMention[] = [];
+  for (const directory of roots)
+    for (const file of await filesUnder(directory)) {
+      const lines = (await readFile(file, "utf8")).split("\n");
+      for (const [index, text] of lines.entries()) {
+        if (!/0x[0-9a-f]{6,}/iu.test(text)) continue;
+        const at = matches(text);
+        if (at !== undefined)
+          found.push({ path: relative(root, file), line: index + 1, text: excerpt(text, at) });
+      }
+    }
+  return found;
+}
+
+function inSpans(spans: readonly (readonly [bigint, bigint])[]) {
+  return (line: string): number | undefined => {
+    for (const match of line.matchAll(addressPattern)) {
+      const address = BigInt(`0x${match[1] ?? "0"}`);
+      if (spans.some(([start, end]) => start <= address && address < end)) return match.index;
+    }
+    return undefined;
+  };
+}
+
+function containsText(term: string) {
+  const lower = term.toLowerCase();
+  return (line: string): number | undefined => {
+    const at = line.toLowerCase().indexOf(lower);
+    return at === -1 ? undefined : at;
+  };
+}
+
+/** Everything already known about an address: stored runs, notes and cited findings. */
+export async function findReaAddress(options: {
+  address: string;
+  version: string;
+  analyses: string;
+  notes?: string;
+  roots?: readonly string[];
+}) {
+  const runs = analysesCovering(await storedReaAnalyses(options.analyses), options.address);
+  const requested = va(options.address);
+  const spans: (readonly [bigint, bigint])[] =
+    runs.length === 0
+      ? [[requested, requested + 1n]]
+      : runs.map((run) => [va(run.procedureAddress), va(run.endExclusive)] as const);
+  const notes = (await readReaNotes(options.notes)).filter(
+    (note) =>
+      note.version === options.version &&
+      spans.some(([start, end]) => start <= va(note.va) && va(note.va) < end),
+  );
+  return {
+    analyses: await Promise.all(runs.map((run) => describeReaAnalysis(run))),
+    notes,
+    mentions: await referenceMentions(inSpans(spans), options.roots),
+  };
+}
+
+/** Notes, cited findings and stored pseudocode that contain the text, for any address. */
+export async function findReaText(options: {
+  text: string;
+  version: string;
+  analyses: string;
+  notes?: string;
+  roots?: readonly string[];
+  limit?: number;
+}) {
+  const term = options.text.toLowerCase();
+  const limit = options.limit ?? 25;
+  const notes = (await readReaNotes(options.notes)).filter(
+    (note) =>
+      note.version === options.version &&
+      `${note.name ?? ""}\n${note.summary}`.toLowerCase().includes(term),
+  );
+  const pseudocode: { procedureAddress: string; pseudocode: string; text: string }[] = [];
+  for (const run of await storedReaAnalyses(options.analyses)) {
+    if (pseudocode.length >= limit) break;
+    const path = join(run.directory, "pseudocode.c");
+    const lines = (await readFile(path, "utf8").catch(() => "")).split("\n");
+    const line = lines.find((candidate) => candidate.toLowerCase().includes(term));
+    if (line !== undefined)
+      pseudocode.push({
+        procedureAddress: run.procedureAddress,
+        pseudocode: path,
+        text: line.trim(),
+      });
+  }
+  return {
+    notes,
+    mentions: (await referenceMentions(containsText(options.text), options.roots)).slice(0, limit),
+    pseudocode,
+  };
+}
+
+const AppliedNamesSchema = Schema.Record(Schema.String, Schema.String);
+
+async function readAppliedNames(path: string): Promise<Record<string, string>> {
+  const text = await readFile(path, "utf8").catch((readError: unknown) => {
+    if (errorCode(readError) === "ENOENT") return "{}";
+    throw readError;
+  });
+  return { ...parseJson(AppliedNamesSchema, text) };
+}
+
+async function writeAppliedNames(path: string, applied: Record<string, string>): Promise<void> {
+  await writeFile(path, `${JSON.stringify(applied, null, 2)}\n`, { mode: 0o600 });
+}
+
+/**
+ * Apply note names to the whole-program checkpoint so later decompilation shows them at call sites.
+ * Applied names are recorded per artifact, so a later run only sends new or changed names.
+ */
+export const applyReaNames = Effect.fn("applyReaNames")(function* (options: {
+  target?: string | undefined;
+  home?: string;
+  only?: string | undefined;
+  notes?: string;
+}) {
+  const target = yield* Effect.tryPromise({ try: () => targetFrom(options.target), catch: error });
+  const home = resolve(options.home ?? reaHome());
+  independentName(home);
+  yield* checkGhidraInstall();
+  return yield* Effect.tryPromise({
+    try: async (signal) => {
+      const record = join(
+        checkpointDirectory(home),
+        `applied-names-${target.artifact.sha256.toLowerCase()}.json`,
+      );
+      const checkpoint = await checkpointEnvironment(home);
+      const applied = await readAppliedNames(record);
+      const named = (await readReaNotes(options.notes)).filter(
+        (note): note is ReaNote & { name: string } =>
+          note.version === target.artifact.version &&
+          note.name !== undefined &&
+          (options.only === undefined || va(note.va) === va(options.only)),
+      );
+      const pending = named.filter((note) => applied[note.va] !== note.name);
+      const runs = join(home, "names", target.artifact.sha256.toLowerCase());
+      await mkdir(runs, { recursive: true, mode: 0o700 });
+      const report: { va: string; name: string; evidence: string }[] = [];
+      for (const note of pending) {
+        const run = join(runs, randomUUID());
+        await mkdir(run, { mode: 0o700 });
+        const evidence = await invokeRea(
+          [
+            "annotate-native-function",
+            target.artifact.path,
+            note.va,
+            "--name",
+            note.name,
+            "--provider",
+            "ghidra",
+            // annotate-native-function returns a short result and rejects --detail.
+            ...jsonEvidence,
+          ],
+          run,
+          signal,
+          checkpoint,
+        );
+        const id = stringProperty(evidence, "evidence_id");
+        if (id === undefined)
+          throw new Error(
+            `REA did not confirm the name for ${note.va}. Preserved its output in ${run}`,
+          );
+        applied[note.va] = note.name;
+        await writeAppliedNames(record, applied);
+        report.push({ va: note.va, name: note.name, evidence: id });
+      }
+      return { applied: report, unchanged: named.length - pending.length };
     },
     catch: error,
   });
@@ -848,6 +1366,10 @@ const help = `REA-backed binary research in StackAnvil.
   bun run rea import --artifact PATH --version VERSION [--sha256 HEX] [--protocol N]
   bun run rea use --version VERSION
   bun run rea find --va HEX
+  bun run rea find --text TEXT [--limit N]
+  bun run rea note --va HEX [--name NAME] [--summary TEXT] [--evidence ID] [--source PATH]
+  bun run rea decompile --va HEX [--fresh]
+  bun run rea names [--va HEX]
   bun run rea migrate [--checkout PATH]
   bun run rea inspect
   bun run rea function --va HEX
@@ -863,8 +1385,13 @@ Imported artifacts and analyses are shared by every checkout in STACKANVIL_REA_H
 or $XDG_DATA_HOME/stackanvil/rea by default. rea-artifacts.json pins known versions;
 import fills in their SHA-256 and protocol, and use selects one already imported.
 Each checkout selects its target in .stackanvil/rea/current.json. Pass --target PATH for another manifest.
-analyze returns an earlier run of the same span unless you pass --fresh. find lists earlier runs
-that contain an address. migrate copies an older checkout's .stackanvil/rea store into the shared
+analyze returns an earlier run of the same span unless you pass --fresh. find --va lists earlier
+runs that contain an address, notes for it, and lines in docs and patches that cite it. find --text
+searches notes, cited findings and stored pseudocode. note records a finding for the selected
+version in rea-notes.json; analyze and decompile list the notes for addresses their pseudocode cites.
+decompile analyzes the whole executable and keeps a REA Ghidra checkpoint in the shared home.
+The first decompile of a game build imports the complete image and runs for hours; later calls
+restore the checkpoint. names applies note names to that checkpoint. migrate copies an older checkout's .stackanvil/rea store into the shared
 home and selects the shared artifact; it does not delete the old store.
 Addresses are linked hexadecimal VAs. A manual --end makes no function-boundary claim.
 Analysis runs REA with Ghidra. Set GHIDRA_INSTALL_DIR for an existing Ghidra install.
@@ -902,6 +1429,11 @@ export async function reaMain(args: string[]): Promise<void> {
       "timeout-ms": { type: "string" },
       fresh: { type: "boolean" },
       checkout: { type: "string" },
+      text: { type: "string" },
+      name: { type: "string" },
+      summary: { type: "string" },
+      evidence: { type: "string" },
+      source: { type: "string" },
     },
   });
   if (positionals.length > 0)
@@ -952,13 +1484,59 @@ export async function reaMain(args: string[]): Promise<void> {
       ),
     );
   } else if (action === "find") {
-    if (!values.va) throw new Error("find requires --va");
+    if (Boolean(values.va) === Boolean(values.text))
+      throw new Error("find requires either --va or --text");
     const { artifact } = await targetFrom(values.target);
-    const runs = analysesCovering(
-      await storedReaAnalyses(join(reaHome(), "analyses", artifact.sha256.toLowerCase())),
-      values.va,
+    const analyses = join(reaHome(), "analyses", artifact.sha256.toLowerCase());
+    const found = values.va
+      ? await findReaAddress({ address: values.va, version: artifact.version, analyses })
+      : await findReaText({
+          text: values.text ?? "",
+          version: artifact.version,
+          analyses,
+          ...(values.limit === undefined ? {} : { limit: Number(values.limit) }),
+        });
+    print(JSON.stringify(found, null, 2));
+  } else if (action === "note") {
+    if (!values.va) throw new Error("note requires --va");
+    const { artifact } = await targetFrom(values.target);
+    print(
+      JSON.stringify(
+        await writeReaNote({
+          version: artifact.version,
+          va: values.va,
+          name: values.name,
+          summary: values.summary,
+          evidence: values.evidence,
+          source: values.source,
+        }),
+        null,
+        2,
+      ),
     );
-    print(JSON.stringify(await Promise.all(runs.map((run) => describeReaAnalysis(run))), null, 2));
+  } else if (action === "decompile") {
+    if (!values.va) throw new Error("decompile requires --va");
+    print(
+      JSON.stringify(
+        await runLabCommand(
+          decompileReaWhole({
+            address: values.va,
+            target: values.target,
+            fresh: values.fresh ?? false,
+          }),
+        ),
+        null,
+        2,
+      ),
+    );
+  } else if (action === "names") {
+    print(
+      JSON.stringify(
+        await runLabCommand(applyReaNames({ target: values.target, only: values.va })),
+        null,
+        2,
+      ),
+    );
   } else if (action === "migrate") {
     print(JSON.stringify(await migrateReaCheckout(values.checkout ?? root), null, 2));
   } else if (action === "use") {

@@ -368,7 +368,7 @@ test("REA Evidence must bind to both the extracted bytes and requested procedure
   };
   const evidence = {
     evidence_id: "ev_fixture",
-    subject: { digest: { sha256: slice.derivedSha256 } },
+    subject: { identity: { sha256: slice.derivedSha256 } },
     analysis_profile: { digest: "profile" },
     operation: "analyze_function",
     predicate_type: "rea.analysis",
@@ -376,7 +376,7 @@ test("REA Evidence must bind to both the extracted bytes and requested procedure
   };
   expect(validateReaEvidence(evidence, slice).id).toBe("ev_fixture");
   expect(() =>
-    validateReaEvidence({ ...evidence, subject: { digest: { sha256: "c".repeat(64) } } }, slice),
+    validateReaEvidence({ ...evidence, subject: { identity: { sha256: "c".repeat(64) } } }, slice),
   ).toThrow("extracted bytes");
   expect(() =>
     validateReaEvidence(
@@ -428,7 +428,7 @@ test("a REA executable on PATH retains a byte-bound result and later requests re
     operation: "analyze_function",
     predicate_type: "rea.analysis",
     subject: {
-      digest: { sha256: createHash("sha256").update(f.bytes.subarray(0x200, 0x210)).digest("hex") },
+      identity: { sha256: createHash("sha256").update(f.bytes.subarray(0x200, 0x210)).digest("hex") },
     },
     analysis_profile: { digest: "fixture-profile" },
     normalized_result: {

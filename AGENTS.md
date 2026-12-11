@@ -86,7 +86,9 @@ If `stack sync` stops at a conflict, resolve it in the generated checkout, stage
 - Use REA for binary inspection, decompilation, and runtime evidence. Ghidra or other analysis providers must run through REA. The one exception is a whole-program REA checkpoint that you [build in stages](docs/rea-staged-checkpoint.md).
 - Use `bun run rea` and the shared helpers in `native/rea-controls/` for repository-owned artifact verification and comparison controls. Follow the [REA workflow](docs/bedrock-development-sources.md#analyze-a-native-artifact-with-rea).
 - Select game builds by version from `rea-artifacts.json` with `bun run rea use`. Reuse the shared REA home instead of importing again. Look up earlier Evidence with `bun run rea find`; `rea analyze` reuses a stored run of the same function.
-- Do not open a whole Bedrock executable in the REA MCP server. Trace and decompile single functions with `bun run rea`.
+- Before you analyze an address or feature, run `bun run rea find --va VA` or `bun run rea find --text TEXT`. They search stored runs, `rea-notes.json`, and addresses cited in `docs/` and `patches/`.
+- When you establish what a native function does, record it with `bun run rea note`. Give it a name when you are confident of its role, and commit the note with the change that uses it.
+- Do not open a whole Bedrock executable in the REA MCP server. Trace single functions with `bun run rea analyze`. Use `bun run rea decompile` when you need callees, globals, or cross references; it keeps the whole-program analysis in a shared REA checkpoint.
 - Do not read, execute, import, or depend on PistonDecompiler files. This includes its scripts, modules, Python environments, caches, and generated analysis. Do not use it as a fallback.
 - Use original versioned game artifacts and preserve complete REA Evidence with artifact hashes. Re-establish older PistonDecompiler findings with REA before using them to justify a change.
 - Keep comparison harnesses and their dependencies independent of PistonDecompiler. Use these controls to supplement REA evidence, and state their supplied inputs and execution limits.

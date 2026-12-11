@@ -120,12 +120,38 @@ A checkout from before the shared home keeps its own copy under `.stackanvil/rea
 Run `bun run rea migrate --checkout PATH` to copy its artifacts, finished analyses and controls into the shared home and select the shared artifact.
 The command does not delete the old copy. Remove `.stackanvil/rea/artifacts`, `analyses` and `controls` from that checkout after you check the result.
 
+### Check what is already known
+
+Before you analyze an address, look up earlier work on it:
+
+```bash
+bun run rea find --va 0x140e6be40
+bun run rea find --text "line measure"
+```
+
+`find --va` lists the stored runs that contain the address, the notes for it, and the lines in `docs/` and `patches/` that cite an address inside the same function.
+`find --text` searches notes, those cited lines and every stored `pseudocode.c`. Add `--limit N` to change the 25-result cap.
+Cited lines carry no game version. Confirm a cited address against Evidence for the selected build before you rely on it.
+
+When you establish what a function does, record it for the selected version:
+
+```bash
+bun run rea note --va 0x140e6be40 --name UIFont_measureLine \
+  --summary "Sums glyph advances times the font factor and returns ceilf(sum * scale)" \
+  --evidence ev_... --source docs/bedrock-coverage-audit.md
+```
+
+Notes live in [`rea-notes.json`](../rea-notes.json). Commit them with the change that relies on them.
+A second `note` for the same version and address updates the fields you pass and keeps the others.
+Names may use letters, digits, underscores and `::`, so the same name can label the function in Ghidra.
+`analyze` and `decompile` list the notes for every address that their pseudocode cites under `names`.
+
 ### Trace a string to its code
 
 Do not open a whole Bedrock executable in the REA MCP server.
 Its Ghidra provider must finish analyzing the complete image before it answers, which takes hours.
-REA does not keep that analysis after the session closes, and its analysis snapshots record Evidence, not the Ghidra program.
-Analyze one function instead:
+Use `bun run rea decompile` for whole-program context, because it keeps that analysis in a checkpoint.
+To find a function, analyze one exception-table span:
 
 1. Find the string's file offset, for example with `grep -boa`, and convert it to a VA with the section table from `bun run rea inspect`.
 2. Run `bun run rea refs --va VA` to list instructions that may reference it.
@@ -142,11 +168,49 @@ The command does not install an analysis provider or change MCP configuration.
 Each run keeps the full Evidence, source identity and stderr in a fresh directory under `analyses/<sha256>/` in the shared home.
 `analyze` returns an earlier run that covers the same function instead of running REA again, and reports `"reused": true`.
 Pass `--fresh` to analyze again, for example after a REA or Ghidra update.
-Run `bun run rea find --va VA` to list every earlier run that contains an address, including manual ranges.
-The command prints the run directory and the path of its `pseudocode.c`, which holds the decompiled code from the Evidence.
+Each run directory holds `pseudocode.c`, the decompiled code from the Evidence.
 Raw slices exclude external tables, globals and callees. Preserve those limits when interpreting pseudocode.
 For a leaf without an exception-table entry, supply `--end` explicitly. The output then makes no function-boundary claim.
 Use `bun run rea --help` for byte reads, import-slot lookup and tentative reference scans.
+
+REA 7.0 requires Node.js 24.22.1 or newer (or 22.23.4 or newer) and Ghidra 12.2 or newer.
+REA 7.0 decompiled the same slices as 6.7.0 with identical pseudocode, so earlier runs stay valid.
+
+### Decompile with whole-program context
+
+`bun run rea decompile --va VA` decompiles one function inside the complete executable.
+Callees, globals and cross references then come from Ghidra's full auto-analysis instead of a raw slice.
+The first call for a game build imports and analyzes the whole image, then saves a REA Ghidra checkpoint under `ghidra-checkpoints/` in the shared home.
+That call runs for hours and needs a large Java heap. REA uses 2 GB unless you set `GHIDRA_HEADLESS_MAXMEM`.
+For Minecraft.Windows.exe 1.26.60.5, the single REA run failed at the final save even with a heap of 40 GB.
+For a game build of that size, [build the checkpoint in stages](rea-staged-checkpoint.md) instead.
+The Ghidra project for that import takes several gigabytes in the temporary directory.
+On Linux, `decompile` puts it in `/var/tmp/stackanvil-rea-<uid>`, because Ghidra rejects paths such as `~/.cache` and REA then falls back to `/tmp`, which is often a small RAM disk.
+Set `STACKANVIL_REA_TMPDIR` to another disk-backed directory without dot-prefixed path elements to change this.
+Start the first build outside an agent session, for example with `systemd-run --user`, so that a restarted agent does not cancel it.
+Later calls restore the checkpoint instead of analyzing again.
+Only one REA process can use a checkpoint at a time. A second call waits for the first.
+Runs are stored beside the slice analyses with the scope `Whole-program Ghidra checkpoint`, and `decompile` reuses a run whose entry range contains the address.
+
+Run `bun run rea names` to apply every note name for the selected version to the checkpoint.
+Later `decompile` runs then show those names at call sites. Pass `--va VA` to apply one name.
+The command records the names it applied and sends only new or changed names.
+Earlier stored runs keep the old names. Pass `--fresh` to `decompile` to see the new ones.
+
+### Hook the Windows client with Frida
+
+Frida can read arguments and return values in the running Wine client without breakpoints.
+Attaching to a running Wine process fails with `the connection is closed`, so load Frida Gadget when Wine starts:
+
+```bash
+LD_PRELOAD=$HOME/.local/opt/frida-gadget-17.31.0/frida-gadget.so wine Minecraft.Windows.exe
+```
+
+Gadget reads `frida-gadget.config` from the directory of the `.so`. Set `"interaction": { "type": "script", "path": "/absolute/hook.js" }` in that file.
+`LD_PRELOAD` also loads Gadget into wineserver and helper processes, so make the script wait for the game image.
+Frida does not list PE images that Wine maps. Read the image base from `/proc/self/maps` instead: use the line whose path ends in the executable name and whose file offset is 0.
+Convert a REA address to a runtime address as `base + (VA - 0x140000000)`.
+Keep hook scripts, logs and captured values private, like other capture output.
 
 For comparison controls, install Python 3.11 or newer and run `bun run rea setup-controls`.
 It installs pinned Unicorn, Capstone and NumPy packages under `.stackanvil/tools/rea-controls-venv/`.
