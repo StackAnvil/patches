@@ -9,6 +9,8 @@ GHIDRA="${GHIDRA_INSTALL_DIR:?set GHIDRA_INSTALL_DIR}"
 TARGET="${REA_STAGED_TARGET:?set REA_STAGED_TARGET to the original executable}"
 BASE_PROFILE_DIGEST="${REA_STAGED_BASE_PROFILE_DIGEST:?set REA_STAGED_BASE_PROFILE_DIGEST}"
 BRIDGE_DIR="${REA_STAGED_BRIDGE_DIR:?set REA_STAGED_BRIDGE_DIR to REA bridge/ghidra}"
+# ReaStagedNoReturnFix.java is a port of this version of REA's no-return fix.
+NO_RETURN_FIX_SHA=ceae3f352e96e8e0cebc4c2d66fa261a3732104eb1a2f84a32a6fc35a7281785
 CHECKPOINT_ROOT="${REA_STAGED_CHECKPOINT_ROOT:-$HOME/.local/share/stackanvil/rea/ghidra-checkpoints}"
 export GHIDRA_HEADLESS_MAXMEM="${GHIDRA_HEADLESS_MAXMEM:-40G}"
 
@@ -24,8 +26,13 @@ SB="${REA_STAGED_BUILD_DIR:-$HOME/.local/share/stackanvil/rea/staged-build/${TAR
 # Ghidra rejects project paths with a component that starts with a dot.
 PROJECT_DIR="${REA_STAGED_PROJECT_DIR:-$HOME/ghidra-projects/stackanvil-rea-${TARGET_SHA:0:12}}"
 
+if [ "$(sha256sum "$BRIDGE_DIR/ReaGhidraNoReturnFix.java" | cut -c1-64)" != "$NO_RETURN_FIX_SHA" ]; then
+  echo "REA changed ReaGhidraNoReturnFix.java. Port the change to ReaStagedNoReturnFix.java." >&2
+  exit 1
+fi
+
 mkdir -p "$PROJECT_DIR" "$SB/state" "$SB/logs" "$SB/home" "$SB/tmp" "$SB/out" "$SB/input" "$SB/scripts"
-cp "$HERE/ReaStagedAnalysis.java" "$BRIDGE_DIR/ReaGhidraNoReturnFix.java" "$SB/scripts/"
+cp "$HERE/ReaStagedAnalysis.java" "$HERE/ReaStagedNoReturnFix.java" "$SB/scripts/"
 [ -e "$SB/input/$PROGRAM" ] || cp --reflink=auto "$TARGET" "$SB/input/$PROGRAM"
 # REA runs Ghidra with a private user home, so analysis starts from default options.
 export JDK_JAVA_OPTIONS="-Duser.home=$SB/home -Djava.io.tmpdir=$SB/tmp -XX:-UsePerfData"
@@ -67,23 +74,35 @@ run_stage 00-import "Save succeeded" -import "$SB/input/$PROGRAM" -noanalysis
 run_stage 01-list "STAGED-ANALYZER" "${process[@]}" -readOnly -postScript ReaStagedAnalysis.java list
 
 # One band per hundred of Ghidra's analysis priority scale, then everything from 1000 up.
-grep -o 'STAGED-ANALYZER.*' "$SB/logs/01-list.out" | awk -F'\t' '$3=="true"{print $2}' |
-  awk '{print ($1 >= 1000) ? 10 : int($1 / 100)}' | sort -n -u > "$SB/state/bands"
+# From priority 800 up, each priority gets its own stage. A script holds one transaction, and the
+# changes of several heavy analyzers in one transaction ran out of a 40 GB heap.
+grep -o 'STAGED-ANALYZER.*' "$SB/logs/01-list.out" | awk -F'\t' '$3=="true"{print $2}' | sort -n -u |
+  awk '{ if ($1 >= 1000) print 10; else if ($1 >= 800) print int($1 / 100) "." $1; else print int($1 / 100) }' |
+  uniq > "$SB/state/bands"
 log "bands: $(tr '\n' ' ' < "$SB/state/bands")"
 
 while read -r band; do
-  if [ "$band" = 10 ]; then
-    low=1000 high=2147483647
+  case "$band" in
+    10) low=1000 high=2147483647 stage=110-band-1000 ;;
+    *.*) low=${band#*.} high=${band#*.} stage=$(printf '1%02d-prio-%d' "${band%.*}" "${band#*.}") ;;
+    *) low=$((band * 100)) high=$((band * 100 + 99)) stage=$(printf '1%02d-band-%d' "$band" "$((band * 100))") ;;
+  esac
+  # Create Address Tables (899) ran out of a 40 GB heap over the whole program and over 20 MB of
+  # .rdata. It runs over about 2 MB slices of loaded memory, one process and one save per slice.
+  if [ "$low" = 899 ] && [ "$high" = 899 ]; then
+    for part in $(seq 1 160); do
+      run_stage "$(printf '%s-p%03dof160' "$stage" "$part")" "Save succeeded" \
+        "${process[@]}" -postScript ReaStagedAnalysis.java band "$low" "$high" "$part" 160
+    done
   else
-    low=$((band * 100)) high=$((band * 100 + 99))
+    run_stage "$stage" "Save succeeded" \
+      "${process[@]}" -postScript ReaStagedAnalysis.java band "$low" "$high"
   fi
-  run_stage "$(printf '1%02d-band-%d' "$band" "$low")" "Save succeeded" \
-    "${process[@]}" -postScript ReaStagedAnalysis.java band "$low" "$high"
 done < "$SB/state/bands"
 
 run_stage 200-finish "Save succeeded" "${process[@]}" -postScript ReaStagedAnalysis.java finish
-# REA runs this script after auto-analysis and before it saves the first checkpoint.
-run_stage 210-noreturn "REA no-return fix" "${process[@]}" -postScript ReaGhidraNoReturnFix.java
+# REA runs its no-return fix after auto-analysis and before it saves the first checkpoint.
+run_stage 210-noreturn "REA no-return fix" "${process[@]}" -postScript ReaStagedNoReturnFix.java
 
 GZF="$SB/out/program.gzf"
 [ -e "$SB/state/220-export.done" ] || rm -f "$GZF"
