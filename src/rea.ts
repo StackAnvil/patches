@@ -24,6 +24,7 @@ import { command, execFileAsync as execute } from "./process.ts";
 import { errorCode, parseJson, stringProperty, decodeJson, optionalEnv } from "./guards.ts";
 import { print, printError } from "./output.ts";
 import { backupReaCheckpoints, restoreReaCheckpoint, type CheckpointBackup } from "./rea-backup.ts";
+import { ghidraSlotCount, withSlot } from "./rea-lock.ts";
 
 const reader = join(root, "native", "rea-controls", "pe.py");
 /** Each checkout keeps its own selection, so agents in other worktrees cannot switch it. */
@@ -842,6 +843,28 @@ export function checkpointDirectory(home = reaHome()): string {
   return join(home, "ghidra-checkpoints");
 }
 
+/**
+ * Limit how many whole-program REA calls run at once. Each restores the checkpoint into its own
+ * Ghidra process, and memory, not CPU, limits how many fit.
+ */
+function withGhidraSlot<T>(home: string, signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  const count = ghidraSlotCount(process.env["STACKANVIL_REA_GHIDRA_SLOTS"]);
+  return withSlot(
+    {
+      directory: join(home, "locks"),
+      name: "ghidra",
+      count,
+      signal,
+      onWait: () => {
+        process.stderr.write(
+          `Waiting for one of ${count} Ghidra slots. Set STACKANVIL_REA_GHIDRA_SLOTS to change the limit.\n`,
+        );
+      },
+    },
+    work,
+  );
+}
+
 function checkpointBackupDirectory(home: string): string {
   return join(home, "checkpoint-backups");
 }
@@ -938,18 +961,21 @@ export const decompileReaWhole = Effect.fn("decompileReaWhole")(function* (optio
       const run = join(directory, randomUUID());
       await mkdir(run, { mode: 0o700 });
       await privateJson(join(run, "source.json"), { target, scope: wholeScope });
-      const evidence = await invokeRea(
-        [
-          "function",
-          target.artifact.path,
-          hex(va(options.address)),
-          "--provider",
-          "ghidra",
-          ...completeEvidence,
-        ],
-        run,
-        signal,
-        await checkpointEnvironment(home),
+      const checkpoint = await checkpointEnvironment(home);
+      const evidence = await withGhidraSlot(home, signal, () =>
+        invokeRea(
+          [
+            "function",
+            target.artifact.path,
+            hex(va(options.address)),
+            "--provider",
+            "ghidra",
+            ...completeEvidence,
+          ],
+          run,
+          signal,
+          checkpoint,
+        ),
       );
       let identity: ReturnType<typeof validateWholeEvidence>;
       try {
@@ -1024,6 +1050,17 @@ export async function writeReaNote(
   if (note.name !== undefined && !/^[A-Za-z_][\w:]*$/u.test(note.name))
     throw new Error("Names may use letters, digits, underscores and :: only");
   const address = hex(va(note.va));
+  // Agents in one checkout write notes in parallel, so serialize the read-modify-write.
+  return withSlot({ directory: dirname(path), name: `.${basename(path)}`, count: 1 }, () =>
+    updateNote(note, address, path),
+  );
+}
+
+async function updateNote(
+  note: Parameters<typeof writeReaNote>[0],
+  address: string,
+  path: string,
+): Promise<ReaNote> {
   const notes = await readReaNotes(path);
   const index = notes.findIndex(
     (existing) => existing.version === note.version && existing.va === address,
@@ -1263,21 +1300,23 @@ export const applyReaNames = Effect.fn("applyReaNames")(function* (options: {
       for (const note of pending) {
         const run = join(runs, randomUUID());
         await mkdir(run, { mode: 0o700 });
-        const evidence = await invokeRea(
-          [
-            "annotate-native-function",
-            target.artifact.path,
-            note.va,
-            "--name",
-            note.name,
-            "--provider",
-            "ghidra",
-            // annotate-native-function returns a short result and rejects --detail.
-            ...jsonEvidence,
-          ],
-          run,
-          signal,
-          checkpoint,
+        const evidence = await withGhidraSlot(home, signal, () =>
+          invokeRea(
+            [
+              "annotate-native-function",
+              target.artifact.path,
+              note.va,
+              "--name",
+              note.name,
+              "--provider",
+              "ghidra",
+              // annotate-native-function returns a short result and rejects --detail.
+              ...jsonEvidence,
+            ],
+            run,
+            signal,
+            checkpoint,
+          ),
         );
         const id = stringProperty(evidence, "evidence_id");
         if (id === undefined)

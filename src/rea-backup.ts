@@ -162,10 +162,20 @@ async function backUp(
       await copyFile(join(checkpoints, record), join(partial, record));
       await chmod(join(partial, record), 0o600);
     }
+    // Several decompiles can start together and copy the same version. Keep the first copy.
+    const finished = (await versions(directory)).findLast((done) =>
+      done.endsWith(`-${sha256.slice(0, 12)}`),
+    );
+    if (finished !== undefined) {
+      await rm(partial, { recursive: true, force: true });
+      return result("backed-up", finished);
+    }
     await rename(partial, join(directory, name));
   } catch (copyError) {
     await rm(partial, { recursive: true, force: true });
-    throw copyError;
+    // Another process finished the same copy in the same second.
+    if (!["ENOTEMPTY", "EEXIST"].includes(errorCode(copyError) ?? "")) throw copyError;
+    return result("backed-up", name);
   }
   await writeVerified(directory, sha256, options.now);
   const all = await versions(directory);

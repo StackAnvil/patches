@@ -189,7 +189,12 @@ On Linux, `decompile` puts it in `/var/tmp/stackanvil-rea-<uid>`, because Ghidra
 Set `STACKANVIL_REA_TMPDIR` to another disk-backed directory without dot-prefixed path elements to change this.
 Start the first build outside an agent session, for example with `systemd-run --user`, so that a restarted agent does not cancel it.
 Later calls restore the checkpoint instead of analyzing again.
-Only one REA process can use a checkpoint at a time. A second call waits for the first.
+Several `decompile` calls can use one checkpoint at the same time.
+Each call restores the checkpoint into its own Ghidra process, which takes about 30 seconds and 5 GB of memory for Minecraft.Windows.exe.
+Memory sets the limit, so the tooling runs one call for each 8 GiB of system memory at a time, 7 on a machine with 64 GB.
+Further calls wait for a free slot. Set `STACKANVIL_REA_GHIDRA_SLOTS` to change the limit.
+The slots are lock files in `locks/` in the shared home, so the limit applies to all checkouts and agents on the host.
+`bun run rea note` writes `rea-notes.json` under a lock, so parallel agents do not lose notes.
 Runs are stored beside the slice analyses with the scope `Whole-program Ghidra checkpoint`, and `decompile` reuses a run whose entry range contains the address.
 
 Run `bun run rea names` to apply every note name for the selected version to the checkpoint.
