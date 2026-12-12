@@ -21,7 +21,10 @@ export interface PacketSummary {
     stackResponse?: number;
     startGame?: number;
     firstLevelChunk?: number;
+    firstSubChunkRequest?: number;
+    firstSubChunk?: number;
     playerSpawn?: number;
+    firstMovement?: number;
     initialized?: number;
     gameplay?: number;
   };
@@ -86,6 +89,7 @@ export function summarizeJournal(bytes: Buffer): PacketSummary {
       if (id === 7) result.joinMs.resourcePackStack ??= timeMs;
       if (id === 11) result.joinMs.startGame ??= timeMs;
       if (id === 58) result.joinMs.firstLevelChunk ??= timeMs;
+      if (id === 174) result.joinMs.firstSubChunk ??= timeMs;
       if (id === 2 && length === width + 5 && bytes.readInt32BE(offset + width + 1) === 3)
         result.joinMs.playerSpawn ??= timeMs;
       if (![2, 5, 6, 7, 82, 83, 85, 115].includes(id)) {
@@ -97,9 +101,12 @@ export function summarizeJournal(bytes: Buffer): PacketSummary {
       result.serverboundIds[id] = (result.serverboundIds[id] ?? 0) + 1;
       if (id === 8 && result.joinMs.resourcePackStack !== undefined)
         result.joinMs.stackResponse ??= timeMs;
+      if (id === 175) result.joinMs.firstSubChunkRequest ??= timeMs;
       if (id === 113) result.joinMs.initialized ??= timeMs;
-      if (result.joinMs.initialized !== undefined && (id === 144 || id === 19))
-        result.joinMs.gameplay ??= timeMs;
+      if (id === 144 || id === 19) {
+        result.joinMs.firstMovement ??= timeMs;
+        if (result.joinMs.initialized !== undefined) result.joinMs.gameplay ??= timeMs;
+      }
     }
     previous = nanos;
     result.elapsedSeconds = Number(nanos) / 1e9;

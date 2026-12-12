@@ -144,7 +144,7 @@ To compare frame times, add `--profile`:
 bun run server-replay replay .stackanvil/replay/<recording> --seconds 240 --profile
 ```
 
-This sets the Java window to 1280×720, turns off vsync and sets the frame cap to 260, so the display refresh rate does not hide frame time. It also writes a JDK Flight Recording with the `profile` settings to `client.jfr` in the private directory. Minecraft's render thread is named `main` in that recording. Compare runs of the same recording, and compare the rows after the join separately from the join itself.
+This sets the Java window to 1280×720, turns off vsync and sets `maxFps` to 260, so the display refresh rate does not hide frame time. It also writes a JDK Flight Recording with the `profile` settings to `client.jfr` in the private directory. Minecraft's render thread is named `main` in that recording. Compare runs of the same recording, and compare the rows after the join separately from the join itself.
 
 Run `bun run server-replay inspect <session-directory>` on each client session, including older recordings.
 Check that `sceneSha256` matches before you compare runs.
@@ -152,10 +152,14 @@ The `joinMs` fields give the first packet times in milliseconds from the start o
 Subtract `resourcePackStack` from `stackResponse` to measure how long the client takes to answer the pack stack.
 Subtract `startGame` from `gameplay` to measure the time until the first movement after player initialization.
 This interval excludes pack negotiation and any wait for manual approval.
-A partial join omits events that never occurred.
+The client can send `firstMovement` before initialization. Neither input event confirms that the loading screen closed.
+For streamed terrain, compare `firstSubChunkRequest` and `firstSubChunk` with `playerSpawn`.
+The summary omits events that never occurred.
 
 `firstLevelChunk` marks packet delivery. The Java camera audit samples `loadedChunks9x9` once per second around the player.
-It counts up to 81 loaded columns. Neither measure tells you when the GPU first draws terrain.
+It counts up to 81 cached columns without requesting missing chunks.
+`nonAirChunks9x9` counts the columns that contain at least one non-air section.
+An empty column can be valid. These counts do not tell you when the GPU first draws terrain.
 
 Each Java session saves `graphics-profile.json` alongside its private logs and screenshot.
 The shader replay requires an Iris activation message for the pinned pack.

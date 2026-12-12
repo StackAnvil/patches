@@ -770,7 +770,7 @@ The default is a read-only verbose preview. Apply creates a fresh private direct
 Fixture replay defaults to at least the journal timeline plus 60 seconds for request waits.
 An explicit fixture replay timeout must cover the journal timeline and is capped at 1200 seconds.
 Java replay options: --gui-scale 1..4 --software-rendering --profile. Virtual display and zero audio remain enabled.
---profile records client.jfr at 1280x720 with vsync off and a 260 FPS cap.
+--profile records client.jfr at 1280x720 with vsync off and maxFps set to 260.
 Live add-on and native recordings accept --allow-transfers to save each connection separately.
 Live native recordings accept --native-ice-address <local-ip> for a specific host interface.
 Live add-on and native recordings accept --latency-ms 1..1000 to delay each direction and

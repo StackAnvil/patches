@@ -40,13 +40,16 @@ describe("private Bedrock packet journals", () => {
       { direction: 1, nanos: 1_000_000n, payload: [11] },
       { direction: 1, nanos: 2_500_000n, payload: [58] },
       { direction: 0, nanos: 3_000_000n, payload: packetHeader(144, 0) },
+      { direction: 0, nanos: 3_100_000n, payload: packetHeader(175, 0) },
+      { direction: 1, nanos: 3_200_000n, payload: packetHeader(174, 0) },
       { direction: 1, nanos: 4_000_000n, payload: [58] },
       { direction: 1, nanos: 5_000_000n, payload: [2, 0, 0, 0, 3] },
       { direction: 0, nanos: 6_000_000n, payload: [113] },
       { direction: 1, nanos: 7_000_000n, payload: [19] },
     ];
     expect(summarizeJournal(journal(entries)).joinMs).toEqual({
-      resourcePackStack: 0, stackResponse: 0.5, startGame: 1, firstLevelChunk: 2.5, playerSpawn: 5, initialized: 6,
+      resourcePackStack: 0, stackResponse: 0.5, startGame: 1, firstLevelChunk: 2.5,
+      firstMovement: 3, firstSubChunkRequest: 3.1, firstSubChunk: 3.2, playerSpawn: 5, initialized: 6,
     });
     entries.push({ direction: 0, nanos: 8_000_000n, payload: [19] },
       { direction: 0, nanos: 9_000_000n, payload: packetHeader(144, 0) });

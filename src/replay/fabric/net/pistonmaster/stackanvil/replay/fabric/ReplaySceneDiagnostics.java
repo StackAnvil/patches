@@ -61,16 +61,7 @@ final class ReplaySceneDiagnostics {
                     state.put("rainLevel", world.getClass().getMethod("getRainLevel", float.class).invoke(world, 0F));
                     int x = (int) Math.floor(((Number) call(player, "getX")).doubleValue()) >> 4;
                     int z = (int) Math.floor(((Number) call(player, "getZ")).doubleValue()) >> 4;
-                    var hasChunk = world.getClass().getMethod("hasChunk", int.class, int.class);
-                    state.put("playerChunkLoaded", hasChunk.invoke(world, x, z));
-                    // Probe the same area at every view distance without requesting missing chunks.
-                    int loaded = 0;
-                    for (int column = x - 4; column <= x + 4; column++) {
-                        for (int row = z - 4; row <= z + 4; row++) {
-                            if ((boolean) hasChunk.invoke(world, column, row)) loaded++;
-                        }
-                    }
-                    state.put("loadedChunks9x9", loaded);
+                    nearbyChunks(world, x, z, state);
                     Object position = call(player, "blockPosition");
                     Class<?> blockPosition = Class.forName("net.minecraft.core.BlockPos");
                     Class<?> lightLayer = Class.forName("net.minecraft.world.level.LightLayer");
@@ -117,6 +108,34 @@ final class ReplaySceneDiagnostics {
 
     private static Object call(Object target, String name) throws ReflectiveOperationException {
         return target.getClass().getMethod(name).invoke(target);
+    }
+
+    private static void nearbyChunks(Object world, int x, int z, Map<String, Object> state) throws ReflectiveOperationException {
+        Object source = call(world, "getChunkSource");
+        Class<?> status = Class.forName("net.minecraft.world.level.chunk.status.ChunkStatus");
+        Object full = status.getField("FULL").get(null);
+        var lookup = source.getClass().getMethod("getChunk", int.class, int.class, status, boolean.class);
+        var sections = lookup.getReturnType().getMethod("getSections");
+        var onlyAir = sections.getReturnType().getComponentType().getMethod("hasOnlyAir");
+        int loaded = 0;
+        int nonAir = 0;
+        for (int column = x - 4; column <= x + 4; column++) {
+            for (int row = z - 4; row <= z + 4; row++) {
+                // A missing column must stay absent. Never request it or accept a fallback chunk.
+                Object chunk = lookup.invoke(source, column, row, full, false);
+                if (column == x && row == z) state.put("playerChunkLoaded", chunk != null);
+                if (chunk == null) continue;
+                loaded++;
+                for (Object section : (Object[]) sections.invoke(chunk)) {
+                    if (!(boolean) onlyAir.invoke(section)) {
+                        nonAir++;
+                        break;
+                    }
+                }
+            }
+        }
+        state.put("loadedChunks9x9", loaded);
+        state.put("nonAirChunks9x9", nonAir);
     }
 
     private static void nativeBlocks(Object position, Map<String, Object> state) throws ReflectiveOperationException {
