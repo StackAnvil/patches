@@ -9,10 +9,10 @@ function Brand() {
   return (
     <span className="brand">
       <svg viewBox="0 0 64 64" width="28" height="28" aria-hidden="true">
-        <path className="mark-slab" d="M7 9h50v10H7z" />
-        <path className="mark-slab" d="M12 23h45v10H12z" />
-        <path className="mark-slab" d="M17 37h40v10H17z" />
-        <path className="mark-base" d="M7 51h50v7H7z" />
+        <path
+          className="mark-base"
+          d="M2 9h60v10H2zM5 23h51v6h-5v5h-9v9H23v-9h-8v-5H9v-3H5zM17 46h31v5h7v6H10v-6h7z"
+        />
       </svg>
       StackAnvil
     </span>

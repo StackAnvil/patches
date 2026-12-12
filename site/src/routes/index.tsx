@@ -1,5 +1,5 @@
 import { createFileRoute, Link, useHydrated } from "@tanstack/react-router";
-import { ArrowDown, ArrowDownToLine, GitPullRequestArrow, Server, Sparkles } from "lucide-react";
+import { BookOpen, ArrowDownToLine, GitPullRequestArrow } from "lucide-react";
 import release from "virtual:stackanvil-release";
 import { useState } from "react";
 import { NextSteps, SetupStage } from "../components/downloads";
@@ -94,50 +94,47 @@ function Home() {
     <main id="main-content" className="home">
       <section className="hero">
         <div className="hero-intro shell-width">
-          <h1 id="stackanvil">Play Bedrock servers from Java Edition</h1>
-          <div>
+          <div className="hero-copy">
+            <Link className="release-pin" to="/releases/">
+              Bedrock {bedrockVersion} {release && <span>{release.tag}</span>}
+            </Link>
+            <h1 id="stackanvil">Play Bedrock servers from Java Edition</h1>
             <p className="lead">
-              StackAnvil translates between the two editions on your computer. Keep your Java client
-              and join Bedrock servers, Realms, and friends&apos; worlds.
+              Join Bedrock servers, Realms, and friends’ worlds with your Java client. StackAnvil
+              handles the connection on your computer.
             </p>
             <div className="actions hero-actions">
               <a className="button forge large" href="#choose-how-to-connect">
-                <ArrowDown size={20} aria-hidden="true" />
-                {release?.minecraft ? `Download for Java ${release.minecraft}` : "Download"}
+                <ArrowDownToLine size={20} aria-hidden="true" />
+                Download StackAnvil
               </a>
-              <Link className="text-link" to="/$slug/" params={{ slug: "getting-started" }}>
-                Read the play guide
+              <Link
+                className="button ghost large"
+                to="/$slug/"
+                params={{ slug: "getting-started" }}
+              >
+                <BookOpen size={19} aria-hidden="true" /> Play guide
               </Link>
             </div>
-            <ul className="hero-facts">
-              <li>
-                <Server size={18} aria-hidden="true" />
-                Nothing to install on the server
-              </li>
-              <li>
-                <Sparkles size={18} aria-hidden="true" />
-                Free and open source
-              </li>
-            </ul>
           </div>
         </div>
-        <div className="shell-width">
-          <SetupStage
-            setup={setup}
-            onChange={setSetup}
-            release={release}
-            hydrated={hydrated}
-            heading="How do you want to play?"
-            headingId="choose-how-to-connect"
-          />
-        </div>
       </section>
+      <div className="shell-width">
+        <SetupStage
+          setup={setup}
+          onChange={setSetup}
+          release={release}
+          hydrated={hydrated}
+          heading="Choose your setup"
+          headingId="choose-how-to-connect"
+        />
+      </div>
 
       <section className="steps-section shell-width" aria-labelledby="first-join">
         <div className="section-heading">
-          <h2 id="first-join">Three steps to your first join</h2>
+          <h2 id="first-join">Join your first server</h2>
           <p>
-            Steps for {setupGuides[setup].name}. Switch the setup above to see the other one.{" "}
+            Using {setupGuides[setup].name}.{" "}
             <Link
               to="/$slug/"
               params={{ slug: "getting-started" }}
@@ -154,7 +151,7 @@ function Home() {
         <div className="shell-width works-layout">
           <div className="works-intro">
             <div className="section-heading">
-              <h2 id="what-works">What already works</h2>
+              <h2 id="what-works">What you can do</h2>
               <p>
                 StackAnvil targets Bedrock {bedrockVersion}. Pick a slot to see what it translates.
               </p>
@@ -186,7 +183,7 @@ function Home() {
 
       <section className="upstream-section shell-width" aria-labelledby="what-is-stackanvil">
         <div className="upstream-copy">
-          <h2 id="what-is-stackanvil">Every fix goes back upstream</h2>
+          <h2 id="what-is-stackanvil">Explore the patch stack</h2>
           <p>
             StackAnvil carries {patchCount} changes to the projects it builds on, one patch each.
             Every patch goes to its original project for review, so fixes reach everyone who uses
@@ -224,7 +221,7 @@ function Home() {
           ))}
         </div>
         <div className="shell-width finale-inner">
-          <h2 id="latest-build">Your server list just got longer</h2>
+          <h2 id="latest-build">Ready to connect?</h2>
           <p>
             {release
               ? `${release.tag} is ready${releaseDate ? `, released ${releaseDate}` : ""}.`

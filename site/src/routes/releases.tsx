@@ -42,8 +42,7 @@ function Downloads() {
       <div className="page-heading shell-width">
         <h1 id="download-stackanvil">Download StackAnvil</h1>
         <p>
-          Every setup joins the same Bedrock servers. Pick the one that fits the way you play Java
-          Edition.
+          Install Fabric mods for in-game menus, or run ViaProxy alongside your usual Java client.
         </p>
       </div>
       <noscript>

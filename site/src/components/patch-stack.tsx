@@ -1,12 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent } from "react";
-import { stacks } from "./patch-stacks";
-
-const names: Record<string, string> = {
-  viabedrock: "ViaBedrock",
-  "viafabricplus-bedrock": "Bedrock add-on",
-  viaproxy: "ViaProxy",
-  cubeconverter: "CubeConverter",
-};
+import { projectNames as names, stacks } from "./patch-stacks";
 
 /** Stacks this small list their titles instead of a row of blocks. */
 const listLimit = 6;
