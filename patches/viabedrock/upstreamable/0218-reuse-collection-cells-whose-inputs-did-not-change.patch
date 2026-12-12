@@ -1,0 +1,1378 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 10:01:32 +0100
+Subject: [PATCH] perf(ui): reuse collection cells whose inputs did not change
+
+A screen resolve expanded every grid cell again, even when only one
+slot changed. The player inventory has 36 cells, and each resolve took
+about 14.6 ms warm. Now each program keeps the output of the outermost
+collection cells of resolve() and resolveScreen() calls. A cell is
+reused only when every input that it read still has the same value.
+
+While a cell expands, the session records each input that the cell
+reads: context and global keys, controller collections, sizes, details
+and variables, factory state, retained bindings, other controls and
+sibling sources, and windows. A cell that iterates the whole context
+records that, so any context change invalidates it. On reuse, the
+session reads each recorded input again from the live state and
+compares it with the stored copy. The key also includes the host,
+template, instance path, depth and the scope chain by value.
+
+Reuse replays the side effects of the cell in their original order:
+required definitions, missing templates, control and sibling
+registrations, and retained puts and collection resizes. Retained
+writes go through UiRetainedBindings, so its state matches a full
+resolve. A registered binding map is stored as a delta from the cell's
+context and placed again on the current context, because later cells
+read it through that context. The node budget still applies: a replay
+past MAX_SCENE_NODES stops at the same node and throws the same error.
+
+UiBindings.decorationKey() gives the inputs that decorate() reads from
+the controller and that the session cannot see. It returns null by
+default, and null turns reuse off for that controller. A ContainerUi
+subclass that overrides decorate() also gets null unless it overrides
+decorationKey(). CookingUi adds only the recipe id, which the cell's
+slot reference already covers.
+
+A key keeps up to four variants. The first resolve of a view reads
+other retained state than later ones, and a reopen starts again from
+that first state. The cache holds at most 4096 cells per program.
+
+Some cells are not stored, and they expand in full each time:
+- the controller has no decoration key, as for forms, HUD, NPC and help
+  screens;
+- the cell reads a retained key that it wrote before, or a row that its
+  own collection resize removed;
+- the cell puts a controller collection into a generated scope, or
+  holds a windowed grid that binds controller rows.
+
+Nested cells are not stored separately. Their reads belong to the
+outermost cell. Translator and program data are taken as immutable.
+
+After a change to one slot of the default player inventory, 35 of 36
+cells are reused and a warm resolve takes about 8.9 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/ContainerUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/ContainerUi.java
+index 17a5dd462d36095070311a38f42e4ebf9f782aa3..88d10bd8efe8c0d4063c25cef7ecc280d396203c 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/ContainerUi.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/ContainerUi.java
+@@ -11,6 +11,7 @@ import com.viaversion.viaversion.libs.gson.JsonObject;
+ import com.viaversion.viaversion.libs.gson.JsonPrimitive;
+ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
++import java.util.Arrays;
+ import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.List;
+@@ -820,6 +821,26 @@ public final class ContainerUi {
+             }
+         }
+ 
++        /**
++         * A subclass that overrides {@link #decorate} must also override this method, or its cells are never reused. It can
++         * build its key from {@link #containerDecorationKey}.
++         */
++        @Override
++        public Object decorationKey(final Scope scope) {
++            return this.getClass() == Controller.class ? this.containerDecorationKey(scope) : null;
++        }
++
++        /** Decorate reads the native actions flag, singleton slots, the selected item and the cell's slot reference. */
++        protected final Object containerDecorationKey(final Scope scope) {
++            final Map<String, JsonElement> singletons = new HashMap<>();
++            for (final String name : this.singletonCollections) {
++                singletons.put(name, this.collections.get(name).details().get("#item_renderer_data").deepCopy());
++            }
++            final JsonElement reference = scope == null ? null : this.variables(scope).get("#item_renderer_data");
++            return Arrays.asList(this.nativeActions, singletons, this.selectedItem == null ? null : this.selectedItem.sourceSlot,
++                    reference == null ? null : reference.deepCopy());
++        }
++
+         /**
+          * The native smithing controller (registrar 0x147097320) crosses out an empty result once all three inputs hold
+          * items (0x147122530). Each empty slot shows the overlay of the template type (0x14cc62be0): 1 for the netherite
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/CookingUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/CookingUi.java
+index 1a370874af79f3d89b847c8a2e6662f3a448bf66..3f47ceefa333ef6db6bcbc784e490b54b14d4377 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/CookingUi.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/CookingUi.java
+@@ -432,6 +432,12 @@ public final class CookingUi {
+             return values;
+         }
+ 
++        /** Decorate adds only the recipe cell's id, which the container key already covers through the cell's slot reference. */
++        @Override
++        public Object decorationKey(final Scope scope) {
++            return this.containerDecorationKey(scope);
++        }
++
+         @Override
+         public void decorate(final JsonObject node, final JsonObject control, final Map<String, JsonElement> resolved, final Scope scope) {
+             super.decorate(node, control, resolved, scope);
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
+index 3f78e2233d967dabc09d1ed8005c344225ed2591..f8fc01fc131a15ca976a78904e517b22dd0b6047 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
+@@ -19,6 +19,7 @@ import java.nio.ByteBuffer;
+ import java.nio.charset.StandardCharsets;
+ import java.security.MessageDigest;
+ import java.security.NoSuchAlgorithmException;
++import java.util.AbstractMap;
+ import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.Collections;
+@@ -31,6 +32,7 @@ import java.util.LinkedHashMap;
+ import java.util.LinkedHashSet;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Objects;
+ import java.util.Set;
+ import java.util.function.UnaryOperator;
+ import java.util.function.Predicate;
+@@ -63,6 +65,10 @@ public final class JsonUiProgram {
+      */
+     public static final int MAX_SCENE_NODES = 1 << 15;
+     public static final int MAX_PAYLOAD_BYTES = 1 << 20;
++    static final int MAX_CACHED_CELLS = 4096;
++    private static final int MAX_CELL_VARIANTS = 4;
++    // A recorded lookup of a key that is present with a null value, distinct from an absent key.
++    private static final Object PRESENT_NULL = new Object();
+     private static final int MAX_FILE_BYTES = 1 << 20;
+     private static final int MAX_VISIBILITY_CHANGES = 4;
+     // Every expanded control checks these, so they are built once rather than per node.
+@@ -84,6 +90,19 @@ public final class JsonUiProgram {
+             return this.size() > 32;
+         }
+     });
++    /**
++     * Collection cells from earlier resolves, each with every input it read. Reopening an inventory after one slot
++     * changed expands only the cells whose inputs changed. A new view of the same program reuses them as well.
++     * Each cell keeps a few variants: retained bindings make a view's first resolve read different state than the
++     * resolves after it, and a reopened view starts from that first state again.
++     */
++    private final Map<CellKey, List<CellEntry>> cells = Collections.synchronizedMap(new LinkedHashMap<>(256, 0.75F, true) {
++        @Override
++        protected boolean removeEldestEntry(final Map.Entry<CellKey, List<CellEntry>> eldest) {
++            return this.size() > MAX_CACHED_CELLS / MAX_CELL_VARIANTS;
++        }
++    });
++    private volatile boolean cellCache = true;
+     // Declaration paths and every parent path they extend, computed with the templates after loading.
+     private volatile Set<String> definitionPrefixes;
+     private volatile InheritedDefinitions nativeTemplates;
+@@ -205,8 +224,16 @@ public final class JsonUiProgram {
+         return this.translator.apply(key);
+     }
+ 
++    /** Turns reuse of collection cells on or off, so tests can compare reused resolves with full ones. */
++    void cellCache(final boolean enabled) {
++        this.cellCache = enabled;
++        if (!enabled) {
++            this.cells.clear();
++        }
++    }
++
+     public Resolution resolve(final String reference, final UiBindings bindings) {
+-        final Session session = new Session(bindings);
++        final Session session = new Session(bindings, "resolve:" + reference);
+         final JsonObject root = session.expand(reference, new JsonObject(), session.initial, null, null, 0);
+         if (root != null && UiExpression.truth(root.get("close_on_player_hurt"))) {
+             root.addProperty("native_hurt_policy", 1);
+@@ -644,7 +671,7 @@ public final class JsonUiProgram {
+     }
+ 
+     public Resolution resolveScreen(final String host, final String fallback, final UiBindings bindings) {
+-        final Session session = new Session(bindings);
++        final Session session = new Session(bindings, "screen:" + host + "|" + fallback);
+         final JsonObject screen = this.template(host, session.requiredDefinitions);
+         final Map<String, JsonElement> values = new HashMap<>(session.initial);
+         if (screen != null) {
+@@ -1371,34 +1398,101 @@ public final class JsonUiProgram {
+         return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString() ? value.getAsString() : "";
+     }
+ 
++    /** A key's value, {@link #PRESENT_NULL} for a key present with a null value, or null for an absent key. */
++    private static Object lookup(final Map<?, ? extends JsonElement> values, final Object key) {
++        final JsonElement value = values.get(key);
++        return value != null ? value : values.containsKey(key) ? PRESENT_NULL : null;
++    }
++
++    /** A copy that later changes to resolved scenes cannot reach. */
++    private static Object copy(final Object value) {
++        if (value instanceof JsonElement element) {
++            return element.deepCopy();
++        }
++        if (value instanceof Map<?, ?> map) {
++            final Map<Object, Object> result = new HashMap<>();
++            map.forEach((key, entry) -> result.put(key, copy(entry)));
++            return result;
++        }
++        if (value instanceof List<?> list) {
++            final List<Object> result = new ArrayList<>(list.size());
++            list.forEach(entry -> result.add(copy(entry)));
++            return result;
++        }
++        if (value instanceof UiBindings.Collection collection) {
++            return new UiBindings.Collection(collection.entries().stream().map(JsonUiProgram::copyValues).toList(), copyValues(collection.details()));
++        }
++        if (value instanceof UiRetainedBindings.Control control) {
++            return copyControl(control);
++        }
++        return value;
++    }
++
++    private static Map<String, JsonElement> copyValues(final Map<String, JsonElement> values) {
++        final Map<String, JsonElement> result = new HashMap<>();
++        values.forEach((key, value) -> result.put(key, value == null ? null : value.deepCopy()));
++        return result;
++    }
++
++    private static UiRetainedBindings.Control copyControl(final UiRetainedBindings.Control control) {
++        return new UiRetainedBindings.Control(control.visible(), copyValues(control.values()), copyValues(control.once()));
++    }
++
+     private final class Session {
+ 
+         private final UiBindings bindings;
+-        private final Set<String> requiredDefinitions = new LinkedHashSet<>();
+-        private final Set<String> missingTemplates = new LinkedHashSet<>();
++        // Null disables collection cell reuse for this resolve.
++        private final String cacheHost;
++        private final Set<String> requiredDefinitions = new RecordedSet(true);
++        private final Set<String> missingTemplates = new RecordedSet(false);
+         private final Map<String, JsonElement> initial = new HashMap<>(JsonUiProgram.this.globals);
+         private Map<String, Map<String, JsonElement>> controls = new HashMap<>();
+         private Map<String, JsonElement> factoryProperties = Map.of();
+         private final Map<CollectionKey, UiBindings.Collection> collections = new HashMap<>();
+         private final Map<UiBindings.Scope, UiBindings.Collection> generatedCollections = new IdentityHashMap<>();
+-        private final Map<UiBindings.Scope, Map<EngineKey, Map<String, JsonElement>>> engines = new IdentityHashMap<>();
++        private final Map<UiBindings.Scope, Map<EngineKey, Engine>> engines = new IdentityHashMap<>();
+         // Named controls under each expanding parent, in pre-order, for bindings that resolve their sibling scope.
+         private final Deque<Map<String, Map<String, JsonElement>>> siblingScopes = new ArrayDeque<>();
+         private final Deque<BindingControl> bindingControls = new ArrayDeque<>();
+         private int nodes;
++        // The outermost collection cell being expanded for reuse, which observes every input the expansion reads.
++        private Recorder recorder;
+ 
+         private Session(final UiBindings bindings) {
++            this(bindings, null);
++        }
++
++        private Session(final UiBindings bindings, final String cacheHost) {
+             this.bindings = bindings;
++            this.cacheHost = cacheHost;
+             this.initial.putAll(bindings.globals());
+         }
+ 
+-        private UiBindings.Collection collection(final String name, final UiBindings.Scope parent) {
++        /** A generated collection of an enclosing row, or a controller collection with the key that identifies it. */
++        private CollectionRef collection(final String name, final UiBindings.Scope parent) {
+             for (UiBindings.Scope candidate = parent; candidate != null; candidate = candidate.parent()) {
+                 if (name.equals(candidate.collection()) && this.generatedCollections.containsKey(candidate)) {
+-                    return this.generatedCollections.get(candidate);
++                    return new CollectionRef(this.generatedCollections.get(candidate), null, null);
+                 }
+             }
+-            return this.controllerCollection(name, this.controllerScope(parent));
++            final UiBindings.Scope controller = this.controllerScope(parent);
++            return new CollectionRef(this.controllerCollection(name, controller), name, controller);
++        }
++
++        private int size(final CollectionRef collection) {
++            final int size = collection.value().entries().size();
++            if (collection.name() != null) {
++                this.read(Read.SIZE, collection.name(), collection.parent(), null, size);
++            }
++            return size;
++        }
++
++        private Object detail(final CollectionRef collection, final String key) {
++            final Object value = lookup(collection.value().details(), key);
++            if (collection.name() != null) {
++                this.read(Read.DETAIL, collection.name(), collection.parent(), key, value);
++            }
++            return value;
+         }
+ 
+         private UiBindings.Collection controllerCollection(final String name, final UiBindings.Scope parent) {
+@@ -1413,54 +1507,393 @@ public final class JsonUiProgram {
+             if (this.generatedCollections.containsKey(scope)) {
+                 return parent;
+             }
+-            final UiBindings.Collection entries = this.controllerCollection(scope.collection(), parent);
+-            return scope.index() >= 0 && scope.index() < entries.entries().size()
++            final int size = this.size(new CollectionRef(this.controllerCollection(scope.collection(), parent), scope.collection(), parent));
++            return scope.index() >= 0 && scope.index() < size
+                     ? new UiBindings.Scope(scope.collection(), scope.index(), parent) : null;
+         }
+ 
+         private UiBindings.Scope scope(final String collection, final int index, final UiBindings.Scope parent, final UiBindings.Scope context) {
+-            final String name = collection.isEmpty() ? this.bindings.defaultCollection() : collection;
+-            final UiBindings.Collection entries = this.collection(name, this.bindings.ownsCollection(name) ? parent : context);
+-            if (index < 0 || index >= entries.entries().size()) {
++            final String name = collection.isEmpty() ? this.defaultCollection() : collection;
++            final boolean owned = this.owns(name);
++            final CollectionRef entries = this.collection(name, owned ? parent : context);
++            if (index < 0 || index >= this.size(entries)) {
+                 return null;
+             }
+             final UiBindings.Scope selected = new UiBindings.Scope(name, index, parent);
+-            if (!this.bindings.ownsCollection(name)) {
+-                this.generatedCollections.put(selected, entries);
++            if (!owned) {
++                if (entries.name() != null) {
++                    // Later rows read this controller collection through the generated scope without recording it.
++                    this.uncacheable();
++                }
++                this.generatedCollections.put(selected, entries.value());
+             }
+             return selected;
+         }
+ 
+         /** Controller values are fixed for one resolve, so each scope and collection reads them once. */
+-        private Map<String, JsonElement> engine(final UiBindings.Scope scope, final String collection, final boolean details) {
++        private Engine engine(final UiBindings.Scope scope, final String collection, final boolean details) {
+             return this.engines.computeIfAbsent(scope, ignored -> new HashMap<>())
+                     .computeIfAbsent(new EngineKey(collection, details), key -> this.resolveEngine(scope, key.collection(), key.details()));
+         }
+ 
+-        private Map<String, JsonElement> resolveEngine(final UiBindings.Scope scope, final String collection, final boolean details) {
++        /** Engine values look up each key in their sources, so a reused cell depends only on the keys it read. */
++        private Engine resolveEngine(final UiBindings.Scope scope, final String collection, final boolean details) {
+             if (collection.isEmpty()) {
+-                final Map<String, JsonElement> values = new HashMap<>(this.bindings.bindings(this.controllerScope(scope)));
+-                if (scope != null && this.generatedCollections.containsKey(scope)) {
+-                    values.put("#collection_index", new JsonPrimitive(scope.index()));
+-                }
+-                return values;
++                final UiBindings.Scope controller = this.controllerScope(scope);
++                final Map<String, JsonElement> values = this.bindings.bindings(controller);
++                final JsonPrimitive index = scope != null && this.generatedCollections.containsKey(scope) ? new JsonPrimitive(scope.index()) : null;
++                return key -> index != null && key.equals("#collection_index") ? index : this.bound(controller, values, key);
+             }
+             for (UiBindings.Scope candidate = scope; !details && candidate != null; candidate = candidate.parent()) {
+                 if (candidate.collection().equals(collection)) {
+                     if (this.generatedCollections.containsKey(candidate)) {
+-                        final Map<String, JsonElement> values = new HashMap<>(this.bindings.globals());
+-                        values.putAll(this.generatedCollections.get(candidate).entries().get(candidate.index()));
+-                        return values;
++                        final Map<String, JsonElement> entry = this.generatedCollections.get(candidate).entries().get(candidate.index());
++                        return key -> {
++                            final Object value = lookup(entry, key);
++                            return value != null ? value : this.global(key);
++                        };
+                     }
+-                    return this.bindings.bindings(this.controllerScope(candidate));
++                    final UiBindings.Scope controller = this.controllerScope(candidate);
++                    final Map<String, JsonElement> values = this.bindings.bindings(controller);
++                    return key -> this.bound(controller, values, key);
+                 }
+             }
+-            final UiBindings.Collection entries = this.collection(collection, scope);
+-            final Map<String, JsonElement> values = new HashMap<>(this.bindings.globals());
+-            values.putAll(entries.details());
++            final CollectionRef entries = this.collection(collection, scope);
++            return key -> {
++                final Object value = this.detail(entries, key);
++                return value != null ? value : this.global(key);
++            };
++        }
++
++        private Object bound(final UiBindings.Scope scope, final Map<String, JsonElement> values, final String key) {
++            final Object value = lookup(values, key);
++            this.read(Read.BINDING, scope, key, null, value);
++            return value;
++        }
++
++        private Object global(final String key) {
++            final Object value = lookup(this.bindings.globals(), key);
++            this.read(Read.GLOBAL, key, null, null, value);
++            return value;
++        }
++
++        private void read(final Read kind, final Object first, final Object second, final Object third, final Object value) {
++            final Recorder recorder = this.recorder;
++            if (recorder != null) {
++                recorder.read(new Query(kind, first, second, third), value);
++            }
++        }
++
++        private void uncacheable() {
++            if (this.recorder != null) {
++                this.recorder.abandon();
++            }
++        }
++
++        private String defaultCollection() {
++            final String name = this.bindings.defaultCollection();
++            this.read(Read.DEFAULT_COLLECTION, null, null, null, name);
++            return name;
++        }
++
++        private boolean owns(final String name) {
++            final boolean owned = this.bindings.ownsCollection(name);
++            this.read(Read.OWNS, name, null, null, owned);
++            return owned;
++        }
++
++        private Map<String, JsonElement> variables(final UiBindings.Scope scope) {
++            final Map<String, JsonElement> variables = this.bindings.variables(scope);
++            this.read(Read.VARIABLES, scope, null, null, variables);
++            return variables;
++        }
++
++        private Map<String, JsonElement> controlBindings(final String name) {
++            final Map<String, JsonElement> values = this.bindings.controlBindings(name);
++            this.read(Read.CONTROL_BINDINGS, name, null, null, values);
+             return values;
+         }
+ 
++        private JsonElement globalValue(final String key) {
++            return this.global(key) instanceof JsonElement value ? value : null;
++        }
++
++        private UiRetainedBindings retained() {
++            final UiRetainedBindings retained = this.bindings.retainedBindings();
++            this.read(Read.RETAINED_STATE, null, null, null, retained != null);
++            return retained;
++        }
++
++        private UiRetainedBindings.Control retainedControl(final UiRetainedBindings retained, final String key) {
++            final UiRetainedBindings.Control control = retained.get(key);
++            final Recorder recorder = this.recorder;
++            if (recorder != null) {
++                if (recorder.retainedKeys.contains(key) || recorder.resizedRows.stream().anyMatch(rows -> rows.test(key))) {
++                    // This cell's own write or row removal decides the value, and the outcome of either depends on
++                    // retained state the cell does not read, such as the control limit or an earlier size.
++                    recorder.abandon();
++                } else {
++                    recorder.read(new Query(Read.RETAINED, key, null, null), control);
++                }
++            }
++            return control;
++        }
++
++        private void putRetained(final UiRetainedBindings retained, final String key, final UiRetainedBindings.Control control) {
++            retained.put(key, control);
++            final Recorder recorder = this.recorder;
++            if (recorder != null) {
++                recorder.retainedKeys.add(key);
++                recorder.event(new RetainedPut(this.nodes - recorder.nodes, key, control));
++            }
++        }
++
++        private void resizeRetained(final UiRetainedBindings retained, final String path, final String collection,
++                                    final UiBindings.Scope parent, final String factorySuffix, final int size) {
++            retained.resizeCollection(path, collection, parent, factorySuffix, size);
++            final Recorder recorder = this.recorder;
++            if (recorder != null) {
++                recorder.resizedRows.add(UiRetainedBindings.removedRows(path, collection, parent, factorySuffix, size));
++                recorder.event(new RetainedResize(this.nodes - recorder.nodes, path, collection, parent, factorySuffix, size));
++            }
++        }
++
++        private void decorate(final JsonObject node, final JsonObject control, final Map<String, JsonElement> values, final UiBindings.Scope scope) {
++            final Recorder recorder = this.recorder;
++            if (recorder != null && recorder.cacheable) {
++                Object key;
++                try {
++                    key = this.bindings.decorationKey(scope);
++                } catch (final RuntimeException unavailable) {
++                    key = null;
++                }
++                if (key == null) {
++                    recorder.abandon();
++                } else {
++                    recorder.read(new Query(Read.DECORATION, scope, null, null), key);
++                }
++            }
++            this.bindings.decorate(node, control, values, scope);
++        }
++
++        private void putControl(final String name, final Map<String, JsonElement> registered) {
++            this.controls.put(name, registered);
++            final Recorder recorder = this.recorder;
++            if (recorder != null) {
++                recorder.writtenControls.computeIfAbsent(this.controls, ignored -> new HashSet<>()).add(name);
++                // A factory instance expands over a copy of the controls, which it discards afterwards.
++                if (this.controls == recorder.controls) {
++                    recorder.event(new ControlPut(this.nodes - recorder.nodes, name, registered));
++                }
++            }
++        }
++
++        private void putSibling(final String name, final Map<String, JsonElement> registered) {
++            final Recorder recorder = this.recorder;
++            if (recorder != null && recorder.siblings != null) {
++                if (!recorder.siblings.containsKey(name)) {
++                    recorder.ownedSiblings.add(name);
++                }
++                recorder.event(new SiblingPut(this.nodes - recorder.nodes, name, registered));
++            }
++            for (final Map<String, Map<String, JsonElement>> siblings : this.siblingScopes) {
++                siblings.putIfAbsent(name, registered);
++            }
++        }
++
++        /** The control registered under this name, or the fallback, recording a read of a control outside the cell. */
++        private Map<String, JsonElement> controlSource(final String name, final Map<String, JsonElement> fallback) {
++            final Map<String, JsonElement> found = this.controls.get(name);
++            final Recorder recorder = this.recorder;
++            if (recorder == null || recorder.writtenControls.getOrDefault(this.controls, Set.of()).contains(name)) {
++                return found != null ? found : fallback;
++            }
++            recorder.read(new Query(Read.CONTROL, name, null, null), found != null);
++            return found != null ? recorder.recording(found, Read.CONTROL_VALUE, Read.CONTROL_VALUES, name) : fallback;
++        }
++
++        /** Only the frame of the grid that holds a cell is outside it; the cell pushes every deeper frame itself. */
++        private Map<String, JsonElement> sibling(final Map<String, Map<String, JsonElement>> siblings, final String name) {
++            final Map<String, JsonElement> found = siblings.get(name);
++            final Recorder recorder = this.recorder;
++            if (recorder == null || siblings != recorder.siblings) {
++                return found;
++            }
++            if (recorder.ownedSiblings.contains(name)) {
++                // The cell registered this control because the frame did not hold one yet.
++                recorder.read(new Query(Read.SIBLING, name, null, null), false);
++                return found;
++            }
++            recorder.read(new Query(Read.SIBLING, name, null, null), found != null);
++            return found == null ? null : recorder.recording(found, Read.SIBLING_VALUE, Read.SIBLING_VALUES, name);
++        }
++
++        /**
++         * Expands one collection cell, or replays an earlier expansion of it when every input that expansion read is
++         * unchanged. Only the outermost cell records, so a nested cell's reads belong to the cell that contains it.
++         */
++        private JsonObject cell(final String template, final Map<String, JsonElement> values, final UiBindings.Scope scope, final int depth) {
++            List<Object> chain = null;
++            if (this.cacheHost != null && this.recorder == null && JsonUiProgram.this.cellCache) {
++                try {
++                    chain = this.chain(scope);
++                } catch (final RuntimeException unavailable) {
++                    // The expansion below reports the same failure where it occurs.
++                }
++            }
++            if (chain == null) {
++                final Map<String, JsonElement> context = new UiBindingValues(values);
++                context.put("#collection_index", new JsonPrimitive(scope.index()));
++                return this.expandChild(template, new JsonObject(), context, scope, null, depth);
++            }
++            final Map<String, JsonElement> frozen = UiBindingValues.frozen(values);
++            final CellKey key = new CellKey(this.cacheHost, UiExpression.text(frozen.get("$__instance_path")), template, scope, depth);
++            for (final CellEntry cached : JsonUiProgram.this.cells.getOrDefault(key, List.of())) {
++                if (this.reusable(cached, frozen, chain)) {
++                    return this.replay(cached, frozen);
++                }
++            }
++            final Recorder recorder = new Recorder(frozen, this.nodes, this.controls, this.factoryProperties, this.siblingScopes.peek());
++            final Map<String, JsonElement> context = UiBindingValues.adopting(recorder.context);
++            context.put("#collection_index", new JsonPrimitive(scope.index()));
++            recorder.active = true;
++            this.recorder = recorder;
++            final JsonObject child;
++            try {
++                child = this.expandChild(template, new JsonObject(), context, scope, null, depth);
++            } finally {
++                recorder.active = false;
++                this.recorder = null;
++            }
++            if (recorder.cacheable) {
++                final CellEntry entry = recorder.entry(child, chain, this.nodes);
++                JsonUiProgram.this.cells.compute(key, (ignored, variants) -> {
++                    final List<CellEntry> result = new ArrayList<>(MAX_CELL_VARIANTS);
++                    result.add(entry);
++                    if (variants != null) {
++                        result.addAll(variants.subList(0, Math.min(variants.size(), MAX_CELL_VARIANTS - 1)));
++                    }
++                    return List.copyOf(result);
++                });
++            }
++            return child;
++        }
++
++        /** The generated rows and controller scope of each enclosing row, which the cell reads without recording. */
++        private List<Object> chain(final UiBindings.Scope scope) {
++            final List<Object> chain = new ArrayList<>();
++            for (UiBindings.Scope level = scope; level != null; level = level.parent()) {
++                chain.add(this.generatedCollections.get(level));
++                chain.add(this.controllerScope(level));
++            }
++            return chain;
++        }
++
++        private boolean reusable(final CellEntry entry, final Map<String, JsonElement> context, final List<Object> chain) {
++            if (!entry.chain().equals(chain)) {
++                return false;
++            }
++            final Map<UiBindings.Scope, Map<String, JsonElement>> bound = new HashMap<>();
++            try {
++                for (final Map.Entry<Query, Object> read : entry.reads().entrySet()) {
++                    if (!Objects.equals(this.evaluate(read.getKey(), context, bound), read.getValue())) {
++                        return false;
++                    }
++                }
++            } catch (final RuntimeException unavailable) {
++                // A full expansion reports the failure where it occurs.
++                return false;
++            }
++            return true;
++        }
++
++        /** Repeats a recorded read against the state at the cell, before the cell would change any of it. */
++        private Object evaluate(final Query query, final Map<String, JsonElement> context, final Map<UiBindings.Scope, Map<String, JsonElement>> bound) {
++            final Object first = query.first();
++            return switch (query.kind()) {
++                case CONTEXT -> lookup(context, first);
++                case CONTEXT_ALL -> new HashMap<>(context);
++                case GLOBAL -> lookup(this.bindings.globals(), first);
++                case GLOBALS -> new HashMap<>(this.bindings.globals());
++                case BINDING -> lookup(bound.computeIfAbsent((UiBindings.Scope) first, this.bindings::bindings), query.second());
++                case VARIABLES -> this.bindings.variables((UiBindings.Scope) first);
++                case SIZE -> this.controllerCollection((String) first, (UiBindings.Scope) query.second()).entries().size();
++                case DETAIL -> lookup(this.controllerCollection((String) first, (UiBindings.Scope) query.second()).details(), query.third());
++                case OWNS -> this.bindings.ownsCollection((String) first);
++                case DEFAULT_COLLECTION -> this.bindings.defaultCollection();
++                case WINDOW -> this.bindings.window((String) first, (String) query.second(), (UiBindings.Scope) query.third());
++                case CONTROL_BINDINGS -> this.bindings.controlBindings((String) first);
++                case FACTORY_INSTANCES -> this.bindings.factoryInstances((String) first, (UiBindings.Scope) query.second());
++                case FACTORY_KEY -> this.bindings.factoryKey();
++                case CREATES_FACTORY_CONTROL -> this.bindings.createsFactoryControl((String) first);
++                case FACTORY_PROPERTIES -> new HashMap<>(this.factoryProperties);
++                case RETAINED_STATE -> this.bindings.retainedBindings() != null;
++                case RETAINED -> {
++                    final UiRetainedBindings retained = this.bindings.retainedBindings();
++                    yield retained == null ? null : retained.get((String) first);
++                }
++                case DECORATION -> this.bindings.decorationKey((UiBindings.Scope) first);
++                case CONTROL -> this.controls.get(first) != null;
++                case CONTROL_VALUE -> {
++                    final Map<String, JsonElement> control = this.controls.get(first);
++                    yield control == null ? null : lookup(control, query.second());
++                }
++                case CONTROL_VALUES -> {
++                    final Map<String, JsonElement> control = this.controls.get(first);
++                    yield control == null ? null : new HashMap<>(control);
++                }
++                case SIBLING -> {
++                    final Map<String, Map<String, JsonElement>> siblings = this.siblingScopes.peek();
++                    yield siblings != null && siblings.get(first) != null;
++                }
++                case SIBLING_VALUE -> {
++                    final Map<String, Map<String, JsonElement>> siblings = this.siblingScopes.peek();
++                    final Map<String, JsonElement> sibling = siblings == null ? null : siblings.get(first);
++                    yield sibling == null ? null : lookup(sibling, query.second());
++                }
++                case SIBLING_VALUES -> {
++                    final Map<String, Map<String, JsonElement>> siblings = this.siblingScopes.peek();
++                    final Map<String, JsonElement> sibling = siblings == null ? null : siblings.get(first);
++                    yield sibling == null ? null : new HashMap<>(sibling);
++                }
++            };
++        }
++
++        /**
++         * Applies a reused cell's effects in their original order. A scene over the node limit fails after the same
++         * effects a full expansion applies before its failing node.
++         */
++        private JsonObject replay(final CellEntry entry, final Map<String, JsonElement> context) {
++            final int budget = MAX_SCENE_NODES - this.nodes;
++            final Map<StoredMap, Map<String, JsonElement>> registered = new IdentityHashMap<>();
++            for (final CellEvent event : entry.events()) {
++                if (event.nodes() > budget) {
++                    break;
++                }
++                switch (event) {
++                    case Required required -> this.requiredDefinitions.add(required.name());
++                    case Missing missing -> this.missingTemplates.add(missing.name());
++                    case ControlPut put -> this.controls.put(put.name(),
++                            registered.computeIfAbsent((StoredMap) put.value(), stored -> stored.restore(context)));
++                    case SiblingPut put -> {
++                        final Map<String, JsonElement> control = registered.computeIfAbsent((StoredMap) put.value(), stored -> stored.restore(context));
++                        for (final Map<String, Map<String, JsonElement>> siblings : this.siblingScopes) {
++                            siblings.putIfAbsent(put.name(), control);
++                        }
++                    }
++                    case RetainedPut put -> this.bindings.retainedBindings().put(put.key(), copyControl(put.control()));
++                    case RetainedResize resize -> this.bindings.retainedBindings().resizeCollection(resize.path(), resize.collection(),
++                            resize.parent(), resize.factorySuffix(), resize.size());
++                }
++            }
++            if (entry.nodes() > budget) {
++                this.nodes = MAX_SCENE_NODES + 1;
++                throw new IllegalArgumentException("UI scene exceeds limits");
++            }
++            this.nodes += entry.nodes();
++            return entry.node() == null ? null : entry.node().deepCopy();
++        }
++
+         private JsonObject expand(final String reference, final JsonObject overrides,
+                                   final Map<String, JsonElement> inherited, final UiBindings.Scope scope, final ManualGrid parentGrid, final int depth) {
+             if (++this.nodes > MAX_SCENE_NODES || depth > 64) {
+@@ -1554,14 +1987,14 @@ public final class JsonUiProgram {
+                 final String collection = control.has("collection_name")
+                         ? UiExpression.text(collectionName(control.get("collection_name"), values))
+                         : values.containsKey("$__collection_name") ? UiExpression.text(values.get("$__collection_name"))
+-                        : scope == null ? this.bindings.defaultCollection() : scope.collection();
++                        : scope == null ? this.defaultCollection() : scope.collection();
+                 final UiBindings.Scope parent = scope != null && collection.equals(scope.collection()) ? scope.parent() : scope;
+                 selectedScope = this.scope(collection, collectionIndex.getAsInt(), parent, scope);
+             } else {
+                 selectedScope = scope;
+             }
+-            this.bindings.variables(this.controllerScope(scope)).keySet().forEach(values::remove);
+-            values.putAll(this.bindings.variables(this.controllerScope(selectedScope)));
++            this.variables(this.controllerScope(scope)).keySet().forEach(values::remove);
++            values.putAll(this.variables(this.controllerScope(selectedScope)));
+             if (selectedScope != null && this.generatedCollections.containsKey(selectedScope)) {
+                 values.put("#collection_index", new JsonPrimitive(selectedScope.index()));
+             }
+@@ -1576,19 +2009,17 @@ public final class JsonUiProgram {
+                     ? resolveValue(control.get("propagate_alpha"), values, 0) : new JsonPrimitive(false));
+             final Set<String> bound = this.bind(control, name, values, selectedScope);
+             final String componentAlias = UiExpression.text(resolveValue(control.get("toggle_view_binding_name"), values, 0));
+-            final var componentState = this.bindings.controlBindings(componentAlias.isEmpty() ? name : componentAlias);
++            final var componentState = this.controlBindings(componentAlias.isEmpty() ? name : componentAlias);
+             values.putAll(componentState);
+             bound.addAll(componentState.keySet());
+             final boolean visible = parentVisible && UiExpression.truth(values.get("#visible"));
+             values.put("$__effective_visible", new JsonPrimitive(visible));
+             final Map<String, JsonElement> registered = values.snapshot();
+-            this.controls.put(name, registered);
+-            for (final Map<String, Map<String, JsonElement>> siblings : this.siblingScopes) {
+-                siblings.putIfAbsent(name, registered);
+-            }
++            this.putControl(name, registered);
++            this.putSibling(name, registered);
+             final String toggleAlias = UiExpression.text(resolveValue(control.get("toggle_view_binding_name"), values, 0));
+             if (!toggleAlias.isEmpty()) {
+-                this.controls.put(toggleAlias, registered);
++                this.putControl(toggleAlias, registered);
+             }
+             // Native evaluates ignored before the control's own variables apply, including its own |default ones.
+             if (UiExpression.truth(resolveValue(control.get("ignored"), inherited, 0))) {
+@@ -1765,7 +2196,7 @@ public final class JsonUiProgram {
+                     node.addProperty("font_line_height", lineHeight);
+                 }
+             }
+-            this.bindings.decorate(node, control, values, this.controllerScope(selectedScope));
++            this.decorate(node, control, values, this.controllerScope(selectedScope));
+             final JsonArray children = new JsonArray();
+             if (!visible && !stateBranch) {
+                 // Ordinary hidden controls do not activate their descendants.
+@@ -1986,6 +2417,9 @@ public final class JsonUiProgram {
+                     result.put(key, value);
+                 }
+             });
++            if (this.recorder != null) {
++                this.read(Read.GLOBALS, null, null, null, new HashMap<>(this.bindings.globals()));
++            }
+             this.bindings.globals().forEach((key, value) -> {
+                 if (key.startsWith("$")) {
+                     result.put(key, value);
+@@ -2026,7 +2460,9 @@ public final class JsonUiProgram {
+             final JsonElement controlIds = resolveValue(factory.get("control_ids"), values, 0);
+             node.addProperty("factory_name", UiExpression.text(resolveValue(factory.get("name"), values, 0)));
+             final String name = string(node, "factory_name").isEmpty() ? string(node, "name") : string(node, "factory_name");
+-            final List<UiFactoryInstances.Instance> instances = this.bindings.factoryInstances(name, this.controllerScope(scope));
++            final UiBindings.Scope controller = this.controllerScope(scope);
++            final List<UiFactoryInstances.Instance> instances = this.bindings.factoryInstances(name, controller);
++            this.read(Read.FACTORY_INSTANCES, name, controller, null, instances);
+             if (instances != null) {
+                 node.addProperty("factory_name", name);
+                 final Set<Long> identities = new HashSet<>();
+@@ -2056,14 +2492,16 @@ public final class JsonUiProgram {
+                     }
+                 } else {
+                     final JsonElement length = node.has("collection_length") ? values.get("#collection_length")
+-                            : this.bindings.globals().get("#collection_length");
++                            : this.globalValue("#collection_length");
+                     this.collection(reference, children, this.created(values, owner), scope, string(node, "collection_name"), depth,
+                             length == null ? null : collectionCount(length));
+                 }
+             } else if (controlIds.isJsonObject()) {
+                 final JsonObject ids = controlIds.getAsJsonObject();
+                 if ("factory".equals(string(node, "type"))) {
+-                    final JsonElement selected = ids.get(this.bindings.factoryKey());
++                    final String factoryKey = this.bindings.factoryKey();
++                    this.read(Read.FACTORY_KEY, null, null, null, factoryKey);
++                    final JsonElement selected = ids.get(factoryKey);
+                     if (selected != null) {
+                         final JsonObject child = this.expandChild(UiExpression.text(resolveValue(selected, values, 0)), new JsonObject(), this.created(values, owner), scope, null, depth + 1);
+                         if (child != null) {
+@@ -2072,7 +2510,7 @@ public final class JsonUiProgram {
+                     }
+                 } else {
+                     final JsonElement collection = node.has("collection_length") ? values.get("#collection_length")
+-                            : this.bindings.globals().get("#collection_length");
++                            : this.globalValue("#collection_length");
+                     final JsonElement entries = collection != null && collection.isJsonArray() ? collection
+                             : values.get(UiExpression.text(collection));
+                     if (entries != null && entries.isJsonArray()) {
+@@ -2112,8 +2550,10 @@ public final class JsonUiProgram {
+             }
+             final String[] reference = substitute(UiExpression.text(resolveValue(template, values, 0)), values).split("@", 2);
+             final String declared = reference[reference.length - 1];
+-            if (!this.bindings.createsFactoryControl(declared.contains(".") ? declared
+-                    : UiExpression.text(values.get("$__namespace")) + "." + declared)) {
++            final String definition = declared.contains(".") ? declared : UiExpression.text(values.get("$__namespace")) + "." + declared;
++            final boolean creates = this.bindings.createsFactoryControl(definition);
++            this.read(Read.CREATES_FACTORY_CONTROL, definition, null, null, creates);
++            if (!creates) {
+                 return;
+             }
+             final Map<String, JsonElement> context = this.created(values, owner);
+@@ -2126,6 +2566,9 @@ public final class JsonUiProgram {
+             this.factoryProperties = new HashMap<>();
+             properties.entrySet().forEach(entry -> this.factoryProperties.put(entry.getKey(), entry.getValue()));
+             this.controls = new HashMap<>(previousControls);
++            if (this.recorder != null) {
++                this.recorder.copiedControls(previousControls, this.controls);
++            }
+             try {
+                 final JsonObject child = this.expandChild(UiExpression.text(resolveValue(template, context, 0)), new JsonObject(), context, scope, null, depth + 1);
+                 if (child != null) {
+@@ -2151,7 +2594,7 @@ public final class JsonUiProgram {
+             final String namespace = UiExpression.text(values.get("$__namespace"));
+             final String template = reference.contains(".") || namespace.isEmpty() ? reference : namespace + "." + reference;
+             final String declaredCollection = string(node, "collection_name");
+-            final String collection = declaredCollection.isEmpty() ? this.bindings.defaultCollection() : declaredCollection;
++            final String collection = declaredCollection.isEmpty() ? this.defaultCollection() : declaredCollection;
+             final int[] declaredDimensions = node.has("grid_dimensions") && Set.of("", "none").contains(string(node, "grid_rescaling_type"))
+                     ? integerPair(node.get("grid_dimensions"), "grid dimensions") : null;
+             final boolean fixedDimensions = declaredDimensions != null && declaredDimensions[0] > 0 && declaredDimensions[1] > 0;
+@@ -2159,7 +2602,7 @@ public final class JsonUiProgram {
+                     ? collectionCount(node.get("collection_length")) : null;
+             // Native fixed grids populate their declared cells; the maximum is an input to rescaling.
+             if (!fixedDimensions && node.has("maximum_grid_items") && !node.get("maximum_grid_items").isJsonNull()) {
+-                limit = Math.min(limit == null ? this.collection(collection, scope).entries().size() : limit,
++                limit = Math.min(limit == null ? this.size(this.collection(collection, scope)) : limit,
+                         collectionCount(node.get("maximum_grid_items")));
+             } else if (!fixedDimensions && Set.of("horizontal", "vertical").contains(string(node, "grid_rescaling_type"))) {
+                 // The native grid field defaults to 0. A property-bag #maximum_grid_items or a binding that never
+@@ -2168,15 +2611,17 @@ public final class JsonUiProgram {
+             }
+             if (fixedDimensions) {
+                 final int capacity = (int) Math.min(MAX_NODES, (long) declaredDimensions[0] * declaredDimensions[1]);
+-                limit = Math.min(limit == null ? this.collection(collection, scope).entries().size() : limit, capacity);
++                limit = Math.min(limit == null ? this.size(this.collection(collection, scope)) : limit, capacity);
+             }
+             final String key = UiExpression.text(values.get("$__instance_path"));
+-            final UiBindings.Window window = this.bindings.window(key, collection, this.controllerScope(scope));
++            final UiBindings.Scope controller = this.controllerScope(scope);
++            final UiBindings.Window window = this.bindings.window(key, collection, controller);
++            this.read(Read.WINDOW, key, collection, controller, window);
+             final List<UiBindings.Scope> rows = this.collectionScopes(collection, scope, limit);
+-            final UiRetainedBindings retainedBindings = this.bindings.retainedBindings();
++            final UiRetainedBindings retainedBindings = this.retained();
+             if (retainedBindings != null) {
+                 final JsonElement instance = values.get("$__factory_instance");
+-                retainedBindings.resizeCollection(key, collection, scope, instance == null ? "" : "|" + UiExpression.text(instance), rows.size());
++                this.resizeRetained(retainedBindings, key, collection, scope, instance == null ? "" : "|" + UiExpression.text(instance), rows.size());
+             }
+             if (window == null) {
+                 this.collection(template, children, values, rows, depth);
+@@ -2190,7 +2635,12 @@ public final class JsonUiProgram {
+                 throw new IllegalArgumentException("Unsupported windowed UI grid geometry");
+             }
+             final Set<String> rowBindings = new HashSet<>();
+-            for (final var entry : this.collection(collection, scope).entries()) {
++            final CollectionRef entries = this.collection(collection, scope);
++            if (entries.name() != null) {
++                // The geometry check reads every row of a controller collection.
++                this.uncacheable();
++            }
++            for (final var entry : entries.value().entries()) {
+                 rowBindings.addAll(entry.keySet());
+             }
+             rowBindings.add("#collection_index");
+@@ -2224,9 +2674,7 @@ public final class JsonUiProgram {
+             node.add("collection_cell_size", size);
+             for (final int index : window.indices(rows.size())) {
+                 final var childScope = rows.get(index);
+-                final Map<String, JsonElement> context = new UiBindingValues(values);
+-                context.put("#collection_index", new JsonPrimitive(childScope.index()));
+-                final JsonObject child = this.expandChild(template, new JsonObject(), context, childScope, null, depth + 1);
++                final JsonObject child = this.cell(template, values, childScope, depth + 1);
+                 if (child == null || !child.get("size").equals(size)) {
+                     throw new IllegalArgumentException("Windowed UI grid cell geometry changed");
+                 }
+@@ -2334,9 +2782,7 @@ public final class JsonUiProgram {
+                 throw new IllegalArgumentException("Empty UI collection template");
+             }
+             for (final UiBindings.Scope childScope : rows) {
+-                final Map<String, JsonElement> context = new UiBindingValues(values);
+-                context.put("#collection_index", new JsonPrimitive(childScope.index()));
+-                final JsonObject child = this.expandChild(template, new JsonObject(), context, childScope, null, depth + 1);
++                final JsonObject child = this.cell(template, values, childScope, depth + 1);
+                 if (child != null) {
+                     children.add(child);
+                 }
+@@ -2344,8 +2790,8 @@ public final class JsonUiProgram {
+         }
+ 
+         private List<UiBindings.Scope> collectionScopes(final String collection, final UiBindings.Scope scope, final Integer count) {
+-            final String name = collection.isEmpty() ? this.bindings.defaultCollection() : collection;
+-            final boolean generated = count != null && !this.bindings.ownsCollection(name);
++            final String name = collection.isEmpty() ? this.defaultCollection() : collection;
++            final boolean generated = count != null && !this.owns(name);
+             final UiBindings.Collection entries;
+             if (generated) {
+                 if (count > MAX_NODES) {
+@@ -2354,7 +2800,9 @@ public final class JsonUiProgram {
+                 entries = new UiBindings.Collection(IntStream.range(0, count)
+                         .mapToObj(index -> Map.<String, JsonElement>of("#collection_index", new JsonPrimitive(index))).toList(), Map.of());
+             } else {
+-                entries = this.collection(name, scope);
++                final CollectionRef source = this.collection(name, scope);
++                this.size(source);
++                entries = source.value();
+             }
+             if (entries.entries().size() > MAX_NODES) {
+                 throw new IllegalArgumentException("UI collection exceeds limits");
+@@ -2383,14 +2831,15 @@ public final class JsonUiProgram {
+          */
+         private Map<String, JsonElement> siblingSource(final String sourceControl, final String name, final Map<String, JsonElement> values) {
+             final Map<String, Map<String, JsonElement>> siblings = this.siblingScopes.peek();
+-            if (siblings != null && siblings.containsKey(sourceControl)) {
+-                return siblings.get(sourceControl);
++            final Map<String, JsonElement> sibling = siblings == null ? null : this.sibling(siblings, sourceControl);
++            if (sibling != null) {
++                return sibling;
+             }
+             if (sourceControl.equals(name)) {
+                 return values;
+             }
+             final Map<String, JsonElement> child = this.childSource(sourceControl, values);
+-            return child != null ? child : this.controls.getOrDefault(sourceControl, values);
++            return child != null ? child : this.controlSource(sourceControl, values);
+         }
+ 
+         /**
+@@ -2464,6 +2913,9 @@ public final class JsonUiProgram {
+                     }
+                 }
+             }
++            if (this.recorder != null && this.factoryProperties == this.recorder.factoryProperties) {
++                this.read(Read.FACTORY_PROPERTIES, null, null, null, new HashMap<>(this.factoryProperties));
++            }
+             values.putAll(this.factoryProperties);
+             bound.addAll(this.factoryProperties.keySet());
+             final JsonElement bindings = control.has("bindings") && control.get("bindings").isJsonArray()
+@@ -2505,7 +2957,7 @@ public final class JsonUiProgram {
+                     bound.add("#" + prefix + "collection_index");
+                 }
+             }
+-            final UiRetainedBindings retained = this.bindings.retainedBindings();
++            final UiRetainedBindings retained = this.retained();
+             final List<JsonObject> ordered = new ArrayList<>();
+             final Set<JsonObject> conditioned = Collections.newSetFromMap(new IdentityHashMap<>());
+             final Set<JsonObject> once = Collections.newSetFromMap(new IdentityHashMap<>());
+@@ -2531,7 +2983,7 @@ public final class JsonUiProgram {
+             final JsonElement instance = values.get("$__factory_instance");
+             final String key = UiExpression.text(values.get("$__instance_path")) + "|" + scope
+                     + (instance == null ? "" : "|" + UiExpression.text(instance));
+-            final UiRetainedBindings.Control previous = retained.get(key);
++            final UiRetainedBindings.Control previous = this.retainedControl(retained, key);
+             final UiRetainedBindings.Control state = previous == null ? UiRetainedBindings.Control.created() : previous;
+             final Map<String, JsonElement> kept = new HashMap<>(state.values());
+             final Map<String, JsonElement> evaluated = new HashMap<>(state.once());
+@@ -2566,7 +3018,7 @@ public final class JsonUiProgram {
+                     }
+                 }
+             }
+-            retained.put(key, new UiRetainedBindings.Control(visible, kept, evaluated));
++            this.putRetained(retained, key, new UiRetainedBindings.Control(visible, kept, evaluated));
+             return bound;
+         }
+ 
+@@ -2600,8 +3052,8 @@ public final class JsonUiProgram {
+             final String sourceControl = bindingName(binding, "source_control_name", values);
+             Map<String, JsonElement> source = sourceControl.isEmpty() ? values
+                     : UiExpression.truth(resolveValue(binding.get("resolve_sibling_scope"), values, 0))
+-                    ? this.siblingSource(sourceControl, name, values) : this.controls.getOrDefault(sourceControl, values);
+-            final var componentState = this.bindings.controlBindings(sourceControl);
++                    ? this.siblingSource(sourceControl, name, values) : this.controlSource(sourceControl, values);
++            final var componentState = this.controlBindings(sourceControl);
+             if (!sourceControl.isEmpty() && !componentState.isEmpty()) {
+                 source = new HashMap<>(source);
+                 source.putAll(componentState);
+@@ -2611,18 +3063,20 @@ public final class JsonUiProgram {
+                 return null;
+             }
+             final String collection = bindingName(binding, "binding_collection_name", values);
+-            final Map<String, JsonElement> engine = this.engine(scope, collection, "collection_details".equals(bindingType));
++            final Engine engine = this.engine(scope, collection, "collection_details".equals(bindingType));
+             final String target = binding.has("target_property_name") ? bindingName(binding, "target_property_name", values)
+                     : binding.has("binding_name_override") ? bindingName(binding, "binding_name_override", values) : expression;
++            final boolean controllerValue = !"view".equals(bindingType) && sourceControl.isEmpty();
++            final Object engineValue = controllerValue ? engine.lookup(expression) : null;
+             // A controller that supplies no value has not updated this control's authored default.
+-            if (!"view".equals(bindingType) && sourceControl.isEmpty() && expression.startsWith("#")
+-                    && !engine.containsKey(expression) && !source.containsKey(expression)
++            if (controllerValue && expression.startsWith("#")
++                    && engineValue == null && !source.containsKey(expression)
+                     && propertyBag.isJsonObject() && propertyBag.getAsJsonObject().has(target)) {
+                 return null;
+             }
+             final JsonElement value;
+-            if (!"view".equals(bindingType) && sourceControl.isEmpty() && engine.containsKey(expression)) {
+-                value = engine.get(expression);
++            if (controllerValue && engineValue != null) {
++                value = engineValue instanceof JsonElement element ? element : null;
+             } else {
+                 try {
+                     value = resolveValue(new JsonPrimitive(expression), source, 0);
+@@ -2649,10 +3103,235 @@ public final class JsonUiProgram {
+                     : binding.has("binding_name_override") ? bindingName(binding, "binding_name_override", values) : expression;
+         }
+ 
++        /** Requirement sets that report additions to the recording cell. */
++        private final class RecordedSet extends LinkedHashSet<String> {
++
++            private final boolean required;
++
++            private RecordedSet(final boolean required) {
++                this.required = required;
++            }
++
++            @Override
++            public boolean add(final String name) {
++                final Recorder recorder = Session.this.recorder;
++                if (recorder != null) {
++                    final int nodes = Session.this.nodes - recorder.nodes;
++                    recorder.event(this.required ? new Required(nodes, name) : new Missing(nodes, name));
++                }
++                return super.add(name);
++            }
++        }
++
+         private record BindingControl(JsonObject control, UiBindings.Scope scope) {
+         }
+     }
+ 
++    /** Engine values of one scope and collection. */
++    private interface Engine {
++        /** The value as {@link #lookup(Map, Object)} reports it. */
++        Object lookup(String key);
++    }
++
++    /** A collection with the controller name and parent scope that identify it, or null ones for generated rows. */
++    private record CollectionRef(UiBindings.Collection value, String name, UiBindings.Scope parent) {
++    }
++
++    /** The kinds of input a collection cell can read, each repeatable against a later resolve. */
++    private enum Read {
++        CONTEXT, CONTEXT_ALL, GLOBAL, GLOBALS, BINDING, VARIABLES, SIZE, DETAIL, OWNS, DEFAULT_COLLECTION, WINDOW,
++        CONTROL_BINDINGS, FACTORY_INSTANCES, FACTORY_KEY, CREATES_FACTORY_CONTROL, FACTORY_PROPERTIES, RETAINED_STATE,
++        RETAINED, DECORATION, CONTROL, CONTROL_VALUE, CONTROL_VALUES, SIBLING, SIBLING_VALUE, SIBLING_VALUES
++    }
++
++    private record Query(Read kind, Object first, Object second, Object third) {
++    }
++
++    private record CellKey(String host, String path, String template, UiBindings.Scope scope, int depth) {
++    }
++
++    /** A cell's scene, the inputs it read with their values, and its effects on the resolve in their original order. */
++    private record CellEntry(JsonObject node, List<Object> chain, Map<Query, Object> reads, List<CellEvent> events, int nodes) {
++    }
++
++    /** An effect of a cell, with the number of nodes the cell had expanded when it happened. */
++    private sealed interface CellEvent permits Required, Missing, ControlPut, SiblingPut, RetainedPut, RetainedResize {
++        int nodes();
++    }
++
++    private record Required(int nodes, String name) implements CellEvent {
++    }
++
++    private record Missing(int nodes, String name) implements CellEvent {
++    }
++
++    /** The value is the registered map while recording and a {@link StoredMap} once stored. */
++    private record ControlPut(int nodes, String name, Object value) implements CellEvent {
++    }
++
++    private record SiblingPut(int nodes, String name, Object value) implements CellEvent {
++    }
++
++    private record RetainedPut(int nodes, String key, UiRetainedBindings.Control control) implements CellEvent {
++    }
++
++    private record RetainedResize(int nodes, String path, String collection, UiBindings.Scope parent, String factorySuffix, int size) implements CellEvent {
++    }
++
++    /**
++     * A control a cell registered. Most extend the cell's context, so they keep only their own values and rest on the
++     * context of the resolve that reuses them, as a full expansion's controls would. Later bindings then read current
++     * inherited values instead of the recorded ones.
++     */
++    private record StoredMap(Map<String, JsonElement> values, Set<String> removed, boolean rooted, boolean immutable) {
++
++        private StoredMap(final Map<String, JsonElement> values, final Set<String> removed, final boolean rooted) {
++            // Registered maps are never written, so primitive values can be shared by every resolve that reuses them.
++            this(Collections.unmodifiableMap(values), removed, rooted, values.values().stream()
++                    .allMatch(value -> value == null || value.isJsonPrimitive() || value.isJsonNull()));
++        }
++
++        private Map<String, JsonElement> restore(final Map<String, JsonElement> context) {
++            final Map<String, JsonElement> values = this.immutable ? this.values : copyValues(this.values);
++            return this.rooted ? UiBindingValues.reroot(new UiBindingValues.Delta(values, this.removed), context)
++                    : this.immutable ? values : Collections.unmodifiableMap(values);
++        }
++    }
++
++    /** Observes the expansion of one collection cell. */
++    private static final class Recorder {
++
++        private final RecordingMap context;
++        private final int nodes;
++        private final Map<String, Map<String, JsonElement>> controls;
++        private final Map<String, JsonElement> factoryProperties;
++        // The sibling frame of the grid. The cell pushes every frame above it.
++        private final Map<String, Map<String, JsonElement>> siblings;
++        private final Map<Query, Object> reads = new LinkedHashMap<>();
++        private final List<CellEvent> events = new ArrayList<>();
++        private final Map<Map<String, Map<String, JsonElement>>, Set<String>> writtenControls = new IdentityHashMap<>();
++        private final Set<String> ownedSiblings = new HashSet<>();
++        private final Set<String> retainedKeys = new HashSet<>();
++        private final List<Predicate<String>> resizedRows = new ArrayList<>();
++        private boolean active;
++        private boolean cacheable = true;
++
++        private Recorder(final Map<String, JsonElement> context, final int nodes, final Map<String, Map<String, JsonElement>> controls,
++                         final Map<String, JsonElement> factoryProperties, final Map<String, Map<String, JsonElement>> siblings) {
++            this.context = new RecordingMap(context, this, Read.CONTEXT, Read.CONTEXT_ALL, null);
++            this.nodes = nodes;
++            this.controls = controls;
++            this.factoryProperties = factoryProperties;
++            this.siblings = siblings;
++        }
++
++        private void read(final Query query, final Object value) {
++            if (this.active && this.cacheable && !this.reads.containsKey(query)) {
++                this.reads.put(query, value);
++            }
++        }
++
++        private void event(final CellEvent event) {
++            if (this.active && this.cacheable) {
++                this.events.add(event);
++            }
++        }
++
++        /** The cell read an input that cannot be repeated soundly, so it is expanded again on every resolve. */
++        private void abandon() {
++            this.cacheable = false;
++            this.reads.clear();
++            this.events.clear();
++        }
++
++        private Map<String, JsonElement> recording(final Map<String, JsonElement> values, final Read value, final Read all, final String owner) {
++            return new RecordingMap(values, this, value, all, owner);
++        }
++
++        private void copiedControls(final Map<String, Map<String, JsonElement>> source, final Map<String, Map<String, JsonElement>> copy) {
++            final Set<String> written = this.writtenControls.get(source);
++            if (written != null) {
++                this.writtenControls.put(copy, new HashSet<>(written));
++            }
++        }
++
++        private CellEntry entry(final JsonObject node, final List<Object> chain, final int nodes) {
++            final Map<Query, Object> reads = new LinkedHashMap<>();
++            this.reads.forEach((query, value) -> reads.put(query, copy(value)));
++            final Map<Map<String, JsonElement>, StoredMap> stored = new IdentityHashMap<>();
++            final List<CellEvent> events = new ArrayList<>(this.events.size());
++            for (final CellEvent event : this.events) {
++                events.add(switch (event) {
++                    case ControlPut put -> new ControlPut(put.nodes(), put.name(), stored.computeIfAbsent(registered(put.value()), this::store));
++                    case SiblingPut put -> new SiblingPut(put.nodes(), put.name(), stored.computeIfAbsent(registered(put.value()), this::store));
++                    case RetainedPut put -> new RetainedPut(put.nodes(), put.key(), copyControl(put.control()));
++                    case Required required -> required;
++                    case Missing missing -> missing;
++                    case RetainedResize resize -> resize;
++                });
++            }
++            return new CellEntry(node == null ? null : node.deepCopy(), chain.stream().map(JsonUiProgram::copy).toList(),
++                    reads, List.copyOf(events), nodes - this.nodes);
++        }
++
++        @SuppressWarnings("unchecked")
++        private static Map<String, JsonElement> registered(final Object value) {
++            return (Map<String, JsonElement>) value;
++        }
++
++        private StoredMap store(final Map<String, JsonElement> registered) {
++            final UiBindingValues.Delta delta = UiBindingValues.delta(registered, this.context);
++            return delta != null ? new StoredMap(copyValues(delta.local()), Set.copyOf(delta.removed()), true)
++                    : new StoredMap(copyValues(new HashMap<>(registered)), Set.of(), false);
++        }
++    }
++
++    /** A frozen map whose lookups a recorder observes while its cell expands. */
++    private static final class RecordingMap extends AbstractMap<String, JsonElement> {
++
++        private final Map<String, JsonElement> values;
++        private final Recorder recorder;
++        private final Read value;
++        private final Read all;
++        private final String owner;
++
++        private RecordingMap(final Map<String, JsonElement> values, final Recorder recorder, final Read value, final Read all, final String owner) {
++            this.values = values;
++            this.recorder = recorder;
++            this.value = value;
++            this.all = all;
++            this.owner = owner;
++        }
++
++        private void observe(final Object key) {
++            if (this.recorder.active) {
++                this.recorder.read(this.owner == null ? new Query(this.value, key, null, null)
++                        : new Query(this.value, this.owner, key, null), lookup(this.values, key));
++            }
++        }
++
++        @Override
++        public JsonElement get(final Object key) {
++            this.observe(key);
++            return this.values.get(key);
++        }
++
++        @Override
++        public boolean containsKey(final Object key) {
++            this.observe(key);
++            return this.values.containsKey(key);
++        }
++
++        @Override
++        public Set<Entry<String, JsonElement>> entrySet() {
++            if (this.recorder.active) {
++                // Iteration, including size and copies, depends on every value.
++                this.recorder.read(new Query(this.all, this.owner, null, null), new HashMap<>(this.values));
++            }
++            return Collections.unmodifiableMap(this.values).entrySet();
++        }
++    }
++
+     private record PendingLayer(Map<String, byte[]> files, Map<String, byte[]> textures, Map<String, byte[]> fonts,
+                                 boolean server, CompletableFuture<UiPreparedLayer.Prepared> prepared) {
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBindingValues.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBindingValues.java
+index 8f3c45f077f683ed776190a2c2cf7240fd217a35..018804d4f3deb9922c88ab541b30ae47dab0b9d1 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBindingValues.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBindingValues.java
+@@ -31,11 +31,38 @@ final class UiBindingValues extends AbstractMap<String, JsonElement> {
+     private Layer snapshot;
+ 
+     UiBindingValues(final Map<String, JsonElement> inherited) {
+-        final Map<String, JsonElement> frozen = inherited instanceof UiBindingValues scope
+-                ? scope.snapshot() : Collections.unmodifiableMap(new HashMap<>(inherited));
++        final Map<String, JsonElement> frozen = frozen(inherited);
+         this.parent = frozen instanceof Layer layer && layer.depth >= MAX_PARENT_DEPTH ? layer.flattened() : frozen;
+     }
+ 
++    private UiBindingValues(final Map<String, JsonElement> parent, final Void adopted) {
++        this.parent = parent;
++    }
++
++    /** A scope over a parent that never changes, used as is instead of copied. */
++    static UiBindingValues adopting(final Map<String, JsonElement> parent) {
++        return new UiBindingValues(parent, null);
++    }
++
++    /** The values a new scope over {@code inherited} reads, unaffected by later changes to {@code inherited}. */
++    static Map<String, JsonElement> frozen(final Map<String, JsonElement> inherited) {
++        return inherited instanceof UiBindingValues scope ? scope.snapshot() : Collections.unmodifiableMap(new HashMap<>(inherited));
++    }
++
++    /** The overrides a snapshot adds to {@code base}, or null when the snapshot does not extend that map. */
++    static Delta delta(final Map<String, JsonElement> snapshot, final Map<String, JsonElement> base) {
++        if (!(snapshot instanceof Layer layer)) {
++            return null;
++        }
++        final Layer flattened = layer.flattened();
++        return flattened.parent == base ? new Delta(flattened.local, flattened.removed) : null;
++    }
++
++    /** A snapshot that applies the same overrides to another frozen base. The snapshot keeps the delta's maps, which must not change. */
++    static Map<String, JsonElement> reroot(final Delta delta, final Map<String, JsonElement> base) {
++        return new Layer(base, delta.local(), delta.removed());
++    }
++
+     Map<String, JsonElement> snapshot() {
+         if (this.snapshot == null) {
+             this.snapshot = new Layer(this.parent, this.local, this.removed);
+@@ -157,6 +184,9 @@ final class UiBindingValues extends AbstractMap<String, JsonElement> {
+         };
+     }
+ 
++    record Delta(Map<String, JsonElement> local, Set<String> removed) {
++    }
++
+     private static final class Layer extends AbstractMap<String, JsonElement> {
+         private final Map<String, JsonElement> parent;
+         private final Map<String, JsonElement> local;
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBindings.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBindings.java
+index b2c367dd62ec6ddd89cbf524e788d8902fddbea3..c7877f9150d9e155aec9deb1081fb84670f6e6cd 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBindings.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBindings.java
+@@ -59,6 +59,15 @@ public interface UiBindings {
+ 
+     void decorate(JsonObject node, JsonObject control, Map<String, JsonElement> resolved, Scope scope);
+ 
++    /**
++     * An immutable value that changes whenever {@link #decorate} would read different controller state for this scope,
++     * apart from its node, control and resolved arguments. A resolve reuses a collection cell expanded earlier only
++     * when this value is equal. Null, the default, always expands cells again.
++     */
++    default Object decorationKey(final Scope scope) {
++        return null;
++    }
++
+     record Scope(String collection, int index, Scope parent) { }
+ 
+     record Window(int start, int count, int retainedStart, int retainedCount) {
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiRetainedBindings.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiRetainedBindings.java
+index 181e5a3b23bf5dedb8062dd2ae60b3bfbbabf917..e0d7ba636c5f67cb002787d7f400aba548be64d7 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiRetainedBindings.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiRetainedBindings.java
+@@ -9,6 +9,7 @@ import com.viaversion.viaversion.libs.gson.JsonElement;
+ import com.viaversion.viaversion.libs.gson.JsonObject;
+ import java.util.HashMap;
+ import java.util.Map;
++import java.util.function.Predicate;
+ import java.util.regex.Pattern;
+ 
+ /**
+@@ -49,11 +50,17 @@ public final class UiRetainedBindings {
+         if (this.controls.isEmpty() || previous != null && previous <= size) {
+             return;
+         }
++        this.controls.keySet().removeIf(removedRows(path, collection, parent, factorySuffix, size));
++    }
++
++    /** Whether a control key belongs to a row that resizing the collection to {@code size} rows removes. */
++    static Predicate<String> removedRows(final String path, final String collection, final UiBindings.Scope parent,
++                                         final String factorySuffix, final int size) {
+         final String prefix = path + "/";
+         // Binding keys contain Scope.toString(), including enclosing row scopes for nested controls.
+         final Pattern rowScope = Pattern.compile(Pattern.quote("Scope[collection=" + collection + ", index=")
+                 + "([0-9]+)" + Pattern.quote(", parent=" + parent + "]"));
+-        this.controls.keySet().removeIf(key -> {
++        return key -> {
+             if (!key.startsWith(prefix)) {
+                 return false;
+             }
+@@ -73,7 +80,7 @@ public final class UiRetainedBindings {
+                 }
+             }
+             return false;
+-        });
++        };
+     }
+ 
+     /** A snapshot of the retained state, so a frontend resolves the next scene from the same state as the backend. */
