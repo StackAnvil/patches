@@ -8,7 +8,8 @@ The [compatibility status](bedrock-coverage.md) lists unresolved reports.
 In the ViaFabricPlus Bedrock settings, turn off **Bedrock inventory screens**.
 Then reopen the inventory or container.
 This setting covers player inventory, crafting, cooking, and storage screens on direct and ViaProxy connections.
-It leaves server forms, HUD rendering, and inventory protocol handling unchanged.
+With it off, container screens also dim the world and keep the HUD visible, as on Java Edition.
+It leaves server forms and inventory protocol handling unchanged.
 
 Bedrock inventory screens are enabled by default.
 Server resource packs can depend on their layouts and controls.
