@@ -15,7 +15,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve, delimiter } from "node:path";
+import { basename, dirname, join, relative, resolve, delimiter } from "node:path";
 import { isIP } from "node:net";
 import { Effect, Number as Num, Record, Schema } from "effect";
 import { isRecord, JsonObjectSchema, parseJson, required } from "../guards.ts";
@@ -40,7 +40,10 @@ import { inspectJournal } from "./journal.ts";
 import { prepareFormFixture, readFormFixturePlaybackSeconds } from "./form-fixture.ts";
 import {
   enableReplayFlightRecording,
+  isReplayPackCache,
+  keepReplayPackCache,
   prepareReplayInstanceCleanup,
+  seedReplayPackCache,
   prepareReplayPrismData,
   rebindReplayJavaConfig,
   validateReplayProfile,
@@ -368,6 +371,7 @@ async function launchJava(
   guiScale?: number,
   softwareRendering = false,
   profile = false,
+  packCache?: string,
 ): Promise<{ pid: number; log: string }> {
   const softwareIcd = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json";
   if (softwareRendering) {
@@ -455,8 +459,11 @@ async function launchJava(
   const game = join(instance, "minecraft");
   await mkdir(game, { mode: 0o700 });
   const releaseGame = await prepareReplayInstanceCleanup(prism, game);
+  // Save the cache only after this run seeded it, so a failed launch cannot replace it.
+  let keepPackCache: string | undefined;
   const releasePrism = javaDataCleanup;
   javaDataCleanup = async () => {
+    if (keepPackCache) await keepReplayPackCache(game, keepPackCache);
     const results = await Promise.allSettled([releaseGame(), releasePrism()]);
     const errors = results
       .filter((result) => result.status === "rejected")
@@ -465,7 +472,15 @@ async function launchJava(
   };
   for (const file of ["config", "options.txt"])
     if (existsSync(join(source, "minecraft", file)))
-      await cp(join(source, "minecraft", file), join(game, file), { recursive: true });
+      await cp(join(source, "minecraft", file), join(game, file), {
+        recursive: true,
+        // Integration runs leave converted packs here; a replay must start from its own cache.
+        filter: (path) => !isReplayPackCache(relative(join(source, "minecraft"), path)),
+      });
+  if (packCache) {
+    await seedReplayPackCache(packCache, game);
+    keepPackCache = packCache;
+  }
   {
     // Every recording client gets these, including live recordings without --gui-scale.
     const optionsFile = join(game, "options.txt");
@@ -774,6 +789,7 @@ Fixture replay defaults to at least the journal timeline plus 60 seconds for req
 An explicit fixture replay timeout must cover the journal timeline and is capped at 1200 seconds.
 Java replay options: --gui-scale 1..4 --software-rendering --profile. Virtual display and zero audio remain enabled.
 --profile records client.jfr at 1280x720 with vsync off and maxFps set to 260.
+--pack-cache DIR seeds the add-on's disk pack cache from DIR and saves it back after the run, to measure a rejoin.
 Live add-on and native recordings accept --allow-transfers to save each connection separately.
 Live native recordings accept --native-ice-address <local-ip> for a specific host interface.
 Live add-on and native recordings accept --latency-ms 1..1000 to delay each direction and
@@ -850,6 +866,13 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
     throw new Error(
       "--native-ice-address requires a live native recording and a local IP address.",
     );
+  const packCache =
+    option("--pack-cache") === undefined ? undefined : resolve(option("--pack-cache") ?? "");
+  if (
+    args.includes("--pack-cache") &&
+    (mode !== "replay" || client !== "addon" || packCache === undefined)
+  )
+    throw new Error("--pack-cache requires an add-on replay and a directory.");
   const transportOnly = args.includes("--transport-only");
   const guiScale = option("--gui-scale") === undefined ? undefined : Number(option("--gui-scale"));
   const softwareRendering = args.includes("--software-rendering");
@@ -1103,6 +1126,7 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
             guiScale,
             softwareRendering,
             args.includes("--profile"),
+            packCache,
           );
     gamePid = game.pid;
     print(`Private ${mode} session: ${directory}`);

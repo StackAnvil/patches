@@ -3,10 +3,12 @@ import {
   chmod,
   cp,
   lstat,
+  mkdir,
   readFile,
   readdir,
   readlink,
   realpath,
+  rename,
   rm,
   statfs,
   writeFile,
@@ -182,10 +184,7 @@ export async function prepareReplayInstanceCleanup(
     for (const entry of entries) {
       if (entry !== "log.json") await rm(join(downloads, entry), { recursive: true, force: true });
     }
-    for (const relativeCache of [
-      "config/viafabricplus/viabedrock/server_packs",
-      "config/viabedrock/server_packs",
-    ]) {
+    for (const relativeCache of packCaches) {
       let cache = game;
       let present = true;
       for (const part of relativeCache.split("/")) {
@@ -204,6 +203,67 @@ export async function prepareReplayInstanceCleanup(
       if (present) await rm(cache, { recursive: true, force: true });
     }
   };
+}
+
+const addonPackCache = "config/viafabricplus/viabedrock/server_packs";
+const packCaches = [addonPackCache, "config/viabedrock/server_packs"];
+
+/** Whether a template file under the game directory is a pack cache that a replay must not inherit. */
+export function isReplayPackCache(relativePath: string): boolean {
+  const path = relativePath.split(sep).join("/");
+  return packCaches.some((cache) => path === cache || path.startsWith(`${cache}/`));
+}
+
+/** Sums file sizes in a directory tree that must not contain symlinks. */
+async function packCacheBytes(path: string): Promise<number> {
+  const state = await lstat(path);
+  if (state.isSymbolicLink())
+    throw new Error("A kept replay pack cache must not contain symlinks.");
+  if (!state.isDirectory()) return state.size;
+  let bytes = 0;
+  for (const entry of await readdir(path)) bytes += await packCacheBytes(join(path, entry));
+  return bytes;
+}
+
+async function copyPackCache(source: string, target: string): Promise<void> {
+  const bytes = await packCacheBytes(source);
+  const filesystem = await statfs(resolve(target, ".."));
+  requirePrivateCopySpace(bytes, filesystem.bavail * filesystem.bsize);
+  await cp(source, target, { recursive: true, errorOnExist: true, force: false });
+}
+
+/**
+ * Copies a kept add-on pack cache into a new replay game before launch, so the join reuses converted packs and UI
+ * layers as a player's rejoin does. A missing cache leaves the game cold.
+ */
+export async function seedReplayPackCache(cache: string, game: string): Promise<void> {
+  try {
+    if (!(await lstat(cache)).isDirectory())
+      throw new Error("A kept replay pack cache must be a directory.");
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return;
+    throw error;
+  }
+  const target = join(game, addonPackCache);
+  await mkdir(resolve(target, ".."), { recursive: true, mode: 0o700 });
+  await copyPackCache(cache, target);
+}
+
+/** Replaces a kept pack cache with the one this replay's client wrote. Call only after the client stops. */
+export async function keepReplayPackCache(game: string, cache: string): Promise<void> {
+  const source = join(game, addonPackCache);
+  try {
+    await lstat(source);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return;
+    throw error;
+  }
+  const staging = `${cache}.partial`;
+  await rm(staging, { recursive: true, force: true });
+  await mkdir(resolve(cache, ".."), { recursive: true, mode: 0o700 });
+  await copyPackCache(source, staging);
+  await rm(cache, { recursive: true, force: true });
+  await rename(staging, cache);
 }
 
 /** Prism may rewrite cached files, so every launcher directory has a private writable copy. */

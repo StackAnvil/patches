@@ -1,8 +1,28 @@
 import { afterEach, expect, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, readFile, readlink, rename, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readlink,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { enableReplayFlightRecording, prepareReplayInstanceCleanup, prepareReplayPrismData, privateReplayJavaPath, rebindReplayJavaConfig, validateReplayProfile } from "../src/replay/java-profile.ts";
+import {
+  enableReplayFlightRecording,
+  isReplayPackCache,
+  keepReplayPackCache,
+  prepareReplayInstanceCleanup,
+  seedReplayPackCache,
+  prepareReplayPrismData,
+  privateReplayJavaPath,
+  rebindReplayJavaConfig,
+  validateReplayProfile,
+} from "../src/replay/java-profile.ts";
 import { requirePrivateCopySpace } from "../src/copy-space.ts";
 
 const roots: string[] = [];
@@ -17,10 +37,50 @@ test("flight recording keeps instance JVM arguments and overrides Prism's global
   await writeFile(cfg, "[General]\nJvmArgs=-Xss4m\nOverrideJavaArgs=false\nMaxMemAlloc=4096\n");
   await enableReplayFlightRecording(cfg, join(root, "client.jfr"));
   const updated = await readFile(cfg, "utf8");
-  expect(updated).toContain(`JvmArgs="-Xss4m -XX:StartFlightRecording=settings=profile,dumponexit=true,filename=${join(root, "client.jfr")}"\n`);
+  expect(updated).toContain(
+    `JvmArgs="-Xss4m -XX:StartFlightRecording=settings=profile,dumponexit=true,filename=${join(root, "client.jfr")}"\n`,
+  );
   expect(updated).toContain("OverrideJavaArgs=true\n");
   expect(updated).toContain("MaxMemAlloc=4096\n");
   await expect(enableReplayFlightRecording(cfg, join(root, "a b.jfr"))).rejects.toThrow();
+});
+
+test("a kept pack cache seeds the next replay and takes the cache the client wrote", async () => {
+  const root = await mkdtemp(join(tmpdir(), "stackanvil-pack-cache-"));
+  roots.push(root);
+  const cache = join(root, "kept");
+  const first = join(root, "first/minecraft");
+  const second = join(root, "second/minecraft");
+  const written = "config/viafabricplus/viabedrock/server_packs";
+  await mkdir(first, { recursive: true });
+  await seedReplayPackCache(cache, first);
+  await expect(lstat(join(first, written))).rejects.toThrow();
+  await mkdir(join(first, written, "converted"), { recursive: true });
+  await writeFile(join(first, written, "converted/pack.zip"), "converted");
+  await keepReplayPackCache(first, cache);
+  await mkdir(second, { recursive: true });
+  await seedReplayPackCache(cache, second);
+  expect(await readFile(join(second, written, "converted/pack.zip"), "utf8")).toBe("converted");
+  await rm(join(second, written, "converted/pack.zip"));
+  await writeFile(join(second, written, "converted/other.zip"), "rewritten");
+  await keepReplayPackCache(second, cache);
+  await expect(lstat(join(cache, "converted/pack.zip"))).rejects.toThrow();
+  expect(await readFile(join(cache, "converted/other.zip"), "utf8")).toBe("rewritten");
+  await symlink(join(root, "first"), join(cache, "outside"));
+  await expect(seedReplayPackCache(cache, join(root, "third/minecraft"))).rejects.toThrow(
+    "symlinks",
+  );
+});
+
+test("replays leave the template's pack caches behind and keep its other configuration", () => {
+  expect(isReplayPackCache("config/viafabricplus/viabedrock/server_packs")).toBe(true);
+  expect(isReplayPackCache("config/viafabricplus/viabedrock/server_packs/converted/pack.zip")).toBe(
+    true,
+  );
+  expect(isReplayPackCache("config/viabedrock/server_packs/source")).toBe(true);
+  expect(isReplayPackCache("config/viafabricplus/viabedrock/blob_cache")).toBe(false);
+  expect(isReplayPackCache("config/viafabricplus/viabedrock/server_packs_notes.txt")).toBe(false);
+  expect(isReplayPackCache("config/sodium-options.json")).toBe(false);
 });
 
 test("releases private game dependencies and downloads while retaining settings, worlds and evidence", async () => {
@@ -28,7 +88,15 @@ test("releases private game dependencies and downloads while retaining settings,
   const game = join(target, "instances/run/minecraft");
   await mkdir(game, { recursive: true });
   const release = await prepareReplayInstanceCleanup(target, game);
-  for (const file of ["mods/client.jar", "downloads/pack/content", "downloads/log.json", "config/settings.json", "worlds/level/db", "logs/latest.log", "options.txt"]) {
+  for (const file of [
+    "mods/client.jar",
+    "downloads/pack/content",
+    "downloads/log.json",
+    "config/settings.json",
+    "worlds/level/db",
+    "logs/latest.log",
+    "options.txt",
+  ]) {
     const path = join(game, file);
     await mkdir(join(path, ".."), { recursive: true });
     await writeFile(path, "retained");
@@ -39,8 +107,15 @@ test("releases private game dependencies and downloads while retaining settings,
   await symlink(external, join(game, "mods/linked"));
   await release();
   await release();
-  for (const file of ["mods", "downloads/pack"]) await expect(lstat(join(game, file))).rejects.toThrow();
-  for (const file of ["downloads/log.json", "config/settings.json", "worlds/level/db", "logs/latest.log", "options.txt"]) {
+  for (const file of ["mods", "downloads/pack"])
+    await expect(lstat(join(game, file))).rejects.toThrow();
+  for (const file of [
+    "downloads/log.json",
+    "config/settings.json",
+    "worlds/level/db",
+    "logs/latest.log",
+    "options.txt",
+  ]) {
     expect(await readFile(join(game, file), "utf8")).toBe("retained");
   }
   expect(await readFile(join(external, "original"), "utf8")).toBe("untouched");
@@ -88,7 +163,12 @@ test("releases both private server pack caches without requiring a launcher down
 });
 
 test("refuses server pack cleanup through a linked cache or config ancestor", async () => {
-  for (const linked of ["config", "config/viafabricplus", "config/viafabricplus/viabedrock", "config/viafabricplus/viabedrock/server_packs"]) {
+  for (const linked of [
+    "config",
+    "config/viafabricplus",
+    "config/viafabricplus/viabedrock",
+    "config/viafabricplus/viabedrock/server_packs",
+  ]) {
     const { target, root } = await fixture();
     const game = join(target, "instances/run/minecraft");
     await mkdir(join(game, "downloads"), { recursive: true });
@@ -123,9 +203,20 @@ async function fixture() {
   roots.push(root);
   const source = join(root, "source");
   const target = join(root, "private");
-  for (const directory of ["assets", "libraries", "cache", "meta", "icons", "java/bin", "instances", "logs"]) await mkdir(join(source, directory), { recursive: true });
+  for (const directory of [
+    "assets",
+    "libraries",
+    "cache",
+    "meta",
+    "icons",
+    "java/bin",
+    "instances",
+    "logs",
+  ])
+    await mkdir(join(source, directory), { recursive: true });
   await mkdir(target);
-  for (const directory of ["assets", "libraries", "cache", "meta", "icons"]) await writeFile(join(source, directory, "entry"), "original");
+  for (const directory of ["assets", "libraries", "cache", "meta", "icons"])
+    await writeFile(join(source, directory, "entry"), "original");
   await writeFile(join(source, "java/bin/java"), "private-runtime");
   await symlink("java", join(source, "java/bin/runtime"));
   await writeFile(join(source, "prismlauncher.cfg"), "configuration");
@@ -136,7 +227,7 @@ test("copies cached assets, libraries and launcher state privately without chang
   const { source, target } = await fixture();
   for (const directory of ["assets/indexes", "libraries/metadata"]) {
     await mkdir(join(source, directory), { recursive: true });
-    await writeFile(join(source, directory, "cached.json"), "{\"revision\":1}");
+    await writeFile(join(source, directory, "cached.json"), '{"revision":1}');
   }
   await prepareReplayPrismData(source, target);
   for (const directory of ["assets", "libraries", "cache", "meta", "icons"]) {
@@ -146,13 +237,17 @@ test("copies cached assets, libraries and launcher state privately without chang
   expect(await readlink(join(target, "java/bin/runtime"))).toBe("java");
   expect(await readFile(join(target, "java/bin/runtime"), "utf8")).toBe("private-runtime");
   for (const directory of ["assets/indexes", "libraries/metadata"]) {
-    await writeFile(join(target, directory, "cached.json"), "{\"revision\":2}");
-    expect(await readFile(join(source, directory, "cached.json"), "utf8")).toBe("{\"revision\":1}");
+    await writeFile(join(target, directory, "cached.json"), '{"revision":2}');
+    expect(await readFile(join(source, directory, "cached.json"), "utf8")).toBe('{"revision":1}');
     expect((await lstat(join(target, directory.split("/")[0]!))).isSymbolicLink()).toBe(false);
   }
   expect(await readFile(join(target, "prismlauncher.cfg"), "utf8")).toBe("configuration");
-  expect(await privateReplayJavaPath(source, target, join(source, "java/bin/runtime"))).toBe(join(target, "java/bin/runtime"));
-  await expect(privateReplayJavaPath(source, target, join(source, "assets/entry"))).rejects.toThrow();
+  expect(await privateReplayJavaPath(source, target, join(source, "java/bin/runtime"))).toBe(
+    join(target, "java/bin/runtime"),
+  );
+  await expect(
+    privateReplayJavaPath(source, target, join(source, "assets/entry")),
+  ).rejects.toThrow();
   await expect(readFile(join(target, "instances"))).rejects.toThrow();
 });
 

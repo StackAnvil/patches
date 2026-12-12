@@ -6,6 +6,7 @@ const valueOptions = new Set([
   "--loss-percent",
   "--native-home",
   "--native-ice-address",
+  "--pack-cache",
   "--seconds",
   "--target",
 ]);
