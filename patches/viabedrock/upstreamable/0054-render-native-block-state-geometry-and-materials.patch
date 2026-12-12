@@ -7229,10 +7229,10 @@ index 0000000000000000000000000000000000000000..d8425be58f60832581eff656f28f868a
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldPacketBuffer.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldPacketBuffer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..95b4e7d848fcc177a0b4c0b52308a256c531cb27
+index 0000000000000000000000000000000000000000..86ab0a336c328394e8d3e544f47a167b920440ae
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldPacketBuffer.java
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,153 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -7247,10 +7247,17 @@ index 0000000000000000000000000000000000000000..95b4e7d848fcc177a0b4c0b52308a256
 +import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +
 +import java.util.ArrayDeque;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.EnumSet;
++import java.util.HashSet;
++import java.util.IdentityHashMap;
 +import java.util.Objects;
 +import java.util.Queue;
++import java.util.Set;
 +import java.util.function.BiConsumer;
 +
 +/** Buffers ordered world packets while Java loads resources or initializes its play listener. */
@@ -7258,6 +7265,11 @@ index 0000000000000000000000000000000000000000..95b4e7d848fcc177a0b4c0b52308a256
 +
 +    private static final int MAX_BYTES = 64 * 1024 * 1024;
 +    private static final int MAX_PACKETS = 10000;
++    private static final int TELEPORT_FLAG = 2;
++    private static final int FORCE_MOVE_FLAG = 4;
++    private static final Set<ClientboundBedrockPackets> MOVE_BARRIERS = EnumSet.of(ClientboundBedrockPackets.ADD_PLAYER,
++            ClientboundBedrockPackets.ADD_ENTITY, ClientboundBedrockPackets.ADD_ITEM_ENTITY, ClientboundBedrockPackets.ADD_PAINTING,
++            ClientboundBedrockPackets.REMOVE_ENTITY, ClientboundBedrockPackets.SET_ENTITY_LINK, ClientboundBedrockPackets.CHANGE_DIMENSION);
 +    private final Queue<Packet> packets = new ArrayDeque<>();
 +    private int bytes;
 +    private boolean holdsAll;
@@ -7314,11 +7326,47 @@ index 0000000000000000000000000000000000000000..95b4e7d848fcc177a0b4c0b52308a256
 +    }
 +
 +    public void drain(final BiConsumer<ClientboundBedrockPackets, byte[]> receiver) {
++        final Set<Packet> superseded = supersededMoves(this.packets);
 +        Packet packet;
 +        while ((packet = this.packets.poll()) != null) {
 +            this.bytes -= packet.payload.length;
-+            receiver.accept(packet.type, packet.payload);
++            if (!superseded.contains(packet)) {
++                receiver.accept(packet.type, packet.payload);
++            }
 +        }
++    }
++
++    /**
++     * Finds held absolute moves that a later absolute move of the same actor replaces before Java can show either.
++     * A long Java reload holds hundreds of these, and translating each one delays the first terrain.
++     * Teleports and forced moves stay, because they change how the later position is applied.
++     * Spawning, removing or linking any actor ends the search, so no move crosses those packets.
++     */
++    private static Set<Packet> supersededMoves(final Collection<Packet> packets) {
++        final Set<Packet> superseded = Collections.newSetFromMap(new IdentityHashMap<>());
++        final Set<Long> movedLater = new HashSet<>();
++        final Packet[] ordered = packets.toArray(Packet[]::new);
++        for (int i = ordered.length - 1; i >= 0; i--) {
++            final Packet packet = ordered[i];
++            if (MOVE_BARRIERS.contains(packet.type)) {
++                movedLater.clear();
++            } else if (packet.type == ClientboundBedrockPackets.MOVE_ENTITY_ABSOLUTE) {
++                final ByteBuf input = Unpooled.wrappedBuffer(packet.payload);
++                final long runtimeId;
++                final short flags;
++                try {
++                    runtimeId = BedrockTypes.UNSIGNED_VAR_LONG.readPrimitive(input);
++                    flags = input.readUnsignedByte();
++                } catch (final RuntimeException malformed) {
++                    // Let the translator report the malformed packet in its original place.
++                    continue;
++                }
++                if (!movedLater.add(runtimeId) && (flags & (TELEPORT_FLAG | FORCE_MOVE_FLAG)) == 0) {
++                    superseded.add(packet);
++                }
++            }
++        }
++        return superseded;
 +    }
 +
 +    private static void replay(final UserConnection user, final ClientboundBedrockPackets type, final byte[] payload) {
@@ -15420,10 +15468,10 @@ index 0000000000000000000000000000000000000000..7359689d9ecc52b6e8ce42db49c0cf5f
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/WorldPacketBufferTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/WorldPacketBufferTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f41dd8a498a80000641588cc19202eb7c8982cf
+index 0000000000000000000000000000000000000000..ad689d2586aa5b46a7d1375e5bd9f155a7ceea42
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/WorldPacketBufferTest.java
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,291 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -15435,6 +15483,7 @@ index 0000000000000000000000000000000000000000..4f41dd8a498a80000641588cc19202eb
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import com.viaversion.viaversion.api.connection.ProtocolInfo;
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.protocol.Protocol;
@@ -15629,6 +15678,41 @@ index 0000000000000000000000000000000000000000..4f41dd8a498a80000641588cc19202eb
 +        assertEquals(List.of(ClientboundBedrockPackets.PLAYER_LIST, ClientboundBedrockPackets.PLAYER_SKIN, ClientboundBedrockPackets.PLAYER_SKIN), handled);
 +        assertEquals(List.of(102, 103), sent);
 +        assertEquals(0, gate.packetCount());
++    }
++
++    @Test
++    void replaysOnlyTheLastHeldMoveOfEachActorUntilAnActorSpawns() {
++        final WorldPacketBuffer buffer = new WorldPacketBuffer();
++        buffer.queue(ClientboundBedrockPackets.MOVE_ENTITY_ABSOLUTE, move(7, 0, 1));
++        buffer.queue(ClientboundBedrockPackets.MOVE_ENTITY_ABSOLUTE, move(8, 0, 2));
++        buffer.queue(ClientboundBedrockPackets.ADD_ENTITY, new byte[]{3});
++        buffer.queue(ClientboundBedrockPackets.MOVE_ENTITY_ABSOLUTE, move(7, 0, 4));
++        buffer.queue(ClientboundBedrockPackets.MOVE_ENTITY_ABSOLUTE, move(7, 2, 5));
++        buffer.queue(ClientboundBedrockPackets.MOVE_ENTITY_ABSOLUTE, move(8, 0, 6));
++        buffer.queue(ClientboundBedrockPackets.MOVE_ENTITY_ABSOLUTE, move(7, 1, 7));
++        buffer.queue(ClientboundBedrockPackets.MOVE_ENTITY_ABSOLUTE, move(8, 1, 8));
++
++        final List<Integer> replayed = new ArrayList<>();
++        buffer.drain((type, payload) -> replayed.add((int) payload[payload.length - 1]));
++
++        // The moves before the spawn stay; after it, a teleport stays and only the last move of each actor follows.
++        assertEquals(List.of(1, 2, 3, 5, 7, 8), replayed);
++        assertEquals(0, buffer.packetCount());
++    }
++
++    private static byte[] move(final long runtimeId, final int flags, final int marker) {
++        final ByteBuf buffer = Unpooled.buffer();
++        try {
++            BedrockTypes.UNSIGNED_VAR_LONG.write(buffer, runtimeId);
++            buffer.writeByte(flags);
++            buffer.writeZero(12 + 2);
++            buffer.writeByte(marker);
++            final byte[] payload = new byte[buffer.readableBytes()];
++            buffer.readBytes(payload);
++            return payload;
++        } finally {
++            buffer.release();
++        }
 +    }
 +
 +    private static Protocol<?, ?, ?, ?> protocol(final boolean base, final Transform transform) {
