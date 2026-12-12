@@ -6,6 +6,7 @@ import { Schema } from "effect";
 import JSON5 from "json5";
 import { isRecord, parseJson, stringProperty } from "../src/guards.ts";
 import { print } from "../src/output.ts";
+import { decodeSoundBank, encodeOpusSound } from "../src/sound-bank.ts";
 import { xzArchive } from "../src/xz.ts";
 
 export const ResourcePackManifestSchema = Schema.Struct({
@@ -251,9 +252,13 @@ export async function bundleBedrockAssets(game: string, version: string, destina
           continue;
         if (sourceBytes.length === 0) continue;
         // Native materials allow comments and trailing commas; Gson's object reader does not.
+        // FSB5 banks become Opus at about half their FADPCM size. The add-on keeps the .fsb path,
+        // so sound definitions resolve unchanged, and selects the decoder from the file signature.
         const contents = name.endsWith(".material")
           ? Buffer.from(`${JSON.stringify(JSON5.parse(sourceBytes.toString("utf8")))}\n`)
-          : sourceBytes;
+          : name.endsWith(".fsb")
+            ? encodeOpusSound(decodeSoundBank(sourceBytes))
+            : sourceBytes;
         const previous = files.get(key);
         if (previous && !previous.equals(contents))
           throw new Error(`Conflicting Bedrock assets: ${key}`);
@@ -304,7 +309,7 @@ export async function bundleBedrockAssets(game: string, version: string, destina
   );
   await writeFile(
     join(staging, "NOTICE.txt"),
-    `Minecraft: Bedrock Edition ${version} built-in resource data.\nCopyright Mojang AB and Microsoft.\nExtracted from the installed game package. Material documents retain native fields and values in JSON syntax. Other file contents are unchanged.\n`,
+    `Minecraft: Bedrock Edition ${version} built-in resource data.\nCopyright Mojang AB and Microsoft.\nExtracted from the installed game package. Material documents retain native fields and values in JSON syntax. FSB5 sound banks are re-encoded as 96 kbps Opus. Other file contents are unchanged.\n`,
   );
   await mkdir(dirname(destination), { recursive: true });
   await rm(destination, { force: true, recursive: true });

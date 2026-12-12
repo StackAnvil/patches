@@ -67,7 +67,8 @@ bun scripts/bundle-bedrock-oreui.ts /path/to/bedrock-game 1.26.60.5 .stackanvil/
 ```
 
 The game directory must contain `data/resource_packs/`.
-The extractor checks the target vanilla manifest, expands native BR archives, and preserves file contents and paths.
+The extractor checks the target vanilla manifest, expands native BR archives, and preserves paths.
+It re-encodes FSB5 sound banks as 96 kbps Opus under their `.fsb` paths to reduce the download size. This is lossy. Other file contents stay unchanged, except that material files become strict JSON.
 It selects persona resources and stable vanilla models, animations, controllers, images, sounds, particles, and text.
 It uses original `.bol-orig` files when an installation keeps patched copies beside them.
 

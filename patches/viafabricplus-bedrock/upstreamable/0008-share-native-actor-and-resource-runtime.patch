@@ -957,6 +957,32 @@ every call, so the bounds of a proxy resolve its owner snapshot once
 instead of three times. On a mini PC (Ryzen 7 5825U) in Minehut's lobby
 with 182 entities, picking bounds fell from 2.4% to 1.8% of render time.
 
+Decode the bundled sound banks from Opus. The StackAnvil bundler decodes
+each native FSB5 bank with a port of BedrockSoundBank, resamples it to the
+lowest Opus rate at or above its own rate, and encodes 20 ms libopus
+packets at 96 kbps in a small SAOP container. Many banks bake pitch into
+odd rates such as 37,453 Hz, so the header stores the frame count and loop
+points already scaled to the Opus rate, rounded to the nearest frame. The
+files keep their .fsb paths, so sound definitions resolve unchanged, and
+BedrockSoundFile selects the decoder from the file signature. Accepted
+server packs can still ship FSB5 banks, so the FSB5 decoder stays.
+
+This re-encode is lossy. It changes the decoded waveform of every bundled
+sound, so it is not native-parity evidence. The user approved it on
+2026-12-12 as a size tradeoff for the add-on download. Across all 4,761
+banks, the Opus output keeps the exact scaled length and loop points.
+Against the resampled FADPCM source, the median waveform signal-to-noise
+ratio is 21 dB and the median correlation is 0.996. Noise-like sounds
+score lower because Opus reproduces their spectrum rather than their
+waveform. A few banks, such as the warden attack impacts, carry large
+infrasonic offsets below 20 Hz that the Opus encoder filters out.
+
+Concentus 1.0.2, a pure Java port of libopus under the BSD 3-clause
+license, decodes the packets on the existing sound decoder thread. The
+reader checks the PCM size, the exact packet count and the packet table
+against the file length before it allocates. Its notice is in the add-on's
+licenses directory.
+
 diff --git a/.gitignore b/.gitignore
 index d845caa57c02a0321c45fd6ffd10c2e7f1ded60e..e1f9fb539aa782676017e3d5b8ed9fd089281a76 100644
 --- a/.gitignore
@@ -971,10 +997,10 @@ index d845caa57c02a0321c45fd6ffd10c2e7f1ded60e..e1f9fb539aa782676017e3d5b8ed9fd0
 +# Bundled package helper build output
 +/native/persona-assets/target/
 diff --git a/build.gradle.kts b/build.gradle.kts
-index 2ee5ea8cd03fe97b9365e004a9a795be675b8501..ef65d2fbd4415a97d3698a8f145317a768a07b3f 100644
+index 2ee5ea8cd03fe97b9365e004a9a795be675b8501..f13b3393887a5c259de736fc77cac00a2d091c28 100644
 --- a/build.gradle.kts
 +++ b/build.gradle.kts
-@@ -53,6 +53,12 @@ dependencies {
+@@ -53,6 +53,14 @@ dependencies {
      testImplementation("io.github.douira:glsl-transformer:3.0.0-pre3")
      testImplementation("org.lwjgl:lwjgl-egl:3.4.3")
  
@@ -983,11 +1009,13 @@ index 2ee5ea8cd03fe97b9365e004a9a795be675b8501..ef65d2fbd4415a97d3698a8f145317a7
 +    }
 +    // Reads the bundled resource archives, which are stored ZIPs inside xz streams.
 +    jarInJar("org.tukaani:xz:1.12")
++    // Decodes the bundled sound banks, which the bundler stores as Opus.
++    jarInJar("io.github.jaredmdobson:concentus:1.0.2")
 +
      jarInJar(viaBedrockDependency) {
          exclude(group = "com.mojang", module = "brigadier")
          exclude(group = "at.yawk.lz4", module = "lz4-java")
-@@ -81,4 +87,10 @@ dependencies {
+@@ -81,4 +89,10 @@ dependencies {
  
  tasks.test {
      useJUnitPlatform()
@@ -6447,6 +6475,99 @@ index 0000000000000000000000000000000000000000..6e47d33f56d537098076181e98e77133
 +        if (level == minecraft.level) return;
 +        UPDATES.clear();
 +        level = minecraft.level;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockOpusSound.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockOpusSound.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa453b46decd34e051ceb6072e4c4eba952b1a50
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockOpusSound.java
+@@ -0,0 +1,87 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import io.github.jaredmdobson.concentus.OpusDecoder;
++import io.github.jaredmdobson.concentus.OpusException;
++
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++
++/**
++ * Decodes the bundled Opus sound container. The bundler re-encodes the native FSB5 banks with
++ * libopus at 96 kbps after it resamples them to an Opus rate. Positions in the header already use
++ * that rate. Each packet holds 20 ms.
++ *
++ * <p>Layout, little-endian: {@code SAOP}, version 1, channels (u8), pre-skip (u16), sample rate,
++ * frames, loop start, exclusive loop end (0 without a loop), packet count (u32 each), one u16
++ * size per packet, then the packets.
++ */
++final class BedrockOpusSound {
++    static final int MAGIC = 0x504F4153;
++    private static final int HEADER_BYTES = 28;
++    private static final int MAX_PACKET_BYTES = 1275;
++
++    private BedrockOpusSound() {}
++
++    static BedrockSoundBank.Audio read(final byte[] bytes) throws IOException {
++        if (bytes == null || bytes.length < HEADER_BYTES || bytes.length > BedrockBuiltinAssets.MAX_FILE_BYTES)
++            throw new IOException("Missing or oversized Bedrock Opus sound");
++        final ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
++        final int channels = Byte.toUnsignedInt(data.get(5));
++        final int preSkip = Short.toUnsignedInt(data.getShort(6));
++        final int rate = data.getInt(8), samples = data.getInt(12);
++        final int loopStart = data.getInt(16), loopEnd = data.getInt(20), packets = data.getInt(24);
++        if (data.getInt(0) != MAGIC || data.get(4) != 1)
++            throw new IOException("Unsupported Bedrock Opus sound header");
++        if (channels < 1 || channels > 2 || rate != 8000 && rate != 12000 && rate != 16000
++                && rate != 24000 && rate != 48000)
++            throw new IOException("Unsupported Bedrock Opus sound format");
++        final int frame = rate / 50;
++        // Check every dimension before allocating: the PCM size, then the exact packet count
++        // that covers the pre-skip and the frames, then the packet table against the file size.
++        if (samples <= 0 || (long) samples * channels * 2 > BedrockSoundBank.MAX_PCM_BYTES
++                || preSkip >= frame || packets != (int) (((long) preSkip + samples + frame - 1) / frame)
++                || (long) HEADER_BYTES + (long) packets * 2 > bytes.length)
++            throw new IOException("Invalid Bedrock Opus sound dimensions");
++        if (loopStart != 0 || loopEnd != 0) {
++            if (loopStart < 0 || loopEnd <= loopStart || loopEnd > samples)
++                throw new IOException("Invalid Bedrock Opus sound loop range");
++        }
++        long payload = 0;
++        for (int index = 0; index < packets; index++) {
++            final int size = Short.toUnsignedInt(data.getShort(HEADER_BYTES + index * 2));
++            if (size == 0 || size > MAX_PACKET_BYTES) throw new IOException("Invalid Bedrock Opus packet size");
++            payload += size;
++        }
++        if (HEADER_BYTES + (long) packets * 2 + payload != bytes.length)
++            throw new IOException("Invalid Bedrock Opus sound length");
++        final byte[] pcm = new byte[samples * channels * 2];
++        final ByteBuffer output = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN);
++        final short[] decoded = new short[frame * channels];
++        try {
++            final OpusDecoder decoder = new OpusDecoder(rate, channels);
++            int cursor = HEADER_BYTES + packets * 2;
++            // Position of the decoder output relative to the first kept frame.
++            int position = -preSkip;
++            for (int index = 0; index < packets; index++) {
++                final int size = Short.toUnsignedInt(data.getShort(HEADER_BYTES + index * 2));
++                if (decoder.decode(bytes, cursor, size, decoded, 0, frame, false) != frame)
++                    throw new IOException("Invalid Bedrock Opus packet duration");
++                cursor += size;
++                final int first = Math.max(0, -position), last = Math.min(frame, samples - position);
++                for (int sample = first; sample < last; sample++)
++                    for (int channel = 0; channel < channels; channel++)
++                        output.putShort(((position + sample) * channels + channel) * 2, decoded[sample * channels + channel]);
++                position += frame;
++            }
++        } catch (OpusException | RuntimeException invalid) {
++            throw new IOException("Invalid Bedrock Opus sound", invalid);
++        }
++        return new BedrockSoundBank.Audio(pcm, rate, channels, samples, loopStart, loopEnd);
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleAttachment.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleAttachment.java
@@ -12646,10 +12767,10 @@ index 0000000000000000000000000000000000000000..1f26efdf2ad62448cb862ba1331d013f
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundFile.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundFile.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f4330a70c768e6d3461bab88590bca7fa6931c07
+index 0000000000000000000000000000000000000000..f4b3da504fe4770b71ce02fee01ae5353c452a51
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundFile.java
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,107 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -12675,7 +12796,10 @@ index 0000000000000000000000000000000000000000..f4330a70c768e6d3461bab88590bca7f
 +            throw new IOException("Missing or oversized Bedrock sound file");
 +        final ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
 +        return switch (data.getInt(0)) {
++            // Server and resource packs can still ship native FSB5 banks.
 +            case 0x35425346 -> BedrockSoundBank.read(bytes);
++            // The bundled library stores its banks as Opus under the original .fsb paths.
++            case BedrockOpusSound.MAGIC -> BedrockOpusSound.read(bytes);
 +            case 0x5367674F -> vorbis(bytes, data);
 +            case 0x46464952 -> {
 +                final var wave = WaveSound.read(bytes);
@@ -17083,6 +17207,45 @@ index 0000000000000000000000000000000000000000..df00b3663dc277a5d3b8aba3adc8013f
 +LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 +OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 +SOFTWARE.
+diff --git a/src/main/resources/assets/viafabricplus-bedrock/licenses/concentus.txt b/src/main/resources/assets/viafabricplus-bedrock/licenses/concentus.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c7a51c3fab0ce3dcfe3310b1721c6b786b11fdf
+--- /dev/null
++++ b/src/main/resources/assets/viafabricplus-bedrock/licenses/concentus.txt
+@@ -0,0 +1,33 @@
++Concentus 1.0.2
++https://github.com/jaredmdobson/concentus
++
++Copyright (c) by various holding parties, including (but not limited to):
++Skype Limited, Xiph.Org Foundation, CSIRO, Microsoft Corporation,
++Jean-Marc Valin, Gregory Maxwell, Mark Borgerding, Timothy B. Terriberry,
++Logan Stromberg. All rights are reserved by their respective holders.
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions are met:
++
++* Redistributions of source code must retain the above copyright notice, this
++  list of conditions and the following disclaimer.
++
++* Redistributions in binary form must reproduce the above copyright notice,
++  this list of conditions and the following disclaimer in the documentation
++  and/or other materials provided with the distribution.
++
++* Neither the name of Internet Society, IETF or IETF Trust, nor the
++   names of specific contributors, may be used to endorse or promote
++   products derived from this software without specific prior written
++   permission.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 diff --git a/src/main/resources/assets/viafabricplus-bedrock/licenses/vgmstream.txt b/src/main/resources/assets/viafabricplus-bedrock/licenses/vgmstream.txt
 new file mode 100644
 index 0000000000000000000000000000000000000000..74c95daa2c6350d91d4493450338cf969256b775
@@ -22061,6 +22224,89 @@ index 0000000000000000000000000000000000000000..1ae0c63fb1e78b6a6833565af74c39af
 +        } finally {
 +            view.clear(); field.set(null, previous);
 +        }
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockOpusSoundTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockOpusSoundTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..20f1bd035627a20940d8fedaff41753ad5f66c9d
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockOpusSoundTest.java
+@@ -0,0 +1,77 @@
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++import org.junit.jupiter.api.Test;
++
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.util.Arrays;
++
++final class BedrockOpusSoundTest {
++    /**
++     * The bundler encoded a 44.1 kHz stereo PCM16 bank of 4,410 frames, with 441 Hz and 882 Hz
++     * sines and a loop over frames 441 to 3969. Opus moves it to 48 kHz.
++     */
++    private static byte[] fixture() throws IOException {
++        try (final var input = BedrockOpusSoundTest.class.getResourceAsStream("/opus/sine-44k-stereo.saop")) {
++            return input.readAllBytes();
++        }
++    }
++
++    @Test
++    void keepsTheScaledLengthLoopAndWaveformOfTheSourceBank() throws Exception {
++        final var audio = BedrockSoundFile.read(fixture());
++        assertEquals(48000, audio.sampleRate());
++        assertEquals(2, audio.channels());
++        assertEquals(4800, audio.samples());
++        assertEquals(4800 * 2 * 2, audio.pcm().length);
++        assertEquals(480, audio.loopStart());
++        assertEquals(4320, audio.loopEnd());
++        final ByteBuffer pcm = ByteBuffer.wrap(audio.pcm()).order(ByteOrder.LITTLE_ENDIAN);
++        // Opus is lossy, so compare away from the edges against the source sines at 48 kHz.
++        double signal = 0, left = 0, right = 0;
++        for (int frame = 480; frame < 4320; frame++) {
++            final double first = 16000 * Math.sin(2 * Math.PI * 441 * frame / 48000.0);
++            final double second = 8000 * Math.sin(2 * Math.PI * 882 * frame / 48000.0);
++            signal += first * first;
++            left += Math.pow(first - pcm.getShort(frame * 4), 2);
++            right += Math.pow(second - pcm.getShort(frame * 4 + 2), 2) * 4;
++        }
++        assertTrue(10 * Math.log10(signal / left) > 25, "left channel signal-to-noise ratio");
++        assertTrue(10 * Math.log10(signal / right) > 25, "right channel signal-to-noise ratio");
++    }
++
++    @Test
++    void rejectsTruncatedOrInconsistentContainersBeforeAllocatingPcm() throws Exception {
++        final byte[] bytes = fixture();
++        for (final int length : new int[] {0, 4, 27, 28, 100, bytes.length - 1})
++            assertThrows(IOException.class, () -> BedrockSoundFile.read(Arrays.copyOf(bytes, length)));
++        assertThrows(IOException.class, () -> BedrockSoundFile.read(Arrays.copyOf(bytes, bytes.length + 1)));
++        // Version, channels, pre-skip, rate, an oversized frame count, loop and packet count.
++        final int[][] fields = {{4, 2}, {5, 3}, {6, 960}, {8, 44100}, {12, Integer.MAX_VALUE},
++                {12, 5800}, {16, 4320}, {20, 4801}, {24, 7}};
++        for (final int[] field : fields) {
++            final byte[] invalid = bytes.clone();
++            final ByteBuffer data = ByteBuffer.wrap(invalid).order(ByteOrder.LITTLE_ENDIAN);
++            if (field[0] == 4 || field[0] == 5) data.put(field[0], (byte) field[1]);
++            else if (field[0] == 6) data.putShort(field[0], (short) field[1]);
++            else data.putInt(field[0], field[1]);
++            assertThrows(IOException.class, () -> BedrockOpusSound.read(invalid), "field " + field[0]);
++        }
++        final byte[] emptyPacket = bytes.clone();
++        ByteBuffer.wrap(emptyPacket).order(ByteOrder.LITTLE_ENDIAN).putShort(28, (short) 0);
++        assertThrows(IOException.class, () -> BedrockOpusSound.read(emptyPacket));
++    }
++
++    @Test
++    void rejectsPacketsThatDoNotDecodeToOneFrame() throws Exception {
++        final byte[] bytes = fixture();
++        final int packets = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getInt(24);
++        // The first packet's TOC byte selects the CELT 2.5 ms configuration instead of 20 ms.
++        final byte[] shortFrame = bytes.clone();
++        shortFrame[28 + packets * 2] = (byte) ((16 << 3) | (shortFrame[28 + packets * 2] & 7));
++        assertThrows(IOException.class, () -> BedrockOpusSound.read(shortFrame));
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleAgingTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleAgingTest.java
@@ -31100,6 +31346,49 @@ index 0000000000000000000000000000000000000000..d62398c1e12be155584a68d980508593
 +        }
 +    }
 +}
+diff --git a/src/test/resources/opus/sine-44k-stereo.saop b/src/test/resources/opus/sine-44k-stereo.saop
+new file mode 100644
+index 0000000000000000000000000000000000000000..1dda1152bf01fe7e21957939505a8e43e4659fa3
+GIT binary patch
+literal 1726
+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
+U%Q9y0CtWPgxl;f6>>!n5K&IYN<NyEw
+
+literal 0
+HcmV?d00001
+
 diff --git a/src/test/resources/vorbis/sine-8k-mono.ogg b/src/test/resources/vorbis/sine-8k-mono.ogg
 new file mode 100644
 index 0000000000000000000000000000000000000000..10fa65552caa2343ac550d115db3e772eb620828
