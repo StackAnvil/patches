@@ -1657,6 +1657,16 @@ and (66, 103, 48) after, with the slot showing through 46.6, 65.3 and
 46.3% of it. At 2560 x 1440 the hotbar row is pixel-identical before and
 after.
 
+An opening whose menu, recipe windows and bundle tooltip equal the latest
+opening of the same context, family and layout reuses that opening's
+scene instead of resolving its 3,996 controls again. Native keeps its
+inventory controls and reopens without a stall. Once-bound values keep
+what an opening's first resolve read, so a reused opening runs that
+resolve before its first change. In live Lifeboat probes (three openings
+each, worst frame within 2 s of the key press), reopens took 61 to 87 ms
+across ten earlier reopens and 30 to 40 ms across four with the reuse.
+The first opening of a session is unchanged.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 6bfe8624d626820e3c2da0350b3b0db8d688d328..60b321d5e179c72ca8585a2e8a679f8469ec4e26 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -12377,10 +12387,10 @@ index 0000000000000000000000000000000000000000..8482173ddd0052ce35db50aec19ca006
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..066fd1849a286dbbaac1d02084e72c3c11ae2fbf
+index 0000000000000000000000000000000000000000..63db059058e3a8731bbb0a75dbe5516d53e2cbe2
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentation.java
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,360 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -12428,8 +12438,23 @@ index 0000000000000000000000000000000000000000..066fd1849a286dbbaac1d02084e72c3c
 +            return this.size() > 8;
 +        }
 +    };
++    /**
++     * The first scene of the latest opening of each context, family and layout, with the inputs it was resolved from.
++     * Native keeps its inventory controls and reopens without a stall, while a full resolve here costs about 35 ms on
++     * the render thread (3,996 controls in the default inventory). An opening with the same inputs reuses the scene.
++     */
++    private static final Map<Seed, Opening> OPENINGS = new LinkedHashMap<>(8, 0.75F, true) {
++        @Override
++        protected boolean removeEldestEntry(final Map.Entry<Seed, Opening> eldest) {
++            return this.size() > 8;
++        }
++    };
 +    private final LongSupplier clock;
 +    private boolean seeded;
++    /** The view whose retained bindings hold this opening's first resolve. */
++    private PlayerInventoryUi resolved;
++    /** A reused first scene that the current view has not resolved yet. */
++    private Opening reused;
 +    private NativePlayerInventoryMessage message;
 +    private PlayerInventoryUi program;
 +    private PlayerInventoryUi.State state;
@@ -12459,6 +12484,14 @@ index 0000000000000000000000000000000000000000..066fd1849a286dbbaac1d02084e72c3c
 +    }
 +
 +    private record Seed(int context, boolean workbench, int layout) {}
++
++    private record Opening(PlayerInventoryUi.MenuView view, Map<String, UiBindings.Window> windows,
++                           BundleTooltipUi.View tooltip, JsonObject scene) {
++        boolean matches(final PlayerInventoryUi.MenuView view, final Map<String, UiBindings.Window> windows,
++                        final BundleTooltipUi.View tooltip) {
++            return this.view.equals(view) && this.windows.equals(windows) && this.tooltip.equals(tooltip);
++        }
++    }
 +
 +    private Seed seed() {
 +        return new Seed(this.message.context(), this.state.workbench(), this.state.effectiveLayout());
@@ -12669,7 +12702,34 @@ index 0000000000000000000000000000000000000000..066fd1849a286dbbaac1d02084e72c3c
 +            ghosts.put(slot.javaSlot(), ghost);
 +            return new ContainerUi.Slot(slot.javaSlot(), values);
 +        }).toList();
-+        final var scene = this.program.resolve(new PlayerInventoryUi.MenuView(menuId, state, displayedSlots, cursor), this.windows, tooltip);
++        final var view = new PlayerInventoryUi.MenuView(menuId, state, displayedSlots, cursor);
++        final JsonObject scene;
++        if (this.resolved != this.program) {
++            this.resolved = this.program;
++            final Seed seed = this.seed();
++            final Opening opening;
++            synchronized (OPENINGS) {
++                opening = OPENINGS.get(seed);
++            }
++            if (opening != null && opening.matches(view, this.windows, tooltip)) {
++                scene = opening.scene().deepCopy();
++                this.reused = opening;
++            } else {
++                scene = this.program.resolve(view, this.windows, tooltip);
++                synchronized (OPENINGS) {
++                    OPENINGS.put(seed, new Opening(view, this.windows, tooltip, scene.deepCopy()));
++                }
++                this.reused = null;
++            }
++        } else {
++            // Once-bound values keep what an opening's first resolve read, so a reused opening runs that resolve
++            // before its first change.
++            if (this.reused != null) {
++                this.program.resolve(this.reused.view(), this.reused.windows(), this.reused.tooltip());
++                this.reused = null;
++            }
++            scene = this.program.resolve(view, this.windows, tooltip);
++        }
 +        final Map<Integer, Set<String>> actions = new HashMap<>();
 +        final Map<Integer, ItemStack> visible = new HashMap<>();
 +        this.scope(scene.getAsJsonObject("root"), actions, visible);
@@ -22600,10 +22660,10 @@ index 0000000000000000000000000000000000000000..7bf34def19e275c21eb74265f5a9cffd
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentationTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentationTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8092cddb88bb6067a100da1540c97031afec84ad
+index 0000000000000000000000000000000000000000..9859ad6793a40e640a9463b2337375ebc643a16b
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentationTest.java
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,381 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -22617,6 +22677,7 @@ index 0000000000000000000000000000000000000000..8092cddb88bb6067a100da1540c97031
 +import com.viaversion.viaversion.api.minecraft.item.StructuredItem;
 +import com.viaversion.viaversion.api.minecraft.item.Item;
 +import com.viaversion.viaversion.libs.gson.JsonArray;
++import com.viaversion.viaversion.libs.gson.JsonObject;
 +import com.viaversion.viaversion.libs.gson.JsonParser;
 +import com.viaversion.viaversion.libs.gson.JsonPrimitive;
 +import com.viaversion.viaversion.util.GsonUtil;
@@ -22625,6 +22686,7 @@ index 0000000000000000000000000000000000000000..8092cddb88bb6067a100da1540c97031
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiRenderer;
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiPresentation;
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiScene;
++import java.nio.charset.StandardCharsets;
 +import java.util.ArrayList;
 +import java.util.List;
 +import java.util.Map;
@@ -22643,6 +22705,7 @@ index 0000000000000000000000000000000000000000..8092cddb88bb6067a100da1540c97031
 +import net.raphimc.viabedrock.api.model.NativePlayerInventoryResult;
 +import net.raphimc.viabedrock.api.model.NativeBundleResult;
 +import net.raphimc.viabedrock.api.resourcepack.ui.ContainerUi;
++import net.raphimc.viabedrock.api.resourcepack.ui.JsonUiProgram;
 +import net.raphimc.viabedrock.api.resourcepack.ui.PlayerInventoryUi;
 +import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +import org.junit.jupiter.api.BeforeAll;
@@ -22832,6 +22895,64 @@ index 0000000000000000000000000000000000000000..8092cddb88bb6067a100da1540c97031
 +        assertEquals(8, presentation.message().generation());
 +        assertEquals("oak", presentation.query());
 +        assertEquals(1, sent.size());
++    }
++
++    @Test
++    void aReopenedUnchangedInventoryKeepsItsFirstCountWhenTheSlotChangesLater() {
++        final String document = """
++                {"namespace":"crafting","inventory_screen":{"type":"screen","controls":[
++                  {"observer":{"type":"grid","grid_dimensions":[1,1],"collection_name":"inventory_items",
++                    "grid_item_template":"crafting.observer_cell"}}]},
++                 "observer_cell":{"type":"panel","controls":[
++                   {"once":{"type":"label","text":"#observed_count","bindings":[{
++                     "binding_type":"collection","binding_collection_name":"inventory_items",
++                     "binding_name":"#inventory_stack_count","binding_name_override":"#observed_count","binding_condition":"once"}]}},
++                   {"always":{"type":"label","text":"#observed_count","bindings":[{
++                     "binding_type":"collection","binding_collection_name":"inventory_items",
++                     "binding_name":"#inventory_stack_count","binding_name_override":"#observed_count","binding_condition":"always"}]}}
++                 ]}}
++                """;
++        final int context = UiProgramFixtures.publish(new JsonUiProgram(List.of(Map.of("ui/inventory_screen.json",
++                document.getBytes(StandardCharsets.UTF_8)))));
++        try {
++            final var opened = new NativePlayerPresentation(message(context, 1), Map.of(), Map.of(), () -> 0)
++                    .resolve(0, "", counted(2), Map.of(), false).scene();
++            final var reopened = new NativePlayerPresentation(message(context, 2), Map.of(), Map.of(), () -> 0);
++            assertEquals(opened, reopened.resolve(0, "", counted(2), Map.of(), false).scene());
++            final var changed = reopened.resolve(0, "", counted(5), Map.of(), false).scene();
++            assertEquals("2", label(changed, "once"));
++            assertEquals("5", label(changed, "always"));
++        } finally {
++            UiProgramFixtures.defaultContext();
++        }
++    }
++
++    private static List<ContainerUi.Slot> counted(final int amount) {
++        return IntStream.range(0, 46).mapToObj(id -> new ContainerUi.Slot(id,
++                Map.of("#inventory_stack_count", new JsonPrimitive(id == 9 ? amount : 0)))).toList();
++    }
++
++    private static String label(final JsonObject node, final String name) {
++        if (node.has("name") && name.equals(node.get("name").getAsString())) return node.get("text").getAsString();
++        for (final var entry : node.entrySet()) {
++            if (entry.getValue().isJsonObject()) {
++                final String found = label(entry.getValue().getAsJsonObject(), name);
++                if (found != null) return found;
++            } else if (entry.getValue().isJsonArray()) {
++                for (final var child : entry.getValue().getAsJsonArray()) {
++                    if (!child.isJsonObject()) continue;
++                    final String found = label(child.getAsJsonObject(), name);
++                    if (found != null) return found;
++                }
++            }
++        }
++        return null;
++    }
++
++    private static NativePlayerInventoryMessage message(final int context, final long opening) {
++        final var state = new PlayerInventoryUi.State(false, false, 2, 2, 5, 2, true, "", "Recipes", "Crafting",
++                List.of(0, 0, 0, 0), List.of(), "", -1);
++        return new NativePlayerInventoryMessage(context, 0, opening, 0, 1, GsonUtil.getGson().toJson(state), Map.of());
 +    }
 +
 +    private static List<ContainerUi.Slot> slots() {
