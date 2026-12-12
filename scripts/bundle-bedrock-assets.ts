@@ -6,12 +6,17 @@ import { Schema } from "effect";
 import JSON5 from "json5";
 import { isRecord, parseJson, stringProperty } from "../src/guards.ts";
 import { print } from "../src/output.ts";
+import { xzArchive } from "../src/xz.ts";
 
 export const ResourcePackManifestSchema = Schema.Struct({
   header: Schema.Struct({ version: Schema.Array(Schema.Finite) }),
 });
 
-const archiveLimit = 48 * 1024 * 1024;
+/**
+ * LZMA2 decodes several times slower than inflate, so the add-on decodes archives in parallel. At
+ * 24 MiB each, the library splits into about ten archives that a 32 MiB dictionary covers whole.
+ */
+const archiveLimit = 24 * 1024 * 1024;
 const fileLimit = 32 * 1024 * 1024;
 const totalLimit = 256 * 1024 * 1024;
 const libraryDirectories = new Set([
@@ -85,21 +90,27 @@ function crc32(bytes: Uint8Array) {
   return (crc ^ 0xff_ff_ff_ff) >>> 0;
 }
 
-/** Stable ZIP entries retain native paths and bytes, with no host timestamps. */
-export function assetZip(files: ReadonlyMap<string, Uint8Array>): Buffer {
-  const local: Buffer[] = [];
+/**
+ * Stable ZIP entries retain native paths and bytes, with no host timestamps. Stored entries suit an
+ * archive that is later compressed as a whole, so that matches can span files.
+ */
+export function assetZip(
+  files: ReadonlyMap<string, Uint8Array>,
+  { store = false }: { store?: boolean } = {},
+): Buffer {
+  const local: Uint8Array[] = [];
   const central: Buffer[] = [];
   let offset = 0;
   for (const [path, bytes] of [...files].toSorted(([a], [b]) => a.localeCompare(b, "en"))) {
     if (!validPath(path)) throw new Error("Invalid bundled asset path");
     const name = Buffer.from(path);
-    const compressed = deflateRawSync(bytes, { level: 9 });
+    const compressed = store ? bytes : deflateRawSync(bytes, { level: 9 });
     const crc = crc32(bytes);
     const header = Buffer.alloc(30);
     header.writeUInt32LE(0x04_03_4b_50);
-    header.writeUInt16LE(20, 4);
+    header.writeUInt16LE(store ? 10 : 20, 4);
     header.writeUInt16LE(0x8_00, 6);
-    header.writeUInt16LE(8, 8);
+    header.writeUInt16LE(store ? 0 : 8, 8);
     header.writeUInt16LE(33, 12); // 1980-01-01.
     header.writeUInt32LE(crc, 14);
     header.writeUInt32LE(compressed.length, 18);
@@ -107,7 +118,7 @@ export function assetZip(files: ReadonlyMap<string, Uint8Array>): Buffer {
     header.writeUInt16LE(name.length, 26);
     const directory = Buffer.alloc(46);
     directory.writeUInt32LE(0x02_01_4b_50);
-    directory.writeUInt16LE(20, 4);
+    directory.writeUInt16LE(store ? 10 : 20, 4);
     header.copy(directory, 6, 4, 30);
     directory.writeUInt32LE(offset, 42);
     local.push(header, name, compressed);
@@ -131,34 +142,48 @@ export interface ArchiveRecord {
   expandedBytes: number;
 }
 
-/** Split resources into numbered stable archives in path order, each below the archive limit. */
+/**
+ * Split resources into numbered stable archives in path order, each below the archive limit. Each
+ * archive is a ZIP with stored entries inside one xz stream. Its manifest digest covers the xz
+ * bytes that the add-on embeds, so readers check it before they spend time decoding.
+ */
 export async function writeArchives(
   files: ReadonlyMap<string, Uint8Array>,
   directory: string,
 ): Promise<ArchiveRecord[]> {
-  const archives: ArchiveRecord[] = [];
-  let batch = new Map<string, Uint8Array>();
-  let batchBytes = 0;
-  async function flush() {
-    if (batch.size === 0) return;
-    const name = `builtin-${String(archives.length + 1).padStart(2, "0")}.zip`;
-    const bytes = assetZip(batch);
+  const batches: { files: Map<string, Uint8Array>; bytes: number }[] = [];
+  let batch = { files: new Map<string, Uint8Array>(), bytes: 0 };
+  for (const [path, bytes] of [...files].toSorted(([a], [b]) => a.localeCompare(b, "en"))) {
+    if (batch.bytes + bytes.length > archiveLimit && batch.files.size > 0) {
+      batches.push(batch);
+      batch = { files: new Map(), bytes: 0 };
+    }
+    batch.files.set(path, bytes);
+    batch.bytes += bytes.length;
+  }
+  if (batch.files.size > 0) batches.push(batch);
+  const write = async (
+    { files: entries, bytes: expandedBytes }: (typeof batches)[number],
+    index: number,
+  ): Promise<ArchiveRecord> => {
+    const name = `builtin-${String(index + 1).padStart(2, "0")}.zip.xz`;
+    const bytes = await xzArchive(assetZip(entries, { store: true }));
     await writeFile(join(directory, name), bytes);
-    archives.push({
+    return {
       name,
       sha256: createHash("sha256").update(bytes).digest("hex"),
-      files: batch.size,
-      expandedBytes: batchBytes,
-    });
-    batch = new Map();
-    batchBytes = 0;
-  }
-  for (const [path, bytes] of [...files].toSorted(([a], [b]) => a.localeCompare(b, "en"))) {
-    if (batchBytes + bytes.length > archiveLimit) await flush();
-    batch.set(path, bytes);
-    batchBytes += bytes.length;
-  }
-  await flush();
+      files: entries.size,
+      expandedBytes,
+    };
+  };
+  // Each xz encoder holds several hundred MB, so two at a time bounds memory and still halves the time.
+  const archives: ArchiveRecord[] = [];
+  for (let index = 0; index < batches.length; index += 2)
+    archives.push(
+      ...(await Promise.all(
+        batches.slice(index, index + 2).map((entry, offset) => write(entry, index + offset)),
+      )),
+    );
   return archives;
 }
 

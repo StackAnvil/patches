@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { archiveEntries } from "../src/bedrock-assets.ts";
 import { zipEntries } from "../src/zip.ts";
 import { inflateRawSync } from "node:zlib";
 import { assetZip, bundleBedrockAssets, readBedrockArchive } from "../scripts/bundle-bedrock-assets.ts";
@@ -50,6 +51,10 @@ describe("native asset extraction", () => {
     const compressed = bytes.subarray(start, start + bytes.readUInt32LE(18));
     expect([...inflateRawSync(compressed)]).toEqual([1, 2]);
     expect(bytes.readUInt16LE(bytes.length - 14)).toBe(2);
+    // Stored entries keep raw bytes for the archive-wide xz stream.
+    const stored = assetZip(first, { store: true });
+    expect(stored.readUInt16LE(8)).toBe(0);
+    expect(zipEntries(stored).get("a")?.()).toEqual(Buffer.from([1, 2]));
   });
 });
 
@@ -72,7 +77,7 @@ test("extracts actor dependencies with valid material syntax and excludes empty 
   await writeFile(join(root, "font", "native.ttf"), Buffer.from([2]));
   const output = join(game, "bundle");
   await bundleBedrockAssets(game, "1.26.51.1", output);
-  const files = zipEntries(await readFile(join(output, "builtin-01.zip")));
+  const files = await archiveEntries(await readFile(join(output, "builtin-01.zip.xz")));
   expect(files.size).toBe(3);
   expect(JSON.parse(files.get("library/vanilla_1.26.51/materials/entity.material")!().toString()))
     .toEqual({ materials: { "child:entity": { "+defines": ["ALPHA_TEST"] } } });
@@ -97,7 +102,7 @@ test("inherits native attachable definitions without replacing resource-pack ide
   await writeFile(join(definitions, "crossbow.entity.json"), fallback);
   const output = join(game, "bundle");
   await bundleBedrockAssets(game, "1.26.51.1", output);
-  const files = zipEntries(await readFile(join(output, "builtin-01.zip")));
+  const files = await archiveEntries(await readFile(join(output, "builtin-01.zip.xz")));
   expect(files.get("library/vanilla_1.26.51/attachables/renamed-shield.json")!().toString()).toBe(accepted);
   expect(files.get("library/vanilla_base/attachables/definitions/crossbow.entity.json")!().toString()).toBe(fallback);
   expect(files.has("library/vanilla_base/attachables/definitions/shield.json")).toBe(false);

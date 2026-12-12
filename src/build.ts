@@ -46,7 +46,7 @@ const javaExecutable = process.platform === "win32" ? "java.exe" : "java";
 const BedrockAssetsSchema = Schema.Struct({ version: Schema.String });
 
 const builtinImagesPath = (repository: string, version: string) =>
-  join(repository, ".stackanvil", "builtin-images", version, "builtin_images.zip");
+  join(repository, ".stackanvil", "builtin-images", version, "builtin_images.zip.xz");
 const sharedAddOnAssetsPath = (repository: string, version: string) =>
   join(repository, ".stackanvil", "addon-assets", version);
 

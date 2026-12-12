@@ -2,9 +2,10 @@ import { readFile, stat } from "node:fs/promises";
 import { Record, Schema } from "effect";
 import { builtinUiManifest } from "./bedrock-ui.ts";
 import { isRecord } from "./guards.ts";
+import { unxzArchive } from "./xz.ts";
 import { zipEntries } from "./zip.ts";
 
-export const builtinOreUiResource = "assets/viafabricplus-bedrock/builtin_oreui.zip";
+export const builtinOreUiResource = "assets/viafabricplus-bedrock/builtin_oreui.zip.xz";
 export const oreUiLimit = 64 * 1024 * 1024;
 
 export interface OreUiFont {
@@ -95,7 +96,10 @@ function validOreUiImage(path: string, image: Buffer): boolean {
   return width > 0 && height > 0 && width <= 2048 && height <= 2048;
 }
 
-/** Keep OreUI faces separate from the classic JSON UI font registrations and display transform. */
+/**
+ * Keep OreUI faces separate from the classic JSON UI font registrations and display transform.
+ * `bytes` is the stored ZIP inside the bundled xz stream.
+ */
 export function verifyBuiltinOreUiContents(bytes: Buffer, version: string): void {
   const entries = zipEntries(bytes);
   if (entries.size > 256) throw new Error("Bundled OreUI exceeds the file count limit");
@@ -186,7 +190,8 @@ export async function verifyBuiltinOreUi(path: string, version: string): Promise
     Record.toEntries(actual).some(([key, value]) => declared[key] !== value)
   )
     throw new Error("Bundled OreUI identity mismatch");
-  verifyBuiltinOreUiContents(bytes, version);
+  // The stored ZIP adds a few headers to at most `oreUiLimit` bytes of files.
+  verifyBuiltinOreUiContents(await unxzArchive(bytes, oreUiLimit + 1024 * 1024), version);
   return path;
 }
 

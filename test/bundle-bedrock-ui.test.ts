@@ -8,6 +8,7 @@ import { builtinAssetsResource } from "../src/bedrock-assets.ts";
 import { inflateRawSync } from "node:zlib";
 import { builtinUiResource, builtinUiManifest, verifyBuiltinUi, verifyBuiltinUiContents, verifyEmbeddedBuiltinUi } from "../src/bedrock-ui.ts";
 import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
+import { xzArchive } from "../src/xz.ts";
 import { zipEntries } from "../src/zip.ts";
 import { builtinAssetArguments } from "../src/build.ts";
 
@@ -152,14 +153,14 @@ test("requires tracked UI inputs and verifies the actual core, proxy and nested 
   const nativeFiles = new Map(["entity/player.entity.json", "models/mobs.json", "animations/player.animation.json",
     "animation_controllers/player.animation_controllers.json", "render_controllers/player.render_controllers.json",
     "materials/entity.material", "attachables/shield.json", "textures/items/stick.png"].map(path => [`library/vanilla/${path}`, Buffer.from("{}")]));
-  const actorBytes = assetZip(nativeFiles);
+  const actorBytes = await xzArchive(assetZip(nativeFiles, { store: true }));
   const expanded = [...nativeFiles.values()].reduce((sum, bytes) => sum + bytes.length, 0);
-  await writeFile(join(actorDirectory, "builtin-01.zip"), actorBytes);
+  await writeFile(join(actorDirectory, "builtin-01.zip.xz"), actorBytes);
   await writeFile(join(actorDirectory, "manifest.json"), JSON.stringify({ format: 1, version: "1.26.51.1", protocolVersion: "1.26.51",
-    files: nativeFiles.size, expandedBytes: expanded, archives: [{ name: "builtin-01.zip", files: nativeFiles.size,
+    files: nativeFiles.size, expandedBytes: expanded, archives: [{ name: "builtin-01.zip.xz", files: nativeFiles.size,
       expandedBytes: expanded, sha256: createHash("sha256").update(actorBytes).digest("hex") }] }));
   expect(await builtinAssetArguments("viabedrock", directory)).toEqual([`-PbedrockBuiltinUi=${bundle}`,
-    `-PbedrockBuiltinImages=${join(directory, ".stackanvil", "builtin-images", "1.26.51.1", "builtin_images.zip")}`]);
+    `-PbedrockBuiltinImages=${join(directory, ".stackanvil", "builtin-images", "1.26.51.1", "builtin_images.zip.xz")}`]);
   const core = assetZip(new Map([[builtinUiResource, plan.bytes]]));
   const nested = "META-INF/jars/ViaBedrock-0.0.31-StackAnvil.jar";
   await mkdir(join(directory, "output"), { recursive: true });

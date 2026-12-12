@@ -35,13 +35,20 @@ The add-on setup includes one compatibility patch for the current ViaBedrock API
 The add-on JAR contains these resources once, as described in [the shared image bundle](#share-images-with-the-core).
 Runtime loading uses these resources without Store sign-in or a downloaded asset cache.
 
+The actor archives, the OreUI bundle, and the image bundle are `.zip.xz` files: a ZIP with stored entries inside one xz stream.
+One stream lets compression find repeats across files, which makes these bundles 8 to 40 percent smaller than per-entry deflate.
+Each archive uses the smallest LZMA2 dictionary that covers it, at most 64 MiB, and readers decode with a 65 MiB memory limit.
+LZMA2 decodes several times more slowly than deflate, so the actor library is split into archives of at most 24 MiB that the add-on decodes in parallel.
+The checksums in the manifests cover the xz bytes, so a reader checks them before it decodes.
+`builtin_ui.zip` stays an ordinary deflated ZIP. It is mostly PNG images, so xz would save less than 4 percent and decode more slowly.
+
 The core also embeds `assets/viabedrock/builtin_ui.zip` from the same versioned resource directory.
 This tracked bundle contains native UI templates, data-driven UI screen definitions from the `script_ui` pack, textures, image metadata, font metadata, font faces, bitmap font pages, and the `missing_tile` block sprite that unresolved custom block textures use.
 ViaProxy includes it through its core dependency. The Fabric add-on reads it from its embedded core JAR and does not repeat it.
 The stack build verifies its version, checksum, required templates, textures, and referenced font faces.
 Missing or incomplete assets stop the build. Each finished JAR must contain the exact verified bundle before publication.
 
-The add-on also embeds `assets/viafabricplus-bedrock/builtin_oreui.zip` for the OreUI screen port.
+The add-on also embeds `assets/viafabricplus-bedrock/builtin_oreui.zip.xz` for the OreUI screen port.
 It contains the gameplay stylesheet, the menus and gameplay theme stylesheets, OpenType and TrueType faces, animation images, the theme images that the data-driven form port draws, and OreUI translations from the same game version.
 Its generated `oreui.json` records the stylesheet's font families, variants, and explicit `coh-font-sdf:off` declarations.
 Faces without that property retain `default` in the descriptor.
@@ -56,7 +63,7 @@ To regenerate the bundle from a matching installed game, run:
 ```bash
 bun scripts/bundle-bedrock-assets.ts /path/to/bedrock-game 1.26.60.5
 bun scripts/bundle-bedrock-ui.ts /path/to/bedrock-game 1.26.60.5 .stackanvil/builtin_ui.zip
-bun scripts/bundle-bedrock-oreui.ts /path/to/bedrock-game 1.26.60.5 .stackanvil/builtin_oreui.zip
+bun scripts/bundle-bedrock-oreui.ts /path/to/bedrock-game 1.26.60.5 .stackanvil/builtin_oreui.zip.xz
 ```
 
 The game directory must contain `data/resource_packs/`.
@@ -70,11 +77,11 @@ Keep the native copyright notice in the ZIP. Commit both files with changes to t
 
 The OreUI extractor also reads `data/gui/dist/hbui/` and `data/resource_packs/oreui/`.
 It keeps the original font, stylesheet, image, and language bytes and prefers loose language files over archive entries.
-Review its preview and copy the ZIP and checksum manifest to `assets/bedrock/1.26.60.5/assets/viafabricplus-bedrock/`.
+Review its preview and copy the `.zip.xz` file and checksum manifest to `assets/bedrock/1.26.60.5/assets/viafabricplus-bedrock/`.
 It uses the same requirement for fresh output paths as the JSON UI extractor.
 
 The normal stack build also derives an image-only bundle from the verified add-on archives.
-It writes `builtin_images.zip` under `.stackanvil/builtin-images/<version>/` and embeds it in the core.
+It writes `builtin_images.zip.xz` under `.stackanvil/builtin-images/<version>/` and embeds it in the core.
 ViaProxy receives the same native images through that dependency.
 Server images and atlases keep priority over these built-in layers.
 The build verifies the exact image bundle in the core and both consumers.
@@ -83,7 +90,7 @@ Generated image bundles remain outside Git.
 
 ### Share images with the core
 
-The add-on's embedded core JAR already carries `builtin_images.zip` and `builtin_ui.zip`.
+The add-on's embedded core JAR already carries `builtin_images.zip.xz` and `builtin_ui.zip`.
 A full stack build therefore gives the add-on a prepared resource directory under `.stackanvil/addon-assets/<version>/`.
 It repacks the add-on archives without the images in the core bundle and leaves out the core UI bundle.
 Its manifest keeps the complete library totals and records the image bundle's SHA-256 and counts.
@@ -97,7 +104,7 @@ For a direct add-on Gradle build, pass `-PbedrockBuiltinAssets=/absolute/path/to
 That self-contained directory works with any core, but repeats the core images and UI bundle in the JAR.
 Also pass `-PbedrockOreUiShaper=/absolute/path/to/oreui-shaper-resources` for the [OreUI shaping libraries](../native/oreui-shaper/README.md).
 For a direct core Gradle build, pass `-PbedrockBuiltinUi=/absolute/path/to/assets/bedrock/1.26.60.5/assets/viabedrock/builtin_ui.zip`.
-To include the required image bundle in a direct core Gradle build, also pass `-PbedrockBuiltinImages=/absolute/path/to/builtin_images.zip`.
+To include the required image bundle in a direct core Gradle build, also pass `-PbedrockBuiltinImages=/absolute/path/to/builtin_images.zip.xz`.
 When changing the target Bedrock version, regenerate the bundle and update the pin together.
 The runtime rejects bundles that do not match ViaBedrock's target version.
 

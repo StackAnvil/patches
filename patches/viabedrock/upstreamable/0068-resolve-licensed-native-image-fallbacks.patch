@@ -18,6 +18,15 @@ file hashes, bounds, and overlay order. Preserve path case and restrict
 accepted documents to the native rendering dependencies. Missing optional
 resources preserve existing fallbacks; malformed present bundles fail.
 
+The classpath image bundle is a ZIP with stored entries inside one xz
+stream. One stream lets LZMA2 match data across files, so the bundle is
+22 percent smaller than with per-entry deflate. Decoding its 54 MB takes
+about 0.6 s instead of 0.1 s. The reader limits XZ for Java to 65 MiB of
+decoder memory, which admits the 64 MiB dictionary of xz preset 9. It
+reads the stream to its end after the ZIP central directory, so the xz
+integrity check also covers the directory. XZ for Java uses the 0BSD
+license; its notice is in META-INF/licenses.
+
 Canonicalize biome identifiers while preserving custom namespaces and
 whole-definition priority. Load legacy biomes_client.json fog bindings
 separately from modern biome metadata. Honor per-biome inheritance and
@@ -44,7 +53,7 @@ and licensed resources remain private; these controls do not establish
 complete rendering or audio parity.
 
 diff --git a/build.gradle b/build.gradle
-index e6e7361d029f94e4371224102817b638c285cdae..7dd7dfa93c6ae83cfa372eb31fcf5979bbcccb99 100644
+index e6e7361d029f94e4371224102817b638c285cdae..0932df201342d199f96fbca7a1d5d4c4075cdd8f 100644
 --- a/build.gradle
 +++ b/build.gradle
 @@ -12,6 +12,17 @@ tasks.withType(Jar).configureEach {
@@ -57,7 +66,7 @@ index e6e7361d029f94e4371224102817b638c285cdae..7dd7dfa93c6ae83cfa372eb31fcf5979
 +    processResources {
 +        from(builtinImages.get()) {
 +            into "assets/viabedrock"
-+            rename { "builtin_images.zip" }
++            rename { "builtin_images.zip.xz" }
 +        }
 +    }
 +}
@@ -65,6 +74,14 @@ index e6e7361d029f94e4371224102817b638c285cdae..7dd7dfa93c6ae83cfa372eb31fcf5979
  checkstyleMain {
      exclude("**/generated/**")
  }
+@@ -107,6 +118,7 @@ dependencies {
+         exclude group: "com.viaversion.mcstructs", module: "converter"
+     }
+     api "org.apache.commons:commons-compress:1.28.0"
++    implementation "org.tukaani:xz:1.12"
+     implementation "commons-io:commons-io:2.20.0"
+     api "com.vdurmont:semver4j:3.1.0"
+     api "com.mojang:brigadier:1.3.10"
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/BaseGameVersion.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/BaseGameVersion.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..c332d736b8097337cc760158e73e5cd4702a8724
@@ -490,10 +507,10 @@ index 0000000000000000000000000000000000000000..ea8045e8082dd0a419964ebbfaa51971
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacks.java b/src/main/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacks.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..149a9f78b40027dddeb4c9a61ee2fb69253832cb
+index 0000000000000000000000000000000000000000..0732fc6697e48f953d745c9774ca88df2d8a21f3
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacks.java
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,184 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -508,9 +525,11 @@ index 0000000000000000000000000000000000000000..149a9f78b40027dddeb4c9a61ee2fb69
 +import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
 +import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
 +import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import org.tukaani.xz.XZInputStream;
 +
 +import java.io.IOException;
 +import java.io.InputStream;
++import java.io.OutputStream;
 +import java.nio.charset.StandardCharsets;
 +import java.security.MessageDigest;
 +import java.security.NoSuchAlgorithmException;
@@ -525,6 +544,8 @@ index 0000000000000000000000000000000000000000..149a9f78b40027dddeb4c9a61ee2fb69
 +/** Optional versioned images retain native paths and lower-priority overlay order. */
 +final class BundledImagePacks {
 +
++    /** A 64 MiB LZMA2 dictionary plus decoder state, in KiB. */
++    static final int XZ_MEMORY_LIMIT_KIB = 65 * 1024;
 +    private static List<ResourcePack> bundled;
 +
 +    private BundledImagePacks() {
@@ -532,18 +553,20 @@ index 0000000000000000000000000000000000000000..149a9f78b40027dddeb4c9a61ee2fb69
 +
 +    static synchronized List<ResourcePack> load() throws IOException {
 +        if (bundled == null) {
-+            try (InputStream input = BundledImagePacks.class.getResourceAsStream("/assets/viabedrock/builtin_images.zip")) {
++            try (InputStream input = BundledImagePacks.class.getResourceAsStream("/assets/viabedrock/builtin_images.zip.xz")) {
 +                bundled = input == null ? List.of() : read(input, ProtocolConstants.BEDROCK_VERSION_NAME);
 +            }
 +        }
 +        return bundled;
 +    }
 +
++    /** Reads the bundle, a ZIP with stored entries inside one xz stream. */
 +    static List<ResourcePack> read(final InputStream input, final String protocolVersion) throws IOException {
 +        try {
 +            final Map<String, byte[]> files = new LinkedHashMap<>();
 +            long total = 0;
-+            try (var zip = new ZipInputStream(input)) {
++            try (var xz = new XZInputStream(input, XZ_MEMORY_LIMIT_KIB);
++                 var zip = new ZipInputStream(xz)) {
 +                for (var entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
 +                    final String path = entry.getName();
 +                    if (entry.isDirectory() || files.size() >= 32769 || !safePath(path)) {
@@ -556,6 +579,8 @@ index 0000000000000000000000000000000000000000..149a9f78b40027dddeb4c9a61ee2fb69
 +                        throw new IOException("Invalid bundled image size or duplicate entry");
 +                    }
 +                }
++                // The ZIP reader stops at the central directory. Read the rest so the xz check runs.
++                xz.transferTo(OutputStream.nullOutputStream());
 +            }
 +            final byte[] metadata = files.remove("manifest.json");
 +            if (metadata == null) {
@@ -838,6 +863,28 @@ index c32a2ef75472ad0969d4c43dfde2302c0dc6ae2d..b872955adfb4c73e995308bfeda895ac
      public boolean isServerPack(final ResourcePack pack) {
          return this.serverPacks.contains(pack);
      }
+diff --git a/src/main/resources/META-INF/licenses/xz-java.txt b/src/main/resources/META-INF/licenses/xz-java.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..316f91c0d349d520db4e9a601f9fc37843c4c64a
+--- /dev/null
++++ b/src/main/resources/META-INF/licenses/xz-java.txt
+@@ -0,0 +1,16 @@
++XZ for Java 1.12
++https://tukaani.org/xz/java.html
++
++Copyright (C) The XZ for Java authors and contributors
++
++Permission to use, copy, modify, and/or distribute this
++software for any purpose with or without fee is hereby granted.
++
++THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL
++WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED
++WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL
++THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR
++CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
++LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
++NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
++CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/BaseGameVersionTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/BaseGameVersionTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..5805c528919b4d4f2dcac183cb89c11d2b830264
@@ -1266,10 +1313,10 @@ index 0000000000000000000000000000000000000000..59f35de52033e994b95f9b1a3238ed03
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacksTest.java b/src/test/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacksTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9214c4e847af0cfae0e1c74bf14ed5f357bc0f2e
+index 0000000000000000000000000000000000000000..831c124135b23601ed231bc8ff4627b6c88ec2cf
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacksTest.java
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,178 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -1285,6 +1332,8 @@ index 0000000000000000000000000000000000000000..9214c4e847af0cfae0e1c74bf14ed5f3
 +import net.raphimc.viabedrock.protocol.rewriter.resourcepack.CustomAttachableResourceRewriter;
 +import net.raphimc.viabedrock.protocol.rewriter.resourcepack.CustomItemTextureResourceRewriter;
 +import org.junit.jupiter.api.Test;
++import org.tukaani.xz.LZMA2Options;
++import org.tukaani.xz.XZOutputStream;
 +
 +import java.awt.image.BufferedImage;
 +import java.io.ByteArrayInputStream;
@@ -1292,6 +1341,7 @@ index 0000000000000000000000000000000000000000..9214c4e847af0cfae0e1c74bf14ed5f3
 +import java.io.IOException;
 +import java.nio.charset.StandardCharsets;
 +import java.security.MessageDigest;
++import java.util.Arrays;
 +import java.util.HexFormat;
 +import java.util.LinkedHashMap;
 +import java.util.List;
@@ -1349,6 +1399,18 @@ index 0000000000000000000000000000000000000000..9214c4e847af0cfae0e1c74bf14ed5f3
 +    }
 +
 +    @Test
++    void rejectsTruncatedOrDamagedXzStreams() throws Exception {
++        final byte[] valid = bundle(Map.of("library/vanilla/textures/items/test.png", image(0xFF123456)), List.of("vanilla"), _ -> { });
++        assertEquals(1, BundledImagePacks.read(new ByteArrayInputStream(valid), "1.26.51").size());
++        // Cutting the stream footer leaves every ZIP entry readable, so only the xz check can notice.
++        assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(Arrays.copyOf(valid, valid.length - 12)), "1.26.51"));
++        final byte[] damaged = valid.clone();
++        damaged[damaged.length / 2] ^= 1;
++        assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(damaged), "1.26.51"));
++        assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(new byte[]{'P', 'K', 3, 4}), "1.26.51"));
++    }
++
++    @Test
 +    void validatesBaseLayerAndNumericOverlayOrderRatherThanLexicalOrder() throws Exception {
 +        final var files = new LinkedHashMap<String, byte[]>();
 +        for (final String layer : List.of("vanilla", "vanilla_base", "vanilla_1.21.20", "vanilla_1.21.100")) {
@@ -1364,7 +1426,7 @@ index 0000000000000000000000000000000000000000..9214c4e847af0cfae0e1c74bf14ed5f3
 +
 +    @Test
 +    void suppliesRealBundledItemImagesThroughTheDefaultProvider() throws Exception {
-+        assumeTrue(BundledImagePacks.class.getResource("/assets/viabedrock/builtin_images.zip") != null);
++        assumeTrue(BundledImagePacks.class.getResource("/assets/viabedrock/builtin_images.zip.xz") != null);
 +        final var layers = new BuiltinResourcePackProvider().load(null, net.raphimc.viabedrock.api.resourcepack.BaseGameVersion.CURRENT);
 +        final var server = new InMemoryContent();
 +        server.putString("manifest.json", "{\"format_version\":3,\"header\":{\"uuid\":\"" + UUID.randomUUID() + "\",\"version\":\"1.0.0\",\"name\":\"fixture\"}}");
@@ -1419,7 +1481,7 @@ index 0000000000000000000000000000000000000000..9214c4e847af0cfae0e1c74bf14ed5f3
 +        manifest.add("files", records);
 +        mutation.accept(manifest);
 +        final var bytes = new ByteArrayOutputStream();
-+        try (var zip = new ZipOutputStream(bytes)) {
++        try (var zip = new ZipOutputStream(new XZOutputStream(bytes, new LZMA2Options()))) {
 +            for (final var file : files.entrySet()) {
 +                zip.putNextEntry(new ZipEntry(file.getKey()));
 +                zip.write(file.getValue());

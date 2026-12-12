@@ -986,7 +986,11 @@ used by runtime UI conversion. An optional deterministic catalog binds
 full source-image SHA-256 values to checksummed PNG bytes and the source
 bundle digest. Generate it in a separate source set to avoid a main
 resource/compilation cycle. Keep source TGA assets and ordinary conversion
-for unknown inputs, and perform existing source admission before lookup.
+for unknown inputs, and perform existing source admission before lookup. The
+generator reads the native image bundle as a stored ZIP inside one xz
+stream, with the same 65 MiB decoder memory limit as the runtime reader,
+and the catalog's source digest covers those xz bytes. The catalog itself
+stays an uncompressed ZIP, because its PNG data would not shrink.
 
 Bound the catalog by entry count, encoded image size and total retained
 bytes. Reject malformed, incomplete or damaged catalogs, match dimensions
@@ -1333,10 +1337,10 @@ pixels at 1280x694 and 99.87% at 1920x1080 (within 8 levels), up from
 73.07% for the Java beacon screen.
 
 diff --git a/build.gradle b/build.gradle
-index c14953cd387fb563c91e4ad9e858dd5f7d5ab1d9..54983abceebc9d86d3016e01e986106b601eecbb 100644
+index de36a11c062be53593abcacb5b0f61c794c39e06..3cc85e9bcfc3e18c38e92aaf5ad3df68380e9d04 100644
 --- a/build.gradle
 +++ b/build.gradle
-@@ -251,3 +251,47 @@ class MockitoAgentArgumentProvider implements org.gradle.process.CommandLineArgu
+@@ -252,3 +252,51 @@ class MockitoAgentArgumentProvider implements org.gradle.process.CommandLineArgu
          return ["-javaagent:${this.classpath.singleFile}"]
      }
  }
@@ -1355,6 +1359,10 @@ index c14953cd387fb563c91e4ad9e858dd5f7d5ab1d9..54983abceebc9d86d3016e01e986106b
 +// Compile the image preparer separately so resource generation never depends on main resources.
 +sourceSets {
 +    uiImageGenerator
++}
++
++dependencies {
++    uiImageGeneratorImplementation "org.tukaani:xz:1.12"
 +}
 +
 +tasks.named("compileUiImageGeneratorJava") {
@@ -17957,10 +17965,10 @@ index 0000000000000000000000000000000000000000..55e246cf950098c71b13038960cb3daa
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/content/PreparedUiImagesTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/content/PreparedUiImagesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..549efc0810fef3668c3345e8d5797b95c9f79cb8
+index 0000000000000000000000000000000000000000..d031ea52c69db5e997018ee7aa21ab0a8f6e497f
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/content/PreparedUiImagesTest.java
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,144 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -17970,6 +17978,8 @@ index 0000000000000000000000000000000000000000..549efc0810fef3668c3345e8d5797b95
 +
 +import org.junit.jupiter.api.Test;
 +import org.junit.jupiter.api.io.TempDir;
++import org.tukaani.xz.LZMA2Options;
++import org.tukaani.xz.XZOutputStream;
 +
 +import java.io.ByteArrayInputStream;
 +import java.io.ByteArrayOutputStream;
@@ -17994,7 +18004,7 @@ index 0000000000000000000000000000000000000000..549efc0810fef3668c3345e8d5797b95
 +    void generatedImagesMatchTheDecoderAndCannotBeMutatedOrReusedForChangedSources() throws Exception {
 +        final byte[] tga = image();
 +        final Path source = this.directory.resolve("native.zip");
-+        Files.write(source, zip(Map.of("library/vanilla/textures/test.tga", tga,
++        Files.write(source, nativeBundle(Map.of("library/vanilla/textures/test.tga", tga,
 +                "library/vanilla_1.20/textures/test.tga", tga.clone())));
 +        final Path first = this.directory.resolve("first.zip");
 +        final Path second = this.directory.resolve("second.zip");
@@ -18019,7 +18029,7 @@ index 0000000000000000000000000000000000000000..549efc0810fef3668c3345e8d5797b95
 +        final byte[] tga = image();
 +        final Path source = this.directory.resolve("native.zip");
 +        final Path prepared = this.directory.resolve("prepared.zip");
-+        Files.write(source, zip(Map.of("textures/test.tga", tga)));
++        Files.write(source, nativeBundle(Map.of("textures/test.tga", tga)));
 +        UiImageGenerator.generate(source, prepared);
 +        final Map<String, byte[]> files = files(Files.readAllBytes(prepared));
 +        final String imagePath = files.keySet().stream().filter(path -> path.endsWith(".png")).findFirst().orElseThrow();
@@ -18043,7 +18053,7 @@ index 0000000000000000000000000000000000000000..549efc0810fef3668c3345e8d5797b95
 +        unsupported[2] = 1;
 +        final Path source = this.directory.resolve("native.zip");
 +        final Path prepared = this.directory.resolve("prepared.zip");
-+        Files.write(source, zip(Map.of("textures/valid.tga", valid, "textures/unsupported.tga", unsupported)));
++        Files.write(source, nativeBundle(Map.of("textures/valid.tga", valid, "textures/unsupported.tga", unsupported)));
 +        UiImageGenerator.generate(source, prepared);
 +        final var catalog = PreparedUiImages.read(Files.newInputStream(prepared));
 +        assertNotNull(catalog.find(valid));
@@ -18061,6 +18071,15 @@ index 0000000000000000000000000000000000000000..549efc0810fef3668c3345e8d5797b95
 +            tga[i] = (byte) (i * 7);
 +        }
 +        return tga;
++    }
++
++    /** The native image bundle stores its ZIP inside one xz stream. */
++    private static byte[] nativeBundle(final Map<String, byte[]> files) throws Exception {
++        final var bytes = new ByteArrayOutputStream();
++        try (var xz = new XZOutputStream(bytes, new LZMA2Options())) {
++            xz.write(zip(files));
++        }
++        return bytes.toByteArray();
 +    }
 +
 +    private static byte[] zip(final Map<String, byte[]> files) throws Exception {
@@ -27021,10 +27040,10 @@ index 0000000000000000000000000000000000000000..468017ff82881fa580c5de2a1bbf06bc
 +}
 diff --git a/src/uiImageGenerator/java/net/raphimc/viabedrock/api/resourcepack/content/UiImageGenerator.java b/src/uiImageGenerator/java/net/raphimc/viabedrock/api/resourcepack/content/UiImageGenerator.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b8dd929216d47201f273d3cddfbcc3d881f1e4fa
+index 0000000000000000000000000000000000000000..26763346304007e6c9bbab300866a71ca1d726d7
 --- /dev/null
 +++ b/src/uiImageGenerator/java/net/raphimc/viabedrock/api/resourcepack/content/UiImageGenerator.java
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,126 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -27033,6 +27052,7 @@ index 0000000000000000000000000000000000000000..b8dd929216d47201f273d3cddfbcc3d8
 +package net.raphimc.viabedrock.api.resourcepack.content;
 +
 +import net.raphimc.viabedrock.api.resourcepack.ui.UiTextureLimits;
++import org.tukaani.xz.XZInputStream;
 +
 +import javax.imageio.ImageIO;
 +import javax.imageio.stream.MemoryCacheImageOutputStream;
@@ -27065,10 +27085,12 @@ index 0000000000000000000000000000000000000000..b8dd929216d47201f273d3cddfbcc3d8
 +        generate(Path.of(args[0]), Path.of(args[1]));
 +    }
 +
++    /** Reads the native image bundle, a ZIP with stored entries inside one xz stream. */
 +    public static void generate(final Path source, final Path destination) throws Exception {
 +        final Map<String, byte[]> images = new TreeMap<>();
 +        long total = 0;
-+        try (var zip = new ZipInputStream(Files.newInputStream(source))) {
++        // A 64 MiB LZMA2 dictionary plus decoder state, in KiB.
++        try (var zip = new ZipInputStream(new XZInputStream(Files.newInputStream(source), 65 * 1024))) {
 +            for (var entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
 +                if (entry.isDirectory() || !entry.getName().endsWith(".tga")) {
 +                    continue;

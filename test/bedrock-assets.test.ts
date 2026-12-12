@@ -5,13 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
 import {
+  archiveEntries,
   builtinAssetsResource,
   prepareSharedAddOnAssets,
   verifyBuiltinAssets,
   verifyEmbeddedBuiltinAssets,
 } from "../src/bedrock-assets.ts";
 import { builtinImageBundle } from "../src/bedrock-images.ts";
-import { zipEntries } from "../src/zip.ts";
+import { xzArchive } from "../src/xz.ts";
 
 const directories: string[] = [];
 afterEach(async () => {
@@ -35,8 +36,8 @@ async function fixture(mutate: (files: Map<string, Buffer>) => void = () => {}) 
     ].map((path) => [`library/vanilla/${path}`, Buffer.from("{}")]),
   );
   mutate(files);
-  const bytes = assetZip(files);
-  await writeFile(join(directory, "builtin-01.zip"), bytes);
+  const bytes = await xzArchive(assetZip(files, { store: true }));
+  await writeFile(join(directory, "builtin-01.zip.xz"), bytes);
   await writeFile(
     join(directory, "manifest.json"),
     JSON.stringify({
@@ -47,7 +48,7 @@ async function fixture(mutate: (files: Map<string, Buffer>) => void = () => {}) 
       expandedBytes: [...files.values()].reduce((sum, file) => sum + file.length, 0),
       archives: [
         {
-          name: "builtin-01.zip",
+          name: "builtin-01.zip.xz",
           files: files.size,
           expandedBytes: [...files.values()].reduce((sum, file) => sum + file.length, 0),
           sha256: createHash("sha256").update(bytes).digest("hex"),
@@ -61,7 +62,7 @@ async function fixture(mutate: (files: Map<string, Buffer>) => void = () => {}) 
 describe("bundled actor dependencies", () => {
   test("verifies exact archives in the distributable and rejects omitted archives", async () => {
     const directory = await fixture();
-    const resources = await verifyBuiltinAssets(directory, "1.26.51.1");
+    const { resources } = await verifyBuiltinAssets(directory, "1.26.51.1");
     const artifact = join(directory, "addon.jar");
     await writeFile(
       artifact,
@@ -86,7 +87,7 @@ describe("bundled actor dependencies", () => {
 
   test("rejects damaged archives and incomplete actor dependencies", async () => {
     const directory = await fixture();
-    await writeFile(join(directory, "builtin-01.zip"), Buffer.from("damaged"));
+    await writeFile(join(directory, "builtin-01.zip.xz"), Buffer.from("damaged"));
     await expect(verifyBuiltinAssets(directory, "1.26.51.1")).rejects.toThrow();
     for (const path of ["materials/entity.material", "attachables/shield.json"]) {
       const incomplete = await fixture((files) => files.delete(`library/vanilla/${path}`));
@@ -109,18 +110,18 @@ describe("shared add-on resources", () => {
     directories.push(root);
     const addOn = join(root, "assets", "viafabricplus-bedrock");
     await mkdir(join(root, builtinAssetsResource), { recursive: true });
-    for (const name of ["builtin-01.zip", "manifest.json"])
+    for (const name of ["builtin-01.zip.xz", "manifest.json"])
       await writeFile(join(root, builtinAssetsResource, name), await readFile(join(library, name)));
     await writeFile(join(root, builtinAssetsResource, "NOTICE.txt"), "notice");
-    await writeFile(join(addOn, "builtin_oreui.zip"), "oreui");
+    await writeFile(join(addOn, "builtin_oreui.zip.xz"), "oreui");
     await mkdir(join(root, "assets", "viabedrock"), { recursive: true });
     await writeFile(join(root, "assets", "viabedrock", "builtin_ui.zip"), "core ui");
-    const archive = zipEntries(await readFile(join(library, "builtin-01.zip")));
-    const images = builtinImageBundle(
+    const archive = await archiveEntries(await readFile(join(library, "builtin-01.zip.xz")));
+    const images = await builtinImageBundle(
       new Map([...archive].map(([path, read]) => [path, read()])),
       "1.26.51.1",
     );
-    const imagesPath = join(root, "builtin_images.zip");
+    const imagesPath = join(root, "builtin_images.zip.xz");
     await writeFile(imagesPath, images);
     return { root, images, imagesPath };
   }
@@ -130,22 +131,18 @@ describe("shared add-on resources", () => {
     const output = join(root, "prepared");
     await prepareSharedAddOnAssets(root, "1.26.51.1", imagesPath, output);
     const library = join(output, builtinAssetsResource);
-    const resources = await verifyBuiltinAssets(library, "1.26.51.1", images);
-    const archived = new Set(
-      [...resources]
-        .filter(([name]) => name.endsWith(".zip"))
-        .flatMap(([, bytes]) => [...zipEntries(bytes).keys()]),
-    );
+    const { resources, files } = await verifyBuiltinAssets(library, "1.26.51.1", images);
+    const archived = new Set(files.keys());
     expect(archived.has(texture)).toBe(false);
     expect(archived.has("library/vanilla/models/mobs.json")).toBe(true);
     expect(
-      await readFile(join(output, "assets", "viafabricplus-bedrock", "builtin_oreui.zip"), "utf8"),
+      await readFile(join(output, "assets", "viafabricplus-bedrock", "builtin_oreui.zip.xz"), "utf8"),
     ).toBe("oreui");
     expect(
       await readFile(join(output, "assets", "viabedrock", "builtin_ui.zip")).catch(() => undefined),
     ).toBeUndefined();
 
-    const core = assetZip(new Map([["assets/viabedrock/builtin_images.zip", images]]));
+    const core = assetZip(new Map([["assets/viabedrock/builtin_images.zip.xz", images]]));
     const jarFiles = new Map<string, Buffer>([
       ["META-INF/jars/ViaBedrock-1.0.jar", core],
       ...[...resources].map(
@@ -170,20 +167,20 @@ describe("shared add-on resources", () => {
   test("replaces the prepared copy when an add-on resource such as the OreUI bundle changes", async () => {
     const { root, imagesPath } = await source();
     const output = join(root, "prepared");
-    const oreUi = join(output, "assets", "viafabricplus-bedrock", "builtin_oreui.zip");
+    const oreUi = join(output, "assets", "viafabricplus-bedrock", "builtin_oreui.zip.xz");
     await prepareSharedAddOnAssets(root, "1.26.51.1", imagesPath, output);
     await writeFile(oreUi, "edited in place");
     await prepareSharedAddOnAssets(root, "1.26.51.1", imagesPath, output);
     expect(await readFile(oreUi, "utf8")).toBe("edited in place");
 
-    await writeFile(join(root, "assets", "viafabricplus-bedrock", "builtin_oreui.zip"), "oreui v2");
+    await writeFile(join(root, "assets", "viafabricplus-bedrock", "builtin_oreui.zip.xz"), "oreui v2");
     await prepareSharedAddOnAssets(root, "1.26.51.1", imagesPath, output);
     expect(await readFile(oreUi, "utf8")).toBe("oreui v2");
   });
 
   test("refuses a core image bundle that differs from the add-on textures", async () => {
     const { root, imagesPath } = await source();
-    const other = builtinImageBundle(new Map([[texture, Buffer.from("cow")]]), "1.26.51.1");
+    const other = await builtinImageBundle(new Map([[texture, Buffer.from("cow")]]), "1.26.51.1");
     await writeFile(imagesPath, other);
     await expect(
       prepareSharedAddOnAssets(root, "1.26.51.1", imagesPath, join(root, "prepared")),

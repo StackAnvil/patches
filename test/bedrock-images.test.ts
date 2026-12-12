@@ -1,16 +1,18 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
+import { assetZip, writeArchives } from "../scripts/bundle-bedrock-assets.ts";
 import {
   builtinImageBundle,
   builtinImagesResource,
+  prepareBuiltinImages,
   preparedUiImagesResource,
   verifyPreparedUiImages,
   verifyEmbeddedBuiltinImages,
 } from "../src/bedrock-images.ts";
+import { archiveEntries } from "../src/bedrock-assets.ts";
 import { zipEntries } from "../src/zip.ts";
 
 function preparedImages(source: Buffer, tga?: Buffer, png?: Buffer) {
@@ -35,7 +37,7 @@ afterEach(async () => {
   for (const path of temporary.splice(0)) await rm(path, { recursive: true, force: true });
 });
 
-test("retains native bytes, path casing and numeric image overlay order without actor resources", () => {
+test("retains native bytes, path casing and numeric image overlay order without actor resources", async () => {
   const files = new Map<string, Uint8Array>([
     ["library/vanilla_1.16.100/textures/items/Test.tga", new Uint8Array([30, 40])],
     ["library/vanilla_base/textures/items/Test.png", new Uint8Array([10, 20])],
@@ -43,7 +45,7 @@ test("retains native bytes, path casing and numeric image overlay order without 
     ["library/vanilla_1.16/textures/items/Test.png", new Uint8Array([20, 30])],
     ["library/vanilla/entity/player.entity.json", Buffer.from("{}")],
   ]);
-  const entries = zipEntries(builtinImageBundle(files, "1.26.51.1"));
+  const entries = await archiveEntries(await builtinImageBundle(files, "1.26.51.1"));
   const manifest = JSON.parse(entries.get("manifest.json")!().toString("utf8"));
   expect(manifest.packs).toEqual(["vanilla", "vanilla_base", "vanilla_1.16", "vanilla_1.16.100"]);
   expect(entries.size).toBe(5);
@@ -52,12 +54,12 @@ test("retains native bytes, path casing and numeric image overlay order without 
     expect(entries.get(file.path)!()).toEqual(original);
     expect(file.sha256).toBe(createHash("sha256").update(original).digest("hex"));
   }
-  expect(builtinImageBundle(files, "1.26.51.1")).toEqual(
-    builtinImageBundle(new Map([...files].reverse()), "1.26.51.1"),
+  expect(await builtinImageBundle(files, "1.26.51.1")).toEqual(
+    await builtinImageBundle(new Map([...files].reverse()), "1.26.51.1"),
   );
 });
 
-test("rejects empty, unsafe and ambiguous native image layers", () => {
+test("rejects empty, unsafe and ambiguous native image layers", async () => {
   for (const files of [
     new Map(),
     new Map([["library/vanilla/textures/../secret.png", Buffer.from([1])]]),
@@ -66,16 +68,16 @@ test("rejects empty, unsafe and ambiguous native image layers", () => {
       ["library/vanilla_1.16.0/textures/test.png", Buffer.from([2])],
     ]),
   ]) {
-    expect(() => builtinImageBundle(files, "1.26.51.1")).toThrow();
+    await expect(builtinImageBundle(files, "1.26.51.1")).rejects.toThrow();
   }
 });
 
 test("verifies exact packaged image bytes in core, proxy and nested client distributions", async () => {
   const directory = await mkdtemp(join(tmpdir(), "stackanvil-images-"));
   temporary.push(directory);
-  const bundle = join(directory, "images.zip"),
+  const bundle = join(directory, "images.zip.xz"),
     artifact = join(directory, "artifact.jar");
-  const images = builtinImageBundle(
+  const images = await builtinImageBundle(
     new Map([["library/vanilla/textures/items/test.png", Buffer.from([1, 2, 3])]]),
     "1.26.51.1",
   );
@@ -116,14 +118,14 @@ test("verifies exact packaged image bytes in core, proxy and nested client distr
   }
 });
 
-test("rejects prepared images whose source, payload or dimensions differ from the native bundle", () => {
+test("rejects prepared images whose source, payload or dimensions differ from the native bundle", async () => {
   const tga = Buffer.alloc(22);
   tga[2] = 2;
   tga[12] = 1;
   tga[14] = 1;
   tga[16] = 32;
   tga[17] = 0x20;
-  const source = builtinImageBundle(
+  const source = await builtinImageBundle(
     new Map([["library/vanilla/textures/test.tga", tga]]),
     "1.26.51.1",
   );
@@ -131,20 +133,59 @@ test("rejects prepared images whose source, payload or dimensions differ from th
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLttAAAAABJRU5ErkJggg==",
     "base64",
   );
-  expect(() => verifyPreparedUiImages(preparedImages(source, tga, png), source)).not.toThrow();
-  expect(() =>
+  await verifyPreparedUiImages(preparedImages(source, tga, png), source);
+  await expect(
     verifyPreparedUiImages(preparedImages(source, tga, png), Buffer.from("other")),
-  ).toThrow();
+  ).rejects.toThrow();
   const changed = Buffer.from(png);
   changed.writeUInt32BE(2, 16);
-  expect(() => verifyPreparedUiImages(preparedImages(source, tga, changed), source)).toThrow();
+  await expect(verifyPreparedUiImages(preparedImages(source, tga, changed), source)).rejects.toThrow();
   const catalog = zipEntries(preparedImages(source, tga, png));
   const files = new Map([...catalog].map(([name, read]) => [name, read()]));
   const image = [...files.keys()].find((name) => name.endsWith(".png"))!;
   const damaged = Buffer.from(png);
   damaged[damaged.length - 1] = damaged[damaged.length - 1]! ^ 1;
   files.set(image, damaged);
-  expect(() => verifyPreparedUiImages(assetZip(files), source)).toThrow();
+  await expect(verifyPreparedUiImages(assetZip(files), source)).rejects.toThrow();
   files.delete(image);
-  expect(() => verifyPreparedUiImages(assetZip(files), source)).toThrow();
+  await expect(verifyPreparedUiImages(assetZip(files), source)).rejects.toThrow();
+});
+
+test("reuses a prepared image bundle only while its source manifest is unchanged", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "stackanvil-image-cache-"));
+  temporary.push(directory);
+  const source = join(directory, "builtin");
+  const output = join(directory, "images", "builtin_images.zip.xz");
+  const write = async (texture: Buffer) => {
+    const files = new Map<string, Uint8Array>(
+      [
+        "entity/player.entity.json",
+        "models/mobs.json",
+        "animations/player.animation.json",
+        "animation_controllers/player.animation_controllers.json",
+        "render_controllers/player.render_controllers.json",
+        "materials/entity.material",
+        "attachables/shield.json",
+      ].map((path) => [`library/vanilla/${path}`, Buffer.from("{}")]),
+    );
+    files.set("library/vanilla/textures/pig.png", texture);
+    await rm(source, { recursive: true, force: true });
+    await mkdir(source, { recursive: true });
+    const archives = await writeArchives(files, source);
+    const expandedBytes = [...files.values()].reduce((sum, bytes) => sum + bytes.length, 0);
+    await writeFile(
+      join(source, "manifest.json"),
+      JSON.stringify({ format: 1, version: "1.26.51.1", protocolVersion: "1.26.51", files: files.size, expandedBytes, archives }),
+    );
+  };
+  const texture = async () =>
+    (await archiveEntries(await readFile(output))).get("library/vanilla/textures/pig.png")?.();
+  await write(Buffer.from("pig"));
+  await prepareBuiltinImages(source, "1.26.51.1", output);
+  await writeFile(output, Buffer.from("edited"));
+  await prepareBuiltinImages(source, "1.26.51.1", output);
+  expect((await readFile(output)).toString()).toBe("edited");
+  await write(Buffer.from("cow"));
+  await prepareBuiltinImages(source, "1.26.51.1", output);
+  expect((await texture())?.toString()).toBe("cow");
 });

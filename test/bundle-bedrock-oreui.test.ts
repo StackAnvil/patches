@@ -7,7 +7,8 @@ import { applyBedrockUi } from "../scripts/bundle-bedrock-ui.ts";
 import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
 import { builtinUiManifest } from "../src/bedrock-ui.ts";
 import { builtinOreUiResource, verifyBuiltinOreUi, verifyBuiltinOreUiContents, verifyEmbeddedBuiltinOreUi } from "../src/bedrock-oreui.ts";
-import { zipEntries } from "../src/zip.ts";
+import { archiveEntries } from "../src/bedrock-assets.ts";
+import { xzArchive } from "../src/xz.ts";
 
 const temporary: string[] = [];
 afterEach(async () => { for (const path of temporary.splice(0)) await rm(path, { recursive: true, force: true }); });
@@ -44,7 +45,7 @@ async function fixture() {
   await writeFile(join(oreui, "__brarchive/texts.brarchive"), archive("en_US.lang", "gameplay.DeathScreen.title=Archived title\n"));
   await writeFile(join(oreui, "texts/en_US.lang"), "gameplay.DeathScreen.title=Loose title\n");
   await writeFile(join(oreui, "texts/ja_JP.lang"), "gameplay.DeathScreen.title=死亡しました\n");
-  return { game, hbui, oreui, font, output: join(game, "output/builtin_oreui.zip") };
+  return { game, hbui, oreui, font, output: join(game, "output/builtin_oreui.zip.xz") };
 }
 
 test("acquires exact OreUI bytes, font variants and language precedence deterministically", async () => {
@@ -52,7 +53,7 @@ test("acquires exact OreUI bytes, font variants and language precedence determin
   const plan = await planBedrockOreUi(game, "1.26.60.5", output, ["pressable_neutral_default"]);
   expect(plan.bytes).toEqual((await planBedrockOreUi(game, "1.26.60.5", output, ["pressable_neutral_default"])).bytes);
   expect(await Bun.file(output).exists()).toBeFalse();
-  const entries = zipEntries(plan.bytes), descriptor = JSON.parse(entries.get("oreui.json")!().toString());
+  const entries = (await archiveEntries(plan.bytes)), descriptor = JSON.parse(entries.get("oreui.json")!().toString());
   expect(descriptor.fonts).toEqual([
     { family: "Minecraft Ten v2", file: "hbui/fonts/Ten-ab.otf", weight: 400, style: "normal", sdf: "default" },
     { family: "Minecraft Seven Pixel Perfect", file: "hbui/fonts/Ten-ab.otf", weight: 700, style: "italic", sdf: "off" },
@@ -75,7 +76,7 @@ test("uses the original archive and refuses a missing face, ambiguous stylesheet
   await unlink(join(oreui, "texts/en_US.lang"));
   await writeFile(join(oreui, "__brarchive/texts.brarchive.bol-orig"), archive("en_US.lang", "Original text"));
   const plan = await planBedrockOreUi(game, "1.26.60.5", output, []);
-  expect(zipEntries(plan.bytes).get("texts/en_US.lang")!().toString()).toBe("Original text");
+  expect((await archiveEntries(plan.bytes)).get("texts/en_US.lang")!().toString()).toBe("Original text");
   await unlink(join(hbui, "fonts/Ten-ab.otf"));
   await expect(planBedrockOreUi(game, "1.26.60.5", output, [])).rejects.toThrow("font registration");
   await writeFile(join(game, "external.otf"), font);
@@ -89,14 +90,14 @@ test("uses the original archive and refuses a missing face, ambiguous stylesheet
 test("rejects incomplete or mismatched resources even with a valid outer checksum", async () => {
   const { game, output } = await fixture();
   const plan = await planBedrockOreUi(game, "1.26.60.5", output, []);
-  const original = new Map([...zipEntries(plan.bytes)].map(([name, read]) => [name, read()]));
+  const original = new Map([...(await archiveEntries(plan.bytes))].map(([name, read]) => [name, read()]));
   for (const missing of ["hbui/fonts/Ten-ab.otf", "hbui/gameplay-ab.css", "texts/en_US.lang", "NOTICE.txt", "hbui/assets/animation-ab.gif"]) {
     const entries = new Map(original); entries.delete(missing);
     expect(() => verifyBuiltinOreUiContents(assetZip(entries), "1.26.60.5")).toThrow();
   }
   const entries = new Map(original), descriptor = JSON.parse(entries.get("oreui.json")!.toString());
   descriptor.fonts[0].sdf = "off"; entries.set("oreui.json", Buffer.from(JSON.stringify(descriptor)));
-  const corrupted = assetZip(entries);
+  const corrupted = await xzArchive(assetZip(entries, { store: true }));
   await mkdir(join(game, "output"));
   await writeFile(output, corrupted); await writeFile(`${output}.manifest.json`, JSON.stringify(builtinUiManifest("1.26.60.5", corrupted)));
   await expect(verifyBuiltinOreUi(output, "1.26.60.5")).rejects.toThrow("do not match");
@@ -122,7 +123,7 @@ test("verifies the exact OreUI bundle in the addon distributable", async () => {
 test("rejects unregistered images and invalid GIF dimensions inside a checksummed bundle", async () => {
   const { game, output } = await fixture();
   const plan = await planBedrockOreUi(game, "1.26.60.5", output, []);
-  const entries = new Map([...zipEntries(plan.bytes)].map(([name, read]) => [name, read()]));
+  const entries = new Map([...(await archiveEntries(plan.bytes))].map(([name, read]) => [name, read()]));
   const descriptor = JSON.parse(entries.get("oreui.json")!.toString());
   descriptor.images = []; entries.set("oreui.json", Buffer.from(JSON.stringify(descriptor)));
   expect(() => verifyBuiltinOreUiContents(assetZip(entries), "1.26.60.5")).toThrow("images do not match");

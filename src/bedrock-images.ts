@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
-import { verifyBuiltinAssets } from "./bedrock-assets.ts";
+import { archiveEntries, verifyBuiltinAssets } from "./bedrock-assets.ts";
+import { xzArchive } from "./xz.ts";
 import { nestedJarLimit, zipEntries } from "./zip.ts";
 import { Number as Num } from "effect";
 
-export const builtinImagesResource = "assets/viabedrock/builtin_images.zip";
+export const builtinImagesResource = "assets/viabedrock/builtin_images.zip.xz";
 export const preparedUiImagesResource = "assets/viabedrock/builtin_ui_images.zip";
 
 const tuple = (name: string) =>
@@ -16,8 +18,11 @@ const tuple = (name: string) =>
       ? [-1, 0, 0]
       : Array.from({ length: 3 }, (_, index) => Number(name.slice(8).split(".")[index] ?? 0));
 
-/** Keep the native image layers and atlases in their original overlay order. */
-export function builtinImageBundle(files: ReadonlyMap<string, Uint8Array>, version: string) {
+/**
+ * Keep the native image layers and atlases in their original overlay order. The bundle uses the
+ * same stored ZIP inside xz as the actor archives.
+ */
+export async function builtinImageBundle(files: ReadonlyMap<string, Uint8Array>, version: string) {
   if (!/^\d+\.\d+\.\d+\.\d+$/u.test(version)) throw new Error("Invalid built-in image version");
   const images = new Map<string, Uint8Array>();
   const packs = new Set<string>();
@@ -72,20 +77,31 @@ export function builtinImageBundle(files: ReadonlyMap<string, Uint8Array>, versi
       .map(([path, bytes]) => ({ path, sha256: createHash("sha256").update(bytes).digest("hex") })),
   };
   images.set("manifest.json", Buffer.from(JSON.stringify(manifest)));
-  return assetZip(images);
+  return xzArchive(assetZip(images, { store: true }));
 }
 
-/** Derive image-only resources from the same verified licensed source used by the add-on. */
+/** Change this when `builtinImageBundle` writes different bytes for the same source. */
+const imageBundleFormat = "stored-zip-xz-1";
+
+/**
+ * Derive image-only resources from the same verified licensed source used by the add-on. Encoding
+ * takes several seconds, so a sidecar records the source manifest digest, and a later build with
+ * the same source reuses the bundle.
+ */
 export async function prepareBuiltinImages(directory: string, version: string, output: string) {
-  const archives = await verifyBuiltinAssets(directory, version);
-  const files = new Map<string, Buffer>();
-  for (const [name, bytes] of archives)
-    if (name.endsWith(".zip")) {
-      for (const [path, read] of zipEntries(bytes)) files.set(path, read());
-    }
-  const bytes = builtinImageBundle(files, version);
+  const identity = createHash("sha256")
+    .update(imageBundleFormat)
+    .update(await readFile(join(directory, "manifest.json")))
+    .digest("hex");
+  const sidecar = `${output}.source`;
+  const previous = await readFile(sidecar, "utf8").catch(() => undefined);
+  if (previous === identity && existsSync(output)) return output;
+  const { files } = await verifyBuiltinAssets(directory, version);
+  const bytes = await builtinImageBundle(files, version);
   await mkdir(dirname(output), { recursive: true });
+  await rm(sidecar, { force: true });
   await writeFile(output, bytes);
+  await writeFile(sidecar, identity);
   return output;
 }
 
@@ -107,15 +123,18 @@ export async function verifyEmbeddedBuiltinImages(
   const nativeImages = await readFile(bundle);
   if (!entries.get(builtinImagesResource)?.().equals(nativeImages))
     throw new Error(`${project} did not embed the verified native image bundle`);
-  const prepared = entries.get(preparedUiImagesResource)?.();
-  if (!prepared) throw new Error(`${project} did not embed prepared native UI images`);
-  verifyPreparedUiImages(prepared, nativeImages);
+  const catalog = entries.get(preparedUiImagesResource)?.();
+  if (!catalog) throw new Error(`${project} did not embed prepared native UI images`);
+  await verifyPreparedUiImages(catalog, nativeImages);
 }
 
 const sha256Digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest();
 
-/** Bind generated PNGs to the verified native bundle and reject incomplete or damaged packaging. */
-export function verifyPreparedUiImages(catalog: Buffer, source: Buffer) {
+/**
+ * Bind generated PNGs to the verified native bundle and reject incomplete or damaged packaging.
+ * The catalog index names the digest of the xz bundle file.
+ */
+export async function verifyPreparedUiImages(catalog: Buffer, source: Buffer) {
   const entries = zipEntries(catalog);
   const index = entries.get("0-index")?.();
   if (
@@ -137,7 +156,7 @@ export function verifyPreparedUiImages(catalog: Buffer, source: Buffer) {
   )
     throw new Error("Invalid prepared UI image index");
   const sources = new Map<string, Buffer>();
-  for (const [path, read] of zipEntries(source))
+  for (const [path, read] of await archiveEntries(source))
     if (path.endsWith(".tga")) {
       const bytes = read();
       sources.set(sha256Digest(bytes).toString("hex"), bytes);

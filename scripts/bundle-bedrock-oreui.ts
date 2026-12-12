@@ -15,6 +15,7 @@ import {
 } from "../src/bedrock-oreui.ts";
 import { parseJson, required, errorCode } from "../src/guards.ts";
 import { print } from "../src/output.ts";
+import { xzArchive } from "../src/xz.ts";
 
 /**
  * Theme images that the data-driven form port draws. The shipped JavaScript names them; the bundle keeps the original
@@ -148,8 +149,10 @@ export async function planBedrockOreUi(
       `Minecraft: Bedrock Edition ${version} OreUI resources.\nCopyright Mojang AB and Microsoft.\nNative file contents are unchanged. oreui.json describes the acquired resources.\n`,
     ),
   );
-  const bytes = assetZip(files);
-  verifyBuiltinOreUiContents(bytes, version);
+  const zip = assetZip(files, { store: true });
+  verifyBuiltinOreUiContents(zip, version);
+  // One xz stream lets matches span the language files, which share most of their keys.
+  const bytes = await xzArchive(zip);
   return {
     bytes,
     preview: {
@@ -168,7 +171,7 @@ if (import.meta.main) {
   const [game, version, output, ...flags] = process.argv.slice(2);
   if (!game || !version || !output || flags.some((flag) => flag !== "--dry-run"))
     throw new Error(
-      "Usage: bun scripts/bundle-bedrock-oreui.ts <game-directory> <version> <fresh-output.zip> [--dry-run]",
+      "Usage: bun scripts/bundle-bedrock-oreui.ts <game-directory> <version> <fresh-output.zip.xz> [--dry-run]",
     );
   const plan = await planBedrockOreUi(game, version, output);
   print(JSON.stringify(plan.preview));
