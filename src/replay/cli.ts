@@ -348,6 +348,7 @@ async function buildFabricRecorder(jar: string, build: string): Promise<string> 
         "MixinMovementAudit",
         "MixinNativeSound",
         "MixinClientShutdown",
+        "MixinJoinPackets",
       ],
     }),
     { mode: 0o600 },

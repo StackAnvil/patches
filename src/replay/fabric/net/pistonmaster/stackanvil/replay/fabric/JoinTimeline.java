@@ -11,20 +11,21 @@ import net.pistonmaster.stackanvil.replay.PrivateFiles;
 
 /**
  * Private join observations on the packet journal clock: each change of the open screen, the loading overlay and the
- * client's level-load stage.
+ * client's level-load stage, and the first Java packet of each type in each direction.
  * Packet times alone cannot show when the client finished its resource reload or closed the loading screen.
  * Reads client state only.
  */
 public final class JoinTimeline {
     private static final Gson JSON = new Gson();
     private static final long WINDOW_NANOS = 120_000_000_000L;
-    private static final int MAX_ROWS = 256;
+    private static final int MAX_ROWS = 512;
     private static volatile long journalStart;
     private static volatile Path file;
     private static String screen;
     private static String overlay;
     private static String levelLoad;
     private static int rows;
+    private static final java.util.Set<String> packetsSeen = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private static boolean failed;
 
     private JoinTimeline() { }
@@ -36,7 +37,7 @@ public final class JoinTimeline {
     }
 
     /** Called once per client frame on the render thread. */
-    public static void frame(Object minecraft) {
+    public static synchronized void frame(Object minecraft) {
         Path target = file;
         if (target == null || failed || rows >= MAX_ROWS) return;
         long elapsed = System.nanoTime() - journalStart;
@@ -54,6 +55,22 @@ public final class JoinTimeline {
             levelLoad = currentLevelLoad;
         } catch (Exception error) {
             failed = true;
+        }
+    }
+
+    /** Records the first Java packet of each type and direction. Called on network and client threads. */
+    public static void javaPacket(String direction, Object packet) {
+        Path target = file;
+        if (target == null || packet == null) return;
+        long elapsed = System.nanoTime() - journalStart;
+        if (elapsed > WINDOW_NANOS || !packetsSeen.add(direction + packet.getClass().getName())) return;
+        synchronized (JoinTimeline.class) {
+            if (failed || rows >= MAX_ROWS) return;
+            try {
+                write(target, elapsed, direction, packet.getClass().getSimpleName());
+            } catch (Exception error) {
+                failed = true;
+            }
         }
     }
 
