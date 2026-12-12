@@ -61,7 +61,16 @@ final class ReplaySceneDiagnostics {
                     state.put("rainLevel", world.getClass().getMethod("getRainLevel", float.class).invoke(world, 0F));
                     int x = (int) Math.floor(((Number) call(player, "getX")).doubleValue()) >> 4;
                     int z = (int) Math.floor(((Number) call(player, "getZ")).doubleValue()) >> 4;
-                    state.put("playerChunkLoaded", world.getClass().getMethod("hasChunk", int.class, int.class).invoke(world, x, z));
+                    var hasChunk = world.getClass().getMethod("hasChunk", int.class, int.class);
+                    state.put("playerChunkLoaded", hasChunk.invoke(world, x, z));
+                    // Probe the same area at every view distance without requesting missing chunks.
+                    int loaded = 0;
+                    for (int column = x - 4; column <= x + 4; column++) {
+                        for (int row = z - 4; row <= z + 4; row++) {
+                            if ((boolean) hasChunk.invoke(world, column, row)) loaded++;
+                        }
+                    }
+                    state.put("loadedChunks9x9", loaded);
                     Object position = call(player, "blockPosition");
                     Class<?> blockPosition = Class.forName("net.minecraft.core.BlockPos");
                     Class<?> lightLayer = Class.forName("net.minecraft.world.level.LightLayer");
