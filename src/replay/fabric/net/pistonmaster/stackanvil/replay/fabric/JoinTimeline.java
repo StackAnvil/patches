@@ -83,6 +83,8 @@ public final class JoinTimeline {
     private static void write(Path target, long elapsed, String kind, String value) throws Exception {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("journalMs", elapsed / 1_000_000D);
+        // Wall time lines rows up with profiler samples.
+        row.put("epochMillis", System.currentTimeMillis());
         row.put("kind", kind);
         row.put("value", value);
         PrivateFiles.append(target, (JSON.toJson(row) + "\n").getBytes(StandardCharsets.UTF_8));

@@ -157,7 +157,7 @@ The client can send `firstMovement` before initialization. Neither input event c
 For streamed terrain, compare `firstSubChunkRequest` and `firstSubChunk` with `playerSpawn`.
 The summary omits events that never occurred.
 
-Packet times cannot show what the player sees. Add-on replays also write a private `join-timeline.jsonl`. Each row gives `journalMs` on the same clock as `joinMs` and one change: the open `screen`, the loading `overlay`, or the client's `levelLoad` stage (`WaitingForServer`, `WaitingForPlayerChunk`). The world becomes visible when both the level loading screen and the overlay are gone.
+Packet times cannot show what the player sees. Add-on replays also write a private `join-timeline.jsonl`. Each row gives `journalMs` on the same clock as `joinMs`, `epochMillis` for profiler samples, and one change: the open `screen`, the loading `overlay`, or the client's `levelLoad` stage (`WaitingForServer`, `WaitingForPlayerChunk`). The world becomes visible when both the level loading screen and the overlay are gone.
 
 `firstLevelChunk` marks packet delivery. The Java camera audit samples `loadedChunks9x9` once per second around the player.
 It counts up to 81 cached columns without requesting missing chunks.
