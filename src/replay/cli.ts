@@ -499,7 +499,7 @@ async function launchJava(
     JSON.stringify({
       ...settings,
       selected_protocol_version: client === "addon" ? "Bedrock 1.26.60" : javaTarget.minecraft,
-      // The replay disables the pack cache, so the add-on's default download dialog would wait for input.
+      // The add-on's default download dialog would wait for input.
       bedrock: {
         ...(isRecord(settings["bedrock"]) ? settings["bedrock"] : {}),
         resource_pack_downloads: "ALL",
@@ -520,9 +520,11 @@ async function launchJava(
     await rm(join(config, "bedrock-assets"), { recursive: true, force: true });
     await symlink(assets, join(config, "bedrock-assets"), "dir");
   }
+  // The fresh instance starts with an empty pack cache. Keep the default disk mode so the protocol and client sides
+  // share converted UI layers within one join, as on a player's first join to a server.
   await writeFile(
     join(config, "viabedrock.yml"),
-    "blob-cache: disabled\npack-cache: disabled\ntranslate-resource-packs: true\n",
+    "blob-cache: disabled\npack-cache: disk\ntranslate-resource-packs: true\n",
     { mode: 0o600 },
   );
   const mods = join(game, "mods");

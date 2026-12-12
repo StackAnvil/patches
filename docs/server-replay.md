@@ -107,6 +107,7 @@ bun run server-replay selftest
 Allow enough time for client startup, pack conversion, and the full recorded scene. The scene clock starts when the recording client answered the resource-pack stack. Earlier scene packets keep their order and arrive immediately after local pack negotiation. This skips the captured download and pack loading delay and preserves world timing. A recorded subchunk reply batch waits until at least one entry matches a local request. Clients can group or omit requests differently, so the replay does not require every recorded batch entry to be requested. It sends the whole batch unchanged. This also lets slower clients finish loading packs before replies arrive. The scene clock pauses during that wait; a batch with no matching request fails after 45 seconds. Packet bytes and order stay unchanged.
 
 The replay server binds only to loopback. Native and Java replay both use NetherNet.
+Each add-on replay starts a new client instance with ViaBedrock's default disk pack cache. Pack conversion starts cold, as on a player's first join, and the protocol and client sides share UI layers within the join.
 It creates a fresh offline handshake and serves packs through a loopback HTTP endpoint. It preserves the captured entity IDs, skins, world data, and packet order. Server transfers and recorded disconnects do not run.
 
 The default replay connects the Fabric add-on directly to the local Bedrock replay server. This exercises its native skin and entity renderer. A separate recorder mod exists only in the private test instance.
