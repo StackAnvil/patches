@@ -659,6 +659,96 @@ index 0000000000000000000000000000000000000000..021e30ad434d424c1e96e4adeb1f54ee
 +    }
 +
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCarrierSelectors.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCarrierSelectors.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bef11f484e736d79472e72381b668e7ffdae7c6
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCarrierSelectors.java
+@@ -0,0 +1,84 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.block;
++
++import com.google.common.base.Splitter;
++import java.util.BitSet;
++import java.util.HashMap;
++import java.util.Iterator;
++import java.util.List;
++import java.util.Map;
++import java.util.function.Consumer;
++import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.block.state.StateDefinition;
++import net.minecraft.world.level.block.state.properties.Property;
++
++/**
++ * Finds the states that a block state variant selector names through an index of property values. Java tests each
++ * selector against every state, and a carrier block's definition has one selector per slot: 4,096 selectors over
++ * 8,192 states for each carrier, which held one reload worker for about half a second of every server join. The
++ * index visits the same states in the same order and parses selectors like {@code VariantSelector}.
++ */
++public final class BedrockCarrierSelectors {
++    private static final Splitter COMMA_SPLITTER = Splitter.on(',');
++    private static final Splitter EQUAL_SPLITTER = Splitter.on('=').limit(2);
++
++    private final StateDefinition<Block, BlockState> definition;
++    private final List<BlockState> states;
++    private final Map<Property<?>, Map<Comparable<?>, BitSet>> statesByValue = new HashMap<>();
++
++    public BedrockCarrierSelectors(final StateDefinition<Block, BlockState> definition) {
++        this.definition = definition;
++        this.states = definition.getPossibleStates();
++        for (final Property<?> property : definition.getProperties()) {
++            final Map<Comparable<?>, BitSet> byValue = new HashMap<>();
++            for (int index = 0; index < this.states.size(); index++) {
++                byValue.computeIfAbsent(this.states.get(index).getValue(property), value -> new BitSet(this.states.size())).set(index);
++            }
++            this.statesByValue.put(property, byValue);
++        }
++    }
++
++    /** Passes each state that the selector matches to the action, in the definition's state order. */
++    public void forEachMatch(final String selector, final Consumer<BlockState> action) {
++        final BitSet matches = new BitSet(this.states.size());
++        matches.set(0, this.states.size());
++        for (final Map.Entry<Property<?>, Comparable<?>> entry : this.parse(selector).entrySet()) {
++            final BitSet withValue = this.statesByValue.get(entry.getKey()).get(entry.getValue());
++            if (withValue == null) {
++                return;
++            }
++            matches.and(withValue);
++        }
++        for (int index = matches.nextSetBit(0); index >= 0; index = matches.nextSetBit(index + 1)) {
++            action.accept(this.states.get(index));
++        }
++    }
++
++    private Map<Property<?>, Comparable<?>> parse(final String selector) {
++        final Map<Property<?>, Comparable<?>> values = new HashMap<>();
++        for (final String keyValue : COMMA_SPLITTER.split(selector)) {
++            final Iterator<String> parts = EQUAL_SPLITTER.split(keyValue).iterator();
++            if (!parts.hasNext()) {
++                continue;
++            }
++            final String name = parts.next();
++            final Property<?> property = this.definition.getProperty(name);
++            if (property != null && parts.hasNext()) {
++                final String text = parts.next();
++                final Comparable<?> value = property.getValue(text).orElse(null);
++                if (value == null) {
++                    throw new RuntimeException("Unknown value: '" + text + "' for blockstate property: '" + name + "' " + property.getPossibleValues());
++                }
++                values.put(property, value);
++            } else if (!name.isEmpty()) {
++                throw new RuntimeException("Unknown blockstate property: '" + name + "'");
++            }
++        }
++        return values;
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlockResources.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlockResources.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..2909f2da23c5cdb1186b2394f0679bba4dd000fc
@@ -1728,6 +1818,60 @@ index 0000000000000000000000000000000000000000..4c0a97a4fa6837c978faa0e8d52d2cae
 +        cir.setReturnValue(BedrockBlockModelBounds.rotation(element, cir.getReturnValue()));
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCarrierBlockSelectors.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCarrierBlockSelectors.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..84a4a4f7eb77dbb5239ceb693c8119f79778f3b5
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCarrierBlockSelectors.java
+@@ -0,0 +1,48 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.block;
++
++import com.mojang.logging.LogUtils;
++import com.viaversion.viafabricplus.bedrock.block.BedrockCarrierBlock;
++import com.viaversion.viafabricplus.bedrock.block.BedrockCarrierSelectors;
++import java.util.function.BiConsumer;
++import java.util.function.Supplier;
++import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
++import net.minecraft.client.renderer.block.dispatch.BlockStateModelDispatcher;
++import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.block.state.StateDefinition;
++import org.slf4j.Logger;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Unique;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++/** Resolves carrier block variants through a value index. Other blocks keep Java's per-state search. */
++@Mixin(BlockStateModelDispatcher.SimpleModelSelectors.class)
++public abstract class MixinCarrierBlockSelectors {
++    @Unique
++    private static final Logger LOGGER = LogUtils.getLogger();
++
++    @Inject(method = "instantiate", at = @At("HEAD"), cancellable = true)
++    private void indexCarrierStates(final StateDefinition<Block, BlockState> definition, final Supplier<String> source,
++                                    final BiConsumer<BlockState, BlockStateModel.UnbakedRoot> output, final CallbackInfo ci) {
++        if (!(definition.getOwner() instanceof BedrockCarrierBlock)) {
++            return;
++        }
++        ci.cancel();
++        final BedrockCarrierSelectors selectors = new BedrockCarrierSelectors(definition);
++        ((BlockStateModelDispatcher.SimpleModelSelectors) (Object) this).models().forEach((selector, model) -> {
++            try {
++                final BlockStateModel.UnbakedRoot root = model.asRoot();
++                selectors.forEachMatch(selector, state -> output.accept(state, root));
++            } catch (final Exception e) {
++                LOGGER.warn("Exception loading blockstate definition: '{}' for variant: '{}'", source.get(), selector);
++            }
++        });
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCustomBlockCollisions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinCustomBlockCollisions.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..0776ee0541367b8aa653b052a3ab15a793d29a86
@@ -2407,7 +2551,7 @@ index e9a2b713c3246e52b036e87c7ea51e1660f7691e..eda7303c07e9e7dac5bcf3300d5dc76c
        "com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock"
      ]
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index d724c259b9a2137a55cccb229ba5f669da35e787..028078942472b746fd03304354dfa1b23b36cc7d 100644
+index d724c259b9a2137a55cccb229ba5f669da35e787..880054867450cacf333e8da347eb1dc5be258dba 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
 @@ -35,6 +35,10 @@
@@ -2421,7 +2565,7 @@ index d724c259b9a2137a55cccb229ba5f669da35e787..028078942472b746fd03304354dfa1b2
      "jjwt.MixinClasses",
      "jjwt.MixinDefaultJwtParserBuilder",
      "core.access.MixinConfirmScreen",
-@@ -57,10 +61,25 @@
+@@ -57,10 +61,26 @@
      "features.block.MixinBambooStalkBlock",
      "features.block.MixinBedBlock",
      "features.block.MixinBlockBehaviour_Properties",
@@ -2436,6 +2580,7 @@ index d724c259b9a2137a55cccb229ba5f669da35e787..028078942472b746fd03304354dfa1b2
 +    "features.block.MixinParticleCollisionScope",
 +    "features.block.MixinLevelChunkSectionCollisions",
 +    "features.block.MixinCustomBlockResources",
++    "features.block.MixinCarrierBlockSelectors",
 +    "features.block.MixinBlockFace",
 +    "features.block.MixinBlockFaceDeserializer",
 +    "features.block.MixinBlockModelElementDeserializer",
@@ -2447,7 +2592,7 @@ index d724c259b9a2137a55cccb229ba5f669da35e787..028078942472b746fd03304354dfa1b2
      "features.block.MixinDoorBlock",
      "features.block.MixinDragonEggBlock",
      "features.block.MixinEndPortalFrameBlock",
-@@ -68,6 +87,7 @@
+@@ -68,6 +88,7 @@
      "features.block.MixinLadderBlock",
      "features.block.MixinLanternBlock",
      "features.block.MixinLecternBlock",
@@ -2507,6 +2652,69 @@ index 0000000000000000000000000000000000000000..cd4e5b9977e9ad3cf54edb84329de4a0
 +        assertEquals(new Vector3f(1, 0, 0), sheared.transform().transformPosition(new Vector3f(1, 0, 0)));
 +        element.getAsJsonObject("rotation").add(CustomBlockModel.LINEAR_TRANSFORM, JsonParser.parseString("[1,0,0]"));
 +        assertThrows(JsonParseException.class, () -> BedrockBlockModelBounds.rotation(element, turn));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCarrierSelectorsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCarrierSelectorsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b5540764a744ade7e5d839b7bda615d0616497c
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCarrierSelectorsTest.java
+@@ -0,0 +1,57 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.block;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++import java.util.ArrayList;
++import java.util.List;
++import net.minecraft.SharedConstants;
++import net.minecraft.client.renderer.block.dispatch.VariantSelector;
++import net.minecraft.server.Bootstrap;
++import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.block.state.StateDefinition;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++class BedrockCarrierSelectorsTest {
++
++    @BeforeAll
++    static void bootstrap() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++    }
++
++    @Test
++    void indexedSelectorsMatchJavasStatesInJavasOrder() {
++        final StateDefinition<Block, BlockState> definition = Blocks.REDSTONE_WIRE.getStateDefinition();
++        final BedrockCarrierSelectors selectors = new BedrockCarrierSelectors(definition);
++        for (final String selector : List.of("", "power=7", "north=side,power=3", "power=3,north=side",
++                "east=up,north=none,power=15,south=side,west=none", "north=up,,power=2")) {
++            final List<BlockState> expected = definition.getPossibleStates().stream()
++                    .filter(VariantSelector.predicate(definition, selector)).toList();
++            final List<BlockState> actual = new ArrayList<>();
++            selectors.forEachMatch(selector, actual::add);
++            assertEquals(expected, actual, selector);
++        }
++    }
++
++    @Test
++    void invalidSelectorsFailBeforeMatchingAnyStateWithJavasMessage() {
++        final StateDefinition<Block, BlockState> definition = Blocks.REDSTONE_WIRE.getStateDefinition();
++        final BedrockCarrierSelectors selectors = new BedrockCarrierSelectors(definition);
++        for (final String selector : List.of("power=16", "slot=1", "power", "north=side,power=99")) {
++            final List<BlockState> visited = new ArrayList<>();
++            final RuntimeException expected = assertThrows(RuntimeException.class, () -> VariantSelector.predicate(definition, selector));
++            final RuntimeException actual = assertThrows(RuntimeException.class, () -> selectors.forEachMatch(selector, visited::add));
++            assertEquals(expected.getMessage(), actual.getMessage(), selector);
++            assertEquals(List.of(), visited, selector);
++        }
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlockLightingTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlockLightingTest.java
