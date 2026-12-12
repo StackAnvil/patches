@@ -1,5 +1,6 @@
 package net.pistonmaster.stackanvil.replay.fabric.mixin;
 
+import net.pistonmaster.stackanvil.replay.fabric.JoinTimeline;
 import net.pistonmaster.stackanvil.replay.fabric.PerformanceAudit;
 import net.pistonmaster.stackanvil.replay.fabric.ReplayClientControl;
 import java.io.IOException;
@@ -21,6 +22,7 @@ public abstract class MixinClientShutdown {
     @Inject(method = "runTick(Z)V", at = @At("TAIL"))
     private void stackanvil$pollShutdown(boolean render, CallbackInfo callback) throws IOException {
         PerformanceAudit.frame();
+        JoinTimeline.frame(this);
         if (this.stackanvil$control == null) {
             Path directory = Path.of(Files.readString(Path.of("stackanvil-replay-directory.txt")).trim());
             this.stackanvil$control = new ReplayClientControl(directory);

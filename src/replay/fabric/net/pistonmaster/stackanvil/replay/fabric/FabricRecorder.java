@@ -46,6 +46,7 @@ public final class FabricRecorder {
         Path identityFile = directory.resolve("replay-self-uuid.txt");
         UUID replayIdentity = Files.exists(identityFile) ? UUID.fromString(Files.readString(identityFile).trim()) : null;
         PacketJournal journal = new PacketJournal(directory.resolve("packets.sbr"), ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
+        JoinTimeline.journalStarted(journal.startNanos(), directory);
         context.pipeline().addAfter(PacketCodec.NAME, "stackanvil-recording", new ChannelDuplexHandler() {
             private boolean packsSaved;
             private final RecordingReadiness readiness = new RecordingReadiness(directory);

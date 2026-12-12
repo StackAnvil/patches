@@ -20,6 +20,9 @@ public final class PacketJournal implements AutoCloseable {
         public int id() { return packetId(payload); }
     }
 
+    /** The {@link System#nanoTime()} origin of entry times. */
+    public long startNanos() { return start; }
+
     public PacketJournal(Path file, int protocol) throws IOException {
         this(file, protocol, MAX_JOURNAL_ENTRIES);
     }
