@@ -1681,6 +1681,18 @@ client thread. On the Lifeboat replay that form-open frame took 210 to
 and 142 ms after it. Native stalls for 97 ms on the same form in an
 offline replay of that scene.
 
+Server TrueType fonts rasterize their first 256-codepoint page when
+they load on the reload worker, as native packs whole pages into its
+glyph cache. Java bakes a glyph the first time text that uses it is
+measured, so the first server form rasterized its Latin glyphs on the
+client thread inside layout. The first glyph took 10 to 12 ms (first
+FreeType glyph load and first STB rasterize call), the next seven
+0.3 to 0.7 ms each. With the page prepared, those rasters take 3 us,
+and the Lifeboat form-open frame took 116, 121 and 125 ms over three
+replays, against 120, 134, 152 and 201 ms before. Preparing the page
+takes 144 to 224 ms on a reload worker and did not delay the join: the
+level load still started 4.5 to 4.6 s after connecting.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index d987af8e341349c2def368b5e050015c2901fa2e..4d2073de08a435c34e5934eed2626d3145d054fb 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -4533,10 +4545,10 @@ index 0000000000000000000000000000000000000000..0cd9247cb4cbde849ee87677878be948
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeFont.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeFont.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6818204198f3596f08f1eb7f0dd4350652cf4c20
+index 0000000000000000000000000000000000000000..3a3ae194a9fdbd628863c9d5c9f047fd6aae2cc4
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeFont.java
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,216 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -4607,7 +4619,10 @@ index 0000000000000000000000000000000000000000..6818204198f3596f08f1eb7f0dd43506
 +        final byte[] bytes;
 +        try (var input = resource.open()) { bytes = input.readNBytes(BedrockTrueTypeRaster.MAX_FONT_BYTES + 1); }
 +        final var raster = new BedrockTrueTypeRaster(bytes, height.get());
-+        try { return new BedrockTrueTypeFont(raster, skip); }
++        try {
++            raster.preparePage();
++            return new BedrockTrueTypeFont(raster, skip);
++        }
 +        catch (final RuntimeException | Error failure) { raster.close(); throw failure; }
 +    }
 +
@@ -4752,10 +4767,10 @@ index 0000000000000000000000000000000000000000..6818204198f3596f08f1eb7f0dd43506
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeRaster.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeRaster.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7a6265e85c209a21df4d126565eb0975a6c35239
+index 0000000000000000000000000000000000000000..5ae87343c9e22a11c6ba0ea03be2f2155111186f
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeRaster.java
-@@ -0,0 +1,375 @@
+@@ -0,0 +1,397 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -4793,6 +4808,8 @@ index 0000000000000000000000000000000000000000..7a6265e85c209a21df4d126565eb0975
 +    private final float scale;
 +    private final Int2IntOpenHashMap glyphs = new Int2IntOpenHashMap();
 +    private final Map<Integer, Sampling[]> pages = new HashMap<>();
++    /** Glyphs rasterized when the font loads; each is handed out once, to the first bake of its codepoint. */
++    private final Map<Integer, Glyph> prepared = new HashMap<>();
 +    private ByteBuffer data;
 +    private long library;
 +    private FT_Face face;
@@ -4840,8 +4857,27 @@ index 0000000000000000000000000000000000000000..7a6265e85c209a21df4d126565eb0975
 +        return this.tables.advance(this.glyphs.get(codepoint)) * this.scale * (8F / this.height) * 1.5F;
 +    }
 +
++    /**
++     * Rasterizes the font's first 256-codepoint page ahead of use. Native packs a whole page into its glyph cache at
++     * once; doing the same while resources load keeps the first FreeType and STB calls, and the Latin glyphs a server
++     * form or label draws first, off the client thread. A glyph that fails here fails again when it is baked.
++     */
++    public synchronized void preparePage() {
++        this.requireOpen();
++        for (int codepoint = 0; codepoint < 256; codepoint++) {
++            if (!this.glyphs.containsKey(codepoint)) continue;
++            try { this.prepared.put(codepoint, this.rasterize(codepoint)); }
++            catch (final IOException malformed) { /* bake reports it */ }
++        }
++    }
++
 +    public synchronized Glyph raster(final int codepoint) throws IOException {
 +        this.requireOpen();
++        final Glyph ready = this.prepared.remove(codepoint);
++        return ready != null ? ready : this.rasterize(codepoint);
++    }
++
++    private Glyph rasterize(final int codepoint) throws IOException {
 +        final int glyph = this.glyphs.get(codepoint);
 +        if (glyph == 0) throw new IOException("Native font does not contain this character");
 +        final Box box = this.tables.box(glyph);
@@ -5056,6 +5092,7 @@ index 0000000000000000000000000000000000000000..7a6265e85c209a21df4d126565eb0975
 +        if (this.library != 0) FreeType.FT_Done_FreeType(this.library);
 +        if (this.data != null) MemoryUtil.memFree(this.data);
 +        this.pages.clear();
++        this.prepared.clear();
 +    }
 +
 +    public record Glyph(int width, int height, float left, float top, float advance, float oversample, byte[] pixels, Sampling sampling) { }
@@ -16659,10 +16696,10 @@ index 0000000000000000000000000000000000000000..0e8ffc243231f357023f4f9ffde6c59e
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeFontTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeFontTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..29743c7798b30b0d687e681e3a6e7f443967a812
+index 0000000000000000000000000000000000000000..27556267151ed6968bfb5291b1171d232b91c6fc
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeFontTest.java
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,358 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -16922,6 +16959,35 @@ index 0000000000000000000000000000000000000000..29743c7798b30b0d687e681e3a6e7f44
 +        try (var raster = new BedrockTrueTypeRaster(inconsistent, 32)) {
 +            assertThrows(IOException.class, () -> raster.raster(65));
 +        }
++    }
++
++    @Test
++    void preparedLatinPageRastersMatchOnDemandRastersAndMalformedGlyphsStillFail() throws Exception {
++        try (var prepared = new BedrockTrueTypeRaster(fixture(), 32); var demand = new BedrockTrueTypeRaster(fixture(), 32)) {
++            prepared.preparePage();
++            for (final int codepoint : new int[]{65, 66, 67, 68}) {
++                final var expected = demand.raster(codepoint);
++                assertGlyph(expected, prepared.raster(codepoint));
++                // A second bake of the same codepoint, after a font set rebuild, rasterizes again.
++                assertGlyph(expected, prepared.raster(codepoint));
++            }
++        }
++        final byte[] bytes = fixture();
++        final var data = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
++        final int composite = table(data, 0x676C7966) + data.getInt(table(data, 0x6C6F6361) + 4 * 4);
++        data.putShort(composite + 12, (short) 4);
++        try (var raster = new BedrockTrueTypeRaster(bytes, 32)) {
++            raster.preparePage();
++            assertThrows(IOException.class, () -> raster.raster(67));
++            assertArrayEquals(HexFormat.of().parseHex(RECTANGLE), raster.raster(65).pixels());
++        }
++    }
++
++    /** Records compare arrays by identity, so compare the pixels separately from the other fields. */
++    private static void assertGlyph(final BedrockTrueTypeRaster.Glyph expected, final BedrockTrueTypeRaster.Glyph actual) {
++        assertArrayEquals(expected.pixels(), actual.pixels());
++        assertEquals(expected, new BedrockTrueTypeRaster.Glyph(actual.width(), actual.height(), actual.left(), actual.top(),
++                actual.advance(), actual.oversample(), expected.pixels(), actual.sampling()));
 +    }
 +
 +    @Test
