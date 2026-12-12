@@ -1,0 +1,530 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 19:09:11 +0100
+Subject: [PATCH] feat(diagnostics): save the last minute of performance to a
+ report file
+
+Players who see a stutter had no simple way to describe it. Profilers
+such as TaskManager need a session started before the hitch, and they
+know nothing about Bedrock resource conversion, loading screens or
+native screens.
+
+The add-on now keeps the last 60 seconds of client performance: one
+summary per second (frames, median, 99th percentile and longest frame,
+frames over 50 ms, process CPU, heap and garbage collection), the slow
+frames themselves, and screen, loading overlay and connection events.
+"Performance report" in the Bedrock settings saves it to
+performance-reports/ in the game directory and opens that folder. An
+unbound "Save Performance Report" key does the same during gameplay,
+without opening the folder.
+
+The report also lists the game, Java, OS, CPU, memory, GPU and driver,
+window and video settings, the Bedrock target version and the installed
+mods. It reads only timers and JVM counters. Nothing is uploaded, and it
+holds no chat, account names, server addresses or packets. Recording
+reads the JVM counters once per second, not per frame.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index 6e1ecafd24bcc4e66de0d07619812b8f3021a2c5..0bd70bbc40273503f642e61c5765ebfe7af6047d 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -21,6 +21,7 @@
+ 
+ package com.viaversion.viafabricplus.bedrock;
+ 
++import com.viaversion.viafabricplus.bedrock.diagnostics.PerformanceReports;
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockMapIcons;
+ import com.viaversion.viafabricplus.bedrock.block.BedrockCauldronLiquids;
+ import com.viaversion.viafabricplus.bedrock.block.CauldronLiquidPayload;
+@@ -171,6 +172,7 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+         BedrockNativeNpcs.register();
+         BedrockNativeContainers.register();
+         BedrockFurnacePreferences.register();
++        PerformanceReports.register();
+         PayloadTypeRegistry.clientboundPlay().register(NativeSkinPayload.TYPE, NativeSkinPayload.CODEC);
+         // Capture the listener identity at INIT. Fabric Context.player() returns the current client player.
+         ClientPlayConnectionEvents.INIT.register((listener, client) ->
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/diagnostics/PerformanceHistory.java b/src/main/java/com/viaversion/viafabricplus/bedrock/diagnostics/PerformanceHistory.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..eacd144c2dfb8df8caa0e20e4eed839e8e9b3320
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/diagnostics/PerformanceHistory.java
+@@ -0,0 +1,112 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.diagnostics;
++
++import java.util.ArrayDeque;
++import java.util.Arrays;
++import java.util.Deque;
++import java.util.List;
++import java.util.function.Supplier;
++
++/**
++ * Keeps the most recent client performance history: one summary per second, slow frames, and screen, loading and
++ * connection events. It holds only timers and JVM counters, so a saved report carries no chat, addresses or packets.
++ */
++final class PerformanceHistory {
++    static final long SLOW_FRAME_NANOS = 50_000_000L;
++    private static final long SECOND = 1_000_000_000L;
++    private static final int MAX_EVENTS = 256;
++    private static final int MAX_SLOW_FRAMES = 64;
++
++    private final int seconds;
++    private final Deque<Second> summaries = new ArrayDeque<>();
++    private final Deque<SlowFrame> slowFrames = new ArrayDeque<>();
++    private final Deque<Event> events = new ArrayDeque<>();
++    private long[] intervals = new long[256];
++    private int count;
++    private boolean started;
++    private long previousFrame;
++    private long windowStart;
++    private Counters windowCounters;
++
++    PerformanceHistory(final int seconds) {
++        this.seconds = seconds;
++    }
++
++    /** Records one presented frame. Counters are read only when a one-second summary closes. */
++    void frame(final long nanos, final long epochMillis, final Supplier<Counters> counters) {
++        if (!this.started) {
++            this.started = true;
++            this.previousFrame = nanos;
++            this.windowStart = nanos;
++            this.windowCounters = counters.get();
++            return;
++        }
++        final long interval = nanos - this.previousFrame;
++        this.previousFrame = nanos;
++        if (this.count == this.intervals.length) this.intervals = Arrays.copyOf(this.intervals, this.count * 2);
++        this.intervals[this.count++] = interval;
++        if (interval > SLOW_FRAME_NANOS) {
++            this.slowFrames.addLast(new SlowFrame(epochMillis, millis(interval)));
++            if (this.slowFrames.size() > MAX_SLOW_FRAMES) this.slowFrames.removeFirst();
++        }
++        if (nanos - this.windowStart >= SECOND) this.close(nanos, epochMillis, counters.get());
++        this.prune(epochMillis);
++    }
++
++    void event(final long epochMillis, final String kind, final String detail) {
++        this.events.addLast(new Event(epochMillis, kind, detail));
++        if (this.events.size() > MAX_EVENTS) this.events.removeFirst();
++        this.prune(epochMillis);
++    }
++
++    List<Second> seconds() { return List.copyOf(this.summaries); }
++
++    List<SlowFrame> slowFrames() { return List.copyOf(this.slowFrames); }
++
++    List<Event> events() { return List.copyOf(this.events); }
++
++    private void close(final long nanos, final long epochMillis, final Counters now) {
++        final long[] sorted = Arrays.copyOf(this.intervals, this.count);
++        Arrays.sort(sorted);
++        int slow = 0;
++        for (final long interval : sorted) if (interval > SLOW_FRAME_NANOS) slow++;
++        final long elapsed = nanos - this.windowStart;
++        final Counters start = this.windowCounters;
++        this.summaries.addLast(new Second(epochMillis, this.count, Math.round(this.count * 10D * SECOND / elapsed) / 10D,
++            millis(percentile(sorted, .5)), millis(percentile(sorted, .99)), millis(sorted.length == 0 ? 0 : sorted[sorted.length - 1]),
++            slow, Math.round((now.cpuNanos() - start.cpuNanos()) * 100D / elapsed) / 100D, now.heapUsedBytes() >> 20,
++            now.heapCommittedBytes() >> 20, now.gcCount() - start.gcCount(), now.gcMillis() - start.gcMillis()));
++        while (this.summaries.size() > this.seconds) this.summaries.removeFirst();
++        this.count = 0;
++        this.windowStart = nanos;
++        this.windowCounters = now;
++    }
++
++    private void prune(final long epochMillis) {
++        final long oldest = epochMillis - this.seconds * 1000L;
++        while (!this.slowFrames.isEmpty() && this.slowFrames.peekFirst().epochMillis() < oldest) this.slowFrames.removeFirst();
++        while (!this.events.isEmpty() && this.events.peekFirst().epochMillis() < oldest) this.events.removeFirst();
++    }
++
++    private static long percentile(final long[] sorted, final double fraction) {
++        if (sorted.length == 0) return 0;
++        return sorted[Math.min(sorted.length - 1, (int) Math.ceil(fraction * sorted.length) - 1)];
++    }
++
++    private static double millis(final long nanos) {
++        return Math.round(nanos / 1_000D) / 1_000D;
++    }
++
++    record Counters(long cpuNanos, long gcCount, long gcMillis, long heapUsedBytes, long heapCommittedBytes) {}
++
++    record Second(long epochMillis, int frames, double fps, double p50Ms, double p99Ms, double maxMs, int slowFrames,
++                  double cpuCores, long heapUsedMb, long heapCommittedMb, long gcCount, long gcMillis) {}
++
++    record SlowFrame(long epochMillis, double ms) {}
++
++    record Event(long epochMillis, String kind, String detail) {}
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/diagnostics/PerformanceReports.java b/src/main/java/com/viaversion/viafabricplus/bedrock/diagnostics/PerformanceReports.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..357e52cf4deb793abe5c394debcd587806d0bc07
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/diagnostics/PerformanceReports.java
+@@ -0,0 +1,174 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.diagnostics;
++
++import com.google.gson.Gson;
++import com.google.gson.GsonBuilder;
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++import com.mojang.blaze3d.Blaze3D;
++import com.mojang.blaze3d.platform.InputConstants;
++import com.mojang.blaze3d.systems.RenderSystem;
++import com.sun.management.OperatingSystemMXBean;
++import com.viaversion.viafabricplus.ViaFabricPlus;
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import java.io.IOException;
++import java.lang.management.GarbageCollectorMXBean;
++import java.lang.management.ManagementFactory;
++import java.lang.management.MemoryMXBean;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.Instant;
++import java.time.LocalDateTime;
++import java.time.format.DateTimeFormatter;
++import java.util.Comparator;
++import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
++import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
++import net.fabricmc.loader.api.FabricLoader;
++import net.minecraft.SharedConstants;
++import net.minecraft.client.KeyMapping;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.components.toasts.SystemToast;
++import net.minecraft.network.chat.Component;
++
++/**
++ * Saves the last minute of client performance to a local file that a player can attach to a bug report. Recording
++ * reads timers and JVM counters once per frame. Nothing is uploaded, and the report holds no chat, account names,
++ * server addresses or packets.
++ */
++public final class PerformanceReports {
++    public static final KeyMapping KEY = new KeyMapping("key.viafabricplus-bedrock.performance_report",
++        InputConstants.UNKNOWN.getValue(), KeyMapping.Category.MISC);
++    private static final int WINDOW_SECONDS = 60;
++    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().disableHtmlEscaping().create();
++    private static final DateTimeFormatter FILE_TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH.mm.ss");
++    private static final OperatingSystemMXBean OS = (OperatingSystemMXBean) ManagementFactory.getOperatingSystemMXBean();
++    private static final MemoryMXBean MEMORY = ManagementFactory.getMemoryMXBean();
++    private static final PerformanceHistory HISTORY = new PerformanceHistory(WINDOW_SECONDS);
++    private static Class<?> screen;
++    private static Class<?> overlay;
++    private static long overlayStarted;
++    private static String lastSaved;
++
++    private PerformanceReports() {}
++
++    public static void register() {
++        ClientTickEvents.END_CLIENT_TICK.register(client -> {
++            while (KEY.consumeClick()) save(client, false);
++        });
++        ClientPlayConnectionEvents.INIT.register((listener, client) -> event("connection", "connecting"));
++        ClientPlayConnectionEvents.JOIN.register((listener, sender, client) -> event("connection", "joined"));
++        ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> event("connection", "disconnected"));
++    }
++
++    /** Called on the render thread after each frame. */
++    public static void frame(final Minecraft client) {
++        final long now = System.currentTimeMillis();
++        HISTORY.frame(System.nanoTime(), now, PerformanceReports::counters);
++        final var currentScreen = client.gui.screen() == null ? null : client.gui.screen().getClass();
++        if (currentScreen != screen) {
++            screen = currentScreen;
++            HISTORY.event(now, "screen", name(currentScreen));
++        }
++        final var currentOverlay = client.gui.overlay() == null ? null : client.gui.overlay().getClass();
++        if (currentOverlay != overlay) {
++            if (overlay != null) HISTORY.event(now, "overlay_closed", name(overlay) + " after " + (now - overlayStarted) + " ms");
++            if (currentOverlay != null) HISTORY.event(now, "overlay", name(currentOverlay));
++            overlay = currentOverlay;
++            overlayStarted = now;
++        }
++    }
++
++    /** The settings entry text: the last saved file, or the action. */
++    public static Component settingValue() {
++        return lastSaved == null ? Component.translatable("bedrock_settings.viafabricplus.performance_report.save")
++            : Component.literal(lastSaved);
++    }
++
++    /** Saves a report; from the settings screen, also opens its folder so the file is easy to attach. */
++    public static void save(final Minecraft client, final boolean openFolder) {
++        final Path directory = client.gameDirectory.toPath().resolve("performance-reports");
++        final String fileName = "performance-" + LocalDateTime.now().format(FILE_TIME) + ".json";
++        try {
++            Files.createDirectories(directory);
++            Files.writeString(directory.resolve(fileName), GSON.toJson(report(client)), StandardCharsets.UTF_8);
++            lastSaved = fileName;
++            SystemToast.addOrUpdate(client.gui.toastManager(), SystemToast.SystemToastId.PERIODIC_NOTIFICATION,
++                Component.translatable("bedrock_settings.viafabricplus.performance_report.saved"), Component.literal(fileName));
++            if (openFolder) Blaze3D.openPath(directory);
++        } catch (final IOException | RuntimeException error) {
++            ViaFabricPlusBedrock.impl().logger().warn("Could not save the performance report", error);
++            SystemToast.addOrUpdate(client.gui.toastManager(), SystemToast.SystemToastId.PERIODIC_NOTIFICATION,
++                Component.translatable("bedrock_settings.viafabricplus.performance_report.failed"), Component.literal(error.getClass().getSimpleName()));
++        }
++    }
++
++    private static void event(final String kind, final String detail) {
++        Minecraft.getInstance().execute(() -> HISTORY.event(System.currentTimeMillis(), kind, detail));
++    }
++
++    private static JsonObject report(final Minecraft client) {
++        final JsonObject report = new JsonObject();
++        report.addProperty("format", 1);
++        report.addProperty("savedAt", Instant.now().toString());
++        report.addProperty("windowSeconds", WINDOW_SECONDS);
++        report.add("environment", environment(client));
++        report.add("seconds", GSON.toJsonTree(HISTORY.seconds()));
++        report.add("slowFrames", GSON.toJsonTree(HISTORY.slowFrames()));
++        report.add("events", GSON.toJsonTree(HISTORY.events()));
++        return report;
++    }
++
++    private static JsonObject environment(final Minecraft client) {
++        final JsonObject environment = new JsonObject();
++        environment.addProperty("minecraft", SharedConstants.getCurrentVersion().name());
++        environment.addProperty("targetVersion", ViaFabricPlus.api().targetVersion().getName());
++        environment.addProperty("inWorld", client.level != null);
++        environment.addProperty("java", System.getProperty("java.vendor") + " " + System.getProperty("java.version"));
++        environment.addProperty("os", System.getProperty("os.name") + " " + System.getProperty("os.version") + " " + System.getProperty("os.arch"));
++        environment.addProperty("cpuThreads", Runtime.getRuntime().availableProcessors());
++        environment.addProperty("systemMemoryMb", OS.getTotalMemorySize() >> 20);
++        environment.addProperty("maxHeapMb", Runtime.getRuntime().maxMemory() >> 20);
++        final var device = RenderSystem.tryGetDevice();
++        if (device != null) {
++            final var info = device.getDeviceInfo();
++            environment.addProperty("gpu", info.vendorName() + " " + info.name());
++            environment.addProperty("gpuDriver", info.driverInfo());
++            environment.addProperty("graphicsBackend", info.backendName());
++        }
++        final var window = client.getWindow();
++        environment.addProperty("window", window.getWidth() + "x" + window.getHeight());
++        environment.addProperty("guiScale", window.getGuiScale());
++        environment.addProperty("renderDistance", client.options.renderDistance().get());
++        environment.addProperty("framerateLimit", client.options.framerateLimit().get());
++        environment.addProperty("vsync", client.options.enableVsync().get());
++        environment.addProperty("graphicsPreset", String.valueOf(client.options.graphicsPreset().get()));
++        final JsonArray mods = new JsonArray();
++        FabricLoader.getInstance().getAllMods().stream()
++            .filter(mod -> mod.getContainingMod().isEmpty())
++            .map(mod -> mod.getMetadata().getId() + " " + mod.getMetadata().getVersion().getFriendlyString())
++            .sorted(Comparator.naturalOrder())
++            .forEach(mods::add);
++        environment.add("mods", mods);
++        return environment;
++    }
++
++    private static PerformanceHistory.Counters counters() {
++        long collections = 0;
++        long millis = 0;
++        for (final GarbageCollectorMXBean bean : ManagementFactory.getGarbageCollectorMXBeans()) {
++            collections += Math.max(0, bean.getCollectionCount());
++            millis += Math.max(0, bean.getCollectionTime());
++        }
++        final var heap = MEMORY.getHeapMemoryUsage();
++        return new PerformanceHistory.Counters(OS.getProcessCpuTime(), collections, millis, heap.getUsed(), heap.getCommitted());
++    }
++
++    private static String name(final Class<?> type) {
++        return type == null ? "none" : type.getSimpleName();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinOptionsPerformanceReport.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinOptionsPerformanceReport.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..133d86a863280fc505f7c271502983a89861db7d
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinOptionsPerformanceReport.java
+@@ -0,0 +1,29 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.misc;
++
++import com.viaversion.viafabricplus.bedrock.diagnostics.PerformanceReports;
++import java.util.Arrays;
++import net.minecraft.client.KeyMapping;
++import net.minecraft.client.Options;
++import org.spongepowered.asm.mixin.Final;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Mutable;
++import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++@Mixin(Options.class)
++public abstract class MixinOptionsPerformanceReport {
++    @Shadow @Final @Mutable public KeyMapping[] keyMappings;
++
++    @Inject(method = "<init>", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/Options;load()V"))
++    private void viaFabricPlusBedrock$registerPerformanceReportKey(final CallbackInfo ci) {
++        this.keyMappings = Arrays.copyOf(this.keyMappings, this.keyMappings.length + 1);
++        this.keyMappings[this.keyMappings.length - 1] = PerformanceReports.KEY;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinPerformanceReportFrame.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinPerformanceReportFrame.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0c5af13454f762b65b7eb0cb9e794334ecb151b3
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinPerformanceReportFrame.java
+@@ -0,0 +1,21 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.misc;
++
++import com.viaversion.viafabricplus.bedrock.diagnostics.PerformanceReports;
++import net.minecraft.client.Minecraft;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++@Mixin(Minecraft.class)
++public abstract class MixinPerformanceReportFrame {
++    @Inject(method = "runTick", at = @At("TAIL"))
++    private void viaFabricPlusBedrock$recordFrame(final boolean advanceGameTime, final CallbackInfo ci) {
++        PerformanceReports.frame((Minecraft) (Object) this);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
+index f2c861c5d8f1dc0499b5b81157553f066b07e94b..079b1a94c6fc95f61025985efba6cdde91397492 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
+@@ -21,6 +21,7 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.settings.impl;
+ 
++import com.viaversion.viafabricplus.bedrock.diagnostics.PerformanceReports;
+ import com.viaversion.viafabricplus.bedrock.settings.base.NativeUiScale;
+ import com.viaversion.viafabricplus.bedrock.settings.base.ResourceReloadingBooleanSetting;
+ 
+@@ -79,6 +80,8 @@ public final class BedrockSettings {
+         group.register("dressing_room", new ActionSetting(Component.translatable("bedrock_settings.viafabricplus.dressing_room"),
+             () -> Component.translatable("bedrock_settings.viafabricplus.dressing_room.open"),
+             () -> new BedrockDressingRoomScreen().open(Minecraft.getInstance().gui.screen())));
++        group.register("performance_report", new ActionSetting(Component.translatable("bedrock_settings.viafabricplus.performance_report"),
++            PerformanceReports::settingValue, () -> PerformanceReports.save(Minecraft.getInstance(), true)));
+         group.register("feel_preset", new ActionSetting(Component.translatable("bedrock_settings.viafabricplus.feel_preset"),
+             this::feelPresetName, this::applyNextFeelPreset));
+         this.replaceDefaultPort = group.registerBoolean("replace_default_port", true);
+diff --git a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+index 3f480f4162e1da6d3b1f493f4e2663a9682864a2..7565d50989794e4bab9d1808384e1bb385a869cf 100644
+--- a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
++++ b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+@@ -25,6 +25,10 @@
+   "bedrock_settings.viafabricplus.dressing_room": "Dressing Room",
+   "bedrock_settings.viafabricplus.dressing_room.open": "Open",
+   "bedrock_settings.viafabricplus.feel_preset": "Feel preset",
++  "bedrock_settings.viafabricplus.performance_report": "Performance report",
++  "bedrock_settings.viafabricplus.performance_report.save": "Save last minute",
++  "bedrock_settings.viafabricplus.performance_report.saved": "Performance report saved",
++  "bedrock_settings.viafabricplus.performance_report.failed": "Could not save performance report",
+   "bedrock_settings.viafabricplus.feel_preset.bedrock": "Bedrock",
+   "bedrock_settings.viafabricplus.feel_preset.java": "Java",
+   "bedrock_settings.viafabricplus.feel_preset.custom": "Custom",
+@@ -405,6 +409,7 @@
+   "bedrock_emote.viafabricplus.unassigned": "Unassigned",
+   "bedrock_emote.viafabricplus.unavailable": "The animation asset is unavailable for this account.",
+   "key.viafabricplus-bedrock.emote": "Open emote wheel",
++  "key.viafabricplus-bedrock.performance_report": "Save Performance Report",
+   "key.viafabricplus-bedrock.matchmaking_exit": "Exit Queue",
+   "bedrock_owned_skin_packs.viafabricplus.title": "Owned packs",
+   "bedrock_owned_skin_packs.viafabricplus.open": "Open pack",
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index 215fdeaf1889090e4cf3f633021c4fcf84d4c82f..13878be11bd3753f4c08a8a30efaa56928623c40 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -8,6 +8,8 @@
+   "client": [
+     "features.misc.MixinOptionsScreenServerSettings",
+     "features.misc.MixinPauseScreenDressingRoom",
++    "features.misc.MixinPerformanceReportFrame",
++    "features.misc.MixinOptionsPerformanceReport",
+     "features.render.MixinDownloadedPackSourceDownloader",
+     "features.render.MixinDownloadedPackSourceProgress",
+     "features.render.MixinClientCommonPacketListenerImplPackPrompt",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/diagnostics/PerformanceHistoryTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/diagnostics/PerformanceHistoryTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d860eef2fcac02af77b04fb6bc896ca2d0250374
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/diagnostics/PerformanceHistoryTest.java
+@@ -0,0 +1,59 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.diagnostics;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++class PerformanceHistoryTest {
++    private static final long MS = 1_000_000L;
++
++    @Test
++    void aSecondSummarizesItsFramesCpuAndCollections() {
++        final var history = new PerformanceHistory(60);
++        final var start = new PerformanceHistory.Counters(0, 4, 30, 100L << 20, 512L << 20);
++        final var end = new PerformanceHistory.Counters(500 * MS, 6, 42, 300L << 20, 512L << 20);
++        history.frame(0, 0, () -> start);
++        // Nine 10 ms frames, one 120 ms hitch, then frames until the second closes.
++        long now = 0;
++        for (int i = 0; i < 9; i++) history.frame(now += 10 * MS, now / MS, () -> end);
++        history.frame(now += 120 * MS, now / MS, () -> end);
++        while (now < 1000 * MS) history.frame(now += 10 * MS, now / MS, () -> end);
++
++        final var second = history.seconds().getFirst();
++        assertEquals(1, history.seconds().size());
++        assertEquals(89, second.frames());
++        assertEquals(89.0, second.fps());
++        assertEquals(10.0, second.p50Ms());
++        assertEquals(120.0, second.maxMs());
++        assertEquals(1, second.slowFrames());
++        assertEquals(.5, second.cpuCores());
++        assertEquals(2, second.gcCount());
++        assertEquals(12, second.gcMillis());
++        assertEquals(300, second.heapUsedMb());
++        assertEquals(List.of(new PerformanceHistory.SlowFrame(210, 120.0)), history.slowFrames());
++    }
++
++    @Test
++    void onlyTheConfiguredWindowIsKept() {
++        final var history = new PerformanceHistory(3);
++        final var counters = new PerformanceHistory.Counters(0, 0, 0, 0, 0);
++        history.event(0, "screen", "TitleScreen");
++        long now = 0;
++        history.frame(now, 0, () -> counters);
++        // Two 500 ms frames per second for ten seconds.
++        while (now < 10_000 * MS) history.frame(now += 500 * MS, now / MS, () -> counters);
++        history.event(now / MS, "screen", "LevelLoadingScreen");
++
++        assertEquals(3, history.seconds().size());
++        assertEquals(10_000, history.seconds().getLast().epochMillis());
++        assertEquals(List.of(new PerformanceHistory.Event(10_000, "screen", "LevelLoadingScreen")), history.events());
++        assertEquals(7_000, history.slowFrames().getFirst().epochMillis());
++        assertEquals(7, history.slowFrames().size());
++    }
++}
