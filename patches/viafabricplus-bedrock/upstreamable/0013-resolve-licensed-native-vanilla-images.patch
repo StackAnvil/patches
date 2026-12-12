@@ -109,6 +109,12 @@ two server libraries, which held about 300 MB of parsed geometry each.
 On a mini PC (Ryzen 7 5825U), the live heap after joining Mineville fell
 from 3.43 GB to 2.87 GB.
 
+Read the accepted actor storage on a background worker as soon as
+resources reload, and join it when the first actor needs it. Reading it
+lazily put the archive decode and definition parsing inside the longest
+join frame. Clearing waits for a running read, because that read would
+otherwise cache its archive after the clear.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 18dc048e996d27ffa52db0662822090ec3c30834..0e09994db0213aafc56aebe120c82d575aac1179 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -1004,20 +1010,91 @@ index 3ec04ad4d8316851634d53e0983fd24452688908..e87f388135ba944a65214c76dd871b0e
 +    }
  }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorResources.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorResources.java
-index da726c28772607048e04403b53c2a2390cfc3403..eb6c3eb852a08d5747ea361f4b4985e18a10bef2 100644
+index da726c28772607048e04403b53c2a2390cfc3403..82cab46b64d116e1d769c3851ced078704eae279 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorResources.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorResources.java
-@@ -25,8 +25,8 @@ public final class BedrockActorResources {
+@@ -7,30 +7,51 @@ package com.viaversion.viafabricplus.bedrock.render;
+ 
+ import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
+ import net.minecraft.client.Minecraft;
++import net.minecraft.server.packs.resources.ResourceManager;
++import net.minecraft.util.Util;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ 
+ import java.io.IOException;
++import java.util.concurrent.CompletableFuture;
+ 
+ /** Accepted native actor assets use the same resource-manager lifetime on direct and proxy connections. */
+ public final class BedrockActorResources {
+ 
+     private static boolean loaded;
+     private static ResourcePackStorage packs;
++    private static CompletableFuture<ResourcePackStorage> preparing;
+ 
+     private BedrockActorResources() {
+     }
+ 
++    /**
++     * Called on the Minecraft thread when resources reload. Starts reading the accepted assets on a worker. The first
++     * actor packet after a join otherwise decoded the archive and parsed its definitions on the render thread, inside
++     * the longest frame of the join.
++     */
++    public static void prepare(final ResourceManager resources) {
++        clear();
++        preparing = CompletableFuture.supplyAsync(() -> read(resources), Util.backgroundExecutor());
++    }
++
+     /** Called on the Minecraft thread. Reading accepted assets never initiates account sign-in. */
+     public static ResourcePackStorage get() {
          if (loaded) return packs;
          loaded = true;
++        final var pending = preparing;
++        preparing = null;
++        packs = pending != null ? pending.join() : read(Minecraft.getInstance().getResourceManager());
++        return packs;
++    }
++
++    private static ResourcePackStorage read(final ResourceManager resources) {
          try {
 -            final var layers = BedrockAcceptedResources.layers(Minecraft.getInstance().getResourceManager());
 -            if (!layers.isEmpty()) packs = ResourcePackStorage.nativeActors(layers);
-+            final var archive = BedrockAcceptedResources.archive(Minecraft.getInstance().getResourceManager());
-+            if (archive.isPresent()) packs = ResourcePackStorage.nativeActors(archive.get().layers(), archive.get().version());
++            final var archive = BedrockAcceptedResources.archive(resources);
++            if (archive.isPresent()) return ResourcePackStorage.nativeActors(archive.get().layers(), archive.get().version());
          } catch (IOException | RuntimeException invalid) {
              ViaFabricPlusBedrock.impl().logger().warn("Could not read accepted native actor resources", invalid);
          }
+-        return packs;
++        return null;
+     }
+ 
+     public static void clear() {
+@@ -38,6 +59,13 @@ public final class BedrockActorResources {
+         BedrockAcceptedResources.clear();
+         loaded = false;
+         packs = null;
++        // A read still running would cache the archive it decoded after this clear, so let it finish first.
++        final var pending = preparing;
++        preparing = null;
++        if (pending != null) {
++            pending.join();
++            BedrockAcceptedResources.clear();
++        }
+     }
+ 
+ }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
+index acfbb503b53ec52f2290e1551e3714e00809f3c6..bc5e2eca4fe8925a1f0c9f0740d203a22b888f71 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
+@@ -1433,7 +1433,7 @@ public final class BedrockPlayerSkins {
+     private record PreviewPlayback(BedrockBoneAnimation animation, BedrockBoneAnimation.Playback sample, long started) {}
+ 
+     public static void rendererContext(final EntityRendererProvider.Context context) {
+-        BedrockActorResources.clear();
++        BedrockActorResources.prepare(Minecraft.getInstance().getResourceManager());
+         final var client = Minecraft.getInstance();
+         rendererContext = BedrockPlayerLayerModels.context(context, client.getAtlasManager(), client.getPalettedTextureManager());
+         rendererEpoch++;
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorDependenciesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorDependenciesTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..581aefd3fbd040f28b18eabae9f322190245a80f
