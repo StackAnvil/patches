@@ -7,6 +7,8 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import net.pistonmaster.stackanvil.replay.PrivateFiles;
 
 /**
@@ -25,7 +27,7 @@ public final class JoinTimeline {
     private static String overlay;
     private static String levelLoad;
     private static int rows;
-    private static final java.util.Set<String> packetsSeen = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final Set<String> packetsSeen = ConcurrentHashMap.newKeySet();
     private static boolean failed;
 
     private JoinTimeline() { }
