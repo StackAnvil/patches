@@ -285,6 +285,13 @@ Galaxite, Hive and Lifeboat matched all of 6.9 million sweeps. On the
 mini PC, particle collision fell from 4.7% to 1.7% of render time in a
 Hive lobby and from 3.6% to 1.2% in Galaxite's hub.
 
+Performance: the walk also reads an inner cell only where the section's
+bit set marks a block other than air, since air never collides. The
+scan that builds the bit sets now records those cells too, and a walk
+reuses the last section it looked up. In the Lifeboat replay
+(2026-10-31T13-12-10, laptop iGPU), particle collision fell from 5.2% to
+3.2% of render-thread samples.
+
 Performance: Bedrock particle terrain keeps its state flags across
 frames while the custom block snapshot stays the same, since resolving
 palette states through the custom block hooks again each frame took
@@ -1134,10 +1141,10 @@ index 0000000000000000000000000000000000000000..bef891650b57a1771579b9588eeec58e
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisions.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..bf957ac68897f27f2ef74cb93dfa77a42d5bc3ff
+index 0000000000000000000000000000000000000000..ddead3624011c004e8f98349d482c10f49cd96ec
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisions.java
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,190 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1171,14 +1178,18 @@ index 0000000000000000000000000000000000000000..bf957ac68897f27f2ef74cb93dfa77a4
 + * box on every side and reads every cell of that layer, but it keeps a face cell only for a state with
 + * hasLargeCollisionShape, an edge cell only for a moving piston, and no corner cell, unless a custom block's collision
 + * leaves its block, which joins any outer cell. The custom block hooks resolve the session for each of those states. This walks the same cells in the same order and returns the same
-+ * shapes, but it reads an outer cell only where that cell holds such a state. A section whose palette may hold one is
-+ * scanned into a bit set, which the section keeps until one of its blocks changes, it reads chunk data, or the custom
-+ * block snapshot that decides the custom flags changes. Other sections need no scan.
++ * shapes, but it reads an outer cell only where that cell holds such a state, and an inner cell only where it holds a
++ * block other than air, whose collision shape is always empty. Rising smoke sweeps mostly air, so most inner cells are
++ * never read. A section that holds blocks is scanned into bit sets, which the section keeps until one of its blocks
++ * changes, it reads chunk data, or the custom block snapshot that decides the custom flags changes. An empty section
++ * needs no scan.
 + */
 +public final class ParticleBlockCollisions {
 +    private static final byte LARGE = 1, PISTON = 2, LARGE_CUSTOM = 4;
-+    /** A section without large states. */
++    /** A section that holds only air. */
 +    private static final long[] NONE = new long[0];
++    /** In a scanned section, the bits of cells with large states come first and the bits of cells other than air follow. */
++    private static final int SOLID = 64;
 +    private static @Nullable ParticleBlockCollisions current;
 +
 +    private final Level level;
@@ -1189,6 +1200,9 @@ index 0000000000000000000000000000000000000000..bf957ac68897f27f2ef74cb93dfa77a4
 +    private final Reference2ByteOpenHashMap<BlockState> flags = new Reference2ByteOpenHashMap<>();
 +    private @Nullable BlockGetter chunk;
 +    private long chunkKey = Long.MIN_VALUE;
++    private @Nullable BlockGetter sectionChunk;
++    private int sectionY;
++    private long @Nullable [] sectionCells;
 +
 +    private ParticleBlockCollisions(final Level level) {
 +        this.level = level;
@@ -1222,11 +1236,12 @@ index 0000000000000000000000000000000000000000..bf957ac68897f27f2ef74cb93dfa77a4
 +            if (type == 3 && this.extendedCollisions == null) continue;
 +            final BlockGetter chunk = this.chunk(x >> 4, z >> 4);
 +            if (chunk == null) continue;
-+            if (type != 0) {
-+                final long[] large = this.section(chunk, y);
-+                if (large == null) return null;
++            final long[] cells = this.section(chunk, y);
++            if (cells == null) {
++                if (type != 0) return null;
++            } else {
 +                final int index = (y & 15) << 8 | (z & 15) << 4 | (x & 15);
-+                if (large == NONE || (large[index >> 6] & 1L << index) == 0) continue;
++                if (cells == NONE || (cells[(type == 0 ? SOLID : 0) + (index >> 6)] & 1L << index) == 0) continue;
 +            }
 +            final BlockState state = chunk.getBlockState(this.pos.set(x, y, z));
 +            if (type != 0) {
@@ -1251,8 +1266,20 @@ index 0000000000000000000000000000000000000000..bf957ac68897f27f2ef74cb93dfa77a4
 +        return shapes;
 +    }
 +
-+    /** The positions in a section whose state has a large shape or is a moving piston, or null for an unknown chunk. */
++    /**
++     * The positions in a section whose state has a large shape or is a moving piston, followed by those whose state is
++     * not air, or null for an unknown chunk.
++     */
 +    private long @Nullable [] section(final BlockGetter getter, final int y) {
++        // A walk visits each section for many cells in a row.
++        if (getter == this.sectionChunk && y >> 4 == this.sectionY) return this.sectionCells;
++        this.sectionCells = this.lookup(getter, y);
++        this.sectionChunk = getter;
++        this.sectionY = y >> 4;
++        return this.sectionCells;
++    }
++
++    private long @Nullable [] lookup(final BlockGetter getter, final int y) {
 +        // Unknown chunk types take the full walk.
 +        if (!(getter instanceof ChunkAccess chunk)) return null;
 +        final int index = chunk.getSectionIndexFromSectionY(y >> 4);
@@ -1267,11 +1294,16 @@ index 0000000000000000000000000000000000000000..bf957ac68897f27f2ef74cb93dfa77a4
 +    }
 +
 +    private long[] scan(final LevelChunkSection section) {
-+        // The palette can still list states that are gone, which only costs a scan.
-+        if (section.hasOnlyAir() || !section.maybeHas(state -> this.flags(state) != 0)) return NONE;
-+        final long[] positions = new long[64];
-+        for (int i = 0; i < 4096; i++)
-+            if (this.flags(section.getBlockState(i & 15, i >> 8, i >> 4 & 15)) != 0) positions[i >> 6] |= 1L << i;
++        if (section.hasOnlyAir()) return NONE;
++        final long[] positions = new long[2 * SOLID];
++        // The palette can still list states that are gone, which only costs a flag lookup per cell.
++        final boolean large = section.maybeHas(state -> this.flags(state) != 0);
++        for (int i = 0; i < 4096; i++) {
++            final BlockState state = section.getBlockState(i & 15, i >> 8, i >> 4 & 15);
++            if (state.isAir()) continue;
++            positions[SOLID + (i >> 6)] |= 1L << i;
++            if (large && this.flags(state) != 0) positions[i >> 6] |= 1L << i;
++        }
 +        return positions;
 +    }
 +
@@ -3116,10 +3148,10 @@ index 0000000000000000000000000000000000000000..59ab0cf70c93dd6f99d75c5d00dd80d8
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisionsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisionsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..870fdb4d190331c0851268f98f8918e5bdaaf03c
+index 0000000000000000000000000000000000000000..b4566eb35bb5da48c3ffeb9031457bb5690d018f
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisionsTest.java
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,140 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -3149,6 +3181,7 @@ index 0000000000000000000000000000000000000000..870fdb4d190331c0851268f98f8918e5
 +import java.util.HashMap;
 +import java.util.List;
 +import java.util.Map;
++import java.util.concurrent.atomic.AtomicReference;
 +import java.util.function.Predicate;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -3156,9 +3189,11 @@ index 0000000000000000000000000000000000000000..870fdb4d190331c0851268f98f8918e5
 +import static org.junit.jupiter.api.Assertions.assertNull;
 +import static org.mockito.ArgumentMatchers.any;
 +import static org.mockito.ArgumentMatchers.anyInt;
++import static org.mockito.Mockito.doAnswer;
 +import static org.mockito.Mockito.doCallRealMethod;
 +import static org.mockito.Mockito.mock;
 +import static org.mockito.Mockito.when;
++import static org.mockito.Mockito.withSettings;
 +
 +final class ParticleBlockCollisionsTest {
 +    @BeforeAll
@@ -3222,28 +3257,38 @@ index 0000000000000000000000000000000000000000..870fdb4d190331c0851268f98f8918e5
 +
 +    private static Level level(final Map<BlockPos, BlockState> blocks) {
 +        final Level level = mock(Level.class);
-+        when(level.getChunkForCollisions(anyInt(), anyInt())).thenAnswer(call -> chunk(blocks, call.getArgument(0), call.getArgument(1)));
++        final Map<SectionPos, LevelChunkSection> sections = new HashMap<>();
++        when(level.getChunkForCollisions(anyInt(), anyInt())).thenAnswer(call -> chunk(blocks, sections, call.getArgument(0), call.getArgument(1)));
 +        when(level.getBlockState(any())).thenAnswer(call -> blocks.getOrDefault(call.getArgument(0), Blocks.AIR.defaultBlockState()));
 +        doCallRealMethod().when(level).getBlockCollisionsFromContext(any(), any());
 +        return level;
 +    }
 +
-+    private static ChunkAccess chunk(final Map<BlockPos, BlockState> blocks, final int chunkX, final int chunkZ) {
++    private static ChunkAccess chunk(final Map<BlockPos, BlockState> blocks, final Map<SectionPos, LevelChunkSection> sections, final int chunkX, final int chunkZ) {
 +        final ChunkAccess chunk = mock(ChunkAccess.class);
 +        when(chunk.getBlockState(any())).thenAnswer(call -> blocks.getOrDefault(call.getArgument(0), Blocks.AIR.defaultBlockState()));
 +        when(chunk.getSectionsCount()).thenReturn(24);
 +        when(chunk.getSectionIndexFromSectionY(anyInt())).thenAnswer(call -> (int) call.getArgument(0) + 4);
-+        when(chunk.getSection(anyInt())).thenAnswer(call -> {
-+            final int sectionY = (int) call.getArgument(0) - 4;
-+            final LevelChunkSection section = mock(LevelChunkSection.class);
++        // Like a real section, each one keeps the cells it was scanned into.
++        when(chunk.getSection(anyInt())).thenAnswer(call -> sections.computeIfAbsent(SectionPos.of(chunkX, (int) call.getArgument(0) - 4, chunkZ), position -> {
++            final int sectionY = position.y();
++            final LevelChunkSection section = mock(LevelChunkSection.class, withSettings().extraInterfaces(ParticleBlockCollisions.Cache.class));
++            final AtomicReference<ParticleBlockCollisions.Cached> cached = new AtomicReference<>();
++            final ParticleBlockCollisions.Cache cache = (ParticleBlockCollisions.Cache) section;
++            when(cache.viaFabricPlusBedrock$largeCollisions()).thenAnswer(read -> cached.get());
++            doAnswer(write -> {
++                cached.set(write.getArgument(0));
++                return null;
++            }).when(cache).viaFabricPlusBedrock$largeCollisions(any());
++            when(section.hasOnlyAir()).thenAnswer(test -> blocks.keySet().stream().noneMatch(block -> SectionPos.of(block).equals(position)));
 +            when(section.maybeHas(any())).thenAnswer(test -> blocks.entrySet().stream()
-+                    .anyMatch(entry -> SectionPos.of(entry.getKey()).equals(SectionPos.of(chunkX, sectionY, chunkZ))
++                    .anyMatch(entry -> SectionPos.of(entry.getKey()).equals(position)
 +                            && test.<Predicate<BlockState>>getArgument(0).test(entry.getValue())));
 +            when(section.getBlockState(anyInt(), anyInt(), anyInt())).thenAnswer(read -> blocks.getOrDefault(
 +                    new BlockPos(chunkX * 16 + (int) read.getArgument(0), sectionY * 16 + (int) read.getArgument(1), chunkZ * 16 + (int) read.getArgument(2)),
 +                    Blocks.AIR.defaultBlockState()));
 +            return section;
-+        });
++        }));
 +        return chunk;
 +    }
 +}
