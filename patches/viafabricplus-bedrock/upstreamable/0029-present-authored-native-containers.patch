@@ -1667,6 +1667,20 @@ each, worst frame within 2 s of the key press), reopens took 61 to 87 ms
 across ten earlier reopens and 30 to 40 ms across four with the reuse.
 The first opening of a session is unchanged.
 
+The first opening of a session paid for cold code: resolving, parsing
+and laying out the authored inventory scene took about 177 ms on the
+client thread, inside the opening frame. The join loading screen now
+prepares one empty player inventory screen and discards it. It never
+becomes current, reports ownership only while it prepares, and sends
+nothing to the server. A server cannot be asked for real contents
+before the player opens the inventory, so the warm-up uses an empty
+state. In paired live Lifeboat probes on the same build, the first
+opening's prepare took 177 ms without the warm-up and 57 ms with it,
+and its worst frame fell from 289 to 152 ms on a shared, loaded host.
+The warm-up takes 210 to 380 ms behind the loading screen. Over three
+alternating joins the loading screen lasted 1,886 ms on average with
+it and 1,721 ms without, within run spread.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 6bfe8624d626820e3c2da0350b3b0db8d688d328..60b321d5e179c72ca8585a2e8a679f8469ec4e26 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -6157,10 +6171,10 @@ index 0000000000000000000000000000000000000000..776b9593aafe94e282a38f0645672115
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativePlayerInventory.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativePlayerInventory.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..27fb978d0ad375d0b291b0c3af29a3b3699f15ef
+index 0000000000000000000000000000000000000000..9d7fdeb334e80a2eb04a27c4e187892784e22d90
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativePlayerInventory.java
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,253 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -6171,13 +6185,18 @@ index 0000000000000000000000000000000000000000..27fb978d0ad375d0b291b0c3af29a3b3
 +import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockInventorySounds;
 +import com.viaversion.viafabricplus.bedrock.creative.BedrockCreativeCatalog;
++import com.viaversion.viafabricplus.bedrock.screen.ui.BedrockUiContext;
++import com.viaversion.viaversion.util.GsonUtil;
 +import java.util.HashMap;
++import java.util.List;
 +import java.util.Map;
++import java.util.concurrent.atomic.AtomicBoolean;
 +import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 +import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 +import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.screens.LevelLoadingScreen;
 +import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 +import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
 +import net.minecraft.client.gui.screens.inventory.InventoryScreen;
@@ -6188,6 +6207,7 @@ index 0000000000000000000000000000000000000000..27fb978d0ad375d0b291b0c3af29a3b3
 +import net.raphimc.viabedrock.api.model.NativePlayerInventoryAction;
 +import net.raphimc.viabedrock.api.model.NativeBundleAction;
 +import net.raphimc.viabedrock.api.model.NativePlayerInventoryMessage;
++import net.raphimc.viabedrock.api.resourcepack.ui.PlayerInventoryUi;
 +import net.raphimc.viabedrock.protocol.model.InventoryOptions;
 +
 +/** Direct and proxy routes use the same typed snapshots and exact installed-screen owner. */
@@ -6199,6 +6219,7 @@ index 0000000000000000000000000000000000000000..27fb978d0ad375d0b291b0c3af29a3b3
 +    private static AbstractContainerMenu retiredMenu;
 +    private static long retiredOpening;
 +    private static long retiredGeneration;
++    private static int warmedGeneration;
 +    private static final NativeWorkbenchWait<AbstractContainerMenu> WORKBENCH = new NativeWorkbenchWait<>(20);
 +
 +    private BedrockNativePlayerInventory() {}
@@ -6226,6 +6247,41 @@ index 0000000000000000000000000000000000000000..27fb978d0ad375d0b291b0c3af29a3b3
 +        });
 +        ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> { if (owner == listener) clear(); });
 +        ClientTickEvents.END_CLIENT_TICK.register(BedrockNativePlayerInventory::present);
++        ClientTickEvents.END_CLIENT_TICK.register(BedrockNativePlayerInventory::warm);
++    }
++
++    /**
++     * Builds and discards one empty inventory presentation behind the join loading screen. The first real open
++     * otherwise pays for loading the presentation classes and resolving the authored inventory scene while a frame
++     * waits; native Bedrock shows no stall there. The scene sends nothing to the server and never becomes current.
++     */
++    private static void warm(final Minecraft client) {
++        if (!(client.gui.screen() instanceof LevelLoadingScreen) || client.player == null || owner == null
++                || client.getConnection() != owner || !BedrockNativeContainers.enabled()) return;
++        final int generation = BedrockUiContext.generation();
++        if (generation == 0 || generation == warmedGeneration || BedrockUiContext.program(generation) == null) return;
++        warmedGeneration = generation;
++        // The screen is never installed and owns its menu only while it prepares, so no input can reach it.
++        final AtomicBoolean preparing = new AtomicBoolean(true);
++        BedrockNativeContainerScreen screen = null;
++        NativePlayerPresentation warmup = null;
++        try {
++            final var state = new PlayerInventoryUi.State(false, false, 2, 2, 5, 2, true, "", "Recipes", "Crafting",
++                    List.of(0, 0, 0, 0), List.of(), "", -1);
++            final var message = new NativePlayerInventoryMessage(generation, client.player.inventoryMenu.containerId, 1, 0, 1,
++                    GsonUtil.getGson().toJson(state), Map.of());
++            warmup = new NativePlayerPresentation(message, Map.of(), Map.of(), System::nanoTime);
++            final var ordinary = new InventoryScreen(client.player);
++            screen = new BedrockNativeContainerScreen(owner, ordinary, client.player.getInventory(), ordinary.getTitle(), warmup,
++                    false, 1, System::nanoTime, preparing::get);
++            screen.prepare(client.font, screen.nativeViewport().width(), screen.nativeViewport().height());
++        } catch (final RuntimeException unsupported) {
++            ViaFabricPlusBedrock.impl().logger().debug("Native player inventory warm-up failed", unsupported);
++        } finally {
++            preparing.set(false);
++            if (warmup != null) warmup.retire();
++            if (screen != null) screen.discard();
++        }
 +    }
 +
 +    private static void clear() {
@@ -13009,6 +13065,23 @@ index 0000000000000000000000000000000000000000..5d3f834a6d7887c8a8f01347bb4c7bb5
 +    @Override
 +    public Type<PlayerInventoryScreenRequestPayload> type() { return this.deferred ? DEFERRED_TYPE : TYPE; }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/BedrockUiContext.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/BedrockUiContext.java
+index 5c5c075af3491ed44e89aac3cae9b6150e1ac31d..a96913ac4e88bc7b3ca6218134bd3854647de792 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/BedrockUiContext.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/BedrockUiContext.java
+@@ -47,6 +47,12 @@ public final class BedrockUiContext extends SimplePreparableReloadListener<Bedro
+         return state != null && state.generation == generation ? state.program : null;
+     }
+ 
++    /** The current program's generation, or 0 when no program is accepted. */
++    public static int generation() {
++        final State state = STATE.get();
++        return state == null ? 0 : state.generation;
++    }
++
+     /** Counts completed resource reloads, so screens can keep resolved pack resources until the next one. */
+     public static int reloads() {
+         return reloads;
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java
 index b0c3ef65bfa3cac228eebd2b50192c5201f49ab1..f07534b5916dc7a76050a94ed05820fb01fb8f6d 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiImages.java
