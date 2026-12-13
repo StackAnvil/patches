@@ -1,9 +1,9 @@
 import { createCaptureWaylandBuilder } from "../capture/native.ts";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, openSync, closeSync, readFileSync } from "node:fs";
+import { existsSync, openSync, closeSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { root } from "../model.ts";
 import { nativeWaylandEnvironment, waylandTool, waylandToolEnvironment } from "./wayland.ts";
 import { Schema } from "effect";
@@ -57,6 +57,36 @@ export const silentModuleArgs = [
 ];
 type Pactl = (args: string[]) => Promise<string>;
 const pactl: Pactl = async (args) => (await execute("pactl", args)).stdout;
+
+/**
+ * Picks the first render node that a Mesa driver owns. wlroots otherwise enumerates EGL devices, and when the
+ * NVIDIA EGL vendor fails that enumeration it falls back to software rendering, which also gives every client
+ * llvmpipe. The NVIDIA node needs its own GBM setup that the headless lab does not use.
+ */
+export function mesaRenderNode(drm = "/sys/class/drm"): string | undefined {
+  let nodes: string[];
+  try {
+    nodes = readdirSync(drm).filter((name) => /^renderD\d+$/u.test(name));
+  } catch {
+    return undefined;
+  }
+  nodes.sort((left, right) => Number(left.slice(7)) - Number(right.slice(7)));
+  for (const node of nodes) {
+    let driver: string;
+    try {
+      driver = basename(readlinkSync(join(drm, node, "device", "driver")));
+    } catch {
+      continue;
+    }
+    if (!driver.startsWith("nvidia")) return `/dev/dri/${node}`;
+  }
+  return undefined;
+}
+
+function renderNode(): { WLR_RENDER_DRM_DEVICE?: string } {
+  const device = process.env["WLR_RENDER_DRM_DEVICE"] ?? mesaRenderNode();
+  return device === undefined ? {} : { WLR_RENDER_DRM_DEVICE: device };
+}
 
 function alive(pid: number): boolean {
   try {
@@ -209,6 +239,7 @@ export async function ensureDisplay(): Promise<DisplayState> {
         WLR_LIBINPUT_NO_DEVICES: "1",
         WLR_RENDERER: process.env["STACKANVIL_WAYLAND_RENDERER"] ?? "gles2",
         WLR_RENDERER_ALLOW_SOFTWARE: "1",
+        ...renderNode(),
       }),
     });
     closeSync(log);

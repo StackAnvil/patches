@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   acquireStartLock,
   ensureSilentSink,
+  mesaRenderNode,
   releaseDisplay,
   silentModuleArgs,
   unloadSilentModule,
@@ -132,5 +133,27 @@ test("two display starts that find the same stale lock do not both acquire it", 
     expect(await readFile(lock, "utf8")).toBe(`${process.pid}\n`);
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("headless display renders on a Mesa node instead of a failing NVIDIA EGL device", async () => {
+  const drm = await mkdtemp(join(tmpdir(), "stackanvil-drm-"));
+  try {
+    const node = async (name: string, driver: string) => {
+      await mkdir(join(drm, "devices", name), { recursive: true });
+      await mkdir(join(drm, "drivers", driver), { recursive: true });
+      await mkdir(join(drm, name));
+      await symlink(join(drm, "devices", name), join(drm, name, "device"));
+      await symlink(join(drm, "drivers", driver), join(drm, "devices", name, "driver"));
+    };
+    await node("renderD128", "nvidia");
+    await node("renderD129", "i915");
+    await mkdir(join(drm, "card0"));
+    expect(mesaRenderNode(drm)).toBe("/dev/dri/renderD129");
+
+    await rm(join(drm, "renderD129"), { recursive: true });
+    expect(mesaRenderNode(drm)).toBeUndefined();
+  } finally {
+    await rm(drm, { recursive: true, force: true });
   }
 });
