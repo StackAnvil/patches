@@ -309,7 +309,7 @@ export async function bundleBedrockAssets(game: string, version: string, destina
   );
   await writeFile(
     join(staging, "NOTICE.txt"),
-    `Minecraft: Bedrock Edition ${version} built-in resource data.\nCopyright Mojang AB and Microsoft.\nExtracted from the installed game package. Material documents retain native fields and values in JSON syntax. FSB5 sound banks are re-encoded as 96 kbps Opus. Other file contents are unchanged.\n`,
+    `Minecraft: Bedrock Edition ${version} built-in resource data.\nCopyright Mojang AB and Microsoft.\nExtracted from the installed game package. Material documents retain native fields and values in JSON syntax. FSB5 sound banks are re-encoded as 64 kbps Opus. Other file contents are unchanged.\n`,
   );
   await mkdir(dirname(destination), { recursive: true });
   await rm(destination, { force: true, recursive: true });

@@ -305,7 +305,7 @@ const opusGetLookahead = 4027;
 const opusMaxPacket = 1276 * 3;
 /** Each Opus packet holds 20 ms, the longest frame that still uses every codec mode. */
 const opusFrameMilliseconds = 20;
-const opusBitrate = 96_000;
+const opusBitrate = 64_000;
 const opusSoundMagic = "SAOP";
 const opusHeaderBytes = 28;
 
@@ -399,7 +399,7 @@ class OpusSession {
 }
 
 /**
- * Encodes PCM as 96 kbps Opus in the add-on's sound container, after resampling it to an Opus
+ * Encodes PCM as 64 kbps Opus in the add-on's sound container, after resampling it to an Opus
  * rate. The container is little-endian:
  *
  * | Offset | Size | Field |
