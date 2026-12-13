@@ -76,6 +76,7 @@ export async function builtinAssetArguments(
       join(directory, builtinAssetsResource),
       version,
       builtinImagesPath(repository, version),
+      path,
     );
     return [`-PbedrockBuiltinUi=${path}`, `-PbedrockBuiltinImages=${images}`];
   }
@@ -86,6 +87,7 @@ export async function builtinAssetArguments(
     join(directory, builtinAssetsResource),
     version,
     builtinImagesPath(repository, version),
+    await verifyBuiltinUi(join(directory, builtinUiResource), version),
   );
   const shared = await prepareSharedAddOnAssets(
     directory,

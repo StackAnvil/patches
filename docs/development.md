@@ -83,6 +83,7 @@ It uses the same requirement for fresh output paths as the JSON UI extractor.
 
 The normal stack build also derives an image-only bundle from the verified add-on archives.
 It writes `builtin_images.zip.xz` under `.stackanvil/builtin-images/<version>/` and embeds it in the core.
+Images that `builtin_ui.zip` already carries with the same bytes at the same pack path are listed in the bundle's manifest but stored only in `builtin_ui.zip`. Readers take them from there and check their SHA-256, so the core JAR stores each image once.
 ViaProxy receives the same native images through that dependency.
 Server images and atlases keep priority over these built-in layers.
 The build verifies the exact image bundle in the core and both consumers.

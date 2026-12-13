@@ -1000,6 +1000,15 @@ generation, duplicate sources, changed inputs, ownership and invalid
 optional catalogs. Packaging validates the source identity and every PNG
 checksum before publishing core, proxy and nested client artifacts.
 
+Store each bundled image once in the core JAR. Most UI textures in
+builtin_ui.zip are byte-identical to the same pack path in the native image
+bundle, about 16 MB of PNG data that neither archive can compress. Image
+bundle format 2 omits those entries and marks their manifest records ui.
+BundledImagePacks reads them from the bundled UI layer through
+JsonUiProgram.builtinFile and checks the same SHA-256 as a stored entry, so
+a missing or changed UI file fails the bundle. TGA sources stay in the image
+bundle because the catalog generator reads only that bundle.
+
 Build native UI programs directly from the accepted nested Bedrock sources on the frontend. Bind each program to the source index, Bedrock protocol, exact core build and bundled UI identity. Confirm that identity before using native presentation and name the frontend resource generation in every UI input message. Read only pack.mcmeta when identifying a converted pack; never expand all payloads for that lookup. Remove exported UI programs and their import helpers. Keep resolved scenes local to each process, ordinary Java fonts in the pack, and bounded inputs on distinct channels so incompatible clients retain vanilla presentation.
 
 Carry an explicit UI-context withdrawal when the frontend has no accepted program. Stop native inputs and restore ordinary boss bar presentation when a previous confirmation is withdrawn. Keep malformed input rejection and exact source/build checks.
@@ -6872,10 +6881,10 @@ index 0000000000000000000000000000000000000000..5dfbb3f8cb6cc74a7e05d034abf56dec
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ced38c143f19a56890a7a15b5a9eafb6e98dc3bf
+index 0000000000000000000000000000000000000000..c82359b6c58d7a18ca4a75aafe4ebffc10b7cfce
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
-@@ -0,0 +1,2753 @@
+@@ -0,0 +1,2759 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -8175,6 +8184,12 @@ index 0000000000000000000000000000000000000000..ced38c143f19a56890a7a15b5a9eafb6
 +        } catch (final RuntimeException malformed) {
 +            // Invalid declarations never activate files through a directory scan.
 +        }
++    }
++
++    /** One file of the bundled native resources, or {@code null} when it is not bundled. */
++    public static byte[] builtinFile(final String path) {
++        final byte[] bytes = Builtins.FILES.get(path);
++        return bytes == null ? null : bytes.clone();
 +    }
 +
 +    /** The bundled UI layer below every accepted pack. Callers must not modify the returned arrays. */
@@ -14998,6 +15013,88 @@ index 76405598385317851250f2581fd82f0a8f4066ae..799c980c21e3fe980e84aa67b3da6b83
                  .whenCompleteAsync((pack, error) -> pushNativePayload(user, publication, pack, error), user.getChannel().eventLoop());
      }
  
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacks.java b/src/main/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacks.java
+index 0732fc6697e48f953d745c9774ca88df2d8a21f3..0d0e9eda19e88ce54d7d368cc6263e64bc4b72f6 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacks.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacks.java
+@@ -11,6 +11,7 @@ import com.viaversion.viaversion.libs.gson.JsonParser;
+ import net.raphimc.viabedrock.api.resourcepack.BaseGameVersion;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.api.resourcepack.ui.JsonUiProgram;
+ import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ import org.tukaani.xz.XZInputStream;
+ 
+@@ -26,9 +27,14 @@ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.UUID;
++import java.util.function.Function;
+ import java.util.zip.ZipInputStream;
+ 
+-/** Optional versioned images retain native paths and lower-priority overlay order. */
++/**
++ * Optional versioned images retain native paths and lower-priority overlay order. The bundle omits
++ * images that the bundled UI layer carries with the same bytes at the same pack path; their manifest
++ * records are marked {@code ui} and are read from that layer, so the JAR stores each image once.
++ */
+ final class BundledImagePacks {
+ 
+     /** A 64 MiB LZMA2 dictionary plus decoder state, in KiB. */
+@@ -41,14 +47,18 @@ final class BundledImagePacks {
+     static synchronized List<ResourcePack> load() throws IOException {
+         if (bundled == null) {
+             try (InputStream input = BundledImagePacks.class.getResourceAsStream("/assets/viabedrock/builtin_images.zip.xz")) {
+-                bundled = input == null ? List.of() : read(input, ProtocolConstants.BEDROCK_VERSION_NAME);
++                bundled = input == null ? List.of() : read(input, ProtocolConstants.BEDROCK_VERSION_NAME, JsonUiProgram::builtinFile);
+             }
+         }
+         return bundled;
+     }
+ 
+-    /** Reads the bundle, a ZIP with stored entries inside one xz stream. */
+-    static List<ResourcePack> read(final InputStream input, final String protocolVersion) throws IOException {
++    /**
++     * Reads the bundle, a ZIP with stored entries inside one xz stream. {@code uiFiles} returns a file of
++     * the bundled UI layer by path, or {@code null}.
++     */
++    static List<ResourcePack> read(final InputStream input, final String protocolVersion,
++                                   final Function<String, byte[]> uiFiles) throws IOException {
+         try {
+             final Map<String, byte[]> files = new LinkedHashMap<>();
+             long total = 0;
+@@ -75,7 +85,7 @@ final class BundledImagePacks {
+             }
+             final JsonObject manifest = JsonParser.parseString(new String(metadata, StandardCharsets.UTF_8)).getAsJsonObject();
+             final String version = manifest.get("version").getAsString();
+-            if (manifest.get("format").getAsInt() != 1 || !version.matches("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+")
++            if (manifest.get("format").getAsInt() != 2 || !version.matches("[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+")
+                     || !version.startsWith(protocolVersion + '.')) {
+                 throw new IOException("Bundled images do not match the target version");
+             }
+@@ -96,16 +106,17 @@ final class BundledImagePacks {
+             for (final var value : manifest.getAsJsonArray("files")) {
+                 final var record = value.getAsJsonObject();
+                 final String path = record.get("path").getAsString();
+-                final byte[] bytes = files.remove(path);
+-                if (bytes == null || !hash(bytes).equals(record.get("sha256").getAsString()) || !path.startsWith("library/")) {
+-                    throw new IOException("Bundled image identity mismatch");
+-                }
+                 final int separator = path.indexOf('/', "library/".length());
+-                if (separator < 0) {
++                if (!path.startsWith("library/") || separator < 0) {
+                     throw new IOException("Invalid bundled image layer path");
+                 }
+                 final var pack = packs.get(path.substring("library/".length(), separator));
+                 final String resource = path.substring(separator + 1);
++                final boolean shared = record.has("ui") && record.get("ui").getAsBoolean();
++                final byte[] bytes = shared ? uiFiles.apply(resource) : files.remove(path);
++                if (bytes == null || !hash(bytes).equals(record.get("sha256").getAsString())) {
++                    throw new IOException("Bundled image identity mismatch");
++                }
+                 if (pack == null || !resource.startsWith("textures/") || !(resource.endsWith(".png") || resource.endsWith(".jpg")
+                         || resource.endsWith(".tga") || resource.equals("textures/item_texture.json") || resource.equals("textures/terrain_texture.json"))) {
+                     throw new IOException("Unsupported bundled image resource");
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java
 index cd1b7ba052974dbdbce56b84e1ab42d94ae9bb6d..953f97a9814fdf920c3e713d466615c5a8b94527 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java
@@ -26589,6 +26686,115 @@ index 0000000000000000000000000000000000000000..a08f46d8fc5bbbc6de78ef3e8c3331e7
 +    }
 +
 +}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacksTest.java b/src/test/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacksTest.java
+index 831c124135b23601ed231bc8ff4627b6c88ec2cf..a02ede35a00ca782bac8a661ca32db40664470af 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacksTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/provider/BundledImagePacksTest.java
+@@ -27,6 +27,7 @@ import java.util.HexFormat;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Set;
+ import java.util.UUID;
+ import java.util.function.Consumer;
+ import java.util.zip.ZipEntry;
+@@ -44,7 +45,7 @@ final class BundledImagePacksTest {
+         files.put("library/vanilla/textures/item_texture.json", "{\"texture_data\":{\"probe\":{\"textures\":\"textures/items/Test\"}}}".getBytes(StandardCharsets.UTF_8));
+         files.put("library/vanilla_1.16/textures/items/Test.png", image(0xFF00FF00));
+         files.put("library/vanilla_1.16.100/textures/items/Test.png", image(0xFF0000FF));
+-        final var layers = BundledImagePacks.read(new ByteArrayInputStream(bundle(files, List.of("vanilla", "vanilla_1.16", "vanilla_1.16.100"), _ -> { })), "1.26.51");
++        final var layers = BundledImagePacks.read(new ByteArrayInputStream(bundle(files, List.of("vanilla", "vanilla_1.16", "vanilla_1.16.100"), _ -> { })), "1.26.51", _ -> null);
+         final var nativeOnly = new ResourcePackStorage(List.of(), layers);
+         assertEquals(0xFF0000FF, nativeOnly.getPackStackTopToBottom().stream().map(pack -> pack.content().getShortnameImage("textures/items/Test")).filter(java.util.Objects::nonNull).findFirst().orElseThrow().getImage().getRGB(0, 0));
+         final var server = new InMemoryContent();
+@@ -73,22 +74,36 @@ final class BundledImagePacksTest {
+                     packs.add("vanilla_1.16");
+                     m.add("packs", packs);
+                 })) {
+-            assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(bundle(files, List.of("vanilla"), mutation)), "1.26.51"));
++            assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(bundle(files, List.of("vanilla"), mutation)), "1.26.51", _ -> null));
+         }
+         assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(bundle(
+-                Map.of("library/vanilla/models/actor.json", new byte[]{1}), List.of("vanilla"), _ -> { })), "1.26.51"));
++                Map.of("library/vanilla/models/actor.json", new byte[]{1}), List.of("vanilla"), _ -> { })), "1.26.51", _ -> null));
++    }
++
++    @Test
++    void readsImagesMarkedSharedFromTheBundledUiLayer() throws Exception {
++        final String path = "library/vanilla/textures/ui/button.png";
++        final byte[] button = image(0xFF345678);
++        final byte[] bytes = bundle(Map.of(path, button), List.of("vanilla"), Set.of(path), _ -> { });
++        final var packs = BundledImagePacks.read(new ByteArrayInputStream(bytes), "1.26.51",
++                resource -> resource.equals("textures/ui/button.png") ? button.clone() : null);
++        assertEquals(0xFF345678, packs.getFirst().content().getShortnameImage("textures/ui/button").getImage().getRGB(0, 0));
++        // A UI layer without the image, or with different bytes, does not complete the bundle.
++        assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(bytes), "1.26.51", _ -> null));
++        assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(bytes), "1.26.51",
++                _ -> image(0xFF000000)));
+     }
+ 
+     @Test
+     void rejectsTruncatedOrDamagedXzStreams() throws Exception {
+         final byte[] valid = bundle(Map.of("library/vanilla/textures/items/test.png", image(0xFF123456)), List.of("vanilla"), _ -> { });
+-        assertEquals(1, BundledImagePacks.read(new ByteArrayInputStream(valid), "1.26.51").size());
++        assertEquals(1, BundledImagePacks.read(new ByteArrayInputStream(valid), "1.26.51", _ -> null).size());
+         // Cutting the stream footer leaves every ZIP entry readable, so only the xz check can notice.
+-        assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(Arrays.copyOf(valid, valid.length - 12)), "1.26.51"));
++        assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(Arrays.copyOf(valid, valid.length - 12)), "1.26.51", _ -> null));
+         final byte[] damaged = valid.clone();
+         damaged[damaged.length / 2] ^= 1;
+-        assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(damaged), "1.26.51"));
+-        assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(new byte[]{'P', 'K', 3, 4}), "1.26.51"));
++        assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(damaged), "1.26.51", _ -> null));
++        assertThrows(IOException.class, () -> BundledImagePacks.read(new ByteArrayInputStream(new byte[]{'P', 'K', 3, 4}), "1.26.51", _ -> null));
+     }
+ 
+     @Test
+@@ -98,7 +113,7 @@ final class BundledImagePacksTest {
+             files.put("library/" + layer + "/textures/items/test.png", image(0xFF112200 | files.size()));
+         }
+         final var packs = BundledImagePacks.read(new ByteArrayInputStream(bundle(files,
+-                List.of("vanilla", "vanilla_base", "vanilla_1.21.20", "vanilla_1.21.100"), _ -> { })), "1.26.51");
++                List.of("vanilla", "vanilla_base", "vanilla_1.21.20", "vanilla_1.21.100"), _ -> { })), "1.26.51", _ -> null);
+         assertEquals(4, packs.size());
+         for (int index = 0; index < packs.size(); index++) {
+             assertEquals(0xFF112200 | index, packs.get(index).content().getShortnameImage("textures/items/test").getImage().getRGB(0, 0));
+@@ -146,8 +161,14 @@ final class BundledImagePacksTest {
+ 
+     private static byte[] bundle(final Map<String, byte[]> files, final List<String> layers,
+                                  final Consumer<JsonObject> mutation) throws Exception {
++        return bundle(files, layers, Set.of(), mutation);
++    }
++
++    /** Builds a bundle whose {@code shared} paths are records marked {@code ui}, without entries. */
++    private static byte[] bundle(final Map<String, byte[]> files, final List<String> layers, final Set<String> shared,
++                                 final Consumer<JsonObject> mutation) throws Exception {
+         final JsonObject manifest = new JsonObject();
+-        manifest.addProperty("format", 1);
++        manifest.addProperty("format", 2);
+         manifest.addProperty("version", "1.26.51.1");
+         final JsonArray packs = new JsonArray();
+         final JsonArray records = new JsonArray();
+@@ -156,6 +177,9 @@ final class BundledImagePacksTest {
+             final JsonObject record = new JsonObject();
+             record.addProperty("path", file.getKey());
+             record.addProperty("sha256", HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(file.getValue())));
++            if (shared.contains(file.getKey())) {
++                record.addProperty("ui", true);
++            }
+             records.add(record);
+         }
+         manifest.add("packs", packs);
+@@ -164,6 +188,9 @@ final class BundledImagePacksTest {
+         final var bytes = new ByteArrayOutputStream();
+         try (var zip = new ZipOutputStream(new XZOutputStream(bytes, new LZMA2Options()))) {
+             for (final var file : files.entrySet()) {
++                if (shared.contains(file.getKey())) {
++                    continue;
++                }
+                 zip.putNextEntry(new ZipEntry(file.getKey()));
+                 zip.write(file.getValue());
+                 zip.closeEntry();
 diff --git a/src/test/resources/ui/native-inventory-item-filter.json b/src/test/resources/ui/native-inventory-item-filter.json
 new file mode 100644
 index 0000000000000000000000000000000000000000..5721c42d225af47703511d5f52ce5f11ad312e95

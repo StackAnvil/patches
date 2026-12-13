@@ -21,8 +21,18 @@ const tuple = (name: string) =>
 /**
  * Keep the native image layers and atlases in their original overlay order. The bundle uses the
  * same stored ZIP inside xz as the actor archives.
+ *
+ * The core JAR also carries the UI bundle, whose UI textures are mostly the same files. An image
+ * with the same bytes at the same path inside the UI bundle is listed with `ui: true` and has no
+ * entry here, so the core JAR stores it once. PNG data does not compress further, so each copy
+ * cost its full size. TGA files stay in the bundle, because the build converts them to PNG from
+ * this bundle alone.
  */
-export async function builtinImageBundle(files: ReadonlyMap<string, Uint8Array>, version: string) {
+export async function builtinImageBundle(
+  files: ReadonlyMap<string, Uint8Array>,
+  version: string,
+  ui: ReadonlyMap<string, Uint8Array> = new Map(),
+) {
   if (!/^\d+\.\d+\.\d+\.\d+$/u.test(version)) throw new Error("Invalid built-in image version");
   const images = new Map<string, Uint8Array>();
   const packs = new Set<string>();
@@ -68,36 +78,56 @@ export async function builtinImageBundle(files: ReadonlyMap<string, Uint8Array>,
     [...images.values()].reduce((sum, bytes) => sum + bytes.length, 0) > 256 * 1024 * 1024
   )
     throw new Error("Invalid native image bundle size");
+  const shared = new Set<string>();
+  for (const [path, bytes] of images) {
+    const resource = path.slice(path.indexOf("/", "library/".length) + 1);
+    const copy = ui.get(resource);
+    if (!resource.endsWith(".tga") && copy && Buffer.from(copy).equals(bytes)) shared.add(path);
+  }
   const manifest = {
-    format: 1,
+    format: 2,
     version,
     packs: ordered,
     files: [...images]
       .toSorted(([a], [b]) => a.localeCompare(b, "en"))
-      .map(([path, bytes]) => ({ path, sha256: createHash("sha256").update(bytes).digest("hex") })),
+      .map(([path, bytes]) => {
+        const sha256 = createHash("sha256").update(bytes).digest("hex");
+        return shared.has(path) ? { path, sha256, ui: true } : { path, sha256 };
+      }),
   };
-  images.set("manifest.json", Buffer.from(JSON.stringify(manifest)));
-  return xzArchive(assetZip(images, { store: true }));
+  const stored = new Map<string, Uint8Array>([
+    ...[...images].filter(([path]) => !shared.has(path)),
+    ["manifest.json", Buffer.from(JSON.stringify(manifest))],
+  ]);
+  return xzArchive(assetZip(stored, { store: true }));
 }
 
 /** Change this when `builtinImageBundle` writes different bytes for the same source. */
-const imageBundleFormat = "stored-zip-xz-1";
+const imageBundleFormat = "stored-zip-xz-2";
 
 /**
  * Derive image-only resources from the same verified licensed source used by the add-on. Encoding
- * takes several seconds, so a sidecar records the source manifest digest, and a later build with
- * the same source reuses the bundle.
+ * takes several seconds, so a sidecar records the source manifest and UI bundle digests, and a
+ * later build with the same sources reuses the bundle.
  */
-export async function prepareBuiltinImages(directory: string, version: string, output: string) {
+export async function prepareBuiltinImages(
+  directory: string,
+  version: string,
+  output: string,
+  uiBundle: string,
+) {
+  const ui = await readFile(uiBundle);
   const identity = createHash("sha256")
     .update(imageBundleFormat)
     .update(await readFile(join(directory, "manifest.json")))
+    .update(ui)
     .digest("hex");
   const sidecar = `${output}.source`;
   const previous = await readFile(sidecar, "utf8").catch(() => undefined);
   if (previous === identity && existsSync(output)) return output;
   const { files } = await verifyBuiltinAssets(directory, version);
-  const bytes = await builtinImageBundle(files, version);
+  const uiFiles = new Map([...zipEntries(ui)].map(([path, read]) => [path, read()]));
+  const bytes = await builtinImageBundle(files, version, uiFiles);
   await mkdir(dirname(output), { recursive: true });
   await rm(sidecar, { force: true });
   await writeFile(output, bytes);

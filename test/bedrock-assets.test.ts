@@ -115,23 +115,26 @@ describe("shared add-on resources", () => {
     await writeFile(join(root, builtinAssetsResource, "NOTICE.txt"), "notice");
     await writeFile(join(addOn, "builtin_oreui.zip.xz"), "oreui");
     await mkdir(join(root, "assets", "viabedrock"), { recursive: true });
-    await writeFile(join(root, "assets", "viabedrock", "builtin_ui.zip"), "core ui");
+    // The core UI bundle carries the same texture, so the image bundle refers to it.
+    const ui = assetZip(new Map([["textures/entity/pig.png", Buffer.from("pig")]]));
+    await writeFile(join(root, "assets", "viabedrock", "builtin_ui.zip"), ui);
     const archive = await archiveEntries(await readFile(join(library, "builtin-01.zip.xz")));
     const images = await builtinImageBundle(
       new Map([...archive].map(([path, read]) => [path, read()])),
       "1.26.51.1",
+      new Map([["textures/entity/pig.png", Buffer.from("pig")]]),
     );
     const imagesPath = join(root, "builtin_images.zip.xz");
     await writeFile(imagesPath, images);
-    return { root, images, imagesPath };
+    return { root, images, imagesPath, ui };
   }
 
   test("keeps each resource once while the add-on and core JARs still hold the whole library", async () => {
-    const { root, images, imagesPath } = await source();
+    const { root, images, imagesPath, ui } = await source();
     const output = join(root, "prepared");
     await prepareSharedAddOnAssets(root, "1.26.51.1", imagesPath, output);
     const library = join(output, builtinAssetsResource);
-    const { resources, files } = await verifyBuiltinAssets(library, "1.26.51.1", images);
+    const { resources, files } = await verifyBuiltinAssets(library, "1.26.51.1", { images, ui });
     const archived = new Set(files.keys());
     expect(archived.has(texture)).toBe(false);
     expect(archived.has("library/vanilla/models/mobs.json")).toBe(true);
@@ -142,7 +145,12 @@ describe("shared add-on resources", () => {
       await readFile(join(output, "assets", "viabedrock", "builtin_ui.zip")).catch(() => undefined),
     ).toBeUndefined();
 
-    const core = assetZip(new Map([["assets/viabedrock/builtin_images.zip.xz", images]]));
+    const core = assetZip(
+      new Map([
+        ["assets/viabedrock/builtin_images.zip.xz", images],
+        ["assets/viabedrock/builtin_ui.zip", ui],
+      ]),
+    );
     const jarFiles = new Map<string, Buffer>([
       ["META-INF/jars/ViaBedrock-1.0.jar", core],
       ...[...resources].map(
@@ -153,7 +161,7 @@ describe("shared add-on resources", () => {
     await writeFile(artifact, assetZip(jarFiles));
     await verifyEmbeddedBuiltinAssets(artifact, library, "1.26.51.1");
 
-    jarFiles.set("assets/viabedrock/builtin_ui.zip", Buffer.from("core ui"));
+    jarFiles.set("assets/viabedrock/builtin_ui.zip", ui);
     await writeFile(artifact, assetZip(jarFiles));
     await expect(verifyEmbeddedBuiltinAssets(artifact, library, "1.26.51.1")).rejects.toThrow(
       "repeats the core resource",

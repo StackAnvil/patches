@@ -12,7 +12,7 @@ import {
   verifyPreparedUiImages,
   verifyEmbeddedBuiltinImages,
 } from "../src/bedrock-images.ts";
-import { archiveEntries } from "../src/bedrock-assets.ts";
+import { archiveEntries, coreImageFiles } from "../src/bedrock-assets.ts";
 import { zipEntries } from "../src/zip.ts";
 
 function preparedImages(source: Buffer, tga?: Buffer, png?: Buffer) {
@@ -57,6 +57,34 @@ test("retains native bytes, path casing and numeric image overlay order without 
   expect(await builtinImageBundle(files, "1.26.51.1")).toEqual(
     await builtinImageBundle(new Map([...files].reverse()), "1.26.51.1"),
   );
+});
+
+test("stores an image once when the core UI bundle carries the same bytes at its pack path", async () => {
+  const shared = "library/vanilla/textures/ui/button.png",
+    changed = "library/vanilla_1.16/textures/ui/button.png",
+    converted = "library/vanilla/textures/ui/panel.tga";
+  const ui = new Map([
+    ["textures/ui/button.png", Buffer.from("button")],
+    ["textures/ui/panel.tga", Buffer.from("panel")],
+  ]);
+  const files = new Map([
+    [shared, Buffer.from("button")],
+    [changed, Buffer.from("button v2")],
+    [converted, Buffer.from("panel")],
+  ]);
+  const bundle = await builtinImageBundle(files, "1.26.51.1", ui);
+  const entries = await archiveEntries(bundle);
+  expect(entries.has(shared)).toBe(false);
+  expect(entries.has(changed)).toBe(true);
+  // The build converts TGA files from this bundle alone, so they stay in it.
+  expect(entries.has(converted)).toBe(true);
+  expect(await coreImageFiles({ images: bundle, ui: assetZip(ui) })).toEqual(files);
+  await expect(
+    coreImageFiles({
+      images: bundle,
+      ui: assetZip(new Map([["textures/ui/button.png", Buffer.from("other")]])),
+    }),
+  ).rejects.toThrow(shared);
 });
 
 test("rejects empty, unsafe and ambiguous native image layers", async () => {
@@ -151,7 +179,7 @@ test("rejects prepared images whose source, payload or dimensions differ from th
   await expect(verifyPreparedUiImages(assetZip(files), source)).rejects.toThrow();
 });
 
-test("reuses a prepared image bundle only while its source manifest is unchanged", async () => {
+test("reuses a prepared image bundle only while its source manifest and UI bundle are unchanged", async () => {
   const directory = await mkdtemp(join(tmpdir(), "stackanvil-image-cache-"));
   temporary.push(directory);
   const source = join(directory, "builtin");
@@ -180,12 +208,18 @@ test("reuses a prepared image bundle only while its source manifest is unchanged
   };
   const texture = async () =>
     (await archiveEntries(await readFile(output))).get("library/vanilla/textures/pig.png")?.();
+  const ui = join(directory, "builtin_ui.zip");
+  await writeFile(ui, assetZip(new Map([["ui/ui_common.json", Buffer.from("{}")]])));
   await write(Buffer.from("pig"));
-  await prepareBuiltinImages(source, "1.26.51.1", output);
+  await prepareBuiltinImages(source, "1.26.51.1", output, ui);
   await writeFile(output, Buffer.from("edited"));
-  await prepareBuiltinImages(source, "1.26.51.1", output);
+  await prepareBuiltinImages(source, "1.26.51.1", output, ui);
   expect((await readFile(output)).toString()).toBe("edited");
   await write(Buffer.from("cow"));
-  await prepareBuiltinImages(source, "1.26.51.1", output);
+  await prepareBuiltinImages(source, "1.26.51.1", output, ui);
   expect((await texture())?.toString()).toBe("cow");
+  // A UI bundle that now carries the texture takes it out of the image bundle.
+  await writeFile(ui, assetZip(new Map([["textures/pig.png", Buffer.from("cow")]])));
+  await prepareBuiltinImages(source, "1.26.51.1", output, ui);
+  expect(await texture()).toBeUndefined();
 });

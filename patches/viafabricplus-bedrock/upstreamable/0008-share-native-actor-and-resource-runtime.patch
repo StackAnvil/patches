@@ -612,8 +612,12 @@ A manifest may name ViaBedrock's builtin_images.zip.xz as a shared image source.
 That bundle holds the texture layers and atlases derived from these same
 archives, so a combined build can leave them out of the add-on archives
 instead of shipping the same textures twice. The loader checks the bundle's
-SHA-256 and counts, skips the bundle's own manifest, rejects any path that
-repeats an archive resource, and still requires the complete library totals.
+SHA-256 and counts, rejects any path that repeats an archive resource, and
+still requires the complete library totals. The bundle's own manifest is not
+a library file. Records it marks ui have no entry in the bundle, because
+ViaBedrock's UI layer carries the same bytes at the path inside the pack.
+The loader reads those through JsonUiProgram.builtinFile and checks each
+record's SHA-256.
 A manifest without the entry keeps the self-contained archives, so builds
 against a core without that bundle are unchanged.
 
@@ -3888,10 +3892,10 @@ index 0000000000000000000000000000000000000000..31b19acfd2252d1f3d4fcb4a912b0136
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBuiltinAssets.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBuiltinAssets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3cd4b24bf4c01227f001c27b66933b23c114a341
+index 0000000000000000000000000000000000000000..a5f2358ec0c7aa04e21dbdcbba0548cea12683b6
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBuiltinAssets.java
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,460 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -3920,10 +3924,12 @@ index 0000000000000000000000000000000000000000..3cd4b24bf4c01227f001c27b66933b23
 +import java.util.concurrent.ExecutionException;
 +import java.util.concurrent.Executors;
 +import java.util.concurrent.Future;
++import java.util.function.Function;
 +import java.util.function.IntUnaryOperator;
 +import java.util.stream.IntStream;
 +import java.util.zip.ZipEntry;
 +import java.util.zip.ZipInputStream;
++import net.raphimc.viabedrock.api.resourcepack.ui.JsonUiProgram;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
 +import org.tukaani.xz.XZInputStream;
@@ -3956,7 +3962,7 @@ index 0000000000000000000000000000000000000000..3cd4b24bf4c01227f001c27b66933b23
 +                manifest = json(input.readNBytes(8 * 1024 * 1024 + 1));
 +            }
 +            final Map<String, byte[]> files = readFiles(manifest, ProtocolConstants.BEDROCK_VERSION_NAME,
-+                    BedrockBuiltinAssets::openResource);
++                    BedrockBuiltinAssets::openResource, JsonUiProgram::builtinFile);
 +            final String version = manifest.get("version").getAsString();
 +            final Contents contents = index(version, files);
 +            requireLibrary(files, version, contents.library());
@@ -3965,8 +3971,12 @@ index 0000000000000000000000000000000000000000..3cd4b24bf4c01227f001c27b66933b23
 +        return bundled;
 +    }
 +
++    /**
++     * Reads the library. {@code uiFiles} returns a file of ViaBedrock's bundled UI layer by path, or
++     * {@code null}; the core image bundle takes the images it shares with that layer from it.
++     */
 +    static Map<String, byte[]> readFiles(final JsonObject manifest, final String protocolVersion,
-+            final ResourceOpener resources) throws IOException {
++            final ResourceOpener resources, final Function<String, byte[]> uiFiles) throws IOException {
 +        try {
 +            final String version = manifest.get("version").getAsString();
 +            if (manifest.get("format").getAsInt() != 1
@@ -4012,7 +4022,7 @@ index 0000000000000000000000000000000000000000..3cd4b24bf4c01227f001c27b66933b23
 +            }
 +            final Map<String, byte[]> files = new LinkedHashMap<>();
 +            long total = 0;
-+            for (final Map<String, byte[]> entries : decode(pending, resources)) {
++            for (final Map<String, byte[]> entries : decode(pending, resources, uiFiles)) {
 +                for (final var entry : entries.entrySet()) {
 +                    if (files.putIfAbsent(entry.getKey(), entry.getValue()) != null) {
 +                        throw new IOException("Duplicate bundled Bedrock resource");
@@ -4033,9 +4043,9 @@ index 0000000000000000000000000000000000000000..3cd4b24bf4c01227f001c27b66933b23
 +    private record Archive(String name, String description, JsonObject record, boolean skipManifest) {}
 +
 +    /** Reads and decodes the archives on a small pool and returns their entries in manifest order. */
-+    private static List<Map<String, byte[]>> decode(final List<Archive> archives, final ResourceOpener resources)
-+            throws IOException {
-+        if (archives.size() == 1) return List.of(readArchive(archives.getFirst(), resources));
++    private static List<Map<String, byte[]>> decode(final List<Archive> archives, final ResourceOpener resources,
++            final Function<String, byte[]> uiFiles) throws IOException {
++        if (archives.size() == 1) return List.of(readArchive(archives.getFirst(), resources, uiFiles));
 +        final int threads = Math.min(archives.size(), DECODER_THREADS);
 +        try (var executor = Executors.newFixedThreadPool(threads,
 +                Thread.ofPlatform().name("Bedrock built-in assets ", 0).daemon().factory())) {
@@ -4046,7 +4056,7 @@ index 0000000000000000000000000000000000000000..3cd4b24bf4c01227f001c27b66933b23
 +                    index -> archives.get(index).record().get("expandedBytes").getAsLong());
 +            for (final int index : IntStream.range(0, archives.size()).boxed().sorted(bySize.reversed()).toList()) {
 +                final Archive archive = archives.get(index);
-+                futures.set(index, executor.submit(() -> readArchive(archive, resources)));
++                futures.set(index, executor.submit(() -> readArchive(archive, resources, uiFiles)));
 +            }
 +            final List<Map<String, byte[]>> results = new ArrayList<>();
 +            try {
@@ -4069,8 +4079,8 @@ index 0000000000000000000000000000000000000000..3cd4b24bf4c01227f001c27b66933b23
 +     * Reads one archive, a ZIP with stored entries inside one xz stream. The digest in its manifest
 +     * record covers the xz bytes, so a changed archive fails before it is decoded.
 +     */
-+    private static Map<String, byte[]> readArchive(final Archive archive, final ResourceOpener resources)
-+            throws IOException {
++    private static Map<String, byte[]> readArchive(final Archive archive, final ResourceOpener resources,
++            final Function<String, byte[]> uiFiles) throws IOException {
 +        final byte[] bytes;
 +        try (InputStream input = resources.open(archive.name())) {
 +            if (input == null) throw new IOException("Missing " + archive.description());
@@ -4083,11 +4093,15 @@ index 0000000000000000000000000000000000000000..3cd4b24bf4c01227f001c27b66933b23
 +        final int recordFiles = archive.record().get("files").getAsInt();
 +        final long recordBytes = archive.record().get("expandedBytes").getAsLong();
 +        long total = 0;
++        byte[] imageManifest = null;
 +        try (var xz = new XZInputStream(new ByteArrayInputStream(bytes), XZ_MEMORY_LIMIT_KIB);
 +                var zip = new ZipInputStream(xz)) {
 +            for (ZipEntry entry; (entry = zip.getNextEntry()) != null;) {
 +                // The core image bundle describes itself in its own manifest, which is not a library file.
-+                if (archive.skipManifest() && entry.getName().equals("manifest.json")) continue;
++                if (archive.skipManifest() && entry.getName().equals("manifest.json")) {
++                    imageManifest = zip.readNBytes(8 * 1024 * 1024 + 1);
++                    continue;
++                }
 +                validPath(entry.getName());
 +                if (entry.isDirectory() || files.size() >= recordFiles) {
 +                    throw new IOException("Invalid bundled Bedrock archive entry");
@@ -4101,10 +4115,43 @@ index 0000000000000000000000000000000000000000..3cd4b24bf4c01227f001c27b66933b23
 +            // The ZIP reader stops at the central directory. Read the rest so the xz check runs.
 +            xz.transferTo(OutputStream.nullOutputStream());
 +        }
++        if (imageManifest != null) {
++            total += addSharedUiImages(json(imageManifest), files, recordFiles, uiFiles);
++        }
 +        if (files.size() != recordFiles || total != recordBytes) {
 +            throw new IOException("Incomplete bundled Bedrock archive");
 +        }
 +        return files;
++    }
++
++    /**
++     * Adds the core images that the bundle leaves to ViaBedrock's UI layer. Their records are marked
++     * {@code ui}, and the same bytes sit at the path inside the pack, so the core JAR stores them once.
++     * The record digest guards that separate file. Returns the added bytes.
++     */
++    private static long addSharedUiImages(final JsonObject manifest, final Map<String, byte[]> files,
++            final int recordFiles, final Function<String, byte[]> uiFiles) throws IOException {
++        long total = 0;
++        try {
++            for (final var element : manifest.getAsJsonArray("files")) {
++                final JsonObject record = element.getAsJsonObject();
++                if (!record.has("ui") || !record.get("ui").getAsBoolean()) continue;
++                final String path = record.get("path").getAsString();
++                validPath(path);
++                final int separator = path.indexOf('/', "library/".length());
++                final byte[] content = path.startsWith("library/") && separator > 0
++                        ? uiFiles.apply(path.substring(separator + 1)) : null;
++                if (content == null || content.length > MAX_FILE_BYTES || files.size() >= recordFiles
++                        || !hash(content).equals(record.get("sha256").getAsString())
++                        || files.putIfAbsent(path, content) != null) {
++                    throw new IOException("Core image bundle does not match the bundled UI layer: " + path);
++                }
++                total += content.length;
++            }
++        } catch (RuntimeException invalid) {
++            throw new IOException("Invalid core image bundle manifest", invalid);
++        }
++        return total;
 +    }
 +
 +    /** Opens a library file by name, or a core resource by its absolute path. */
@@ -27935,10 +27982,10 @@ index 0000000000000000000000000000000000000000..9a364b563a5cfa1909e1269841ef1591
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSharedCoreImagesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSharedCoreImagesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a293efa8edad354dc65900762d466c874ab562e0
+index 0000000000000000000000000000000000000000..e8fbd15d9929e801a681fa6e40db7e80fa454d9f
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSharedCoreImagesTest.java
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,115 @@
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
 +import com.google.gson.JsonArray;
@@ -27946,6 +27993,7 @@ index 0000000000000000000000000000000000000000..a293efa8edad354dc65900762d466c87
 +import java.io.ByteArrayInputStream;
 +import java.io.ByteArrayOutputStream;
 +import java.io.IOException;
++import java.nio.charset.StandardCharsets;
 +import java.util.Map;
 +import java.util.zip.ZipEntry;
 +import java.util.zip.ZipOutputStream;
@@ -27962,11 +28010,35 @@ index 0000000000000000000000000000000000000000..a293efa8edad354dc65900762d466c87
 +    @Test
 +    void restoresSharedTexturesFromTheCoreImageBundle() throws Exception {
 +        final byte[] archive = zip(Map.of(MODEL, new byte[] {1}));
-+        final byte[] images = zip(Map.of("manifest.json", new byte[] {9, 9}, TEXTURE, new byte[] {2, 3}));
-+        final var files = BedrockBuiltinAssets.readFiles(manifest(archive, images), "1.26.51", open(archive, images));
++        final byte[] images = zip(Map.of("manifest.json", "{\"format\":2,\"files\":[]}".getBytes(StandardCharsets.UTF_8), TEXTURE, new byte[] {2, 3}));
++        final var files = BedrockBuiltinAssets.readFiles(manifest(archive, images), "1.26.51", open(archive, images), _ -> null);
 +        assertEquals(2, files.size());
 +        assertArrayEquals(new byte[] {1}, files.get(MODEL));
 +        assertArrayEquals(new byte[] {2, 3}, files.get(TEXTURE));
++    }
++
++    @Test
++    void restoresCoreImagesThatTheBundleLeavesToTheUiLayer() throws Exception {
++        final byte[] archive = zip(Map.of(MODEL, new byte[] {1}));
++        final var record = new JsonObject();
++        record.addProperty("path", TEXTURE);
++        record.addProperty("sha256", BedrockBuiltinAssets.hash(new byte[] {2, 3}));
++        record.addProperty("ui", true);
++        final var records = new JsonArray();
++        records.add(record);
++        final var imageManifest = new JsonObject();
++        imageManifest.addProperty("format", 2);
++        imageManifest.add("files", records);
++        final byte[] images = zip(Map.of("manifest.json", imageManifest.toString().getBytes(StandardCharsets.UTF_8)));
++        final var manifest = manifest(archive, images);
++        final var files = BedrockBuiltinAssets.readFiles(manifest, "1.26.51", open(archive, images),
++                path -> path.equals("textures/pixels.png") ? new byte[] {2, 3} : null);
++        assertArrayEquals(new byte[] {2, 3}, files.get(TEXTURE));
++        // The record digest rejects a UI layer without the image or with other bytes.
++        assertThrows(IOException.class,
++                () -> BedrockBuiltinAssets.readFiles(manifest, "1.26.51", open(archive, images), _ -> null));
++        assertThrows(IOException.class, () -> BedrockBuiltinAssets.readFiles(manifest, "1.26.51",
++                open(archive, images), _ -> new byte[] {2, 4}));
 +    }
 +
 +    @Test
@@ -27977,7 +28049,7 @@ index 0000000000000000000000000000000000000000..a293efa8edad354dc65900762d466c87
 +        final byte[] changed = images.clone();
 +        changed[changed.length - 1] ^= 1;
 +        assertThrows(IOException.class,
-+                () -> BedrockBuiltinAssets.readFiles(manifest, "1.26.51", open(archive, changed)));
++                () -> BedrockBuiltinAssets.readFiles(manifest, "1.26.51", open(archive, changed), _ -> null));
 +    }
 +
 +    @Test
@@ -27985,7 +28057,7 @@ index 0000000000000000000000000000000000000000..a293efa8edad354dc65900762d466c87
 +        final byte[] archive = zip(Map.of(TEXTURE, new byte[] {1}));
 +        final byte[] images = zip(Map.of(TEXTURE, new byte[] {2, 3}));
 +        assertThrows(IOException.class,
-+                () -> BedrockBuiltinAssets.readFiles(manifest(archive, images), "1.26.51", open(archive, images)));
++                () -> BedrockBuiltinAssets.readFiles(manifest(archive, images), "1.26.51", open(archive, images), _ -> null));
 +    }
 +
 +    private static BedrockBuiltinAssets.ResourceOpener open(final byte[] archive, final byte[] images) {

@@ -3,6 +3,7 @@ import { copyFile, mkdir, readFile, readdir, rename, rm, writeFile } from "node:
 import { join } from "node:path";
 import { Schema } from "effect";
 import { writeArchives } from "../scripts/bundle-bedrock-assets.ts";
+import { builtinUiResource } from "./bedrock-ui.ts";
 import { unxzArchive } from "./xz.ts";
 import { nestedJarLimit, zipEntries } from "./zip.ts";
 
@@ -40,6 +41,55 @@ export async function archiveEntries(bytes: Buffer) {
   return zipEntries(await unxzArchive(bytes, archiveLimit));
 }
 
+const isCoreImageManifest = Schema.is(
+  Schema.Struct({
+    format: Schema.Literal(2),
+    files: Schema.Array(
+      Schema.Struct({
+        path: Schema.String,
+        sha256: Schema.String,
+        ui: Schema.optional(Schema.Literal(true)),
+      }),
+    ),
+  }),
+);
+
+/** The core image bundle and the core UI bundle that supplies its shared images. */
+export interface CoreImages {
+  images: Buffer;
+  ui: Buffer;
+}
+
+/**
+ * Decodes the core image bundle into its library files. A record marked `ui` has no entry in the
+ * bundle: the core UI bundle carries the same bytes at the path inside the pack.
+ */
+export async function coreImageFiles({ images, ui }: CoreImages): Promise<Map<string, Buffer>> {
+  const entries = await archiveEntries(images);
+  const manifestBytes = entries.get("manifest.json")?.();
+  const manifest: unknown = manifestBytes ? JSON.parse(manifestBytes.toString("utf8")) : undefined;
+  if (!isCoreImageManifest(manifest)) throw new Error("Invalid core image bundle manifest");
+  const uiEntries: ReadonlyMap<string, () => Buffer> = manifest.files.some((record) => record.ui)
+    ? zipEntries(ui)
+    : new Map();
+  const files = new Map<string, Buffer>();
+  let stored = 0;
+  for (const record of manifest.files) {
+    const resource = /^library\/[^/]+\/(textures\/.+)$/u.exec(record.path)?.[1];
+    if (!record.ui) stored += 1;
+    const bytes = record.ui
+      ? resource === undefined
+        ? undefined
+        : uiEntries.get(resource)?.()
+      : entries.get(record.path)?.();
+    if (!bytes || files.has(record.path) || sha256(bytes) !== record.sha256)
+      throw new Error(`Core image bundle identity mismatch: ${record.path}`);
+    files.set(record.path, bytes);
+  }
+  if (entries.size !== stored + 1) throw new Error("The core image bundle has unindexed entries");
+  return files;
+}
+
 export interface BuiltinAssets {
   /** The manifest and archives exactly as the add-on embeds them. */
   resources: Map<string, Buffer>;
@@ -54,7 +104,7 @@ export interface BuiltinAssets {
 export async function verifyBuiltinAssets(
   directory: string,
   version: string,
-  coreImages?: Buffer,
+  core?: CoreImages,
 ): Promise<BuiltinAssets> {
   const manifestBytes = await readFile(join(directory, "manifest.json"));
   const manifest: unknown = JSON.parse(manifestBytes.toString("utf8"));
@@ -108,15 +158,14 @@ export async function verifyBuiltinAssets(
     resources.set(archive.name, bytes);
   }
   if (manifest.images) {
-    if (!coreImages || sha256(coreImages) !== manifest.images.sha256)
+    if (!core || sha256(core.images) !== manifest.images.sha256)
       throw new Error("The shared core image bundle does not match the actor manifest");
     let imageFiles = 0;
     let imageBytes = 0;
-    for (const [path, read] of await archiveEntries(coreImages)) {
-      if (path === "manifest.json") continue;
+    for (const [path, bytes] of await coreImageFiles(core)) {
       if (files.has(path)) throw new Error(`Bundled actor archives repeat a core image: ${path}`);
       imageFiles += 1;
-      imageBytes += read().length;
+      imageBytes += bytes.length;
     }
     if (imageFiles !== manifest.images.files || imageBytes !== manifest.images.expandedBytes)
       throw new Error("The shared core image bundle contents mismatch");
@@ -157,11 +206,14 @@ export async function verifyEmbeddedBuiltinAssets(
     /^META-INF\/jars\/ViaBedrock-[^/]+\.jar$/u.test(path),
   );
   const [core] = cores;
-  const coreImages =
-    cores.length === 1 && core
-      ? zipEntries(core[1](nestedJarLimit)).get(coreImagesResource)?.()
-      : undefined;
-  const { resources } = await verifyBuiltinAssets(directory, version, coreImages);
+  const coreEntries = cores.length === 1 && core ? zipEntries(core[1](nestedJarLimit)) : undefined;
+  const images = coreEntries?.get(coreImagesResource)?.();
+  const ui = coreEntries?.get(builtinUiResource)?.();
+  const { resources } = await verifyBuiltinAssets(
+    directory,
+    version,
+    images && ui ? { images, ui } : undefined,
+  );
   for (const [name, bytes] of resources) {
     if (!embedded.get(`${builtinAssetsResource}/${name}`)?.().equals(bytes))
       throw new Error(`The Bedrock add-on did not embed ${name}`);
@@ -185,6 +237,7 @@ export async function prepareSharedAddOnAssets(
   const sourceLibrary = join(source, builtinAssetsResource);
   const sourceManifest = await readFile(join(sourceLibrary, "manifest.json"));
   const coreImages = await readFile(coreImagesPath);
+  const core = { images: coreImages, ui: await readFile(join(source, builtinUiResource)) };
   // The prepared root also carries the add-on's other resources, such as the OreUI bundle, so a
   // change to any of them must replace the prepared copy.
   const addOnResources = join(source, "assets", "viafabricplus-bedrock");
@@ -212,7 +265,7 @@ export async function prepareSharedAddOnAssets(
       prepared.source === identity.source &&
       prepared.images.sha256 === identity.images &&
       prepared.resources === identity.resources &&
-      (await verifyBuiltinAssets(library, version, coreImages)
+      (await verifyBuiltinAssets(library, version, core)
         .then(() => true)
         .catch(() => false))
     )
@@ -221,9 +274,7 @@ export async function prepareSharedAddOnAssets(
   const { files } = await verifyBuiltinAssets(sourceLibrary, version);
   let imageFiles = 0;
   let imageBytes = 0;
-  for (const [path, read] of await archiveEntries(coreImages)) {
-    if (path === "manifest.json") continue;
-    const bytes = read();
+  for (const [path, bytes] of await coreImageFiles(core)) {
     if (!files.get(path)?.equals(bytes))
       throw new Error(`The core image bundle does not match the add-on resource ${path}`);
     files.delete(path);
@@ -265,7 +316,7 @@ export async function prepareSharedAddOnAssets(
       join(staging, "assets", "viafabricplus-bedrock", entry.name),
     );
   }
-  await verifyBuiltinAssets(stagedLibrary, version, coreImages);
+  await verifyBuiltinAssets(stagedLibrary, version, core);
   await rm(output, { recursive: true, force: true });
   await rename(staging, output);
   return output;
