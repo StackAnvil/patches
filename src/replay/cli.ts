@@ -492,6 +492,9 @@ async function launchJava(
       ["tutorialStep", "none"],
       // The lab window starts unfocused; pausing on that would open the game menu on the first input.
       ["pauseOnLostFocus", "false"],
+      // Match the native profile's gfx_field_of_view:60 (vertical, like Java's) instead of Java's 70.
+      // Java stores (degrees - 70) / 40. At 70 the same scene drew 1.21 times smaller than native.
+      ["fov", String((60 - 70) / 40)],
       // Profiling compares frame times, so neither the display refresh nor a cap may hide them.
       ...(profile
         ? ([
