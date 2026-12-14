@@ -343,6 +343,29 @@ async function clickGui(
   ]);
 }
 
+/** Shift-click a point. Shift and the click share one timeline because separate inputs never overlap. */
+async function shiftClickAt(ui: Ui, x: number, y: number): Promise<void> {
+  await ui(["ui", "move", String(x), String(y), "--client", "java"]);
+  await uiTimeline(ui, [
+    "0:press:Shift_L",
+    "150:press:left",
+    "230:release:left",
+    "380:release:Shift_L",
+  ]);
+}
+
+async function shiftClickGui(
+  ui: Ui,
+  window: ContainerWindow,
+  imageWidth: number,
+  imageHeight: number,
+  offsetX: number,
+  offsetY: number,
+): Promise<void> {
+  const [x, y] = containerPoint(window, imageWidth, imageHeight, offsetX, offsetY);
+  await shiftClickAt(ui, x, y);
+}
+
 async function craftSticksManually(ui: Ui): Promise<void> {
   await uiMouse(ui, "right");
   await Bun.sleep(500);
@@ -406,13 +429,7 @@ async function craftSticksInBulk(ui: Ui): Promise<void> {
     }
   }
   await Bun.sleep(350);
-  await Promise.all([
-    ui(["ui", "key-hold", "Shift_L", "800", "--client", "java"]),
-    (async () => {
-      await Bun.sleep(200);
-      await clickGui(ui, window, 176, 166, 132, 44);
-    })(),
-  ]);
+  await shiftClickGui(ui, window, 176, 166, 132, 44);
   await Bun.sleep(500);
   await uiKey(ui, "Escape");
 }
@@ -529,12 +546,11 @@ async function rejectIneligibleOffhandBlock(ui: Ui): Promise<void> {
 async function openChest(ui: Ui, sneak = false): Promise<ContainerWindow> {
   const window = await javaWindow(ui);
   if (sneak) {
-    await Promise.all([
-      ui(["ui", "key-hold", "Shift_L", "1000", "--client", "java"]),
-      (async () => {
-        await Bun.sleep(200);
-        await uiMouse(ui, "right");
-      })(),
+    await uiTimeline(ui, [
+      "0:press:Shift_L",
+      "200:press:right",
+      "350:release:right",
+      "1000:release:Shift_L",
     ]);
   } else {
     await uiMouse(ui, "right");
@@ -554,15 +570,9 @@ async function openChest(ui: Ui, sneak = false): Promise<ContainerWindow> {
 
 async function chestTransfer(ui: Ui, sneak = false, slots: readonly number[] = [0]): Promise<void> {
   const window = await openChest(ui, sneak);
-  await Promise.all([
-    ui(["ui", "key-hold", "Shift_L", "1500", "--client", "java"]),
-    (async () => {
-      await Bun.sleep(200);
-      for (const slot of slots) {
-        await clickGui(ui, window, 176, 168, 17 + slot * 18, 27);
-      }
-    })(),
-  ]);
+  for (const slot of slots) {
+    await shiftClickGui(ui, window, 176, 168, 17 + slot * 18, 27);
+  }
   await Bun.sleep(500);
   await uiKey(ui, "Escape");
 }
@@ -589,13 +599,7 @@ async function furnaceQuickMove(ui: Ui): Promise<void> {
   await uiMouse(ui, "right");
   await Bun.sleep(500);
   const window = await javaWindow(ui);
-  await Promise.all([
-    ui(["ui", "key-hold", "Shift_L", "800", "--client", "java"]),
-    (async () => {
-      await Bun.sleep(200);
-      await clickGui(ui, window, 176, 166, 16, 150);
-    })(),
-  ]);
+  await shiftClickGui(ui, window, 176, 166, 16, 150);
   await Bun.sleep(500);
   await uiKey(ui, "Escape");
 }
@@ -712,13 +716,8 @@ async function cookFromBook(ui: Ui, id: GameplayCaseId): Promise<void> {
   if (!(await panel(0)))
     throw new Error("The cooking recipe book did not close before output transfer.");
   offset = 0;
-  await Promise.all([
-    ui(["ui", "key-hold", "Shift_L", "900", "--client", "java"]),
-    (async () => {
-      await Bun.sleep(200);
-      await click(116, 35);
-    })(),
-  ]);
+  const output = containerPoint(window, 176, 166, 116, 35);
+  await shiftClickAt(ui, output[0] + offset / (window.width - 1), output[1]);
   await Bun.sleep(500);
   await screenshot("empty");
   await uiKey(ui, "Escape");
@@ -777,20 +776,14 @@ async function brewingStand(ui: Ui): Promise<void> {
   await screenshot("brewing-progress");
   await Bun.sleep(20_000);
   await screenshot("brewing-complete");
-  await Promise.all([
-    ui(["ui", "key-hold", "Shift_L", "2000", "--client", "java"]),
-    (async () => {
-      await Bun.sleep(200);
-      for (const [x, y] of [
-        [83, 59],
-        [106, 66],
-        [129, 59],
-      ] as const) {
-        await clickGui(ui, native, 176, 166, x, y);
-        await Bun.sleep(200);
-      }
-    })(),
-  ]);
+  for (const [x, y] of [
+    [83, 59],
+    [106, 66],
+    [129, 59],
+  ] as const) {
+    await shiftClickGui(ui, native, 176, 166, x, y);
+    await Bun.sleep(200);
+  }
   await screenshot("brewing-empty");
   await uiKey(ui, "Escape");
 }
