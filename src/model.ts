@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Record as EffectRecord, Schema } from "effect";
@@ -108,7 +109,15 @@ export async function prPatchFile(id: string, patchFile?: string): Promise<strin
   return first?.file === patchFile ? undefined : patchFile;
 }
 
-export async function getSeries(id: string, repository = root): Promise<Series> {
+/**
+ * Reads and validates a project's series. With `allowMissing`, an entry without a patch file is
+ * accepted, so stack rebuild can export a new entry without a placeholder file.
+ */
+export async function getSeries(
+  id: string,
+  repository = root,
+  { allowMissing = false } = {},
+): Promise<Series> {
   const series: Series = parseJson(
     SeriesSchema,
     await readFile(join(repository, "patches", id, "series.json"), "utf8"),
@@ -121,6 +130,7 @@ export async function getSeries(id: string, repository = root): Promise<Series> 
   if (new Set(files).size !== files.length) throw new Error(`Duplicate patch in ${id}/series.json`);
   for (const file of files) {
     if (!file.endsWith(".patch")) throw new Error(`Invalid patch name: ${file}`);
+    if (allowMissing && !existsSync(join(repository, "patches", id, file))) continue;
     const patch = await readFile(join(repository, "patches", id, file), "utf8");
     const upstreamable = series.upstreamable.find(
       ({ file: name }) => file === join("upstreamable", name),

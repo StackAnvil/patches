@@ -23,7 +23,7 @@ const scratchConfig = [
   "core.hooksPath=/dev/null",
 ];
 
-function scratchEnvironment(): NodeJS.ProcessEnv {
+export function scratchEnvironment(): NodeJS.ProcessEnv {
   return Record.fromEntries(
     Record.toEntries(process.env).filter(([name]) => !repositoryVariables.has(name)),
   );
@@ -54,9 +54,53 @@ async function hasCommit(directory: string, sha: string): Promise<boolean> {
   }
 }
 
-function removeScratch(path: string) {
+export function removeScratch(path: string) {
   // Windows can briefly hold Git handles after a scratch command exits.
   return rm(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
+
+/** Clones the project into a new scratch directory that holds the pinned base, without a checkout. */
+export async function scratchRepository(
+  id: string,
+  target: Target,
+  scratch: string,
+  upstream = `https://github.com/${target.upstream}.git`,
+): Promise<string> {
+  const directory = await mkdtemp(join(scratch, `${id}-`));
+  const editing = join(root, ".worktrees", id);
+  const config = scratchConfig.flatMap((setting) => ["--config", setting]);
+  // Borrow the editing checkout's objects when it has the base, so the check needs no network.
+  if (existsSync(join(editing, ".git")) && (await hasCommit(editing, target.baseSha)))
+    await runGit(
+      ["clone", "-q", "--shared", "--no-checkout", ...config, editing, directory],
+      scratch,
+    );
+  else
+    await runGit(
+      [
+        "clone",
+        "-q",
+        "--no-checkout",
+        "--single-branch",
+        "--branch",
+        target.baseBranch,
+        ...config,
+        upstream,
+        directory,
+      ],
+      scratch,
+    );
+  return directory;
+}
+
+/** Returns a project's patch files in apply order, as paths inside `repository`. */
+export async function seriesFiles(id: string, repository: string): Promise<string[]> {
+  const series = await getSeries(id, repository);
+  return [
+    ...series.setup.map((file) => join("setup", file)),
+    ...series.upstreamable.map(({ file }) => join("upstreamable", file)),
+    ...series.deferred.map(({ file }) => join("deferred", file)),
+  ].map((file) => join(repository, "patches", id, file));
 }
 
 /**
@@ -70,38 +114,10 @@ export async function replayStack(
   scratch: string,
   upstream = `https://github.com/${target.upstream}.git`,
 ): Promise<string | undefined> {
-  const series = await getSeries(id, repository);
-  const directory = await mkdtemp(join(scratch, `${id}-`));
+  const patches = await seriesFiles(id, repository);
+  const directory = await scratchRepository(id, target, scratch, upstream);
   try {
-    const editing = join(root, ".worktrees", id);
-    const config = scratchConfig.flatMap((setting) => ["--config", setting]);
-    // Borrow the editing checkout's objects when it has the base, so the check needs no network.
-    if (existsSync(join(editing, ".git")) && (await hasCommit(editing, target.baseSha)))
-      await runGit(
-        ["clone", "-q", "--shared", "--no-checkout", ...config, editing, directory],
-        scratch,
-      );
-    else
-      await runGit(
-        [
-          "clone",
-          "-q",
-          "--no-checkout",
-          "--single-branch",
-          "--branch",
-          target.baseBranch,
-          ...config,
-          upstream,
-          directory,
-        ],
-        scratch,
-      );
     await runGit(["checkout", "-q", "--detach", target.baseSha], directory);
-    const patches = [
-      ...series.setup.map((file) => join("setup", file)),
-      ...series.upstreamable.map(({ file }) => join("upstreamable", file)),
-      ...series.deferred.map(({ file }) => join("deferred", file)),
-    ].map((file) => join(repository, "patches", id, file));
     for (const patch of patches) {
       try {
         await runGit(["am", "-q", "--3way", "--committer-date-is-author-date", patch], directory);
@@ -115,6 +131,32 @@ export async function replayStack(
   }
 }
 
+/** Extracts `targets.json` and `patches/` as committed at `revision` into `scratch/name`. */
+export async function extractSnapshot(
+  revision: string,
+  scratch: string,
+  name: string,
+): Promise<string> {
+  const snapshot = join(scratch, name);
+  await mkdir(snapshot);
+  const archiveFile = `${name}.tar`;
+  await runGit(
+    [
+      "archive",
+      "--format=tar",
+      "-o",
+      join(scratch, archiveFile),
+      revision,
+      "targets.json",
+      "patches",
+    ],
+    root,
+  );
+  // Use scratch-relative paths so MSYS2 GNU tar inside Git hooks does not treat C:\ as a remote host.
+  await Effect.runPromise(command("tar", ["-xf", archiveFile, "-C", name], scratch));
+  return snapshot;
+}
+
 /**
  * Replays the stacks that the given paths affect, as committed at `revision`.
  * Resolves with one message per stack that does not apply.
@@ -125,17 +167,7 @@ export async function verifyStacks(files: readonly string[], revision = "HEAD"):
   const scratch = await mkdtemp(join(scratchRoot, "verify-"));
   try {
     // Patch files merge as plain text, so check the committed snapshot, not the working tree.
-    const snapshotDir = "snapshot";
-    const archiveFile = "snapshot.tar";
-    const snapshot = join(scratch, snapshotDir);
-    await mkdir(snapshot);
-    const archive = join(scratch, archiveFile);
-    await runGit(
-      ["archive", "--format=tar", "-o", archive, revision, "targets.json", "patches"],
-      root,
-    );
-    // Use scratch-relative paths so MSYS2 GNU tar inside Git hooks does not treat C:\ as a remote host.
-    await Effect.runPromise(command("tar", ["-xf", archiveFile, "-C", snapshotDir], scratch));
+    const snapshot = await extractSnapshot(revision, scratch, "snapshot");
     const targets = await getTargets(snapshot);
     const failures: string[] = [];
     for (const id of affectedProjects(files, Record.keys(targets))) {

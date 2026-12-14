@@ -42,7 +42,9 @@ bun run stack sync <project>
 bun run stack edit <project> <patch-file>
 # Edit and stage files in .worktrees/<project>.
 bun run stack rebuild <project>
+bun run stack resolve
 bun run pr check <project>
+bun run pr deps <project> --patch <patch-file>
 bun run pr assign <project>
 bun run build <project>
 bun run build all
@@ -50,7 +52,7 @@ bun run bundle
 bun run test:integration
 ```
 
-If `stack sync` stops at a conflict, resolve it in the generated checkout, stage the files, and run `bun run stack continue <project>`. To discard that apply, run `bun run stack abort <project>`. Add `--pr` to those commands for a conflict in the PR-only checkout. If `stack rebuild` stops during a cherry-pick, resolve and stage the files, then run `stack rebuild` again. See [the patch workflow](docs/patch-workflow.md) before changing a patch stack.
+If `stack sync` stops at a conflict, resolve it in the generated checkout, stage the files, and run `bun run stack continue <project>`. To discard that apply, run `bun run stack abort <project>`. Add `--pr` to those commands for a conflict in the PR-only checkout. If `stack rebuild` stops during a cherry-pick, resolve and stage the files, then run `stack rebuild` again. When a rebase or merge stops on files under `patches/`, run `bun run stack resolve` instead of editing patch text, then continue the rebase. Do not renumber patches: new patches are named after their subject. See [the patch workflow](docs/patch-workflow.md) before changing a patch stack.
 
 ## Repository work
 

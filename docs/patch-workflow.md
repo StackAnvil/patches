@@ -23,6 +23,7 @@ The [PaperSpigot 1.8.8 apply script](https://github.com/PaperMC/Paper-archive/bl
 | Keep failed apply state for repair           | `stack sync` saves an apply session. Resolve and stage a conflict, then run `stack continue`. Run `stack abort` to discard the failed apply.                                                                                                                                                              |
 | Patch notes in commit messages               | Put the purpose and maintenance details in the commit body. They remain in the exported patch and become the PR change summary. `stack add` requires a body, and `stack rebuild` keeps the series title aligned with the commit subject.                                                                  |
 | Block a push that breaks a stack             | Patch files merge as plain text, so a rebase can combine two patch edits that no longer apply together. The Lefthook pre-push hook runs `bun run stack verify` on the pushed paths. It replays each changed stack, as committed at `HEAD`, in a disposable checkout and names the first patch that fails. |
+| Merge concurrent stack edits                 | Not in Paper. When a rebase or merge stops on `patches/`, `bun run stack resolve` replays base, ours, and theirs, merges the series by entry and each patch by its change, and replays the result in the checkout.                                                                                         |
 | Independently test an upstreamable patch     | `bun run pr check <project>` applies the first patch to clean upstream. Add `--patch <file>` to check another patch.                                                                                                                                                                                      |
 
 StackAnvil keeps `setup`, `upstreamable`, and `deferred` separate in `series.json`. Full builds apply them in that order. Setup prepares StackAnvil builds. Upstreamable patches can become focused PRs. Deferred patches track work that another contributor already owns upstream, with a reason and PR link for each entry. The PR checkout applies the first upstreamable patch to the pinned upstream base.
@@ -32,7 +33,9 @@ The saved patches and full-stack checkouts retain these local tests.
 After upstream merges a feature, remove its local tests when retiring the owning patch.
 Do not submit those tests as a separate upstream PR.
 The exact patch filenames and order come from `series.json`; rebuilding does not renumber them.
-`stack add` numbers a new file after the highest number in any group and never replaces an existing file.
+`stack add` names a new file after its commit subject, without a number, and never replaces an existing file. Older files keep their numbers. A shared counter made parallel sessions take the same number and renumber their patches when they landed.
+`stack add upstreamable` replays the new commit before the deferred patches.
+`stack rebuild` creates the file for a new series entry, so no placeholder file is needed.
 If two groups use the same filename, name the patch as `<group>/<patch-file>` in `stack edit`.
 `stack rebuild` matches commits to `series.json` entries by position. It stops without changing patch files when a commit subject differs from its entry, except for the patch under edit.
 
@@ -98,6 +101,7 @@ If a patch requires an API from another unmerged patch, record that dependency i
 ```
 
 The prerequisite file must exist in the named project's upstreamable directory.
+`bun run pr deps <project> --patch <file>` blames the lines that a patch changes or uses as context, lists the earlier patches that own them, and compares the list with the declared prerequisites. It cannot see API dependencies; `pr build` finds those.
 Full builds still apply the complete local stacks.
 If the selected patch has production prerequisites, PR preparation stops before it resets a checkout.
 Set `testOnly: true` on a prerequisite that supplies only local test configuration.
@@ -121,6 +125,17 @@ Use the same `--patch` option with `pr build` and `pr assign`. If a selected pat
 | CubeConverter         | `oryxel1`                                    |
 
 Draft PRs receive assignees. Review requests wait until the PR is ready; then run `bun run pr assign <project>` or `bun run pr sync <project>`. Add `--patch <file>` to target a standalone PR. Assignment needs upstream triage or write access. Review requests need upstream write access. The command reports actions it could not complete, so an upstream maintainer can finish them.
+
+## Merge concurrent changes to a stack
+
+The `patches/**` merge driver in `.gitattributes` stops a rebase, cherry-pick, or merge on every file under `patches/` that both sides changed, so Git never combines patch text. `bun install` configures the driver as `merge.stackanvil-stack.driver`. Then run `bun run stack resolve [project...]`. For each project that both sides changed, the command:
+
+1. Applies the base, ours, and theirs stacks in a scratch clone.
+2. Merges `series.json` by entry. Each side's additions, removals, group moves, and reorders survive. Changes to the same entry's fields conflict.
+3. Chooses each patch's commit. A side whose commit makes the same change as the base, only in a shifted context, counts as unchanged. When both sides changed a patch, theirs is applied to ours with a three-way merge.
+4. Replays the merged commits in `.worktrees/<project>` through an edit session, exports the patches, and stages them.
+
+If a replay stops on a conflict, resolve it in the checkout and run `stack rebuild`, then stage `patches/<project>`. If both sides changed the same lines of a patch, or one side removed a patch that the other changed, the command stops before it changes any files.
 
 ## Conflict recovery
 

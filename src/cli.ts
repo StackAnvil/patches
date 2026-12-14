@@ -9,6 +9,8 @@ import { devSetup } from "./dev.ts";
 import { healthFailed, healthMarkdown, patchHealth } from "./health.ts";
 import { reportMarkdownPath, writeReport } from "./validation.ts";
 import { verifyStacks } from "./stack-verify.ts";
+import { resolve as resolveStacks } from "./stack-merge.ts";
+import { prDependencies } from "./pr-deps.ts";
 import { print, printError } from "./output.ts";
 
 const [area, action] = process.argv.slice(2);
@@ -35,6 +37,7 @@ const commandOptions = {
     body: { ...patchOption, ...artifactOptions },
     build: patchOption,
     assign: patchOption,
+    deps: patchOption,
     sync: { ...patchOption, ...artifactOptions },
   },
 } as const;
@@ -82,6 +85,10 @@ async function main(): Promise<void> {
     else print("Every affected patch stack applies to its pinned base.");
     return;
   }
+  if (area === "stack" && action === "resolve") {
+    print(await Effect.runPromise(resolveStacks(process.argv.slice(4))));
+    return;
+  }
   if (area === "dev" && action === "setup") {
     await Effect.runPromise(devSetup());
     return;
@@ -96,7 +103,7 @@ async function main(): Promise<void> {
   if (action === undefined || !options) {
     const commands = [
       ...EffectRecord.keys(areaOptions),
-      ...(area === "stack" ? ["health", "verify"] : []),
+      ...(area === "stack" ? ["health", "verify", "resolve"] : []),
     ];
     throw new Error(`Choose a ${area} command: ${commands.join(", ")}`);
   }
@@ -190,6 +197,10 @@ async function main(): Promise<void> {
       }
       case "sync": {
         print(await Effect.runPromise(syncPr(id, artifact, patchFile)));
+        return;
+      }
+      case "deps": {
+        print(await Effect.runPromise(prDependencies(id, text("patch"))));
         return;
       }
     }

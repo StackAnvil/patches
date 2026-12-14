@@ -1,6 +1,6 @@
 import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { Clock, Effect, Schema } from "effect";
 import { parseJson, required, encodeJson, encodeIndentedJson } from "./guards.ts";
 import {
@@ -144,7 +144,7 @@ const applyRemaining = Effect.fn("applyRemaining")(function* (
   return dir;
 });
 
-const cloneIfMissing = Effect.fn("cloneIfMissing")(function* (
+export const cloneIfMissing = Effect.fn("cloneIfMissing")(function* (
   id: string,
   target: Target,
   mode: string,
@@ -181,7 +181,11 @@ const ensureClean = Effect.fn("ensureClean")(function* (dir: string) {
     });
 });
 
-const resetToBase = Effect.fn("resetToBase")(function* (dir: string, target: Target, mode: string) {
+/** Fails unless the checkout is clean and every commit in it is already exported. */
+export const assertReplaceable = Effect.fn("assertReplaceable")(function* (
+  dir: string,
+  mode: string,
+) {
   yield* ensureClean(dir);
   const saved = yield* git(["rev-parse", "--verify", "--quiet", syncedRef(mode)], dir).pipe(
     Effect.orElseSucceed(() => ""),
@@ -198,6 +202,10 @@ const resetToBase = Effect.fn("resetToBase")(function* (dir: string, target: Tar
       message: `${dir} has commits that are not upstream, and its ${syncedRef(mode)} sync record is missing. Use stack rebuild or save them first. If HEAD only holds the exported stack, run git -C ${dir} update-ref ${syncedRef(mode)} HEAD, then sync again.`,
     });
   }
+});
+
+const resetToBase = Effect.fn("resetToBase")(function* (dir: string, target: Target, mode: string) {
+  yield* assertReplaceable(dir, mode);
   yield* git(["fetch", "origin", target.baseBranch], dir);
   yield* git(["cat-file", "-e", `${target.baseSha}^{commit}`], dir);
   yield* git(["checkout", "--detach", "--force", target.baseSha], dir);
@@ -403,12 +411,12 @@ function abortCommand(id: string, mode: "full" | "pr", patchFile?: string) {
   return `bun run stack abort ${id}${mode === "pr" ? " --pr" : ""}${patchFile ? ` --patch ${patchFile}` : ""}`;
 }
 
-const commitIds = Effect.fn("commitIds")(function* (dir: string, baseSha: string) {
+export const commitIds = Effect.fn("commitIds")(function* (dir: string, baseSha: string) {
   const output = yield* git(["rev-list", "--reverse", `${baseSha}..HEAD`], dir);
   return output ? output.split("\n") : [];
 });
 
-function exportCommit(dir: string, commit: string) {
+export function exportCommit(dir: string, commit: string) {
   // Binary patches need their terminating blank line when there is no signature footer.
   return gitCommand(
     [
@@ -475,6 +483,33 @@ function writeSession(id: string, session: EditSession) {
   return Effect.promise(() => writeFile(sessionPath(id), encodeIndentedJson(session)));
 }
 
+/** Reports an active edit or apply session, which a stack-wide replay must not overwrite. */
+export function activeSession(id: string): string | undefined {
+  if (existsSync(sessionPath(id))) return `An edit session is active for ${id}.`;
+  if (existsSync(applySessionPath(id, "full"))) return `A patch apply is unfinished for ${id}.`;
+  return undefined;
+}
+
+/**
+ * Resets the full checkout to `start` and replays `commits` on it through an edit session, then
+ * exports the series. A replay conflict stops like any edit: resolve it, then run stack rebuild.
+ * The backup ref keeps the previous stack reachable until the rebuild succeeds.
+ */
+export const replayOnto = Effect.fn("replayOnto")(function* (
+  id: string,
+  start: string,
+  commits: readonly string[],
+  patchIndex: number,
+) {
+  const dir = workdir(id);
+  const backupRef = `refs/stackanvil/backup/${yield* Clock.currentTimeMillis}`;
+  yield* git(["update-ref", backupRef, "HEAD"], dir);
+  yield* Effect.promise(() => mkdir(join(root, ".stackanvil"), { recursive: true }));
+  yield* writeSession(id, { patchIndex, remaining: [...commits], applied: 0, backupRef });
+  yield* git(["reset", "--hard", start], dir);
+  return yield* rebuild(id);
+});
+
 const requireStagedEdits = Effect.fn("requireStagedEdits")(function* (dir: string) {
   const unstaged = yield* git(["ls-files", "--modified", "--others", "--exclude-standard"], dir);
   if (unstaged)
@@ -537,7 +572,7 @@ const dropEmptyReplay = Effect.fn("dropEmptyReplay")(function* (
 
 export const rebuild = Effect.fn("rebuild")(function* (id: string) {
   const target = yield* Effect.promise(() => getTarget(id));
-  const series = yield* Effect.promise(() => getSeries(id));
+  const series = yield* Effect.promise(() => getSeries(id, root, { allowMissing: true }));
   const dir = workdir(id);
   let session: EditSession | undefined;
   if (existsSync(sessionPath(id))) {
@@ -609,9 +644,13 @@ export const rebuild = Effect.fn("rebuild")(function* (id: string) {
     // Commits map to series entries by position. Only the patch under edit may change its subject,
     // so any other changed subject means a commit was inserted, dropped, or reordered.
     if (index !== session?.patchIndex) {
-      const saved = upstreamable ? "" : yield* Effect.promise(() => readFile(path, "utf8"));
-      const expected = upstreamable?.title ?? parsePatchMessage(saved).title;
-      if (message.title !== expected)
+      // A new setup or deferred entry has no saved file yet, so only its position identifies it.
+      const saved =
+        upstreamable || !existsSync(path)
+          ? ""
+          : yield* Effect.promise(() => readFile(path, "utf8"));
+      const expected = upstreamable?.title ?? (saved ? parsePatchMessage(saved).title : undefined);
+      if (expected !== undefined && message.title !== expected)
         misplaced.push(`${relative(root, path)}: expected "${expected}", found "${message.title}"`);
     }
     if (upstreamable && index < series.setup.length + series.upstreamable.length) {
@@ -631,8 +670,14 @@ export const rebuild = Effect.fn("rebuild")(function* (id: string) {
       message: `Commit subjects do not match their series.json entries, so the commits no longer line up with the patch files. No patch files changed.\n${misplaced.join("\n")}\nReorder the commits or update series.json to match. To reword a patch, run bun run stack edit ${id} <patch-file> and amend its commit there.`,
     });
   for (const { path, patch } of exports) {
-    const previous = yield* Effect.promise(() => readFile(path, "utf8"));
-    if (previous !== patch) yield* Effect.promise(() => writeFile(path, patch));
+    // A new series entry needs no placeholder file: rebuild creates it.
+    const previous = existsSync(path)
+      ? yield* Effect.promise(() => readFile(path, "utf8"))
+      : undefined;
+    if (previous !== patch) {
+      yield* Effect.promise(() => mkdir(dirname(path), { recursive: true }));
+      yield* Effect.promise(() => writeFile(path, patch));
+    }
   }
   if (titleChanged)
     yield* Effect.promise(() =>
@@ -660,11 +705,6 @@ export const addPatch = Effect.fn("addPatch")(function* (
   }
   const target = yield* Effect.promise(() => getTarget(id));
   const series = yield* Effect.promise(() => getSeries(id));
-  if (group === "upstreamable" && series.deferred.length > 0) {
-    return yield* StackError.make({
-      message: `Cannot append an upstreamable patch after deferred patches in ${id}. Insert its commit before the deferred commits, then export the reordered series.`,
-    });
-  }
   const dir = workdir(id);
   yield* ensureClean(dir);
   const commits = yield* commitIds(dir, target.baseSha);
@@ -674,7 +714,8 @@ export const addPatch = Effect.fn("addPatch")(function* (
       message: `Commit one new change after the current stack before adding a patch. Expected ${previous + 1} commits, found ${commits.length}.`,
     });
   }
-  const patch = yield* exportCommit(dir, required(commits.at(-1), "The new commit"));
+  const added = required(commits.at(-1), "The new commit");
+  const patch = yield* exportCommit(dir, added);
   const { title, description } = parsePatchMessage(patch);
   if (expectedTitle && expectedTitle !== title)
     return yield* StackError.make({
@@ -689,29 +730,49 @@ export const addPatch = Effect.fn("addPatch")(function* (
     .replace(/^[a-z]+(?:\([^)]*\))?:\s*/u, "")
     .replaceAll(/[^a-z0-9]+/gu, "-")
     .replaceAll(/^-|-$/gu, "")
-    .slice(0, 60);
+    .slice(0, 80)
+    .replace(/-$/u, "");
   if (!slug) return yield* StackError.make({ message: "Patch title needs words for a filename" });
-  // Patches move between groups without renumbering, so a group's size is not a free number.
+  // series.json holds the order, so new names carry no number. A shared counter made parallel
+  // sessions pick the same number and renumber their patches when they landed.
+  const file = `${slug}.patch`;
   const used = [
     ...series.setup,
-    ...series.upstreamable.map(({ file }) => file),
-    ...series.deferred.map(({ file }) => file),
-  ].map((file) => Number(/^\d+/u.exec(file)?.[0] ?? 0));
-  const number = String(Math.max(0, ...used) + 1).padStart(4, "0");
-  const file = `${number}-${slug}.patch`;
-  const path = join(root, "patches", id, group, file);
-  if (existsSync(path))
+    ...series.upstreamable.map(({ file: name }) => name),
+    ...series.deferred.map(({ file: name }) => name),
+  ];
+  const clash = ["setup", "upstreamable", "deferred"]
+    .map((name) => join(root, "patches", id, name, file))
+    .find((path) => existsSync(path));
+  if (clash || used.includes(file))
     return yield* StackError.make({
-      message: `${path} already exists. Move or remove it before adding a patch.`,
+      message: `${clash ?? file} already exists. Reword the commit subject or move that patch before adding this one.`,
     });
-  if (group === "upstreamable") series.upstreamable.push({ file, title });
-  else series.deferred.push({ file, reason: required(reason, "The deferred patch reason").trim() });
+  const path = join(root, "patches", id, group, file);
   // A project's first upstreamable or deferred patch also creates its group directory.
   yield* Effect.promise(() => mkdir(join(root, "patches", id, group), { recursive: true }));
   yield* Effect.promise(() => writeFile(path, patch, { flag: "wx" }));
-  yield* Effect.promise(() =>
-    writeFile(join(root, "patches", id, "series.json"), `${encodeIndentedJson(series)}\n`),
-  );
-  yield* rebuild(id);
+  if (group === "deferred") {
+    series.deferred.push({ file, reason: required(reason, "The deferred patch reason").trim() });
+    yield* writeSeries(id, series);
+    yield* rebuild(id);
+    return path;
+  }
+  series.upstreamable.push({ file, title });
+  yield* writeSeries(id, series);
+  if (series.deferred.length === 0) {
+    yield* rebuild(id);
+    return path;
+  }
+  // Upstreamable patches come before deferred ones, so replay the new commit ahead of them.
+  const position = series.setup.length + series.upstreamable.length - 1;
+  const start = position === 0 ? target.baseSha : required(commits[position - 1], "The commit");
+  yield* replayOnto(id, start, [added, ...commits.slice(position, -1)], position);
   return path;
 });
+
+function writeSeries(id: string, series: Series) {
+  return Effect.promise(() =>
+    writeFile(join(root, "patches", id, "series.json"), `${encodeIndentedJson(series)}\n`),
+  );
+}

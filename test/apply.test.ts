@@ -248,7 +248,7 @@ test("an interrupted patch apply can continue or abort without losing the series
     project,
   );
   const added = await readFile(
-    join(project, "patches", "fixture", "deferred", "0002-export-full-indexes.patch"),
+    join(project, "patches", "fixture", "deferred", "export-full-indexes.patch"),
     "utf8",
   );
   expect(added).toContain(

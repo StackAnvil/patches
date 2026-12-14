@@ -1,0 +1,272 @@
+import { afterAll, expect, test } from "bun:test";
+import { cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type Entry, mergeOrder } from "../src/stack-merge.ts";
+
+const projectRoot = join(import.meta.dir, "..");
+const fixtures: string[] = [];
+afterAll(async () =>
+  Promise.all(fixtures.map((fixture) => rm(fixture, { recursive: true, force: true }))),
+);
+
+const env = { ...Bun.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_EDITOR: "true" };
+
+async function run(program: string, args: string[], cwd: string, shouldFail = false) {
+  const child = Bun.spawn([program, ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
+  const [output, error, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  if ((code === 0) === shouldFail) {
+    throw new Error(`${program} ${args.join(" ")} exited ${code}:\n${output}${error}`);
+  }
+  return `${output}${error}`;
+}
+
+const git = async (args: string[], cwd: string) => (await run("git", args, cwd)).trim();
+
+async function identify(dir: string) {
+  await git(["config", "user.name", "Patch Test"], dir);
+  await git(["config", "user.email", "test@example.invalid"], dir);
+}
+
+async function commit(dir: string, file: string, content: string, title: string) {
+  await writeFile(join(dir, file), content);
+  await git(["add", file], dir);
+  await git(["commit", "-m", title, "-m", `Explain why ${title} matters.`], dir);
+}
+
+const lines = (prefix: string, changes: Record<number, string> = {}) =>
+  Array.from({ length: 12 }, (_, index) => changes[index + 1] ?? `${prefix}${index + 1}`).join(
+    "\n",
+  ) + "\n";
+
+/**
+ * A Git repository of patches for one project. Patch 0001 changes note.txt, and patch 0002 adds
+ * c.txt and changes note.txt further down, so editing 0001 rewrites 0002's blob hashes.
+ */
+async function repositoryFixture({ deferred = false } = {}) {
+  const fixture = await mkdtemp(join(tmpdir(), "stackanvil-resolve-"));
+  fixtures.push(fixture);
+  const upstream = join(fixture, "upstream");
+  const project = join(fixture, "project");
+  await mkdir(upstream);
+  await git(["init", "-b", "main"], upstream);
+  await identify(upstream);
+  await commit(upstream, "note.txt", lines("n"), "chore(test): create base");
+  const baseSha = await git(["rev-parse", "HEAD"], upstream);
+
+  const patches = join(project, "patches", "fixture");
+  for (const group of ["setup", "upstreamable", "deferred"])
+    await mkdir(join(patches, group), { recursive: true });
+  await cp(join(projectRoot, "src"), join(project, "src"), { recursive: true });
+  await mkdir(join(project, "scripts"));
+  await cp(
+    join(projectRoot, "scripts", "bundle-bedrock-assets.ts"),
+    join(project, "scripts", "bundle-bedrock-assets.ts"),
+  );
+  await symlink(join(projectRoot, "node_modules"), join(project, "node_modules"));
+  await cp(join(projectRoot, ".gitattributes"), join(project, ".gitattributes"));
+  await writeFile(join(project, ".gitignore"), "/.worktrees/\n/.stackanvil/\n/node_modules\n");
+  await writeFile(
+    join(project, "targets.json"),
+    JSON.stringify({
+      fixture: {
+        dependsOn: [],
+        upstream: "unused/fixture",
+        fork: "unused/fixture",
+        prAssignees: [],
+        baseBranch: "main",
+        baseSha,
+        java: "17",
+        publication: "unused",
+        buildTask: "build",
+      },
+    }),
+  );
+  const exportPatch = async (path: string) =>
+    writeFile(join(patches, path), await run("git", ["format-patch", "--stdout", "-1"], upstream));
+  await commit(upstream, "setup.txt", "setup\n", "chore(test): set up build");
+  await exportPatch("setup/0001-setup.patch");
+  await commit(upstream, "note.txt", lines("n", { 2: "first" }), "feat(test): first");
+  await exportPatch("upstreamable/0001-first.patch");
+  await writeFile(join(upstream, "c.txt"), lines("c"));
+  await git(["add", "c.txt"], upstream);
+  await commit(
+    upstream,
+    "note.txt",
+    lines("n", { 2: "first", 10: "second" }),
+    "feat(test): second",
+  );
+  await exportPatch("upstreamable/0002-second.patch");
+  if (deferred) {
+    await commit(upstream, "later.txt", "later\n", "feat(test): later");
+    await exportPatch("deferred/0003-later.patch");
+  }
+  await git(["reset", "--hard", baseSha], upstream);
+  await writeFile(
+    join(patches, "series.json"),
+    JSON.stringify({
+      setup: ["0001-setup.patch"],
+      upstreamable: [
+        { file: "0001-first.patch", title: "feat(test): first" },
+        { file: "0002-second.patch", title: "feat(test): second" },
+      ],
+      deferred: deferred ? [{ file: "0003-later.patch", reason: "Upstream PR #1 covers it." }] : [],
+    }),
+  );
+  const checkout = join(project, ".worktrees", "fixture");
+  await mkdir(join(project, ".worktrees"));
+  await git(["clone", upstream, checkout], fixture);
+  await identify(checkout);
+
+  await git(["init", "-b", "main"], project);
+  await identify(project);
+  await git(["config", "merge.stackanvil-stack.driver", "false"], project);
+  await git(["add", "."], project);
+  await git(["commit", "-m", "chore(test): add patches"], project);
+
+  const cli = (args: string[], shouldFail = false) =>
+    run("bun", [join(project, "src", "cli.ts"), ...args], project, shouldFail);
+  /** Edits one line of a file inside a patch and exports the stack. */
+  const editPatch = async (patch: string, file: string, content: string) => {
+    await cli(["stack", "edit", "fixture", patch]);
+    await writeFile(join(checkout, file), content);
+    await git(["add", file], checkout);
+    await cli(["stack", "rebuild", "fixture"]);
+  };
+  return { checkout, cli, editPatch, patches, project };
+}
+
+test("stack resolve merges both sides' edits of one patch stack during a rebase", async () => {
+  const { checkout, cli, editPatch, patches, project } = await repositoryFixture();
+  await cli(["stack", "sync", "fixture"]);
+
+  await git(["checkout", "-b", "feature"], project);
+  await editPatch("0002-second.patch", "c.txt", lines("c", { 11: "feature" }));
+  await commit(checkout, "d.txt", "d\n", "feat(test): add d");
+  await cli(["stack", "add", "fixture", "upstreamable"]);
+  await git(["add", "-A", "patches"], project);
+  await git(["commit", "-m", "feat(test): change c and add d"], project);
+
+  await git(["checkout", "main"], project);
+  await cli(["stack", "sync", "fixture"]);
+  // Editing 0001 rewrites 0002's blob hashes, which used to conflict with every edit of 0002.
+  await editPatch("0001-first.patch", "note.txt", lines("n", { 2: "uno", 10: "second" }));
+  await editPatch("0002-second.patch", "c.txt", lines("c", { 1: "main" }));
+  await git(["add", "-A", "patches"], project);
+  await git(["commit", "-m", "feat(test): change note and c"], project);
+
+  await git(["checkout", "feature"], project);
+  await cli(["stack", "sync", "fixture"]);
+  await run("git", ["rebase", "main"], project, true);
+  await cli(["stack", "resolve"]);
+  await git(["rebase", "--continue"], project);
+
+  const series = JSON.parse(await readFile(join(patches, "series.json"), "utf8"));
+  expect(series.upstreamable.map(({ file }: { file: string }) => file)).toEqual([
+    "0001-first.patch",
+    "0002-second.patch",
+    "add-d.patch",
+  ]);
+  expect(await git(["status", "--porcelain"], project)).toBe("");
+  await rm(checkout, { recursive: true, force: true });
+  await git(["clone", join(project, "..", "upstream"), checkout], project);
+  await cli(["stack", "sync", "fixture"]);
+  expect(await readFile(join(checkout, "note.txt"), "utf8")).toBe(
+    lines("n", { 2: "uno", 10: "second" }),
+  );
+  expect(await readFile(join(checkout, "c.txt"), "utf8")).toBe(
+    lines("c", { 1: "main", 11: "feature" }),
+  );
+  expect(await readFile(join(checkout, "d.txt"), "utf8")).toBe("d\n");
+}, 600_000);
+
+test("stack resolve stops without changes when both sides change the same lines", async () => {
+  const { cli, editPatch, patches, project } = await repositoryFixture();
+  await cli(["stack", "sync", "fixture"]);
+  await git(["checkout", "-b", "feature"], project);
+  await editPatch("0002-second.patch", "c.txt", lines("c", { 5: "feature" }));
+  await git(["commit", "-am", "feat(test): feature c"], project);
+  await git(["checkout", "main"], project);
+  await cli(["stack", "sync", "fixture"]);
+  await editPatch("0002-second.patch", "c.txt", lines("c", { 5: "main" }));
+  await git(["commit", "-am", "feat(test): main c"], project);
+  await git(["checkout", "feature"], project);
+  await cli(["stack", "sync", "fixture"]);
+  await run("git", ["rebase", "main"], project, true);
+  const conflicted = await readFile(join(patches, "upstreamable", "0002-second.patch"), "utf8");
+
+  expect(await cli(["stack", "resolve"], true)).toContain("their edits overlap");
+  expect(await readFile(join(patches, "upstreamable", "0002-second.patch"), "utf8")).toBe(
+    conflicted,
+  );
+}, 600_000);
+
+test("stack add names a patch by its subject and places it before deferred patches", async () => {
+  const { checkout, cli, patches } = await repositoryFixture({ deferred: true });
+  await cli(["stack", "sync", "fixture"]);
+  await commit(checkout, "d.txt", "d\n", "feat(test): add d");
+  await writeFile(join(patches, "deferred", "add-d.patch"), "stray\n");
+  expect(await cli(["stack", "add", "fixture", "upstreamable"], true)).toContain("already exists");
+  await rm(join(patches, "deferred", "add-d.patch"));
+
+  await cli(["stack", "add", "fixture", "upstreamable"]);
+
+  const series = JSON.parse(await readFile(join(patches, "series.json"), "utf8"));
+  expect(series.upstreamable.at(-1)).toEqual({ file: "add-d.patch", title: "feat(test): add d" });
+  expect(await git(["log", "--format=%s", "-2"], checkout)).toBe(
+    "feat(test): later\nfeat(test): add d",
+  );
+  expect(await readFile(join(patches, "upstreamable", "add-d.patch"), "utf8")).toContain("\n+d\n");
+}, 600_000);
+
+test("pr deps names an earlier patch whose lines a patch needs", async () => {
+  const { cli, editPatch } = await repositoryFixture();
+  await cli(["stack", "sync", "fixture"]);
+  expect(await cli(["pr", "deps", "fixture", "--patch", "0002-second.patch"])).toContain(
+    "uses lines from 0 earlier patches",
+  );
+  // A change next to patch 0001's line takes that line as context.
+  await editPatch(
+    "0002-second.patch",
+    "note.txt",
+    lines("n", { 2: "first", 3: "third", 10: "second" }),
+  );
+
+  expect(await cli(["pr", "deps", "fixture", "--patch", "0002-second.patch"])).toContain(
+    "patches/fixture/upstreamable/0001-first.patch (missing from prerequisites): note.txt",
+  );
+}, 600_000);
+
+const entry = (file: string, group: Entry["group"] = "upstreamable"): Entry => ({
+  file,
+  group,
+  meta: "{}",
+});
+const files = (entries: Entry[]) => entries.map(({ group, file }) => `${group}/${file}`);
+
+test("mergeOrder keeps both sides' additions, moves, and removals", () => {
+  const base = [entry("a"), entry("b"), entry("c"), entry("x", "deferred")];
+  // Ours adds o after a. Theirs removes b, adds t after c, and moves x into upstreamable.
+  const ours = [entry("a"), entry("o"), entry("b"), entry("c"), entry("x", "deferred")];
+  const theirs = [entry("a"), entry("c"), entry("t"), entry("x")];
+
+  expect(files(mergeOrder(base, ours, theirs))).toEqual([
+    "upstreamable/a",
+    "upstreamable/o",
+    "upstreamable/c",
+    "upstreamable/t",
+    "upstreamable/x",
+  ]);
+  const plain = [entry("a"), entry("b"), entry("c"), entry("d")];
+  expect(() =>
+    mergeOrder(
+      plain,
+      [entry("d"), entry("a"), entry("b"), entry("c")],
+      [entry("a"), entry("d"), entry("b"), entry("c")],
+    ),
+  ).toThrow("Both sides moved d");
+});

@@ -14,7 +14,7 @@ export interface PrPatch {
 const testDirectory =
   /^(?:tests?|__tests__|testFixtures|integrationTest|functionalTest|fixtures|__snapshots__)$/u;
 
-function isTestPath(path: string): boolean {
+export function isTestPath(path: string): boolean {
   // Below src/<source set>/, directories are packages or resources, such as a tool's test package.
   const sourceSet = /(?:^|\/)src\/([^/]+)\//u.exec(path)?.[1];
   return (

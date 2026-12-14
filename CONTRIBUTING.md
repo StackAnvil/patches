@@ -29,11 +29,15 @@ The edit command saves later commits under a local backup ref. Rebuild amends yo
 
 If `stack sync` stops during `git am`, resolve and stage the files in `.worktrees/<project>`, then run `bun run stack continue <project>`. To discard that apply, run `bun run stack abort <project>`. For a conflict in the PR-only checkout, add `--pr` to either command. The [patch workflow](docs/patch-workflow.md) explains how these sessions work.
 
+## Rebase or merge patch changes
+
+Patch files do not merge as text: an edit to one patch rewrites blob hashes and hunk positions in later patches. `bun install` configures a merge driver that stops a rebase or merge whenever both sides changed a file under `patches/`. When that happens, run `bun run stack resolve`. It replays both sides' stacks, keeps each side's changes patch by patch, replays the result in `.worktrees/<project>`, exports it, and stages the patch files. Then run `git rebase --continue` or finish the merge. If both sides changed the same lines of one patch, the command stops without changing files and names the patch.
+
 ## Add an upstreamable patch
 
 Apply the current series with `bun run stack sync <project>`. Make one commit in its detached source checkout. Use a Conventional Commit subject and a body that explains the change and any choices a future maintainer should know. Then run `bun run stack add <project> upstreamable`. The command takes the patch title and description from that commit, updates the series, and exports the patch. When you edit a commit subject, `stack rebuild` updates its title in `series.json`.
 
-If the project has deferred patches, `stack add upstreamable` stops before it changes any files. A maintainer must place the new commit before the deferred commits and rebuild the series.
+The new file is named after the commit subject, without a number, because `series.json` holds the order. If the project has deferred patches, `stack add upstreamable` replays the new commit before them and rebuilds the series. If a deferred commit conflicts during that replay, resolve and stage it in `.worktrees/<project>`, then run `bun run stack rebuild <project>`.
 
 Before opening the first upstreamable patch as a PR, add a Markdown file beside it with the same name and `.pr.md` instead of `.patch`. For example, `upstreamable/0001-cache-converted-resource-packs.pr.md`. Put PR-specific context, review guidance, and testing steps there. The PR body uses the patch commit body for the change summary and appends this Markdown file. The file must contain text; `pr body` and `pr sync` fail if it is missing or empty.
 
