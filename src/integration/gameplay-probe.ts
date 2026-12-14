@@ -793,9 +793,9 @@ async function brewingStand(ui: Ui): Promise<void> {
   await Bun.sleep(20_000);
   await screenshot("brewing-complete");
   for (const [x, y] of [
-    [83, 59],
-    [106, 66],
-    [129, 59],
+    [65, 59],
+    [88, 66],
+    [111, 59],
   ] as const) {
     await shiftClickGui(ui, native, 176, 166, x, y);
     await Bun.sleep(200);
