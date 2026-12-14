@@ -756,26 +756,81 @@ async function brewingStand(ui: Ui): Promise<void> {
   await uiKey(ui, "Escape");
 }
 
+async function waitForPanel(check: () => Promise<boolean>, failure: string): Promise<void> {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await Bun.sleep(250);
+    if (await check()) return;
+  }
+  throw new Error(failure);
+}
+
 async function creativeSelect(
   ui: Ui,
   mainInventory = false,
   itemName = "nether star",
 ): Promise<void> {
-  await uiKey(ui, "e");
-  await Bun.sleep(350);
   const window = await javaWindow(ui);
-  await clickGui(ui, window, 195, 136, 175, -16);
+  // The authored creative panel opens at UI scale 1 once Bedrock acknowledges the inventory open.
+  // Offsets are pixels from the window center, measured on the 854x480 Java window.
+  const shows = async (points: readonly (readonly [number, number])[], value: number) => {
+    const pixels = await Promise.all(
+      points.map(async ([dx, dy]) => {
+        const [x, y] = nativePanelPoint(window, dx, dy);
+        return (await ui(["ui", "pixel", String(x), String(y), "--client", "java"]))
+          .trim()
+          .split(/\s+/u)
+          .map(Number);
+      }),
+    );
+    return pixels.every(
+      (pixel) => pixel.length === 3 && pixel.every((channel) => Math.abs(channel - value) <= 2),
+    );
+  };
+  const click = async (dx: number, dy: number) => {
+    const [x, y] = nativePanelPoint(window, dx, dy);
+    await ui(["ui", "click", String(x), String(y), "left", "--client", "java"]);
+  };
+  // The recipe-book layout draws a center fold between the catalog and the player inventory.
+  const recipeBookLayout = () =>
+    shows(
+      [
+        [-15, 0],
+        [-15, 60],
+      ],
+      96,
+    );
+  await uiKey(ui, "e");
+  await waitForPanel(
+    () =>
+      shows(
+        [
+          [-120, -75],
+          [-120, 77],
+          [-159, 10],
+          [158, 10],
+        ],
+        198,
+      ),
+    "The authored creative panel did not open after the inventory key.",
+  );
+  // Native keeps the chosen layout between openings. Only the recipe-book layout shows the main
+  // inventory, and only the creative layout shows the hotbar under the catalog.
+  if ((await recipeBookLayout()) !== mainInventory) {
+    await click(mainInventory ? 84 : 57, -94);
+    await waitForPanel(
+      async () => (await recipeBookLayout()) === mainInventory,
+      "The creative layout toggle did not change the layout.",
+    );
+  }
+  await click(mainInventory ? -97 : -77, -57);
   await ui(["ui", "key", "Control+a", "--client", "java"]);
   await ui(["ui", "type", itemName, "--client", "java"]);
-  await Bun.sleep(350);
-  await clickGui(ui, window, 195, 136, 18, 27);
-  if (mainInventory) {
-    await clickGui(ui, window, 195, 136, 182, 150);
-    await Bun.sleep(250);
-    await clickGui(ui, window, 195, 136, 17, 62);
-  } else {
-    await clickGui(ui, window, 195, 136, 18, 121);
-  }
+  await Bun.sleep(500);
+  await click(-148, -36);
+  await Bun.sleep(250);
+  if (mainInventory) await click(3, 12);
+  else await click(-72, 91);
+  await Bun.sleep(250);
   await uiKey(ui, "Escape");
 }
 
