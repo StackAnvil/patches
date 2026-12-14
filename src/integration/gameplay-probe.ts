@@ -218,6 +218,11 @@ async function uiKey(ui: Ui, key: string): Promise<void> {
   await ui(["ui", "key-hold", key, "80", "--client", "java"]);
 }
 
+/** The input service runs one request at a time, so overlapping inputs must share one timeline. */
+async function uiTimeline(ui: Ui, events: readonly string[]): Promise<void> {
+  await ui(["ui", "timeline", ...events, "--client", "java"]);
+}
+
 async function uiMouse(ui: Ui, button: "left" | "right", durationMs = 150): Promise<void> {
   await ui(["ui", "button-hold", button, String(durationMs), "--client", "java"]);
 }
@@ -821,21 +826,29 @@ async function driveGameplay(
 ): Promise<void> {
   switch (id) {
     case "pearl-wind-charge": {
-      await uiMouse(ui, "right", 60);
-      await ui(["ui", "key-hold", "2", "50", "--client", "java"]);
-      await uiMouse(ui, "right", 60);
+      // Native refuses a second air use within 200 ms of the first, even after a slot change.
+      await uiTimeline(ui, [
+        "0:press:right",
+        "50:release:right",
+        "100:press:2",
+        "140:release:2",
+        "270:press:right",
+        "320:release:right",
+      ]);
       await Bun.sleep(5000);
       return;
     }
     case "pearl-wind-charge-moving": {
-      await Promise.all([
-        ui(["ui", "key-hold", "w", "1200", "--client", "java"]),
-        (async () => {
-          await Bun.sleep(200);
-          await uiMouse(ui, "right", 80);
-          await ui(["ui", "key-hold", "2", "40", "--client", "java"]);
-          await uiMouse(ui, "right", 80);
-        })(),
+      await uiTimeline(ui, [
+        "0:press:w",
+        // Native refuses a second air use within 200 ms of the first, even after a slot change.
+        "200:press:right",
+        "250:release:right",
+        "300:press:2",
+        "340:release:2",
+        "470:press:right",
+        "520:release:right",
+        "1200:release:w",
       ]);
       await Bun.sleep(5000);
       return;
@@ -843,9 +856,11 @@ async function driveGameplay(
     case "eat-moving-repeat":
     case "eat-moving-last": {
       const duration = id === "eat-moving-last" ? 3500 : 8000;
-      await Promise.all([
-        uiMouse(ui, "right", duration),
-        ui(["ui", "key-hold", "w", String(duration), "--client", "java"]),
+      await uiTimeline(ui, [
+        "0:press:right",
+        "0:press:w",
+        `${duration}:release:w`,
+        `${duration}:release:right`,
       ]);
       await Bun.sleep(1000);
       return;
@@ -886,13 +901,7 @@ async function driveGameplay(
     case "crossbow-cancel":
     case "bow-knockback-cancel":
     case "crossbow-knockback-cancel": {
-      await Promise.all([
-        uiMouse(ui, "right", 1300),
-        (async () => {
-          await Bun.sleep(500);
-          await uiKey(ui, "2");
-        })(),
-      ]);
+      await uiTimeline(ui, ["0:press:right", "500:press:2", "580:release:2", "1300:release:right"]);
       await Bun.sleep(300);
       return;
     }

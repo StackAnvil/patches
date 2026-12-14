@@ -130,6 +130,15 @@ A scenario uses the same bounds and input handling:
 }
 ```
 
+### Overlap inputs
+
+The private input service runs one request at a time.
+A key sent while another command holds a button waits until that hold ends.
+To overlap inputs, send them in one request with `ui timeline <ms>:<press|release>:<target> ...`.
+A target is `left`, `right`, or one key name. Events must be in time order and end within 10000 ms.
+For example, `ui timeline 0:press:right 500:press:2 580:release:2 1300:release:right` switches to slot 2 while the right button stays held.
+The command releases anything still held when it ends.
+
 For an integration run without a capture session, pass `--output-dir` to `ui screenshot`. The gameplay probe saves its screenshots under `.stackanvil/integration/runs/`.
 
 ### Integration input timing

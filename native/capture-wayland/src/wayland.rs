@@ -34,7 +34,7 @@ pub use decode::fuzzing;
 
 use crate::{
     ContextError, Result,
-    command::{Button, Command, Point},
+    command::{Button, Command, Point, TimelineInput},
 };
 
 #[derive(Debug)]
@@ -399,11 +399,15 @@ impl Input {
         self.sync()
     }
 
-    fn button(&mut self, button: Button) -> Result<()> {
-        let code = match button {
+    const fn button_code(button: Button) -> u32 {
+        match button {
             Button::Left => 272,
             Button::Right => 273,
-        };
+        }
+    }
+
+    fn button(&mut self, button: Button) -> Result<()> {
+        let code = Self::button_code(button);
         self.buttons.push(code);
         self.pointer.button(
             self.time(),
@@ -471,6 +475,37 @@ impl Input {
         self.keyboard.key(self.time(), code, 1);
         self.state
             .update_key((code + 8).into(), xkb::KeyDirection::Down);
+        self.modifiers();
+        self.sync()
+    }
+
+    fn release_button(&mut self, button: Button) -> Result<()> {
+        let code = Self::button_code(button);
+        let index = self
+            .buttons
+            .iter()
+            .position(|held| *held == code)
+            .ok_or("A timeline releases a button it did not press")?;
+        self.buttons.remove(index);
+        self.pointer.button(
+            self.time(),
+            code,
+            wayland_client::protocol::wl_pointer::ButtonState::Released,
+        );
+        self.pointer.frame();
+        self.sync()
+    }
+
+    fn release_key(&mut self, code: u32) -> Result<()> {
+        let index = self
+            .keys
+            .iter()
+            .position(|held| *held == code)
+            .ok_or("A timeline releases a key it did not press")?;
+        self.keys.remove(index);
+        self.keyboard.key(self.time(), code, 0);
+        self.state
+            .update_key((code + 8).into(), xkb::KeyDirection::Up);
         self.modifiers();
         self.sync()
     }
@@ -608,6 +643,7 @@ fn is_input(command: &Command) -> bool {
             | Command::Key { .. }
             | Command::Type { .. }
             | Command::Drag { .. }
+            | Command::Timeline { .. }
     )
 }
 
@@ -867,6 +903,32 @@ fn execute(command: Command, signals: &Signals, device: &mut Option<Input>) -> R
             }
             Ok(())
         })?,
+        Command::Timeline { window, events } => {
+            with_input(window, signals, device, |input, selected| {
+                let start = Instant::now();
+                for event in events {
+                    let due = start + Duration::from_millis(event.at);
+                    let wait =
+                        u64::try_from(due.saturating_duration_since(Instant::now()).as_millis())?;
+                    if wait > 0 {
+                        Input::hold(signals, selected, wait)?;
+                    }
+                    match (event.input, event.press) {
+                        (TimelineInput::Button(button), true) => input.button(button)?,
+                        (TimelineInput::Button(button), false) => input.release_button(button)?,
+                        (TimelineInput::Key(name), press) => {
+                            let code = input.keycode(&name)?;
+                            if press {
+                                input.press_key(code)?;
+                            } else {
+                                input.release_key(code)?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
     }
     Ok(())
 }

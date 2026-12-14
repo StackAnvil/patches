@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::Result;
 
-pub const USAGE: &str = "Usage: capture-wayland serve SOCKET|list|active|pixel ID X Y|move ID X Y|look ID DX DY|screenshot ID FILE|record ID FPS FILE|focus ID|resize ID WIDTH HEIGHT [X Y]|click|double-click ID X Y [left|right]|mouse-hold ID X Y BUTTON MS|button-hold ID BUTTON MS|type ID TEXT|key|double-key ID NAME|key-hold ID NAME MS|drag ID BUTTON DWELL_MS X0 Y0 X1 Y1 ...";
+pub const USAGE: &str = "Usage: capture-wayland serve SOCKET|list|active|pixel ID X Y|move ID X Y|look ID DX DY|screenshot ID FILE|record ID FPS FILE|focus ID|resize ID WIDTH HEIGHT [X Y]|click|double-click ID X Y [left|right]|mouse-hold ID X Y BUTTON MS|button-hold ID BUTTON MS|type ID TEXT|key|double-key ID NAME|key-hold ID NAME MS|drag ID BUTTON DWELL_MS X0 Y0 X1 Y1 ...|timeline ID MS:press|release:left|right|KEY ...";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
@@ -39,6 +39,52 @@ impl Button {
             "right" => Ok(Self::Right),
             _ => Err("Use left or right mouse button".into()),
         }
+    }
+}
+
+/// A button or key that a timeline presses and releases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TimelineInput {
+    Button(Button),
+    Key(String),
+}
+
+/// One press or release, at a millisecond offset from the start of its timeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimelineEvent {
+    pub at: u64,
+    pub press: bool,
+    pub input: TimelineInput,
+}
+
+impl TimelineEvent {
+    fn parse(value: &str) -> Result<Self> {
+        let mut parts = value.splitn(3, ':');
+        let (Some(at), Some(action), Some(target)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err("Timeline events use MS:press|release:TARGET".into());
+        };
+        let press = match action {
+            "press" => true,
+            "release" => false,
+            _ => return Err("Timeline actions are press or release".into()),
+        };
+        let input = match target {
+            "left" | "right" => TimelineInput::Button(Button::parse(target)?),
+            key if !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
+            {
+                TimelineInput::Key(key.to_owned())
+            }
+            _ => return Err("Timeline targets are left, right or one key name".into()),
+        };
+        Ok(Self {
+            at: decimal(at)?,
+            press,
+            input,
+        })
     }
 }
 
@@ -108,6 +154,11 @@ pub enum Command {
         button: Button,
         dwell: u64,
         points: Vec<Point>,
+    },
+    /// Overlapping presses and releases in one request, such as a key tapped during a button hold.
+    Timeline {
+        window: u64,
+        events: Vec<TimelineEvent>,
     },
 }
 
@@ -295,6 +346,26 @@ impl Command {
                     points,
                 }
             }
+            ["timeline", id, events @ ..] => {
+                let events = events
+                    .iter()
+                    .map(|event| TimelineEvent::parse(event))
+                    .collect::<Result<Vec<_>>>()?;
+                if !(1..=32).contains(&events.len())
+                    || events
+                        .windows(2)
+                        .any(|pair| matches!(pair, [first, second] if second.at < first.at))
+                    || events.last().is_some_and(|last| last.at > 10000)
+                {
+                    return Err(
+                        "A timeline needs 1 to 32 events in time order within 10000 ms".into(),
+                    );
+                }
+                Self::Timeline {
+                    window: window(id)?,
+                    events,
+                }
+            }
             _ => return Err("Invalid capture command or arguments".into()),
         })
     }
@@ -403,6 +474,43 @@ mod tests {
         let error = parse(&["focus", "0x123junk"]).unwrap_err();
         assert!(error.to_string().starts_with("Invalid window ID: "));
         assert!(error.source().unwrap().is::<std::num::ParseIntError>());
+    }
+
+    #[test]
+    fn timelines_keep_overlapping_inputs_in_order() {
+        let parsed = parse(&[
+            "timeline",
+            "7",
+            "0:press:right",
+            "500:press:2",
+            "580:release:2",
+            "1300:release:right",
+        ])
+        .unwrap();
+        let Command::Timeline { events, .. } = parsed else {
+            panic!("parsed another command: {parsed:?}");
+        };
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| (event.at, event.press, event.input.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (0, true, TimelineInput::Button(Button::Right)),
+                (500, true, TimelineInput::Key("2".into())),
+                (580, false, TimelineInput::Key("2".into())),
+                (1300, false, TimelineInput::Button(Button::Right)),
+            ]
+        );
+        for invalid in [
+            &["timeline", "7"][..],
+            &["timeline", "7", "500:press:right", "100:release:right"],
+            &["timeline", "7", "0:hold:right"],
+            &["timeline", "7", "0:press:Shift+a"],
+            &["timeline", "7", "10001:press:left"],
+        ] {
+            parse(invalid).expect_err("parser accepted an invalid timeline");
+        }
     }
 
     #[test]

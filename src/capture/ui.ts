@@ -403,6 +403,25 @@ export function createCaptureUi(
     await run(nativeBinary, ["button-hold", window.id, button, String(durationMs)], root, env);
   }
 
+  /** Presses and releases buttons and keys at millisecond offsets in one input request, so they can overlap. */
+  async function timeline(
+    events: readonly string[],
+    windowId?: string,
+    client?: Client,
+    allowFocus = false,
+  ): Promise<void> {
+    if (events.length === 0) throw new Error("Supply timeline events as MS:press|release:TARGET.");
+    const window = await chosenWindow(windowId, client);
+    const env = await uiEnvironment();
+    const isolated = env["STACKANVIL_UI_ISOLATED"] === "1";
+    if (!isolated && !allowFocus)
+      throw new Error(
+        "Input on your desktop would steal focus. Start the virtual display or pass --allow-focus explicitly.",
+      );
+    if (!isolated) await run(nativeBinary, ["focus", window.id], root, env);
+    await run(nativeBinary, ["timeline", window.id, ...events], root, env);
+  }
+
   async function drag(
     points: readonly DragPoint[],
     button: "left" | "right",
@@ -554,6 +573,11 @@ export function createCaptureUi(
         await drag(points, button, Number(dwell), windowId, client, allowFocus);
         return "";
       }
+      case "timeline": {
+        const flag = input.findIndex((value) => value.startsWith("--"));
+        await timeline(flag === -1 ? input : input.slice(0, flag), windowId, client, allowFocus);
+        return "";
+      }
       case "key": {
         if (!input[0]) throw new Error("Supply a key name.");
         await key(input[0], windowId, client, allowFocus);
@@ -576,7 +600,7 @@ export function createCaptureUi(
       }
       default: {
         throw new Error(
-          "Usage: bun run capture ui <list|screenshot|record|pixel|move|look|click|double-click|mouse-hold|button-hold|drag|key|double-key|key-hold|type>",
+          "Usage: bun run capture ui <list|screenshot|record|pixel|move|look|click|double-click|mouse-hold|button-hold|drag|timeline|key|double-key|key-hold|type>",
         );
       }
     }
@@ -591,6 +615,7 @@ export function createCaptureUi(
     click,
     key,
     buttonHold,
+    timeline,
     drag,
     typeText,
     move,

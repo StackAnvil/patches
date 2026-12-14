@@ -64,7 +64,8 @@ export function pearlWindChargePasses(observation: PlayerUseObservation): boolea
     pearl?.item !== "minecraft:ender_pearl" ||
     wind?.item !== "minecraft:wind_charge" ||
     wind.tick <= pearl.tick ||
-    wind.tick - pearl.tick > 4 ||
+    // The native client refuses a second air use within 200 ms, so allow a few ticks past that.
+    wind.tick - pearl.tick > 8 ||
     !pearlHit ||
     !windHit ||
     pearlHit.tick < pearl.tick ||

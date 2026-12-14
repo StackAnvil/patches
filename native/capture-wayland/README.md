@@ -54,9 +54,11 @@ The output must use scale 1 with no rotation. Absolute input requires one active
 | `key-hold`              | `ID NAME MS`                         | Hold a key sequence                                                   |
 | `type`                  | `ID TEXT`                            | Type lowercase ASCII letters, digits, spaces, periods, and hyphens    |
 | `drag`                  | `ID BUTTON DWELL_MS X0 Y0 X1 Y1 ...` | Hold a button across an ordered path                                  |
+| `timeline`              | `ID MS:press\|release:INPUT ...`     | Press and release buttons and keys at offsets in one held sequence    |
 
 Hold durations range from 1 to 10000 ms.
 Drags accept 2 to 64 points, with 1 to 1000 ms per point and a total hold of at most 10000 ms.
+Timelines accept 1 to 32 events in time order that end by 10000 ms. `INPUT` is `left`, `right`, or a key name.
 Window sizes range from 640 by 360 to 16384 by 16384 pixels.
 Placement requires `STACKANVIL_UI_ISOLATED=1` and must fit the display.
 
