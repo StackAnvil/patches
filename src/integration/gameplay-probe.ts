@@ -214,6 +214,12 @@ export async function waitForGameplayEvent(
 
 type Ui = (args: string[]) => Promise<string>;
 
+/**
+ * Where driver screenshots go. Runs set it to their own artifact directory, so a fixed
+ * screenshot name cannot collide with one a failed earlier run left behind.
+ */
+let screenshotDirectory = join(root, ".stackanvil", "integration");
+
 async function uiKey(ui: Ui, key: string): Promise<void> {
   await ui(["ui", "key-hold", key, "80", "--client", "java"]);
 }
@@ -388,7 +394,7 @@ async function craftSticksManually(ui: Ui): Promise<void> {
     "--client",
     "java",
     "--output-dir",
-    join(root, ".stackanvil", "integration"),
+    screenshotDirectory,
   ]);
   const window = await javaWindow(ui);
   await clickGui(ui, window, 176, 166, 16, 150);
@@ -400,7 +406,7 @@ async function craftSticksManually(ui: Ui): Promise<void> {
     "--client",
     "java",
     "--output-dir",
-    join(root, ".stackanvil", "integration"),
+    screenshotDirectory,
   ]);
   await clickGui(ui, window, 176, 166, 38, 26, "right");
   await Bun.sleep(500);
@@ -412,7 +418,7 @@ async function craftSticksManually(ui: Ui): Promise<void> {
     "--client",
     "java",
     "--output-dir",
-    join(root, ".stackanvil", "integration"),
+    screenshotDirectory,
   ]);
   await Bun.sleep(300);
   await clickGui(ui, window, 176, 166, 132, 44);
@@ -423,7 +429,7 @@ async function craftSticksManually(ui: Ui): Promise<void> {
     "--client",
     "java",
     "--output-dir",
-    join(root, ".stackanvil", "integration"),
+    screenshotDirectory,
   ]);
   await clickGui(ui, window, 176, 166, 34, 150);
   await uiKey(ui, "Escape");
@@ -463,7 +469,7 @@ async function removeOffhandToInventory(ui: Ui): Promise<void> {
     "--client",
     "java",
     "--output-dir",
-    join(root, ".stackanvil", "integration"),
+    screenshotDirectory,
   ]);
   await clickGui(ui, window, 176, 166, 16, 92);
   await Bun.sleep(500);
@@ -604,7 +610,7 @@ async function chestPickupAll(ui: Ui): Promise<void> {
     "--client",
     "java",
     "--output-dir",
-    join(root, ".stackanvil", "integration"),
+    screenshotDirectory,
   ]);
   await clickGui(ui, window, 176, 168, 17, 150);
   await Bun.sleep(500);
@@ -673,7 +679,7 @@ async function cookFromBook(ui: Ui, id: GameplayCaseId): Promise<void> {
       "--client",
       "java",
       "--output-dir",
-      join(root, ".stackanvil", "integration"),
+      screenshotDirectory,
     ]);
   await uiKey(ui, "2");
   let opened = false;
@@ -749,15 +755,7 @@ async function brewingStand(ui: Ui): Promise<void> {
     ),
   };
   const screenshot = (name: string) =>
-    ui([
-      "ui",
-      "screenshot",
-      name,
-      "--client",
-      "java",
-      "--output-dir",
-      join(root, ".stackanvil", "integration"),
-    ]);
+    ui(["ui", "screenshot", name, "--client", "java", "--output-dir", screenshotDirectory]);
   await uiKey(ui, "2");
   let opened = false;
   for (let attempt = 0; attempt < 8 && !opened; attempt++) {
@@ -1098,7 +1096,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       const window = await javaWindow(ui);
       await clickGui(ui, window, 176, 166, 16, 150);
@@ -1112,7 +1110,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       await clickGui(ui, window, 176, 166, 34, 150);
       await Bun.sleep(500);
@@ -1125,7 +1123,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       await clickGui(ui, window, 176, 166, 72, 23);
       await Bun.sleep(900);
@@ -1136,7 +1134,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       await clickGui(ui, window, 176, 166, 23, 55);
       await Bun.sleep(500);
@@ -1193,7 +1191,7 @@ async function driveGameplay(
           "--client",
           "java",
           "--output-dir",
-          join(root, ".stackanvil", "integration"),
+          screenshotDirectory,
         ]);
         await ui([
           "ui",
@@ -1212,7 +1210,7 @@ async function driveGameplay(
           "--client",
           "java",
           "--output-dir",
-          join(root, ".stackanvil", "integration"),
+          screenshotDirectory,
         ]);
         await ui([
           "ui",
@@ -1231,7 +1229,7 @@ async function driveGameplay(
           "--client",
           "java",
           "--output-dir",
-          join(root, ".stackanvil", "integration"),
+          screenshotDirectory,
         ]);
         await ui([
           "ui",
@@ -1290,7 +1288,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       await Bun.sleep(7500);
       return;
@@ -1305,7 +1303,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       // Use the hotbar items, so the server creates the player-only actors: a fishing hook, lingering potion,
       // thrown trident and ender pearl. The pearl goes last because its teleport moves the camera.
@@ -1339,7 +1337,7 @@ async function driveGameplay(
           "--client",
           "java",
           "--output-dir",
-          join(root, ".stackanvil", "integration"),
+          screenshotDirectory,
         ]);
       }
       await rowing;
@@ -1360,7 +1358,7 @@ async function driveGameplay(
           "--client",
           "java",
           "--output-dir",
-          join(root, ".stackanvil", "integration"),
+          screenshotDirectory,
         ]);
       }
       return;
@@ -1375,7 +1373,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       await Bun.sleep(800);
       for (let shot = 0; shot < 3; shot++) {
@@ -1386,7 +1384,7 @@ async function driveGameplay(
           "--client",
           "java",
           "--output-dir",
-          join(root, ".stackanvil", "integration"),
+          screenshotDirectory,
         ]);
         await Bun.sleep(150);
       }
@@ -1403,7 +1401,7 @@ async function driveGameplay(
           "--client",
           "java",
           "--output-dir",
-          join(root, ".stackanvil", "integration"),
+          screenshotDirectory,
         ]);
       }
       return;
@@ -1420,7 +1418,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       return;
     }
@@ -1434,7 +1432,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       return;
     }
@@ -1449,7 +1447,7 @@ async function driveGameplay(
           "--client",
           "java",
           "--output-dir",
-          join(root, ".stackanvil", "integration"),
+          screenshotDirectory,
         ]);
         await Bun.sleep(1500);
       }
@@ -1465,7 +1463,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       return;
     }
@@ -1479,7 +1477,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       await Bun.sleep(1500);
       return;
@@ -1496,7 +1494,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       return;
     }
@@ -1513,7 +1511,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       return;
     }
@@ -1539,7 +1537,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       return;
     }
@@ -1553,7 +1551,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       await Bun.sleep(1500);
       return;
@@ -1568,7 +1566,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       await Bun.sleep(1500);
       return;
@@ -1583,7 +1581,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       await Bun.sleep(1500);
       return;
@@ -1598,7 +1596,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       return;
     }
@@ -1617,7 +1615,7 @@ async function driveGameplay(
         "--client",
         "java",
         "--output-dir",
-        join(root, ".stackanvil", "integration"),
+        screenshotDirectory,
       ]);
       await uiKey(ui, "Escape");
       if (!start) throw new Error("The elytra flight start event is unavailable.");
@@ -1700,6 +1698,7 @@ export async function runGameplayCases(
       | undefined;
   },
 ): Promise<void> {
+  screenshotDirectory = options.artifactDir;
   const results: {
     id: GameplayCaseId;
     status: "pass" | "fail" | "skip";
