@@ -955,6 +955,7 @@ async function driveGameplay(
       return;
     }
     case "water-current":
+    case "lava-current":
     case "bubble-column-up":
     case "bubble-column-down": {
       await Bun.sleep(1800);

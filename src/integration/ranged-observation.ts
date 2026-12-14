@@ -29,6 +29,7 @@ export const complexGameplayCaseIds = [
   "small-fireball-hit",
   "small-fireball-dodge",
   "water-current",
+  "lava-current",
   "lava-forward",
   "bubble-column-up",
   "bubble-column-down",

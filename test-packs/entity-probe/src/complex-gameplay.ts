@@ -864,6 +864,49 @@ export function registerComplexGameplay(context: ProbeContext) {
   );
 
   define(
+    "lava-current",
+    "fluids",
+    async (player) => {
+      await prepareArena(player);
+      player.addEffect("fire_resistance", 400, { showParticles: false });
+      for (let z = -1; z <= 8; z++) {
+        blockAt(player.dimension, 0, -1, z).setType("minecraft:stone");
+        for (let y = 0; y <= 2; y++)
+          for (const x of [-1, 1]) blockAt(player.dimension, x, y, z).setType("minecraft:stone");
+      }
+      for (const z of [-1, 8])
+        for (let y = 0; y <= 2; y++) blockAt(player.dimension, 0, y, z).setType("minecraft:stone");
+      const source = blockAt(player.dimension, 0, 0, 0).location;
+      player.runCommand(`setblock ${source.x} ${source.y} ${source.z} flowing_lava`);
+      // Overworld lava spreads one block every 30 ticks.
+      await waitTicks(120);
+      player.teleport(position(0.5, 0, 1.5), { rotation: { x: 0, y: 0 } });
+      return motionFixture(player);
+    },
+    (player, fixture) => {
+      fixture.closed = true;
+      const delta = player.location.z - fixture.motion.start.z;
+      // Native 1.26.60.5 on BDS pushes an idle player downstream 0.007 blocks per tick from the first tick. The median
+      // step ignores a one-tick stall after the fixture teleport, which is tracked separately.
+      const frames = fixture.motion.frames.slice(0, 21);
+      const steps = frames
+        .slice(1)
+        .map((frame, index) => frame.position.z - (frames[index]?.position.z ?? frame.position.z))
+        .sort((a, b) => a - b);
+      const perTick = steps[Math.floor(steps.length / 2)] ?? Number.NaN;
+      return {
+        passed:
+          !fixture.motion.error &&
+          fixture.motion.lavaSamples >= 20 &&
+          perTick >= 0.0065 &&
+          perTick <= 0.0075,
+        observed: { ...fixture.motion, delta, perTick },
+        expected: "Flowing lava pushes an idle player downstream 0.007 blocks per tick.",
+      };
+    },
+  );
+
+  define(
     "lava-forward",
     "fluids",
     async (player) => {
