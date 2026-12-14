@@ -43,6 +43,12 @@ Install the BedrockOnLinux AppImage and set `BEDROCK_LAUNCHER` if it is not in `
 
 If you need an offline copy of the BedrockOnLinux login files for a local test, run `bun run lab credentials snapshot`. The command copies only its known authentication files from `~/.local/share/bedrock-on-linux` into `.stackanvil/lab/credentials/bedrock-on-linux/`. It creates private directories and files. It does not show or commit their contents. Set `BEDROCK_ON_LINUX_HOME` to change the source.
 
+## Share the native client with other sessions
+
+BedrockOnLinux runs one client per Wine prefix. Every StackAnvil command that starts the native client first takes a lease on its prefix. The lease records the client's process, the worktree that started it, and why. While that process runs, another launch for the same prefix stops and names it. The lease ends when the client exits, so a crashed client does not block later runs. A client that something else started without a lease also blocks a launch, and the error names its process and working directory.
+
+Run `bun run lab leases` to list the current holders. Wait for another session's client to finish. Stop a client only if your session started it. A native replay with its own prefix takes a separate lease, so it can run beside the shared client.
+
 ## Start a reproducible capture
 
 ```bash

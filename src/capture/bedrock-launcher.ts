@@ -1,3 +1,4 @@
+import { launchUnderLease, nativeClientResource } from "../lab/lease.ts";
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync, statSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -57,28 +58,30 @@ export async function launchBedrockDirect(
   await muteBedrockSettings();
   const appDir = launcher.toLowerCase().endsWith(".appimage") ? await prepareLauncher() : undefined;
   await mkdir(dirname(logPath), { recursive: true, mode: 0o700 });
-  const log = openSync(logPath, "a", 0o600);
-  const child = spawn(
-    appDir ? join(appDir, "usr", "python", "bin", "python3.12") : "python3",
-    [
-      join(root, "scripts", "bedrock-wayland.py"),
-      appDir ? join(appDir, "usr", "bin", "bedrock-on-linux") : launcher,
-      "play",
-    ],
-    {
-      cwd: root,
-      detached: true,
-      stdio: ["ignore", log, log],
-      env: {
-        ...nativeWaylandEnvironment(isolated),
-        ...(appDir ? { APPDIR: appDir, APPIMAGE: launcher } : {}),
+  return launchUnderLease(nativeClientResource(), "direct native client", () => {
+    const log = openSync(logPath, "a", 0o600);
+    const child = spawn(
+      appDir ? join(appDir, "usr", "python", "bin", "python3.12") : "python3",
+      [
+        join(root, "scripts", "bedrock-wayland.py"),
+        appDir ? join(appDir, "usr", "bin", "bedrock-on-linux") : launcher,
+        "play",
+      ],
+      {
+        cwd: root,
+        detached: true,
+        stdio: ["ignore", log, log],
+        env: {
+          ...nativeWaylandEnvironment(isolated),
+          ...(appDir ? { APPDIR: appDir, APPIMAGE: launcher } : {}),
+        },
       },
-    },
-  );
-  closeSync(log);
-  child.unref();
-  if (!child.pid) throw new Error("Could not launch BedrockOnLinux.");
-  return { pid: child.pid, log: logPath };
+    );
+    closeSync(log);
+    child.unref();
+    if (!child.pid) throw new Error("Could not launch BedrockOnLinux.");
+    return { pid: child.pid, log: logPath };
+  });
 }
 
 function groupAlive(pid: number): boolean {

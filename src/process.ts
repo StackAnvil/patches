@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { Effect, Schema } from "effect";
+import { Effect, Record, Schema } from "effect";
 import { stringProperty } from "./guards.ts";
 
 /** Runs a program without a shell and resolves with its standard output and error. */
@@ -70,4 +70,22 @@ export function git(args: string[], cwd: string) {
 
 export function gh(args: string[], cwd: string) {
   return command("gh", args, cwd);
+}
+
+// Git exports these to hooks. They would point commands for another repository at the one being pushed.
+const repositoryVariables = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+  "GIT_PREFIX",
+]);
+
+/** The environment without the repository variables that Git sets for hooks. */
+export function scratchEnvironment(): NodeJS.ProcessEnv {
+  return Record.fromEntries(
+    Record.toEntries(process.env).filter(([name]) => !repositoryVariables.has(name)),
+  );
 }

@@ -1,3 +1,4 @@
+import { launchUnderLease, nativeClientResource } from "../lab/lease.ts";
 import { flatpakWaylandArguments } from "../lab/wayland.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, openSync, readdirSync } from "node:fs";
@@ -669,16 +670,25 @@ async function launchNative(
   if (!existsSync(python))
     throw new Error("Prepare BedrockOnLinux with bun run capture prepare-launcher first.");
   const log = join(directory, "native-client.log");
-  const child = service(
-    python,
-    [join(root, "scripts/bedrock-wayland.py"), join(app, "usr/bin/bedrock-on-linux"), "play"],
-    root,
-    log,
-    {
-      ...isolated,
-      BOL_HOME: runtime,
-      APPDIR: app,
-      ...(replayPrefix ? { BOL_WINEPREFIX: replayPrefix } : {}),
+  const nativeEnv = {
+    ...isolated,
+    BOL_HOME: runtime,
+    APPDIR: app,
+    ...(replayPrefix ? { BOL_WINEPREFIX: replayPrefix } : {}),
+  };
+  const { child } = await launchUnderLease(
+    nativeClientResource(nativeEnv),
+    `native replay in ${directory}`,
+    () => {
+      const started = service(
+        python,
+        [join(root, "scripts/bedrock-wayland.py"), join(app, "usr/bin/bedrock-on-linux"), "play"],
+        root,
+        log,
+        nativeEnv,
+      );
+      if (!started.pid) throw new Error("The native client did not start.");
+      return { child: started, pid: started.pid };
     },
   );
   if (!child.pid) throw new Error("The native client did not start.");

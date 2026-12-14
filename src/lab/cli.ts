@@ -12,6 +12,7 @@ import { artifact } from "../client-artifacts.ts";
 import { installPrism, prismInstance as javaInstance } from "../prism.ts";
 import { activeDisplay, displayEnv, ensureDisplay, stopDisplay } from "./display.ts";
 import { vmMain } from "./vm.ts";
+import { listLeases } from "./lease.ts";
 import { isOneOf, parseJson, encodeIndentedJson, optionalEnv } from "../guards.ts";
 import { print, printError } from "../output.ts";
 import { pinnedBedrockRelease } from "../bedrock-release.ts";
@@ -476,6 +477,11 @@ export const mainEffect = Effect.fn("Lab.main")(function* (args?: readonly strin
   if (command === "display" && action === "stop")
     return yield* labIO("main", async () => stopDisplay());
   if (command === "credentials" && action === "snapshot") return yield* snapshotCredentialsEffect();
+  if (command === "leases") {
+    const holders = yield* labIO("leases", async () => listLeases());
+    print(holders.length > 0 ? encodeIndentedJson(holders) : "No lab resource is leased.");
+    return;
+  }
   if (command === "java" && action === "prepare") {
     const instance = yield* labIO("main", async () => installPrism());
     print(instance);
@@ -504,7 +510,7 @@ export const mainEffect = Effect.fn("Lab.main")(function* (args?: readonly strin
   return yield* labError(
     "main",
     new Error(
-      "Usage: bun run lab <doctor|status|credentials snapshot|server start|viaproxy start|java start|up|down|jvm ...|vm ...>",
+      "Usage: bun run lab <doctor|status|leases|credentials snapshot|server start|viaproxy start|java start|up|down|jvm ...|vm ...>",
     ),
   );
 });

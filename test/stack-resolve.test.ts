@@ -12,8 +12,19 @@ afterAll(async () =>
 
 const env = { ...Bun.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_EDITOR: "true" };
 
-async function run(program: string, args: string[], cwd: string, shouldFail = false) {
-  const child = Bun.spawn([program, ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
+async function run(
+  program: string,
+  args: string[],
+  cwd: string,
+  shouldFail = false,
+  extraEnv: Record<string, string> = {},
+) {
+  const child = Bun.spawn([program, ...args], {
+    cwd,
+    env: { ...env, ...extraEnv },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [output, error, code] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
@@ -239,6 +250,44 @@ test("pr deps names an earlier patch whose lines a patch needs", async () => {
   expect(await cli(["pr", "deps", "fixture", "--patch", "0002-second.patch"])).toContain(
     "patches/fixture/upstreamable/0001-first.patch (missing from prerequisites): note.txt",
   );
+}, 600_000);
+
+test("generated checkouts in two worktrees borrow objects from one upstream mirror", async () => {
+  const { checkout, project } = await repositoryFixture();
+  const fixture = join(project, "..");
+  await rm(checkout, { recursive: true, force: true });
+  // Point the GitHub URL of the fixture target at the local upstream.
+  const config = join(fixture, "gitconfig");
+  await writeFile(
+    config,
+    `[url "${join(fixture, "upstream")}"]\n\tinsteadOf = https://github.com/unused/fixture.git\n`,
+  );
+  const second = join(fixture, "second");
+  await git(["worktree", "add", "-q", "--detach", second], project);
+  await symlink(join(projectRoot, "node_modules"), join(second, "node_modules"));
+  const mirror = join(project, ".git", "stackanvil", "mirrors", "unused__fixture.git");
+
+  for (const worktree of [project, second]) {
+    await run(
+      "bun",
+      [join(worktree, "src", "cli.ts"), "stack", "sync", "fixture"],
+      worktree,
+      false,
+      {
+        GIT_CONFIG_GLOBAL: config,
+      },
+    );
+    const alternates = join(
+      worktree,
+      ".worktrees",
+      "fixture",
+      ".git",
+      "objects",
+      "info",
+      "alternates",
+    );
+    expect((await readFile(alternates, "utf8")).trim()).toBe(join(mirror, "objects"));
+  }
 }, 600_000);
 
 const entry = (file: string, group: Entry["group"] = "upstreamable"): Entry => ({

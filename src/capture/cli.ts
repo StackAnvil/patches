@@ -1,3 +1,4 @@
+import { claimLease, nativeClientResource } from "../lab/lease.ts";
 import { nativeWaylandEnvironment, waylandTool, waylandToolEnvironment } from "../lab/wayland.ts";
 import { createCaptureWaylandBuilder } from "./native.ts";
 import {
@@ -320,6 +321,7 @@ async function launchGame(): Promise<void> {
     ].find((value) => existsSync(value));
     if (!systemCa)
       throw new Error("No system CA bundle was found for an isolated proxy trust bundle.");
+    const lease = await claimLease(nativeClientResource(), `capture ${session.id}`);
     await writeFile(bundle, `${await readFile(systemCa, "utf8")}\n${await readFile(ca, "utf8")}`, {
       mode: 0o600,
     });
@@ -345,11 +347,15 @@ async function launchGame(): Promise<void> {
         ...(appDir ? { APPDIR: appDir, APPIMAGE: launcher } : {}),
       },
       async (identity) => {
+        await lease.transfer(identity.pid);
         session.gamePid = identity.pid;
         session.gameStartTicks = identity.startTicks;
         await save(session);
       },
-    );
+    ).catch(async (error: unknown) => {
+      await lease.release();
+      throw error;
+    });
     print(
       `BedrockOnLinux launch started for ${session.id}. Read the private game.log if it stops.`,
     );

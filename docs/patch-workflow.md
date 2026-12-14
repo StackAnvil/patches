@@ -2,6 +2,8 @@
 
 StackAnvil keeps one ordered patch series per upstream project. The source checkout under `.worktrees/<project>` is a disposable Git repository; the `.patch` files and `series.json` in this repository are the saved work. This design comes from Paper's patch workflow, adapted for normal upstream Git repositories and a single upstream PR at a time.
 
+The first `stack sync` of a project in any worktree creates a bare mirror of its upstream under the repository's common Git directory, `.git/stackanvil/mirrors/`. Later checkouts in every worktree borrow its objects through Git alternates, so a new worktree does not clone the upstream from GitHub again. Do not delete a mirror while checkouts use it.
+
 ## What Paper does today
 
 Paper's [current contribution guide](https://github.com/PaperMC/Paper/blob/main/CONTRIBUTING.md) separates patches into `sources`, `resources`, and `features`. Source and resource patches change individual Minecraft files. Feature patches are larger commits that can span files. Contributors run `./gradlew applyPatches`, edit the generated checkout, then run `./gradlew rebuildPatches`. To edit an older feature, they amend or autosquash into its commit, replay later commits, and rebuild the patch files. Paper asks for patch notes in commit bodies when a future maintainer will need the reasoning.

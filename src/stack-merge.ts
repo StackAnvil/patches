@@ -10,7 +10,7 @@ import {
   type Target,
   type UpstreamablePatch,
 } from "./model.ts";
-import { gitCommand } from "./process.ts";
+import { gitCommand, scratchEnvironment } from "./process.ts";
 import {
   activeSession,
   assertReplaceable,
@@ -24,7 +24,6 @@ import {
   extractSnapshot,
   removeScratch,
   runGit,
-  scratchEnvironment,
   scratchRepository,
   seriesFiles,
 } from "./stack-verify.ts";

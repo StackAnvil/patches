@@ -3,18 +3,8 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { Effect, Record } from "effect";
 import { getSeries, getTargets, root, type Target } from "./model.ts";
-import { command, gitCommand } from "./process.ts";
-
-// Git exports these to hooks. They would point scratch commands at the repository being pushed.
-const repositoryVariables = new Set([
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_COMMON_DIR",
-  "GIT_PREFIX",
-]);
+import { command, gitCommand, scratchEnvironment } from "./process.ts";
+import { upstreamMirror } from "./mirror.ts";
 
 const scratchConfig = [
   "user.name=StackAnvil verify",
@@ -22,12 +12,6 @@ const scratchConfig = [
   "commit.gpgSign=false",
   "core.hooksPath=/dev/null",
 ];
-
-export function scratchEnvironment(): NodeJS.ProcessEnv {
-  return Record.fromEntries(
-    Record.toEntries(process.env).filter(([name]) => !repositoryVariables.has(name)),
-  );
-}
 
 /** Runs Git in the scratch repository with the shared Windows long-path setting. */
 export const runGit = (args: string[], cwd: string) =>
@@ -75,21 +59,29 @@ export async function scratchRepository(
       ["clone", "-q", "--shared", "--no-checkout", ...config, editing, directory],
       scratch,
     );
-  else
+  else {
+    // The shared upstream mirror holds the base without a network round trip to GitHub.
+    const mirror =
+      upstream === `https://github.com/${target.upstream}.git`
+        ? await Effect.runPromise(upstreamMirror(target))
+        : undefined;
     await runGit(
-      [
-        "clone",
-        "-q",
-        "--no-checkout",
-        "--single-branch",
-        "--branch",
-        target.baseBranch,
-        ...config,
-        upstream,
-        directory,
-      ],
+      mirror
+        ? ["clone", "-q", "--shared", "--no-checkout", ...config, mirror, directory]
+        : [
+            "clone",
+            "-q",
+            "--no-checkout",
+            "--single-branch",
+            "--branch",
+            target.baseBranch,
+            ...config,
+            upstream,
+            directory,
+          ],
       scratch,
     );
+  }
   return directory;
 }
 

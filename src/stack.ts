@@ -15,6 +15,7 @@ import {
 import { parsePatchMessage } from "./patch-message.ts";
 import { projectPrPatch } from "./pr-patch.ts";
 import { git, gitCommand } from "./process.ts";
+import { upstreamMirror } from "./mirror.ts";
 
 /** Keeps later Git commands in a managed checkout inside the Windows long-path limit. */
 export function configureLongPaths(dir: string) {
@@ -152,10 +153,12 @@ export const cloneIfMissing = Effect.fn("cloneIfMissing")(function* (
   const dir = workdir(id, mode);
   if (!existsSync(join(dir, ".git"))) {
     yield* Effect.promise(() => mkdir(join(root, ".worktrees"), { recursive: true }));
+    const mirror = yield* upstreamMirror(target);
     yield* git(
       [
         "clone",
         ...(process.platform === "win32" ? ["--config", "core.longpaths=true"] : []),
+        ...(mirror ? ["--reference", mirror] : []),
         `https://github.com/${target.upstream}.git`,
         dir,
       ],
