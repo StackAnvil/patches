@@ -627,29 +627,22 @@ async function furnaceQuickMove(ui: Ui): Promise<void> {
 }
 
 async function cookFromBook(ui: Ui, id: GameplayCaseId): Promise<void> {
-  const window = { ...(await javaWindow(ui)), containerScale: 2 };
-  let offset = 0;
-  const panel = async (candidate: number) => {
+  const window = await javaWindow(ui);
+  // The authored cooking panel opens at UI scale 1 with its recipe book beside it. Offsets are
+  // pixels from the window center, measured on the 854x480 Java window.
+  const opened = async () => {
     const pixels = await Promise.all(
       (
         [
-          [5, 15],
-          [170, 15],
-          [5, 161],
-          [170, 161],
+          [-7, -78],
+          // The top-right corner can sit under a toast.
+          [157, -25],
+          [-7, 76],
+          [157, 76],
         ] as const
-      ).map(async ([x, y]) => {
-        const point = containerPoint(window, 176, 166, x, y);
-        return (
-          await ui([
-            "ui",
-            "pixel",
-            String(point[0] + candidate / (window.width - 1)),
-            String(point[1]),
-            "--client",
-            "java",
-          ])
-        )
+      ).map(async ([dx, dy]) => {
+        const [x, y] = nativePanelPoint(window, dx, dy);
+        return (await ui(["ui", "pixel", String(x), String(y), "--client", "java"]))
           .trim()
           .split(/\s+/u)
           .map(Number);
@@ -659,17 +652,9 @@ async function cookFromBook(ui: Ui, id: GameplayCaseId): Promise<void> {
       (pixel) => pixel.length === 3 && pixel.every((channel) => Math.abs(channel - 198) <= 2),
     );
   };
-  const click = async (x: number, y: number) => {
-    const point = containerPoint(window, 176, 166, x, y);
-    await ui([
-      "ui",
-      "click",
-      String(point[0] + offset / (window.width - 1)),
-      String(point[1]),
-      "left",
-      "--client",
-      "java",
-    ]);
+  const click = async (dx: number, dy: number) => {
+    const [x, y] = nativePanelPoint(window, dx, dy);
+    await ui(["ui", "click", String(x), String(y), "left", "--client", "java"]);
   };
   const screenshot = (phase: string) =>
     ui([
@@ -682,35 +667,18 @@ async function cookFromBook(ui: Ui, id: GameplayCaseId): Promise<void> {
       screenshotDirectory,
     ]);
   await uiKey(ui, "2");
-  let opened = false;
-  for (let attempt = 0; attempt < 8 && !opened; attempt++) {
+  let open = false;
+  for (let attempt = 0; attempt < 8 && !open; attempt++) {
     await uiMouse(ui, "right");
     await Bun.sleep(500);
-    for (const candidate of [0, 154]) {
-      if (await panel(candidate)) {
-        offset = candidate;
-        opened = true;
-        break;
-      }
-    }
+    open = await opened();
   }
-  if (!opened) throw new Error("The cooking panel did not open after right click.");
+  if (!open) throw new Error("The cooking panel did not open after right click.");
   await screenshot("open");
-  if (offset === 0) {
-    await click(20, 34);
-    await Bun.sleep(500);
-    if (!(await panel(154))) throw new Error("The Java cooking recipe book did not open.");
-    offset = 154;
-  }
-  await ui([
-    "ui",
-    "click",
-    String((window.width / 2 - 188) / window.width),
-    String((window.height / 2 - 126) / window.height),
-    "left",
-    "--client",
-    "java",
-  ]);
+  // The book opens on a category tab; its search field shows only on the search tab.
+  await click(-32, -93);
+  await Bun.sleep(300);
+  await click(-110, -57);
   await ui([
     "ui",
     "type",
@@ -720,26 +688,12 @@ async function cookFromBook(ui: Ui, id: GameplayCaseId): Promise<void> {
   ]);
   await Bun.sleep(500);
   await screenshot("filtered");
-  await ui([
-    "ui",
-    "click",
-    String((window.width / 2 - 273) / window.width),
-    String((window.height / 2 - 80) / window.height),
-    "left",
-    "--client",
-    "java",
-  ]);
+  await click(-147, -36);
   await Bun.sleep(1500);
   await screenshot("progress");
   await Bun.sleep(11_000);
   await screenshot("complete");
-  await click(20, 34);
-  await Bun.sleep(300);
-  if (!(await panel(0)))
-    throw new Error("The cooking recipe book did not close before output transfer.");
-  offset = 0;
-  const output = containerPoint(window, 176, 166, 116, 35);
-  await shiftClickAt(ui, output[0] + offset / (window.width - 1), output[1]);
+  await shiftClickAt(ui, ...nativePanelPoint(window, 107, -41));
   await Bun.sleep(500);
   await screenshot("empty");
   await uiKey(ui, "Escape");
