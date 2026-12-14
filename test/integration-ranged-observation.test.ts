@@ -7,23 +7,35 @@ function chargedShot(): RangedObservation {
     projectiles: [{ id: "owned-arrow", tick: 36, type: "minecraft:arrow", speed: 3 }] };
 }
 
-test("server slot changes cancel charging and require a later use from the replacement stack", () => {
+test("a server slot change cancels charging and the held use throws the replacement stack before the next press", () => {
   const ranged = { ...chargedShot(), remainingCount: 4, projectiles: [],
     events: [{ action: "start" as const, tick: 10 }, { action: "stop" as const, tick: 15 }],
     slots: [{ slot: 0, tick: 10 }, { slot: 1, tick: 15 }] };
+  const snowball = (id: string, tick: number) => ({ id, tick, type: "minecraft:snowball", speed: 1.5 });
   const switched: ServerSlotUse = { pending: true, selection: { tick: 14, from: 0, to: 1 },
-    followup: { item: "minecraft:snowball", ammunition: "minecraft:snowball", initialCount: 4, remainingCount: 3,
-      events: [{ action: "use", tick: 20 }], projectiles: [{ id: "owned-snowball", tick: 20, type: "minecraft:snowball", speed: 1.5 }] } };
+    followup: { item: "minecraft:snowball", ammunition: "minecraft:snowball", initialCount: 4, remainingCount: 2,
+      events: [{ action: "use", tick: 17 }, { action: "use", tick: 27 }],
+      projectiles: [snowball("held", 17), snowball("pressed", 27)] } };
   expect(serverSlotUsePasses(ranged, switched)).toBe(true);
-  for (const selection of [undefined, { tick: 10, from: 0, to: 1 }, { tick: 21, from: 0, to: 1 },
+  for (const selection of [undefined, { tick: 10, from: 0, to: 1 }, { tick: 17, from: 0, to: 1 },
     { tick: 14, from: 2, to: 1 }, { tick: 14, from: 0, to: 2 }]) {
     expect(serverSlotUsePasses(ranged, { ...switched, selection })).toBe(false);
   }
   expect(serverSlotUsePasses({ ...ranged, remainingCount: 3 }, switched)).toBe(false);
   expect(serverSlotUsePasses({ ...ranged, slots: [{ slot: 1, tick: 13 }] }, switched)).toBe(false);
-  expect(serverSlotUsePasses(ranged, { ...switched, followup: { ...switched.followup, remainingCount: 4 } })).toBe(false);
+  // Only the later press threw: the held use stopped with the bow.
+  expect(serverSlotUsePasses(ranged, { ...switched, followup: { ...switched.followup, remainingCount: 3,
+    events: [{ action: "use", tick: 27 }], projectiles: [snowball("pressed", 27)] } })).toBe(false);
+  // A held use that repeats at 200 ms before release still passes.
+  expect(serverSlotUsePasses(ranged, { ...switched, followup: { ...switched.followup, remainingCount: 1,
+    events: [{ action: "use", tick: 17 }, { action: "use", tick: 21 }, { action: "use", tick: 28 }],
+    projectiles: [snowball("held", 17), snowball("repeat", 21), snowball("pressed", 28)] } })).toBe(true);
+  // The held use started too late after the switch.
   expect(serverSlotUsePasses(ranged, { ...switched, followup: { ...switched.followup,
-    projectiles: [{ ...switched.followup.projectiles[0]!, type: "minecraft:arrow" }] } })).toBe(false);
+    events: [{ action: "use", tick: 21 }, { action: "use", tick: 31 }],
+    projectiles: [snowball("held", 21), snowball("pressed", 31)] } })).toBe(false);
+  expect(serverSlotUsePasses(ranged, { ...switched, followup: { ...switched.followup,
+    projectiles: [snowball("held", 17), { ...snowball("pressed", 27), type: "minecraft:arrow" }] } })).toBe(false);
 });
 
 test("a shot requires an ordered use cycle, one moving projectile, and one consumed arrow", () => {

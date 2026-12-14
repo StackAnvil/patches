@@ -93,7 +93,6 @@ export interface ServerSlotUse {
   followup: RangedObservation;
 }
 
-/** A forced switch must cancel charging and preserve use of the newly selected stack. */
 /** Distance between the largest and smallest value. Like `Math.max() - Math.min()`, no values give `-Infinity`. */
 export function spread(values: readonly number[]): number {
   return Arr.isReadonlyArrayNonEmpty(values)
@@ -101,28 +100,42 @@ export function spread(values: readonly number[]): number {
     : -Infinity;
 }
 
+/**
+ * A forced switch must cancel charging. Native 1.26.60.5 keeps the held use on the newly selected stack: it throws
+ * a snowball within a few ticks of the switch while the button is still down, repeating every 200 ms until release,
+ * and the later press throws one more.
+ */
 export function serverSlotUsePasses(
   ranged: RangedObservation,
   switched: ServerSlotUse | undefined,
 ): boolean {
-  if (
-    !switched?.selection ||
-    !rangedObservationPasses("cancel", ranged) ||
-    !rangedObservationPasses("throw", switched.followup)
-  )
-    return false;
+  if (!switched?.selection || !rangedObservationPasses("cancel", ranged)) return false;
   const selection = switched.selection;
+  const { followup } = switched;
   const start = ranged.events.find((event) => event.action === "start");
-  const use = switched.followup.events.find((event) => event.action === "use");
-  if (!start || !use) return false;
+  const uses = followup.events.filter((event) => event.action === "use").map((event) => event.tick);
+  const pressed = uses.at(-1);
+  const held = uses.slice(0, -1);
+  const first = held[0];
+  if (!start || pressed === undefined || first === undefined) return false;
   return (
+    !followup.error &&
+    followup.initialCount - followup.remainingCount === uses.length &&
+    followup.projectiles.length === uses.length &&
+    followup.projectiles.every((projectile) => projectile.type === followup.item) &&
     Number.isInteger(selection.tick) &&
     selection.tick > start.tick &&
     selection.from === 0 &&
     selection.to === 1 &&
-    use.tick > selection.tick &&
+    first > selection.tick &&
+    first <= selection.tick + 6 &&
+    held.every((tick, index) => {
+      const gap = tick - (held[index - 1] ?? tick - 4);
+      return Num.between(gap, { minimum: 4, maximum: 5 });
+    }) &&
+    pressed - (held.at(-1) ?? first) >= 6 &&
     !!ranged.slots?.some(
-      (entry) => entry.slot === 1 && entry.tick >= selection.tick && entry.tick <= use.tick,
+      (entry) => entry.slot === 1 && entry.tick >= selection.tick && entry.tick <= first,
     )
   );
 }
