@@ -26,6 +26,17 @@ own prediction and admission.
 A dragon part reports its hit relative to the dragon, because ViaBedrock
 resolves the part id to the dragon and adds the dragon's position.
 
+The add-on reads the interact text from ViaBedrock's interact_text
+channel, so the decision also works behind ViaProxy, where the client
+has no ViaBedrock connection to read. BDS sends the text only when it
+changes, so a session starts with none.
+
+A fishing rod supplies its own interact text, action.interact.fishing,
+over a mob: native 1.26.60.5 returns it from an item override at
+0x147bb1520, not from an actor interaction. Native casts on a tap at a
+cow with that text, and the fishing-entity-reel case now casts and
+reels on the Java route too.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -84,10 +95,10 @@ index 63432c1b5c347800d3a8550e64cef786b10ef5a5..ff1b8e8e9f0ab88cf0180bb84b6ff4df
          BedrockItemUse.attempted();
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockActorUse.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockActorUse.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4729aad5ee355aa4f54b7c4c9b3a15369694befb
+index 0000000000000000000000000000000000000000..72c88ec068ff0a50d67757060a6edf1b0b49bb09
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockActorUse.java
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,93 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -95,8 +106,6 @@ index 0000000000000000000000000000000000000000..4729aad5ee355aa4f54b7c4c9b3a1536
 + */
 +package com.viaversion.viafabricplus.bedrock.input;
 +
-+import com.viaversion.viafabricplus.ViaFabricPlus;
-+import com.viaversion.viaversion.api.connection.UserConnection;
 +import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
@@ -111,7 +120,6 @@ index 0000000000000000000000000000000000000000..4729aad5ee355aa4f54b7c4c9b3a1536
 +import net.minecraft.world.phys.EntityHitResult;
 +import net.minecraft.world.phys.Vec3;
 +import net.raphimc.viabedrock.api.model.HoveredActor;
-+import net.raphimc.viabedrock.protocol.storage.EntityTracker;
 +
 +/**
 + * Native actor use. A native 1.26.60.5 client reports the actor under its crosshair, and the server answers with the
@@ -120,15 +128,25 @@ index 0000000000000000000000000000000000000000..4729aad5ee355aa4f54b7c4c9b3a1536
 + * wheat (text {@code action.interact.feed}), a bucket on a cow and an empty hand sent only the actor use.
 + */
 +public final class BedrockActorUse {
++    private static final String FISHING_TEXT = "action.interact.fishing";
 +    private static int reported = HoveredActor.NONE.javaEntityId();
++    // The server sends the text only when it changes, so a session starts without one.
++    private static String interactText = "";
 +
 +    private BedrockActorUse() {}
 +
 +    public static void register() {
 +        PayloadTypeRegistry.serverboundPlay().register(HoveredActorPayload.TYPE, HoveredActorPayload.CODEC);
++        PayloadTypeRegistry.clientboundPlay().register(InteractTextPayload.TYPE, InteractTextPayload.CODEC);
++        ClientPlayNetworking.registerGlobalReceiver(InteractTextPayload.TYPE, (payload, context) -> interactText = payload.text());
 +        ClientTickEvents.END_CLIENT_TICK.register(BedrockActorUse::reportHoveredActor);
-+        ClientPlayConnectionEvents.INIT.register((listener, client) -> reported = HoveredActor.NONE.javaEntityId());
-+        ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> reported = HoveredActor.NONE.javaEntityId());
++        ClientPlayConnectionEvents.INIT.register((listener, client) -> reset());
++        ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> reset());
++    }
++
++    private static void reset() {
++        reported = HoveredActor.NONE.javaEntityId();
++        interactText = "";
 +    }
 +
 +    /** Sends the crosshair actor when it changes, as the native client does before a use. */
@@ -160,21 +178,19 @@ index 0000000000000000000000000000000000000000..4729aad5ee355aa4f54b7c4c9b3a1536
 +    public static InteractionResult result(final Entity entity, final InteractionHand hand, final ItemStack item,
 +                                           final InteractionResult result) {
 +        return entity instanceof Interaction && result instanceof InteractionResult.Success
-+            && continuesToAirUse(hand, item.isEmpty(), interactText()) ? InteractionResult.PASS : result;
++            && continuesToAirUse(hand, item.isEmpty(), BedrockInputPermissions.isBedrockConnection() ? interactText : null)
++            ? InteractionResult.PASS : result;
 +    }
 +
++    /**
++     * The fishing rod supplies its own interact text over a mob (native 1.26.60.5 item override 0x147bb1520), so the
++     * text names no actor interaction. Native casts the rod on a tap at a cow whose text is {@value #FISHING_TEXT}.
++     */
 +    static boolean continuesToAirUse(final InteractionHand hand, final boolean emptyHand, final String interactText) {
-+        return hand == InteractionHand.MAIN_HAND && !emptyHand && interactText != null && interactText.isEmpty();
++        return hand == InteractionHand.MAIN_HAND && !emptyHand && interactText != null
++            && (interactText.isEmpty() || FISHING_TEXT.equals(interactText));
 +    }
 +
-+    private static String interactText() {
-+        if (!BedrockInputPermissions.isBedrockConnection()) {
-+            return null;
-+        }
-+        final UserConnection connection = ViaFabricPlus.api().userConnection();
-+        final EntityTracker tracker = connection == null ? null : connection.get(EntityTracker.class);
-+        return tracker == null || tracker.getClientPlayer() == null ? null : tracker.getClientPlayer().interactText();
-+    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/HoveredActorPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/HoveredActorPayload.java
 new file mode 100644
@@ -206,12 +222,43 @@ index 0000000000000000000000000000000000000000..716ee705765dc128cfc248b481a20bf7
 +        return TYPE;
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/InteractTextPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/InteractTextPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..82e53e9f68172fa49298ac806b214478cc6ea0a3
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/InteractTextPayload.java
+@@ -0,0 +1,25 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.input;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.ByteBufCodecs;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.HoveredActor;
++
++/** The server's interact text for the hovered actor and held item, empty when the server offers no interaction. */
++public record InteractTextPayload(String text) implements CustomPacketPayload {
++    public static final Type<InteractTextPayload> TYPE = new Type<>(Identifier.parse(HoveredActor.INTERACT_TEXT_CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, InteractTextPayload> CODEC =
++        ByteBufCodecs.STRING_UTF8.map(InteractTextPayload::new, InteractTextPayload::text).cast();
++
++    @Override
++    public Type<InteractTextPayload> type() {
++        return TYPE;
++    }
++}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockActorUseTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockActorUseTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d889f571a7bd8dcdd876707f886a2f15cf390ba4
+index 0000000000000000000000000000000000000000..3ebace0528c5e63a6cd98d5b2ad5cf16ab8106a7
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/input/BedrockActorUseTest.java
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,26 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -232,6 +279,7 @@ index 0000000000000000000000000000000000000000..d889f571a7bd8dcdd876707f886a2f15
 +        // Native 1.26.60.5 captures on a cow and a husk.
 +        assertTrue(BedrockActorUse.continuesToAirUse(InteractionHand.MAIN_HAND, false, ""), "stone");
 +        assertFalse(BedrockActorUse.continuesToAirUse(InteractionHand.MAIN_HAND, false, "action.interact.feed"), "wheat");
++        assertTrue(BedrockActorUse.continuesToAirUse(InteractionHand.MAIN_HAND, false, "action.interact.fishing"), "fishing rod");
 +        assertFalse(BedrockActorUse.continuesToAirUse(InteractionHand.MAIN_HAND, true, ""), "empty hand");
 +        // Without the Bedrock connection state the Java result stands.
 +        assertFalse(BedrockActorUse.continuesToAirUse(InteractionHand.MAIN_HAND, false, null));
