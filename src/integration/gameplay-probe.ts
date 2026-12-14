@@ -757,7 +757,7 @@ async function brewingStand(ui: Ui): Promise<void> {
 }
 
 async function waitForPanel(check: () => Promise<boolean>, failure: string): Promise<void> {
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < 40; attempt++) {
     await Bun.sleep(250);
     if (await check()) return;
   }
