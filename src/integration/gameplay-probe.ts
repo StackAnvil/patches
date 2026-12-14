@@ -366,6 +366,18 @@ async function shiftClickGui(
   await shiftClickAt(ui, x, y);
 }
 
+/**
+ * A point in an authored native workstation panel, which opens beside its recipe book at
+ * UI scale 1. Offsets are pixels from the window center; the first hotbar slot is at (3, 70).
+ */
+function nativePanelPoint(
+  window: { width: number; height: number },
+  dx: number,
+  dy: number,
+): [number, number] {
+  return [(window.width / 2 + dx) / window.width, (window.height / 2 + dy) / window.height];
+}
+
 async function craftSticksManually(ui: Ui): Promise<void> {
   await uiMouse(ui, "right");
   await Bun.sleep(500);
@@ -421,15 +433,19 @@ async function craftSticksInBulk(ui: Ui): Promise<void> {
   await uiMouse(ui, "right");
   await Bun.sleep(500);
   const window = await javaWindow(ui);
-  await clickGui(ui, window, 176, 166, 16, 150);
-  for (const y of [26, 44]) {
+  const click = (dx: number, dy: number, button: "left" | "right" = "left") => {
+    const [x, y] = nativePanelPoint(window, dx, dy);
+    return ui(["ui", "click", String(x), String(y), button, "--client", "java"]);
+  };
+  await click(3, 70);
+  for (const dy of [-58, -40]) {
     for (let count = 0; count < 4; count++) {
-      await clickGui(ui, window, 176, 166, 38, y, "right");
+      await click(25, dy, "right");
       await Bun.sleep(150);
     }
   }
   await Bun.sleep(350);
-  await shiftClickGui(ui, window, 176, 166, 132, 44);
+  await shiftClickAt(ui, ...nativePanelPoint(window, 122, -38));
   await Bun.sleep(500);
   await uiKey(ui, "Escape");
 }
@@ -599,7 +615,7 @@ async function furnaceQuickMove(ui: Ui): Promise<void> {
   await uiMouse(ui, "right");
   await Bun.sleep(500);
   const window = await javaWindow(ui);
-  await shiftClickGui(ui, window, 176, 166, 16, 150);
+  await shiftClickAt(ui, ...nativePanelPoint(window, 3, 70));
   await Bun.sleep(500);
   await uiKey(ui, "Escape");
 }
