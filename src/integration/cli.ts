@@ -196,8 +196,8 @@ const javaServerEffect = Effect.fn("Integration.javaServer")(function* (
   dir: string,
   geyser: boolean = false,
 ) {
-  const port = yield* tcpPort;
-  const bedrockPort = geyser ? yield* udpPort : undefined;
+  const port = yield* tcpPort("integration Java server");
+  const bedrockPort = geyser ? yield* udpPort("integration Geyser listener") : undefined;
   const home = join(dir, geyser ? "geyser-server" : "java-server");
   yield* labIO("javaServer", async () => mkdir(home, { recursive: true, mode: 0o700 }));
   const jar = bedrockPort
@@ -273,7 +273,8 @@ const bedrockServerEffect = Effect.fn("Integration.bedrockServer")(function* (
     );
   const home = join(dir, name);
   yield* retainServerDependencies(() => copyBedrockServerInstallation(source, home));
-  const port = yield* udpPort;
+  // Bedrock binds server-portv6 as well, so lease the port after this one too.
+  const port = yield* udpPort("integration Bedrock server", 2);
   const properties = yield* textFileEffect(join(source, "server.properties"));
   let changed = properties;
   for (const [key, value] of Record.toEntries({
@@ -371,7 +372,7 @@ const viaProxyEffect = Effect.fn("Integration.viaProxy")(function* (
       "viaProxy",
       new Error(`ViaProxy missing: ${jar}. Run bun run build viaproxy.`),
     );
-  const port = yield* tcpPort;
+  const port = yield* tcpPort("integration ViaProxy");
   const log = join(dir, `${name}.log`);
   const home = join(dir, homeName);
   yield* labIO("viaProxy", async () => mkdir(home, { recursive: true, mode: 0o700 }));

@@ -12,7 +12,7 @@ import { artifact } from "../client-artifacts.ts";
 import { installPrism, prismInstance as javaInstance } from "../prism.ts";
 import { activeDisplay, displayEnv, ensureDisplay, stopDisplay } from "./display.ts";
 import { vmMain } from "./vm.ts";
-import { listLeases } from "./lease.ts";
+import { claimLease, listLeases, type Lease } from "./lease.ts";
 import { isOneOf, parseJson, encodeIndentedJson, optionalEnv } from "../guards.ts";
 import { print, printError } from "../output.ts";
 import { pinnedBedrockRelease } from "../bedrock-release.ts";
@@ -99,7 +99,10 @@ const saveEffect = Effect.fn("Lab.save")(function* (entries: Managed) {
     writeFile(processFile, `${JSON.stringify(entries, null, 2)}\n`, { mode: 0o600 }),
   );
 }, Effect.uninterruptible);
-const matchingProcessesEffect = Effect.fn("Lab.matchingProcesses")(function* (service: Service) {
+const matchingProcessesEffect = Effect.fn("Lab.matchingProcesses")(function* (
+  service: Service,
+  argument?: string,
+) {
   const output = yield* labExecute("ps", ["-eo", "pid=,args="], { maxBuffer: 4 * 1024 * 1024 });
   const pattern =
     service === "server"
@@ -109,7 +112,10 @@ const matchingProcessesEffect = Effect.fn("Lab.matchingProcesses")(function* (se
         : /^\S*java(?:\s|$).*\borg\.prismlauncher\.EntryPoint\b/u;
   return output.stdout.split("\n").flatMap((line) => {
     const [, pid, commandLine] = /^\s*(\d+)\s+(.+)$/u.exec(line) ?? [];
-    return pid !== undefined && commandLine !== undefined && pattern.test(commandLine)
+    return pid !== undefined &&
+      commandLine !== undefined &&
+      pattern.test(commandLine) &&
+      (argument === undefined || commandLine.split(/\s+/u).includes(argument))
       ? [Number(pid)]
       : [];
   });
@@ -193,13 +199,32 @@ const serviceCommandEffect = Effect.fn("Lab.serviceCommand")(function* (
     cwd: root,
   };
 });
+/**
+ * Names what a lab service holds on this host. The server runs in place in its install, with that
+ * install's world and port. ViaProxy listens on its bind address.
+ */
+function serviceResource(service: Service, command: { args: string[]; cwd: string }) {
+  if (service === "server") return `bedrock-server:${command.cwd}`;
+  if (service !== "viaproxy") return undefined;
+  const bind = command.args[command.args.indexOf("--bind-address") + 1] ?? "";
+  const port = /:(\d+)$/u.exec(bind)?.[1];
+  return port ? `port:tcp:${port}` : undefined;
+}
 const startEffect = Effect.fn("Lab.start")(function* (service: Service) {
   const entries = yield* managedEffect();
   if (entries[service] && managedAlive(entries[service])) {
     print(`${service} is already running under this lab (PID ${entries[service].pid}).`);
     return;
   }
-  const external = yield* matchingProcessesEffect(service);
+  // The server lease below also finds an unleased server of the same install, and a ViaProxy
+  // counts only on the same bind address. Integration servers and proxies use their own copies
+  // and ports, so they do not block the lab.
+  const viaProxyBind =
+    service === "viaproxy"
+      ? ((yield* optionalEnv("STACKANVIL_VIAPROXY_BIND")) ?? "127.0.0.1:25568")
+      : undefined;
+  const external =
+    service === "server" ? [] : yield* matchingProcessesEffect(service, viaProxyBind);
   if (external.length > 0) {
     print(
       `${service} is already running outside this lab (PID ${external.join(", ")}). It will not be restarted or stopped by the lab.`,
@@ -226,6 +251,10 @@ const startEffect = Effect.fn("Lab.start")(function* (service: Service) {
     command.env = environment;
   }
   yield* labIO("start", async () => mkdir(privateRoot, { recursive: true, mode: 0o700 }));
+  const resource = serviceResource(service, command);
+  const lease: Lease | undefined = resource
+    ? yield* labIO("start", async () => claimLease(resource, `lab ${service}`))
+    : undefined;
   let retained = false;
   // A successful registry write transfers ownership to the persistent lab.
   return yield* Effect.acquireUseRelease(
@@ -247,7 +276,9 @@ const startEffect = Effect.fn("Lab.start")(function* (service: Service) {
     (child) =>
       Effect.gen(function* () {
         child.unref();
-        if (!child.pid) return yield* labError("start", new Error(`Could not start ${service}.`));
+        const pid = child.pid;
+        if (!pid) return yield* labError("start", new Error(`Could not start ${service}.`));
+        if (lease) yield* labIO("start", async () => lease.transfer(pid));
         yield* Effect.sleep(1500);
         if (!alive(child.pid))
           return yield* labError(
@@ -265,20 +296,23 @@ const startEffect = Effect.fn("Lab.start")(function* (service: Service) {
         print(`Started ${service} (PID ${child.pid}).`);
       }),
     ({ pid }) =>
-      retained || !pid
+      retained
         ? Effect.void
-        : Effect.gen(function* () {
-            yield* labValue("stop unrecorded service", () => {
-              if (groupAlive(pid)) process.kill(-pid, "SIGINT");
-            });
-            for (let attempt = 0; attempt < 40 && groupAlive(pid); attempt++)
-              yield* Effect.sleep(250);
-            if (groupAlive(pid))
-              return yield* labError(
-                "stop unrecorded service",
-                new Error(`Unrecorded service process group ${pid} remains alive.`),
-              );
-          }).pipe(Effect.orDie),
+        : !pid
+          ? labIO("release lease", async () => lease?.release()).pipe(Effect.orDie)
+          : Effect.gen(function* () {
+              yield* labValue("stop unrecorded service", () => {
+                if (groupAlive(pid)) process.kill(-pid, "SIGINT");
+              });
+              for (let attempt = 0; attempt < 40 && groupAlive(pid); attempt++)
+                yield* Effect.sleep(250);
+              if (groupAlive(pid))
+                return yield* labError(
+                  "stop unrecorded service",
+                  new Error(`Unrecorded service process group ${pid} remains alive.`),
+                );
+              if (lease) yield* labIO("release lease", async () => lease.release());
+            }).pipe(Effect.orDie),
   );
 });
 const stopEffect = Effect.fn("Lab.stop")(function* (service: Service) {

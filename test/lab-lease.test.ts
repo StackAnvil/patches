@@ -1,8 +1,11 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createSocket } from "node:dgram";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { leasePorts } from "../src/integration/ports.ts";
+import { displayClients } from "../src/lab/display.ts";
 import { claimLease, listLeases, nativeClientResource } from "../src/lab/lease.ts";
 
 const directories: string[] = [];
@@ -31,6 +34,17 @@ function sleeper(): number {
   return child.pid;
 }
 
+/** Starts `command` in the background of a shell that exits, so the test is not its ancestor. */
+async function stray(command: string, env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  const starter = spawn("sh", ["-c", `${command} >/dev/null 2>&1 & echo $!`], {
+    env,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const pid = Number((await new Response(starter.stdout as never).text()).trim());
+  processes.push(pid);
+  return pid;
+}
+
 test("a native client lease names its holder until the client exits", async () => {
   const directory = await scratch();
   const resource = nativeClientResource({ BOL_HOME: join(directory, "bol") });
@@ -54,16 +68,80 @@ test("a native client lease names its holder until the client exits", async () =
 test("a lease refuses a native client that another tool started without one", async () => {
   const directory = await scratch();
   const home = join(directory, "bol");
-  // The inner shell outlives its parent, so no lease holder is among its ancestors.
-  const starter = spawn(
-    "sh",
-    ["-c", 'sh -c "sleep 60; :" stray/bedrock-on-linux play >/dev/null 2>&1 & echo $!'],
-    { env: { ...process.env, BOL_HOME: home }, stdio: ["ignore", "pipe", "ignore"] },
-  );
-  const pid = Number((await new Response(starter.stdout as never).text()).trim());
-  processes.push(pid);
+  const pid = await stray('sh -c "sleep 60; :" stray/bedrock-on-linux play', {
+    ...process.env,
+    BOL_HOME: home,
+  });
 
   await expect(
     claimLease(nativeClientResource({ BOL_HOME: home }), "session", directory),
-  ).rejects.toThrow(`runs without a lease: process ${pid}`);
+  ).rejects.toThrow(`in use without a lease: process ${pid}`);
+});
+
+test("a Bedrock server install that runs without a lease cannot be leased", async () => {
+  const directory = await scratch();
+  const home = join(directory, "server");
+  await mkdir(home);
+  const sleep = Bun.which("sleep");
+  if (!sleep) throw new Error("sleep is missing");
+  await symlink(sleep, join(home, "bedrock_server"));
+  const pid = await stray(`${join(home, "bedrock_server")} 60`);
+
+  await expect(claimLease(`bedrock-server:${home}`, "lab server", directory)).rejects.toThrow(
+    `in use without a lease: process ${pid}`,
+  );
+  await expect(
+    claimLease(`bedrock-server:${join(directory, "other")}`, "lab server", directory),
+  ).resolves.toBeDefined();
+});
+
+test("a port pick skips ports that another session leased or bound", async () => {
+  const directory = await scratch();
+  const elsewhere = await scratch();
+  const real = () => leasePorts("udp", "fresh", 1, undefined, elsewhere);
+  const leased = await leasePorts("udp", "first session", 1, real, directory);
+  const bound = createSocket("udp4");
+  await new Promise<void>((resolve) => {
+    bound.bind(0, "127.0.0.1", resolve);
+  });
+  const busy = bound.address().port;
+  const picks = [leased - 1, busy];
+  try {
+    // A Bedrock server pair that starts below the leased port overlaps it.
+    const port = await leasePorts(
+      "udp",
+      "Bedrock server",
+      2,
+      async () => picks.shift() ?? real(),
+      directory,
+    );
+    expect([leased - 1, busy]).not.toContain(port);
+    expect([leased, busy]).not.toContain(port + 1);
+    expect((await listLeases(directory)).map(({ purpose }) => purpose).toSorted()).toEqual([
+      "Bedrock server",
+      "Bedrock server",
+      "first session",
+    ]);
+  } finally {
+    bound.close();
+  }
+});
+
+test("display stop counts a client that another session left on the display", async () => {
+  const directory = await scratch();
+  const display = join(directory, "wayland-1");
+  await writeFile(display, "");
+  const pid = await stray("sleep 60", { ...process.env, WAYLAND_DISPLAY: display });
+  const state = {
+    backend: "wayland" as const,
+    pid: 1,
+    display,
+    runtime: directory,
+    socket: join(directory, "sway.sock"),
+  };
+
+  expect((await displayClients(state)).map((client) => client.pid)).toEqual([pid]);
+  process.kill(pid, "SIGKILL");
+  await Bun.sleep(100);
+  expect(await displayClients(state)).toEqual([]);
 });

@@ -9,6 +9,7 @@ import { nativeWaylandEnvironment, waylandTool, waylandToolEnvironment } from ".
 import { Schema } from "effect";
 import { errorCode, parseJson } from "../guards.ts";
 import { print } from "../output.ts";
+import { findProcesses } from "./lease.ts";
 import { execFileAsync as execute } from "../process.ts";
 
 const privateRoot = join(root, ".stackanvil", "lab");
@@ -462,12 +463,36 @@ interface DisplayGuard {
   audioModule: (id: number) => Promise<void>;
 }
 
+/**
+ * Lists the clients on this display that the current process did not start, such as a game that
+ * another session in this worktree runs. The display's own services do not count.
+ */
+export async function displayClients(state: DisplayState) {
+  const services = [state.pid, state.inputPid, state.audioPid].filter((pid) => pid !== undefined);
+  return findProcesses(
+    ({ env }) => env["WAYLAND_DISPLAY"] === state.display || env["SWAYSOCK"] === state.socket,
+    [process.pid, ...services],
+  );
+}
+
 export async function stopDisplay(guard?: DisplayGuard): Promise<void> {
   const state = await savedDisplay();
   if (!state) {
     print("Private Wayland display is stopped.");
     return;
   }
+  // Wine keeps its server for a few seconds after a client exits.
+  let clients = await displayClients(state);
+  for (let attempt = 0; attempt < 20 && clients.length > 0; attempt++) {
+    await Bun.sleep(500);
+    clients = await displayClients(state);
+  }
+  if (clients.length > 0)
+    throw new Error(
+      `The private display still has clients that this command did not start: ${clients
+        .map(({ pid, cwd, command }) => `process ${pid} in ${cwd} (${command.slice(0, 80)})`)
+        .join(", ")}. Wait for them, or stop them if your session started them.`,
+    );
   await releaseDisplay(state, guard);
   await rm(state.runtime, { recursive: true, force: true });
   await rm(stateFile, { force: true });

@@ -136,7 +136,7 @@ function service(
   if (javaCleanup && child.pid) javaCleanup.capture(child.pid);
   return child;
 }
-const port = () => Effect.runPromise(tcpPortEffect);
+const port = (purpose: string) => Effect.runPromise(tcpPortEffect(purpose));
 async function ready(child: ChildProcess, file: string, pattern: RegExp): Promise<void> {
   const until = Date.now() + 60_000;
   while (Date.now() < until) {
@@ -1031,7 +1031,7 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
           ]);
       }
       // Every replay client reaches ReplayServer through TCP HTTP NetherNet signaling.
-      const replayPort = await port();
+      const replayPort = await port("replay relay");
       const log = join(directory, "replay.log");
       replayServer = service(
         "java",
@@ -1050,7 +1050,7 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
       target = `nethernet://127.0.0.1:${replayPort}`;
     }
     if (target === undefined) throw new Error("Unknown server.");
-    const bind = client === "addon" ? undefined : await port();
+    const bind = client === "addon" ? undefined : await port("replay ViaProxy");
     const proxyLog = join(directory, "proxy.log");
     let child: ChildProcess | undefined;
     if (client === "proxy") {

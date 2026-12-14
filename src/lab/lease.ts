@@ -8,9 +8,11 @@ import { encodeIndentedJson, errorCode, parseJson } from "../guards.ts";
 import { root } from "../model.ts";
 
 /**
- * BedrockOnLinux runs one client per Wine prefix. Parallel sessions on this host used to find a
- * client from another worktree running, or start a second one that knocked theirs out. A lease
- * names the process that holds a prefix, so a launch stops with that owner instead.
+ * Sessions in different worktrees share this host. BedrockOnLinux runs one client per Wine prefix,
+ * a Bedrock server install runs one server on its configured port, and two services cannot bind the
+ * same port. Parallel sessions used to find another worktree's process on these, or start a second
+ * one that knocked theirs out. A lease names the process that holds a resource, so a launch stops
+ * with that owner instead.
  */
 const HolderSchema = Schema.Struct({
   resource: Schema.String,
@@ -83,27 +85,52 @@ async function processInfo(pid: number) {
   }
 }
 
-/**
- * Finds BedrockOnLinux clients for `resource` that no live lease covers, such as one started by
- * hand or by an older tool. Each is reported with its working directory, which names its worktree.
- */
-async function untrackedClients(resource: string, leased: readonly number[]) {
+/** Walks a process's ancestors and reports whether one of them is in `pids`. */
+async function descendsFrom(pid: number, pids: readonly number[]): Promise<boolean> {
+  let ancestor: number | undefined = pid;
+  while (ancestor !== undefined && ancestor > 1) {
+    if (pids.includes(ancestor)) return true;
+    ancestor = (await processInfo(ancestor))?.parent;
+  }
+  return false;
+}
+
+/** Lists this user's processes that `matches` selects, with their working directories. */
+export async function findProcesses(
+  matches: (info: NonNullable<Awaited<ReturnType<typeof processInfo>>>, pid: number) => boolean,
+  except: readonly number[] = [],
+): Promise<{ pid: number; cwd: string; command: string }[]> {
   if (!existsSync("/proc")) return [];
-  const found: { pid: number; cwd: string }[] = [];
+  const found: { pid: number; cwd: string; command: string }[] = [];
   for (const name of await readdir("/proc")) {
     const pid = Number(name);
     if (!Number.isSafeInteger(pid) || pid === process.pid) continue;
     const info = await processInfo(pid);
-    if (!info) continue;
-    const launcher = info.args.findIndex((arg) => arg.endsWith("bedrock-on-linux"));
-    if (launcher === -1 || info.args[launcher + 1] !== "play") continue;
-    if (nativeClientResource(info.env) !== resource) continue;
-    let ancestor: number | undefined = pid;
-    while (ancestor !== undefined && ancestor > 1 && !leased.includes(ancestor))
-      ancestor = (await processInfo(ancestor))?.parent;
-    if (ancestor === undefined || ancestor <= 1) found.push({ pid, cwd: info.cwd });
+    if (!info || !matches(info, pid) || (await descendsFrom(pid, except))) continue;
+    found.push({ pid, cwd: info.cwd, command: info.args.filter(Boolean).join(" ") });
   }
   return found;
+}
+
+/** Selects the processes that use `resource` and that a lease can miss, such as one started by hand. */
+function resourceUser(resource: string) {
+  if (resource.startsWith("native-client:"))
+    return (info: { args: string[]; env: NodeJS.ProcessEnv }) => {
+      const launcher = info.args.findIndex((arg) => arg.endsWith("bedrock-on-linux"));
+      return (
+        launcher !== -1 &&
+        info.args[launcher + 1] === "play" &&
+        nativeClientResource(info.env) === resource
+      );
+    };
+  if (resource.startsWith("bedrock-server:")) {
+    const program = join(resource.slice("bedrock-server:".length), "bedrock_server");
+    return (info: { args: string[]; cwd: string }) =>
+      info.args[0] === program ||
+      (info.args[0] === "./bedrock_server" && join(info.cwd, "bedrock_server") === program);
+  }
+  // A port in use fails the bind check that follows its lease.
+  return undefined;
 }
 
 /** A held lease. Transfer it to the launched process, which then holds it until it exits. */
@@ -127,14 +154,14 @@ function heldLease(path: string, initial: LeaseHolder): Lease {
 }
 
 /**
- * Takes the lease on `resource` for this process, or fails and names the process that holds it.
+ * Takes the lease on `resource` for this process, or returns the live process that holds it.
  * A lease whose process ended is taken over.
  */
-export async function claimLease(
+export async function tryClaimLease(
   resource: string,
   purpose: string,
   directory = leaseDirectory(),
-): Promise<Lease> {
+): Promise<Lease | LeaseHolder> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const path = leasePath(directory, resource);
   const holder: LeaseHolder = {
@@ -152,11 +179,12 @@ export async function claimLease(
       } finally {
         await handle.close();
       }
-      const untracked = await untrackedClients(resource, [process.pid]);
+      const matches = resourceUser(resource);
+      const untracked = matches ? await findProcesses(matches, [process.pid]) : [];
       if (untracked.length > 0) {
         await rm(path, { force: true });
         throw new Error(
-          `A BedrockOnLinux client for ${resource} runs without a lease: ${untracked
+          `${resource} is in use without a lease: ${untracked
             .map(({ pid, cwd }) => `process ${pid} in ${cwd}`)
             .join(", ")}. Wait for it, or stop it if your session started it.`,
         );
@@ -166,13 +194,23 @@ export async function claimLease(
       if (errorCode(error) !== "EEXIST") throw error;
     }
     const current = await readHolder(path);
-    if (current && alive(current.pid))
-      throw new Error(
-        `${resource} is held by ${describe(current)}. Wait for it to finish, or stop it if your session started it. bun run lab leases lists every holder.`,
-      );
+    if (current && alive(current.pid)) return current;
     await rm(path, { force: true });
   }
   throw new Error(`Could not take the lease on ${resource}. Try again.`);
+}
+
+/** Takes the lease on `resource` for this process, or fails and names the process that holds it. */
+export async function claimLease(
+  resource: string,
+  purpose: string,
+  directory = leaseDirectory(),
+): Promise<Lease> {
+  const lease = await tryClaimLease(resource, purpose, directory);
+  if ("transfer" in lease) return lease;
+  throw new Error(
+    `${resource} is held by ${describe(lease)}. Wait for it to finish, or stop it if your session started it. bun run lab leases lists every holder.`,
+  );
 }
 
 /** Lists the live leases and removes those whose process ended. */

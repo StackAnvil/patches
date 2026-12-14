@@ -21,7 +21,7 @@ export function protocolLoadFailures(log: string): string[] {
 /** Starts the built ViaProxy until all protocol mappings have loaded and returns its log. */
 async function startViaProxyUntilLoaded(jar: string): Promise<string> {
   const home = await mkdtemp(join(tmpdir(), "stackanvil-viaproxy-startup-"));
-  const port = await Effect.runPromise(tcpPortEffect);
+  const port = await Effect.runPromise(tcpPortEffect("ViaProxy startup check"));
   const child = Bun.spawn(
     [
       Bun.which("java") ?? "java",

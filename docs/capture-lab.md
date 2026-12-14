@@ -43,11 +43,21 @@ Install the BedrockOnLinux AppImage and set `BEDROCK_LAUNCHER` if it is not in `
 
 If you need an offline copy of the BedrockOnLinux login files for a local test, run `bun run lab credentials snapshot`. The command copies only its known authentication files from `~/.local/share/bedrock-on-linux` into `.stackanvil/lab/credentials/bedrock-on-linux/`. It creates private directories and files. It does not show or commit their contents. Set `BEDROCK_ON_LINUX_HOME` to change the source.
 
-## Share the native client with other sessions
+## Share the lab with other sessions
 
-BedrockOnLinux runs one client per Wine prefix. Every StackAnvil command that starts the native client first takes a lease on its prefix. The lease records the client's process, the worktree that started it, and why. While that process runs, another launch for the same prefix stops and names it. The lease ends when the client exits, so a crashed client does not block later runs. A client that something else started without a lease also blocks a launch, and the error names its process and working directory.
+Sessions in other worktrees use the same host. StackAnvil takes a lease before it starts something that only one session can use at a time. The lease records the process, the worktree that started it, and why. While that process runs, another session that asks for the same thing stops with an error that names it. The lease ends when the process exits, so a crash does not block later runs.
 
-Run `bun run lab leases` to list the current holders. Wait for another session's client to finish. Stop a client only if your session started it. A native replay with its own prefix takes a separate lease, so it can run beside the shared client.
+| Resource | Who takes the lease |
+| --- | --- |
+| The native client's Wine prefix | Every command that starts BedrockOnLinux. A native replay with its own prefix takes a separate lease, so it can run beside the shared client. |
+| A Bedrock server install | `bun run lab server start`. The server runs in place, so its world and its configured port belong to one session. Integration tests copy the server and do not take this lease. |
+| A port | `bun run lab viaproxy start` for its bind address. Integration tests and replays pick free ports and lease each one, so a parallel session cannot pick a port that is chosen but not yet bound. A Bedrock server leases two ports, because it also binds the next port for IPv6. |
+
+A native client or Bedrock server that something else started without a lease also blocks a launch. The error names its process and working directory.
+
+Each worktree has its own private display, so displays do not collide across worktrees. In one worktree, `bun run lab display stop` and `bun run lab down` refuse to stop the display while a client that the command did not start still uses it. The error names each client.
+
+Run `bun run lab leases` to list the current holders. Wait for another session to finish. Stop a process only if your session started it. Do not pick fixed ports for test servers: use the integration and replay commands, which lease free ports.
 
 ## Start a reproducible capture
 

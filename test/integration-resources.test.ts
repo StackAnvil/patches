@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { Effect, Fiber, Result } from "effect";
 import { TestClock } from "effect/testing";
 import { releaseIntegrationResources } from "../src/integration/resources.ts";
-import { tcpPortEffect, udpPortEffect } from "../src/integration/ports.ts";
 
 test("resource cleanup waits for process exit before releasing dependencies and display", async () => {
   const order: string[] = [];
@@ -94,13 +93,6 @@ test("cleanup stops the display without passing it the abort signal", async () =
     }),
   );
   expect(received).toEqual([[]]);
-});
-
-test("ephemeral TCP and UDP reservations release their sockets", async () => {
-  const ports = await Effect.runPromise(
-    Effect.all([tcpPortEffect, udpPortEffect], { concurrency: 2 }),
-  );
-  expect(ports.every((port) => Number.isInteger(port) && port > 0)).toBe(true);
 });
 
 test("an unused resource scope never stops an existing display", async () => {
