@@ -121,6 +121,15 @@ per bread, and the server rebroadcast each one; the Java route sent
 none, so other players saw no crumbs. The echoed FEED to the eater stays
 ignored because Java draws the local player's own crumbs.
 
+Hold the next food use that Java starts before the server completes the
+current one, and send it on the first input tick after CompletedUsingItem.
+BDS 1.26.60.6 sends the consumed stack, 6 to 5 golden apples with stack
+network id 1 to 2, in InventoryContent right after the completion. A
+restart built inside the completion handler carried the old stack, and
+the server ignored it: a held golden apple was eaten once in 8 s. Built
+on the next input tick, it is eaten four times, as the native 1.26.60.5
+client does on the same integration case.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 index 4258b377efff85b2f6bec180c54c2149f3ee3eb6..33c2b68e5e8319701349f426c4bf5c90bd9d2644 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
@@ -146,10 +155,10 @@ index 4258b377efff85b2f6bec180c54c2149f3ee3eb6..33c2b68e5e8319701349f426c4bf5c90
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e29f52d77893dc344e91c084b86892064b706975
+index 0000000000000000000000000000000000000000..837003142a5e89764b74c067c72f8d0b164d7b09
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,92 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -169,6 +178,7 @@ index 0000000000000000000000000000000000000000..e29f52d77893dc344e91c084b8689206
 +    private int data;
 +    private int ticks = -1;
 +    private Runnable restart;
++    private Runnable queuedRestart;
 +
 +    /**
 +     * Starts a food use.
@@ -193,6 +203,7 @@ index 0000000000000000000000000000000000000000..e29f52d77893dc344e91c084b8689206
 +    public void stop() {
 +        this.ticks = -1;
 +        this.restart = null;
++        this.queuedRestart = null;
 +    }
 +
 +    /** Whether the server has not yet completed or ended the current use. */
@@ -205,11 +216,25 @@ index 0000000000000000000000000000000000000000..e29f52d77893dc344e91c084b8689206
 +        this.restart = restart;
 +    }
 +
-+    /** Ends the use on the server's completion and returns the held restart, or null. */
-+    public Runnable complete() {
++    /**
++     * Ends the use on the server's completion and queues the held restart for the next input tick. The server sends
++     * the consumed stack, with a new stack network id, right after the completion, and a restart built from the stack
++     * before it is ignored.
++     *
++     * @return whether a restart was held
++     */
++    public boolean complete() {
 +        final Runnable held = this.restart;
 +        this.stop();
-+        return held;
++        this.queuedRestart = held;
++        return held != null;
++    }
++
++    /** Returns the restart queued by the last completion once, or null. */
++    public Runnable takeQueuedRestart() {
++        final Runnable queued = this.queuedRestart;
++        this.queuedRestart = null;
++        return queued;
 +    }
 +
 +    /** Advances one input tick and returns the FEED data to send on this tick, or null. */
@@ -338,13 +363,17 @@ index 5a941292c2f4eaa3fd43d817a6fb073f268a75c9..82ae5edec24c448f32bf8f6c4a676b6c
          return this.definitions.definitions().stream().filter(definition -> definition.receiver().component())
                  .map(NativeItemDefinitions.Definition::identifier).collect(Collectors.toUnmodifiableSet());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index d61f9b2e088439d380a7a5577c7cf077a1301c2f..830cb15a814cb18160766f56773669aba33694db 100644
+index d61f9b2e088439d380a7a5577c7cf077a1301c2f..206ae4e2f7f628fc98efe8ef380f617164784286 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-@@ -843,6 +843,12 @@ public final class ClientPlayerPackets {
+@@ -843,6 +843,16 @@ public final class ClientPlayerPackets {
              if (clientPlayer.isInitiallySpawned()) {
                  animateBorderBlocks(wrapper.user(), clientPlayer);
              }
++            final Runnable restart = clientPlayer.foodUseFeed().takeQueuedRestart();
++            if (restart != null) {
++                restart.run();
++            }
 +            final Integer feed = clientPlayer.foodUseFeed().tick();
 +            if (feed != null) {
 +                final PacketWrapper actorEvent = PacketWrapper.create(ServerboundBedrockPackets.ENTITY_EVENT, wrapper.user());
@@ -354,7 +383,7 @@ index d61f9b2e088439d380a7a5577c7cf077a1301c2f..830cb15a814cb18160766f56773669ab
  
              if (completedPrediction ? prediction.groundJump() : prevOnGround && clientPlayer.inputFlags().contains(InputFlag.JUMP)) {
                  clientPlayer.addAuthInputData(PlayerAuthInputData.StartJumping);
-@@ -1184,6 +1190,14 @@ public final class ClientPlayerPackets {
+@@ -1184,6 +1194,14 @@ public final class ClientPlayerPackets {
      private ClientPlayerPackets() {
      }
  
@@ -370,7 +399,7 @@ index d61f9b2e088439d380a7a5577c7cf077a1301c2f..830cb15a814cb18160766f56773669ab
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index 2cae17664de9f0c550987ff997730a1fb8577ca7..a3f9a483203b97cc2dfce78b2de36d61b02a7afb 100644
+index 2cae17664de9f0c550987ff997730a1fb8577ca7..107cefe52d7c6a7384f5e0c77543a6fcdc3016f5 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 @@ -49,25 +49,38 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
@@ -482,7 +511,7 @@ index 2cae17664de9f0c550987ff997730a1fb8577ca7..a3f9a483203b97cc2dfce78b2de36d61
              wrapper.write(inventoryTransactionRewriter.getInventoryTransactionType(), transaction);
          });
  
-@@ -384,11 +434,46 @@ public final class InteractionPackets {
+@@ -384,11 +434,44 @@ public final class InteractionPackets {
                  case NormalTransaction -> {
                      break; // Nothing to do here for now
                  }
@@ -509,11 +538,9 @@ index 2cae17664de9f0c550987ff997730a1fb8577ca7..a3f9a483203b97cc2dfce78b2de36d61
 +                wrapper.cancel();
 +                return;
 +            }
-+            final Runnable restart = wrapper.user().get(EntityTracker.class).getClientPlayer().foodUseFeed().complete();
-+            if (restart != null) {
++            if (wrapper.user().get(EntityTracker.class).getClientPlayer().foodUseFeed().complete()) {
 +                // Java already completed this use locally and started the next one; this completion must not end it.
 +                wrapper.cancel();
-+                restart.run();
 +                return;
 +            }
 +            final InventoryTracker inventory = wrapper.user().get(InventoryTracker.class);
@@ -529,7 +556,7 @@ index 2cae17664de9f0c550987ff997730a1fb8577ca7..a3f9a483203b97cc2dfce78b2de36d61
          protocol.registerClientbound(ClientboundBedrockPackets.SET_ENTITY_LINK, null, wrapper -> {
              wrapper.cancel();
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
-@@ -398,6 +483,17 @@ public final class InteractionPackets {
+@@ -398,6 +481,17 @@ public final class InteractionPackets {
  
      }
  
@@ -547,7 +574,7 @@ index 2cae17664de9f0c550987ff997730a1fb8577ca7..a3f9a483203b97cc2dfce78b2de36d61
      static void sendPassengerUpdates(final PacketWrapper source, final EntityTracker entityTracker) {
          for (Entity vehicle : entityTracker.drainPassengerUpdates()) {
              final PacketWrapper passengersPacket = PacketWrapper.create(ClientboundPackets26_3.SET_PASSENGERS,
-@@ -419,7 +515,7 @@ public final class InteractionPackets {
+@@ -419,7 +513,7 @@ public final class InteractionPackets {
  
      static BedrockInventoryTransaction beginItemUse(final ClientPlayerEntity player,
              final InteractionHand hand, final int hotbarSlot, final BedrockItem item,
@@ -556,7 +583,7 @@ index 2cae17664de9f0c550987ff997730a1fb8577ca7..a3f9a483203b97cc2dfce78b2de36d61
          if (item.isEmpty()) {
              return null;
          }
-@@ -431,6 +527,9 @@ public final class InteractionPackets {
+@@ -431,6 +525,9 @@ public final class InteractionPackets {
              return null;
          }
          player.setShieldBlockingHand(null);
@@ -646,10 +673,10 @@ index 7df5b6a4c30b72f12e26c37f1f635594e8caae72..a4c69d02614fc2ee63d4d5b0a665167a
                          identifier, new ItemAnimationData(animation.useDurationTicks(), this.registry.tags(bedrockItem),
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeedTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeedTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..88466a218caef154da1ad5ef54fe4d7bacc51105
+index 0000000000000000000000000000000000000000..b163ca7430250797224a86d96445c5e56b4dd5ef
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeedTest.java
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,91 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -683,22 +710,35 @@ index 0000000000000000000000000000000000000000..88466a218caef154da1ad5ef54fe4d7b
 +    }
 +
 +    @Test
-+    void heldRestartRunsOnlyOnTheServerCompletion() {
-+        // Native sends its next bread use right after CompletedUsingItem; Java restarts one completion earlier.
++    void heldRestartWaitsForTheStackTheCompletionLeaves() {
++        // BDS sends the consumed stack, with a new network id, right after CompletedUsingItem. A restart built
++        // before that update carries the old stack and the server ignores it.
 +        final FoodUseFeed feed = new FoodUseFeed();
 +        feed.start(0x1050000);
-+        final List<String> sent = new ArrayList<>();
-+        assertTrue(feed.active());
-+        feed.holdRestart(() -> sent.add("restart"));
-+        assertEquals(List.of(), sent);
-+        final Runnable restart = feed.complete();
++        final int[] heldCount = {6};
++        final List<Integer> sent = new ArrayList<>();
++        feed.holdRestart(() -> sent.add(heldCount[0]));
++        assertNull(feed.takeQueuedRestart());
++        assertTrue(feed.complete());
 +        assertFalse(feed.active());
-+        restart.run();
-+        assertEquals(List.of("restart"), sent);
++        heldCount[0] = 5;
++        assertEquals(List.of(), sent);
++        feed.takeQueuedRestart().run();
++        assertEquals(List.of(5), sent);
++        assertNull(feed.takeQueuedRestart());
++    }
++
++    @Test
++    void releaseBeforeTheNextInputTickDropsTheRestart() {
++        final FoodUseFeed feed = new FoodUseFeed();
 +        feed.start(0x1050000);
-+        feed.holdRestart(() -> sent.add("dropped"));
++        feed.holdRestart(() -> {
++        });
++        assertTrue(feed.complete());
 +        feed.stop();
-+        assertNull(feed.complete());
++        assertNull(feed.takeQueuedRestart());
++        feed.start(0x1050000);
++        assertFalse(feed.complete());
 +    }
 +
 +    @Test
