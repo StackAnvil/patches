@@ -353,6 +353,13 @@ drowned and player scripts compute tcos0 as cos(distance * 38.17) * speed
 every walking humanoid mob kept its arms and legs still. The bundled
 zombie test checks one native leg swing for a walking zombie.
 
+Index render controller identifiers by shared file bytes alongside entity
+identifiers. Each world actor needs the files that supply its direct and
+conditional references. Keep matching files in every layer so server
+overrides still win, and keep the complete library for animations. Player
+skins inspect server controller files to detect overrides, so preserve
+the full player view.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index a789fab28d7386d1a5c099375672e436a70c6fb4..cc97abfaee711bf6c8a523ac516cef9c7fe540c0 100644
 --- a/build.gradle.kts
@@ -553,10 +560,35 @@ index 0000000000000000000000000000000000000000..fb14b2cdfeb268b9b77c5f323d0b1103
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java
-index de6c4d1d6b4e676064bc8847e10d8551a46b41a7..818162940e3a4630876e52a9a0d2991ab3af975e 100644
+index de6c4d1d6b4e676064bc8847e10d8551a46b41a7..e32bc4af183815b11ee5297a8c934c70d2747f18 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java
-@@ -50,6 +50,13 @@ public final class BedrockEntityResources {
+@@ -7,6 +7,7 @@ package com.viaversion.viafabricplus.bedrock.appearance;
+ 
+ import com.google.gson.JsonArray;
+ import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
+ import java.io.IOException;
+ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
+@@ -31,6 +32,8 @@ public final class BedrockEntityResources {
+     // parsing them again for each type dominated actor loading on servers with hundreds of entity files.
+     private static final Map<byte[], String> ENTITY_IDENTIFIERS = Collections.synchronizedMap(new IdentityHashMap<>());
+ 
++    private static final Map<byte[], Set<String>> CONTROLLER_NAMES = Collections.synchronizedMap(new IdentityHashMap<>());
++
+     private BedrockEntityResources() {}
+ 
+     public static synchronized Definition get(final ResourcePackStorage accepted, final String identifier) {
+@@ -39,6 +42,7 @@ public final class BedrockEntityResources {
+             ACTORS.values().forEach(result -> result.cancel(false));
+             ACTORS.clear();
+             ENTITY_IDENTIFIERS.clear();
++            CONTROLLER_NAMES.clear();
+             source = accepted;
+         }
+         final var result = ACTORS.computeIfAbsent(identifier, _ -> BedrockActorDependencies.get(accepted).thenApplyAsync(dependencies -> {
+@@ -50,6 +54,13 @@ public final class BedrockEntityResources {
          return result.isCompletedExceptionally() ? null : result.getNow(null);
      }
  
@@ -570,7 +602,15 @@ index de6c4d1d6b4e676064bc8847e10d8551a46b41a7..818162940e3a4630876e52a9a0d2991a
      static Definition merge(final BedrockResourceLibrary builtin,
                                       final List<NativeActorLibrary.Layer> accepted, final String identifier) throws IOException {
          return merge(BedrockActorDependencies.merge(builtin, accepted), identifier);
-@@ -63,6 +70,8 @@ public final class BedrockEntityResources {
+@@ -60,9 +71,16 @@ public final class BedrockEntityResources {
+         final var entity = library.entity(identifier);
+         if (entity == null) return null;
+         final var description = entity.getAsJsonObject("description");
++        final Set<String> controllers = new HashSet<>();
++        if (description.has("render_controllers")) for (final var reference : description.getAsJsonArray("render_controllers")) {
++            if (reference.isJsonObject()) controllers.addAll(reference.getAsJsonObject().keySet());
++            else controllers.add(reference.getAsString());
++        }
          final Set<String> textures = new HashSet<>();
          if (description.has("textures")) description.getAsJsonObject("textures").entrySet()
                  .forEach(entry -> textures.add(entry.getValue().getAsString()));
@@ -579,7 +619,38 @@ index de6c4d1d6b4e676064bc8847e10d8551a46b41a7..818162940e3a4630876e52a9a0d2991a
          // A pack can contain thousands of files. Build the extension boundary once per texture.
          final String[] texturePrefixes = textures.stream().map(texture -> texture + ".").toArray(String[]::new);
          final var layers = dependencies.layers();
-@@ -118,15 +127,21 @@ public final class BedrockEntityResources {
+@@ -75,7 +93,10 @@ public final class BedrockEntityResources {
+                         && identifier.equals(ENTITY_IDENTIFIERS.computeIfAbsent(entry.getValue(), BedrockEntityResources::entityIdentifier)))
+                     files.put(path, entry.getValue());
+                 if (path.equals("manifest.json") || path.startsWith("materials/") || path.startsWith("animations/")
+-                        || path.startsWith("animation_controllers/") || path.startsWith("render_controllers/")
++                        || path.startsWith("animation_controllers/")
++                        // Player skins inspect every server controller file to detect overrides.
++                        || (path.startsWith("render_controllers/")
++                            && (identifier.equals("minecraft:player") || usesController(entry.getValue(), controllers)))
+                         || matchesTexture(path, texturePrefixes)) files.put(path, entry.getValue());
+             }
+             selected.add(new NativeActorLibrary.Layer(layer.server(), files));
+@@ -106,6 +127,18 @@ public final class BedrockEntityResources {
+         return new Definition(ResourcePackStorage.nativeActors(selected, library.baseGameVersion()), library, identifier);
+     }
+ 
++    private static boolean usesController(final byte[] bytes, final Set<String> controllers) {
++        final var names = CONTROLLER_NAMES.computeIfAbsent(bytes, data -> {
++            try {
++                final var root = JsonParser.parseString(new String(data, StandardCharsets.UTF_8)).getAsJsonObject();
++                return root.has("render_controllers") ? Set.copyOf(root.getAsJsonObject("render_controllers").keySet()) : Set.of();
++            } catch (RuntimeException invalid) {
++                return null; // Let ViaBedrock handle invalid documents.
++            }
++        });
++        return names == null || !Collections.disjoint(names, controllers);
++    }
++
+     private static boolean matchesTexture(final String path, final String[] prefixes) {
+         for (final String prefix : prefixes) {
+             if (path.startsWith(prefix)) return true;
+@@ -118,15 +151,21 @@ public final class BedrockEntityResources {
          private final ResourcePackStorage packs;
          private final BedrockResourceLibrary library;
          private final String identifier;
@@ -601,6 +672,23 @@ index de6c4d1d6b4e676064bc8847e10d8551a46b41a7..818162940e3a4630876e52a9a0d2991a
          public BedrockActorAnimation animation() throws IOException {
              return this.animation(BedrockClassicOptions.EMPTY);
          }
+@@ -140,7 +179,7 @@ public final class BedrockEntityResources {
+     }
+ 
+     private static String entityIdentifier(final byte[] bytes) {
+-        final var nativeEntity = com.google.gson.JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8))
++        final var nativeEntity = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8))
+                 .getAsJsonObject().getAsJsonObject("minecraft:client_entity");
+         return nativeEntity == null ? "" : nativeEntity.getAsJsonObject("description").get("identifier").getAsString();
+     }
+@@ -152,6 +191,7 @@ public final class BedrockEntityResources {
+         ACTORS.values().forEach(result -> result.cancel(false));
+         ACTORS.clear();
+         ENTITY_IDENTIFIERS.clear();
++        CONTROLLER_NAMES.clear();
+         BedrockActorDependencies.clear();
+     }
+ }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockHardcodedActor.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockHardcodedActor.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..779a8f90d9014eda0a69ffde760d04301a84024f
@@ -3063,10 +3151,50 @@ index 0000000000000000000000000000000000000000..aa1e3b53a343df27783bf9918a1dc9fc
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResourcesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResourcesTest.java
-index 16b95b81eac49442fb12b1835a7935465d595aee..6503518e98b0de014e185dc2020418123e584fbc 100644
+index 16b95b81eac49442fb12b1835a7935465d595aee..046ade35986a151cd03eef1a8df9517fa0b30c8c 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResourcesTest.java
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResourcesTest.java
-@@ -101,6 +101,21 @@ final class BedrockEntityResourcesTest {
+@@ -8,12 +8,39 @@ package com.viaversion.viafabricplus.bedrock.appearance;
+ import java.nio.charset.StandardCharsets;
+ import java.util.List;
+ import java.util.Map;
++import net.raphimc.viabedrock.api.resourcepack.BaseGameVersion;
+ import net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary;
+ import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.api.Assumptions;
+ import static org.junit.jupiter.api.Assertions.*;
+ 
+ final class BedrockEntityResourcesTest {
++    @Test
++    void keepsConditionalAndSharedControllerFilesAndSkipsUnrelatedActors() throws Exception {
++        final var pack = layer(Map.of(
++                "entity/test.json", bytes("""
++                        {"format_version":"1.10.0","minecraft:client_entity":{"description":{
++                          "identifier":"test:actor","render_controllers":["controller.render.base",
++                            {"controller.render.extra":"query.is_baby"}]}}}
++                        """),
++                "render_controllers/base.json", bytes("""
++                        {"render_controllers":{"controller.render.base":{"textures":["Texture.default"]}}}
++                        """),
++                "render_controllers/shared.json", bytes("""
++                        {"render_controllers":{"controller.render.other":{},
++                          "controller.render.extra":{"textures":["Texture.baby"]}}}
++                        """),
++                "render_controllers/unrelated.json", bytes("""
++                        {"render_controllers":{"controller.render.unrelated":{}}}
++                        """)));
++        final var definition = BedrockEntityResources.merge(BedrockResourceLibrary.empty(BaseGameVersion.CURRENT),
++                List.of(pack), "test:actor");
++        final var controllers = definition.packs().getRenderControllers();
++        assertEquals(List.of("Texture.default"), controllers.get("controller.render.base").textureExpressions());
++        assertEquals(List.of("Texture.baby"), controllers.get("controller.render.extra").textureExpressions());
++        assertNull(controllers.get("controller.render.unrelated"));
++    }
++
+     @Test
+     void mergesAnimationOnlyOverridesAndKeepsNativePlayerControllersAndServerProvenance() throws Exception {
+         Assumptions.assumeTrue(getClass().getResource("/assets/viafabricplus-bedrock/builtin/manifest.json") != null);
+@@ -101,6 +128,21 @@ final class BedrockEntityResourcesTest {
          assertArrayEquals(new byte[]{9}, resources.get().particleTexture("textures/particles/test"));
      }
  
