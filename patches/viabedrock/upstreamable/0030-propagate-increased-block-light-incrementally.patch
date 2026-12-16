@@ -67,14 +67,15 @@ Keep measured native light separate from Java carrier data. Official BDS 1.26.60
 Glowing obsidian shares the crying obsidian carrier, and ice crystals share the amethyst cluster carrier. Isolated sources read 12, 11 and 10 in the air above glowing obsidian but 9 above crying obsidian. Ice crystals on all six faces read 4 at the source and 3 in the first air cell, where amethyst clusters read 5 and 4. Emissions 13 and 4 are derived from these sequences, not decompiled declarations. A native light table now holds these entries with barrier and invisible bedrock, and appends light-only states after the Java states. Snapshots and block updates resolve them from the native block, so a change between two blocks that share a carrier relights although the Java block update is a no-op. Light-only states skip Java waterlogging; secondary-water snapshots still filter them. Carrier render and collision states stay unchanged. Redstone conductor checks read the carrier filter, so non-solid amethyst clusters no longer count as conductors. Supported snow layers 1, 4, 7 and 8 already pass skylight 15 and keep that rule. Other shapes, End and Nether light, and client rendering parity were not measured.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/light/LightEngine.java b/src/main/java/net/raphimc/viabedrock/api/chunk/light/LightEngine.java
-index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..d101d0b5a9a2c9f9e81efc07d058e866846b4426 100644
+index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..cdfd99662304cb3b6260604393a91b8888c17388 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/chunk/light/LightEngine.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/chunk/light/LightEngine.java
-@@ -18,13 +18,14 @@
+@@ -18,13 +18,15 @@
  package net.raphimc.viabedrock.api.chunk.light;
  
  import java.util.Arrays;
 +import java.util.BitSet;
++import java.util.concurrent.ArrayBlockingQueue;
  
  /**
   * Computes Minecraft style sky and block light for a chunk using the block data of the chunk and
@@ -86,7 +87,18 @@ index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..d101d0b5a9a2c9f9e81efc07d058e866
   * {@code max(1, opacity)} of that block. Sky light of level 15 travels downwards without losing
   * level as long as it does not enter a light filtering block. Blocks with an opacity of 15 or
   * above fully block light.
-@@ -51,6 +52,7 @@ public final class LightEngine {
+@@ -39,6 +41,10 @@ public final class LightEngine {
+     private static final int[][] DIRECTIONS = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
+     private static final int DOWN = 2; // Index of the {0, -1, 0} direction in DIRECTIONS
+ 
++    // Two light workers and the connection thread can compute independent regions at once.
++    // Bound retention to three ordinary Overworld regions, even with many proxy connections.
++    private static final ArrayBlockingQueue<RegionBuffers> BUFFERS = new ArrayBlockingQueue<>(3);
++
+     private LightEngine() {
+     }
+ 
+@@ -51,6 +57,7 @@ public final class LightEngine {
       *                      {@code chunkIndex = (chunkZOffset + 1) * 3 + (chunkXOffset + 1)} and
       *                      {@code blockIndex = y * 256 | z * 16 | x}. Chunks and sections that have
       *                      not been loaded are {@code null} and are treated as fully opaque.
@@ -94,7 +106,7 @@ index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..d101d0b5a9a2c9f9e81efc07d058e866
       * @param sectionCount  The amount of chunk sections of a chunk column
       * @param skyLight      Whether the dimension has sky light
       * @param emissionTable Light emission (0-15) per java block state id
-@@ -58,6 +60,143 @@ public final class LightEngine {
+@@ -58,6 +65,143 @@ public final class LightEngine {
       * @return The light data of all loaded chunks of the region; {@code null} for unloaded chunks
       */
      public static ChunkLight[] computeRegionLight(final int[][][] regionStates, final int sectionCount, final boolean skyLight, final byte[] emissionTable, final byte[] opacityTable) {
@@ -238,12 +250,15 @@ index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..d101d0b5a9a2c9f9e81efc07d058e866
          if (regionStates.length != 9) {
              throw new IllegalArgumentException("Region must contain exactly 9 chunks");
          }
-@@ -68,12 +207,14 @@ public final class LightEngine {
+@@ -67,13 +211,16 @@ public final class LightEngine {
+ 
          final int height = sectionCount << 4;
          // Block index scheme: (y * REGION_SIZE + z) * REGION_SIZE + x
-         final byte[] opacity = new byte[REGION_SIZE * REGION_SIZE * height];
+-        final byte[] opacity = new byte[REGION_SIZE * REGION_SIZE * height];
 -        final byte[] emission = new byte[opacity.length];
-+        final byte[] blockLightData = new byte[opacity.length];
++        final RegionBuffers buffers = RegionBuffers.acquire(REGION_SIZE_SQUARED * height, skyLight);
++        final byte[] opacity = buffers.opacity;
++        final byte[] blockLightData = buffers.block;
          Arrays.fill(opacity, (byte) 15); // Unloaded chunks are treated as fully opaque
 -        fillRegion(regionStates, opacity, emission, emissionTable, opacityTable, height);
 +        fillRegion(regionStates, opacity, blockLightData, emissionTable, opacityTable, height);
@@ -251,12 +266,13 @@ index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..d101d0b5a9a2c9f9e81efc07d058e866
 +            applySecondaryWater(opacity, secondaryWater);
 +        }
  
-         final byte[] skyLightData = skyLight ? new byte[opacity.length] : null;
+-        final byte[] skyLightData = skyLight ? new byte[opacity.length] : null;
 -        final byte[] blockLightData = new byte[opacity.length];
++        final byte[] skyLightData = buffers.sky;
  
          final IntQueue queue = new IntQueue();
          if (skyLightData != null) {
-@@ -83,12 +224,12 @@ public final class LightEngine {
+@@ -83,12 +230,12 @@ public final class LightEngine {
              propagate(skyLightData, opacity, queue, height, true);
              queue.clear();
          }
@@ -271,7 +287,11 @@ index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..d101d0b5a9a2c9f9e81efc07d058e866
                  continue;
              }
  
-@@ -105,6 +246,30 @@ public final class LightEngine {
+@@ -102,9 +249,34 @@ public final class LightEngine {
+                 light.setBlockLight(sectionIndex + 1, extractSection(blockLightData, baseX, baseZ, sectionIndex, height));
+             }
+         }
++        buffers.release();
          return results;
      }
  
@@ -302,7 +322,7 @@ index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..d101d0b5a9a2c9f9e81efc07d058e866
      /**
       * Fills the opacity and emission arrays of the 3x3 chunk region from the java block states.
       */
-@@ -230,14 +395,13 @@ public final class LightEngine {
+@@ -230,14 +402,13 @@ public final class LightEngine {
          }
      }
  
@@ -320,7 +340,7 @@ index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..d101d0b5a9a2c9f9e81efc07d058e866
              if (level > 1) {
                  final int y = index / REGION_SIZE_SQUARED;
                  final int remainder = index % REGION_SIZE_SQUARED;
-@@ -323,38 +487,34 @@ public final class LightEngine {
+@@ -323,38 +494,34 @@ public final class LightEngine {
       * returned for fully lit sections.
       */
      private static byte[] extractSection(final byte[] light, final int baseX, final int baseZ, final int sectionIndex, final int height) {
@@ -379,6 +399,32 @@ index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..d101d0b5a9a2c9f9e81efc07d058e866
          return data;
      }
  
+@@ -400,4 +567,25 @@ public final class LightEngine {
+ 
+     }
+ 
++    private record RegionBuffers(byte[] opacity, byte[] block, byte[] sky) {
++
++        private static RegionBuffers acquire(final int size, final boolean skyLight) {
++            final RegionBuffers buffers = BUFFERS.poll();
++            if (buffers != null && buffers.opacity.length == size && (buffers.sky != null) == skyLight) {
++                Arrays.fill(buffers.block, (byte) 0);
++                if (skyLight) {
++                    Arrays.fill(buffers.sky, (byte) 0);
++                }
++                return buffers;
++            }
++            return new RegionBuffers(new byte[size], new byte[size], skyLight ? new byte[size] : null);
++        }
++
++        private void release() {
++            if (this.opacity.length <= REGION_SIZE_SQUARED * 384) {
++                BUFFERS.offer(this);
++            }
++        }
++    }
++
+ }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java b/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java
 index 3abef5f89be1d0c06e7bfb8ac17df5e0642accb5..4aa8ce045122f6b2824540ff024a12f77d29288f 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java
@@ -1115,10 +1161,10 @@ index 459304ca368fe61e3343d731a5eba3e6b19444a2..dd643d29ee3e1ce10062981630adfa31
  
 diff --git a/src/test/java/net/raphimc/viabedrock/api/chunk/light/LightEngineTest.java b/src/test/java/net/raphimc/viabedrock/api/chunk/light/LightEngineTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..695c24ce8438c870971ada797956f47df5a46ae4
+index 0000000000000000000000000000000000000000..159f19c3855423bc2c4f5731616e599407b72a22
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/chunk/light/LightEngineTest.java
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,229 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1156,7 +1202,7 @@ index 0000000000000000000000000000000000000000..695c24ce8438c870971ada797956f47d
 +class LightEngineTest {
 +
 +    @Test
-+    void fullHeightAirRegionsReuseUniformOutputsWithinThreeWorkingBuffers() {
++    void fullHeightAirRegionsReuseWorkingBuffersAndUniformOutputs() {
 +        final var threadBean = ManagementFactory.getThreadMXBean();
 +        assumeTrue(threadBean instanceof ThreadMXBean);
 +        final var allocations = (ThreadMXBean) threadBean;
@@ -1175,11 +1221,29 @@ index 0000000000000000000000000000000000000000..695c24ce8438c870971ada797956f47d
 +            final long before = allocations.getThreadAllocatedBytes(thread);
 +            final ChunkLight light = LightEngine.computeCenterLight(region, 24, true, emission, opacity);
 +            final long allocated = allocations.getThreadAllocatedBytes(thread) - before;
-+            assertTrue(allocated <= 3L * 48 * 48 * 384 + 256_000, () -> "Allocated " + allocated + " bytes");
++            final long budget = run == 0 ? 3L * 48 * 48 * 384 + 256_000 : 256_000;
++            assertTrue(allocated <= budget, () -> "Allocated " + allocated + " bytes");
 +            for (int section = 0; section < light.skyLightLength(); section++) {
 +                assertSame(ChunkLight.FULL, light.skyLight(section));
 +                assertNull(light.blockLight(section));
 +            }
++        }
++    }
++
++    @Test
++    void darkRegionsDoNotInheritSkyOrEmittedLightFromPreviousCalculations() {
++        final int[][][] region = new int[9][1][];
++        final byte[] emission = {0, 15, 0};
++        final byte[] opacity = {0, 0, 15};
++        for (int pass = 0; pass < 4; pass++) {
++            region[4][0] = new int[]{1};
++            final ChunkLight bright = LightEngine.computeCenterLight(region, 1, true, emission, opacity);
++            region[4][0] = new int[]{2};
++            final ChunkLight dark = LightEngine.computeCenterLight(region, 1, true, emission, opacity);
++            assertNull(dark.skyLight(1));
++            assertNull(dark.blockLight(1));
++            assertSame(ChunkLight.FULL, bright.skyLight(1));
++            assertSame(ChunkLight.FULL, bright.blockLight(1));
 +        }
 +    }
 +
