@@ -344,6 +344,8 @@ between Java and Bedrock lighting at a dimension change. Server fog and
 other native rendering keep using the plain Bedrock dimension, so they
 do not depend on this setting.
 
+Keep the four top-face samples through Java 26.4 fluid submission. The terrain.vsh decoder reads block and sky bytes from a 16-bit lane per emitted vertex. Bind these samples only while the matching fluid quad is written, including the reversed underside. Direct fluid consumers still get the average. A 26.4 client on BDS 1.26.71.1 emitted distinct corner values in the section buffer.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index 57f92b843c60180c38df7970b7acd8793410bb38..03fe3d805b43e9f88050643c5b4c192a4fe8b447 100644
 --- a/build.gradle.kts
@@ -1348,10 +1350,10 @@ index 0000000000000000000000000000000000000000..857d5b93c433f1876b393ec7da731db0
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockWaterSurface.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockWaterSurface.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a81c4b61834561deb677060698357db61ab9980c
+index 0000000000000000000000000000000000000000..407b1223aa9ae4bd4502deeb4de5db44b81e7035
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockWaterSurface.java
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,69 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1388,15 +1390,17 @@ index 0000000000000000000000000000000000000000..a81c4b61834561deb677060698357db6
 +        final boolean side = face.getAxis().isHorizontal();
 +        final Vec3 flow = top ? fluid.getFlow(level, position) : Vec3.ZERO;
 +        final boolean still = !side && flow.x == 0.0 && flow.z == 0.0;
-+        // The fluid output accepts one tint, brightness and light value per quad.
++        // Keep a scalar fallback for renderers that consume the fluid output directly.
 +        float transparency = 0;
 +        int block = 0, sky = 0;
++        long corners = 0;
 +        for (int i = 0; i < 4; i++) {
 +            final int x = face == Direction.WEST ? 0 : face == Direction.EAST ? 1 : i & 1;
 +            final int z = face == Direction.NORTH ? 0 : face == Direction.SOUTH ? 1 : i >> 1;
 +            transparency += bedrock$transparency(position, x, z, side ? BedrockWaterSurface.SIDE_TRANSPARENCY : 1F);
 +            if (top) {
 +                final int light = BedrockWaterSurface.topVertexLight(level, position.getX() + x, position.getY() + 1, position.getZ() + z);
++                corners |= BedrockWaterSurface.cornerLight(i, light);
 +                block += LightCoordsUtil.block(light);
 +                sky += LightCoordsUtil.sky(light);
 +            }
@@ -1404,6 +1408,9 @@ index 0000000000000000000000000000000000000000..a81c4b61834561deb677060698357db6
 +        args.set(17, BedrockWaterSurface.color(args.get(17), still, transparency * 0.25F));
 +        if (top) {
 +            args.set(19, LightCoordsUtil.pack(block + 2 >> 2, sky + 2 >> 2));
++            if (corners != (corners & 0xFFFFL) * 0x0001000100010001L) {
++                args.set(1, BedrockWaterSurface.litOutput(args.get(1), corners));
++            }
 +            args.set(21, BedrockWaterSurface.drawsTopUnderside(level.getBlockState(position.above())));
 +        } else {
 +            args.set(18, Math.round(255F * (side ? BedrockWaterSurface.SIDE_SHADE : BedrockWaterSurface.BOTTOM_SHADE)));
@@ -1414,6 +1421,34 @@ index 0000000000000000000000000000000000000000..a81c4b61834561deb677060698357db6
 +    private static float bedrock$transparency(final BlockPos position, final int cornerX, final int cornerZ, final float share) {
 +        final ClientLevel biomes = Minecraft.getInstance().level;
 +        return share * BedrockWaterSurface.vertexTransparency(biomes == null ? null : biomes::getUncachedBiome, position.getX() + cornerX, position.getY(), position.getZ() + cornerZ);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinWaterSectionBuffer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinWaterSectionBuffer.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..96771ebe087f40c0f139154488e9b8d585027417
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinWaterSectionBuffer.java
+@@ -0,0 +1,22 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.llamalad7.mixinextras.sugar.Local;
++import com.mojang.blaze3d.vertex.SectionBufferBuilder;
++import com.viaversion.viafabricplus.bedrock.render.light.BedrockWaterSurface;
++import net.minecraft.client.resources.model.geometry.BakedQuad;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.ModifyArg;
++
++@Mixin(SectionBufferBuilder.class)
++public abstract class MixinWaterSectionBuffer {
++    @ModifyArg(method = "addFluidQuad", at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vertex/SectionBufferBuilder;addQuad(Lnet/minecraft/client/resources/model/geometry/BakedQuad;FFFIIJ)V"), index = 6)
++    private long waterLight(final long light, @Local(argsOnly = true) final BakedQuad quad) {
++        return BedrockWaterSurface.sectionLight(quad, light);
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockActorLight.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockActorLight.java
@@ -2025,10 +2060,10 @@ index 0000000000000000000000000000000000000000..26991cb2054ddf21f1ae629fac63714b
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockWaterSurface.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockWaterSurface.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..613f8116d3ac438b8a8742bb278cda8706539b76
+index 0000000000000000000000000000000000000000..b1c3c325f2b062873f85d5034dae614fc3a339b0
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockWaterSurface.java
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,223 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -2038,6 +2073,8 @@ index 0000000000000000000000000000000000000000..613f8116d3ac438b8a8742bb278cda87
 +
 +import it.unimi.dsi.fastutil.longs.Long2FloatOpenHashMap;
 +import net.minecraft.client.renderer.block.BlockAndTintGetter;
++import net.minecraft.client.renderer.block.FluidRenderer;
++import net.minecraft.client.resources.model.geometry.BakedQuad;
 +import net.minecraft.core.BlockPos;
 +import net.minecraft.core.QuartPos;
 +import net.minecraft.core.registries.Registries;
@@ -2190,7 +2227,44 @@ index 0000000000000000000000000000000000000000..613f8116d3ac438b8a8742bb278cda87
 +        return ARGB.color(encoded << 1 | (still ? 0 : 1), ARGB.scaleRGB(color, still ? STILL_GREY : FLOWING_GREY));
 +    }
 +
++    /** The section buffer stores one block byte and one sky byte per vertex. */
++    public static long cornerLight(final int corner, final int light) {
++        return ((light & 255L) | (light >>> 8 & 0xFF00L)) << (corner * 16);
++    }
++
++    /** The fluid API exposes only a scalar light. Scope the four samples to the synchronous section write. */
++    public static FluidRenderer.Output litOutput(final FluidRenderer.Output output, final long corners) {
++        return (layer, x, y, z, quad, color, brightness, light) -> {
++            final Cache cache = CACHE.get();
++            final BakedQuad previous = cache.quad;
++            final long previousLight = cache.corners;
++            cache.quad = quad;
++            cache.corners = corners;
++            try {
++                output.put(layer, x, y, z, quad, color, brightness, light);
++            } finally {
++                cache.quad = previous;
++                cache.corners = previousLight;
++            }
++        };
++    }
++
++    public static long sectionLight(final BakedQuad quad, final long fallback) {
++        final Cache cache = CACHE.get();
++        if (cache.quad != quad) return fallback;
++        // The underside uses a different winding. Follow the emitted vertices on both sides.
++        long result = 0;
++        for (int i = 0; i < 4; i++) {
++            final var vertex = quad.position(i);
++            final int corner = Math.round(vertex.x()) + 2 * Math.round(vertex.z());
++            result |= (cache.corners >>> (corner * 16) & 0xFFFFL) << (i * 16);
++        }
++        return result;
++    }
++
 +    private static final class Cache {
++        private @Nullable BakedQuad quad;
++        private long corners;
 +        private final Long2FloatOpenHashMap values = new Long2FloatOpenHashMap();
 +        private @Nullable NoiseBiomeResolver biomes;
 +        private @Nullable Map<ResourceKey<Biome>, Float> transparency;
@@ -2409,10 +2483,10 @@ index 0000000000000000000000000000000000000000..32e49a83730c1c10a4b426114f36590e
 +    return vec4(color.rgb, transparency * ((encoded & 1) == 1 ? 255.0 : 240.0) / 180.0);
 +}
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index 0b95ca821c5fe8b70404780a227a1ae222ae10f2..c332aa2e30917a49a9f29cb48e88a091ee9534b7 100644
+index 0b95ca821c5fe8b70404780a227a1ae222ae10f2..a255d515b618dbfc9a25ea84573bb096806833d9 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
-@@ -112,6 +112,32 @@
+@@ -112,6 +112,33 @@
      "features.render.MixinBedrockNameTags",
      "features.render.MixinBedrockNameTagMetadata",
      "features.render.MixinBedrockNameTagRenderer",
@@ -2428,6 +2502,7 @@ index 0b95ca821c5fe8b70404780a227a1ae222ae10f2..c332aa2e30917a49a9f29cb48e88a091
 +    "features.render.MixinBedrockLightmapPipelines",
 +    "features.render.MixinBedrockTerrainVertexLight",
 +    "features.render.MixinBedrockWaterSurface",
++    "features.render.MixinWaterSectionBuffer",
 +    "compat.sodium.MixinSodiumFluidQuad",
 +    "compat.sodium.MixinSodiumWaterSurface",
 +    "compat.indigo.MixinIndigoTerrainVertexLight",
@@ -3219,14 +3294,17 @@ index 0000000000000000000000000000000000000000..9e48eb55876c9c6d90202e3a20640956
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockWaterSurfaceTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockWaterSurfaceTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4c5e1191b0a07a99d001a5fb69a8a11c6ec73333
+index 0000000000000000000000000000000000000000..61953a87dd2c7b0b71f6dd000040b01ff15023c9
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockWaterSurfaceTest.java
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,153 @@
 +package com.viaversion.viafabricplus.bedrock.render.light;
 +
 +import java.util.Map;
 +import net.minecraft.SharedConstants;
++import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
++import net.minecraft.client.resources.model.geometry.BakedQuad;
++import net.minecraft.core.Direction;
 +import net.minecraft.core.Holder;
 +import net.minecraft.core.registries.Registries;
 +import net.minecraft.resources.Identifier;
@@ -3239,6 +3317,7 @@ index 0000000000000000000000000000000000000000..4c5e1191b0a07a99d001a5fb69a8a11c
 +import net.minecraft.world.level.block.Block;
 +import net.minecraft.world.level.block.Blocks;
 +import net.minecraft.world.level.block.state.BlockState;
++import org.joml.Vector3f;
 +import org.junit.jupiter.api.BeforeAll;
 +import org.junit.jupiter.api.Test;
 +
@@ -3263,6 +3342,27 @@ index 0000000000000000000000000000000000000000..4c5e1191b0a07a99d001a5fb69a8a11c
 +        final BlockState[] states = new BlockState[4];
 +        for (int i = 0; i < 4; i++) states[i] = blocks[i].defaultBlockState();
 +        return states;
++    }
++
++    @Test
++    void waterLightFollowsEachCornerAcrossBothWindingsAndIsScopedToTheEmittedQuad() {
++        final var nw = new Vector3f(0, 0.9F, 0);
++        final var ne = new Vector3f(1, 0.8F, 0);
++        final var sw = new Vector3f(0, 0.7F, 1);
++        final var se = new Vector3f(1, 0.6F, 1);
++        final var top = new BakedQuad(nw, sw, se, ne, 0, 0, 0, 0, Direction.UP, null);
++        final var underside = new BakedQuad(ne, se, sw, nw, 0, 0, 0, 0, Direction.DOWN, null);
++        final long corners = BedrockWaterSurface.cornerLight(0, LightCoordsUtil.pack(1, 5))
++                | BedrockWaterSurface.cornerLight(1, LightCoordsUtil.pack(2, 6))
++                | BedrockWaterSurface.cornerLight(2, LightCoordsUtil.pack(3, 7))
++                | BedrockWaterSurface.cornerLight(3, LightCoordsUtil.pack(4, 8));
++        final var output = BedrockWaterSurface.litOutput((layer, x, y, z, quad, color, brightness, light) -> {
++            assertEquals(quad == top ? 0x6020804070305010L : 0x5010703080406020L, BedrockWaterSurface.sectionLight(quad, 0));
++            assertEquals(42L, BedrockWaterSurface.sectionLight(quad == top ? underside : top, 42L));
++        }, corners);
++        output.put(ChunkSectionLayer.TRANSLUCENT, 0, 0, 0, top, -1, 255, 0);
++        output.put(ChunkSectionLayer.TRANSLUCENT, 0, 0, 0, underside, -1, 255, 0);
++        assertEquals(42L, BedrockWaterSurface.sectionLight(underside, 42L));
 +    }
 +
 +    @Test
