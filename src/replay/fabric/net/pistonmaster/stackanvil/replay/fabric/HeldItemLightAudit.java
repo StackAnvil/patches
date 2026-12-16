@@ -62,7 +62,8 @@ public final class HeldItemLightAudit {
                 row.put("lightEmission", emission);
                 row.put("packedLightWithEmission", Class.forName("net.minecraft.util.LightCoordsUtil")
                         .getMethod("lightCoordsWithEmission", int.class, int.class).invoke(null, packedLight, emission));
-                Object pipeline = call(renderType, "pipeline");
+                // Read the base pipeline without preparing GPU state during item submission.
+                Object pipeline = field(renderType, "nonOitPipeline");
                 row.put("pipeline", call(pipeline, "getLocation").toString());
                 row.put("tintIndex", call(material, "tintIndex"));
                 rows.add(row);
