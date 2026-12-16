@@ -79,7 +79,10 @@ test("a new checkpoint version gets its own backup and old ones beyond the limit
       expect(result?.removed).toEqual([expect.stringMatching(/^2026-12-11T080000-/u)]);
   }
   const kept = (await readdir(join(h.backups, key))).filter((name) => !name.startsWith("."));
-  expect(kept.map((name) => name.slice(0, 17))).toEqual(["2026-12-11T090000", "2026-12-11T100000"]);
+  expect(kept.sort().map((name) => name.slice(0, 17))).toEqual([
+    "2026-12-11T090000",
+    "2026-12-11T100000",
+  ]);
 });
 
 test("a damaged checkpoint is reported, never backed up, and restore brings back the copy", async () => {
