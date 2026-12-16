@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { leasePorts } from "../src/integration/ports.ts";
@@ -35,14 +35,22 @@ function sleeper(): number {
 }
 
 /** Starts `command` in the background of a shell that exits, so the test is not its ancestor. */
-async function stray(command: string, env: NodeJS.ProcessEnv = process.env): Promise<number> {
-  const starter = spawn("sh", ["-c", `${command} >/dev/null 2>&1 & echo $!`], {
+async function stray(command: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  const starter = spawn("sh", ["-c", '"$@" >/dev/null 2>&1 & echo $!', "stray", ...command], {
     env,
     stdio: ["ignore", "pipe", "ignore"],
   });
   const pid = Number((await new Response(starter.stdout as never).text()).trim());
+  if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error("Missing stray process ID");
   processes.push(pid);
-  return pid;
+  // The shell can print the PID before the child has executed the requested program.
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    const args = await readFile(`/proc/${pid}/cmdline`, "utf8");
+    if (args === command.join("\0") + "\0") return pid;
+    await Bun.sleep(10);
+  }
+  throw new Error(`Process ${pid} did not start ${command[0]}`);
 }
 
 test("a native client lease names its holder until the client exits", async () => {
@@ -68,7 +76,7 @@ test("a native client lease names its holder until the client exits", async () =
 test("a lease refuses a native client that another tool started without one", async () => {
   const directory = await scratch();
   const home = join(directory, "bol");
-  const pid = await stray('sh -c "sleep 60; :" stray/bedrock-on-linux play', {
+  const pid = await stray(["sh", "-c", "sleep 60; :", "stray/bedrock-on-linux", "play"], {
     ...process.env,
     BOL_HOME: home,
   });
@@ -85,7 +93,7 @@ test("a Bedrock server install that runs without a lease cannot be leased", asyn
   const sleep = Bun.which("sleep");
   if (!sleep) throw new Error("sleep is missing");
   await symlink(sleep, join(home, "bedrock_server"));
-  const pid = await stray(`${join(home, "bedrock_server")} 60`);
+  const pid = await stray([join(home, "bedrock_server"), "60"]);
 
   await expect(claimLease(`bedrock-server:${home}`, "lab server", directory)).rejects.toThrow(
     `in use without a lease: process ${pid}`,
@@ -131,7 +139,7 @@ test("display stop counts a client that another session left on the display", as
   const directory = await scratch();
   const display = join(directory, "wayland-1");
   await writeFile(display, "");
-  const pid = await stray("sleep 60", { ...process.env, WAYLAND_DISPLAY: display });
+  const pid = await stray(["sleep", "60"], { ...process.env, WAYLAND_DISPLAY: display });
   const state = {
     backend: "wayland" as const,
     pid: 1,
