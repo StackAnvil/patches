@@ -269,6 +269,22 @@ test("refuses write-through links in copied instance configuration and options",
   await validateReplayProfile(profile);
 });
 
+test("rebinds an integration Java directory link but refuses links to external runtimes", async () => {
+  const { root, source, target } = await fixture();
+  await prepareReplayPrismData(source, target);
+  const integration = join(root, "prism-plain");
+  await mkdir(integration);
+  await symlink(join(source, "java"), join(integration, "java"), "dir");
+  const cfg = join(target, "instance.cfg");
+  await writeFile(cfg, `JavaPath=${join(integration, "java/bin/java")}\n`);
+  await rebindReplayJavaConfig(cfg, source, target);
+  expect(await readFile(cfg, "utf8")).toBe(`JavaPath=${join(target, "java/bin/java")}\n`);
+  await symlink(join(source, "assets"), join(integration, "external"), "dir");
+  await expect(
+    privateReplayJavaPath(source, target, join(integration, "external/entry")),
+  ).rejects.toThrow("copied Prism runtime");
+});
+
 test("rebinds global and instance Java selection without changing source configuration", async () => {
   const { source, target } = await fixture();
   const configured = `JavaPath=${join(source, "java/bin/java")}\n`;

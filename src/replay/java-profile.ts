@@ -84,15 +84,13 @@ export async function privateReplayJavaPath(
   configured: string,
 ): Promise<string> {
   const sourceJava = join(source, "java");
-  const configuredName = insideName(sourceJava, configured);
-  if (
-    configuredName === undefined ||
-    insideName(sourceJava, await realpath(configured)) === undefined
-  ) {
+  // Prism can save a path through an integration run's symlink to its Java directory.
+  const resolvedName = insideName(sourceJava, await realpath(configured));
+  if (resolvedName === undefined) {
     throw new Error("Replay Java executable must come from the copied Prism runtime.");
   }
   const privateJava = join(target, "java");
-  const path = join(privateJava, configuredName);
+  const path = join(privateJava, insideName(sourceJava, configured) ?? resolvedName);
   if (!inside(privateJava, await realpath(path)))
     throw new Error("Copied Java executable escaped its private runtime.");
   return path;
