@@ -1329,6 +1329,43 @@ define("brewing-stand", "inventory", async (player) => {
   };
 });
 
+define("brewing-quick-move", "inventory", async (player) => {
+  await prepareArena(player);
+  blockAt(player.dimension, 0, 1, 2).setType("minecraft:brewing_stand");
+  await nextTick();
+  const bag = inventory(player);
+  bag.setItem(0, new ItemStack("minecraft:potion"));
+  bag.setItem(1, new ItemStack("minecraft:blaze_powder", 4));
+  bag.setItem(2, new ItemStack("minecraft:nether_wart", 2));
+  player.teleport(position(), { dimension: arena.dimension, facingLocation: position(0.5, -0.5, 2.5) });
+  return {};
+}, (player) => {
+  const brewing = blockAt(player.dimension, 0, 1, 2).getComponent("minecraft:inventory")?.container;
+  if (!brewing) throw new Error("Brewing inventory is unavailable.");
+  const slot = (index: number) => {
+    const item = brewing.getItem(index);
+    return item ? `${item.typeId.replace("minecraft:", "")}x${item.amount}` : "";
+  };
+  const observed = {
+    ingredient: slot(0),
+    bottles: [slot(1), slot(2), slot(3)],
+    fuel: slot(4),
+    playerPotions: countItem(inventory(player), "minecraft:potion"),
+    playerBlaze: countItem(inventory(player), "minecraft:blaze_powder"),
+    playerWart: countItem(inventory(player), "minecraft:nether_wart"),
+  };
+  const expected = {
+    ingredient: "nether_wartx2",
+    bottles: ["potionx1", "", ""],
+    // Brewing starts once all three are in and consumes one powder as fuel.
+    fuel: "blaze_powderx3",
+    playerPotions: 0,
+    playerBlaze: 0,
+    playerWart: 0,
+  };
+  return { passed: JSON.stringify(observed) === JSON.stringify(expected), observed, expected };
+});
+
 for (const [id, block, ingredient, result] of [
   ["furnace-book-cook", "minecraft:furnace", "minecraft:beef", "minecraft:cooked_beef"],
   ["smoker-book-cook", "minecraft:smoker", "minecraft:beef", "minecraft:cooked_beef"],

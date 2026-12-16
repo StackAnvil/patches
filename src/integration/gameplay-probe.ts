@@ -50,6 +50,7 @@ const gameplayCaseIds = [
   "furnace-quick-move-log",
   "furnace-quick-move-coal",
   "brewing-stand",
+  "brewing-quick-move",
   "furnace-book-cook",
   "smoker-book-cook",
   "blast-furnace-book-cook",
@@ -100,6 +101,7 @@ export function gameplayCasesForBackend(geyser: boolean): GameplayCaseId[] {
           (id) =>
             id !== "lab-table-then-chest" &&
             id !== "brewing-stand" &&
+            id !== "brewing-quick-move" &&
             id !== "furnace-book-cook" &&
             id !== "smoker-book-cook" &&
             id !== "blast-furnace-book-cook" &&
@@ -700,7 +702,7 @@ async function cookFromBook(ui: Ui, id: GameplayCaseId): Promise<void> {
   await uiKey(ui, "Escape");
 }
 
-async function brewingStand(ui: Ui): Promise<void> {
+async function openBrewingStand(ui: Ui): Promise<ContainerWindow> {
   const window = await javaWindow(ui);
   const native = {
     ...window,
@@ -709,8 +711,6 @@ async function brewingStand(ui: Ui): Promise<void> {
       Math.min(8, Math.floor(window.width / 376), Math.floor(window.height / 250)),
     ),
   };
-  const screenshot = (name: string) =>
-    ui(["ui", "screenshot", name, "--client", "java", "--output-dir", screenshotDirectory]);
   await uiKey(ui, "2");
   let opened = false;
   for (let attempt = 0; attempt < 8 && !opened; attempt++) {
@@ -737,6 +737,13 @@ async function brewingStand(ui: Ui): Promise<void> {
     );
   }
   if (!opened) throw new Error("The authored brewing panel did not open after right click.");
+  return native;
+}
+
+async function brewingStand(ui: Ui): Promise<void> {
+  const native = await openBrewingStand(ui);
+  const screenshot = (name: string) =>
+    ui(["ui", "screenshot", name, "--client", "java", "--output-dir", screenshotDirectory]);
   await screenshot("brewing-before");
   await clickGui(ui, native, 176, 166, 16, 152);
   await Bun.sleep(200);
@@ -754,6 +761,25 @@ async function brewingStand(ui: Ui): Promise<void> {
     await Bun.sleep(200);
   }
   await screenshot("brewing-empty");
+  await uiKey(ui, "Escape");
+}
+
+/** Shift-click a potion, blaze powder and nether wart from hotbar slots 0, 1 and 2 into the stand. */
+async function brewingQuickMove(ui: Ui): Promise<void> {
+  const native = await openBrewingStand(ui);
+  for (const slot of [0, 1, 2]) {
+    await shiftClickGui(ui, native, 176, 166, 16 + slot * 18, 152);
+    await Bun.sleep(400);
+  }
+  await ui([
+    "ui",
+    "screenshot",
+    "brewing-quick-move",
+    "--client",
+    "java",
+    "--output-dir",
+    screenshotDirectory,
+  ]);
   await uiKey(ui, "Escape");
 }
 
@@ -1097,6 +1123,10 @@ async function driveGameplay(
     }
     case "brewing-stand": {
       await brewingStand(ui);
+      return;
+    }
+    case "brewing-quick-move": {
+      await brewingQuickMove(ui);
       return;
     }
     case "enchant-basic": {
