@@ -11613,10 +11613,10 @@ index 0000000000000000000000000000000000000000..5bf3d96b5d4b1a10acdc71a69054e6ac
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fdfd6d624b41fa1441205456a3db80298864253e
+index 0000000000000000000000000000000000000000..39f9e0b6c05a6e44171eb2fb3e08884c12d53d95
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,483 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -11661,6 +11661,8 @@ index 0000000000000000000000000000000000000000..fdfd6d624b41fa1441205456a3db8029
 +    private static final Pattern MODEL_IDENTIFIER =
 +            Pattern.compile("(?:[a-z0-9_.-]{1,64}:)?geometry\\.[a-zA-Z0-9_.'-]{1,128}");
 +    private final List<Pack> packs;
++    private Map<String, List<EntityLayer>> entitySources;
++    private int[] entityVersion;
 +    private final Map<String, JsonObject> entities = new java.util.concurrent.ConcurrentHashMap<>();
 +    private final Map<String, List<JsonObject>> models;
 +    private final Map<String, BedrockSoundEvent> sounds;
@@ -11919,7 +11921,12 @@ index 0000000000000000000000000000000000000000..fdfd6d624b41fa1441205456a3db8029
 +        }
 +    }
 +
-+    private int[] entityEngineVersion() throws IOException {
++    private synchronized int[] entityEngineVersion() throws IOException {
++        if (this.entityVersion == null) this.entityVersion = this.readEntityEngineVersion();
++        return this.entityVersion;
++    }
++
++    private int[] readEntityEngineVersion() throws IOException {
 +        final int[] target = engineVersion(new JsonPrimitive(ProtocolConstants.BEDROCK_VERSION_NAME));
 +        for (final Pack pack : this.packs.reversed()) {
 +            final byte[] manifest = pack.files.get("manifest.json");
@@ -11946,9 +11953,31 @@ index 0000000000000000000000000000000000000000..fdfd6d624b41fa1441205456a3db8029
 +        return version;
 +    }
 +
++    // Keep the original bytes, not a second parsed copy of every entity in the pack stack.
++    // Versions compete inside one pack, then the winning descriptions inherit across packs in order.
++    private synchronized List<EntityLayer> entitySources(final String identifier) throws IOException {
++        if (this.entitySources == null) {
++            final Map<String, List<EntityLayer>> sources = new LinkedHashMap<>();
++            for (final Pack pack : this.packs) {
++                final Map<String, List<byte[]>> local = new LinkedHashMap<>();
++                for (final var entry : pack.files.entrySet()) {
++                    if (!entry.getKey().startsWith("entity/") || !entry.getKey().endsWith(".json")) continue;
++                    final JsonObject entity = json(entry.getValue()).getAsJsonObject("minecraft:client_entity");
++                    if (entity == null) continue;
++                    final String id = entity.getAsJsonObject("description").get("identifier").getAsString();
++                    local.computeIfAbsent(id, _ -> new ArrayList<>()).add(entry.getValue());
++                }
++                local.forEach((id, files) -> sources.computeIfAbsent(id, _ -> new ArrayList<>())
++                        .add(new EntityLayer(pack.name, files)));
++            }
++            this.entitySources = sources;
++        }
++        return this.entitySources.getOrDefault(identifier, List.of());
++    }
++
++    private record EntityLayer(String name, List<byte[]> files) {}
++
 +    JsonObject entity(final String identifier) throws IOException {
-+        // Resolution parses every entity file in every pack. Renderer rebuilds ask again on the render thread,
-+        // so each identifier is resolved once and callers get their own copy.
 +        final JsonObject cached = this.entities.get(identifier);
 +        if (cached != null) return cached.deepCopy();
 +        final JsonObject resolved = this.resolveEntity(identifier);
@@ -11960,20 +11989,12 @@ index 0000000000000000000000000000000000000000..fdfd6d624b41fa1441205456a3db8029
 +        try {
 +            JsonObject resolved = null;
 +            final int[] engineVersion = this.entityEngineVersion();
-+            for (final Pack pack : this.packs) {
++            for (final EntityLayer pack : this.entitySources(identifier)) {
 +                JsonObject local = null;
 +                int[] localVersion = null;
 +                boolean conflictingVersion = false;
-+                for (final var entry : pack.files.entrySet()) {
-+                    if (!entry.getKey().startsWith("entity/") || !entry.getKey().endsWith(".json"))
-+                        continue;
-+                    final JsonObject entity =
-+                            json(entry.getValue()).getAsJsonObject("minecraft:client_entity");
-+                    if (entity == null
-+                            || !identifier.equals(
-+                                    entity.getAsJsonObject("description")
-+                                            .get("identifier")
-+                                            .getAsString())) continue;
++                for (final byte[] file : pack.files) {
++                    final JsonObject entity = json(file).getAsJsonObject("minecraft:client_entity");
 +                    final int[] version = engineVersion(entity.getAsJsonObject("description").get("min_engine_version"));
 +                    if (Arrays.compare(version, engineVersion) > 0) continue;
 +                    final int comparison = localVersion == null ? 1 : Arrays.compare(version, localVersion);
@@ -27106,10 +27127,10 @@ index 0000000000000000000000000000000000000000..7f39d86daac8f0e88432607dbddf87b6
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibraryTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibraryTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..cf7898073f18a44bd1f39d2e2b8f0b89edb9ba9e
+index 0000000000000000000000000000000000000000..09498c0fff965515f594f2b689336f75fc7b2c1c
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibraryTest.java
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,610 @@
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
 +import static org.junit.jupiter.api.Assertions.*;
@@ -27671,6 +27692,18 @@ index 0000000000000000000000000000000000000000..cf7898073f18a44bd1f39d2e2b8f0b89
 +            }
 +            assertEquals(3, selectedEntityScale(BedrockResourceLibrary.read(files)));
 +        }
++    }
++
++    @Test
++    void conflictingDefinitionsDoNotHideOtherActorsInTheSamePack() throws Exception {
++        final var files = new LinkedHashMap<String, byte[]>();
++        put(files, "vanilla", "entity/a.json", entityVersion(null, 1));
++        put(files, "vanilla", "entity/b.json", entityVersion(null, 2));
++        put(files, "vanilla", "entity/c.json", entityVersion(null, 3).replace("test:versioned", "test:other"));
++        final var library = BedrockResourceLibrary.read(files);
++        assertThrows(IOException.class, () -> library.entity("test:versioned"));
++        assertEquals(3, library.entity("test:other").getAsJsonObject("description")
++                .getAsJsonObject("scripts").get("scale").getAsInt());
 +    }
 +
 +    @Test
