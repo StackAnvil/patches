@@ -347,6 +347,13 @@ do not depend on this setting.
 
 Keep the four top-face samples through Java 26.4 fluid submission. The terrain.vsh decoder reads block and sky bytes from a 16-bit lane per emitted vertex. Bind these samples only while the matching fluid quad is written, including the reversed underside. Direct fluid consumers still get the average. A 26.4 client on BDS 1.26.71.1 emitted distinct corner values in the section buffer.
 
+Read the alpha byte from the Java 26.4 section color. Indigo writes
+164 for still water and 165 for flowing water at 65% opacity, but
+terrain.vsh replaced both with 1.0, bypassing the water shader.
+Exercise the actual terrain decoder with packed faces in the EGL
+test. At two blocks it previously returned 180 instead of 159 for
+still water and ignored the distance fade.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index 57f92b843c60180c38df7970b7acd8793410bb38..03fe3d805b43e9f88050643c5b4c192a4fe8b447 100644
 --- a/build.gradle.kts
@@ -1891,10 +1898,10 @@ index 0000000000000000000000000000000000000000..3cc692c68fe6c436e7cbe6e400de7fab
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPipelines.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPipelines.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d784cf85ce32dfe1421230a2d7fb35c1bc2ce6fe
+index 0000000000000000000000000000000000000000..8f5a9784887d736b8aeb9b814f425bb341d3b6a0
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPipelines.java
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,135 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1964,6 +1971,8 @@ index 0000000000000000000000000000000000000000..d784cf85ce32dfe1421230a2d7fb35c1
 +    public static String terrainVertexSource(final String source) {
 +        return source.replace("#include <minecraft:sample_lightmap.glsl>", "#include <viafabricplus-bedrock:bedrock_water.glsl>")
 +                .replace("uniform sampler2D Sampler2;", "")
++                // Java forces alpha to one. Indigo retains the water opacity and flow marker in the low byte.
++                .replace("unpackUnorm(colorPacked).yzw * brightness, 1.0f", "unpackUnorm(colorPacked).yzw * brightness, unpackUnorm(colorPacked).x")
 +                .replace("void main() {", "layout(location = 5) out vec2 lightCoord;\nvoid main() {")
 +                .replace(" * sample_lightmap(Sampler2, vertexData.UV2)", "")
 +                .replace("vertexColor = vertexData.color;", "vertexColor = bedrock_water_color(vertexData.color, length(pos), FogRenderDistanceEnd);")
@@ -3021,10 +3030,10 @@ index 0000000000000000000000000000000000000000..f2e86d1918a56bdc7543295e95a752de
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPixelLightGpuTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPixelLightGpuTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1dcddddc3a3fde489af58f9a230898d5981dd59a
+index 0000000000000000000000000000000000000000..d965133b4198c6ae9c20d6ef612dda9a777184f2
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/light/BedrockTerrainPixelLightGpuTest.java
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,261 @@
 +package com.viaversion.viafabricplus.bedrock.render.light;
 +
 +import com.viaversion.viafabricplus.bedrock.render.EglTestContext;
@@ -3062,11 +3071,11 @@ index 0000000000000000000000000000000000000000..1dcddddc3a3fde489af58f9a230898d5
 +            for (int sky = 0; sky < 16; sky++) for (int block = 13; block < 16; block++) light.put((sky * 16 + block) * 4, (byte) -1);
 +            final int left = LightCoordsUtil.pack(12, 0);
 +            final int right = LightCoordsUtil.pack(13, 0);
-+            final ByteBuffer quad = stack.calloc(4 * VERTEX);
++            final ByteBuffer quad = section(stack, 1);
 +            for (final float[] corner : new float[][] {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}}) {
 +                vertex(quad, corner[0], corner[1], 0, 1, corner[0] < 0 ? left : right);
 +            }
-+            final ByteBuffer pixels = draw(WIDTH, 1, quad.flip(), 2000, identity(stack.callocFloat(16)), (byte) -1, light);
++            final ByteBuffer pixels = draw(WIDTH, 1, quad.rewind(), 2000, identity(stack.callocFloat(16)), (byte) -1, light);
 +            // Light coordinates round to a sixteenth of a texel, up to 8 of 255 here. A per-vertex sample would
 +            // still be about 60 darker at pixel 10, where the per-pixel sample has reached full brightness.
 +            for (int x = 0; x < WIDTH; x++) {
@@ -3094,18 +3103,18 @@ index 0000000000000000000000000000000000000000..1dcddddc3a3fde489af58f9a230898d5
 +                ARGB.alpha(BedrockWaterSurface.color(0xFF44AFF5, false, BedrockWaterSurface.SURFACE_TRANSPARENCY)) / 255F,
 +                1F};
 +            final int columns = 32;
-+            final ByteBuffer quads = stack.calloc(alphas.length * columns * 6 * VERTEX);
++            final ByteBuffer quads = section(stack, alphas.length * columns);
 +            for (int row = 0; row < alphas.length; row++) {
 +                for (int column = 0; column < columns; column++) {
 +                    // Rows are 0.01 blocks deep, so the camera distance is the x coordinate.
-+                    for (final int[] corner : new int[][] {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}}) {
++                    for (final int[] corner : new int[][] {{0, 0}, {1, 0}, {1, 1}, {0, 1}}) {
 +                        vertex(quads, (column + corner[0]) * 4, 0, (row + corner[1]) * .01F, alphas[row], full);
 +                    }
 +                }
 +            }
 +            // Maps x 0..128 and z 0..0.03 to the target.
 +            final FloatBuffer modelView = stack.callocFloat(16).put(0, 1 / 64F).put(9, 2 / .03F).put(12, -1).put(13, -1).put(15, 1);
-+            final ByteBuffer pixels = draw(columns, alphas.length, quads.flip(), 128, modelView, (byte) 180, light);
++            final ByteBuffer pixels = draw(columns, alphas.length, quads.rewind(), 128, modelView, (byte) 180, light);
 +            for (int column = 0; column < columns; column++) {
 +                final float distance = column * 4 + 2;
 +                final float fade = Math.min(distance / 58F, 1F);
@@ -3118,21 +3127,40 @@ index 0000000000000000000000000000000000000000..1dcddddc3a3fde489af58f9a230898d5
 +        }
 +    }
 +
-+    private static final int VERTEX = 30;
++    private static final int FACE_BYTES = 32;
++    private static final int VERTEX_BYTES = 32;
++    private static final int QUAD_BYTES = FACE_BYTES + 4 * VERTEX_BYTES;
 +
-+    private static void vertex(final ByteBuffer buffer, final float x, final float y, final float z, final float alpha, final int light) {
-+        buffer.putFloat(x).putFloat(y).putFloat(z).putFloat(1).putFloat(1).putFloat(1).putFloat(alpha)
-+            .put((byte) light).put((byte) (light >>> 16));
++    private static ByteBuffer section(final MemoryStack stack, final int faces) {
++        return stack.calloc(faces * QUAD_BYTES).position(faces * FACE_BYTES);
 +    }
 +
-+    /** Draws triangles or a fan of 4 vertices through the terrain shaders and reads back the RGBA pixels. */
++    /** Section faces precede baked geometry. The low color byte carries alpha, followed by red, green and blue. */
++    private static void vertex(final ByteBuffer buffer, final float x, final float y, final float z, final float alpha, final int light) {
++        final int geometryStart = buffer.capacity() / QUAD_BYTES * FACE_BYTES;
++        final int index = (buffer.position() - geometryStart) / VERTEX_BYTES;
++        final int face = index / 4 * FACE_BYTES;
++        final int corner = index % 4;
++        if (corner == 0) {
++            buffer.putInt(face, 0x070707); // Origin after unpackPosition subtracts seven from each channel.
++            buffer.putInt(face + 4, 0xFFFFFF00 | Math.round(alpha * 255));
++            buffer.putInt(face + 8, -1);
++            buffer.putInt(face + 20, index / 4);
++        }
++        buffer.put(face + 12 + corner * 2, (byte) light);
++        buffer.put(face + 13 + corner * 2, (byte) (light >>> 16));
++        buffer.putFloat(x).putFloat(y).putFloat(z).putFloat(.5F).putFloat(.5F);
++        buffer.position(buffer.position() + VERTEX_BYTES - 5 * Float.BYTES);
++    }
++
++    /** Draws the packed section through the game's terrain decoder and reads back the RGBA pixels. */
 +    private static ByteBuffer draw(final int width, final int height, final ByteBuffer vertices, final float renderDistance,
 +                                   final FloatBuffer modelView, final byte atlasAlpha, final ByteBuffer lightImage) {
 +        final ByteBuffer pixels = ByteBuffer.allocateDirect(width * height * 4);
 +        EglTestContext.run(() -> {
 +            final int program = program();
 +            final int vao = glGenVertexArrays(), buffer = glGenBuffers(), framebuffer = glGenFramebuffers();
-+            final int target = glGenTextures(), atlas = glGenTextures(), lightmap = glGenTextures();
++            final int terrain = glGenTextures(), target = glGenTextures(), atlas = glGenTextures(), lightmap = glGenTextures();
 +            final int[] blocks = new int[5];
 +            glGenBuffers(blocks);
 +            try (final var stack = MemoryStack.stackPush()) {
@@ -3147,7 +3175,10 @@ index 0000000000000000000000000000000000000000..1dcddddc3a3fde489af58f9a230898d5
 +                glBufferSubData(GL_UNIFORM_BUFFER, 0, modelView);
 +                glBufferSubData(GL_UNIFORM_BUFFER, 64, stack.ints(1, 1));
 +                bind(program, "TerrainUniform", blocks[3], 3);
-+                block(program, "ChunkSection", blocks[4], 4, stack.floats(0, 0, 0, 1));
++                final int faces = vertices.remaining() / QUAD_BYTES;
++                final FloatBuffer section = stack.callocFloat(8);
++                section.put(3, 1).put(5, Float.intBitsToFloat(faces * FACE_BYTES / 16));
++                block(program, "ChunkSection", blocks[4], 4, section);
 +
 +                image(atlas, 1, 1, stack.bytes((byte) -1, (byte) -1, (byte) -1, atlasAlpha), GL_NEAREST);
 +                glUniform1i(glGetUniformLocation(program, "Sampler0"), 0);
@@ -3156,16 +3187,12 @@ index 0000000000000000000000000000000000000000..1dcddddc3a3fde489af58f9a230898d5
 +                glUniform1i(glGetUniformLocation(program, "Sampler2"), 1);
 +
 +                glBindVertexArray(vao);
-+                glBindBuffer(GL_ARRAY_BUFFER, buffer);
-+                glBufferData(GL_ARRAY_BUFFER, vertices, GL_STATIC_DRAW);
-+                glEnableVertexAttribArray(0);
-+                glVertexAttribPointer(0, 3, GL_FLOAT, false, VERTEX, 0);
-+                glEnableVertexAttribArray(1);
-+                glVertexAttribPointer(1, 4, GL_FLOAT, false, VERTEX, 12);
-+                glVertexAttrib2f(2, .5F, .5F);
-+                glEnableVertexAttribArray(3);
-+                // Java 26.4 terrain decodes both light bytes as normalized RG8.
-+                glVertexAttribPointer(3, 2, GL_UNSIGNED_BYTE, true, VERTEX, 28);
++                glActiveTexture(GL_TEXTURE3);
++                glBindBuffer(GL_TEXTURE_BUFFER, buffer);
++                glBufferData(GL_TEXTURE_BUFFER, vertices, GL_STATIC_DRAW);
++                glBindTexture(GL_TEXTURE_BUFFER, terrain);
++                glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, buffer);
++                glUniform1i(glGetUniformLocation(program, "TerrainVertexBuffer"), 3);
 +
 +                glActiveTexture(GL_TEXTURE2);
 +                image(target, width, height, null, GL_NEAREST);
@@ -3175,8 +3202,7 @@ index 0000000000000000000000000000000000000000..1dcddddc3a3fde489af58f9a230898d5
 +                glViewport(0, 0, width, height);
 +                glDisable(GL_CULL_FACE);
 +                glDisable(GL_DEPTH_TEST);
-+                final int count = vertices.limit() / VERTEX;
-+                glDrawArrays(count == 4 ? GL_TRIANGLE_FAN : GL_TRIANGLES, 0, count);
++                for (int face = 0; face < faces; face++) glDrawArrays(GL_TRIANGLE_FAN, face * 4, 4);
 +                glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 +            } finally {
 +                glUseProgram(0);
@@ -3184,6 +3210,7 @@ index 0000000000000000000000000000000000000000..1dcddddc3a3fde489af58f9a230898d5
 +                glBindVertexArray(0);
 +                glDeleteBuffers(blocks);
 +                glDeleteBuffers(buffer);
++                glDeleteTextures(terrain);
 +                glDeleteTextures(target);
 +                glDeleteTextures(atlas);
 +                glDeleteTextures(lightmap);
@@ -3222,7 +3249,16 @@ index 0000000000000000000000000000000000000000..1dcddddc3a3fde489af58f9a230898d5
 +    }
 +
 +    private static int program() {
-+        final int vertex = shader(GL_VERTEX_SHADER, expand(resource("/assets/viafabricplus-bedrock/shaders/core/terrain_fixture.vsh")));
++        // Supply the game pipeline defines and avoid the reserved OpenGL qualifier packed.
++        final String source = BedrockTerrainPipelines.terrainVertexSource(resource("/assets/minecraft/shaders/core/terrain.vsh"));
++        final int vertex = shader(GL_VERTEX_SHADER, expand(source.replace("#version 330", """
++            #version 330
++            #define gl_VertexIndex gl_VertexID
++            #define packed packedValue
++            #define PER_FACE_INCREMENT 2
++            #define PER_BAKED_FACE_INCREMENT 8
++            #define PER_BAKED_FACE_VERTEX_INCREMENT 2
++            """)));
 +        final int fragment = shader(GL_FRAGMENT_SHADER, expand(resource("/assets/viafabricplus-bedrock/shaders/core/bedrock_terrain.fsh")));
 +        final int program = glCreateProgram();
 +        try {
@@ -3417,55 +3453,4 @@ index 0000000000000000000000000000000000000000..61953a87dd2c7b0b71f6dd000040b01f
 +            BedrockWaterSurface.biomeTransparency(Map.of());
 +        }
 +    }
-+}
-diff --git a/src/test/resources/assets/viafabricplus-bedrock/shaders/core/terrain_fixture.vsh b/src/test/resources/assets/viafabricplus-bedrock/shaders/core/terrain_fixture.vsh
-new file mode 100644
-index 0000000000000000000000000000000000000000..94b3deaab40cd876f6eb97881d92b7b1bb2a91f9
---- /dev/null
-+++ b/src/test/resources/assets/viafabricplus-bedrock/shaders/core/terrain_fixture.vsh
-@@ -0,0 +1,45 @@
-+#version 330
-+#extension GL_ARB_separate_shader_objects : require
-+
-+// Java's core/terrain vertex shader, except that the light coordinate reaches the fragment shader unsampled and water
-+// takes the native alpha.
-+
-+#include <minecraft:fog.glsl>
-+#include <minecraft:globals.glsl>
-+#include <minecraft:projection.glsl>
-+#include <minecraft:terrainglobals.glsl>
-+#include <viafabricplus-bedrock:bedrock_water.glsl>
-+#ifndef MULTIDRAW_TERRAIN
-+    #include <minecraft:chunksection.glsl>
-+#endif
-+
-+layout(location = 0) in vec3 Position;
-+layout(location = 1) in vec4 Color;
-+layout(location = 2) in vec2 UV0;
-+layout(location = 3) in vec2 UV2;
-+#ifdef MULTIDRAW_TERRAIN
-+layout(location = 4) in ivec3 ChunkPosition;
-+layout(location = 5) in float ChunkVisibility;
-+#endif
-+
-+layout(location = 0) out float sphericalVertexDistance;
-+layout(location = 1) out float cylindricalVertexDistance;
-+layout(location = 2) out vec4 vertexColor;
-+layout(location = 3) out vec2 texCoord0;
-+layout(location = 4) out float chunkVisibility;
-+layout(location = 5) out vec2 lightCoord;
-+
-+void main() {
-+    vec3 pos = Position + (ChunkPosition - CameraBlockPos) + CameraOffset;
-+    gl_Position = ProjMat * ModelViewMat * vec4(pos, 1.0);
-+
-+    sphericalVertexDistance = fog_spherical_distance(pos);
-+    cylindricalVertexDistance = fog_cylindrical_distance(pos);
-+    vertexColor = bedrock_water_color(Color, length(pos), FogRenderDistanceEnd);
-+    lightCoord = UV2;
-+    texCoord0 = UV0;
-+
-+    const float chunkFullyVisibleRange = 16.0;
-+    float dist = length(pos);
-+    chunkVisibility = mix(1.0, ChunkVisibility, clamp((dist - chunkFullyVisibleRange) / chunkFullyVisibleRange, 0.0, 1.0));
 +}
