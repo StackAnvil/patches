@@ -141,6 +141,14 @@ export async function installGraphicsProfile(instance: string): Promise<void> {
 export function graphicsFailures(clientLog: string, shaderFilename?: string): string[] {
   const failures: string[] = [];
   if (
+    /Skipping \w+ draw: no Iris shader mapping for pipeline viafabricplus-bedrock:/u.test(clientLog)
+  ) {
+    failures.push("Iris skipped a Bedrock draw because the pipeline had no shader mapping.");
+  }
+  if (clientLog.includes("unknown world sampler unit")) {
+    failures.push("Iris could not bind a world shader texture.");
+  }
+  if (
     shaderFilename &&
     !clientLog.split(/\r?\n/u).some((line) => line.endsWith(`Using shaderpack: ${shaderFilename}`))
   ) {

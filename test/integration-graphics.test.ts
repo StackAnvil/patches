@@ -62,3 +62,13 @@ test("requires the selected shader and detects the reported pipeline failure ind
   expect(graphicsFailures(`${active}Failed to create shader rendering pipeline`, "test.zip")).toHaveLength(1);
   expect(graphicsFailures("", undefined)).toHaveLength(0);
 });
+
+test("rejects skipped Bedrock draws and unresolved world textures even with the shader active", () => {
+  const active = "[Render thread/INFO]: Using shaderpack: test.zip\n";
+  const skipped = "[Render thread/WARN]: Skipping SHADOW draw: no Iris shader mapping for pipeline ";
+  for (const pipeline of ["pipeline/actor_true_false_false_false_false", "pixel_light/sodium/pixel_light/minecraft/pipeline/terrain_cutout"]) {
+    expect(graphicsFailures(`${active}${skipped}viafabricplus-bedrock:${pipeline}`, "test.zip")).toHaveLength(1);
+  }
+  expect(graphicsFailures(`${active}${skipped}other:sky`, "test.zip")).toHaveLength(0);
+  expect(graphicsFailures(`${active}java.lang.IllegalArgumentException: unknown world sampler unit 3`, "test.zip")).toHaveLength(1);
+});
