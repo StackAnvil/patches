@@ -360,6 +360,12 @@ overrides still win, and keep the complete library for animations. Player
 skins inspect server controller files to detect overrides, so preserve
 the full player view.
 
+World actors using the same library repeatedly copied the complete animation
+and render controller catalogs and parsed each controller format. Share the
+immutable indexes per versioned library and build the server render index
+during pack preparation. Keep actor bindings, visibility and playback local
+so one actor cannot change another actor's state.
+
 diff --git a/build.gradle.kts b/build.gradle.kts
 index a789fab28d7386d1a5c099375672e436a70c6fb4..cc97abfaee711bf6c8a523ac516cef9c7fe540c0 100644
 --- a/build.gradle.kts
@@ -409,10 +415,65 @@ index 60b321d5e179c72ca8585a2e8a679f8469ec4e26..ee507148978ab89f7160eb24be86c4c4
          com.viaversion.viafabricplus.bedrock.appearance.BedrockEmotePlayback.register();
          BedrockNativeForms.register();
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
-index 8e8ac16d2a4e17c1a8359405b1ef1bea59cde5a8..3032cece3fde6b335ecc92994ff3e09f43052ba8 100644
+index 8e8ac16d2a4e17c1a8359405b1ef1bea59cde5a8..7a3fa2a36b32236cf855ab6bfedf85fb81021060 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
-@@ -206,6 +206,7 @@ public final class BedrockActorAnimation {
+@@ -37,7 +37,7 @@ public final class BedrockActorAnimation {
+     private static final Map<ResourcePackStorage, ServerResources> SERVER_RESOURCES = new WeakHashMap<>();
+     private static final Map<ResourcePackStorage, Map<String, JsonObject>> ATTACHABLE_DESCRIPTIONS = new WeakHashMap<>();
+ 
+-    private record ServerResources(Map<String, JsonObject> animations,
++    record ServerResources(Map<String, JsonObject> animations,
+                                    Map<String, ControllerResource> controllers,
+                                    BedrockResourceLibrary effects) {
+     }
+@@ -48,7 +48,7 @@ public final class BedrockActorAnimation {
+             if (cached != null) return cached;
+         }
+         final BedrockResourceLibrary builtin = BedrockBuiltinAssets.load().library().forVersion(packs.getBaseGameVersion());
+-        final ServerResources inherited = resources(builtin);
++        final ServerResources inherited = builtin.animationResources();
+         final Map<String, JsonObject> animations = new LinkedHashMap<>(inherited.animations());
+         final Map<String, ControllerResource> controllers = new LinkedHashMap<>(inherited.controllers());
+         // Accepted files keep their established override order, including repeated identifiers in one pack.
+@@ -76,7 +76,7 @@ public final class BedrockActorAnimation {
+         }
+     }
+ 
+-    private static ServerResources resources(final BedrockResourceLibrary library) throws IOException {
++    static ServerResources loadAnimations(final BedrockResourceLibrary library) throws IOException {
+         final Map<String, JsonObject> animations = new LinkedHashMap<>();
+         final Map<String, ControllerResource> controllers = new LinkedHashMap<>();
+         library.definitions("animations", "animations")
+@@ -88,11 +88,26 @@ public final class BedrockActorAnimation {
+         return new ServerResources(Map.copyOf(animations), Map.copyOf(controllers), library);
+     }
+ 
++    record RenderControllers(Map<String, JsonObject> definitions, Map<String, BedrockControllerColor> colors) {
++        static final RenderControllers EMPTY = new RenderControllers(Map.of(), Map.of());
++
++        static RenderControllers load(final BedrockResourceLibrary library) throws IOException {
++            final Map<String, JsonObject> definitions = new LinkedHashMap<>();
++            final Map<String, BedrockControllerColor> colors = new LinkedHashMap<>();
++            library.definitions("render_controllers", "render_controllers").forEach((name, resource) -> {
++                final JsonObject definition = resource.value();
++                definitions.put(name, definition);
++                if (definition.get("color") instanceof JsonObject color) colors.put(name, BedrockControllerColor.read(color));
++            });
++            return new RenderControllers(Map.copyOf(definitions), Map.copyOf(colors));
++        }
++    }
++
+     /** Resolve the shared server graph before the first custom entity is drawn. */
+     public static void prepareServerEntities(final ResourcePackStorage packs) throws IOException {
+         for (final var pack : packs.getPackStackBottomToTop()) {
+             if (packs.isServerPack(pack) && !pack.content().getFilesDeep("entity/", ".json").isEmpty()) {
+-                serverResources(packs).effects().definitions("render_controllers", "render_controllers");
++                serverResources(packs).effects().renderControllers();
+                 return;
+             }
+         }
+@@ -206,6 +221,7 @@ public final class BedrockActorAnimation {
      private final BedrockActorVisibility visibility;
      private final BedrockActorScale scale;
      private final Map<String, MutableObjectBinding> boneBounds;
@@ -420,19 +481,22 @@ index 8e8ac16d2a4e17c1a8359405b1ef1bea59cde5a8..3032cece3fde6b335ecc92994ff3e09f
  
      private BedrockActorAnimation(
              final JsonObject entity, final Map<String, String> overrides,
-@@ -221,6 +222,11 @@ public final class BedrockActorAnimation {
-             resources.definitions("render_controllers", "render_controllers")
-                     .forEach((name, definition) -> renderControllers.put(name, definition.value()));
-         this.visibility = BedrockActorVisibility.read(entity, renderControllers);
-+        final Map<String, BedrockControllerColor> colors = new LinkedHashMap<>();
-+        renderControllers.forEach((name, definition) -> {
-+            if (definition.get("color") instanceof JsonObject color) colors.put(name, BedrockControllerColor.read(color));
-+        });
-+        this.controllerColors = Map.copyOf(colors);
+@@ -216,11 +232,9 @@ public final class BedrockActorAnimation {
+         this.boneBounds = boneBounds(entity, resources);
+         this.animationDefinitions = Map.copyOf(animationDefinitions);
+         this.controllerDefinitions = Map.copyOf(controllerDefinitions);
+-        final Map<String, JsonObject> renderControllers = new LinkedHashMap<>();
+-        if (resources != null)
+-            resources.definitions("render_controllers", "render_controllers")
+-                    .forEach((name, definition) -> renderControllers.put(name, definition.value()));
+-        this.visibility = BedrockActorVisibility.read(entity, renderControllers);
++        final RenderControllers render = resources == null ? RenderControllers.EMPTY : resources.renderControllers();
++        this.visibility = BedrockActorVisibility.read(entity, render.definitions());
++        this.controllerColors = render.colors();
          final Map<String, String> soundAliases = new LinkedHashMap<>();
          final JsonObject sounds = entity.getAsJsonObject("sound_effects");
          if (sounds != null) {
-@@ -299,6 +305,11 @@ public final class BedrockActorAnimation {
+@@ -299,6 +313,11 @@ public final class BedrockActorAnimation {
          return model.get(name) instanceof JsonObject geometry ? BedrockBoneBounds.read(geometry) : Map.of();
      }
  
@@ -444,6 +508,15 @@ index 8e8ac16d2a4e17c1a8359405b1ef1bea59cde5a8..3032cece3fde6b335ecc92994ff3e09f
      static BedrockActorAnimation read(
              final BedrockResourceLibrary library, final BedrockClassicOptions options)
              throws IOException {
+@@ -313,7 +332,7 @@ public final class BedrockActorAnimation {
+ 
+     static BedrockActorAnimation read(final JsonObject entity, final Map<String, String> overrides,
+                                      final BedrockResourceLibrary library) throws IOException {
+-        final ServerResources resources = resources(library);
++        final ServerResources resources = library.animationResources();
+         return new BedrockActorAnimation(entity, overrides, resources.animations(), resources.controllers(), library);
+     }
+ 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockCatAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockCatAnimation.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..a34976a117ebd0e24ee19f1763dbbcdab9d60353
@@ -995,6 +1068,31 @@ index dfa7cf4461508d1e73ec773dcbf2be8eb4d8dbeb..acf5202badcbcfc4515b4b194918df8b
          public Surface {
              textures = List.copyOf(textures);
              materials = Collections.unmodifiableMap(new LinkedHashMap<>(materials));
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
+index 5e31d32f5c5150ea8e263a146861238a461d48c0..200e5d0660e64eb6f1ac07755efe686555f16c52 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
+@@ -65,6 +65,20 @@ final class BedrockResourceLibrary {
+     private final Map<String, BedrockLevelSounds.Configured> levelSounds;
+     private com.viaversion.viafabricplus.bedrock.render.BedrockActorMaterialDefinitions materials;
+ 
++    // Actors share the indexes for this exact pack stack and base version, but keep their own playback state.
++    private BedrockActorAnimation.ServerResources animationResources;
++    private BedrockActorAnimation.RenderControllers renderControllers;
++
++    synchronized BedrockActorAnimation.ServerResources animationResources() throws IOException {
++        if (this.animationResources == null) this.animationResources = BedrockActorAnimation.loadAnimations(this);
++        return this.animationResources;
++    }
++
++    synchronized BedrockActorAnimation.RenderControllers renderControllers() throws IOException {
++        if (this.renderControllers == null) this.renderControllers = BedrockActorAnimation.RenderControllers.load(this);
++        return this.renderControllers;
++    }
++
+     private BedrockResourceLibrary(final List<Pack> packs) throws IOException {
+         this(packs, null);
+     }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldActorAppearance.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldActorAppearance.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..2ead5b5ccd58ed76b2840f372586637c7623a384
@@ -3288,6 +3386,43 @@ index 9f2dcd6bdbafabe662a1baa6f9dc04473a517adf..1517c7de8aabbbb87df19e7ddf27e4a3
      private static final class CountingControllers extends java.util.HashMap<String, BedrockRenderController> {
          private int scans;
          private int lookups;
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibraryTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibraryTest.java
+index 579fe376123a603cd57eb50f674e7d4ae4dd8fb3..0c41a168bc956480721e4a4e6e67c8e676922ebd 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibraryTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibraryTest.java
+@@ -18,6 +18,32 @@ import java.util.Map;
+ 
+ final class BedrockResourceLibraryTest {
+ 
++    @Test
++    void serverOverridesStayLocalWhenActorsReuseTheBaseLibrary() throws Exception {
++        final JsonObject entity = JsonParser.parseString("""
++                {"animations":{"pose":"animation.pose"},"scripts":{"animate":["pose"]}}
++                """).getAsJsonObject();
++        final var base = BedrockResourceLibrary.withServerPacks(null, List.of(actorPack(1)));
++        final var server = BedrockResourceLibrary.withServerPacks(base, List.of(actorPack(0)));
++        for (final var library : List.of(base, server, base)) {
++            final int expected = library == base ? 1 : 0;
++            final var actor = BedrockActorAnimation.read(entity, Map.of(), library);
++            final var pose = actor.playback().sample(0, new BedrockActorAnimation.Frame(Map.of(), Map.of()));
++            assertEquals(expected, pose.get("head").position().x());
++            assertEquals(Integer.toString(expected), actor.controllerColors().get("controller.render.test").red());
++        }
++    }
++
++    private static Map<String, byte[]> actorPack(final int value) {
++        return Map.of(
++                "animations/pose.json", """
++                        {"animations":{"animation.pose":{"loop":true,"bones":{"head":{"position":[%d,0,0]}}}}}
++                        """.formatted(value).getBytes(StandardCharsets.UTF_8),
++                "render_controllers/test.json", """
++                        {"render_controllers":{"controller.render.test":{"color":{"red":%d}}}}
++                        """.formatted(value).getBytes(StandardCharsets.UTF_8));
++    }
++
+     @Test
+     void decodesAndEmitsParticlesUsingPackRelativeTexturePaths() throws Exception {
+         final var source = new java.awt.image.BufferedImage(2, 1, java.awt.image.BufferedImage.TYPE_INT_ARGB);
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldActorAppearanceTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldActorAppearanceTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..915bdc4cd995d1e74df15a2b57ab4f83aa9b356f
