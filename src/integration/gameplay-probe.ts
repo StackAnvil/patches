@@ -27,6 +27,7 @@ const gameplayCaseIds = [
   "creative-replace",
   "creative-replace-main",
   "creative-replace-twice",
+  "creative-cursor-close",
   "equip-helmet",
   "equip-offhand",
   "offhand-remove",
@@ -767,7 +768,7 @@ async function waitForPanel(check: () => Promise<boolean>, failure: string): Pro
 async function creativeSelect(
   ui: Ui,
   mainInventory = false,
-  itemName = "nether star",
+  itemName: string | null = "nether star",
 ): Promise<void> {
   const window = await javaWindow(ui);
   // The authored creative panel opens at UI scale 1 once Bedrock acknowledges the inventory open.
@@ -822,12 +823,15 @@ async function creativeSelect(
       "The creative layout toggle did not change the layout.",
     );
   }
-  await click(mainInventory ? -97 : -77, -57);
-  await ui(["ui", "key", "Control+a", "--client", "java"]);
-  await ui(["ui", "type", itemName, "--client", "java"]);
-  await Bun.sleep(500);
-  await click(-148, -36);
-  await Bun.sleep(250);
+  // Without an item name, the slot click picks up the stack the slot already holds.
+  if (itemName !== null) {
+    await click(mainInventory ? -97 : -77, -57);
+    await ui(["ui", "key", "Control+a", "--client", "java"]);
+    await ui(["ui", "type", itemName, "--client", "java"]);
+    await Bun.sleep(500);
+    await click(-148, -36);
+    await Bun.sleep(250);
+  }
   if (mainInventory) await click(3, 12);
   else await click(-72, 91);
   await Bun.sleep(250);
@@ -1270,6 +1274,11 @@ async function driveGameplay(
     }
     case "creative-replace-main": {
       await creativeSelect(ui, true);
+      return;
+    }
+    case "creative-cursor-close": {
+      await creativeSelect(ui, false, null);
+      await Bun.sleep(800);
       return;
     }
     case "creative-replace-twice": {

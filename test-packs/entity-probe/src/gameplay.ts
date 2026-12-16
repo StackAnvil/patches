@@ -1587,6 +1587,16 @@ define("creative-replace-twice", "creative", async (player) => {
     observed, expected: "The second creative selection replaces the first without restoring the original item." };
 });
 
+define("creative-cursor-close", "creative", async (player) => {
+  await prepareArena(player, GameMode.Creative);
+  inventory(player).setItem(0, new ItemStack("minecraft:emerald", 4));
+  return {};
+}, (player) => {
+  const emeralds = countItem(inventory(player), "minecraft:emerald");
+  return { passed: emeralds === 4, observed: { emeralds },
+    expected: "Closing the inventory returns the held stack to the inventory." };
+});
+
 define("equip-helmet", "equipment", async (player) => {
   await prepareArena(player);
   giveSelected(player, "minecraft:iron_helmet");
