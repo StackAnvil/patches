@@ -112,3 +112,10 @@ Vanilla carrier states run out on large servers: Galaxite defines about 3,590 cu
 
 When a `textures/terrain_texture.json` group element carries a `variations` array, the atlas parser at `0x145a8e300` uses that array and ignores the element's sibling `path`. The static fallback now keeps the first path in each group while preserving the outer array indices for auxiliary lookups, so a variation group does not shift later group indices. `CustomBlockModelSelectionTest` covers the override, the preserved indices and the missing-index case. Weighted render selection and the native random source remain unresolved.
 
+## Animated block faces
+
+The converter reads vertical flipbook strips for the first terrain variant. A face can select a named material through its UV data. Different frame sequences, timing or blending settings produce separate Java sprites even when the PNG bytes match.
+
+A BDS 1.26.71.1 test pack used two materials with the same render method. The Java 26.4 resource manager received the animated face with frame order `[1, 0, 1]`, three ticks per frame and interpolation disabled. This checks resource delivery. It does not measure rendered frame timing.
+
+The regression test also covers mixed opaque and translucent faces. BDS reports a content error for that combination. Use the same render method across a block's materials in server packs.
