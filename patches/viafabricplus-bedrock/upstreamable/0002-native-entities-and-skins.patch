@@ -870,8 +870,10 @@ Performance: servers republish player-list entries, and each entry carries
 the complete skin again. Keep an installed appearance when the new transport
 has the same pixels and values (BedrockSkinImages.sameSkin), so its textures,
 models and animation state are not rebuilt. Any changed pixel or skin value
-still installs the new skin. Texture registration reads pixels in one bulk
-getRGB call instead of allocating a temporary array for each pixel.
+still installs the new skin. Read straight ARGB transport pixels directly
+from the raster for comparison and upload. This preserves crop offsets and
+row strides while avoiding per-pixel color conversion. Other layouts still
+use getRGB for conversion to straight sRGB.
 
 Appearances end when their player leaves. Servers send a player's skin
 through the player list, but lobby NPCs stay in the level after their list
@@ -5869,10 +5871,10 @@ index 0000000000000000000000000000000000000000..642bbc3b7456b34f23eab5588bf6a0d1
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSkinImages.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSkinImages.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0644cdf5065dd3c32d3613b19deb750b700adf69
+index 0000000000000000000000000000000000000000..bf440da0f1cd68cda476d71357b6f8c3774adacd
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockSkinImages.java
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,173 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -5992,7 +5994,7 @@ index 0000000000000000000000000000000000000000..0644cdf5065dd3c32d3613b19deb750b
 +    /** Converts pixels to NativeImage ABGR order with one bulk sRGB read, the same values as per-pixel getRGB. */
 +    static int[] abgrPixels(final BufferedImage image) {
 +        final int width = image.getWidth();
-+        final int[] pixels = image.getRGB(0, 0, width, image.getHeight(), null, 0, width);
++        final int[] pixels = readPixels(image, 0, image.getHeight(), null);
 +        for (int index = 0; index < pixels.length; index++) {
 +            final int argb = pixels[index];
 +            pixels[index] = (argb & 0xFF00FF00) | ((argb & 0xFF) << 16) | ((argb >>> 16) & 0xFF);
@@ -6027,13 +6029,20 @@ index 0000000000000000000000000000000000000000..0644cdf5065dd3c32d3613b19deb750b
 +        return Objects.equals(first, second);
 +    }
 +
++    private static int[] readPixels(final BufferedImage image, final int y, final int height, final int[] target) {
++        // Bedrock decodes straight ARGB. Raster reads also respect subimage offsets and scanline strides.
++        if (image.getType() == BufferedImage.TYPE_INT_ARGB)
++            return (int[]) image.getRaster().getDataElements(0, y, image.getWidth(), height, target);
++        return image.getRGB(0, y, image.getWidth(), height, target, 0, image.getWidth());
++    }
++
 +    private static boolean samePixels(final BufferedImage first, final BufferedImage second) {
 +        if (first.getWidth() != second.getWidth() || first.getHeight() != second.getHeight()) return false;
 +        final int width = first.getWidth();
 +        final int[] firstRow = new int[width], secondRow = new int[width];
 +        for (int y = 0; y < first.getHeight(); y++) {
-+            first.getRGB(0, y, width, 1, firstRow, 0, width);
-+            second.getRGB(0, y, width, 1, secondRow, 0, width);
++            readPixels(first, y, 1, firstRow);
++            readPixels(second, y, 1, secondRow);
 +            if (!Arrays.equals(firstRow, secondRow)) return false;
 +        }
 +        return true;
@@ -10543,10 +10552,10 @@ index 0000000000000000000000000000000000000000..71f59366b39fef5eaced7f1f7a7636cb
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockSkinImagesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockSkinImagesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9311b461d224a64136bd47b6279ebafbdeccf020
+index 0000000000000000000000000000000000000000..bbe8559c8d5c24a38f723d9d69d1cbf0a1575f59
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockSkinImagesTest.java
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,134 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -10641,6 +10650,20 @@ index 0000000000000000000000000000000000000000..9311b461d224a64136bd47b6279ebafb
 +            image.setRGB(1, 1, 0x40000080);
 +            assertArrayEquals(new int[]{0x800000FF, 0x0000FF00, 0xFF563412, 0x40800000}, BedrockSkinImages.abgrPixels(image));
 +        }
++    }
++
++    @Test
++    void croppedSkinsCompareAndUploadOnlyTheVisiblePixelsAcrossLayouts() {
++        final BufferedImage atlas = new BufferedImage(6, 5, BufferedImage.TYPE_INT_ARGB);
++        final BufferedImage crop = atlas.getSubimage(2, 1, 2, 2);
++        final BufferedImage copy = new BufferedImage(2, 2, BufferedImage.TYPE_4BYTE_ABGR);
++        atlas.setRGB(0, 0, 0xFFFFFFFF);
++        atlas.setRGB(3, 2, 0x80123456);
++        copy.setRGB(1, 1, 0x80123456);
++        assertTrue(BedrockSkinImages.sameSkin(crop, copy));
++        assertArrayEquals(new int[]{0, 0, 0, 0x80563412}, BedrockSkinImages.abgrPixels(crop));
++        atlas.setRGB(3, 2, 0x81123456);
++        assertFalse(BedrockSkinImages.sameSkin(crop, copy));
 +    }
 +
 +    @Test
