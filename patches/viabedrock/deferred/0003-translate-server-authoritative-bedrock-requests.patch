@@ -974,7 +974,7 @@ crafting tables with id 124, so lookup by id alone replayed the 10-slot
 table snapshot against the 57-slot HUD and threw an index error that
 disconnected the player after a shift-click craft.
 
-Keep an open menu when the server reopens it with the same type and id, and send no close. The 1.26.60.5 ContainerOpen lambda (0x146bf0450) rebinds an open manager of the same type to the new id and sends nothing. The ContainerClose handler (0x146bd7130) keeps the screen open on a close without serverInitiated and sends no reply. Mystrick's layout menu sends that close followed by a reopen. Our ContainerClose(-1) reply made the server repeat the cycle about 20 times per second until it closed the menu. Other reopens while a screen is open keep the previous close reply, because a different id or type needs a new Java window.
+Keep the Java window when the server reopens the same menu. Bedrock 1.26.70.3 compares the active manager type at 0x143f107f5 and passes the incoming ID to its setter at 0x143f10808. Rebind the Bedrock ID for the same block or actor without replacing the Java screen, its contents or its pending requests. Keep player inventory IDs fixed. The 1.26.60.5 ContainerClose handler (0x146bd7130) keeps the screen open on a close without serverInitiated and sends no reply. Mystrick's layout menu sends that close followed by a reopen. Our ContainerClose(-1) reply made the server repeat the cycle about 20 times per second until it closed the menu. Other reopens while a screen is open keep the previous close reply, because a different id or type needs a new Java window.
 
 Ignore a block-position CONTAINER open when the loaded block is not a storage block. For actor id -1, the 1.26.60.5 ContainerOpen lambda (CONTAINER case 0x146bf0835, block path 0x146bf0c89..0x146bf0d06) gets the chunk and its block actor, and returns at 0x146bf0f1d without a screen or packet when either is missing or the actor type is not Chest(2), EnderChest(23), ShulkerBox(25) or Barrel(42). This check runs before the open-screen handling at 0x146bf049f. Known air and other blocks in a complete chunk therefore no longer open a 27-slot chest. A missing chunk also opens nothing, because the lambda then finds no block actor.
 
@@ -1422,10 +1422,10 @@ index 913255f8f0451862d082539487ce31301a38a36b..af99c2d8df08b49af64065e1f2f9db0c
  
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java b/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
-index 26f1724179e66088c41a14c02bc613533b97d3b5..0308d51afbd69804ca3aa64f0cbe4c9c33364e7b 100644
+index 26f1724179e66088c41a14c02bc613533b97d3b5..b80c7e067ca009fb617d3543541047209e3c7a1d 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
-@@ -21,18 +21,56 @@ import com.viaversion.viaversion.api.connection.UserConnection;
+@@ -21,47 +21,1275 @@ import com.viaversion.viaversion.api.connection.UserConnection;
  import com.viaversion.viaversion.api.minecraft.BlockPosition;
  import com.viaversion.viaversion.api.minecraft.item.Item;
  import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
@@ -1480,9 +1480,11 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..0308d51afbd69804ca3aa64f0cbe4c9c
 +            "minecraft:wooden_tier", "minecraft:boats");
 +
      protected final UserConnection user;
-     protected final byte containerId;
+-    protected final byte containerId;
++    private final byte javaContainerId;
++    protected byte containerId;
      protected final ContainerType type;
-@@ -40,8 +78,21 @@ public abstract class Container {
+     protected final TextComponent title;
      protected final BlockPosition position;
      protected final BedrockItem[] items;
      protected final Set<String> validBlockTags;
@@ -1503,9 +1505,10 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..0308d51afbd69804ca3aa64f0cbe4c9c
 +            final int size,
 +            final String... validBlockTags) {
          this.user = user;
++        this.javaContainerId = containerId;
          this.containerId = containerId;
          this.type = type;
-@@ -49,9 +100,17 @@ public abstract class Container {
+         this.title = title;
          this.position = position;
          this.items = BedrockItem.emptyArray(size);
          this.validBlockTags = Set.of(validBlockTags);
@@ -1522,9 +1525,10 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..0308d51afbd69804ca3aa64f0cbe4c9c
 +            final BedrockItem[] items,
 +            final Set<String> validBlockTags) {
          this.user = user;
++        this.javaContainerId = containerId;
          this.containerId = containerId;
          this.type = type;
-@@ -59,9 +118,1175 @@ public abstract class Container {
+         this.title = title;
          this.position = position;
          this.items = items;
          this.validBlockTags = validBlockTags;
@@ -1799,9 +1803,8 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..0308d51afbd69804ca3aa64f0cbe4c9c
 +                amountToTake,
 +                container.takeSlotInfo(bedrockSlot, item.netId()),
 +                cursor.requestSlotInfo(0, cursorItem.isEmpty() ? 0 : cursorItem.netId()));
-     }
- 
--    public boolean handleClick(final int revision, final short slot, final byte button, final ContainerInput action) {
++    }
++
 +    private ItemStackRequestAction handlePickupPlace(
 +            final ClickContext clickContext,
 +            final Container container,
@@ -2596,8 +2599,9 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..0308d51afbd69804ca3aa64f0cbe4c9c
 +            case CRAFTER -> List.of(new QuickMoveRange(this, 0, 9, false));
 +            default -> List.of(new QuickMoveRange(this, 0, this.javaSize(), false));
 +        };
-+    }
-+
+     }
+ 
+-    public boolean handleClick(final int revision, final short slot, final byte button, final ContainerInput action) {
 +    private static List<QuickMoveDestination> quickMoveDestinations(final List<QuickMoveRange> ranges) {
 +        final List<QuickMoveDestination> destinations = new ArrayList<>();
 +        QuickMoveDestination current = null;
@@ -2701,7 +2705,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..0308d51afbd69804ca3aa64f0cbe4c9c
          return false;
      }
  
-@@ -76,41 +1301,306 @@ public abstract class Container {
+@@ -76,53 +1304,327 @@ public abstract class Container {
      }
  
      public Item[] getJavaItems() {
@@ -2882,10 +2886,10 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..0308d51afbd69804ca3aa64f0cbe4c9c
 +            if (!previous[i].equals(items[i])) {
 +                this.onSlotChanged(i, previous[i], items[i]);
 +            }
-         }
-         return true;
-     }
- 
++        }
++        return true;
++    }
++
 +    public FullContainerName getFullContainerName(final int slot) {
 +        return new FullContainerName(ContainerEnumName.LevelEntityContainer, null);
 +    }
@@ -2993,11 +2997,11 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..0308d51afbd69804ca3aa64f0cbe4c9c
 +        final Integer previous = this.data.put(id, value);
 +        if (previous != null && previous == value) {
 +            return false;
-+        }
+         }
 +        this.serverDataRevision++;
-+        return true;
-+    }
-+
+         return true;
+     }
+ 
 +    public Integer getData(final int id) {
 +        return this.data.get(id);
 +    }
@@ -3017,7 +3021,18 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..0308d51afbd69804ca3aa64f0cbe4c9c
      public int javaSlot(final int slot) {
          return slot;
      }
-@@ -123,6 +1613,10 @@ public abstract class Container {
+ 
+     public byte javaContainerId() {
+-        return this.containerId();
++        return this.javaContainerId;
++    }
++
++    /** The server can assign a new Bedrock ID without reopening the Java window. */
++    public void rebindBedrockId(final byte containerId) {
++        this.containerId = containerId;
+     }
+ 
+     public int size() {
          return this.items.length;
      }
  
@@ -3028,7 +3043,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..0308d51afbd69804ca3aa64f0cbe4c9c
      public byte containerId() {
          return this.containerId;
      }
-@@ -139,6 +1633,28 @@ public abstract class Container {
+@@ -139,6 +1641,28 @@ public abstract class Container {
          return this.position;
      }
  
@@ -3057,7 +3072,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..0308d51afbd69804ca3aa64f0cbe4c9c
      public boolean isValidBlockTag(final String tag) {
          if (tag == null) {
              return false;
-@@ -147,7 +1663,90 @@ public abstract class Container {
+@@ -147,7 +1671,90 @@ public abstract class Container {
          }
      }
  
@@ -10957,7 +10972,7 @@ index c9177a0f62871b6c5e5dc2c7a58e5c752c44ca9b..188fd9d34c301fbd96fa75a7ea765f0c
  
      public static void sendUseItemOnBlock(final UserConnection user, final BlockPosition position, final int faceInt,
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index aafa49e98f9a2fbbdaa013428b8cdcd5e086fedf..6193b90333cce0fbfc9f2b0dcfa16c6ec7488ee9 100644
+index aafa49e98f9a2fbbdaa013428b8cdcd5e086fedf..81db0b35d48ac98a7980c6eb1b29ff0a161a9a4b 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -17,7 +17,7 @@
@@ -11158,7 +11173,7 @@ index aafa49e98f9a2fbbdaa013428b8cdcd5e086fedf..6193b90333cce0fbfc9f2b0dcfa16c6e
  
          final CommandBlockSession command = wrapper.user().get(CommandBlockSession.class);
          if (command != null && command.matches((byte) (int) wrapper.get(Types.VAR_INT, 0))) {
-@@ -123,20 +229,33 @@ public final class InventoryPackets {
+@@ -123,21 +229,36 @@ public final class InventoryPackets {
              return;
          }
  
@@ -11194,9 +11209,12 @@ index aafa49e98f9a2fbbdaa013428b8cdcd5e086fedf..6193b90333cce0fbfc9f2b0dcfa16c6e
 +        // cannot close a later screen, but must still retire native state above.
 +        if (correlatedClose || !serverInitiated) {
              wrapper.cancel();
++        } else if (container.containerId() != container.javaContainerId()) {
++            wrapper.set(Types.VAR_INT, 0, Byte.toUnsignedInt(container.javaContainerId()));
          }
      }
-@@ -256,359 +375,929 @@ public final class InventoryPackets {
+ 
+@@ -256,359 +377,934 @@ public final class InventoryPackets {
      }
  
      public static void register(final BedrockProtocol protocol) {
@@ -11398,12 +11416,17 @@ index aafa49e98f9a2fbbdaa013428b8cdcd5e086fedf..6193b90333cce0fbfc9f2b0dcfa16c6e
 +                    }
 +                    if (inventoryTracker.isAnyScreenOpen()) {
 +                        final Container current = inventoryTracker.getCurrentContainer();
-+                        if (current != null && current.containerId() == containerId && current.type() == type
-+                                && !inventoryTracker.isNonInventoryScreenOpen()) {
-+                            // Native rebinds an open menu of the same type to the reopened id and replies with
-+                            // nothing. A close here makes InvMenu-style servers reopen the menu in a loop.
-+                            wrapper.cancel();
-+                            return;
++                        if (current != null && current.type() == type && !inventoryTracker.isNonInventoryScreenOpen()) {
++                            if (current.containerId() == containerId) {
++                                wrapper.cancel();
++                                return;
++                            }
++                            // Reuse only the same backing block or actor. Player inventory has a fixed protocol ID.
++                            if (!(current instanceof InventoryContainer) && openContext.equals(inventoryTracker.currentContainerOpenContext())) {
++                                current.rebindBedrockId(containerId);
++                                wrapper.cancel();
++                                return;
++                            }
 +                        }
 +                        ViaBedrock.getPlatform()
 +                                .getLogger()
@@ -12446,7 +12469,7 @@ index aafa49e98f9a2fbbdaa013428b8cdcd5e086fedf..6193b90333cce0fbfc9f2b0dcfa16c6e
          protocol.registerServerbound(
                  ServerboundPackets26_3.EDIT_BOOK,
                  null,
-@@ -659,34 +1348,57 @@ public final class InventoryPackets {
+@@ -659,34 +1355,57 @@ public final class InventoryPackets {
                      updatedTag.put("pages", updatedPages);
                      book.setTag(updatedTag);
                  });
@@ -12527,7 +12550,7 @@ index aafa49e98f9a2fbbdaa013428b8cdcd5e086fedf..6193b90333cce0fbfc9f2b0dcfa16c6e
              final String filtered = actorTitle(actor, ActorDataIds.FILTERED_NAME);
              final String name = filtered.isEmpty() ? actorTitle(actor, ActorDataIds.NAME) : filtered;
              if (!name.isEmpty()) {
-@@ -697,7 +1409,27 @@ public final class InventoryPackets {
+@@ -697,7 +1416,27 @@ public final class InventoryPackets {
              final String raw = customName.getValue();
              return new ContainerTitle(TextUtil.stringToTextComponent(user.get(ResourcePackStorage.class).getTexts().translate(raw)), raw, false);
          }
@@ -12556,7 +12579,7 @@ index aafa49e98f9a2fbbdaa013428b8cdcd5e086fedf..6193b90333cce0fbfc9f2b0dcfa16c6e
      }
  
      private static String actorTitle(final Entity actor, final ActorDataIds field) {
-@@ -723,21 +1455,45 @@ public final class InventoryPackets {
+@@ -723,21 +1462,45 @@ public final class InventoryPackets {
              case HOPPER, MINECART_HOPPER -> size == 5 ? ContainerUi.Kind.HOPPER : null;
              case DISPENSER -> size == 9 ? ContainerUi.Kind.DISPENSER : null;
              case DROPPER -> size == 9 ? ContainerUi.Kind.DROPPER : null;
@@ -12606,7 +12629,7 @@ index aafa49e98f9a2fbbdaa013428b8cdcd5e086fedf..6193b90333cce0fbfc9f2b0dcfa16c6e
              return;
          }
          final var resources = wrapper.user().get(ResourcePackStorage.class);
-@@ -748,20 +1504,37 @@ public final class InventoryPackets {
+@@ -748,20 +1511,37 @@ public final class InventoryPackets {
          }
          final var state = wrapper.user().get(NativeContainerUiState.class);
          final var ui = resources.getContainerUi();
@@ -12649,7 +12672,7 @@ index aafa49e98f9a2fbbdaa013428b8cdcd5e086fedf..6193b90333cce0fbfc9f2b0dcfa16c6e
      }
  
      /**
-@@ -1062,13 +1835,154 @@ public final class InventoryPackets {
+@@ -1062,13 +1842,154 @@ public final class InventoryPackets {
          }
      }
  
@@ -12806,7 +12829,7 @@ index aafa49e98f9a2fbbdaa013428b8cdcd5e086fedf..6193b90333cce0fbfc9f2b0dcfa16c6e
                  for (String line : BedrockTextUtils.split(text, "\n")) {
                      final TextInput textInput = new TextInput(TextUtil.stringToTextComponent(line));
                      textInput.setMaxLength(Integer.MAX_VALUE);
-@@ -1076,11 +1990,51 @@ public final class InventoryPackets {
+@@ -1076,11 +1997,51 @@ public final class InventoryPackets {
                      dialog.getInputs().add(new Input("dummy", textInput));
                  }
              } else { // VB compatibility
@@ -12859,7 +12882,7 @@ index aafa49e98f9a2fbbdaa013428b8cdcd5e086fedf..6193b90333cce0fbfc9f2b0dcfa16c6e
      /**
       * The native settings screen shows a server settings response only while it waits for one, and only as a custom
       * form. A frontend without a confirmed UI program still receives the form and asks for the ordinary controls.
-@@ -1224,8 +2178,7 @@ public final class InventoryPackets {
+@@ -1224,8 +2185,7 @@ public final class InventoryPackets {
          return response.toString();
      }
  
@@ -38512,10 +38535,10 @@ index 0000000000000000000000000000000000000000..735f6a9648ece8e29189e47512740cd3
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..eadf7e381f919a630d4d6f2839315eeb5f3cfb70
+index 0000000000000000000000000000000000000000..b5b7252e5b84ea5278cf2a20ef82c471bc95ed92
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,470 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -38641,6 +38664,44 @@ index 0000000000000000000000000000000000000000..eadf7e381f919a630d4d6f2839315eeb
 +                assertSame(menu, f.inventory.getCurrentContainer());
 +            }
 +            f.packets.verifyNoInteractions();
++        }
++    }
++
++    @Test
++    void reopenedChestRoutesUpdatesAndCloseThroughNewBedrockIdWithoutReplacingJavaScreen() throws Exception {
++        try (var f = new Fixture()) {
++            f.tag = CustomBlockTags.CHEST;
++            f.open(-1, "container.chest");
++            final Container menu = f.inventory.getCurrentContainer();
++            assertTrue(f.translate(ClientboundBedrockPackets.CONTAINER_OPEN, input -> openAtPosition(input, 9)));
++            f.packets.verifyNoInteractions();
++            assertSame(menu, f.inventory.getContainerServerbound((byte) 8));
++            assertNull(f.inventory.getContainerClientbound((byte) 8, null, null));
++            assertSame(menu, f.inventory.getContainerClientbound((byte) 9, null, null));
++            menu.beginClose();
++            f.packets.verify(() -> PacketFactory.sendBedrockContainerClose(f.user, (byte) 9, ContainerType.NONE));
++        }
++    }
++
++    @Test
++    void serverCloseAfterRebindDismissesTheOriginalJavaWindow() throws Exception {
++        try (var f = new Fixture()) {
++            f.tag = CustomBlockTags.CHEST;
++            f.open(-1, "container.chest");
++            assertTrue(f.translate(ClientboundBedrockPackets.CONTAINER_OPEN, input -> openAtPosition(input, 9)));
++            final ByteBuf input = Unpooled.buffer();
++            try {
++                input.writeByte(9);
++                input.writeByte(ContainerType.CONTAINER.getValue());
++                input.writeBoolean(true);
++                final PacketWrapper close = new PacketWrapperImpl(ClientboundBedrockPackets.CONTAINER_CLOSE, input, f.user);
++                f.protocol.translate(close);
++                assertFalse(close.isCancelled());
++                assertEquals(8, close.get(Types.VAR_INT, 0));
++                assertNull(f.inventory.getCurrentContainer());
++            } finally {
++                input.release();
++            }
 +        }
 +    }
 +
