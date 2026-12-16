@@ -19,7 +19,7 @@ Both projects use these fields. CurseForge also has a Website social link to the
 | Project type | Minecraft mod |
 | Loader | Fabric |
 | Environment | Client |
-| Minecraft version | 26.3 for the current build |
+| Minecraft version | 26.4 for the current build |
 | License | GPLv3, matching the upstream add-on |
 | Source | `https://github.com/StackAnvil/patches` |
 | Issues | `https://github.com/StackAnvil/patches/issues` |

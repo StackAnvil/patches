@@ -19,7 +19,7 @@ import { zipEntries } from "../src/zip.ts";
 import { fixtureZip } from "./helpers/fixture-zip.ts";
 import { stubHttpClient } from "./helpers/http.ts";
 
-const target = { minecraft: "26.3", fabricLoader: "0.19.5" };
+const target = { minecraft: "26.4", fabricLoader: "0.20.1" };
 
 function index(path = "mods/example.jar") {
   return {
@@ -202,7 +202,7 @@ test("a downloaded modpack that fails validation leaves no file in the tracked m
   const before = (await readdir(modpacks)).toSorted();
   const pinned = await readFile(join(modpacks, "fabulously-optimized.mrpack"));
   await withPack(
-    { "modrinth.index.json": JSON.stringify({ ...index(), dependencies: { minecraft: "26.3" } }) },
+    { "modrinth.index.json": JSON.stringify({ ...index(), dependencies: { minecraft: "26.4" } }) },
     async (pack) => {
       const bytes = await readFile(pack);
       const sha512 = createHash("sha512").update(bytes).digest("hex");

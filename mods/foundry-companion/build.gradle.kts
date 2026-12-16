@@ -30,8 +30,8 @@ repositories {
     mavenCentral()
 }
 
-val minecraftVersion = "26.3"
-val fabricLoaderVersion = "0.19.5"
+val minecraftVersion = "26.4"
+val fabricLoaderVersion = "0.20.1"
 
 dependencies {
     minecraft("com.mojang:minecraft:$minecraftVersion")
@@ -43,7 +43,7 @@ dependencies {
     compileOnly("net.raphimc:ViaBedrock:${providers.gradleProperty("stackanvilViaBedrockVersion").get()}") {
         isTransitive = false
     }
-    compileOnly("com.viaversion:viaversion-api:5.12.3") { isTransitive = false }
+    compileOnly("com.viaversion:viaversion-api:5.13.0") { isTransitive = false }
 
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")

@@ -57,7 +57,7 @@ export function withKeyBindings(options: string, keys: Readonly<Record<string, s
 }
 
 /**
- * Installs the pinned TaskManager profiler into a Java test client's game directory.
+ * Installs the pinned test dependencies and any compatible TaskManager build into a Java test client's game directory.
  * Its default keys collide with the inventory (E) and StackAnvil emotes (B), so the lock rebinds them.
  */
 export async function installProfiler(game: string): Promise<void> {
@@ -69,6 +69,7 @@ export async function installProfiler(game: string): Promise<void> {
     await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
     await copyFile(cached, destination);
   }
+  if (!lock.mods.some((mod) => mod.path.startsWith("mods/TaskManager-"))) return;
   const configFile = join(game, "config", "taskmanager.json");
   const parsed: unknown = existsSync(configFile)
     ? JSON.parse(await readFile(configFile, "utf8"))

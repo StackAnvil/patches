@@ -1,3 +1,4 @@
+import { decodePng, encodePng } from "../scripts/msdf-font.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -25,11 +26,12 @@ function archive(name: string, text: string): Buffer {
   return bytes;
 }
 
-async function fixture() {
+async function fixture(patch = 60) {
   const game = await mkdtemp(join(tmpdir(), "stackanvil-oreui-")); temporary.push(game);
   const hbui = join(game, "data/gui/dist/hbui"), oreui = join(game, "data/resource_packs/oreui");
-  await mkdir(join(game, "data/resource_packs/vanilla_1.26.60"), { recursive: true });
-  await writeFile(join(game, "data/resource_packs/vanilla_1.26.60/manifest.json"), '{"header":{"version":[1,26,60]}}');
+  const vanilla = join(game, `data/resource_packs/vanilla_1.26.${patch}`);
+  await mkdir(vanilla, { recursive: true });
+  await writeFile(join(vanilla, "manifest.json"), JSON.stringify({ header: { version: [1, 26, patch] } }));
   await mkdir(join(hbui, "fonts"), { recursive: true });
   await mkdir(join(hbui, "assets"));
   await writeFile(join(hbui, "assets/animation-ab.gif"), Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64"));
@@ -131,4 +133,20 @@ test("rejects unregistered images and invalid GIF dimensions inside a checksumme
   const image = Buffer.from(entries.get("hbui/assets/animation-ab.gif")!); image.writeUInt16LE(2049, 6);
   entries.set("hbui/assets/animation-ab.gif", image);
   expect(() => verifyBuiltinOreUiContents(assetZip(entries), "1.26.60.5")).toThrow("Invalid bundled OreUI image");
+});
+
+test("extracts theme images from shared atlas rows and rejects regions outside the atlas", async () => {
+  const { game, hbui, output } = await fixture(70);
+  const name = "hbui/menus-atlas-ab.png";
+  const path = "hbui/assets/button-cd.png";
+  const pixels = Buffer.from([0, 0, 0, 0, 1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, 128]);
+  await writeFile(join(hbui, "menus-atlas-ab.png"), encodePng(2, 2, pixels));
+  const atlas = (x: number) => writeFile(join(hbui, "atlas.json"),
+    JSON.stringify([{ name, coordinates: { [path]: { x, y: 0, width: 1, height: 2 } } }]));
+  await atlas(1);
+  const plan = await planBedrockOreUi(game, "1.26.70.3", output, ["button"]);
+  const entries = await archiveEntries(plan.bytes);
+  expect([...decodePng(entries.get(path)!()).pixels]).toEqual([1, 2, 3, 255, 4, 5, 6, 128]);
+  await atlas(2);
+  await expect(planBedrockOreUi(game, "1.26.70.3", output, ["button"])).rejects.toThrow("Invalid OreUI atlas region");
 });

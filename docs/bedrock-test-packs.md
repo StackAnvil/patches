@@ -195,7 +195,7 @@ The game integration suite needs signed-in clients and a private Wayland display
 
 ## Geyser fixtures
 
-The Geyser fixture runs Paper with Geyser and the [Java probe](../test-packs/java-probe/README.md). Geyser serves Bedrock 1.26.60 over NetherNet with its built-in HTTP signaling on loopback. Run the join, or add `--geyser-probe` for the custom entity, item, and block cases:
+The Geyser fixture runs Paper with Geyser and the [Java probe](../test-packs/java-probe/README.md). Geyser serves Bedrock 1.26.70 over NetherNet with its built-in HTTP signaling on loopback. Run the join, or add `--geyser-probe` for the custom entity, item, and block cases:
 
 ```bash
 bun run test:integration -- --route java-geyser --reuse-build --plain-only --geyser-probe

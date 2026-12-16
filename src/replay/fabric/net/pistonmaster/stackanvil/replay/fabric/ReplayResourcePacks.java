@@ -14,7 +14,7 @@ public final class ReplayResourcePacks {
             Object screen = gui.getClass().getMethod("screen").invoke(gui);
             if (screen == null || screen == acceptedScreen || !screen.getClass().getName().equals(
                     "net.minecraft.client.multiplayer.ClientCommonPacketListenerImpl$PackConfirmScreen")) return;
-            // Target 26.3 ConfirmScreen binds this button to callback.accept(true).
+            // ConfirmScreen binds this button to callback.accept(true).
             Class<?> confirmation = Class.forName("net.minecraft.client.gui.screens.ConfirmScreen");
             Field affirmative = confirmation.getDeclaredField("yesButton");
             affirmative.setAccessible(true);

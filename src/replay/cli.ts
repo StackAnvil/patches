@@ -97,7 +97,7 @@ const servers = new Map<string, string>(
 const prismData = join(homedir(), ".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher");
 const accountDefault = join(
   prismData,
-  "instances/StackAnvil Desktop 26.3/minecraft/config/viafabricplus/bedrock.json",
+  "instances/StackAnvil Desktop 26.4/minecraft/config/viafabricplus/bedrock.json",
 );
 const children: ChildProcess[] = [];
 let nativeClient: { pid: number; directory: string } | undefined;
@@ -518,7 +518,7 @@ async function launchJava(
     settingsFile,
     JSON.stringify({
       ...settings,
-      selected_protocol_version: client === "addon" ? "Bedrock 1.26.60" : javaTarget.minecraft,
+      selected_protocol_version: client === "addon" ? "Bedrock 1.26.70" : javaTarget.minecraft,
       // The add-on's default download dialog would wait for input.
       bedrock: {
         ...(isRecord(settings["bedrock"]) ? settings["bedrock"] : {}),
@@ -1070,7 +1070,7 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
           "--target-address",
           viaProxyTarget(target),
           "--target-version",
-          "Bedrock 1.26.60",
+          "Bedrock 1.26.70",
           "--auth-method",
           mode === "record" && (input !== "local" || option("--account")) ? "ACCOUNT" : "NONE",
           "--minecraft-account-index",

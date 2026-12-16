@@ -31,7 +31,7 @@ async function fixture() {
   const source = join(root, "source"),
     privateRoot = join(root, "replay"),
     runtime = join(privateRoot, "native-client");
-  const game = join(source, "games", "release", "1.26.60.1"),
+  const game = join(source, "games", "release", "1.26.70.3"),
     proton = join(source, "proton", "engine");
   await mkdir(game, { recursive: true });
   await mkdir(proton, { recursive: true });
@@ -43,7 +43,7 @@ async function fixture() {
   const settings = {
     input_backend: "x11",
     gamescope: "1",
-    mc_version: "1.26.60.1",
+    mc_version: "1.26.70.3",
     game_dir: game,
     proton,
     retain: 17,
@@ -186,7 +186,7 @@ test("rejects a cached games link to a foreign interlock", async () => {
 test("does not relabel a cached executable when the source selects a different game", async () => {
   const input = await fixture(),
     first = await prepareNativeProfile(input);
-  const game = join(input.source, "games", "imported", "1.26.60.1");
+  const game = join(input.source, "games", "imported", "1.26.70.3");
   await mkdir(game, { recursive: true });
   const changed = Buffer.from([0x4d, 0x5a, 29]);
   await writeFile(join(game, "Minecraft.Windows.exe"), changed);

@@ -33,7 +33,7 @@ Catalog experiences can use temporary endpoints, so resolve the address again be
 Named targets retain their configured address. Local targets still require loopback.
 The Hive guard also applies to its hostnames supplied through `record public`.
 
-The default login comes from the separate `StackAnvil Desktop 26.3` profile. Use `--account /absolute/path/bedrock.json` for another saved MinecraftAuth Bedrock account. The tool copies that account into its private client or proxy directory. It does not change the source account file.
+The default login comes from the separate `StackAnvil Desktop 26.4` profile. Use `--account /absolute/path/bedrock.json` for another saved MinecraftAuth Bedrock account. The tool copies that account into its private client or proxy directory. It does not change the source account file.
 
 The Java client uses a private copy of the integration instance. Its runtime libraries stay shared, while settings, mods, logs, and account files stay isolated. The client runs on the lab's private virtual display with silent audio. A recording lasts between 20 and 3600 seconds. A replay session allows 20 to 300 seconds. It allows one connection and blocks automatic reconnects. The tool accepts the Java pack prompt, saves a screenshot, and stops its processes. The add-on client is set to download every server pack, so the Bedrock download dialog does not wait for input.
 
@@ -63,7 +63,7 @@ This setup allowance does not change production networking or server movement ch
 
 ### Record with the official client
 
-Prepare BedrockOnLinux through the capture lab, then use a Bedrock 1.26.60 installation:
+Prepare BedrockOnLinux through the capture lab, then use a Bedrock 1.26.70 installation:
 
 ```bash
 bun run capture prepare-launcher
@@ -133,9 +133,7 @@ They require a Java client and cannot configure the official Bedrock client.
 
 ### Profile a Java client
 
-Every Java test client includes the pinned [TaskManager](https://modrinth.com/mod/taskmanager) profiler from `integration/profiler.json`. This covers the lab instance, the integration instances, and replay and record sessions. Release bundles do not include it.
-
-TaskManager's default keys collide with the inventory and StackAnvil emotes, so the test clients use F8 for its screen, F9 for a session, and F10 for its HUD. A session records for 30 seconds and then writes its report to `taskmanager-sessions/` in the client's game directory. A replay or record session keeps it under `prism/instances/<instance>/minecraft/taskmanager-sessions/` in its private directory. To profile a screen, start the session with `bun run capture ui key F9 --client java`, then open the screen before the session ends.
+The Java 26.4 test clients omit TaskManager because it has no compatible release. Use the replay audit for frame and memory data or [record a Java Flight Recorder trace](capture-lab.md) for call stacks.
 
 Every Java replay and recording writes a private `performance-audit.jsonl` with one row per second. A row has the frame count, FPS, median, 95th and 99th percentile and longest frame time, frames over 50 ms, process CPU in cores, heap use, and garbage collections with their pause time.
 

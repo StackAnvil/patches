@@ -225,9 +225,9 @@ export async function prepareNativeProfile(options: NativeProfileOptions): Promi
   if (
     !isRecord(original) ||
     typeof original["mc_version"] !== "string" ||
-    !/^1\.26\.60(?:\.|$)/u.test(original["mc_version"])
+    !/^1\.26\.70(?:\.|$)/u.test(original["mc_version"])
   ) {
-    throw new Error("Native recording requires the official Bedrock 1.26.60 client.");
+    throw new Error("Native recording requires the official Bedrock 1.26.70 client.");
   }
   const sourceGames = await realpath(join(source, "games"));
   if (!(await lstat(sourceGames)).isDirectory())

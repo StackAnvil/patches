@@ -1,3 +1,5 @@
+import { Schema, Record } from "effect";
+import { decodePng, encodePng } from "./msdf-font.ts";
 import { createHash } from "node:crypto";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -23,7 +25,7 @@ import { xzArchive } from "../src/xz.ts";
  */
 const oreUiFormImages = [
   "baseTextField_disabled",
-  "baseTextField_neutral80",
+  "baseTextField_default",
   "checkWhite",
   "chevron-down@0.5x.icon",
   "container_dark",
@@ -98,6 +100,54 @@ export async function planBedrockOreUi(
   }
   const imageDirectory = join(hbui, "assets");
   const available = await readdir(imageDirectory);
+  // Since 1.26.70 the theme references both standalone images and regions of shared atlases.
+  if ((await readdir(hbui)).includes("atlas.json")) {
+    const rect = Schema.Struct({
+      x: Schema.Int,
+      y: Schema.Int,
+      width: Schema.Int,
+      height: Schema.Int,
+    });
+    const atlas = Schema.Struct({
+      name: Schema.String,
+      coordinates: Schema.Record(Schema.String, rect),
+    });
+    const atlases = parseJson(
+      Schema.Array(atlas),
+      (await read(join(hbui, "atlas.json"))).toString("utf8"),
+    );
+    for (const { name, coordinates } of atlases) {
+      if (!/^hbui\/(menus|gameplay)-atlas-[0-9a-f]+\.png$/u.test(name))
+        throw new Error("Invalid OreUI atlas");
+      const source = decodePng(await read(join(game, "data/gui/dist", name)));
+      for (const [path, { x, y, width, height }] of Record.toEntries(coordinates)) {
+        const file = path.slice("hbui/assets/".length);
+        if (
+          !path.startsWith("hbui/assets/") ||
+          !formImages.some((image) => file.startsWith(`${image}-`))
+        )
+          continue;
+        if (
+          source.channels !== 4 ||
+          x < 0 ||
+          y < 0 ||
+          width < 1 ||
+          height < 1 ||
+          x + width > source.width ||
+          y + height > source.height ||
+          files.has(path)
+        )
+          throw new Error("Invalid OreUI atlas region");
+        const pixels = Buffer.alloc(width * height * 4);
+        for (let row = 0; row < height; row++) {
+          const start = ((y + row) * source.width + x) * 4;
+          pixels.set(source.pixels.subarray(start, start + width * 4), row * width * 4);
+        }
+        add(path, encodePng(width, height, pixels));
+        available.push(file);
+      }
+    }
+  }
   const images = available.filter((name) => /^animation-[0-9a-f]+\.gif$/u.test(name));
   for (const image of formImages) {
     const matches = available.filter(
@@ -109,7 +159,9 @@ export async function planBedrockOreUi(
     images.push(match);
   }
   images.sort();
-  for (const name of images) add(`hbui/assets/${name}`, await read(join(imageDirectory, name)));
+  for (const name of images)
+    if (!files.has(`hbui/assets/${name}`))
+      add(`hbui/assets/${name}`, await read(join(imageDirectory, name)));
   const textRoot = join(game, "data", "resource_packs", "oreui");
   const archive = join(textRoot, "__brarchive", "texts.brarchive");
   const original = `${archive}.bol-orig`;
@@ -146,7 +198,7 @@ export async function planBedrockOreUi(
   add(
     "NOTICE.txt",
     Buffer.from(
-      `Minecraft: Bedrock Edition ${version} OreUI resources.\nCopyright Mojang AB and Microsoft.\nNative file contents are unchanged. oreui.json describes the acquired resources.\n`,
+      `Minecraft: Bedrock Edition ${version} OreUI resources.\nCopyright Mojang AB and Microsoft.\nTheme images in atlases are stored as individual PNGs. oreui.json describes the acquired resources.\n`,
     ),
   );
   const zip = assetZip(files, { store: true });

@@ -537,12 +537,17 @@ const javaJoinEffect = Effect.fn("Integration.javaJoin")(function* (
           () => alive(gamePid),
           120_000,
         );
-        if (route === "java-geyser" && proxyLog) {
+        if (proxyLog) {
+          // A cold conversion can outlast the click delay. Wait for this connection to reach StartGame first.
+          const ready =
+            route === "java-geyser"
+              ? /All resource packs have been loaded/u
+              : /Server feature version:/u;
           const proxyLogText = async () => (await textFile(proxyLog)).slice(connectionLogStart);
           const deadline = (yield* Clock.currentTimeMillis) + 120_000;
           while (true) {
             const proxyOutput = yield* labIO("javaJoin", async () => proxyLogText());
-            if (/All resource packs have been loaded/u.test(proxyOutput)) break;
+            if (ready.test(proxyOutput)) break;
             if (!alive(gamePid))
               return yield* labError(
                 "javaJoin",

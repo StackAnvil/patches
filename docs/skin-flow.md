@@ -1,7 +1,7 @@
 # Skins and Character Creator
 
 Use this reference to find the owner of an appearance change and its verification boundary.
-The stack targets Bedrock 1.26.60 / protocol 2225.
+The stack targets Bedrock 1.26.70 / protocol 2259.
 Earlier native references remain valid only for the behavior and build they establish.
 
 ## Connected appearance

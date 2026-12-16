@@ -6,7 +6,7 @@ Visit the [StackAnvil website](https://stackanvil.pistonmaster.net/) for the pro
 
 ## Install
 
-1. Use Minecraft Java Edition 26.3 with Fabric Loader.
+1. Use Minecraft Java Edition 26.4 with Fabric Loader.
 2. Install ViaFabricPlus and this add-on in the same client. For the tested pairing, get the pinned upstream ViaFabricPlus JAR from the [matching StackAnvil release](https://github.com/StackAnvil/patches/releases).
 3. Keep only one ViaFabricPlus JAR in your mods folder. If your launcher installed another copy, remove the duplicate.
 

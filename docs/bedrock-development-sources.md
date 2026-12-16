@@ -4,9 +4,9 @@ Use this reference when changing ViaBedrock, the ViaFabricPlus Bedrock add-on, o
 
 ## Choose the protocol version first
 
-The current StackAnvil ViaBedrock checkout targets Bedrock **1.26.60**, network protocol **2225**. The [protocol compatibility patch](../patches/viabedrock/upstreamable/0001-update-bedrock-to-1-26-60.patch) contains the update. Check `BEDROCK_VERSION_NAME` and `BEDROCK_PROTOCOL_VERSION` in `.worktrees/viabedrock` after syncing the stack.
+The current StackAnvil ViaBedrock checkout targets Bedrock **1.26.70**, network protocol **2259**. The [protocol compatibility patch](../patches/viabedrock/upstreamable/update-java-26-4-and-bedrock-1-26-70.patch) contains the update. Check `BEDROCK_VERSION_NAME` and `BEDROCK_PROTOCOL_VERSION` in `.worktrees/viabedrock` after syncing the stack.
 
-[Mojang's 1.26.60 release metadata](https://github.com/Mojang/bedrock-protocol-docs/releases/tag/v1.26.60) identifies protocol 2225. Its schema version label is `1.26.60-beta.0`. Use the network protocol number to match evidence. A preview for another protocol provides leads but requires wire checks.
+[Mojang's 1.26.70 release metadata](https://github.com/Mojang/bedrock-protocol-docs/releases/tag/v1.26.70) identifies protocol 2259. Its schema version label is `1.26.70-beta.0`. Use the network protocol number to match evidence. A preview for another protocol provides leads but requires wire checks.
 
 For protocol and enum work:
 
@@ -87,7 +87,10 @@ For a specific feature, search the local `protocol/packet`, `protocol/types`, an
 ## Versioned Windows GDK reference
 
 The community [Windows GDK archive](https://github.com/bubbles-wow/mcbe-gdk-unpack-archive) publishes unpacked packages and standalone executables as release assets.
-The [1.26.60.5 release](https://github.com/bubbles-wow/mcbe-gdk-unpack-archive/releases/tag/1.26.60.5) supplies the current client resource snapshot.
+The [1.26.70.3 release](https://github.com/bubbles-wow/mcbe-gdk-unpack-archive/releases/tag/1.26.70.3) supplies the current client resources.
+Its package SHA-256 is `54d6216403d73558e8313b2aae1c43f27098b3348b188e2bc5422ed9d3b8b72e`.
+
+The [1.26.60.5 release](https://github.com/bubbles-wow/mcbe-gdk-unpack-archive/releases/tag/1.26.60.5) is the native reference for comparisons on protocol 2225.
 Its package SHA-256 is `a36945ad3b28d762d31d4533168a102294b55e8f88fe2c570485493fb3d15f08`.
 Its `Minecraft.Windows.exe` SHA-256 is `988f6a61403b4381aa41e6c66d64cce441b14e561a9b10f647c2758ef3f2672a`.
 

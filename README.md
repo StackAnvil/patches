@@ -51,7 +51,7 @@ The ViaFabricPlus pin is in [`viafabricplus.json`](viafabricplus.json). It recor
 
 To update the pin, choose a successful Jenkins build for the target Minecraft version. Record its commit, version, Maven publication version, and artifact checksums in `viafabricplus.json`. Check that the Maven API JAR matches the API JAR embedded in the Jenkins JAR. Then run `bun run build viafabricplus-bedrock` and `bun run bundle`. The add-on gets its ViaFabricPlus version from the pin.
 
-`bun run bundle` creates `dist/modpack/StackAnvil-26.3.mrpack`. It checks the ViaFabricPlus, add-on, and Foundry companion JARs against their build manifests and pins Minecraft and Fabric Loader. The pack includes those JARs as client overrides in the [Modrinth modpack format](https://support.modrinth.com/en/articles/8802351-modrinth-modpack-format-mrpack).
+`bun run bundle` creates `dist/modpack/StackAnvil-26.4.mrpack`. It checks the ViaFabricPlus, add-on, and Foundry companion JARs against their build manifests and pins Minecraft and Fabric Loader. The pack includes those JARs as client overrides in the [Modrinth modpack format](https://support.modrinth.com/en/articles/8802351-modrinth-modpack-format-mrpack).
 
 The add-on embeds the StackAnvil ViaBedrock and CubeConverter JARs. Our [capture lab guide](docs/capture-lab.md) explains the local server, ViaProxy, Bedrock client, Java client, screenshots, and private HTTPS capture workflow. The lab keeps both game windows off your active desktop and sets their master volume to zero. Use the [server replay lab](docs/server-replay.md) to capture a bounded public server session and run later rendering regressions locally.
 

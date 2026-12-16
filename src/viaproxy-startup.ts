@@ -34,7 +34,7 @@ async function startViaProxyUntilLoaded(jar: string): Promise<string> {
       "--target-address",
       "127.0.0.1:19132",
       "--target-version",
-      "Bedrock 1.26.60",
+      "Bedrock 1.26.70",
       "--auth-method",
       "NONE",
     ],

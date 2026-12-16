@@ -1,6 +1,6 @@
 # Bedrock compatibility status
 
-StackAnvil targets Bedrock **1.26.60 / protocol 2225** and Java **26.3**.
+StackAnvil targets Bedrock **1.26.70 / protocol 2259** and Java **26.4**.
 This page describes current support and known gaps. It is not a change log.
 Read the [source guide](bedrock-development-sources.md) before using evidence from another build.
 

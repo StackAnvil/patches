@@ -30,8 +30,8 @@ The add-on setup includes one compatibility patch for the current ViaBedrock API
 
 ## Bundled Bedrock resources
 
-[`bedrock-assets.json`](../bedrock-assets.json) pins the built-in resource bundle to Bedrock 1.26.60.5.
-[`assets/bedrock/1.26.60.5/`](../assets/bedrock/1.26.60.5/) holds the tracked archives, their checksum manifest, and the native copyright notice.
+[`bedrock-assets.json`](../bedrock-assets.json) pins the built-in resource bundle to Bedrock 1.26.70.3.
+[`assets/bedrock/1.26.70.3/`](../assets/bedrock/1.26.70.3/) holds the tracked archives, their checksum manifest, and the native copyright notice.
 The add-on JAR contains these resources once, as described in [the shared image bundle](#share-images-with-the-core).
 Runtime loading uses these resources without Store sign-in or a downloaded asset cache.
 
@@ -61,9 +61,9 @@ See [compatibility status](bedrock-coverage.md) for rendering support.
 To regenerate the bundle from a matching installed game, run:
 
 ```bash
-bun scripts/bundle-bedrock-assets.ts /path/to/bedrock-game 1.26.60.5
-bun scripts/bundle-bedrock-ui.ts /path/to/bedrock-game 1.26.60.5 .stackanvil/builtin_ui.zip
-bun scripts/bundle-bedrock-oreui.ts /path/to/bedrock-game 1.26.60.5 .stackanvil/builtin_oreui.zip.xz
+bun scripts/bundle-bedrock-assets.ts /path/to/bedrock-game 1.26.70.3
+bun scripts/bundle-bedrock-ui.ts /path/to/bedrock-game 1.26.70.3 .stackanvil/builtin_ui.zip
+bun scripts/bundle-bedrock-oreui.ts /path/to/bedrock-game 1.26.70.3 .stackanvil/builtin_oreui.zip.xz
 ```
 
 The game directory must contain `data/resource_packs/`.
@@ -73,12 +73,12 @@ It selects persona resources and stable vanilla models, animations, controllers,
 It uses original `.bol-orig` files when an installation keeps patched copies beside them.
 
 The UI extractor requires a fresh output path and writes a checksum manifest beside the ZIP.
-After reviewing the output, replace both tracked files under `assets/bedrock/1.26.60.5/assets/viabedrock/`.
+After reviewing the output, replace both tracked files under `assets/bedrock/1.26.70.3/assets/viabedrock/`.
 Keep the native copyright notice in the ZIP. Commit both files with changes to the version pin.
 
 The OreUI extractor also reads `data/gui/dist/hbui/` and `data/resource_packs/oreui/`.
 It keeps the original font, stylesheet, image, and language bytes and prefers loose language files over archive entries.
-Review its preview and copy the `.zip.xz` file and checksum manifest to `assets/bedrock/1.26.60.5/assets/viafabricplus-bedrock/`.
+Review its preview and copy the `.zip.xz` file and checksum manifest to `assets/bedrock/1.26.70.3/assets/viafabricplus-bedrock/`.
 It uses the same requirement for fresh output paths as the JSON UI extractor.
 
 The normal stack build also derives an image-only bundle from the verified add-on archives.
@@ -102,10 +102,10 @@ The build checks that the finished JAR holds the complete library this way and n
 `bun run pr` builds use the tracked directory unchanged, because upstream ViaBedrock does not carry these bundles.
 
 The normal stack build passes the resource directory to Gradle.
-For a direct add-on Gradle build, pass `-PbedrockBuiltinAssets=/absolute/path/to/assets/bedrock/1.26.60.5`.
+For a direct add-on Gradle build, pass `-PbedrockBuiltinAssets=/absolute/path/to/assets/bedrock/1.26.70.3`.
 That self-contained directory works with any core, but repeats the core images and UI bundle in the JAR.
 Also pass `-PbedrockOreUiShaper=/absolute/path/to/oreui-shaper-resources` for the [OreUI shaping libraries](../native/oreui-shaper/README.md).
-For a direct core Gradle build, pass `-PbedrockBuiltinUi=/absolute/path/to/assets/bedrock/1.26.60.5/assets/viabedrock/builtin_ui.zip`.
+For a direct core Gradle build, pass `-PbedrockBuiltinUi=/absolute/path/to/assets/bedrock/1.26.70.3/assets/viabedrock/builtin_ui.zip`.
 To include the required image bundle in a direct core Gradle build, also pass `-PbedrockBuiltinImages=/absolute/path/to/builtin_images.zip.xz`.
 When changing the target Bedrock version, regenerate the bundle and update the pin together.
 The runtime rejects bundles that do not match ViaBedrock's target version.
@@ -146,23 +146,23 @@ Do not disable checks to make a case pass.
 
 The local join suite starts fresh servers on temporary ports. It launches the Java and Bedrock clients on a private Wayland display with silent audio. Each case waits for a player spawn in the server log. Then it checks that the client stays connected for 20 seconds. Each Java route runs with plain StackAnvil and with the full Fabulously Optimized modpack. The Java server case also summons a vanilla interaction entity near the player. The suite downloads the target Minecraft server from Mojang and checks its published hash.
 
-The test modpack is the official Fabulously Optimized 15.0.0 alpha.3 `.mrpack` for Minecraft 26.3. The archive and its version lock are in [`integration/modpacks/`](../integration/modpacks/). The installer reads the pack manifest, downloads every client file, checks its SHA-512 hash, and installs the pack overrides. It adds the patched StackAnvil mods to a separate Prism instance. The pack's own Fabric loader version is used. The plain instance stays separate so the tests can catch pack-specific failures. Fabulously Optimized includes Iris, Sodium, and other client mods. The pack is under its [BSD-3-Clause license](../integration/modpacks/FABULOUSLY-OPTIMIZED-LICENSE.md).
+The test modpack is the official Fabulously Optimized 16.0.0-alpha.3 `.mrpack` for Minecraft 26.4. The archive and its version lock are in [`integration/modpacks/`](../integration/modpacks/). The installer reads the pack manifest, downloads every client file, checks its SHA-512 hash, and installs the pack overrides. It adds the patched StackAnvil mods to a separate Prism instance. The pack's own Fabric loader version is used. The plain instance stays separate so the tests can catch pack-specific failures. Fabulously Optimized includes Iris, Sodium, and other client mods. The pack is under its [BSD-3-Clause license](../integration/modpacks/FABULOUSLY-OPTIMIZED-LICENSE.md).
 
 Install Flatpak PrismLauncher and sign in to a Java account in PrismLauncher. Install BedrockOnLinux and sign in to a Bedrock account for the native case. Run `bun run build all` to build ViaProxy with the stack. Point the test at compatible Bedrock server installations:
 
 ```bash
-BEDROCK_SERVER_HOME=/path/to/bedrock-1.26.60 \
+BEDROCK_SERVER_HOME=/path/to/bedrock-1.26.70 \
 STACKANVIL_JAVA_BEDROCK_SERVER_HOME=/path/to/bedrock-supported-by-viaproxy \
 bun run test:integration
 ```
 
 `BEDROCK_SERVER_HOME` is used for the native client. `STACKANVIL_JAVA_BEDROCK_SERVER_HOME` is used for Java through ViaProxy. You can omit the second variable when your ViaProxy build supports the same Bedrock version as the native client. The lab and join suite use the verified `dist/viaproxy/` artifact by default. Set `VIAPROXY_JAR` to select a different ViaProxy build. Use `--route java-java`, `--route java-bedrock`, or `--route bedrock-bedrock` to run one route. Use `--reuse-build` after a successful build when only changing the test runner.
 
-Use `--modpack-only` to skip the plain Java cases. To update the pinned modpack, run `bun run integration:modpack:update`. You can select a specific 26.3 release with `bun run integration:modpack:update --version VERSION`. Commit both the `.mrpack` and its JSON lock file. Run the join suite after an update.
+Use `--modpack-only` to skip the plain Java cases. To update the pinned modpack, run `bun run integration:modpack:update`. You can select a specific 26.4 release with `bun run integration:modpack:update --version VERSION`. Commit both the `.mrpack` and its JSON lock file. Run the join suite after an update.
 
 Use `--entity-probe`, `--gameplay-probe`, or `--resource-pack-probe` with `--route java-bedrock` to run the Bedrock probes. Select individual gameplay cases with `--gameplay-cases case-one,case-two`. See [the Bedrock probe guide](bedrock-test-packs.md) for case IDs, assertions, and known limits.
 
-The suite creates managed Prism instances named `StackAnvil Integration 26.3` and `Fabulously Optimized StackAnvil Integration 26.3`. It leaves your other instances alone. Server data and logs stay under `.stackanvil/integration/`. Native screenshots and HTTPS flows stay under `.stackanvil/captures/`. The test removes its temporary Bedrock server entry and stops only processes it started. The full join suite needs signed-in game clients. GitHub hosted CI runs the tooling tests and build, but does not run account-based game joins.
+The suite creates managed Prism instances named `StackAnvil Integration 26.4` and `Fabulously Optimized StackAnvil Integration 26.4`. It leaves your other instances alone. Server data and logs stay under `.stackanvil/integration/`. Native screenshots and HTTPS flows stay under `.stackanvil/captures/`. The test removes its temporary Bedrock server entry and stops only processes it started. The full join suite needs signed-in game clients. GitHub hosted CI runs the tooling tests and build, but does not run account-based game joins.
 
 To test with shaders, add `--shaders` to the join command:
 
@@ -170,10 +170,8 @@ To test with shaders, add `--shaders` to the join command:
 bun run test:integration -- --route java-bedrock --modpack-only --shaders --reuse-build
 ```
 
-The shader run uses the full Fabulously Optimized pack with Iris 1.11.7 and Complementary Reimagined r5.9.3.
-These versions match [the macOS rendering report](https://mclo.gs/er8RPm6).
-The files and SHA-512 checksums are pinned in `integration/modpacks/bedrock-shaders.json`.
-The installer replaces the pack's Iris version, so the instance contains one Iris JAR.
+The shader run uses Iris 1.12.4 from Fabulously Optimized and Complementary Reimagined r5.9.3.
+The shader archive and its SHA-512 checksum are pinned in `integration/modpacks/bedrock-shaders.json`.
 
 The profile enables the shader's High preset, entity shadows, bloom, light shafts, and water reflections.
 LambDynamicLights uses Fancy mode with entity and held-item lights enabled.
@@ -187,7 +185,7 @@ bun run integration:graphics:prepare
 ```
 
 This command requires the current client builds in `dist/`.
-It creates `Fabulously Optimized Shaders StackAnvil Integration 26.3` in Prism.
+It creates `Fabulously Optimized Shaders StackAnvil Integration 26.4` in Prism.
 The standard Fabulously Optimized run explicitly disables shaders.
 The shader run fails if Iris does not activate the pinned pack or reports missing Bedrock pipeline overrides.
 A successful join alone does not prove correct geometry.

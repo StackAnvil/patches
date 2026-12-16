@@ -38,10 +38,10 @@ test("release bundles verified client JARs and ignores stale launcher archives a
       }));
     }
     await mkdir(join(artifacts, "prism"));
-    const prism = "StackAnvil-26.3-Prism-Launcher_Config.zip";
+    const prism = "StackAnvil-26.4-Prism-Launcher_Config.zip";
     await writeFile(join(artifacts, "prism", prism), "Prism config");
     await mkdir(join(artifacts, "modpack"));
-    const pack = "StackAnvil-26.3.mrpack";
+    const pack = "StackAnvil-26.4.mrpack";
     await writeFile(join(artifacts, "modpack", pack), "Stale pack");
 
     const released = await prepareReleaseAssets(artifacts, output, projects, pin);

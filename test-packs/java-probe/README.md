@@ -46,7 +46,7 @@ bun run test-pack:java:build
 
 This command builds the plugin and extension. It installs them, the mappings, and the resource pack under `dist/test-packs/java-probe/plugins/`. An optional positional argument selects another destination. The integration runner builds and installs the same files automatically.
 
-[The fixture manifest](../../integration/geyser.json) pins Paper 26.3 build 273, Geyser 2.12.1 build 1318, and the Boar extension. Downloads require matching SHA-256 checksums. Paperclip resolves the pinned server's runtime dependencies, which also supply the plugin compilation classpath. Geyser 2.12.1 targets Java 26.3 and Bedrock 1.26.60, the current ViaBedrock target, and serves it over NetherNet. The pinned Boar build targets the Geyser 2.12.1 API.
+[The fixture manifest](../../integration/geyser.json) pins Paper 26.4 build 70, Geyser 2.12.2 build 1338, and the Boar extension. Downloads require matching SHA-256 checksums. Paperclip resolves the pinned server's runtime dependencies, which also supply the plugin compilation classpath. Geyser 2.12.1 targets Java 26.3 and Bedrock 1.26.60, the current ViaBedrock target, and serves it over NetherNet. The pinned Boar build targets the Geyser 2.12.1 API.
 
 The suite uses the official Geyser JAR without source changes. The plugin and extension provide test content and assertions. Protocol fixes belong in ViaBedrock.
 
