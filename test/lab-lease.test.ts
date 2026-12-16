@@ -90,10 +90,10 @@ test("a Bedrock server install that runs without a lease cannot be leased", asyn
   const directory = await scratch();
   const home = join(directory, "server");
   await mkdir(home);
-  const sleep = Bun.which("sleep");
-  if (!sleep) throw new Error("sleep is missing");
-  await symlink(sleep, join(home, "bedrock_server"));
-  const pid = await stray([join(home, "bedrock_server"), "60"]);
+  // A multicall sleep binary can dispatch on argv[0] and exit when named bedrock_server.
+  const program = join(home, "bedrock_server");
+  await symlink(process.execPath, program);
+  const pid = await stray([program, "-e", "await Bun.sleep(60_000)"]);
 
   await expect(claimLease(`bedrock-server:${home}`, "lab server", directory)).rejects.toThrow(
     `in use without a lease: process ${pid}`,
