@@ -210,6 +210,16 @@ BDS 1.26.71.1 sends BABY for a young Frostbite and sets SHAKING and IS_TRANSFORM
 
 A two-player BDS 1.26.71.1 offhand cookie capture sent Java living flags 1 then 3 for the same player in one packet. Replace the intermediate value after processing the third actor flag word so observers receive only offhand use. Preserve sparse updates.
 
+On Bedrock Dedicated Server 1.26.71.1 (protocol 2259), entering a bed
+sends the head block in BED_POSITION (28), the SLEEPING flag in the
+second flags word, and the previous player position in ENTER_BED_POSITION
+(133). Translate the bed head and pose together after sparse metadata
+has settled. Clear the Java sleeping position on wake and leave ordinary
+local pose prediction alone.
+With a bed at Y=165, BDS corrected to 165.90625 while Java rested on the
+165.5625 surface. Use their difference for the round trip in place of
+the standing eye offset, which pulled the player through the floor.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
 index 593c80070b4c7e1705cd2c36c7ebec912c3b8b05..db039f59ae4f7753e8bce9b8d7514724ebc6513c 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
@@ -340,10 +350,18 @@ index da8341bf322fb1bb0af746b6dea97fa5e9987deb..81b75549e1ca8c98bc3fae32a443af38
          this.updateAttributes(attributes, updateAttributes);
          updateAttributes.send(BedrockProtocol.class);
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
-index 85a374e90ff8f9e4ef8f5ed334117f75b35850fb..905fa461a220e47a4bbf79d54cbfa1d0995abd50 100644
+index 85a374e90ff8f9e4ef8f5ed334117f75b35850fb..b86b3b36624a47eca12d8afc2d4e375c1f9eee39 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/PlayerEntity.java
-@@ -27,6 +27,8 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets
+@@ -18,6 +18,7 @@
+ package net.raphimc.viabedrock.api.model.entity;
+ 
+ import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
+ import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
+ import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+@@ -27,6 +28,8 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets
  import net.raphimc.viabedrock.api.util.StringUtil;
  import net.raphimc.viabedrock.api.util.TextUtil;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
@@ -352,16 +370,25 @@ index 85a374e90ff8f9e4ef8f5ed334117f75b35850fb..905fa461a220e47a4bbf79d54cbfa1d0
  import net.raphimc.viabedrock.protocol.data.enums.java.PlayerTeamMethod;
  import net.raphimc.viabedrock.protocol.data.enums.java.generated.TeamCollisionRule;
  import net.raphimc.viabedrock.protocol.data.enums.java.generated.TeamVisibility;
-@@ -44,6 +46,8 @@ public class PlayerEntity extends LivingEntity {
+@@ -37,6 +40,7 @@ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+ 
+ import java.util.ArrayList;
+ import java.util.List;
++import java.util.Objects;
+ import java.util.UUID;
+ import java.util.concurrent.atomic.AtomicInteger;
+ 
+@@ -44,6 +48,9 @@ public class PlayerEntity extends LivingEntity {
  
      protected PlayerAbilities abilities;
  
 +    private boolean crawling;
++    private BlockPosition sleepingPosition;
 +
      public PlayerEntity(final UserConnection user, final long runtimeId, final int javaId, final UUID javaUuid, final PlayerAbilities abilities) {
          super(user, abilities.entityUniqueId(), runtimeId, "minecraft:player", javaId, javaUuid, EntityTypes26_4.PLAYER);
  
-@@ -67,14 +71,19 @@ public class PlayerEntity extends LivingEntity {
+@@ -67,14 +74,19 @@ public class PlayerEntity extends LivingEntity {
  
      public final void updateName(final String name) {
          this.setName(name);
@@ -383,7 +410,17 @@ index 85a374e90ff8f9e4ef8f5ed334117f75b35850fb..905fa461a220e47a4bbf79d54cbfa1d0
          setPlayerTeam.write(Types.VAR_INT, TeamCollisionRule.NEVER.ordinal()); // collision rule
          setPlayerTeam.write(Types.BOOL_OPTIONAL_VAR_INT, null); // color
          setPlayerTeam.write(Types.BYTE, (byte) 3); // flags
-@@ -114,6 +123,36 @@ public class PlayerEntity extends LivingEntity {
+@@ -103,7 +115,8 @@ public class PlayerEntity extends LivingEntity {
+ 
+     @Override
+     public float eyeOffset() {
+-        return 1.62001F;
++        // Sleeping corrections use the Bedrock anchor (29/32) above the Java bed surface (9/16).
++        return this.sleepingPosition != null ? 0.34375F : 1.62001F;
+     }
+ 
+     public PlayerAbilities abilities() {
+@@ -114,6 +127,44 @@ public class PlayerEntity extends LivingEntity {
          this.abilities = abilities;
      }
  
@@ -402,13 +439,21 @@ index 85a374e90ff8f9e4ef8f5ed334117f75b35850fb..905fa461a220e47a4bbf79d54cbfa1d0
 +        final boolean crawling = flags.contains(ActorFlags.CRAWLING);
 +        final boolean nativeFlagsKnown = this.entityData.containsKey(ActorDataIds.RESERVED_0)
 +                || this.entityData.containsKey(ActorDataIds.RESERVED_092);
-+        if (!(this instanceof ClientPlayerEntity) && nativeFlagsKnown || crawling || this.crawling) {
-+            // Remote avatars do not derive their pose from Java's shared flags.
-+            // Java uses pose 3 for the short crawling body. Its swimming flag still
-+            // comes only from native SWIMMING, which controls different physics.
-+            final int pose = crawling || flags.contains(ActorFlags.SWIMMING) ? 3
++        // Position and flags can arrive in either order. The zero position is valid while asleep.
++        final boolean sleeping = flags.contains(ActorFlags.SLEEPING);
++        final EntityData bed = this.entityData.get(ActorDataIds.BED_POSITION);
++        final BlockPosition position = sleeping && bed != null && bed.value() instanceof BlockPosition pos ? pos : null;
++        final boolean bedChanged = !Objects.equals(position, this.sleepingPosition);
++        if (bedChanged) {
++            javaEntityData.add(new EntityData(this.getJavaEntityDataIndex(EntityDataFields.SLEEPING_POS),
++                    VersionedTypes.V26_4.entityDataTypes().optionalBlockPositionType, position));
++            this.sleepingPosition = position;
++        }
++        if (!(this instanceof ClientPlayerEntity) && nativeFlagsKnown || crawling || this.crawling || bedChanged) {
++            // Remote avatars do not derive their pose from Java's shared flags. Local players also need
++            // an explicit pose at bed transitions and while crawling without the swimming flag.
++            final int pose = sleeping ? 2 : crawling || flags.contains(ActorFlags.SWIMMING) ? 3
 +                    : flags.contains(ActorFlags.GLIDING) ? 1
-+                    : flags.contains(ActorFlags.SLEEPING) ? 2
 +                    : flags.contains(ActorFlags.SNEAKING) ? 5 : 0;
 +            final int index = this.getJavaEntityDataIndex(EntityDataFields.POSE);
 +            javaEntityData.removeIf(data -> data.id() == index);
@@ -2037,10 +2082,10 @@ index 0000000000000000000000000000000000000000..4317487da690a799758248f869f94e4b
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/PlayerCrawlingPoseTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/PlayerCrawlingPoseTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4c8bb172adbecb261dab00b7b23cdb17d9db6d95
+index 0000000000000000000000000000000000000000..3195fb20e4d65c1ca7c58194956505d0a473bc13
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/PlayerCrawlingPoseTest.java
-@@ -0,0 +1,175 @@
+@@ -0,0 +1,201 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2049,6 +2094,7 @@ index 0000000000000000000000000000000000000000..4c8bb172adbecb261dab00b7b23cdb17
 +package net.raphimc.viabedrock.api.model.entity;
 +
 +import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
 +import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
 +import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
@@ -2075,7 +2121,7 @@ index 0000000000000000000000000000000000000000..4c8bb172adbecb261dab00b7b23cdb17
 +class PlayerCrawlingPoseTest {
 +
 +    private static final List<String> FIELDS = List.of(EntityDataFields.SHARED_FLAGS, EntityDataFields.SILENT,
-+            EntityDataFields.NO_GRAVITY, EntityDataFields.LIVING_ENTITY_FLAGS, EntityDataFields.POSE);
++            EntityDataFields.NO_GRAVITY, EntityDataFields.LIVING_ENTITY_FLAGS, EntityDataFields.POSE, EntityDataFields.SLEEPING_POS);
 +    private final Map<Field, Object> previousMappings = new HashMap<>();
 +
 +    @BeforeAll
@@ -2158,6 +2204,31 @@ index 0000000000000000000000000000000000000000..4c8bb172adbecb261dab00b7b23cdb17
 +            assertEquals(poses[i], value(update(player, low, high), EntityDataFields.POSE));
 +            assertEquals(0, value(update(player, flags(ActorDataIds.RESERVED_0), flags(ActorDataIds.RESERVED_092)), EntityDataFields.POSE));
 +        }
++    }
++
++    @Test
++    void localSleepUsesTheBedHeadAndClearsItWhenOnlyTheFlagChanges() {
++        final UserConnection user = (UserConnection) Proxy.newProxyInstance(UserConnection.class.getClassLoader(),
++                new Class<?>[]{UserConnection.class}, (proxy, method, args) -> null);
++        final var player = new ClientPlayerEntity(user, 1, new UUID(0, 1), new PlayerAbilities(1, (byte) 0, (byte) 0));
++        final BlockPosition head = new BlockPosition(0, 165, 2);
++        final EntityData bed = new EntityData(ActorDataIds.BED_POSITION.getValue(), EntityDataTypesBedrock.BLOCK_POSITION, head);
++        assertTrue(update(player, bed).isEmpty());
++
++        player.entityData().put(ActorDataIds.RESERVED_092, flags(ActorDataIds.RESERVED_092, ActorFlags.SLEEPING));
++        final List<EntityData> asleep = new ArrayList<>();
++        player.finishEntityDataUpdate(asleep);
++        assertEquals(head, value(asleep, EntityDataFields.SLEEPING_POS));
++        assertEquals(2, value(asleep, EntityDataFields.POSE));
++        assertEquals(165.5625F, 165.90625F - player.eyeOffset());
++        assertTrue(update(player, bed).isEmpty());
++
++        player.entityData().put(ActorDataIds.RESERVED_092, flags(ActorDataIds.RESERVED_092));
++        final List<EntityData> awake = new ArrayList<>();
++        player.finishEntityDataUpdate(awake);
++        assertNull(value(awake, EntityDataFields.SLEEPING_POS));
++        assertEquals(0, value(awake, EntityDataFields.POSE));
++        assertEquals(165F, 166.62001F - player.eyeOffset(), 0.0001F);
 +    }
 +
 +    @Test
