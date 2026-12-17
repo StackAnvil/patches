@@ -19,3 +19,5 @@ Keep raw service responses, server endpoints, account data, and captures private
 Server status reads optional metadata from the HTTP NetherNet capability endpoint.
 An empty successful response leaves status unavailable and does not prevent joining.
 Loopback regression tests cover metadata, empty responses, and invalid player counts.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0015-add-featured-server-browser.patch#L6-L57)

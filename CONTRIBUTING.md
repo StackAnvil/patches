@@ -6,7 +6,7 @@ Thanks for helping. A clear bug report, a build result, or a small patch all hel
 
 ## Choose a patch group
 
-Use `setup` for StackAnvil build identity, dependency routing, and compatibility. Add a change to `upstreamable` when it can become a focused upstream PR. Use `deferred` when another contributor already has an upstream PR for the same work. Record that PR and the reason in `series.json`.
+Use `setup` for StackAnvil build identity, dependency routing, and compatibility. Add a change to `upstreamable` when it can become a focused upstream PR. Use `deferred` when another contributor already has an upstream PR for the same work. Record that PR and the reason in `series.json`. Use `downstream` for policies that apply only to StackAnvil.
 
 Each upstreamable patch must apply after the upstreamable patches before it. The first one must apply to clean upstream without `setup`. Do not put unrelated changes in one patch.
 
@@ -37,15 +37,17 @@ Patch files do not merge as text: an edit to one patch rewrites blob hashes and 
 
 Apply the current series with `bun run stack sync <project>`. Make one commit in its detached source checkout. Use a Conventional Commit subject and a body that explains the change and any choices a future maintainer should know. Then run `bun run stack add <project> upstreamable`. The command takes the patch title and description from that commit, updates the series, and exports the patch. When you edit a commit subject, `stack rebuild` updates its title in `series.json`.
 
-The new file is named after the commit subject, without a number, because `series.json` holds the order. If the project has deferred patches, `stack add upstreamable` replays the new commit before them and rebuilds the series. If a deferred commit conflicts during that replay, resolve and stage it in `.worktrees/<project>`, then run `bun run stack rebuild <project>`.
+The new file is named after the commit subject, without a number, because `series.json` holds the order. If the project has deferred or downstream patches, `stack add upstreamable` replays the new commit before them and rebuilds the series. If a later commit conflicts during that replay, resolve and stage it in `.worktrees/<project>`, then run `bun run stack rebuild <project>`.
 
 Before opening the first upstreamable patch as a PR, add a Markdown file beside it with the same name and `.pr.md` instead of `.patch`. For example, `upstreamable/0001-cache-converted-resource-packs.pr.md`. Put PR-specific context, review guidance, and testing steps there. The PR body uses the patch commit body for the change summary and appends this Markdown file. The file must contain text; `pr body` and `pr sync` fail if it is missing or empty.
 
 To add a deferred patch, use `bun run stack add <project> deferred --reason "<why another upstream PR covers this change>"`. Include a link to that PR in the reason. Revisit deferred patches when their upstream PRs merge.
 
+For local policy, use `bun run stack add <project> downstream --reason "<why the policy stays local>"`.
+
 Only maintainers run `bun run pr sync <project>`. It force-updates the dedicated `stackanvil/north-star` branch with a lease, then opens or updates one draft upstream PR. Run `bun run pr body <project>` to inspect the proposed text first. Add `--run-id <id>` to link a relevant test artifact run. The PR body is checked before any branch push.
 
-Run `bun run pr check <project>` before proposing the first upstreamable patch. It applies only that patch to the pinned upstream base, without setup or deferred patches.
+Run `bun run pr check <project>` before proposing the first upstreamable patch. It applies only that patch to the pinned upstream base, without setup, deferred, or downstream patches.
 
 ## Report a problem
 

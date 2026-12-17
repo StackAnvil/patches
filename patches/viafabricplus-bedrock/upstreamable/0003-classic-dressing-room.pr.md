@@ -30,3 +30,5 @@ The lab drop uses a GTK4 drag source on the private display, so it exercises the
 The pack reader ignores a UTF-8 byte order mark at the start of `en_US.lang`.
 Marketplace packs such as Archer's Strike begin with one, which hid the translated pack title.
 Across 66 owned Marketplace skin packs, all 877 skins import and build renderer geometry.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0003-classic-dressing-room.patch#L6-L113)

@@ -3,68 +3,15 @@ From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Sun, 18 Oct 2026 16:55:34 +0200
 Subject: [PATCH] perf(lighting): propagate increased block light incrementally
 
-Flood-fill new emission into cached light arrays and send only changed sections. Recompute the versioned region when emission falls, opacity changes, or nearby chunk state is incomplete; align light snapshots with waterlogged Java block states.
+Flood-fill increased emission into cached light arrays and publish only
+changed sections. Recompute the affected region when emission falls, opacity
+changes or a neighboring chunk is incomplete.
 
-Resolve Bedrock slab filtering by Java slab type when constructing the
-light snapshot table. An isolated official Bedrock Dedicated Server
-1.26.51.1 probe, build 51061372 and protocol 2193, measured getSkyLightLevel
-and getLightLevel through sealed shafts and tunnels without client joins.
-Top and bottom oak and smooth-stone slabs read skylight 14 at the slab
-then 13 below; double slabs block both sky and block light. Java combines
-half and double slabs under one identifier, so its identifier opacity
-zero loses both native distinctions. Half slabs now filter one level
-and type=double filters 15.
-
-The same target probe shows top/bottom stairs pass full skylight 15,
-water and leaves filter one level, and single slabs pass block light
-14 then 13. Preserve those measured scalar rules instead of importing
-Java face occlusion. Numeric propagation tests reproduce the native
-shaft and tunnel measurements; raw official probe output stays private.
-
-Target Bedrock 1.26.51.1 additionally measures waterlogged stairs,
-fences, chains and lanterns filtering one sky-light level where their
-dry states pass 15. Waterlogged leaves and half slabs retain filtering
-one; custom filters zero, eight and fifteen measure max(primary, one),
-not summed absorption. Resolve Java waterlogged states accordingly and
-snapshot native secondary water independently of Java state conversion.
-This preserves wet custom-carrier filtering when no Java waterlogged
-variant exists, without mutating packet palettes or carrier identity.
-Adding/removing secondary water invalidates cached light even when the
-Java state stays unchanged. Replacement columns discard both state and
-water snapshots; incremental block light retains its existing minimum
-one-level loss and therefore needs no secondary-water adjustment.
-
-Numeric propagation and palette-coordinate tests cover native filtering,
-wet/dry separation, water removal, and immutable snapshots. Native probe
-raw data stays private. Script API light queries include time/weather
-adjustment, so all propagation comparisons were taken at clear noon.
-
-Retain queued lighting refreshes while the same chunk key has an older worker in flight. A server can replace a column before that worker completes; the completion discards the old column snapshot by identity, so removing the new dirty key would permanently lose its border refresh. Skip pending keys without blocking unrelated updates and remove only unloaded or dispatched keys. A failing-before regression reproduces replacement, independent dispatch, and retry after completion. This fixes an upstream scheduling edge case without establishing the cause of a reported server slowdown.
-
-Match native source emission in the same cached propagation path. An
-isolated official BDS 1.26.51.1 sealed tunnel, build 51061372 and protocol
-2193, reports zero light next to redstone dust retaining signal 15,
-soul campfire air-cell levels 9/8/7, and lit redstone/deepslate ore levels
-8/7/6. Extinguished/unlit controls remain dark. Correct source emission
-to zero, ten and nine respectively; retain ordinary campfire and furnace
-rules confirmed by the same measurements. Keep this in core for both
-direct and ViaProxy clients. Regression tests cover chunk-border full and
-incremental propagation, cache immutability and source removal. Native
-assets and probe output remain private. Rendered image parity remains open.
-
-Bound the lifetime of background lighting jobs through result application or discard, including slow connection event loops, rejected executors and failures. Releasing worker capacity before completion delivery allowed queued callbacks to retain unlimited region snapshots. Keep one permit per job and release it exactly once.
-
-Keep uniform lighting snapshots as one state instead of 4,096 integers. Reuse the emission workspace for block light, and avoid allocating arrays for uniform zero/full light sections. Preserve mixed-section, secondary-water, border and incremental propagation semantics. Stress tests exercise 32,000 submissions with blocked result delivery, abandoned trackers and exception cleanup. Full-height and dense/compact parity tests check the storage bound and output. A private 24-section benchmark produces identical light data with approximately 27 percent less allocation per update; its mostly uniform snapshot uses approximately 96 percent less state-array storage. These measurements do not establish game-wide heap or frame-rate improvement.
-
-Map Java states and secondary water flags once per palette entry. Reuse indexed values while building section snapshots and resolving block entity tags. Preserve palette coordinate order and uniform-section compaction. Tests cover secondary water positions and palette-sized classification work.
+Use the Java slab type and waterlogged state when building the light
+snapshot. A stale snapshot can otherwise propagate light through a changed
+boundary.
 
 Co-authored-by: Miles Tech Studios <291174896+milesalexg-tech@users.noreply.github.com>
-
-Preserve native barrier and invisible-bedrock light transmission independently of their opaque Java carrier. Official BDS 1.26.60.6 (build 52886190) sealed shafts transmit skylight 15 through both blocks, including two barrier layers, and sealed glowstone tunnels transmit block light 14 then 13. The client request placeholder maps to the same Java barrier but blocks both light types. Use light-only states in snapshots and incremental change detection so carrier rendering, collision, redstone behavior and custom blocks remain unchanged. Native secondary water still supplies its own filter.
-
-Keep measured native light separate from Java carrier data. Official BDS 1.26.60.6 (build 52886190) sealed shafts and glowstone tunnels at clear noon read 11 in the first air cell after ice, frosted ice (ages 0 and 3) and an empty brewing stand, consistent with filter 3 where the Java data uses 1 or 0. Honey blocks, slime, mob spawners, all 17 shulker boxes, amethyst clusters and ice crystals pass skylight 15, where the Java data filters 1 or treats amethyst clusters as opaque. Each corrected filter belongs to a Java carrier that represents the measured native block, so it is a carrier rule. The Script API reset brewing stand bottle bits, so filled stands use the empty measurement.
-
-Glowing obsidian shares the crying obsidian carrier, and ice crystals share the amethyst cluster carrier. Isolated sources read 12, 11 and 10 in the air above glowing obsidian but 9 above crying obsidian. Ice crystals on all six faces read 4 at the source and 3 in the first air cell, where amethyst clusters read 5 and 4. Emissions 13 and 4 are derived from these sequences, not decompiled declarations. A native light table now holds these entries with barrier and invisible bedrock, and appends light-only states after the Java states. Snapshots and block updates resolve them from the native block, so a change between two blocks that share a carrier relights although the Java block update is a no-op. Light-only states skip Java waterlogging; secondary-water snapshots still filter them. Carrier render and collision states stay unchanged. Redstone conductor checks read the carrier filter, so non-solid amethyst clusters no longer count as conductors. Supported snow layers 1, 4, 7 and 8 already pass skylight 15 and keep that rule. Other shapes, End and Nether light, and client rendering parity were not measured.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/light/LightEngine.java b/src/main/java/net/raphimc/viabedrock/api/chunk/light/LightEngine.java
 index 7083d93058e4f6ef2a9cc149e73491ed4d7faf07..cdfd99662304cb3b6260604393a91b8888c17388 100644

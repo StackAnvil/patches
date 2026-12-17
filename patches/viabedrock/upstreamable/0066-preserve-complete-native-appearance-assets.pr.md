@@ -25,3 +25,5 @@ A private conversion fixture processes all 867 captured actors within a 2 GiB he
 It emits 4,068 model selections. Each preview emits 719 models and reports one unresolved source pair from the captured packs.
 The rebuilt live retry loses NetherNet transport before conversion. Live admission and complete native actor appearance remain unverified.
 Entity and attachable models whose fitted scale overflows to infinity are omitted, so converter metadata and Java display transforms stay finite; regressions cover cube widths of 3e38 in the full stack.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0066-preserve-complete-native-appearance-assets.patch#L7-L224)

@@ -34,3 +34,5 @@ Rain blends the native air and weather stacks by the Weather+0x4c writer at `0x1
 Dry Overworld air applies the native directional sunrise tint after the fog blend, with the 0.35 tint and 0.9 shade cutoffs, and fades both with weather. `BedrockFogTest` covers the direction, rain fade and night cutoff.
 Other status effects and End sky sampling remain open.
 The [owning patch](0039-apply-native-command-stacks-to-dry-air.patch) retains implementation rationale and native evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0039-apply-native-command-stacks-to-dry-air.patch#L6-L233)

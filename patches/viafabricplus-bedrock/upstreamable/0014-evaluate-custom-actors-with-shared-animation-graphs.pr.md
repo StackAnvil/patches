@@ -19,3 +19,5 @@ Regression coverage includes `BedrockServerEntityAnimationTest`, `BedrockActorUv
 Layered and recorded graph controls cover known actors. Unsupported queries, missing resources, timing, and full native audiovisual parity remain limits.
 
 The [owning patch](0014-evaluate-custom-actors-with-shared-animation-graphs.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0014-evaluate-custom-actors-with-shared-animation-graphs.patch#L7-L163)

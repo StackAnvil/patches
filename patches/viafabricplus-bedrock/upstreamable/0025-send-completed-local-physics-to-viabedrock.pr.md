@@ -260,3 +260,5 @@ On the lab BDS, the add-on paddled forward, turned and reversed on stone and pac
 ## Standing on a rising happy ghast
 
 Java collides a player with a happy ghast only while the player's feet are at or above the ghast's top. When the ghast rose under a standing player, the add-on's player fell through it and BDS pulled it back every few ticks, which matches a tester's report. A native 1.26.60.5 player on a ghast that BDS raised by 0.05 block per tick rose with it by the same amount each tick. The add-on now keeps a ghast within 0.25 block above the local player's feet solid and lifts the player onto its top from the gathered collision shapes, so replayed moves use the ghast's recorded position. In paired trials both clients rode the rising ghast with the same 11 server corrections. Walking into a ghast's side passes through it on both clients.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0025-send-completed-local-physics-to-viabedrock.patch#L6-L1635)

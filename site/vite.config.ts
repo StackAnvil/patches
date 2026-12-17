@@ -56,7 +56,7 @@ export default defineConfig({
               JSON.parse(readFileSync(new URL(`${name}/series.json`, root), "utf8")),
             );
             this.addWatchFile(fileURLToPath(new URL(`${name}/series.json`, root)));
-            const patches = (["upstreamable", "deferred"] as const).flatMap((state) =>
+            const patches = (["upstreamable", "deferred", "downstream"] as const).flatMap((state) =>
               (series[state] ?? []).map((entry) => ({
                 file: typeof entry === "string" ? entry : entry.file,
                 state,

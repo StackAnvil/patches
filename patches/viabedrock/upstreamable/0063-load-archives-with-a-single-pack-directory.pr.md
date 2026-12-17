@@ -26,3 +26,5 @@ All four projects build successfully, with 2,133 passing tests and 152 optional 
 A fresh live Enchanted run loads the pack and reaches its authored hub UI.
 The UI still has presentation problems, but its response button initiates a server transfer.
 The archive fix does not establish UI or destination-world parity.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0063-load-archives-with-a-single-pack-directory.patch#L6-L50)

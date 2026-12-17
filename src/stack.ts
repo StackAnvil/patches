@@ -1,13 +1,16 @@
 import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { Clock, Effect, Schema } from "effect";
 import { parseJson, required, encodeJson, encodeIndentedJson } from "./guards.ts";
 import {
   assertPrReady,
   getSeries,
   getTarget,
+  hasPullRequestLink,
+  patchGroups,
   patchPaths,
+  relativePatchPaths,
   root,
   type Series,
   type Target,
@@ -444,11 +447,10 @@ export const edit = Effect.fn("edit")(function* (id: string, file: string) {
   const series = yield* Effect.promise(() => getSeries(id));
   const paths = patchPaths(id, series);
   // Each group numbers its own files, so a bare filename can name patches in two groups.
-  const entries = [
-    ...series.setup.map((name) => ({ group: "setup", name })),
-    ...series.upstreamable.map(({ file: name }) => ({ group: "upstreamable", name })),
-    ...series.deferred.map(({ file: name }) => ({ group: "deferred", name })),
-  ].map(({ group, name }) => ({ name, entry: `${group}/${name}` }));
+  const entries = relativePatchPaths(series).map((path) => ({
+    name: basename(path),
+    entry: path.replaceAll("\\", "/"),
+  }));
   const matches = entries.flatMap(({ name, entry }, index) =>
     file === name || file === entry ? [index] : [],
   );
@@ -647,7 +649,7 @@ export const rebuild = Effect.fn("rebuild")(function* (id: string) {
     // Commits map to series entries by position. Only the patch under edit may change its subject,
     // so any other changed subject means a commit was inserted, dropped, or reordered.
     if (index !== session?.patchIndex) {
-      // A new setup or deferred entry has no saved file yet, so only its position identifies it.
+      // A new entry without a title has no saved file yet, so only its position identifies it.
       const saved =
         upstreamable || !existsSync(path)
           ? ""
@@ -697,13 +699,18 @@ export const rebuild = Effect.fn("rebuild")(function* (id: string) {
 
 export const addPatch = Effect.fn("addPatch")(function* (
   id: string,
-  group: "upstreamable" | "deferred",
+  group: "upstreamable" | "deferred" | "downstream",
   expectedTitle?: string,
   reason?: string,
 ) {
-  if (group === "deferred" && !reason?.trim()) {
+  if (group !== "upstreamable" && !reason?.trim()) {
     return yield* StackError.make({
-      message: "A deferred patch needs a reason. Pass --reason <text>.",
+      message: `A ${group} patch needs a reason. Pass --reason <text>.`,
+    });
+  }
+  if (group === "deferred" && !hasPullRequestLink(reason ?? "")) {
+    return yield* StackError.make({
+      message: "Include the upstream PR link in --reason. Use downstream for StackAnvil policy.",
     });
   }
   const target = yield* Effect.promise(() => getTarget(id));
@@ -739,12 +746,8 @@ export const addPatch = Effect.fn("addPatch")(function* (
   // series.json holds the order, so new names carry no number. A shared counter made parallel
   // sessions pick the same number and renumber their patches when they landed.
   const file = `${slug}.patch`;
-  const used = [
-    ...series.setup,
-    ...series.upstreamable.map(({ file: name }) => name),
-    ...series.deferred.map(({ file: name }) => name),
-  ];
-  const clash = ["setup", "upstreamable", "deferred"]
+  const used = relativePatchPaths(series).map((path) => basename(path));
+  const clash = patchGroups
     .map((name) => join(root, "patches", id, name, file))
     .find((path) => existsSync(path));
   if (clash || used.includes(file))
@@ -752,23 +755,18 @@ export const addPatch = Effect.fn("addPatch")(function* (
       message: `${clash ?? file} already exists. Reword the commit subject or move that patch before adding this one.`,
     });
   const path = join(root, "patches", id, group, file);
-  // A project's first upstreamable or deferred patch also creates its group directory.
+  // A project's first patch in a group also creates its group directory.
   yield* Effect.promise(() => mkdir(join(root, "patches", id, group), { recursive: true }));
   yield* Effect.promise(() => writeFile(path, patch, { flag: "wx" }));
-  if (group === "deferred") {
-    series.deferred.push({ file, reason: required(reason, "The deferred patch reason").trim() });
-    yield* writeSeries(id, series);
-    yield* rebuild(id);
-    return path;
-  }
-  series.upstreamable.push({ file, title });
+  if (group === "upstreamable") series.upstreamable.push({ file, title });
+  else (series[group] ??= []).push({ file, reason: required(reason, "The patch reason").trim() });
   yield* writeSeries(id, series);
-  if (series.deferred.length === 0) {
+  // Insert the new commit at the end of its group and replay later groups on top.
+  const position = relativePatchPaths(series).indexOf(join(group, file));
+  if (position === previous) {
     yield* rebuild(id);
     return path;
   }
-  // Upstreamable patches come before deferred ones, so replay the new commit ahead of them.
-  const position = series.setup.length + series.upstreamable.length - 1;
   const start = position === 0 ? target.baseSha : required(commits[position - 1], "The commit");
   yield* replayOnto(id, start, [added, ...commits.slice(position, -1)], position);
   return path;

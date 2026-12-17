@@ -29,3 +29,5 @@ Rebuilt direct and ViaProxy controls restore crouching and the native foot ancho
 Property, pose, scale, and metadata regressions cover selected actors. Full native appearance and interaction parity require separate comparisons.
 
 The [owning patch](0002-preserve-sparse-properties-and-composed-metadata.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0002-preserve-sparse-properties-and-composed-metadata.patch#L7-L225)

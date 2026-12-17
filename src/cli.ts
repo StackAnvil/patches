@@ -147,8 +147,8 @@ async function main(): Promise<void> {
         return;
       }
       case "add": {
-        if (extra !== "upstreamable" && extra !== "deferred")
-          throw new Error("Choose upstreamable or deferred");
+        if (extra !== "upstreamable" && extra !== "deferred" && extra !== "downstream")
+          throw new Error("Choose upstreamable, deferred or downstream");
         print(await Effect.runPromise(addPatch(id, extra, rest[0], text("reason"))));
         return;
       }
@@ -162,6 +162,7 @@ async function main(): Promise<void> {
               setup: series.setup.length,
               upstreamable: series.upstreamable,
               deferred: series.deferred,
+              downstream: series.downstream ?? [],
             },
             null,
             2,

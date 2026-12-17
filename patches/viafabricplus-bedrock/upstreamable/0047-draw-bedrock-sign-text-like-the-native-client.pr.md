@@ -15,3 +15,5 @@ On Bedrock connections, the sign renderer now lays out each face this way with t
 Validation: unit tests cover wrapping at spaces with the shared four-row budget, hyphenation and its color, languages without hyphens, a long word after text, the hyphen exceptions, a word longer than four rows, wrapped rows with and without `PersistFormatting`, a color code that does not inherit bold from an earlier row, and the light shift for every level from 0 to 15, including the clamped level 0. The mixin targets were checked against the 26.3 bytecode. No in-game capture was taken.
 
 Remaining limits: the Java components do not show a repeated code that changes nothing, so a continuation row that only repeats an earlier code loses it. Changing the language does not lay out an already cached sign again.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0047-draw-bedrock-sign-text-like-the-native-client.patch#L6-L77)

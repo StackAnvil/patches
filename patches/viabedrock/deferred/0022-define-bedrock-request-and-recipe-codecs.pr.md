@@ -18,3 +18,5 @@ The regression matches its complete ingredient payload. A second complete native
 Independent wire vectors and malformed-input tests protect codec boundaries. Encoding does not establish installed recipe actions or complete inventory parity.
 
 The [owning patch](0022-define-bedrock-request-and-recipe-codecs.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/deferred/0022-define-bedrock-request-and-recipe-codecs.patch#L6-L80)

@@ -87,3 +87,5 @@ HUD root snapshots also carry the current title and subtitle strings, which the 
 ## Title lifetimes
 
 `NativeHudTitleState` separates published root text, the staged subtitle and the visible factory. `NativeHudTitleStateTest` replays both nine-stage installed-client sequences (replacement/Clear and expiry/Reset) with a controllable clock. The fixtures send Times and Title together, so publication of the staged subtitle at title creation is the smallest rule that fits them, not an isolated observation. Reset's effect on an active title's remaining time, subtitles before the first title, pack reload and controller reuse are unmeasured.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0095-integrate-authored-native-ui-presentation.patch#L6-L963)

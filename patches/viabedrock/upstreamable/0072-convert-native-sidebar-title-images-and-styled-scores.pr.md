@@ -15,3 +15,5 @@ Keep global palette parsing in `TextFormattingDefinitions`, separate from scoreb
 Preserve active bold and italic styles across palette color codes, including codes the dependency does not know. Entity metadata tests exercise player and custom actor names, sparse updates, blank names, independent connection palettes, and immutable emitted components. Pack storage finishes before supported entity creation; the protocol rejects replacement pack information within an existing connection.
 
 Native UI programs read their complete merged palette, including bundled defaults. Protocol text retains server-only overrides. Regressions cover channel truncation, pack priority, program transport, and protocol fallback.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0072-convert-native-sidebar-title-images-and-styled-scores.patch#L10-L44)

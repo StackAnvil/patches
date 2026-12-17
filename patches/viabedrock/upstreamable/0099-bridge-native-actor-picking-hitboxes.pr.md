@@ -27,3 +27,5 @@ Successful native attacks emit two `Animate` packets, while these Java controls 
 The [remote-player spawn control](0106-align-retained-remote-spawn-origins.pr.md) covers initial physical proxies and their first stationary movement update.
 
 The [owning patch](0099-bridge-native-actor-picking-hitboxes.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0099-bridge-native-actor-picking-hitboxes.patch#L6-L83)

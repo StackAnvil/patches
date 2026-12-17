@@ -16,7 +16,7 @@ This repository stores patch files and the tools that apply them. The generated 
 
 ## Patch order and upstream PRs
 
-- Read `patches/<project>/series.json` before changing a stack. Apply `setup`, then `upstreamable`, then `deferred` in that order.
+- Read `patches/<project>/series.json` before changing a stack. Apply `setup`, `upstreamable`, `deferred`, then `downstream` in that order.
 - Keep `setup` limited to StackAnvil build identity, dependency routing, and compatibility. Never include it in an upstream PR.
 - Give each upstream-sized change one commit and one `.patch` file. Only the first `upstreamable` patch is the north-star PR. It must apply to the pinned upstream base without `setup`.
 - Before adding a patch, inspect earlier patches that introduced the affected code or behavior.
@@ -31,6 +31,7 @@ This repository stores patch files and the tools that apply them. The generated 
 - Mark prerequisites that supply only test configuration with `testOnly: true`. They must not block a production-only PR.
 - After upstream merges a feature, remove its local tests when retiring the owning patch. Do not submit a separate test PR.
 - Use `deferred` only when another upstream PR already covers the change. Record a non-empty reason with a link to that PR in `series.json`. Never include deferred patches in our upstream PR branches.
+- Use `downstream` for StackAnvil-only policy. Record the reason in `series.json` and exclude the patch from upstream PRs.
 - Explain non-obvious choices in the patch commit body. The commit body becomes part of the exported patch and helps reviewers maintain it later.
 - Do not change an existing patch filename just because its commit hash changes. Its place in `series.json` is the ordering source of truth.
 

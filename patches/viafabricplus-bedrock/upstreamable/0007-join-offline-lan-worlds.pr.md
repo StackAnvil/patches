@@ -29,3 +29,5 @@ Earlier owned BDS 1.26.51.1 controls rejected unsigned HTTP offers and accepted 
 The offer and login identities matched, and both signatures validated.
 Those observations do not establish live behavior on the updated upstream client.
 Current-pin LAN discovery, online accounts, transfers, platform acceptance, and Iris remain unverified.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0007-join-offline-lan-worlds.patch#L6-L28)

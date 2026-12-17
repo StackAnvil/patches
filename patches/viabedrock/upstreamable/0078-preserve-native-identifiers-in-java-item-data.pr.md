@@ -19,3 +19,5 @@ Regression coverage includes `NativeItemStackDataTest`, `ItemAnimationDataTest`,
 Construction, merge, naming, and descriptor regressions cover the implemented boundaries. Arbitrary custom definitions and complete native recipe admission remain open.
 
 The [owning patch](0078-preserve-native-identifiers-in-java-item-data.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0078-preserve-native-identifiers-in-java-item-data.patch#L6-L109)

@@ -101,3 +101,5 @@ They do not establish equal gain, attenuation, captions, looping, or broader mix
 PCM, licensed samples, pack fixtures, and journals remain private.
 
 The accepted archive cache preserves complete source context and selected subpack names alongside the active resource view. It clones shared arrays once per snapshot and counts all retained bytes against its existing budget. Cache keys cover the ordered source metadata and each ZIP digest. Every referenced ZIP is read from the owning server pack and checked before a cache hit. The old binary-library reader is removed. Reload tests cover source-only files and isolation between generations.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0013-resolve-licensed-native-vanilla-images.patch#L6-L129)

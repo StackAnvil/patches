@@ -17,3 +17,5 @@ Regression coverage includes `BedrockEntityResourcesTest`, `BedrockPlayerCommand
 Recorded costume and held-context controls cover selected inputs. Shield rendering, remote appearance, mounted cases, and complete native motion remain unfinished.
 
 The [owning patch](0016-render-server-player-costumes.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0016-render-server-player-costumes.patch#L6-L209)

@@ -110,3 +110,5 @@ Geometry that the normalizer rejects keeps the cube-only model.
 A private 4D pack with 2,652 mesh faces on six cube-less limbs imports and builds a player model.
 In a live BDS 1.26.60.6 session, the same skin renders on the player in third person and on the first-person arm.
 The pack remains private.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0006-render-character-creator-geometry-and-face-animations.patch#L7-L74)

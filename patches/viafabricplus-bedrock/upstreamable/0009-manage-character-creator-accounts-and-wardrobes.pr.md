@@ -50,3 +50,5 @@ The 1.26.60.5 skeleton places `body` under `waist` and merges first, so it keeps
 
 All 523 owned non-emote Character Creator items assemble and render in local test characters built from an account character.
 Three combined outfits with these pieces render on the player after login to BDS 1.26.60.6.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0009-manage-character-creator-accounts-and-wardrobes.patch#L7-L247)

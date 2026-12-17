@@ -40,3 +40,5 @@ Line geometry follows the native 1.26.60.5 builders, established with REA and li
 - Native hides the text when the HUD is hidden. Java text displays stay visible.
 - Native was compared only for single-axis rotations. Combined angles assume the order yaw, then pitch, then roll.
 - Line gap height and the backface options have no Java text display equivalent and are ignored.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0142-show-script-debug-text-as-java-text-displays.patch#L6-L83)

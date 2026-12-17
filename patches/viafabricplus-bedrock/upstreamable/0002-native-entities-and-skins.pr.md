@@ -48,3 +48,5 @@ A fresh Java login control delivers every field of the captured owned persona, a
 Rapid replacements under each trust policy, distinct LOD selection, other wardrobe categories, broader remote skins, first-person composition, and complete rendering parity remain open.
 
 The [owning patch](0002-native-entities-and-skins.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0002-native-entities-and-skins.patch#L6-L911)

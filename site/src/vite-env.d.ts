@@ -9,7 +9,7 @@ declare module "virtual:stackanvil-release" {
 declare module "virtual:stackanvil-patches" {
   const projects: {
     project: string;
-    patches: { file: string; state: "upstreamable" | "deferred"; title: string }[];
+    patches: { file: string; state: "upstreamable" | "deferred" | "downstream"; title: string }[];
   }[];
   export default projects;
 }

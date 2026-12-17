@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { Effect, Record } from "effect";
-import { getSeries, getTargets, root, type Target } from "./model.ts";
+import { patchPaths, getSeries, getTargets, root, type Target } from "./model.ts";
 import { command, gitCommand, scratchEnvironment } from "./process.ts";
 import { upstreamMirror } from "./mirror.ts";
 
@@ -88,11 +88,7 @@ export async function scratchRepository(
 /** Returns a project's patch files in apply order, as paths inside `repository`. */
 export async function seriesFiles(id: string, repository: string): Promise<string[]> {
   const series = await getSeries(id, repository);
-  return [
-    ...series.setup.map((file) => join("setup", file)),
-    ...series.upstreamable.map(({ file }) => join("upstreamable", file)),
-    ...series.deferred.map(({ file }) => join("deferred", file)),
-  ].map((file) => join(repository, "patches", id, file));
+  return patchPaths(id, series, repository);
 }
 
 /**

@@ -15,3 +15,5 @@ Rebuilt direct and ViaProxy clients each complete nine controls in a 210-second 
 Full local builds pass 2,157 core tests, 1,416 exported add-on tests, and four proxy tests, with 176 core and 154 add-on skips. The add-on run includes five software font GPU checks. Both complete patch stacks replay to the tested source trees. The refused-prediction regression verifies an empty action envelope, no Java quantity publication, and an unchanged legacy counter before the next successful debit. `ThrowablePredictionPacketTest` retains encoded Java quantities and final-stack removal for the fallback.
 
 Exact physical input timing, current native networking, broader item families, and complete inventory parity remain unverified. The original persistent rollback report remains open.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/deferred/0016-synchronize-glide-rockets-with-auth-input.patch#L7-L102)

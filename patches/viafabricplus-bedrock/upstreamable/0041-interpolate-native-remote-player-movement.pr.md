@@ -57,3 +57,5 @@ Fresh replay reproduces the exact built source trees. All 157 patches replay aga
 All owned Java/display, relay, and server processes are gone. The reset comparison restores owned server configuration and leaves the native profile untouched.
 
 Full factory, readiness, region, scheduler, and ground-state admission remain unverified. Mounted movement, broader head/body transitions, complete trajectories, and skin parity remain open.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0041-interpolate-native-remote-player-movement.patch#L7-L87)

@@ -34,3 +34,5 @@ Paired native Fancy frames at noon and midnight cover night vision, blindness an
 Paired frames of white concrete under uniform block light, a line light, a point light and a sky light slit establish the terrain sampling rule. The vanilla, Indigo and Sodium terrain paths take the rule; Iris with shaders off uses Sodium's path. Per-pixel sampling and the per-face triangle split bring light gradients and corner-shaded walls within 0.6 RGB rms of native on both renderers. Water surfaces keep Java's light for each face.
 The builders' caller-supplied remap flag and brightening term, enhanced lighting, resource-pack lighting overrides, and full sky sampling remain open.
 The [owning patch](0014-reproduce-the-native-bedrock-classic-lightmap.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0014-reproduce-the-native-bedrock-classic-lightmap.patch#L6-L359)

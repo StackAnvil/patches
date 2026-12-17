@@ -51,3 +51,5 @@ Varied death angles, collision and postures, death contexts other than the defau
 The [owning patch](0023-render-core-resolved-camera-movement.patch) retains implementation rationale and versioned evidence.
 
 Disconnect thread ownership: a Dimension Clash session crashed with `ConcurrentModificationException` in `CameraFollowRuntime.advance` one second after its NetherNet transport failed. Fabric API 6.3.8 fires the play disconnect event from Netty's `channelInactive`. The camera clears now run on the client thread. No deterministic unit test covers this race; a live transport failure with an active follow camera has not been repeated.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0023-render-core-resolved-camera-movement.patch#L6-L251)

@@ -37,15 +37,23 @@ export function assertPrReady(patch: UpstreamablePatch): void {
   );
 }
 
-interface DeferredPatch {
+export function hasPullRequestLink(reason: string): boolean {
+  return /https?:\/\/[^\s/]+\/(?:[^\s/]+\/)*pull\/[1-9]\d*\b/u.test(reason);
+}
+
+interface LocalPatch {
   file: string;
   reason: string;
 }
 
+export const patchGroups = ["setup", "upstreamable", "deferred", "downstream"] as const;
+export type PatchGroup = (typeof patchGroups)[number];
+
 export interface Series {
   setup: string[];
   upstreamable: UpstreamablePatch[];
-  deferred: DeferredPatch[];
+  deferred: LocalPatch[];
+  downstream?: LocalPatch[];
 }
 
 const TargetSchema = Schema.Struct({
@@ -62,6 +70,11 @@ const TargetSchema = Schema.Struct({
 });
 const TargetsSchema = Schema.Record(Schema.String, TargetSchema);
 
+const LocalPatches = Schema.Struct({ file: Schema.String, reason: Schema.String }).pipe(
+  Schema.Array,
+  Schema.mutable,
+);
+
 const SeriesSchema = Schema.Struct({
   setup: Schema.String.pipe(Schema.Array, Schema.mutable),
   upstreamable: Schema.Struct({
@@ -74,10 +87,8 @@ const SeriesSchema = Schema.Struct({
       testOnly: Schema.optionalKey(Schema.Boolean),
     }).pipe(Schema.Array, Schema.mutable, Schema.optionalKey),
   }).pipe(Schema.Array, Schema.mutable),
-  deferred: Schema.Struct({ file: Schema.String, reason: Schema.String }).pipe(
-    Schema.Array,
-    Schema.mutable,
-  ),
+  deferred: LocalPatches,
+  downstream: LocalPatches.pipe(Schema.optionalKey),
 });
 
 export async function getTargets(repository = root): Promise<Record<string, Target>> {
@@ -122,11 +133,7 @@ export async function getSeries(
     SeriesSchema,
     await readFile(join(repository, "patches", id, "series.json"), "utf8"),
   );
-  const files = [
-    ...series.setup.map((file) => join("setup", file)),
-    ...series.upstreamable.map(({ file }) => join("upstreamable", file)),
-    ...series.deferred.map(({ file }) => join("deferred", file)),
-  ];
+  const files = relativePatchPaths(series);
   if (new Set(files).size !== files.length) throw new Error(`Duplicate patch in ${id}/series.json`);
   for (const file of files) {
     if (!file.endsWith(".patch")) throw new Error(`Invalid patch name: ${file}`);
@@ -143,9 +150,9 @@ export async function getSeries(
         throw new Error(`${file} needs a commit body describing the change`);
     }
   }
-  for (const deferred of series.deferred) {
-    if (typeof deferred.reason !== "string" || !deferred.reason.trim()) {
-      throw new Error(`${id}/deferred/${deferred.file} needs a reason in series.json`);
+  for (const group of ["deferred", "downstream"] as const) {
+    for (const { file, reason } of series[group] ?? []) {
+      if (!reason.trim()) throw new Error(`${id}/${group}/${file} needs a reason in series.json`);
     }
   }
   const targets = await getTargets(repository);
@@ -167,12 +174,16 @@ export async function getSeries(
   return series;
 }
 
-export function patchPaths(id: string, series: Series): string[] {
-  return [
-    ...series.setup.map((file) => join(root, "patches", id, "setup", file)),
-    ...series.upstreamable.map(({ file }) => join(root, "patches", id, "upstreamable", file)),
-    ...series.deferred.map(({ file }) => join(root, "patches", id, "deferred", file)),
-  ];
+export function relativePatchPaths(series: Series): string[] {
+  return patchGroups.flatMap((group) =>
+    (series[group] ?? []).map((entry) =>
+      join(group, typeof entry === "string" ? entry : entry.file),
+    ),
+  );
+}
+
+export function patchPaths(id: string, series: Series, repository = root): string[] {
+  return relativePatchPaths(series).map((file) => join(repository, "patches", id, file));
 }
 
 export async function listArtifacts(dir: string): Promise<string[]> {

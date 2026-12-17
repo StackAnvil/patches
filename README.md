@@ -18,13 +18,14 @@ The four patched projects are published to the [StackAnvil Maven repository](htt
 
 ## How the stack works
 
-Each project has three ordered groups in `patches/<project>/series.json`:
+Each project has up to four ordered groups in `patches/<project>/series.json`:
 
 1. **Setup** prepares builds for StackAnvil. It marks artifacts, routes local dependencies, and fixes build compatibility.
 2. **Upstreamable** contains changes that can become focused upstream PRs. Each patch has one commit and one `.patch` file.
 3. **Deferred** contains changes that another contributor is already taking upstream. Each entry records a reason and a link to that PR.
+4. **Downstream** holds StackAnvil policy changes. Each entry explains why the change stays local.
 
-The full build applies every group in that order. Our upstream PR branch starts at clean upstream and applies only the first upstreamable patch. It excludes setup and deferred changes.
+The full build applies every group in that order. Our upstream PR branch starts at clean upstream and applies only the first upstreamable patch.
 
 | Project               | Upstream                                                                                            | Patch series                                               |
 | --------------------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |

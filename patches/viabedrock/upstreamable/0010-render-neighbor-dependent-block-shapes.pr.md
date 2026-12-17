@@ -15,3 +15,5 @@ Regression coverage includes `BedrockFenceGeometryTest`, `ConnectedBlockShapeCan
 Native partial-block references and neighbor-state regressions cover the implemented paths. Broader live terrain and custom-block comparisons remain open.
 
 The [owning patch](0010-render-neighbor-dependent-block-shapes.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0010-render-neighbor-dependent-block-shapes.patch#L6-L66)

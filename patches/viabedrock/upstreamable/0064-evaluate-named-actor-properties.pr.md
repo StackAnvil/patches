@@ -28,3 +28,5 @@ The metadata-to-bounds regression fails before the fix. Complete native world co
 Targeted graph and transport tests cover known inputs. Unavailable queries, unsupported controller behavior, and complete native visuals remain explicit gaps.
 
 The [owning patch](0064-evaluate-named-actor-properties.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0064-evaluate-named-actor-properties.patch#L7-L407)

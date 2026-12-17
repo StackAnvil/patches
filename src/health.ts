@@ -7,6 +7,9 @@ import { buildOrder } from "./dependencies.ts";
 import {
   getSeries,
   getTargets,
+  hasPullRequestLink,
+  patchGroups,
+  type PatchGroup,
   root,
   type Series,
   type Target,
@@ -20,7 +23,7 @@ type Check = "passed" | "failed" | "not-run";
 
 interface PatchHealth {
   file: string;
-  group: "setup" | "upstreamable" | "deferred";
+  group: PatchGroup;
   prerequisites: string[];
   prContext: boolean;
   standalone: Check;
@@ -277,6 +280,10 @@ export async function patchHealth(
   for (const cycle of prerequisiteCycles(stacks))
     report.errors.push(`Patch prerequisite cycle: ${cycle.join(" -> ")}`);
   for (const [id, stack] of EffectRecord.toEntries(stacks)) {
+    for (const patch of stack.deferred) {
+      if (!hasPullRequestLink(patch.reason))
+        report.errors.push(`Missing upstream PR link for ${id}/deferred/${patch.file}`);
+    }
     for (const patch of stack.upstreamable) {
       for (const dependency of patch.prerequisites ?? []) {
         if (
@@ -301,9 +308,9 @@ export async function patchHealth(
       errors: [],
       advisories: [],
     };
-    for (const group of ["setup", "upstreamable", "deferred"] as const) {
+    for (const group of patchGroups) {
       const entries: Pick<UpstreamablePatch, "file" | "prerequisites">[] =
-        group === "setup" ? stack.setup.map((file) => ({ file })) : stack[group];
+        group === "setup" ? stack.setup.map((file) => ({ file })) : (stack[group] ?? []);
       for (const entry of entries) {
         const prerequisites = entry.prerequisites?.filter(({ testOnly }) => !testOnly) ?? [];
         project.patches.push({

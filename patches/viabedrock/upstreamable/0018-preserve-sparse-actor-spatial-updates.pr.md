@@ -89,3 +89,5 @@ A registered-handler test verifies that prediction hints send no Java velocity a
 The existing tests verify omitted position coordinates. These checks establish translation behavior, not native movement parity across every entity.
 
 The replayed ViaBedrock build passes 341 tests without failures or skips, plus Checkstyle.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0018-preserve-sparse-actor-spatial-updates.patch#L6-L72)

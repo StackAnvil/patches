@@ -50,6 +50,7 @@ const groupTitles = {
   setup: "Build setup",
   upstreamable: "Upstream changes",
   deferred: "Covered by another upstream PR",
+  downstream: "StackAnvil policy",
 } as const;
 
 function patchCount(project: ReleaseNoteProject): number {
@@ -232,16 +233,18 @@ async function main(): Promise<void> {
             url: url("upstreamable", patch.file),
           })),
         },
-        {
-          title: groupTitles.deferred,
-          patches: await Promise.all(
-            series.deferred.map(async (patch) => ({
-              title: await patchTitle(id, "deferred", patch.file),
-              url: url("deferred", patch.file),
-              reason: patch.reason,
-            })),
-          ),
-        },
+        ...(await Promise.all(
+          (["deferred", "downstream"] as const).map(async (group) => ({
+            title: groupTitles[group],
+            patches: await Promise.all(
+              (series[group] ?? []).map(async (patch) => ({
+                title: await patchTitle(id, group, patch.file),
+                url: url(group, patch.file),
+                reason: patch.reason,
+              })),
+            ),
+          })),
+        )),
       ],
     });
   }

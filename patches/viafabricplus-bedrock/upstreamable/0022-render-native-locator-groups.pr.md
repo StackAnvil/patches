@@ -75,3 +75,5 @@ Bedrock 1.26.60.5 predicate `0x144b64630` always shows locator groups in Creativ
 - [viafabricplus-bedrock patch](../../viafabricplus-bedrock/upstreamable/0021-apply-server-element-visibility-restrictions.pr.md): Land HUD visibility hooks before integrating locator draws with them.
 - [viabedrock patch](../../viabedrock/upstreamable/0095-share-native-ui-programs-and-resources.pr.md): Resolve converted UI texture identifiers from accepted sources.
 - [viafabricplus-bedrock patch](0029-share-native-ui-scene-rendering.pr.md): Resolve authored HUD rectangles with the shared native layout solver.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0022-render-native-locator-groups.patch#L6-L113)

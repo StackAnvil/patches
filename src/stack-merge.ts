@@ -5,6 +5,8 @@ import { encodeIndentedJson, encodeJson, parseJson } from "./guards.ts";
 import {
   getTargets,
   getSeries,
+  patchGroups,
+  type PatchGroup,
   root,
   type Series,
   type Target,
@@ -28,13 +30,10 @@ import {
   seriesFiles,
 } from "./stack-verify.ts";
 
-const groups = ["setup", "upstreamable", "deferred"] as const;
-type Group = (typeof groups)[number];
-
 /** One series entry. `meta` holds its series.json fields other than the file and title. */
 export interface Entry {
   file: string;
-  group: Group;
+  group: PatchGroup;
   meta: string;
 }
 
@@ -63,11 +62,13 @@ function entriesOf(series: Series): Entry[] {
       group: "upstreamable" as const,
       meta: encodeJson(meta),
     })),
-    ...series.deferred.map(({ file, ...meta }) => ({
-      file,
-      group: "deferred" as const,
-      meta: encodeJson(meta),
-    })),
+    ...(["deferred", "downstream"] as const).flatMap((group) =>
+      (series[group] ?? []).map(({ file, ...meta }) => ({
+        file,
+        group,
+        meta: encodeJson(meta),
+      })),
+    ),
   ];
 }
 
@@ -138,7 +139,9 @@ export function mergeOrder(base: Entry[], ours: Entry[], theirs: Entry[]): Entry
       .find(({ file, group }) => group === entry.group && merged.some((e) => e.file === file));
     const after = predecessor
       ? merged.findIndex(({ file }) => file === predecessor.file)
-      : merged.findLastIndex(({ group }) => groups.indexOf(group) < groups.indexOf(entry.group));
+      : merged.findLastIndex(
+          ({ group }) => patchGroups.indexOf(group) < patchGroups.indexOf(entry.group),
+        );
     merged.splice(after + 1, 0, current ? { ...entry, meta: current.meta } : entry);
   }
   return merged;
@@ -317,8 +320,8 @@ async function planProject(
     );
     commits.push(commit);
     if (entry.group === "setup") series.setup.push(entry.file);
-    else if (entry.group === "deferred")
-      series.deferred.push({ file: entry.file, ...parseJson(reasonSchema, meta) });
+    else if (entry.group !== "upstreamable")
+      (series[entry.group] ??= []).push({ file: entry.file, ...parseJson(reasonSchema, meta) });
     else {
       const upstreamable: UpstreamablePatch = {
         file: entry.file,

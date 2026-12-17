@@ -21,3 +21,5 @@ Regression coverage includes `BedrockTrigonometryTest`, `MoLangAssignmentResultT
 Controlled native references cover specific arithmetic, curves, assignments, and query boundaries. They do not establish every Molang expression or rendered actor result.
 
 The [owning patch](0064-share-native-float-molang-runtime.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0064-share-native-float-molang-runtime.patch#L6-L220)

@@ -9,3 +9,5 @@ The canonical 109-patch core stack builds with 2,232 tests passing and 177 optio
 A private installed BDS 1.26.60.6 control compares two same-tick kill/spawn/remount sequences with two delayed replacements. Both same-tick replacements receive a BDS detach before any subsequent client request. Both replacements delayed by three ticks retain their rider and accept movement. No client dismount request occurs. This distinguishes server fixture timing from client mount admission; it does not exercise the stale-unlink guard directly.
 
 Native queue retirement differs from core's pending-link retention. Full removal lifetimes, derived vehicle overrides, cycle handling, and mounted-camera rendering remain separate work. These checks do not establish complete native-client trajectory or pixel parity.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0008-discard-stale-passenger-links.patch#L6-L53)

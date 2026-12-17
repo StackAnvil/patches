@@ -68,3 +68,5 @@ Current direct and ViaProxy rapid controls verify that a successful early placem
 Older cores cannot honor the new admission field.
 The add-on retains their legacy channel instead of sending an unsupported payload.
 Complete physical-edge sampling, dynamic capability changes, and broader use families still need comparisons.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0091-retain-native-held-block-use-sessions.patch#L6-L70)

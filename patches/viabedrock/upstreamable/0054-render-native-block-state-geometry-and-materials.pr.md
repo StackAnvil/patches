@@ -119,3 +119,5 @@ The converter reads vertical flipbook strips for the first terrain variant. A fa
 A BDS 1.26.71.1 test pack used two materials with the same render method. The Java 26.4 resource manager received the animated face with frame order `[1, 0, 1]`, three ticks per frame and interpolation disabled. This checks resource delivery. It does not measure rendered frame timing.
 
 The regression test also covers mixed opaque and translucent faces. BDS reports a content error for that combination. Use the same render method across a block's materials in server packs.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0054-render-native-block-state-geometry-and-materials.patch#L6-L733)

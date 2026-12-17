@@ -52,3 +52,5 @@ Core waits for pending inventory responses and uses the confirmed stack IDs for 
 Regressions cover delayed initial and return replies, rejection, capacity, reopening, and explicit retirement.
 The full core build passes 2,173 tests with 177 skipped tests.
 Client hold timing, previews, and installed direct/proxy controls remain unfinished.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/deferred/0004-expose-bedrock-recipes-and-place-ingredients.patch#L6-L999)

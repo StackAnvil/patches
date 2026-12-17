@@ -15,3 +15,5 @@ Regression coverage includes `CameraAimAssistActivationTest`, `CameraAimAssistBl
 Controlled camera and transport references cover selected commands. Complete native timing, collision, aim assistance, and visual composition remain partial.
 
 The [owning patch](0089-resolve-and-transport-native-camera-instructions.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0089-resolve-and-transport-native-camera-instructions.patch#L6-L376)

@@ -43,3 +43,5 @@ A paired 1280x720 capture compared the native client and the add-on in the same 
 - The gamepad layout, input legend, narration, the HUD behind the route (it keeps Java's GUI scale) and the immediate-respawn wrapper are not reproduced.
 - Behind Java's game menu, the death background is not drawn.
 - The dialog, native-form and mixin hooks need a running client to test.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0092-draw-the-bedrock-death-screen-as-the-native-oreui-route.patch#L10-L179)

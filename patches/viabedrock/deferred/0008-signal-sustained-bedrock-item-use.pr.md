@@ -92,3 +92,5 @@ Send a negotiated stop notification after authoritative inventory actions. Prese
 The packet regression covers negotiation, Release versus Use, legacy rejection, counts, and notification ordering.
 Native attribute-omission controls retain five hunger and seven bread after one local completion and a server callback with 31 ticks remaining.
 The client movement sidecar records installed verification and remaining timing limits.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/deferred/0008-signal-sustained-bedrock-item-use.patch#L6-L135)

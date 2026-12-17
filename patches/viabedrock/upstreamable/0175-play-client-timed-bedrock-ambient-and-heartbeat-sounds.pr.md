@@ -17,3 +17,5 @@ The standing block query asks for the tallest collision shape that crosses a fla
 The generated table has 35,723 Java 26.3 states and 67,439 boxes. The generator now targets 26.3 and includes the collision-shape dump.
 
 Powder-snow climbing is not reproduced because the Bedrock entity and equipment component sets are not retained. No in-game step-sound capture was taken, so the tie-break and any per-block native random behavior remain unverified.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0175-play-client-timed-bedrock-ambient-and-heartbeat-sounds.patch#L7-L140)

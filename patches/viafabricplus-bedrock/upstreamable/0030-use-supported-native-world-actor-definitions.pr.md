@@ -25,3 +25,5 @@ Held items sample the native 7-cell block and sky maxima around the item pose or
 Under an Iris shader pack, multitexture and multiplicative-tint layers are baked into one texture in the native mix order, so those actors no longer fall back to Java. `BedrockWorldActorAppearanceTest` covers the mix. Baked pixel parity and layers with mismatched dimensions remain unverified.
 
 The [owning patch](0030-use-supported-native-world-actor-definitions.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0030-use-supported-native-world-actor-definitions.patch#L6-L372)

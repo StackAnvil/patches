@@ -64,3 +64,5 @@ BDS 1.26.51.1, build 51061372, protocol 2193 retains auxiliary value 15 in a cro
 Discarding that field converts the ammunition to an ordinary arrow.
 The inventory patch preserves this decoding rule when it shares the decoder with container items.
 Targeted tests check auxiliary values, absent defaults, nested tags, and source immutability.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0002-restore-map-rendering.patch#L6-L65)

@@ -319,3 +319,41 @@ test("mergeOrder keeps both sides' additions, moves, and removals", () => {
     ),
   ).toThrow("Both sides moved d");
 });
+
+test("local policy stays last when deferred and upstreamable patches are added", async () => {
+  const { checkout, cli, editPatch } = await repositoryFixture();
+  await cli(["stack", "sync", "fixture"]);
+  await commit(checkout, "policy.txt", "local\n", "feat(test): local policy");
+  expect(await cli(["stack", "add", "fixture", "downstream"], true)).toContain("needs a reason");
+  expect(
+    await cli(["stack", "add", "fixture", "deferred", "--reason", "Local policy"], true),
+  ).toContain("upstream PR link");
+  await cli([
+    "stack",
+    "add",
+    "fixture",
+    "downstream",
+    "--reason",
+    "Only this distribution uses the policy.",
+  ]);
+  await commit(checkout, "covered.txt", "covered\n", "feat(test): covered");
+  await cli([
+    "stack",
+    "add",
+    "fixture",
+    "deferred",
+    "--reason",
+    "See https://github.com/example/project/pull/1",
+  ]);
+  await commit(checkout, "shared.txt", "shared\n", "feat(test): shared");
+  await cli(["stack", "add", "fixture", "upstreamable"]);
+  await editPatch("downstream/local-policy.patch", "policy.txt", "edited\n");
+  await cli(["stack", "sync", "fixture"]);
+  expect(await git(["log", "--format=%s", "-3"], checkout)).toBe(
+    "feat(test): local policy\nfeat(test): covered\nfeat(test): shared",
+  );
+  expect(await readFile(join(checkout, "policy.txt"), "utf8")).toBe("edited\n");
+  expect(await cli(["pr", "check", "fixture", "--patch", "local-policy.patch"], true)).toContain(
+    "No upstreamable patch local-policy.patch",
+  );
+}, 600_000);

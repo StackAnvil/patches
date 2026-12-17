@@ -15,3 +15,5 @@ Regression coverage includes `NativeFishingEventTest`, `NativeParticleRangeTest`
 Native fishing controls establish selected bite, wake, tease, and distance paths. Other actor feedback and complete audiovisual parity remain unverified.
 
 The [owning patch](0001-translate-bedrock-actor-events-to-java-statuses.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/deferred/0001-translate-bedrock-actor-events-to-java-statuses.patch#L7-L80)

@@ -188,15 +188,16 @@ function Home() {
         <div className="upstream-copy">
           <h2 id="what-is-stackanvil">Explore the patch stack</h2>
           <p>
-            StackAnvil carries {patchCount} changes to the projects it builds on, one patch each.
-            Every patch goes to its original project for review, so fixes reach everyone who uses
-            them. Tap or point at a block to read its patch.
+            StackAnvil carries {patchCount} changes to the projects it builds on, one patch each. We
+            propose shared fixes upstream and keep StackAnvil policy changes local. Tap or point at
+            a block to read its patch.
           </p>
           <ul className="patch-legend" aria-label="Legend">
             <li data-kind="feat">Feature</li>
             <li data-kind="fix">Fix</li>
             <li data-kind="other">Build or other</li>
             <li data-state="deferred">Covered by another upstream PR</li>
+            <li data-state="downstream">StackAnvil only</li>
           </ul>
           <nav id="build-or-contribute" className="dev-links" aria-label="Developer guides">
             <Link to="/$slug/" params={{ slug: "patch-workflow" }}>

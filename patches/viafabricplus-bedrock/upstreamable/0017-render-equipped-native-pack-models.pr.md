@@ -43,3 +43,5 @@ Java fallback held items retain the native arm's complete transform instead of i
 The regression fails on the old adapter. These controls establish attachment consistency, not native pixels or singular surface normals.
 
 The [owning patch](0017-render-equipped-native-pack-models.patch) retains implementation rationale and versioned evidence.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0017-render-equipped-native-pack-models.patch#L6-L494)

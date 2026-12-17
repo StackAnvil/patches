@@ -28,7 +28,7 @@ The [PaperSpigot 1.8.8 apply script](https://github.com/PaperMC/Paper-archive/bl
 | Merge concurrent stack edits                 | Not in Paper. When a rebase or merge stops on `patches/`, `bun run stack resolve` replays base, ours, and theirs, merges the series by entry and each patch by its change, and replays the result in the checkout.                                                                                         |
 | Independently test an upstreamable patch     | `bun run pr check <project>` applies the first patch to clean upstream. Add `--patch <file>` to check another patch.                                                                                                                                                                                      |
 
-StackAnvil keeps `setup`, `upstreamable`, and `deferred` separate in `series.json`. Full builds apply them in that order. Setup prepares StackAnvil builds. Upstreamable patches can become focused PRs. Deferred patches track work that another contributor already owns upstream, with a reason and PR link for each entry. The PR checkout applies the first upstreamable patch to the pinned upstream base.
+StackAnvil keeps `setup`, `upstreamable`, `deferred`, and `downstream` separate in `series.json`. Full builds apply them in that order. Setup prepares StackAnvil builds. Upstreamable patches can become focused PRs. Deferred patches track work that another contributor already owns upstream, with a reason and PR link for each entry. Downstream patches record why a policy applies only to StackAnvil. The PR checkout applies the first upstreamable patch to the pinned upstream base.
 CubeConverter PRs include the complete feature, its regression tests, and required API migrations.
 For other projects, PR preparation excludes test sources, fixtures, test dependencies, and test-only Gradle configuration.
 The saved patches and full-stack checkouts retain these local tests.
@@ -36,7 +36,7 @@ After upstream merges a feature, remove its local tests when retiring the owning
 Do not submit those tests as a separate upstream PR.
 The exact patch filenames and order come from `series.json`; rebuilding does not renumber them.
 `stack add` names a new file after its commit subject, without a number, and never replaces an existing file. Older files keep their numbers. A shared counter made parallel sessions take the same number and renumber their patches when they landed.
-`stack add upstreamable` replays the new commit before the deferred patches.
+`stack add upstreamable` replays the new commit before deferred and downstream patches. To add a local policy, run `bun run stack add <project> downstream --reason "<why the policy stays local>"`.
 `stack rebuild` creates the file for a new series entry, so no placeholder file is needed.
 If two groups use the same filename, name the patch as `<group>/<patch-file>` in `stack edit`.
 `stack rebuild` matches commits to `series.json` entries by position. It stops without changing patch files when a commit subject differs from its entry, except for the patch under edit.

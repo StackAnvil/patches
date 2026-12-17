@@ -18,13 +18,14 @@ function count(value: number, one: string, many: string) {
 
 /** The legend in words, so a stack reads without hovering a block. */
 function breakdown(patches: Patch[]) {
-  const counts = { feat: 0, fix: 0, other: 0, deferred: 0 };
+  const counts = { feat: 0, fix: 0, other: 0, deferred: 0, downstream: 0 };
   for (const patch of patches)
-    counts[patch.state === "deferred" ? "deferred" : kind(patch.title)]++;
+    counts[patch.state === "upstreamable" ? kind(patch.title) : patch.state]++;
   return [
     counts.feat && count(counts.feat, "feature", "features"),
     counts.fix && count(counts.fix, "fix", "fixes"),
     counts.other && `${counts.other} build or other`,
+    counts.downstream && `${counts.downstream} StackAnvil only`,
     counts.deferred && `${counts.deferred} covered elsewhere`,
   ]
     .filter(Boolean)

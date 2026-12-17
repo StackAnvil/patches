@@ -31,3 +31,5 @@ The adapter now admits outer-plane faces to the existing native per-vertex sampl
 ## Reserved carrier blocks
 
 The add-on registers `viafabricplus-bedrock:custom_carrier_N` blocks with a 4,096-value `slot` property from a Fabric `main` entrypoint, by default 16,384 states, and passes their ids to ViaBedrock once protocol translation has loaded; the system property `viafabricplus.bedrock.reservedBlockStates` changes the size. The existing session shapes, occlusion and lighting apply to these states like any other carrier. Galaxite's hub no longer exhausts carriers. ViaProxy clients keep vanilla carriers. Each slot has a waterlogged twin with a water source fluid, so a custom block whose second Bedrock layer holds water keeps that water; the twin reads the dry slot's shapes, light and culling. Vanilla carriers on ViaProxy still drop that water.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0017-apply-custom-block-shapes.patch#L6-L299)

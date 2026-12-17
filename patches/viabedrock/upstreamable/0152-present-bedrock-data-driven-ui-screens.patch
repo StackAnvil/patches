@@ -3,109 +3,13 @@ From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 21:30:54 +0100
 Subject: [PATCH] feat(ui): present Bedrock data-driven UI screens
 
-Decode the protocol 2225 data store and data-driven UI (DDUI) packets
-that ViaBedrock dropped as unknown: ClientboundDataStore (330),
-ServerboundDataStore (332), DataDrivenUIShowScreen (333),
-DataDrivenUICloseScreen (334), DataDrivenUIReload (335) and
-ServerboundDataDrivenScreenClosed (343). Keep the client's copy of
-every data store, resolve each shown screen to its native ddui/root
-definition, and present it through the Java dialog path that server
-forms already use.
+Decode the protocol 2225 data store and data-driven UI packets. Keep the
+client's store synchronized and resolve screen fields from that state,
+including arrays encoded as maps with numeric keys.
 
-Wire layout. Mojang's 1.26.60 schemas, gophertunnel and Cloudburst
-Protocol agree on the field order. An action list has an unsigned
-VarInt count. Each action starts with a VarInt variant: 0 update,
-1 change, 2 removal. An update carries store, property and path
-strings, a VarInt value variant (0 double LE, 1 bool, 2 string), then
-the property and path counts as uint32 LE. A change carries store,
-property, a uint32 LE count and a dynamic value with an int32 LE tag:
-null, bool, int64, double, string, list or map. Show screen sends the
-screen id, a uint32 LE form id and an optional uint32 LE data instance
-id. Close screen sends an optional form id; none closes every screen.
-The closed packet sends a uint32 LE form id, then the close reason as a
-string. The schema gives CloseReason no Enum-as-Value option, so cereal
-writes it by name.
-
-Native evidence (Minecraft.Windows.exe 1.26.60.5, SHA-256
-988f6a61403b4381aa41e6c66d64cce441b14e561a9b10f647c2758ef3f2672a, REA
-with Ghidra):
-- Packet vtables: 330 0x14f1d5de0, 332 0x14f0b28e0, 333 0x14f1b2fc0,
-  334 0x14f360150, 335 0x14f3601e0, 343 0x14f0b2850 (getId stubs
-  B8 <id> C3). Their bodies use the generic cereal schema engine.
-- The cereal enum registrar 0x147e9a200 -> 0x147e9a370 -> 0x147ee71c0
-  passes each enum name through tolower (import 0x14f9a8050) before its
-  FNV-1a hash, so the reason travels as "clientcanceled", not
-  "ClientCanceled" and not a byte.
-- The show-screen handler 0x146ba4560 answers an unusable screen with
-  ScreenClosed reason 3 (UserBusy) or an undefined one with reason 4
-  (InvalidForm). It stores formId | reason << 32 in one qword, so the
-  form id is a plain uint32, not an optional.
-- The screen manager 0x14743ffc0 refuses a second show while a screen is
-  open and reports the new form id as UserBusy.
-- The OreUI command group 0x1474b2900 registers dataStoreButtonPress
-  (0x1474565c0) and dataStoreCloseButtonPress (0x1474569f0). A press
-  reads the action path's number and stores it plus 1.0 (constant
-  0x14eec7068) as a double. A close press then flushes the pending
-  updates (0x146901880) and closes the screen (0x147440c70).
-- The path setter 0x1468f7010 increments the path's update count, then
-  queues an update with both counts; 0x1468fb4d0 and 0x146901880 send
-  one ServerboundDataStore packet per queued update.
-
-Definitions. The OreUI route /gameplay/data-driven
-(gameplay-6de8e340eddced55490b.js) resolves vanilla.ddui.screenId
-through vanilla.CoreDataDrivenUIDefinitionQuery. The built-in script_ui
-pack ships ddui/root/custom_form.json and message_box.json. Context
-selects $.<store>.<property>, Context.List repeats children as
-[index], and controls bind getString/getNumber/getBoolean/
-getObjectArray, setString/setNumber/setBoolean, action and closeAction.
-OreUI joins path keys with dots and list positions in brackets, for
-example layout[3].value. Definitions load from the built-in UI bundle
-first and accepted packs replace them by identifier.
-
-Script API arrays reach the data store as maps keyed by index plus a
-numeric length, with their keys in hash order. BDS 1.26.66 sends a
-@minecraft/server-ui CustomForm layout and its dropdown items this way
-(layout {"6": ..., "0": ..., "length": 9}). Context.List and
-getObjectArray read such a map as an array-like object in index order.
-In paired lab captures, native drew all nine controls of that form in
-index order while the add-on, which accepted only lists, drew none.
-
-Presentation. Java has no OreUI, so a Java dialog reuses the server
-form layout. Text, toggles, sliders, dropdowns and text fields become
-dialog body and inputs; action buttons become dialog actions. Unlike a
-modal form, an action keeps the screen open, so the dialog waits for a
-response and is shown again. A response first reports each changed
-input as a path update, then presses the button. A data store change
-that alters the open screen replaces its dialog. Escape and a close
-action report ClientCanceled. A server close reports ProgrammaticClose,
-or ProgrammaticCloseAll without a form id. These close reasons follow
-the enum names; the close callback target is not recoverable from the
-static code. Form.Image and per-keystroke updates have no dialog
-equivalent: inputs report when an action or close is sent.
-
-Native frontend. A frontend that registers viabedrock:data_driven_ui_v1
-receives the evaluated screen instead of a dialog. Form.Panel keeps its
-colorMode, Form.ScrollView and Form.HorizontalStack keep their children,
-and Form.Image, button images (imageSrc with imagePackId) and the slider's
-fixedFormatDigits are carried. The frontend reports every edit at once
-on viabedrock:ddui/<screen> with an increasing edit number; ViaBedrock
-stores it and sends one ServerboundDataStore update per edit, then
-re-evaluates the screen and returns it with the last applied edit
-number. The frontend keeps local input that a returned screen does not
-acknowledge yet, so a server update to other paths keeps typing. Only
-setters and actions of the shown form are accepted.
-
-This follows the native flow. The OreUI TextField (Hp) calls onChange
-for each input event, and the setters map to setDataStorePathString,
-setDataStorePathNumber and setDataStorePathBool. The path setter
-0x1468f7010 stores the value locally and queues one update; the queue
-at +0x108 is a vector, so edits are not coalesced. 0x1468fb4d0 moves it
-out and 0x146901880 sends one packet per entry. Its callers are the
-close press 0x1474569f0 and the LocalPlayer tick at vtable 0x14f2def10
-slot 24 (0x146da1f40), which flushes at its end. Native edits therefore
-leave at the next client tick; ViaBedrock sends each one on receipt, in
-the same order. Button images follow the OreUI rule that both the image
-path and imagePackId are non-empty.
+Route supported screens to a negotiated frontend or present a Java dialog.
+Preserve the active screen identity when sending edits and close
+notifications.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/DataDrivenScreenMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/DataDrivenScreenMessage.java
 new file mode 100644

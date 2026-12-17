@@ -40,3 +40,5 @@ Wire and resource tests cover admission and replacement. Broad scene rendering s
 The [owning patch](0015-transport-native-resources-and-sound-commands.patch) retains implementation rationale and versioned evidence.
 
 The source index identifies the accepted pack order, provenance and subpack selection. UI consumers select files from the complete source view without widening the actor-only view. Built-in layers remain in the payload: matching the pinned bundle is insufficient to omit them without agreement with the receiving client. `custom_blocks.json` and `block_culling.json` remain necessary because their StartGame definitions and Java carrier assignments are absent from Bedrock resource packs. Moving those bytes into another message alone saves no data.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0015-transport-native-resources-and-sound-commands.patch#L6-L210)

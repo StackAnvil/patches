@@ -51,3 +51,5 @@ Social services follow upstream's `features` packages. Shared list controls rema
 ## Skin provider boundary
 
 Enrich party login claims through the registered skin provider override. The shared helper retains account-key matching, leader detection and absent-account guards. The friend-world provider calls it before adding its nonce; the later appearance provider uses the same helper. The global SkinProvider mixin is removed. The social patch still compiles independently on the pinned upstream base.
+
+[Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viafabricplus-bedrock/upstreamable/0001-social-party-realms.patch#L6-L65)

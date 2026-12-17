@@ -34,3 +34,5 @@ NetherNet closes these channels since its 2026-10-18 change "Close NetherNet cha
 Evidence: against a public BDS server whose shared UDP port answers some ICE consent checks with STUN 401, a CR4 session logged `juice: Lost connectivity`. The player then stayed connected with no traffic until the 30 second keepalive timeout. An upstream NetherNet loopback test that cuts the only ICE path closes the CR6 channel with `CONNECTION_LOST` once consent expires.
 
 Remaining limit: libjuice still fails the selected pair on one STUN 401, so these sessions still end. They now end right away with a disconnect.
+
+[Native binding versions and callback tests](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viaproxy/upstreamable/0002-update-native-binding-to-avoid-exit-deadlocks.patch#L6-L22)
