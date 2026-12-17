@@ -50,6 +50,12 @@ Bedrock 1.26.70.3 showed all 16 under Featured experiences, including
 both hosted and direct destinations. Splitting on rank left the first
 tab empty. Keep the service order instead of inferring a ranking.
 
+Use the same HTTPS-first NetherNet metadata request as normal joins.
+On 2026-12-17 all seven direct Gatherings hosts returned status over
+HTTPS. The Hive and GALAXITE rejected HTTP with 400, and CubeCraft and
+Enchanted required a TLS upgrade with 426. Keep the existing handshake
+fallback for plaintext BDS and never downgrade certificate errors.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinServerListsScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinServerListsScreen.java
 index 19b3a21a867cf8cce0e8e5e30685eb01ca2730f2..4d1f11461f3318896cdbfa1ab6697fa4b3f2d739 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinServerListsScreen.java
@@ -1197,10 +1203,10 @@ index 0000000000000000000000000000000000000000..50ab35b361fd0f6743a0260b0720cd0b
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerStatus.java b/src/main/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerStatus.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b1c821fb766e3202e48f3a663a76c52399a2967e
+index 0000000000000000000000000000000000000000..8bfcb1cad29a333b739f757a5d18e4b1e03fba80
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerStatus.java
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,72 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
 + * Copyright (C) 2023-2026 ViaVersion and contributors
@@ -1212,19 +1218,15 @@ index 0000000000000000000000000000000000000000..b1c821fb766e3202e48f3a663a76c523
 +import com.google.gson.JsonObject;
 +import com.google.gson.JsonParser;
 +import java.io.IOException;
++import java.net.InetSocketAddress;
 +import java.net.URI;
-+import java.net.http.HttpClient;
-+import java.net.http.HttpRequest;
-+import java.net.http.HttpResponse;
-+import java.time.Duration;
++import java.net.URISyntaxException;
 +import java.util.concurrent.CompletableFuture;
++import net.raphimc.viabedrock.netty.nethernet.BedrockHttpSignaling;
 +import org.jetbrains.annotations.Nullable;
 +
 +/** Reads optional server metadata through HTTP NetherNet signaling. */
 +public final class BedrockServerStatus {
-+
-+    private static final Duration TIMEOUT = Duration.ofMillis(1200);
-+    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
 +
 +    private BedrockServerStatus() {
 +    }
@@ -1233,15 +1235,21 @@ index 0000000000000000000000000000000000000000..b1c821fb766e3202e48f3a663a76c523
 +        if (!server.hasAddress()) {
 +            return CompletableFuture.completedFuture(null);
 +        }
-+        final URI uri;
++        final InetSocketAddress address;
 +        try {
-+            uri = new URI("http", null, server.host(), server.port(), "/v1/join", null, null);
-+        } catch (Exception exception) {
++            // Validate the catalog value as a host before signaling builds a URL from it.
++            final URI endpoint = new URI("https", null, server.host(), server.port(), null, null, null);
++            if (endpoint.getPort() != server.port() || endpoint.getUserInfo() != null || !endpoint.getPath().isEmpty()) {
++                return CompletableFuture.completedFuture(null);
++            }
++            final String host = endpoint.getHost();
++            final String name = host.startsWith("[") ? host.substring(1, host.length() - 1) : host;
++            address = InetSocketAddress.createUnresolved(name, server.port());
++        } catch (URISyntaxException | IllegalArgumentException exception) {
 +            return CompletableFuture.completedFuture(null);
 +        }
 +        final long start = System.nanoTime();
-+        final HttpRequest request = HttpRequest.newBuilder(uri).timeout(TIMEOUT).GET().build();
-+        return HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString()).handle((response, error) -> {
++        return BedrockHttpSignaling.requestJoinInfo(address).handle((response, error) -> {
 +            if (error != null || response.statusCode() / 100 != 2 || response.body().isBlank()) {
 +                return null;
 +            }
@@ -1480,14 +1488,17 @@ index 0000000000000000000000000000000000000000..be4b6507448a2816bbc23c2f97146611
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerStatusTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerStatusTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c9f3f1f6835d25f2253958a28e4968c4f72de8cc
+index 0000000000000000000000000000000000000000..153e121b7b6bd4a6d29723bda73e24f5fac8ecfc
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerStatusTest.java
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,62 @@
 +package com.viaversion.viafabricplus.bedrock.servers;
 +
-+import com.sun.net.httpserver.HttpServer;
-+import java.net.InetSocketAddress;
++import java.io.BufferedReader;
++import java.io.DataInputStream;
++import java.io.InputStreamReader;
++import java.net.InetAddress;
++import java.net.ServerSocket;
 +import java.nio.charset.StandardCharsets;
 +import java.util.List;
 +import java.util.concurrent.TimeUnit;
@@ -1498,34 +1509,48 @@ index 0000000000000000000000000000000000000000..c9f3f1f6835d25f2253958a28e4968c4
 +final class BedrockServerStatusTest {
 +
 +    @Test
-+    void readsHttpMetadataAndAllowsSuccessfulCapabilitiesWithoutMetadata() throws Exception {
-+        final HttpServer http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-+        final String[] body = {"{\"players\":2,\"maxPlayers\":8,\"name\":\"Local world\",\"version\":\"1.26.60\"}"};
-+        http.createContext("/v1/join", exchange -> {
-+            assertEquals("GET", exchange.getRequestMethod());
-+            final byte[] bytes = body[0].getBytes(StandardCharsets.UTF_8);
-+            exchange.sendResponseHeaders(200, bytes.length == 0 ? -1 : bytes.length);
-+            try (var output = exchange.getResponseBody()) {
-+                output.write(bytes);
-+            }
-+        });
-+        http.start();
-+        try {
-+            final var server = new BedrockServerCatalog.Server("local", "local", "Local", "", "", "127.0.0.1",
-+                http.getAddress().getPort(), "", "", "", "", List.of());
-+            final var status = BedrockServerStatus.ping(server).get(5, TimeUnit.SECONDS);
-+            assertNotNull(status);
-+            assertEquals(2, status.players());
-+            assertEquals(8, status.maxPlayers());
-+            assertEquals("Local world", status.motd());
-+            assertEquals("1.26.60", status.version());
-+            body[0] = "";
-+            assertNull(BedrockServerStatus.ping(server).get(5, TimeUnit.SECONDS));
-+            body[0] = "{\"players\":9,\"maxPlayers\":8}";
-+            assertNull(BedrockServerStatus.ping(server).get(5, TimeUnit.SECONDS));
-+        } finally {
-+            http.stop(0);
-+        }
++    void triesTlsBeforeReadingMetadataFromAPlaintextOnlyServer() throws Exception {
++        final String body = "{\"players\":2,\"maxPlayers\":8,\"name\":\"Local world\",\"version\":\"1.26.70\"}";
++        final var status = pingPlaintextServer(body);
++        assertNotNull(status);
++        assertEquals(2, status.players());
++        assertEquals(8, status.maxPlayers());
++        assertEquals("Local world", status.motd());
++        assertEquals("1.26.70", status.version());
 +    }
 +
++    @Test
++    void treatsEmptyAndInvalidServerMetadataAsUnavailable() throws Exception {
++        assertNull(pingPlaintextServer(""));
++        assertNull(pingPlaintextServer("{\"players\":9,\"maxPlayers\":8,\"name\":\"Test\",\"version\":\"1.26.70\"}"));
++    }
++
++    private static BedrockServerStatus.Status pingPlaintextServer(final String body) throws Exception {
++        try (final var listener = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
++            listener.setSoTimeout(5000);
++            final var server = new BedrockServerCatalog.Server("local", "local", "Local", "", "", "127.0.0.1",
++                listener.getLocalPort(), "", "", "", "", List.of());
++            final var ping = BedrockServerStatus.ping(server);
++            try (final var tls = listener.accept()) {
++                tls.setSoTimeout(5000);
++                final var input = new DataInputStream(tls.getInputStream());
++                assertEquals(22, input.readUnsignedByte(), "TLS handshake");
++                input.skipNBytes(2);
++                input.skipNBytes(input.readUnsignedShort());
++                // Fatal handshake_failure, as returned by plaintext-only BDS.
++                tls.getOutputStream().write(new byte[]{21, 3, 3, 0, 2, 2, 40});
++            }
++            try (final var http = listener.accept()) {
++                http.setSoTimeout(5000);
++                final var input = new BufferedReader(new InputStreamReader(http.getInputStream(), StandardCharsets.US_ASCII));
++                assertEquals("GET /v1/join HTTP/1.1", input.readLine());
++                while (!input.readLine().isEmpty()) {
++                    // Consume the request headers.
++                }
++                http.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Length: " + body.length() + "\r\n\r\n" + body)
++                    .getBytes(StandardCharsets.US_ASCII));
++            }
++            return ping.get(5, TimeUnit.SECONDS);
++        }
++    }
 +}
