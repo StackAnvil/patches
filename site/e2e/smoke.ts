@@ -172,7 +172,7 @@ test("the feature hotbar shows one feature at a time while all stay in the page"
   await expect(page.getByRole("tabpanel")).toHaveAccessibleName("Skins");
 });
 
-test("the CubeCraft comparison plays and pauses both presets together", async ({ page }) => {
+test("the CubeCraft comparison autoplays and pauses both presets together", async ({ page }) => {
   await page.goto("/#cubecraft");
   const comparison = page.getByRole("region", { name: /Bedrock Feel vs\. Java Feel/u });
   const clips = comparison.locator("video");
@@ -183,8 +183,10 @@ test("the CubeCraft comparison plays and pauses both presets together", async ({
   await slider.press("Home");
   await expect(slider).toHaveAttribute("aria-valuetext", "0% Bedrock Feel, 100% Java Feel");
   await comparison.getByRole("button", { name: "Half speed" }).click();
-  await comparison.getByRole("button", { name: "Play both" }).click();
+  await clips.first().scrollIntoViewIfNeeded();
+  await expect(comparison.getByRole("button", { name: "Pause both" })).toBeVisible();
   for (const clip of await clips.all()) {
+    await expect(clip).toHaveJSProperty("muted", true);
     await expect(clip).toHaveJSProperty("playbackRate", 0.5);
     await expect
       .poll(() => clip.evaluate((video: HTMLVideoElement) => video.currentTime))
@@ -226,4 +228,17 @@ test("CubeCraft custom mixes explain what to change and when to reconnect", asyn
     "false",
   );
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("CubeCraft waits for manual playback with reduced motion", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/#feel-motion");
+  const pair = page.locator("#feel-motion");
+  await pair.locator("video").first().scrollIntoViewIfNeeded();
+  await expect(pair.getByRole("slider")).toBeEnabled();
+  for (const clip of await pair.locator("video").all())
+    await expect(clip).toHaveJSProperty("paused", true);
+  await pair.getByRole("button", { name: "Play both" }).click();
+  for (const clip of await pair.locator("video").all())
+    await expect(clip).toHaveJSProperty("paused", false);
 });

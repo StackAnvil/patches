@@ -1,5 +1,5 @@
 import { ChevronsLeftRight, Expand, Pause, Play, RotateCcw } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 const presets = [
   {
@@ -72,6 +72,30 @@ function PairedClips() {
   const [duration, setDuration] = useState(0);
   const [failed, setFailed] = useState(false);
 
+  const started = useRef(false);
+  const autoplay = useEffectEvent(() => {
+    if (!started.current && !globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      void togglePlayback(true);
+    }
+  });
+
+  useEffect(() => {
+    const first = pair.current?.querySelector("video");
+    if (!first || !("IntersectionObserver" in globalThis)) return undefined;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry || entry.intersectionRatio < 0.5) return;
+        observer.disconnect();
+        autoplay();
+      },
+      { threshold: 0.5 },
+    );
+    observer.observe(first);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
+
   function clips() {
     return Array.from(pair.current?.querySelectorAll("video") ?? []);
   }
@@ -89,7 +113,8 @@ function PairedClips() {
     setPlaying(false);
   }
 
-  async function togglePlayback() {
+  async function togglePlayback(automatic = false) {
+    started.current = true;
     if (playing) {
       pause();
       return;
@@ -111,7 +136,7 @@ function PairedClips() {
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
       pause();
-      setFailed(true);
+      if (!automatic) setFailed(true);
     }
   }
 
@@ -192,6 +217,7 @@ function PairedClips() {
               preload="metadata"
               onLoadedMetadata={syncDuration}
               ref={(video) => {
+                if (video) video.muted = true;
                 if (video?.readyState) syncDuration();
               }}
               onTimeUpdate={({ currentTarget }) => {
