@@ -177,17 +177,31 @@ test("the CubeCraft comparison plays and pauses both presets together", async ({
   const comparison = page.getByRole("region", { name: /Bedrock Feel vs\. Java Feel/u });
   const clips = comparison.locator("video");
   await expect(clips).toHaveCount(2);
-  await expect(comparison.getByRole("link", { name: /screenshot/u })).toHaveCount(2);
+  const slider = comparison.getByRole("slider", { name: "Compare CubeCraft lobby screenshots" });
+  await slider.press("End");
+  await expect(slider).toHaveAttribute("aria-valuetext", "100% Bedrock Feel, 0% Java Feel");
+  await slider.press("Home");
+  await expect(slider).toHaveAttribute("aria-valuetext", "0% Bedrock Feel, 100% Java Feel");
+  await comparison.getByRole("button", { name: "Half speed" }).click();
   await comparison.getByRole("button", { name: "Play both" }).click();
   for (const clip of await clips.all()) {
+    await expect(clip).toHaveJSProperty("playbackRate", 0.5);
     await expect
       .poll(() => clip.evaluate((video: HTMLVideoElement) => video.currentTime))
       .toBeGreaterThan(0);
   }
   await comparison.getByRole("button", { name: "Pause both" }).click();
   for (const clip of await clips.all()) await expect(clip).toHaveJSProperty("paused", true);
-  await comparison.getByRole("button", { name: "Show inventories" }).click();
-  for (const clip of await clips.all())
-    await expect(clip).toHaveAttribute("poster", /-inventory\.webp$/u);
+  await comparison.getByRole("button", { name: "Rewind both" }).click();
+  for (const clip of await clips.all()) await expect(clip).toHaveJSProperty("currentTime", 0);
+  await comparison.getByRole("link", { name: "Compare inventories" }).click();
+  const inventories = comparison.locator("#feel-inventory img");
+  await expect(inventories).toHaveCount(2);
+  for (const image of await inventories.all()) {
+    await image.scrollIntoViewIfNeeded();
+    await expect(image).toHaveJSProperty("naturalWidth", 768);
+  }
+  await expect(comparison.getByRole("link", { name: /screenshot/u })).toHaveCount(4);
+  await expect(comparison.getByRole("table")).toContainText("Reconnect to apply");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
