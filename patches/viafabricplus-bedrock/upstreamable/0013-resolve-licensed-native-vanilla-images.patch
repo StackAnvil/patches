@@ -109,11 +109,10 @@ two server libraries, which held about 300 MB of parsed geometry each.
 On a mini PC (Ryzen 7 5825U), the live heap after joining Mineville fell
 from 3.43 GB to 2.87 GB.
 
-Read the accepted actor storage on a background worker as soon as
-resources reload, and join it when the first actor needs it. Reading it
-lazily put the archive decode and definition parsing inside the longest
-join frame. Clearing waits for a running read, because that read would
-otherwise cache its archive after the clear.
+Prepare accepted actor assets on a worker and use the Java renderer until
+they are ready. Each reload replaces the snapshot owner so a late read
+cannot repopulate the new generation. Decode outside the archive cache
+lock and check for a concurrent insertion before accounting for its bytes.
 
 Reuse the selected vanilla sound catalog when layering accepted packs.
 Only parse added definitions and level sound tables. Keep all declared
@@ -130,10 +129,10 @@ models available when animation preparation fails, and leave packs
 without server entities on their existing lazy path.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
-index 18dc048e996d27ffa52db0662822090ec3c30834..0e09994db0213aafc56aebe120c82d575aac1179 100644
+index cd0c0234e54c1d5fc2dd6caca81fa1fec5910ce1..44816da20871f4d7ccb5ac44238d14e42b107829 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
-@@ -63,9 +63,12 @@ import com.viaversion.viafabricplus.bedrock.protocoltranslator.impl.provider.via
+@@ -64,9 +64,12 @@ import com.viaversion.viafabricplus.bedrock.protocoltranslator.impl.provider.via
  import com.viaversion.viafabricplus.bedrock.protocoltranslator.impl.provider.viabedrock.ViaFabricPlusSkinProvider;
  import com.viaversion.viafabricplus.bedrock.settings.impl.BedrockSettings;
  import com.viaversion.viafabricplus.bedrock.appearance.BedrockAppearanceStore;
@@ -146,7 +145,7 @@ index 18dc048e996d27ffa52db0662822090ec3c30834..0e09994db0213aafc56aebe120c82d57
  import net.raphimc.viabedrock.protocol.provider.EmoteProvider;
  import com.viaversion.viafabricplus.bedrock.appearance.ViaFabricPlusEmoteProvider;
  import org.apache.logging.log4j.LogManager;
-@@ -167,6 +170,10 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+@@ -168,6 +171,10 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
          BedrockCarrierBlocks.onProtocolTranslationLoaded();
          Via.getManager().getProviders().use(NettyPipelineProvider.class, new ViaFabricPlusNettyPipelineProvider());
          Via.getManager().getProviders().use(SkinProvider.class, new ViaFabricPlusSkinProvider());
@@ -158,10 +157,10 @@ index 18dc048e996d27ffa52db0662822090ec3c30834..0e09994db0213aafc56aebe120c82d57
      }
  
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
-index 081755f220ebb48c51e51fab38aee7d2ce108401..898d66d3ebd2a9e6a70c7a1747dd94295115bb19 100644
+index f370a1edead608b3cd380743c4536ae404bfea0e..68406f9bc43d1ce8164aaabc8793e900df2f58c0 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
-@@ -45,7 +45,7 @@ public final class BedrockActorAnimation {
+@@ -52,7 +52,7 @@ public final class BedrockActorAnimation {
              final ServerResources cached = SERVER_RESOURCES.get(packs);
              if (cached != null) return cached;
          }
@@ -170,7 +169,7 @@ index 081755f220ebb48c51e51fab38aee7d2ce108401..898d66d3ebd2a9e6a70c7a1747dd9429
          final ServerResources inherited = resources(builtin);
          final Map<String, JsonObject> animations = new LinkedHashMap<>(inherited.animations());
          final Map<String, ControllerResource> controllers = new LinkedHashMap<>(inherited.controllers());
-@@ -53,7 +53,7 @@ public final class BedrockActorAnimation {
+@@ -60,7 +60,7 @@ public final class BedrockActorAnimation {
          for (final var pack : packs.getPackStackBottomToTop()) {
              for (final String folder : List.of("animations/", "animation_controllers/")) {
                  for (final String path : pack.content().getFilesDeep(folder, ".json")) {
@@ -179,7 +178,7 @@ index 081755f220ebb48c51e51fab38aee7d2ce108401..898d66d3ebd2a9e6a70c7a1747dd9429
                      final String field = folder.equals("animations/") ? "animations" : "animation_controllers";
                      final JsonObject definitions = document.getAsJsonObject(field);
                      if (definitions == null) continue;
-@@ -86,6 +86,16 @@ public final class BedrockActorAnimation {
+@@ -93,6 +93,16 @@ public final class BedrockActorAnimation {
          return new ServerResources(Map.copyOf(animations), Map.copyOf(controllers), library);
      }
  
@@ -269,10 +268,10 @@ index 0000000000000000000000000000000000000000..758739c42a98ccb1e52328195b2ca413
 +    record Resolved(BedrockResourceLibrary library, List<NativeActorLibrary.Layer> layers) {}
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java
-index e21235282f93f85a809a342973872d6593204a07..de6c4d1d6b4e676064bc8847e10d8551a46b41a7 100644
+index 709fc1f09658a60df57f4386117da737e24a6862..40e31a9d42f6ebe54ff7b636fd52d034406db724 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEntityResources.java
-@@ -10,7 +10,9 @@ import com.google.gson.JsonObject;
+@@ -11,7 +11,9 @@ import com.google.gson.JsonParser;
  import java.io.IOException;
  import java.nio.charset.StandardCharsets;
  import java.util.ArrayList;
@@ -282,7 +281,7 @@ index e21235282f93f85a809a342973872d6593204a07..de6c4d1d6b4e676064bc8847e10d8551
  import java.util.LinkedHashMap;
  import java.util.List;
  import java.util.Map;
-@@ -25,16 +27,23 @@ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+@@ -27,16 +29,23 @@ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
  public final class BedrockEntityResources {
      private static ResourcePackStorage source;
      private static final Map<String, CompletableFuture<Definition>> ACTORS = new HashMap<>();
@@ -310,7 +309,7 @@ index e21235282f93f85a809a342973872d6593204a07..de6c4d1d6b4e676064bc8847e10d8551
              } catch (IOException invalid) { throw new CompletionException(invalid); }
          }));
          // A failed actor keeps its Java fallback for this generation, without repeated log spam.
-@@ -43,8 +52,11 @@ public final class BedrockEntityResources {
+@@ -45,8 +54,11 @@ public final class BedrockEntityResources {
  
      static Definition merge(final BedrockResourceLibrary builtin,
                                       final List<NativeActorLibrary.Layer> accepted, final String identifier) throws IOException {
@@ -324,7 +323,7 @@ index e21235282f93f85a809a342973872d6593204a07..de6c4d1d6b4e676064bc8847e10d8551
          final var entity = library.entity(identifier);
          if (entity == null) return null;
          final var description = entity.getAsJsonObject("description");
-@@ -53,20 +65,15 @@ public final class BedrockEntityResources {
+@@ -55,20 +67,15 @@ public final class BedrockEntityResources {
                  .forEach(entry -> textures.add(entry.getValue().getAsString()));
          // A pack can contain thousands of files. Build the extension boundary once per texture.
          final String[] texturePrefixes = textures.stream().map(texture -> texture + ".").toArray(String[]::new);
@@ -338,7 +337,7 @@ index e21235282f93f85a809a342973872d6593204a07..de6c4d1d6b4e676064bc8847e10d8551
              for (final var entry : layer.resources().entrySet()) {
                  final String path = entry.getKey();
 -                if (path.startsWith("entity/") && path.endsWith(".json")) {
--                    final var nativeEntity = com.google.gson.JsonParser.parseString(new String(entry.getValue(), StandardCharsets.UTF_8))
+-                    final var nativeEntity = JsonParser.parseString(new String(entry.getValue(), StandardCharsets.UTF_8))
 -                            .getAsJsonObject().getAsJsonObject("minecraft:client_entity");
 -                    if (nativeEntity != null && identifier.equals(nativeEntity.getAsJsonObject("description").get("identifier").getAsString()))
 -                        files.put(path, entry.getValue());
@@ -349,7 +348,7 @@ index e21235282f93f85a809a342973872d6593204a07..de6c4d1d6b4e676064bc8847e10d8551
                  if (path.equals("manifest.json") || path.startsWith("materials/") || path.startsWith("animations/")
                          || path.startsWith("animation_controllers/") || path.startsWith("render_controllers/")
                          || matchesTexture(path, texturePrefixes)) files.put(path, entry.getValue());
-@@ -96,7 +103,7 @@ public final class BedrockEntityResources {
+@@ -98,7 +105,7 @@ public final class BedrockEntityResources {
          header.add("version", version); manifest.add("header", header);
          selected.add(new NativeActorLibrary.Layer(false, Map.of(
                  "manifest.json", bytes(manifest), "entity/resolved.json", bytes(definition), "models/entity/resolved.json", bytes(model))));
@@ -358,12 +357,12 @@ index e21235282f93f85a809a342973872d6593204a07..de6c4d1d6b4e676064bc8847e10d8551
      }
  
      private static boolean matchesTexture(final String path, final String[] prefixes) {
-@@ -132,7 +139,19 @@ public final class BedrockEntityResources {
+@@ -134,7 +141,19 @@ public final class BedrockEntityResources {
          }
      }
  
 +    private static String entityIdentifier(final byte[] bytes) {
-+        final var nativeEntity = com.google.gson.JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8))
++        final var nativeEntity = JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8))
 +                .getAsJsonObject().getAsJsonObject("minecraft:client_entity");
 +        return nativeEntity == null ? "" : nativeEntity.getAsJsonObject("description").get("identifier").getAsString();
 +    }
@@ -380,38 +379,49 @@ index e21235282f93f85a809a342973872d6593204a07..de6c4d1d6b4e676064bc8847e10d8551
 +    }
  }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
-index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b8610130bc45b1 100644
+index 76259253b4585bf05394b877cae8299c7ef2d18a..209d586c340d6d0a49aa61d7d3bc93e579859860 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibrary.java
-@@ -12,17 +12,19 @@ import com.google.gson.JsonElement;
+@@ -12,21 +12,30 @@ import com.google.gson.JsonElement;
  import com.google.gson.JsonObject;
  import com.google.gson.JsonParser;
  import com.google.gson.JsonPrimitive;
 +import net.raphimc.viabedrock.api.resourcepack.BaseGameVersion;
+ import net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.api.resourcepack.SoundTranslations;
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
  import net.raphimc.viabedrock.api.resourcepack.definition.EntityDefinitions;
  import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 -
  import java.io.IOException;
++import java.lang.ref.SoftReference;
  import java.nio.charset.StandardCharsets;
++import java.util.ArrayDeque;
  import java.util.ArrayList;
  import java.util.Arrays;
+ import java.util.Collections;
  import java.util.Comparator;
++import java.util.HashMap;
 +import java.util.HashSet;
++import java.util.IdentityHashMap;
  import java.util.LinkedHashMap;
  import java.util.List;
  import java.util.Map;
 +import java.util.Set;
++import java.util.UUID;
+ import java.util.concurrent.ConcurrentHashMap;
+ import java.util.function.IntUnaryOperator;
  import java.util.logging.Level;
- import java.util.logging.Logger;
- import java.util.regex.Pattern;
-@@ -32,21 +34,33 @@ final class BedrockResourceLibrary {
+@@ -39,21 +48,33 @@ final class BedrockResourceLibrary {
      /** Actor references inherit the verified native library before accepted pack overrides. */
      static BedrockResourceLibrary serverActors(final BedrockResourceLibrary builtin,
-             final net.raphimc.viabedrock.protocol.storage.ResourcePackStorage stack) throws IOException {
--        return withServerPacks(builtin, net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary
-+        return withServerPacks(builtin == null ? null : builtin.forVersion(stack.getBaseGameVersion()), net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary
+             final ResourcePackStorage stack) throws IOException {
+-        return withServerPacks(builtin, NativeActorLibrary
++        return withServerPacks(builtin == null ? null : builtin.forVersion(stack.getBaseGameVersion()), NativeActorLibrary
                  .resources(stack.getPackStackBottomToTop(), stack::isServerPack).stream()
-                 .map(net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary.Layer::resources).toList());
+                 .map(NativeActorLibrary.Layer::resources).toList());
      }
  
 +    private static final int MAX_VERSION_VIEWS = 4;
@@ -424,24 +434,24 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
 +    private final Map<BaseGameVersion, BedrockResourceLibrary> versions = new LinkedHashMap<>(MAX_VERSION_VIEWS, .75F, true);
      private final List<Pack> packs;
 +    private final BedrockResourceLibrary inherited;
-+    private final Map<DefinitionKey, Map<String, Definition>> definitions = new java.util.HashMap<>();
++    private final Map<DefinitionKey, Map<String, Definition>> definitions = new HashMap<>();
      private Map<String, List<EntityLayer>> entitySources;
      private int[] entityVersion;
-     private final Map<String, JsonObject> entities = new java.util.concurrent.ConcurrentHashMap<>();
+     private final Map<String, JsonObject> entities = new ConcurrentHashMap<>();
 -    private final Map<String, List<JsonObject>> models;
 -    private final Map<String, BedrockSoundEvent> sounds;
-+    private final Map<byte[], JsonObject> documents = new java.util.IdentityHashMap<>();
-+    private List<net.raphimc.viabedrock.api.resourcepack.ResourcePack> resourcePacks;
-+    private List<net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary.Layer> actorLayers;
++    private final Map<byte[], JsonObject> documents = new IdentityHashMap<>();
++    private List<ResourcePack> resourcePacks;
++    private List<NativeActorLibrary.Layer> actorLayers;
 +    // Model identifiers index their source bytes, and only models an actor reads stay parsed. Keeping every parsed
 +    // geometry held about 300 MB per library on Mineville, whose packs ship 48 MB of model JSON.
 +    private final Map<String, List<ModelSource>> models;
-+    private final Map<String, JsonObject> parsedModels = new java.util.concurrent.ConcurrentHashMap<>();
++    private final Map<String, JsonObject> parsedModels = new ConcurrentHashMap<>();
 +    private final SoundCatalog sounds;
-     private final net.raphimc.viabedrock.api.resourcepack.SoundTranslations translations;
+     private final SoundTranslations translations;
      private final Map<String, BedrockLevelSounds.Configured> levelSounds;
  
-@@ -55,35 +69,41 @@ final class BedrockResourceLibrary {
+@@ -62,35 +83,41 @@ final class BedrockResourceLibrary {
      }
  
      private BedrockResourceLibrary(final List<Pack> packs, final BedrockResourceLibrary builtin) throws IOException {
@@ -495,7 +505,7 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
                      }
                  }
              }
-@@ -91,18 +111,23 @@ final class BedrockResourceLibrary {
+@@ -98,18 +125,23 @@ final class BedrockResourceLibrary {
              // legacy (1.8.0) definition over a higher "minecraft:geometry" one. The vanilla_1.21.90 villager_v2 copy
              // omits the brim's bind_pose_rotation, and native farmers keep the base pack's flat brim.
              local.forEach((identifier, documents) -> {
@@ -511,12 +521,12 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
          models.replaceAll((name, documents) -> List.copyOf(documents));
          this.models = Map.copyOf(models);
 -        this.sounds = this.readSounds();
--        this.translations = new net.raphimc.viabedrock.api.resourcepack.SoundTranslations(packs.stream().map(Pack::files).toList());
+-        this.translations = new SoundTranslations(packs.stream().map(Pack::files).toList());
 +        final List<Pack> added = packs.subList(builtin == null ? 0 : builtin.packs.size(), packs.size());
 +        this.sounds = this.readSounds(added);
 +        final var languagePacks = added.stream().map(Pack::files).toList();
 +        this.translations = builtin == null
-+                ? new net.raphimc.viabedrock.api.resourcepack.SoundTranslations(languagePacks)
++                ? new SoundTranslations(languagePacks)
 +                : builtin.translations.withOverrides(languagePacks);
          final Map<String, BedrockLevelSounds.Configured> levelSounds = new LinkedHashMap<>();
 -        for (final Pack pack : this.packs) {
@@ -525,7 +535,7 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
              final byte[] bytes = pack.files.get("sounds.json");
              if (bytes != null) levelSounds.putAll(BedrockLevelSounds.read(json(bytes)));
              if (levelSounds.size() > 4096) throw new IOException("Too many configured level sounds");
-@@ -135,6 +160,38 @@ final class BedrockResourceLibrary {
+@@ -142,6 +174,38 @@ final class BedrockResourceLibrary {
          }
      }
  
@@ -564,16 +574,16 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
      static BedrockResourceLibrary withServerPacks(final BedrockResourceLibrary builtin, final List<Map<String, byte[]>> serverPacks) throws IOException {
          final List<Pack> packs = new ArrayList<>();
          if (builtin != null) packs.addAll(builtin.packs);
-@@ -182,6 +239,56 @@ final class BedrockResourceLibrary {
+@@ -189,6 +253,56 @@ final class BedrockResourceLibrary {
          return this.packs.stream().map(Pack::name).toList();
      }
  
 +    /** Native visual and actor dependencies in pack order, below core metadata and server overrides. */
-+    synchronized List<net.raphimc.viabedrock.api.resourcepack.ResourcePack> resourcePacks() {
++    synchronized List<ResourcePack> resourcePacks() {
 +        if (this.resourcePacks != null) return this.resourcePacks;
-+        final List<net.raphimc.viabedrock.api.resourcepack.ResourcePack> result = new ArrayList<>();
++        final List<ResourcePack> result = new ArrayList<>();
 +        for (final Pack pack : this.packs) {
-+            final var content = new net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent();
++            final var content = new InMemoryContent();
 +            for (final var entry : pack.files.entrySet()) {
 +                final String path = entry.getKey();
 +                if (path.equals("textures/item_texture.json") || path.equals("textures/terrain_texture.json")
@@ -588,7 +598,7 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
 +            final JsonObject manifest = new JsonObject(), header = new JsonObject();
 +            manifest.addProperty("format_version", 2);
 +            header.addProperty("name", "Licensed Bedrock resources: " + pack.name);
-+            header.addProperty("uuid", java.util.UUID.nameUUIDFromBytes(
++            header.addProperty("uuid", UUID.nameUUIDFromBytes(
 +                    ("viafabricplus-bedrock/builtin-images/" + pack.name).getBytes(StandardCharsets.UTF_8)).toString());
 +            final JsonArray version = new JsonArray();
 +            version.add(1);
@@ -605,15 +615,15 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
 +            }
 +            manifest.add("header", header);
 +            content.putString("manifest.json", manifest.toString());
-+            result.add(new net.raphimc.viabedrock.api.resourcepack.ResourcePack(content));
++            result.add(new ResourcePack(content));
 +        }
 +        this.resourcePacks = List.copyOf(result);
 +        return this.resourcePacks;
 +    }
 +
 +    /** Select the immutable bundled actor payload once, sharing bytes with the licensed library. */
-+    synchronized List<net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary.Layer> actorLayers() throws IOException {
-+        if (this.actorLayers == null) this.actorLayers = net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary
++    synchronized List<NativeActorLibrary.Layer> actorLayers() throws IOException {
++        if (this.actorLayers == null) this.actorLayers = NativeActorLibrary
 +                .resources(this.resourcePacks(), _ -> false);
 +        return this.actorLayers;
 +    }
@@ -621,7 +631,7 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
      byte[] file(final String path) throws IOException {
          BedrockBuiltinAssets.validPath(path);
          for (int index = this.packs.size() - 1; index >= 0; index--) {
-@@ -238,14 +345,14 @@ final class BedrockResourceLibrary {
+@@ -245,14 +359,14 @@ final class BedrockResourceLibrary {
          return null;
      }
  
@@ -631,14 +641,14 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
      String translate(final String key, final String locale) { return this.translations.translate(key, locale); }
  
      BedrockBuiltinAssets.Contents.ResolvedSound soundEvent(
-             final String name, final java.util.function.IntUnaryOperator random,
+             final String name, final IntUnaryOperator random,
              final float volume, final float pitch, final boolean forceNonpositional) throws IOException {
 -        final BedrockSoundEvent event = this.sounds.get(name);
 +        final BedrockSoundEvent event = this.sounds.events().get(name);
          if (event == null) return null;
          final BedrockSoundEvent.Selection selection = event.select(random, volume, pitch, forceNonpositional);
          if (selection == null) return null;
-@@ -268,22 +375,87 @@ final class BedrockResourceLibrary {
+@@ -275,22 +389,87 @@ final class BedrockResourceLibrary {
      record LevelSound(String name, float volume, float pitch) {}
  
      JsonObject model(final String identifier) throws IOException {
@@ -659,8 +669,8 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
 +    // Merged geometry files hold many models, so the latest few parsed files are kept while actors resolve theirs.
 +    // Soft references let a full heap drop them, since one merged file can parse to hundreds of megabytes.
 +    private static final int PARSED_MODEL_FILES = 4;
-+    private static final Map<byte[], java.lang.ref.SoftReference<JsonObject>> PARSED_FILES = new java.util.IdentityHashMap<>();
-+    private static final java.util.ArrayDeque<byte[]> PARSED_ORDER = new java.util.ArrayDeque<>();
++    private static final Map<byte[], SoftReference<JsonObject>> PARSED_FILES = new IdentityHashMap<>();
++    private static final ArrayDeque<byte[]> PARSED_ORDER = new ArrayDeque<>();
 +
 +    private static JsonObject parsedDocument(final byte[] bytes) throws IOException {
 +        synchronized (PARSED_FILES) {
@@ -672,7 +682,7 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
 +                if (PARSED_ORDER.size() == PARSED_MODEL_FILES) PARSED_FILES.remove(PARSED_ORDER.removeFirst());
 +                PARSED_ORDER.addLast(bytes);
 +            }
-+            PARSED_FILES.put(bytes, new java.lang.ref.SoftReference<>(document));
++            PARSED_FILES.put(bytes, new SoftReference<>(document));
 +            return document;
 +        }
 +    }
@@ -700,7 +710,7 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
 +    synchronized JsonObject document(final String path, final byte[] bytes) throws IOException {
 +        for (final Pack pack : this.packs) {
 +            final byte[] nativeBytes = pack.files.get(path);
-+            if (nativeBytes != null && java.util.Arrays.equals(nativeBytes, bytes)) {
++            if (nativeBytes != null && Arrays.equals(nativeBytes, bytes)) {
 +                final var cached = this.documents.get(nativeBytes);
 +                if (cached != null) return cached;
 +                final var document = json(nativeBytes);
@@ -731,7 +741,7 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
                      final JsonObject definitions = document.getAsJsonObject(field);
                      if (definitions == null) continue;
                      final String version =
-@@ -302,7 +474,9 @@ final class BedrockResourceLibrary {
+@@ -309,7 +488,9 @@ final class BedrockResourceLibrary {
                  }
                  resolved.putAll(local);
              }
@@ -742,7 +752,7 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
          } catch (RuntimeException invalid) {
              throw new IOException("Invalid actor animation resource", invalid);
          }
-@@ -414,13 +588,16 @@ final class BedrockResourceLibrary {
+@@ -421,13 +602,16 @@ final class BedrockResourceLibrary {
      }
  
      Map<String, BedrockSoundEvent> soundDefinitions() {
@@ -762,7 +772,7 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
                  final byte[] bytes = pack.files.get("sounds/sound_definitions.json");
                  if (bytes == null) continue;
                  final JsonObject document = json(bytes);
-@@ -436,7 +613,15 @@ final class BedrockResourceLibrary {
+@@ -443,7 +627,15 @@ final class BedrockResourceLibrary {
                  }
                  if (resolved.size() > 4096) throw new IOException("Too many sound definitions");
              }
@@ -778,7 +788,7 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
              for (final var entry : resolved.entrySet()) {
                  try {
                      sounds.put(entry.getKey(), BedrockSoundEvent.read(entry.getValue()));
-@@ -446,7 +631,7 @@ final class BedrockResourceLibrary {
+@@ -453,7 +645,7 @@ final class BedrockResourceLibrary {
                              "Skipping invalid Bedrock sound event " + entry.getKey(), invalid);
                  }
              }
@@ -787,7 +797,7 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
          } catch (RuntimeException invalid) {
              throw new IOException("Invalid sound definition catalog", invalid);
          }
-@@ -460,15 +645,20 @@ final class BedrockResourceLibrary {
+@@ -467,15 +659,20 @@ final class BedrockResourceLibrary {
      }
  
      private static void addModel(
@@ -811,7 +821,7 @@ index 741912d59da8c36275f13db57ffe2fcdd97c71c5..10355b82435d8a5af396e22cc1b86101
      }
  
      // The bytes are already in memory, so a size cap only drops content. SunRealms ships a 16 MB
-@@ -483,6 +673,8 @@ final class BedrockResourceLibrary {
+@@ -490,6 +687,8 @@ final class BedrockResourceLibrary {
          }
      }
  
@@ -935,10 +945,10 @@ index 0000000000000000000000000000000000000000..bebcc3f1937632e79ab1a4a6cb8deaef
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedArchiveCache.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedArchiveCache.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..201595e64bcab595efbbbc9daca5131d417cc1a1
+index 0000000000000000000000000000000000000000..c9302e456ac67a92bd406295e817007c196292d6
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedArchiveCache.java
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,100 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -976,7 +986,7 @@ index 0000000000000000000000000000000000000000..201595e64bcab595efbbbc9daca5131d
 +        this.maxEncodedBytes = maxEncodedBytes;
 +    }
 +
-+    synchronized NativeActorLibrary.Archive decode(final BedrockResourcePackPayloads.Sources sources) throws IOException {
++    NativeActorLibrary.Archive decode(final BedrockResourcePackPayloads.Sources sources) throws IOException {
 +        final BaseGameVersion version;
 +        try {
 +            version = BaseGameVersion.parse(sources.baseGameVersion());
@@ -989,13 +999,17 @@ index 0000000000000000000000000000000000000000..201595e64bcab595efbbbc9daca5131d
 +
 +    private NativeActorLibrary.Archive load(final String key, final Loader loader, final boolean cacheable) throws IOException {
 +        if (!cacheable) return loader.load();
-+        final Entry cached = this.entries.get(key);
-+        if (cached != null) {
-+            return cached.archive;
++        synchronized (this.entries) {
++            final Entry cached = this.entries.get(key);
++            if (cached != null) return cached.archive;
 +        }
 +        final NativeActorLibrary.Archive archive = loader.load();
 +        final long weight = weight(archive);
-+        if (weight <= this.budget) {
++        if (weight > this.budget) return archive;
++        synchronized (this.entries) {
++            // Another consumer can finish decoding the same pack while we are outside the lock.
++            final Entry cached = this.entries.get(key);
++            if (cached != null) return cached.archive;
 +            this.entries.put(key, new Entry(archive, weight));
 +            this.retained += weight;
 +            final var eldest = this.entries.values().iterator();
@@ -1036,10 +1050,10 @@ index 0000000000000000000000000000000000000000..201595e64bcab595efbbbc9daca5131d
 +    private record Entry(NativeActorLibrary.Archive archive, long weight) { }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResources.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResources.java
-index 3ec04ad4d8316851634d53e0983fd24452688908..e87f388135ba944a65214c76dd871b0e6b097975 100644
+index 3ec04ad4d8316851634d53e0983fd24452688908..dc5b08ffb237c3471ed506ddd9d90ecc10b3221d 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResources.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResources.java
-@@ -18,36 +18,56 @@ import net.raphimc.viabedrock.api.resourcepack.BedrockResourcePackPayloads;
+@@ -18,36 +18,70 @@ import net.raphimc.viabedrock.api.resourcepack.BedrockResourcePackPayloads;
  import java.io.IOException;
  import java.nio.charset.StandardCharsets;
  import java.util.List;
@@ -1048,32 +1062,49 @@ index 3ec04ad4d8316851634d53e0983fd24452688908..e87f388135ba944a65214c76dd871b0e
  /** Actor and effect loaders share one decoded accepted archive during each resource generation. */
  public final class BedrockAcceptedResources {
  
+-    private static Snapshot snapshot;
 +    private static final BedrockAcceptedArchiveCache ARCHIVES = new BedrockAcceptedArchiveCache(
 +            BedrockResourcePackPayloads::decode, 128L << 20, 4, 96 << 20);
-     private static Snapshot snapshot;
++    // A worker captures its generation before scheduling. Late reads can only populate that generation.
++    private static volatile BedrockAcceptedResources current = new BedrockAcceptedResources();
++    private volatile Snapshot snapshot;
  
      private BedrockAcceptedResources() {}
  
      /** Decoding accepted assets never requests authentication or a direct Bedrock connection. */
 -    public static synchronized List<NativeActorLibrary.Layer> layers(final ResourceManager resources) throws IOException {
+-        if (snapshot == null || snapshot.resources != resources) {
+-            try {
+-                snapshot = new Snapshot(resources, read(resources), null);
+-            } catch (IOException | RuntimeException invalid) {
+-                snapshot = new Snapshot(resources, List.of(), new IOException("Could not read accepted native resources", invalid));
+-            }
 +    public static List<NativeActorLibrary.Layer> layers(final ResourceManager resources) throws IOException {
 +        return archive(resources).map(NativeActorLibrary.Archive::layers).orElse(List.of());
 +    }
 +
-+    public static synchronized Optional<NativeActorLibrary.Archive> archive(final ResourceManager resources) throws IOException {
-         if (snapshot == null || snapshot.resources != resources) {
-             try {
--                snapshot = new Snapshot(resources, read(resources), null);
-+                final Source source = source(resources);
-+                snapshot = source == null ? new Snapshot(resources, null, null, null) : decode(resources, source);
-             } catch (IOException | RuntimeException invalid) {
--                snapshot = new Snapshot(resources, List.of(), new IOException("Could not read accepted native resources", invalid));
-+                snapshot = new Snapshot(resources, null, null, new IOException("Could not read accepted native resources", invalid));
-             }
++    static BedrockAcceptedResources current() {
++        return current;
++    }
++
++    public static Optional<NativeActorLibrary.Archive> archive(final ResourceManager resources) throws IOException {
++        return current.resolve(resources);
++    }
++
++    Optional<NativeActorLibrary.Archive> resolve(final ResourceManager resources) throws IOException {
++        final Snapshot cached = this.snapshot;
++        if (cached != null && cached.resources == resources) return cached.result();
++        Snapshot result;
++        try {
++            final Source source = source(resources);
++            result = source == null ? new Snapshot(resources, null, null, null) : decode(resources, source, cached);
++        } catch (IOException | RuntimeException invalid) {
++            result = new Snapshot(resources, null, null, new IOException("Could not read accepted native resources", invalid));
          }
 -        if (snapshot.error != null) throw snapshot.error;
 -        return snapshot.layers;
-+        return snapshot.result();
++        this.snapshot = result;
++        return result.result();
      }
  
 -    private static List<NativeActorLibrary.Layer> read(final ResourceManager resources) throws IOException {
@@ -1086,16 +1117,18 @@ index 3ec04ad4d8316851634d53e0983fd24452688908..e87f388135ba944a65214c76dd871b0e
 -        });
 -        return BedrockResourcePackPayloads.decode(sources);
 +    /** Reuses the archive decoded for the same source pack instance, which belongs to one resource generation. */
-+    public static synchronized Optional<NativeActorLibrary.Archive> archive(final Source source) throws IOException {
-+        if (snapshot == null || snapshot.pack != source.pack()) {
-+            snapshot = decode(null, source);
-+        }
-+        return snapshot.result();
++    public static Optional<NativeActorLibrary.Archive> archive(final Source source) throws IOException {
++        final var generation = current;
++        final Snapshot cached = generation.snapshot;
++        if (cached != null && cached.pack == source.pack()) return cached.result();
++        final Snapshot result = decode(null, source, cached);
++        generation.snapshot = result;
++        return result.result();
 +    }
 +
-+    private static Snapshot decode(final ResourceManager resources, final Source source) {
-+        if (snapshot != null && snapshot.pack == source.pack()) {
-+            return new Snapshot(resources, source.pack(), snapshot.archive, snapshot.error);
++    private static Snapshot decode(final ResourceManager resources, final Source source, final Snapshot cached) {
++        if (cached != null && cached.pack == source.pack()) {
++            return new Snapshot(resources, source.pack(), cached.archive, cached.error);
 +        }
 +        try {
 +            final var sources = BedrockResourcePackPayloads.prepare(source.index(), sha -> {
@@ -1110,7 +1143,16 @@ index 3ec04ad4d8316851634d53e0983fd24452688908..e87f388135ba944a65214c76dd871b0e
      }
  
      /** The highest server pack whose pack.mcmeta indexes accepted Bedrock packs, or null when none does. */
-@@ -77,5 +97,10 @@ public final class BedrockAcceptedResources {
+@@ -70,12 +104,17 @@ public final class BedrockAcceptedResources {
+         return null;
+     }
+ 
+-    public static synchronized void clear() {
+-        snapshot = null;
++    public static void clear() {
++        current = new BedrockAcceptedResources();
+     }
+ 
      /** A server pack and the accepted-source index from its pack.mcmeta. */
      public record Source(PackResources pack, JsonObject index) {}
  
@@ -1123,10 +1165,10 @@ index 3ec04ad4d8316851634d53e0983fd24452688908..e87f388135ba944a65214c76dd871b0e
 +    }
  }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorResources.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorResources.java
-index da726c28772607048e04403b53c2a2390cfc3403..94749e2cb532d317f76a01af89d839cdaac1ed16 100644
+index da726c28772607048e04403b53c2a2390cfc3403..c94020618483edf4206d7dbb1acac229e4a0e902 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorResources.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorResources.java
-@@ -6,31 +6,63 @@
+@@ -6,38 +6,68 @@
  package com.viaversion.viafabricplus.bedrock.render;
  
  import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
@@ -1142,13 +1184,14 @@ index da726c28772607048e04403b53c2a2390cfc3403..94749e2cb532d317f76a01af89d839cd
  /** Accepted native actor assets use the same resource-manager lifetime on direct and proxy connections. */
  public final class BedrockActorResources {
  
-     private static boolean loaded;
-     private static ResourcePackStorage packs;
+-    private static boolean loaded;
+-    private static ResourcePackStorage packs;
 +    private static CompletableFuture<ResourcePackStorage> preparing;
  
      private BedrockActorResources() {
      }
  
+-    /** Called on the Minecraft thread. Reading accepted assets never initiates account sign-in. */
 +    /**
 +     * Called on the Minecraft thread when resources reload. Starts reading the accepted assets on a worker. The first
 +     * actor packet after a join otherwise decoded the archive and parsed its definitions on the render thread, inside
@@ -1156,8 +1199,13 @@ index da726c28772607048e04403b53c2a2390cfc3403..94749e2cb532d317f76a01af89d839cd
 +     */
 +    public static void prepare(final ResourceManager resources) {
 +        clear();
-+        preparing = CompletableFuture.supplyAsync(() -> {
-+            final ResourcePackStorage accepted = read(resources);
++        preparing = load(resources);
++    }
++
++    private static CompletableFuture<ResourcePackStorage> load(final ResourceManager resources) {
++        final var generation = BedrockAcceptedResources.current();
++        return CompletableFuture.supplyAsync(() -> {
++            final ResourcePackStorage accepted = read(generation, resources);
 +            if (accepted != null) {
 +                try {
 +                    BedrockActorAnimation.prepareServerEntities(accepted);
@@ -1169,21 +1217,19 @@ index da726c28772607048e04403b53c2a2390cfc3403..94749e2cb532d317f76a01af89d839cd
 +        }, Util.backgroundExecutor());
 +    }
 +
-     /** Called on the Minecraft thread. Reading accepted assets never initiates account sign-in. */
++    /** Render with the Java fallback until the current generation finishes preparing. */
      public static ResourcePackStorage get() {
-         if (loaded) return packs;
-         loaded = true;
-+        final var pending = preparing;
-+        preparing = null;
-+        packs = pending != null ? pending.join() : read(Minecraft.getInstance().getResourceManager());
-+        return packs;
+-        if (loaded) return packs;
+-        loaded = true;
++        if (preparing == null) preparing = load(Minecraft.getInstance().getResourceManager());
++        return preparing.getNow(null);
 +    }
 +
-+    private static ResourcePackStorage read(final ResourceManager resources) {
++    private static ResourcePackStorage read(final BedrockAcceptedResources generation, final ResourceManager resources) {
          try {
 -            final var layers = BedrockAcceptedResources.layers(Minecraft.getInstance().getResourceManager());
 -            if (!layers.isEmpty()) packs = ResourcePackStorage.nativeActors(layers);
-+            final var archive = BedrockAcceptedResources.archive(resources);
++            final var archive = generation.resolve(resources);
 +            if (archive.isPresent()) return ResourcePackStorage.nativeActors(archive.get().layers(), archive.get().version());
          } catch (IOException | RuntimeException invalid) {
              ViaFabricPlusBedrock.impl().logger().warn("Could not read accepted native actor resources", invalid);
@@ -1193,25 +1239,19 @@ index da726c28772607048e04403b53c2a2390cfc3403..94749e2cb532d317f76a01af89d839cd
      }
  
      public static void clear() {
-@@ -38,6 +70,13 @@ public final class BedrockActorResources {
+         BedrockShaderEmission.clear();
          BedrockAcceptedResources.clear();
-         loaded = false;
-         packs = null;
-+        // A read still running would cache the archive it decoded after this clear, so let it finish first.
-+        final var pending = preparing;
+-        loaded = false;
+-        packs = null;
 +        preparing = null;
-+        if (pending != null) {
-+            pending.join();
-+            BedrockAcceptedResources.clear();
-+        }
      }
  
  }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
-index acfbb503b53ec52f2290e1551e3714e00809f3c6..bc5e2eca4fe8925a1f0c9f0740d203a22b888f71 100644
+index afc3b24af80acc5e1c249b4710eb969524d418bb..1045240d9715c88fa1aea1251b11fdda833491ef 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerSkins.java
-@@ -1433,7 +1433,7 @@ public final class BedrockPlayerSkins {
+@@ -1441,7 +1441,7 @@ public final class BedrockPlayerSkins {
      private record PreviewPlayback(BedrockBoneAnimation animation, BedrockBoneAnimation.Playback sample, long started) {}
  
      public static void rendererContext(final EntityRendererProvider.Context context) {
@@ -1222,10 +1262,10 @@ index acfbb503b53ec52f2290e1551e3714e00809f3c6..bc5e2eca4fe8925a1f0c9f0740d203a2
          rendererEpoch++;
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorDependenciesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorDependenciesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..581aefd3fbd040f28b18eabae9f322190245a80f
+index 0000000000000000000000000000000000000000..3139e6f6e2e1ad4e8c1fa8db51fcce9ad705fdf6
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorDependenciesTest.java
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,138 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1233,6 +1273,7 @@ index 0000000000000000000000000000000000000000..581aefd3fbd040f28b18eabae9f32219
 + */
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
++import com.google.gson.JsonObject;
 +import java.nio.charset.StandardCharsets;
 +import java.util.List;
 +import java.util.Map;
@@ -1315,7 +1356,7 @@ index 0000000000000000000000000000000000000000..581aefd3fbd040f28b18eabae9f32219
 +                + version + "\",\"scripts\":{\"scale\":" + scale + "}}}}";
 +    }
 +
-+    private static int scale(final com.google.gson.JsonObject entity) {
++    private static int scale(final JsonObject entity) {
 +        return entity.getAsJsonObject("description").getAsJsonObject("scripts").get("scale").getAsInt();
 +    }
 +
@@ -1364,36 +1405,53 @@ index 0000000000000000000000000000000000000000..581aefd3fbd040f28b18eabae9f32219
 +    private static byte[] bytes(final String json) { return json.getBytes(StandardCharsets.UTF_8); }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibraryTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibraryTest.java
-index a9b5dc62a7e964566565acf96192f97b78bbac27..1bc1891b7be3738a17a319d310b8aeb251e2cd41 100644
+index db31861e08cb240c6288e700f5acaab0aeaceb4e..776d2140798b995f542655c50449e975684b0bc8 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibraryTest.java
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockResourceLibraryTest.java
-@@ -9,6 +9,7 @@ import com.google.gson.JsonParser;
+@@ -7,18 +7,18 @@ import com.google.gson.JsonObject;
+ import com.google.gson.JsonParser;
+ 
+ import javax.imageio.ImageIO;
+-import net.minecraft.world.phys.Vec3;
+-import net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary;
+-import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+-import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
+-import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
  import org.junit.jupiter.api.Test;
  import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
  
++import net.minecraft.world.phys.Vec3;
 +import net.raphimc.viabedrock.api.resourcepack.BaseGameVersion;
+ import java.awt.image.BufferedImage;
+-import java.io.ByteArrayInputStream;
+ import java.io.ByteArrayOutputStream;
++import net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
  import java.io.IOException;
- import java.nio.charset.StandardCharsets;
- import java.nio.file.Path;
-@@ -36,8 +37,7 @@ final class BedrockResourceLibraryTest {
+ import java.nio.ByteBuffer;
+ import java.nio.ByteOrder;
+@@ -51,8 +51,7 @@ final class BedrockResourceLibraryTest {
              content.putString("particles/probe.json", document.toString());
              content.put(path + ".png", encoded.toByteArray());
-             final var pack = new net.raphimc.viabedrock.api.resourcepack.ResourcePack(content);
--            final byte[] archive = net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary.encode(List.of(pack), ignored -> true);
--            final var layers = net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary.decode(new java.io.ByteArrayInputStream(archive));
-+            final var layers = net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary.resources(List.of(pack), ignored -> true);
+             final var pack = new ResourcePack(content);
+-            final byte[] archive = NativeActorLibrary.encode(List.of(pack), ignored -> true);
+-            final var layers = NativeActorLibrary.decode(new ByteArrayInputStream(archive));
++            final var layers = NativeActorLibrary.resources(List.of(pack), ignored -> true);
              final var resources = BedrockResourceLibrary.withServerPacks(null, layers.stream()
-                     .map(net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary.Layer::resources).toList());
+                     .map(NativeActorLibrary.Layer::resources).toList());
              final var effect = BedrockParticleEffect.read(resources.particle("test:burst"));
-@@ -183,6 +183,25 @@ final class BedrockResourceLibraryTest {
+@@ -198,6 +197,25 @@ final class BedrockResourceLibraryTest {
                  .getAsJsonArray("bones").get(0).getAsJsonObject().get("name").getAsString());
      }
  
 +    @Test
 +    void actorLibrariesShareBundledCaptionTablesAndOverlayOnlyServerLocales() throws Exception {
 +        final var builtin = BedrockResourceLibrary.read(Map.of(
-+                "library/vanilla/texts/de_DE.lang", "caption=localized\n".getBytes(java.nio.charset.StandardCharsets.UTF_8),
-+                "library/vanilla/texts/en_US.lang", "caption=english\nfallback=base\n".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
++                "library/vanilla/texts/de_DE.lang", "caption=localized\n".getBytes(StandardCharsets.UTF_8),
++                "library/vanilla/texts/en_US.lang", "caption=english\nfallback=base\n".getBytes(StandardCharsets.UTF_8)));
 +        final var captions = BedrockResourceLibrary.class.getDeclaredField("translations");
 +        captions.setAccessible(true);
 +        for (int actor = 0; actor < 32; actor++) {
@@ -1402,7 +1460,7 @@ index a9b5dc62a7e964566565acf96192f97b78bbac27..1bc1891b7be3738a17a319d310b8aeb2
 +            assertSame(captions.get(builtin), captions.get(selected));
 +        }
 +        final var server = BedrockResourceLibrary.withServerPacks(builtin, List.of(Map.of(
-+                "texts/en_US.lang", "caption=server\nfallback=server\n".getBytes(java.nio.charset.StandardCharsets.UTF_8))));
++                "texts/en_US.lang", "caption=server\nfallback=server\n".getBytes(StandardCharsets.UTF_8))));
 +        assertEquals("localized", server.translate("caption", "de_de"));
 +        assertEquals("server", server.translate("caption", "unknown"));
 +        assertEquals("server", server.translate("fallback", "de_de"));
@@ -1410,8 +1468,8 @@ index a9b5dc62a7e964566565acf96192f97b78bbac27..1bc1891b7be3738a17a319d310b8aeb2
 +
      @Test
      void resolvesServerParticlesTexturesAndLevelSoundsAcrossPackOverrides() throws Exception {
-         final java.util.List<net.raphimc.viabedrock.api.resourcepack.ResourcePack> packs = new java.util.ArrayList<>();
-@@ -363,6 +382,32 @@ final class BedrockResourceLibraryTest {
+         final List<ResourcePack> packs = new ArrayList<>();
+@@ -378,6 +396,32 @@ final class BedrockResourceLibraryTest {
          assertEquals(4, playback.sample(0.1F, frame).get("modern").position().x());
      }
  
@@ -1445,18 +1503,18 @@ index a9b5dc62a7e964566565acf96192f97b78bbac27..1bc1891b7be3738a17a319d310b8aeb2
      void mergesSoundCatalogEntriesAndResolvesOpaqueResourcesByPackOrder() throws Exception {
          final Map<String, byte[]> files = new LinkedHashMap<>();
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerActorResourcesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerActorResourcesTest.java
-index a3d989198edda9f81cde54f02b2504c93604bc8a..f40f974e56f1a8c255cf581787aebe0ddbf58995 100644
+index b2e5d681eeca6c926fff90fd51bdb0ebd7e747a3..193e8d47ee049aa750d1469e380e7f5d82790c3b 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerActorResourcesTest.java
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerActorResourcesTest.java
-@@ -12,6 +12,7 @@ import com.google.gson.JsonParser;
- import java.nio.charset.StandardCharsets;
+@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
  import java.util.HashMap;
  import java.util.Map;
 +import net.raphimc.viabedrock.api.resourcepack.BaseGameVersion;
  import net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary;
  import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
  import org.junit.jupiter.api.Test;
-@@ -131,7 +132,7 @@ final class BedrockServerActorResourcesTest {
+@@ -132,7 +133,7 @@ final class BedrockServerActorResourcesTest {
                      """.formatted(index + 1)));
              layers.add(new NativeActorLibrary.Layer(true, files));
          }
@@ -1519,7 +1577,7 @@ index ae15b4bacd03e2794554dfd4e6340109cc88e86f..b843aa0063d587251dedb173f19082a0
      }
  
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerResourcesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerResourcesTest.java
-index 9a364b563a5cfa1909e1269841ef1591d54b73cd..cbb270aa25be9a1b3f4696029f0376a1f69362c4 100644
+index 9a364b563a5cfa1909e1269841ef1591d54b73cd..ae3d70f8ed1f4f1cb480482bee7249b8e25cff05 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerResourcesTest.java
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerResourcesTest.java
 @@ -7,12 +7,15 @@ package com.viaversion.viafabricplus.bedrock.appearance;
@@ -1540,25 +1598,32 @@ index 9a364b563a5cfa1909e1269841ef1591d54b73cd..cbb270aa25be9a1b3f4696029f0376a1
  import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
  import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
  import org.junit.jupiter.api.AfterEach;
-@@ -20,6 +23,7 @@ import org.junit.jupiter.api.Test;
+@@ -20,11 +23,14 @@ import org.junit.jupiter.api.Test;
  
  import java.io.ByteArrayInputStream;
  import java.io.IOException;
 +import java.io.InputStream;
  import java.lang.reflect.Proxy;
  import java.util.List;
++import java.util.Map;
  import java.util.Optional;
-@@ -53,20 +57,67 @@ class BedrockServerResourcesTest {
+ import java.util.UUID;
+ import java.util.concurrent.atomic.AtomicReference;
++import java.util.stream.Stream;
+ 
+ import static org.junit.jupiter.api.Assertions.*;
+ 
+@@ -53,20 +59,67 @@ class BedrockServerResourcesTest {
          assertArrayEquals(new byte[]{3}, replaced.file("textures/shared.png"));
      }
  
 -    private static byte[] archive(final byte texture) throws IOException {
 +    @Test
 +    void refreshesTheWorldVersionWithoutLeakingThePreviousVanillaResources() throws Exception {
-+        final var raw = BedrockResourceLibrary.read(java.util.Map.of(
++        final var raw = BedrockResourceLibrary.read(Map.of(
 +                "library/vanilla/textures/versioned.png", new byte[]{1},
 +                "library/vanilla_1.26.60/textures/versioned.png", new byte[]{9}));
-+        final var builtin = new BedrockBuiltinAssets.Contents("1.26.60.5", java.util.Map.of(), java.util.Map.of(), raw);
++        final var builtin = new BedrockBuiltinAssets.Contents("1.26.60.5", Map.of(), Map.of(), raw);
 +        final var bytes = new AtomicReference<>(archive((byte) 7, BaseGameVersion.CURRENT));
 +        final var manager = resources(bytes);
 +        final var latest = BedrockServerResources.library(manager, builtin);
@@ -1584,7 +1649,7 @@ index 9a364b563a5cfa1909e1269841ef1591d54b73cd..cbb270aa25be9a1b3f4696029f0376a1
 +    @Test
 +    void refusesToGuessLatestResourcesWhenTheWorldContextIsAbsent() {
 +        final var manager = (ResourceManager) Proxy.newProxyInstance(ResourceManager.class.getClassLoader(), new Class[]{ResourceManager.class},
-+                (proxy, method, arguments) -> method.getName().equals("listPacks") ? java.util.stream.Stream.empty() : null);
++                (proxy, method, arguments) -> method.getName().equals("listPacks") ? Stream.empty() : null);
 +        assertThrows(IOException.class, () -> BedrockServerResources.library(manager, null));
 +    }
 +
@@ -1620,15 +1685,15 @@ index 9a364b563a5cfa1909e1269841ef1591d54b73cd..cbb270aa25be9a1b3f4696029f0376a1
 +        });
          return (ResourceManager) Proxy.newProxyInstance(ResourceManager.class.getClassLoader(), new Class[]{ResourceManager.class},
 -                (proxy, method, arguments) -> method.getName().equals("getResourceStack") ? List.of(resource) : null);
-+                (proxy, method, arguments) -> method.getName().equals("listPacks") ? java.util.stream.Stream.of(pack) : null);
++                (proxy, method, arguments) -> method.getName().equals("listPacks") ? Stream.of(pack) : null);
      }
  }
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldResourceVersionsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldResourceVersionsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a589612a4fd0c595ff6d9a38498f66c6b2bd11d4
+index 0000000000000000000000000000000000000000..a3996dede693d2c7d139b00541f6b78893b3976b
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockWorldResourceVersionsTest.java
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,86 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -1636,6 +1701,7 @@ index 0000000000000000000000000000000000000000..a589612a4fd0c595ff6d9a38498f66c6
 + */
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
++import com.google.gson.JsonArray;
 +import com.google.gson.JsonObject;
 +import com.google.gson.JsonParser;
 +import net.raphimc.viabedrock.api.resourcepack.BaseGameVersion;
@@ -1702,7 +1768,7 @@ index 0000000000000000000000000000000000000000..a589612a4fd0c595ff6d9a38498f66c6
 +                """).getAsJsonObject();
 +        definitions.getAsJsonObject("sound_definitions").getAsJsonObject("fixture.versioned")
 +                .getAsJsonArray("sounds").get(0).getAsJsonObject().addProperty("volume", value);
-+        final var position = new com.google.gson.JsonArray(); position.add(value); position.add(0); position.add(0);
++        final var position = new JsonArray(); position.add(value); position.add(0); position.add(0);
 +        final var head = new JsonObject(); head.add("position", position);
 +        final var bones = new JsonObject(); bones.add("head", head);
 +        final var animation = new JsonObject(); animation.addProperty("loop", true); animation.add("bones", bones);
@@ -1716,27 +1782,34 @@ index 0000000000000000000000000000000000000000..a589612a4fd0c595ff6d9a38498f66c6
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/ViaFabricPlusBuiltinResourcePackProviderTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/ViaFabricPlusBuiltinResourcePackProviderTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e30f094b3924a5a322b145261802a1d9e1721473
+index 0000000000000000000000000000000000000000..857f984962fef1d5b22c4e127cba7899e8775816
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/ViaFabricPlusBuiltinResourcePackProviderTest.java
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,191 @@
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
++import com.viaversion.viafabricplus.bedrock.render.BedrockActorMaterialDefinitions;
++import net.raphimc.viabedrock.ViaBedrock;
 +import net.raphimc.viabedrock.api.resourcepack.BaseGameVersion;
 +import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
 +import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
 +import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +import org.junit.jupiter.api.Test;
++import org.mockito.Mockito;
 +
 +import java.io.IOException;
++import java.nio.charset.StandardCharsets;
 +import java.util.LinkedHashMap;
 +import java.util.List;
 +import java.util.Map;
++import java.util.Set;
 +import java.util.concurrent.CompletableFuture;
 +import java.util.concurrent.CompletionException;
 +import java.util.concurrent.CountDownLatch;
 +import java.util.concurrent.TimeUnit;
 +import java.util.concurrent.atomic.AtomicInteger;
++import java.util.logging.Logger;
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +
@@ -1803,18 +1876,18 @@ index 0000000000000000000000000000000000000000..e30f094b3924a5a322b145261802a1d9
 +    @Test
 +    void resolvesActualBundledNativeMaterialFamilies() throws Exception {
 +        final ResourcePackStorage stack;
-+        try (final var viaBedrock = org.mockito.Mockito.mockStatic(net.raphimc.viabedrock.ViaBedrock.class)) {
-+            final var platform = org.mockito.Mockito.mock(net.raphimc.viabedrock.platform.ViaBedrockPlatform.class);
-+            org.mockito.Mockito.when(platform.getLogger()).thenReturn(java.util.logging.Logger.getAnonymousLogger());
-+            viaBedrock.when(net.raphimc.viabedrock.ViaBedrock::getPlatform).thenReturn(platform);
++        try (final var viaBedrock = Mockito.mockStatic(ViaBedrock.class)) {
++            final var platform = Mockito.mock(ViaBedrockPlatform.class);
++            Mockito.when(platform.getLogger()).thenReturn(Logger.getAnonymousLogger());
++            viaBedrock.when(ViaBedrock::getPlatform).thenReturn(platform);
 +            stack = new ResourcePackStorage(List.of(), new ViaFabricPlusBuiltinResourcePackProvider().load(null, BaseGameVersion.CURRENT));
 +        }
 +        assertNotNull(stack.getModels().getEntityModel("geometry.shield"));
-+        final var materials = com.viaversion.viafabricplus.bedrock.render.BedrockActorMaterialDefinitions.load(stack);
++        final var materials = BedrockActorMaterialDefinitions.load(stack);
 +        for (final String family : List.of("entity", "entity_nocull", "entity_emissive", "entity_alphatest", "entity_alphatest_one_sided",
 +                "entity_emissive_alpha", "entity_emissive_alpha_one_sided")) {
 +            final var material = materials.material(family).orElseThrow();
-+            assertEquals(!java.util.Set.of("entity_nocull", "entity_alphatest", "entity_emissive_alpha").contains(family), material.cull());
++            assertEquals(!Set.of("entity_nocull", "entity_alphatest", "entity_emissive_alpha").contains(family), material.cull());
 +            assertEquals(family.contains("alpha"), material.alphaTest());
 +            assertEquals(family.startsWith("entity_emissive"), material.emissive());
 +        }
@@ -1883,7 +1956,7 @@ index 0000000000000000000000000000000000000000..e30f094b3924a5a322b145261802a1d9
 +    @Test
 +    void deliversBundledActorDependenciesAndMaterialInheritance() throws Exception {
 +        final Map<String, byte[]> files = new LinkedHashMap<>();
-+        final byte[] definition = "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
++        final byte[] definition = "{}".getBytes(StandardCharsets.UTF_8);
 +        for (final String folder : List.of("models", "animations", "animation_controllers", "render_controllers"))
 +            files.put("library/vanilla/" + folder + "/native.json", definition);
 +        files.put("library/vanilla/materials/entity.material", definition);
@@ -1996,18 +2069,68 @@ index 0000000000000000000000000000000000000000..11244a2eb165ff4212b4eb7b357b7a6a
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java
-index 0571d0427be871f606737a87f38ee3d097d9fb60..e33e7393b4ca46034bde856535f8629c11a2906e 100644
+index 0571d0427be871f606737a87f38ee3d097d9fb60..6c3a9b27d9d648a0d262a8517236ae5c987621a6 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java
-@@ -13,6 +13,7 @@ import net.minecraft.server.packs.repository.PackSource;
- import net.minecraft.server.packs.resources.Resource;
- import net.minecraft.server.packs.resources.IoSupplier;
- import net.minecraft.server.packs.resources.ResourceManager;
-+import net.raphimc.viabedrock.api.resourcepack.BaseGameVersion;
- import net.raphimc.viabedrock.api.resourcepack.NativeActorLibrary;
- import net.raphimc.viabedrock.api.resourcepack.BedrockResourcePackPayloads;
- import net.raphimc.viabedrock.api.resourcepack.content.Content;
-@@ -66,7 +67,8 @@ class BedrockAcceptedResourcesTest {
+@@ -26,11 +26,15 @@ import java.io.ByteArrayInputStream;
+ import java.io.IOException;
+ import java.io.InputStream;
+ import java.lang.reflect.Proxy;
++import java.time.Duration;
+ import java.util.List;
+ import java.util.Optional;
+ import java.util.UUID;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
+ import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.concurrent.atomic.AtomicReference;
++import java.util.stream.Stream;
+ 
+ import static org.junit.jupiter.api.Assertions.*;
+ 
+@@ -41,6 +45,41 @@ class BedrockAcceptedResourcesTest {
+         BedrockAcceptedResources.clear();
+     }
+ 
++    @Test
++    void renderingAndClearingDoNotWaitForAnActorArchiveRead() throws Exception {
++        final var started = new CountDownLatch(1);
++        final var resume = new CountDownLatch(1);
++        final var manager = (ResourceManager) Proxy.newProxyInstance(ResourceManager.class.getClassLoader(),
++                new Class<?>[]{ResourceManager.class}, (proxy, method, args) -> {
++                    if (!method.getName().equals("listPacks")) throw new AssertionError(method);
++                    started.countDown();
++                    resume.await();
++                    return Stream.empty();
++                });
++        try {
++            BedrockActorResources.prepare(manager);
++            assertTrue(started.await(10, TimeUnit.SECONDS));
++            assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
++                assertNull(BedrockActorResources.get());
++                BedrockActorResources.clear();
++            });
++        } finally {
++            resume.countDown();
++            BedrockActorResources.clear();
++        }
++    }
++
++    @Test
++    void lateActorReadsCannotPopulateTheReloadedManager() throws Exception {
++        final var content = archive((byte) 1);
++        final var manager = resources(List.of(resource(PackSource.SERVER, content, new AtomicInteger())));
++        final var stale = BedrockAcceptedResources.current();
++        BedrockAcceptedResources.clear();
++        stale.resolve(manager);
++        content.set(archive((byte) 2).get());
++        assertArrayEquals(new byte[]{2}, BedrockAcceptedResources.layers(manager).getLast().resources().get("textures/shared.png"));
++    }
++
+     @Test
+     void sharesTheHighestAcceptedArchiveBetweenActorAndEffectConsumers() throws Exception {
+         final var lowerOpens = new AtomicInteger();
+@@ -66,7 +105,8 @@ class BedrockAcceptedResourcesTest {
          final var manager = resources(List.of(resource(PackSource.SERVER, archive((byte) 1), opens)));
          final var first = BedrockAcceptedResources.layers(manager);
          BedrockAcceptedResources.clear();
