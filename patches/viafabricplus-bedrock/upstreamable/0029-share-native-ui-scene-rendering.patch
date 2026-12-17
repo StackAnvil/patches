@@ -1700,6 +1700,17 @@ replays, against 120, 134, 152 and 201 ms before. Preparing the page
 takes 144 to 224 ms on a reload worker and did not delay the join: the
 level load still started 4.5 to 4.6 s after connecting.
 
+Apply fractional wheel deltas in order but defer form reflow until the
+frame or an intervening interaction needs geometry. Reuse the scroll
+target within a stationary burst and skip reflow at the limits.
+For named scroll content, move the solved content and thumb from their original bounds. Recompute clips and widget positions without measuring every label again.
+
+On Bedrock 1.26.70.3 a 100-button ActionFormData list selects item 10
+after nine Down presses. Page Up, Home, End, Page Down, Tab, Shift+Tab
+and Space leave both selection and viewport unchanged. Enter activates
+the selected item. Keep Java widget traversal and activation shortcuts
+out of button-only forms while leaving text editing to the controls.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index d987af8e341349c2def368b5e050015c2901fa2e..4d2073de08a435c34e5934eed2626d3145d054fb 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -11104,10 +11115,10 @@ index 0000000000000000000000000000000000000000..ffd7ab0ef628cffe2b087e791c853ce3
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiLayout.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiLayout.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e13bb471287be2bb693a0f2b93ebcfcdd4f2d3d
+index 0000000000000000000000000000000000000000..8d43a589cf08e827af364fad6c768523efc81ad3
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiLayout.java
-@@ -0,0 +1,968 @@
+@@ -0,0 +1,988 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -11825,6 +11836,26 @@ index 0000000000000000000000000000000000000000..4e13bb471287be2bb693a0f2b93ebcfc
 +            if (nested != null) return nested;
 +        }
 +        return null;
++    }
++
++    /** Translate from the original placement so repeated fractional deltas do not accumulate rounding errors. */
++    record ScrollOrigin(Box view, float offset) {
++        Box move(final Box root, final float next) {
++            final Box content = descendant(this.view.children, this.view.node.string("scroll_content", ""));
++            if (content == null) return null;
++            final var model = NativeUiScroll.model(this.view, next);
++            final boolean horizontal = NativeUiScroll.horizontal(this.view);
++            final float delta = Math.min(this.offset, NativeUiScroll.maximum(this.view)) - next;
++            final Rect clip = this.view.clip.intersect(this.view.scrollViewport);
++            Box moved = replace(this.view, content.node, translated(content, horizontal ? delta : 0, horizontal ? 0 : delta, clip));
++            if (model != null) {
++                final Box thumb = model.originalThumb();
++                if (find(content, thumb.node) != null || find(thumb, content.node) != null) return null;
++                final Rect bounds = model.thumb();
++                moved = replace(moved, thumb.node, translated(thumb, bounds.x - thumb.bounds.x, bounds.y - thumb.bounds.y, thumb.clip));
++            }
++            return replace(root, this.view.node, moved);
++        }
 +    }
 +
 +    private static Box scrollContent(final Box box, final NativeUiScene.Node content, final float x, final float y, final Rect clip) {
@@ -13125,10 +13156,10 @@ index 0000000000000000000000000000000000000000..9ea403268f54771193dc4738d4e31a0f
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreen.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c095f411525e91afe4b5053f8abf35f2e8bcd1d0
+index 0000000000000000000000000000000000000000..89b3f4cefc145519ac5c779228c933d30b4a789b
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreen.java
-@@ -0,0 +1,1057 @@
+@@ -0,0 +1,1112 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -13146,6 +13177,7 @@ index 0000000000000000000000000000000000000000..c095f411525e91afe4b5053f8abf35f2
 +import java.util.IdentityHashMap;
 +import java.util.List;
 +import java.util.Map;
++import java.util.Optional;
 +import java.util.Set;
 +import java.util.function.BooleanSupplier;
 +import java.util.function.LongSupplier;
@@ -13188,6 +13220,10 @@ index 0000000000000000000000000000000000000000..c095f411525e91afe4b5053f8abf35f2
 +    private boolean refreshPending;
 +    private NativeUiRenderer renderer;
 +    private NativeUiLayout.Box root;
++    private NativeUiLayout.Box wheelTarget;
++    private double wheelX, wheelY;
++    private boolean wheelMoved;
++    private NativeUiLayout.ScrollOrigin wheelOrigin;
 +    private Drag drag;
 +    private InputDrag inputDrag;
 +    private long imageRevision;
@@ -13302,12 +13338,29 @@ index 0000000000000000000000000000000000000000..c095f411525e91afe4b5053f8abf35f2
 +
 +    private long layoutRevision = -1;
 +
++    private void finishWheel() {
++        this.wheelTarget = null;
++        if (!this.wheelMoved) return;
++        this.wheelMoved = false;
++        final var moved = this.animations.layoutRevision() == this.layoutRevision
++            ? this.wheelOrigin.move(this.root, this.scroll.get(this.wheelOrigin.view().node())) : null;
++        if (moved == null) this.layout();
++        else this.placeControls(moved);
++    }
++
 +    private void layout() {
++        this.wheelTarget = null;
++        this.wheelMoved = false;
++        this.wheelOrigin = null;
 +        NativeUiPresentation.updateStateControls(this.scene, this::controlHovered, this::sliderSelected);
 +        this.controller.validateVisibleControls();
 +        this.renderer().prepare(this.scene);
 +        this.root = new NativeUiLayout(this.renderer(), this.animations).layout(this.scene, this.width, this.height, this.scroll);
-+        this.root = NativeUiSlider.apply(this.root);
++        this.placeControls(NativeUiSlider.apply(this.root));
++    }
++
++    private void placeControls(final NativeUiLayout.Box root) {
++        this.root = root;
 +        this.geometry.clear();
 +        this.indexGeometry(this.root);
 +        this.positionActions(this.root);
@@ -13362,6 +13415,7 @@ index 0000000000000000000000000000000000000000..c095f411525e91afe4b5053f8abf35f2
 +        try {
 +            this.refreshPending |= this.controller.refreshRequested();
 +            this.refreshPendingScene();
++            this.finishWheel();
 +            this.pointerX = mouseX;
 +            this.pointerY = mouseY;
 +            if (NativeUiPresentation.updateStateControls(this.scene, this::controlHovered, this::sliderSelected))
@@ -13447,7 +13501,7 @@ index 0000000000000000000000000000000000000000..c095f411525e91afe4b5053f8abf35f2
 +
 +    @Override
 +    public boolean mouseScrolled(final double x, final double y, final double horizontal, final double vertical) {
-+        return this.guarded(() -> this.scrolled(x, y, horizontal, vertical));
++        return this.guarded(() -> this.scrolled(x, y, horizontal, vertical), true);
 +    }
 +
 +    @Override
@@ -13484,7 +13538,12 @@ index 0000000000000000000000000000000000000000..c095f411525e91afe4b5053f8abf35f2
 +     * controller fallback as a failed frame, and the consumed event does not reach the world after the screen closes.
 +     */
 +    private boolean guarded(final BooleanSupplier input) {
++        return this.guarded(input, false);
++    }
++
++    private boolean guarded(final BooleanSupplier input, final boolean wheel) {
 +        try {
++            if (!wheel) this.finishWheel();
 +            return input.getAsBoolean();
 +        } catch (final RuntimeException error) {
 +            this.controller.failed(error);
@@ -13496,14 +13555,34 @@ index 0000000000000000000000000000000000000000..c095f411525e91afe4b5053f8abf35f2
 +        for (final NativeInput input : this.inputs.values()) {
 +            if (input instanceof MultilineInput && input.widget().mouseScrolled(x, y, horizontal, vertical)) return true;
 +        }
-+        final var target = scrolling(this.root, x, y, this.interactive(x, y));
++        // A touchpad can send many deltas between frames. Hit-test once at a stationary pointer,
++        // but clamp each delta separately so reversing at an edge starts moving immediately.
++        if (this.wheelTarget == null || this.wheelX != x || this.wheelY != y) {
++            this.finishWheel();
++            this.wheelTarget = scrolling(this.root, x, y, this.interactive(x, y));
++            this.wheelX = x;
++            this.wheelY = y;
++        }
++        final var target = this.wheelTarget;
 +        if (target == null) return super.mouseScrolled(x, y, horizontal, vertical);
 +        final double delta = NativeUiScroll.horizontal(target) && horizontal != 0 ? horizontal : vertical;
-+        this.scroll.put(target.node(), Math.clamp(this.scroll.getOrDefault(target.node(), 0F)
-+            - (float) delta * target.node().number("scroll_speed", 18), 0, NativeUiScroll.maximum(target)));
-+        this.scrollAnimation(target.node(), true);
-+        this.layout();
++        final float previous = this.scroll.getOrDefault(target.node(), 0F);
++        final float next = Math.clamp(previous - (float) delta * target.node().number("scroll_speed", 18),
++            0, NativeUiScroll.maximum(target));
++        if (next != previous) {
++            if (this.wheelOrigin == null || this.wheelOrigin.view().node() != target.node())
++                this.wheelOrigin = new NativeUiLayout.ScrollOrigin(target, previous);
++            this.scroll.put(target.node(), next);
++            if (!this.wheelMoved) this.scrollAnimation(target.node(), true);
++            this.wheelMoved = true;
++        }
 +        return true;
++    }
++
++    @Override
++    public Optional<GuiEventListener> getChildAt(final double x, final double y) {
++        this.finishWheel();
++        return super.getChildAt(x, y);
 +    }
 +
 +    private boolean clicked(final MouseButtonEvent event, final boolean doubleClick) {
@@ -13692,6 +13771,13 @@ index 0000000000000000000000000000000000000000..c095f411525e91afe4b5053f8abf35f2
 +            this.refreshScene();
 +            return true;
 +        }
++        // A button-only Bedrock form uses arrows and Enter. Java would traverse buttons with
++        // Tab, activate with Space, or reveal the focused action again after unrelated keys.
++        if (this.controller.inputs() == null && switch (event.key()) {
++            case InputConstants.KEY_TAB, InputConstants.KEY_SPACE, InputConstants.KEY_PAGEUP,
++                InputConstants.KEY_PAGEDOWN, InputConstants.KEY_HOME, InputConstants.KEY_END -> true;
++            default -> false;
++        }) return true;
 +        if (!(this.getFocused() instanceof NativeInput) && (event.key() == InputConstants.KEY_PAGEUP || event.key() == InputConstants.KEY_PAGEDOWN
 +            || event.key() == InputConstants.KEY_HOME || event.key() == InputConstants.KEY_END)) {
 +            final var focused = this.getFocused() instanceof Action action ? action.node
@@ -24135,10 +24221,10 @@ index 0000000000000000000000000000000000000000..80f5c310f6e89c06596798b798b83634
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreenInteractionTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreenInteractionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..eea303fc6f0ea7a1f2e9edb5227fd7d53ec73b66
+index 0000000000000000000000000000000000000000..d06878d0d978bd96104bc16b26212b4309b6e6b3
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreenInteractionTest.java
-@@ -0,0 +1,890 @@
+@@ -0,0 +1,954 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2026 ViaVersion and contributors
@@ -24760,11 +24846,67 @@ index 0000000000000000000000000000000000000000..eea303fc6f0ea7a1f2e9edb5227fd7d5
 +    }
 +
 +    @Test
-+    void scrollbarDragContinuesAcrossASceneRefresh() throws Exception {
++    void actionFormKeepsArrowSelectionAndScrollUntilEnterActivatesTheButton() throws Exception {
++        final var controller = scrollingButtons();
++        withScreen(controller, (game, screen) -> {
++            screen.setFocused(screen.getChildAt(50, 50).orElseThrow());
++            assertTrue(screen.keyPressed(new KeyEvent(InputConstants.KEY_DOWN, 0, 0, false)));
++            final var second = screen.getFocused();
++            assertSame(second, screen.getChildAt(50, 50).orElseThrow());
++            screen.keyPressed(new KeyEvent(InputConstants.KEY_TAB, 0, InputConstants.MOD_SHIFT, false));
++            assertSame(second, screen.getFocused());
++            for (final int key : new int[]{InputConstants.KEY_PAGEUP, InputConstants.KEY_HOME, InputConstants.KEY_END,
++                    InputConstants.KEY_PAGEDOWN, InputConstants.KEY_TAB, InputConstants.KEY_SPACE}) {
++                screen.keyPressed(new KeyEvent(key, 0, 0, false));
++                assertSame(second, screen.getFocused());
++                assertSame(second, screen.getChildAt(50, 50).orElseThrow());
++                assertTrue(controller.responses.isEmpty());
++            }
++            assertTrue(screen.keyPressed(new KeyEvent(InputConstants.KEY_RETURN, 0, 0, false)));
++            assertEquals(List.of(1), controller.responses);
++        });
++    }
++
++    @Test
++    void fractionalWheelBurstReversesAtTheEdgeAndClicksTheNewButtonBeforeRendering() throws Exception {
++        final var controller = scrollingButtons();
++        withScreen(controller, (game, screen) -> {
++            final int initial = controller.validations;
++            for (int i = 0; i < 16; i++) assertTrue(screen.mouseScrolled(50, 50, 0, 0.5));
++            assertTrue(screen.getChildAt(50, 50).isPresent());
++            assertEquals(initial, controller.validations, "Scrolling past the top should not reflow the form");
++            for (int i = 0; i < 16; i++) assertTrue(screen.mouseScrolled(50, 50, 0, -0.25));
++            assertEquals(initial, controller.validations, "A burst should not reflow the form per delta");
++            assertTrue(screen.mouseClicked(event(50, 80), false));
++            assertEquals(List.of(1), controller.responses);
++        });
++    }
++
++    @Test
++    void wheelMovesTheScrollbarGrabPointAndKeepsTheOriginalButtonAfterReturning() throws Exception {
++        final var controller = scrollingButtons();
++        withScreen(controller, (game, screen) -> {
++            final var first = screen.getChildAt(50, 50).orElseThrow();
++            final int initial = controller.validations;
++            assertTrue(screen.mouseScrolled(50, 50, 0, -100));
++            assertNotSame(first, screen.getChildAt(50, 50).orElseThrow());
++            assertTrue(screen.mouseScrolled(50, 50, 0, 100));
++            assertSame(first, screen.getChildAt(50, 50).orElseThrow());
++            assertEquals(initial, controller.validations);
++            assertTrue(screen.mouseScrolled(50, 50, 0, -100));
++            assertTrue(screen.mouseClicked(event(196, 76), false));
++            assertTrue(screen.mouseDragged(event(196, 1), 0, -75));
++            assertTrue(screen.mouseReleased(event(196, 1)));
++            assertSame(first, screen.getChildAt(50, 50).orElseThrow());
++        });
++    }
++
++    private static Controller scrollingButtons() {
 +        final var items = named(control("stack_panel", 192, 400, 0), "items");
 +        final var buttons = new JsonArray();
 +        for (int index = 0; index < 4; index++) {
 +            final var button = control("button", 192, 100, 0);
++            button.addProperty("focus_enabled", true);
 +            button.addProperty("action", index);
 +            buttons.add(button);
 +        }
@@ -24789,7 +24931,12 @@ index 0000000000000000000000000000000000000000..eea303fc6f0ea7a1f2e9edb5227fd7d5
 +        final var envelope = new JsonObject();
 +        envelope.addProperty("format", 1);
 +        envelope.add("root", root);
-+        final var controller = new Controller(NativeUiController.Activation.STAY, NativeUiScene.parse(envelope.toString(), Set.of()).root());
++        return new Controller(NativeUiController.Activation.STAY, NativeUiScene.parse(envelope.toString(), Set.of()).root());
++    }
++
++    @Test
++    void scrollbarDragContinuesAcrossASceneRefresh() throws Exception {
++        final var controller = scrollingButtons();
 +        controller.replaceRootOnRefresh = true;
 +        withScreen(controller, (game, screen) -> {
 +            assertTrue(screen.mouseClicked(event(196, 10), false));
@@ -24989,7 +25136,7 @@ index 0000000000000000000000000000000000000000..eea303fc6f0ea7a1f2e9edb5227fd7d5
 +        private Inputs values;
 +        private final List<Integer> responses = new ArrayList<>();
 +        private List<NativeUiScene.Node> validated = List.of();
-+        private int refreshes, cancels;
++        private int refreshes, cancels, validations;
 +        private boolean current = true;
 +        private boolean recordFailures;
 +        private final List<RuntimeException> failures = new ArrayList<>();
@@ -25002,7 +25149,10 @@ index 0000000000000000000000000000000000000000..eea303fc6f0ea7a1f2e9edb5227fd7d5
 +        @Override public Inputs inputs() { return this.values; }
 +        @Override public String title() { return ""; }
 +        @Override public NativeUiScene.Node root() { return this.root; }
-+        @Override public void validateVisibleControls() { NativeUiScene.validateVisibleControls(this.root, Set.of()); }
++        @Override public void validateVisibleControls() {
++            this.validations++;
++            NativeUiScene.validateVisibleControls(this.root, Set.of());
++        }
 +        @Override public void validateResponseControls(final List<NativeUiScene.Node> controls) { this.validated = controls; }
 +        @Override public boolean current() { return this.current; }
 +        @Override public Activation activate(final NativeUiScene.Node node) {
