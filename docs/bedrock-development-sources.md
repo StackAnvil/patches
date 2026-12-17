@@ -4,7 +4,7 @@ Use this reference when changing ViaBedrock, the ViaFabricPlus Bedrock add-on, o
 
 ## Choose the protocol version first
 
-The current StackAnvil ViaBedrock checkout targets Bedrock **1.26.70**, network protocol **2259**. The [protocol compatibility patch](../patches/viabedrock/upstreamable/update-java-26-4-and-bedrock-1-26-70.patch) contains the update. Check `BEDROCK_VERSION_NAME` and `BEDROCK_PROTOCOL_VERSION` in `.worktrees/viabedrock` after syncing the stack.
+The current StackAnvil ViaBedrock checkout targets Bedrock **1.26.70**, network protocol **2259**. [ViaBedrock PR #522](https://github.com/ViaVersionAddons/ViaBedrock/pull/522) added support for this version. Check `BEDROCK_VERSION_NAME` and `BEDROCK_PROTOCOL_VERSION` in `.worktrees/viabedrock` after syncing the stack.
 
 [Mojang's 1.26.70 release metadata](https://github.com/Mojang/bedrock-protocol-docs/releases/tag/v1.26.70) identifies protocol 2259. Its schema version label is `1.26.70-beta.0`. Use the network protocol number to match evidence. A preview for another protocol provides leads but requires wire checks.
 
