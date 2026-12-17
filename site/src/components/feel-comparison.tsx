@@ -5,15 +5,16 @@ const presets = [
   {
     label: "Bedrock Feel",
     path: "/assets/cubecraft/bedrock",
-    hand: "The hand sits lower in the frame. Watch the game selector as it comes into view.",
-    inventory: "The recipe search stays open beside your character, armor slots and crafting grid.",
+    hand: "Watch the bare hand low on the right, then look for the wide recipe panel when the inventory opens.",
+    inventory:
+      "Recipe search opens beside the crafting grid. In this capture the bottom row shows the stack count, but several item icons are missing.",
   },
   {
     label: "Java Feel",
     path: "/assets/cubecraft/java",
-    hand: "The hand reaches higher up the screen. Follow the selector as it settles into place.",
+    hand: "The purple sleeve reaches higher into view. The inventory opens in a single window at the center.",
     inventory:
-      "The crafting window sits in the center. The green recipe book opens the recipe list.",
+      "The compact window keeps the hotbar icons visible. The green recipe book opens the recipe list.",
   },
 ];
 
@@ -31,14 +32,14 @@ function LobbyComparison() {
           width="1280"
           height="720"
           loading="lazy"
-          alt="CubeCraft lobby in Java Feel, with a raised hand and shadows across the plaza"
+          alt="CubeCraft lobby in Java Feel, with a compact scoreboard and no floating game signs"
         />
         <img
           src="/assets/cubecraft/bedrock.webp"
           width="1280"
           height="720"
           loading="lazy"
-          alt="The same lobby in Bedrock Feel, with a lower hand and brighter paving"
+          alt="CubeCraft in Bedrock Feel with floating game signs and a larger scoreboard logo"
         />
         <span aria-hidden="true">
           <ChevronsLeftRight size={24} />
@@ -56,8 +57,8 @@ function LobbyComparison() {
         />
       </div>
       <p>
-        Drag the divider across the stone floor to compare the shadows. Move it over the hand on the
-        right to see how its position changes.
+        Drag the divider across the lodge to compare the floating signs. Then look at the light on
+        the snowy hills and the size of the scoreboard.
       </p>
     </figure>
   );
@@ -67,10 +68,17 @@ function PairedClips() {
   const pair = useRef<HTMLDivElement>(null);
   const [playing, setPlaying] = useState(false);
   const [slow, setSlow] = useState(false);
+  const [position, setPosition] = useState(0);
+  const [duration, setDuration] = useState(0);
   const [failed, setFailed] = useState(false);
 
   function clips() {
     return Array.from(pair.current?.querySelectorAll("video") ?? []);
+  }
+
+  function syncDuration() {
+    const length = Math.min(...clips().map((clip) => clip.duration));
+    if (Number.isFinite(length)) setDuration(length);
   }
 
   function pause(reset = false) {
@@ -90,6 +98,7 @@ function PairedClips() {
     if (videos.some((clip) => clip.ended)) {
       for (const clip of videos) clip.currentTime = 0;
     }
+    syncDuration();
     setPlaying(true);
     setFailed(false);
     try {
@@ -109,7 +118,7 @@ function PairedClips() {
   return (
     <div id="feel-motion">
       <header>
-        <h3>Watch the game selector</h3>
+        <h3>From the hotbar to third person</h3>
         <div className="actions">
           <button type="button" className="button forge" onClick={() => void togglePlayback()}>
             {playing ? (
@@ -142,7 +151,30 @@ function PairedClips() {
           </button>
         </div>
       </header>
-      <p>Play both 11-second clips together or switch to half speed for a 22-second view.</p>
+      <p>
+        Play both 20-second clips together. Scrub to 5 seconds for the inventory or 12 seconds for
+        the third-person view.
+      </p>
+      <label data-feel-seek>
+        <span>Both clips</span>
+        <input
+          type="range"
+          min={0}
+          max={duration}
+          step={0.05}
+          disabled={!duration}
+          value={position}
+          aria-label="Seek both clips"
+          onChange={({ currentTarget }) => {
+            const time = currentTarget.valueAsNumber;
+            for (const clip of clips()) clip.currentTime = time;
+            setPosition(time);
+          }}
+        />
+        <span>
+          {Math.floor(position)}s / {Math.round(duration)}s
+        </span>
+      </label>
       {failed && <p role="alert">Playback failed. Open either screenshot for a closer look.</p>}
       <div ref={pair} data-feel-pair>
         {presets.map(({ label, path, hand }) => (
@@ -157,7 +189,14 @@ function PairedClips() {
               src={`${path}.webm`}
               muted
               playsInline
-              preload="none"
+              preload="metadata"
+              onLoadedMetadata={syncDuration}
+              ref={(video) => {
+                if (video?.readyState) syncDuration();
+              }}
+              onTimeUpdate={({ currentTarget }) => {
+                if (currentTarget === clips()[0]) setPosition(currentTarget.currentTime);
+              }}
               onEnded={() => {
                 pause();
               }}
@@ -176,6 +215,156 @@ function Screenshot({ label, path }: { label: string; path: string }) {
       <Expand size={16} aria-hidden="true" />
       Full size
     </a>
+  );
+}
+
+const scenes = [
+  {
+    id: "signs",
+    link: "Game signs",
+    title: "Find the game entrances",
+    width: 800,
+    height: 260,
+    text: [
+      "CubeCraft’s floating signs mark each entrance. Look for EggWars in purple and BedWars in red.",
+      "The signs disappear when custom entity models are off. The small labels above the characters remain visible.",
+    ],
+  },
+  {
+    id: "scoreboard",
+    link: "Scoreboard",
+    title: "Read the lobby scoreboard",
+    width: 360,
+    height: 246,
+    text: [
+      "The large CubeCraft logo sits above the player details. Each line has more space around it.",
+      "The smaller logo and tighter rows leave more of the lobby visible below the scores.",
+    ],
+  },
+  {
+    id: "players",
+    link: "Players",
+    title: "Turn the camera around",
+    width: 800,
+    height: 450,
+    text: [
+      "Look at the blue shirt in the center and the custom outfits around it. Bedrock Feel accepts the server’s skin geometry.",
+      "The same account wears a purple jacket here. Java Feel uses the Java skin and leaves Bedrock skin geometry off.",
+    ],
+  },
+  {
+    id: "hotbar",
+    link: "Hotbar",
+    title: "Follow the items into the inventory",
+    width: 480,
+    height: 112,
+    text: [
+      "The controller, shirt and snowballs all appear on the Bedrock hotbar. Check those first three slots again below.",
+      "The Java hotbar has the same items in the same order. Switching presets keeps the server’s slot assignments.",
+    ],
+  },
+  {
+    id: "inventory",
+    link: "Compare inventories",
+    title: "Open the inventory",
+    width: 860,
+    height: 484,
+    text: presets.map(({ inventory }) => inventory),
+  },
+];
+
+function Scene({ scene }: { scene: (typeof scenes)[number] }) {
+  return (
+    <section id={`feel-${scene.id}`} aria-labelledby={`heading-${scene.id}`} data-feel-scene>
+      <h3 id={`heading-${scene.id}`}>{scene.title}</h3>
+      <div data-feel-pair>
+        {presets.map(({ label, path }, index) => {
+          const image = `${path}-${scene.id}`;
+          return (
+            <figure key={path}>
+              <figcaption>
+                <strong>{label}</strong>
+                <Screenshot label={`${label} ${scene.id}`} path={image} />
+              </figcaption>
+              <img
+                src={`${image}.webp`}
+                loading="lazy"
+                width={scene.width}
+                height={scene.height}
+                alt={`${label} on CubeCraft. ${scene.text[index]}`}
+              />
+              <p>{scene.text[index]}</p>
+            </figure>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+const examples = [
+  {
+    label: "Hotbar and HUD",
+    title: "Keep the hotbar. Switch the scoreboard.",
+    bedrock:
+      "Bedrock draws the hotbar and selected slot. Server titles, chat and the scoreboard use the Bedrock layout.",
+    java: "Java draws the item slots, titles and scoreboard. The server still supplies the scores and messages.",
+    mix: "Start with Java Feel and turn on Bedrock hotbar. The slots change immediately. Turn on Bedrock scoreboard sidebar and rejoin to switch the scores too.",
+  },
+  {
+    label: "Players and mobs",
+    title: "Look past the player skin",
+    bedrock:
+      "The add-on can display Bedrock skin geometry, custom entities, equipment and server animations.",
+    java: "Java uses its own models where it can. A server’s custom character or emote may have no Java equivalent.",
+    mix: "Start with Bedrock Feel and switch off Bedrock player animations. Press F5 to watch your character move while keeping custom skins and models.",
+  },
+  {
+    label: "World effects",
+    title: "Separate the sky from the fog",
+    bedrock: "Bedrock lighting and sky work alongside the server’s fog, particles and sounds.",
+    java: "Java lights the scene and draws the fog. The add-on stops requesting Bedrock particle and sound effects.",
+    mix: "Start with Java Feel and turn on Bedrock lighting and sky. Compare the paving and skyline right away. Rejoin only if you also change fog, sounds or particles.",
+  },
+] as const;
+
+function PresetExamples() {
+  const [selected, setSelected] = useState(0);
+  const example = examples[selected] ?? examples[0];
+  return (
+    <section id="feel-examples" className="shell-width" aria-labelledby="examples-title">
+      <h3 id="examples-title">What changes when you switch?</h3>
+      <fieldset className="actions" aria-label="Choose a preset example">
+        {examples.map(({ label }, index) => (
+          <button
+            key={label}
+            type="button"
+            className="button ghost"
+            aria-pressed={selected === index}
+            onClick={() => {
+              setSelected(index);
+            }}
+          >
+            {label}
+          </button>
+        ))}
+      </fieldset>
+      <div aria-live="polite">
+        <h4>{example.title}</h4>
+        <div data-feel-pair>
+          {presets.map(({ label, path }, index) => (
+            <div key={path}>
+              <strong>{label}</strong>
+              <p>{index === 0 ? example.bedrock : example.java}</p>
+            </div>
+          ))}
+        </div>
+        <p>
+          <strong>Try a custom mix. </strong>
+          {example.mix}
+        </p>
+      </div>
+    </section>
   );
 }
 
@@ -204,43 +393,32 @@ export function FeelComparison() {
       <header className="shell-width">
         <h2 id="feel-title">Bedrock Feel vs. Java Feel</h2>
         <p>
-          One CubeCraft lobby, two ways to play it in Java Edition. Compare the lighting, watch the
-          same item in motion, then open both inventories side by side.
+          Play CubeCraft in Java Edition with either preset. Start with the same view of the lobby,
+          then compare the scoreboard, player skins and inventory.
         </p>
         <nav aria-label="Compare feel presets">
           <a href="#feel-motion">Watch clips</a>
-          <a href="#feel-inventory">Compare inventories</a>
+          {scenes.map(({ id, link }) => (
+            <a key={id} href={`#feel-${id}`}>
+              {link}
+            </a>
+          ))}
+          <a href="#feel-examples">Custom mixes</a>
           <a href="#feel-settings">Explore 27 settings</a>
         </nav>
       </header>
       <LobbyComparison />
       <PairedClips />
-      <div id="feel-inventory">
-        <h3>Open the inventory</h3>
-        <div data-feel-pair>
-          {presets.map(({ label, path, inventory }) => (
-            <figure key={path}>
-              <figcaption>
-                <strong>{label}</strong>
-                <Screenshot label={`${label} inventory`} path={`${path}-inventory`} />
-              </figcaption>
-              <img
-                src={`${path}-inventory.webp`}
-                loading="lazy"
-                width="768"
-                height="432"
-                alt={`${label} on CubeCraft. ${inventory}`}
-              />
-              <p>{inventory}</p>
-            </figure>
-          ))}
-        </div>
-        <p data-feel-note>
-          These captures predate the expanded presets. The lobby uses the same replay for both
-          views. The inventory screens were recorded live on CubeCraft, where some Bedrock hotbar
-          icons were missing.
-        </p>
-      </div>
+      {scenes.map((scene) => (
+        <Scene key={scene.id} scene={scene} />
+      ))}
+      <p className="shell-width" data-feel-note>
+        We recorded both presets live on CubeCraft with the Fabric add-on for Minecraft 26.4. The
+        videos and inventory views come from separate visits. For the divider and game signs, we
+        replayed the Bedrock Feel session in Java Feel to match the camera position. We hid the
+        account name on the scoreboard.
+      </p>
+      <PresetExamples />
       <div id="feel-settings" className="shell-width">
         <h3>Mix your own preset</h3>
         <p>

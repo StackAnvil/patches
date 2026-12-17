@@ -192,16 +192,38 @@ test("the CubeCraft comparison plays and pauses both presets together", async ({
   }
   await comparison.getByRole("button", { name: "Pause both" }).click();
   for (const clip of await clips.all()) await expect(clip).toHaveJSProperty("paused", true);
+  const seek = comparison.getByRole("slider", { name: "Seek both clips" });
+  await expect(seek).toBeEnabled();
+  await seek.press("Home");
+  await seek.press("ArrowRight");
+  for (const clip of await clips.all()) await expect(clip).toHaveJSProperty("currentTime", 0.05);
   await comparison.getByRole("button", { name: "Rewind both" }).click();
   for (const clip of await clips.all()) await expect(clip).toHaveJSProperty("currentTime", 0);
   await comparison.getByRole("link", { name: "Compare inventories" }).click();
-  const inventories = comparison.locator("#feel-inventory img");
-  await expect(inventories).toHaveCount(2);
-  for (const image of await inventories.all()) {
+  const details = comparison.locator("[data-feel-scene] img");
+  await expect(details).toHaveCount(10);
+  for (const image of await details.all()) {
     await image.scrollIntoViewIfNeeded();
-    await expect(image).toHaveJSProperty("naturalWidth", 768);
+    await expect
+      .poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth))
+      .toBeGreaterThan(0);
   }
-  await expect(comparison.getByRole("link", { name: /screenshot/u })).toHaveCount(4);
+  await expect(comparison.getByRole("link", { name: /screenshot/u })).toHaveCount(12);
   await expect(comparison.getByRole("table")).toContainText("Reconnect to apply");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("CubeCraft custom mixes explain what to change and when to reconnect", async ({ page }) => {
+  await page.goto("/#feel-examples");
+  const examples = page.locator("#feel-examples");
+  await expect(examples).toContainText("Bedrock scoreboard sidebar");
+  await examples.getByRole("button", { name: "Players and mobs" }).click();
+  await expect(examples).toContainText("Press F5");
+  await examples.getByRole("button", { name: "World effects" }).click();
+  await expect(examples).toContainText("Rejoin only if");
+  await expect(examples.getByRole("button", { name: "Players and mobs" })).toHaveAttribute(
+    "aria-pressed",
+    "false",
+  );
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
