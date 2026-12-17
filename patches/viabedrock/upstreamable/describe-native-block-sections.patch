@@ -1,0 +1,841 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:34 +0200
+Subject: [PATCH] feat(blocks): describe native block sections
+
+Expose section identifiers and coordinates independently of resource transport.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockIdentifiers.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockIdentifiers.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..75be1495bf5948a72fa3fff3907e0c447af54c4a
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockIdentifiers.java
+@@ -0,0 +1,237 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Objects;
++
++/** Ordered authoritative block identity snapshots and changes for native client effects. */
++public sealed interface NativeBlockIdentifiers permits NativeBlockIdentifiers.Reset, NativeBlockIdentifiers.Section,
++        NativeBlockIdentifiers.Update, NativeBlockIdentifiers.Dictionary, NativeBlockIdentifiers.Forget {
++
++    String CHANNEL = "viabedrock:block_identifiers_v3";
++    int MAX_DICTIONARY_BYTES = 256 * 1024;
++    Type<NativeBlockIdentifiers> TYPE = new Type<>(NativeBlockIdentifiers.class) {
++        @Override
++        public NativeBlockIdentifiers read(final ByteBuf buffer) {
++            if (Types.VAR_INT.readPrimitive(buffer) != 3
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported native block identity message");
++            }
++            final int kind = buffer.readUnsignedByte();
++            final int dimension = Types.VAR_INT.readPrimitive(buffer);
++            return switch (kind) {
++                case 0 -> new Reset(dimension, buffer.readInt(), buffer.readInt(), buffer.readInt());
++                case 1 -> {
++                    final int x = buffer.readInt();
++                    final int y = buffer.readInt();
++                    final int z = buffer.readInt();
++                    final int layer = layer(buffer.readUnsignedByte());
++                    final int count = Types.VAR_INT.readPrimitive(buffer);
++                    if (count <= 0 || count > NativeBlockSection.CELLS) {
++                        throw new IllegalArgumentException("Invalid native block palette count");
++                    }
++                    final int[] palette = new int[count];
++                    for (int index = 0; index < count; index++) {
++                        palette[index] = buffer.readInt();
++                    }
++                    final int length = Types.VAR_INT.readPrimitive(buffer);
++                    if (length < 0 || length > 768) {
++                        throw new IllegalArgumentException("Invalid native block data size");
++                    }
++                    final long[] data = new long[length];
++                    for (int index = 0; index < length; index++) {
++                        data[index] = buffer.readLong();
++                    }
++                    yield new Section(dimension, x, y, z, layer, new NativeBlockSection(palette, data));
++                }
++                case 2 -> new Update(dimension, new BlockPosition(buffer.readInt(), buffer.readInt(), buffer.readInt()),
++                        layer(buffer.readUnsignedByte()), buffer.readInt());
++                case 3 -> new Forget(dimension, buffer.readInt(), buffer.readInt());
++                case 4 -> {
++                    final int count = Types.VAR_INT.readPrimitive(buffer);
++                    if (count < 0 || count > 256) {
++                        throw new IllegalArgumentException("Invalid native block dictionary size");
++                    }
++                    final List<Name> names = new ArrayList<>();
++                    final int start = buffer.readerIndex();
++                    for (int index = 0; index < count; index++) {
++                        final int state = buffer.readInt();
++                        final String identifier = text(buffer);
++                        final int fluidJavaId = buffer.readInt();
++                        final int propertyCount = Types.VAR_INT.readPrimitive(buffer);
++                        if (propertyCount < 0 || propertyCount > 64) {
++                            throw new IllegalArgumentException("Invalid native block property count");
++                        }
++                        final Map<String, String> properties = new HashMap<>();
++                        for (int property = 0; property < propertyCount; property++) {
++                            final String key = text(buffer);
++                            if (properties.put(key, text(buffer)) != null) {
++                                throw new IllegalArgumentException("Duplicate native block property");
++                            }
++                        }
++                        names.add(new Name(state, identifier, properties, fluidJavaId));
++                        if (buffer.readerIndex() - start > MAX_DICTIONARY_BYTES) {
++                            throw new IllegalArgumentException("Native block dictionary exceeds its byte limit");
++                        }
++                    }
++                    yield new Dictionary(dimension, names);
++                }
++                default -> throw new IllegalArgumentException("Unknown native block identity message");
++            };
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final NativeBlockIdentifiers value) {
++            Types.VAR_INT.writePrimitive(buffer, 3);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            buffer.writeByte(value instanceof Reset ? 0 : value instanceof Section ? 1 : value instanceof Update ? 2 : value instanceof Forget ? 3 : 4);
++            Types.VAR_INT.writePrimitive(buffer, value.dimension());
++            if (value instanceof Reset reset) {
++                buffer.writeInt(reset.minY()).writeInt(reset.height()).writeInt(reset.air());
++            } else if (value instanceof Section section) {
++                buffer.writeInt(section.chunkX()).writeInt(section.sectionY()).writeInt(section.chunkZ());
++                buffer.writeByte(section.layer());
++                final int[] palette = section.blocks().palette();
++                Types.VAR_INT.writePrimitive(buffer, palette.length);
++                for (final int state : palette) {
++                    buffer.writeInt(state);
++                }
++                final long[] data = section.blocks().data();
++                Types.VAR_INT.writePrimitive(buffer, data.length);
++                for (final long word : data) {
++                    buffer.writeLong(word);
++                }
++            } else if (value instanceof Update update) {
++                buffer.writeInt(update.position().x()).writeInt(update.position().y()).writeInt(update.position().z());
++                buffer.writeByte(update.layer());
++                buffer.writeInt(update.state());
++            } else if (value instanceof Forget forget) {
++                buffer.writeInt(forget.chunkX()).writeInt(forget.chunkZ());
++            } else if (value instanceof Dictionary dictionary) {
++                Types.VAR_INT.writePrimitive(buffer, dictionary.names().size());
++                for (final Name name : dictionary.names()) {
++                    buffer.writeInt(name.state());
++                    Types.STRING.write(buffer, name.identifier());
++                    buffer.writeInt(name.fluidJavaId());
++                    Types.VAR_INT.writePrimitive(buffer, name.properties().size());
++                    for (final var property : name.properties().entrySet()) {
++                        Types.STRING.write(buffer, property.getKey());
++                        Types.STRING.write(buffer, property.getValue());
++                    }
++                }
++            }
++        }
++    };
++
++    int dimension();
++
++    static int layer(final int layer) {
++        if (layer < 0 || layer > 1) {
++            throw new IllegalArgumentException("Invalid native block layer");
++        }
++        return layer;
++    }
++
++    private static String text(final ByteBuf buffer) {
++        final int bytes = Types.VAR_INT.readPrimitive(buffer);
++        if (bytes < 0 || bytes > 1024 || bytes > buffer.readableBytes()) {
++            throw new IllegalArgumentException("Invalid native block text size");
++        }
++        final String value = buffer.readCharSequence(bytes, StandardCharsets.UTF_8).toString();
++        checkText(value);
++        return value;
++    }
++
++    private static void checkText(final String value) {
++        if (value.length() > 256) {
++            throw new IllegalArgumentException("Native block text exceeds limits");
++        }
++    }
++
++    private static int textSize(final String value) {
++        final int bytes = value.getBytes(StandardCharsets.UTF_8).length;
++        return varIntSize(bytes) + bytes;
++    }
++
++    private static int varIntSize(final int value) {
++        return value < 128 ? 1 : 2;
++    }
++
++    record Reset(int dimension, int minY, int height, int air) implements NativeBlockIdentifiers {
++        public Reset {
++            if ((minY & 15) != 0 || height <= 0 || height > 4096 || (height & 15) != 0
++                    || (long) minY + height > Integer.MAX_VALUE) {
++                throw new IllegalArgumentException("Invalid native block world height");
++            }
++        }
++    }
++
++    record Section(int dimension, int chunkX, int sectionY, int chunkZ, int layer, NativeBlockSection blocks) implements NativeBlockIdentifiers {
++        public Section {
++            NativeBlockIdentifiers.layer(layer);
++            Objects.requireNonNull(blocks);
++        }
++    }
++
++    record Update(int dimension, BlockPosition position, int layer, int state) implements NativeBlockIdentifiers {
++        public Update {
++            NativeBlockIdentifiers.layer(layer);
++            Objects.requireNonNull(position);
++        }
++    }
++
++    record Name(int state, String identifier, Map<String, String> properties, int fluidJavaId) {
++        public Name {
++            checkText(identifier);
++            if (fluidJavaId < -1) {
++                throw new IllegalArgumentException("Invalid native fluid Java state");
++            }
++            properties = Map.copyOf(properties);
++            if (properties.size() > 64) {
++                throw new IllegalArgumentException("Native block properties exceed limits");
++            }
++            properties.forEach((key, value) -> {
++                checkText(key);
++                checkText(value);
++            });
++        }
++
++        public int encodedSize() {
++            int size = 8 + textSize(this.identifier) + varIntSize(this.properties.size());
++            for (final var property : this.properties.entrySet()) {
++                size += textSize(property.getKey()) + textSize(property.getValue());
++            }
++            return size;
++        }
++    }
++
++    record Dictionary(int dimension, List<Name> names) implements NativeBlockIdentifiers {
++        public Dictionary {
++            names = List.copyOf(names);
++            if (names.size() > 256) {
++                throw new IllegalArgumentException("Native block dictionary exceeds limits");
++            }
++            if (names.stream().mapToInt(Name::encodedSize).sum() > MAX_DICTIONARY_BYTES) {
++                throw new IllegalArgumentException("Native block dictionary exceeds its byte limit");
++            }
++        }
++    }
++
++    record Forget(int dimension, int chunkX, int chunkZ) implements NativeBlockIdentifiers {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockSection.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockSection.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec18622630e28857c68a2827755d4a1afd0d24cd
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockSection.java
+@@ -0,0 +1,143 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.libs.fastutil.ints.Int2IntOpenHashMap;
++
++import java.util.Arrays;
++import java.util.function.IntUnaryOperator;
++
++/** Native layer identities retain distinctions lost by the Java block mapping. */
++public final class NativeBlockSection {
++
++    public static final int CELLS = 4096;
++    private final int[] palette;
++    private final long[] data;
++    private final int bits;
++
++    public NativeBlockSection(final int[] palette, final long[] data) {
++        if (palette.length == 0 || palette.length > CELLS) {
++            throw new IllegalArgumentException("Invalid native block palette size");
++        }
++        this.palette = palette.clone();
++        this.bits = bits(palette.length);
++        if (data.length != CELLS * this.bits / 64) {
++            throw new IllegalArgumentException("Invalid native block data length");
++        }
++        this.data = data.clone();
++        for (int index = 0; this.bits != 0 && index < CELLS; index++) {
++            if (this.paletteIndex(index) >= palette.length) {
++                throw new IllegalArgumentException("Native block palette index out of bounds");
++            }
++        }
++    }
++
++    public static NativeBlockSection create(final IntUnaryOperator identifiers) {
++        final int[] palette = new int[CELLS];
++        final Int2IntOpenHashMap indexes = new Int2IntOpenHashMap();
++        indexes.defaultReturnValue(-1);
++        final int[] cells = new int[CELLS];
++        for (int index = 0; index < CELLS; index++) {
++            final int value = identifiers.applyAsInt(index);
++            int paletteIndex = indexes.get(value);
++            if (paletteIndex == -1) {
++                paletteIndex = indexes.size();
++                indexes.put(value, paletteIndex);
++                palette[paletteIndex] = value;
++            }
++            cells[index] = paletteIndex;
++        }
++        return packed(Arrays.copyOf(palette, indexes.size()), index -> cells[index]);
++    }
++
++    public NativeBlockSection with(final int index, final int state) {
++        checkIndex(index);
++        if (this.state(index) == state) {
++            return this;
++        }
++        for (int existing = 0; existing < this.palette.length; existing++) {
++            if (this.palette[existing] == state) {
++                final long[] changed = this.data.clone();
++                put(changed, this.bits, index, existing);
++                return new NativeBlockSection(this.palette, changed);
++            }
++        }
++        // Discard unused states if all 4096 palette slots have already been used.
++        if (this.palette.length == CELLS) {
++            return create(cell -> cell == index ? state : this.state(cell));
++        }
++        final int[] expanded = Arrays.copyOf(this.palette, this.palette.length + 1);
++        final int added = expanded.length - 1;
++        expanded[added] = state;
++        return packed(expanded, cell -> cell == index ? added : this.paletteIndex(cell));
++    }
++
++    public int state(final int index) {
++        checkIndex(index);
++        return this.palette[this.paletteIndex(index)];
++    }
++
++    public int[] palette() {
++        return this.palette.clone();
++    }
++
++    public long[] data() {
++        return this.data.clone();
++    }
++
++    public static int index(final int x, final int y, final int z) {
++        return (y & 15) << 8 | (z & 15) << 4 | x & 15;
++    }
++
++    private static NativeBlockSection packed(final int[] palette, final IntUnaryOperator indexes) {
++        final int bits = bits(palette.length);
++        final long[] data = new long[CELLS * bits / 64];
++        for (int index = 0; index < CELLS; index++) {
++            put(data, bits, index, indexes.applyAsInt(index));
++        }
++        return new NativeBlockSection(palette, data);
++    }
++
++    private int paletteIndex(final int index) {
++        if (this.bits == 0) {
++            return 0;
++        }
++        final int offset = index * this.bits;
++        final int word = offset >>> 6;
++        final int shift = offset & 63;
++        long value = this.data[word] >>> shift;
++        if (shift + this.bits > 64) {
++            value |= this.data[word + 1] << (64 - shift);
++        }
++        return (int) (value & (1L << this.bits) - 1);
++    }
++
++    private static void put(final long[] data, final int bits, final int index, final int value) {
++        if (bits == 0) {
++            return;
++        }
++        final int offset = index * bits;
++        final int word = offset >>> 6;
++        final int shift = offset & 63;
++        final long mask = (1L << bits) - 1;
++        data[word] = data[word] & ~(mask << shift) | (long) value << shift;
++        if (shift + bits > 64) {
++            final int remainder = shift + bits - 64;
++            data[word + 1] = data[word + 1] & ~((1L << remainder) - 1) | (long) value >>> (64 - shift);
++        }
++    }
++
++    private static int bits(final int count) {
++        return count == 1 ? 0 : 32 - Integer.numberOfLeadingZeros(count - 1);
++    }
++
++    private static void checkIndex(final int index) {
++        if (index < 0 || index >= CELLS) {
++            throw new IndexOutOfBoundsException(index);
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockView.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockView.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6838ce64c9796b94d95aad3a739e9452610c597
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockView.java
+@@ -0,0 +1,180 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import java.util.HashMap;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++
++/** A client mirror of both native block layers and state properties, with no reverse Java mapping. */
++public final class NativeBlockView {
++
++    private volatile Snapshot snapshot;
++
++    public synchronized void clear() {
++        this.snapshot = null;
++    }
++
++    public boolean ready() {
++        return this.snapshot != null;
++    }
++
++    public synchronized void accept(final NativeBlockIdentifiers message) {
++        if (message instanceof NativeBlockIdentifiers.Reset reset) {
++            this.snapshot = new Snapshot(reset);
++            return;
++        }
++        final Snapshot current = this.snapshot;
++        if (current != null && message.dimension() == current.world.dimension()) {
++            if (message instanceof NativeBlockIdentifiers.Section section) {
++                final long index = (long) section.sectionY() - (current.world.minY() >> 4);
++                if (index < 0 || index >= current.world.height() >> 4) {
++                    throw new IllegalArgumentException("Native section lies outside the world");
++                }
++                final long key = key(section.chunkX(), section.chunkZ());
++                if (!current.chunks.containsKey(key) && current.chunks.size() >= 8192) {
++                    throw new IllegalArgumentException("Native block view exceeds its chunk limit");
++                }
++                final NativeBlockSection[][] previous = current.chunks.get(key);
++                final NativeBlockSection[][] layers = previous == null
++                        ? new NativeBlockSection[2][current.world.height() >> 4] : copyLayers(previous, section.layer());
++                layers[section.layer()][(int) index] = section.blocks();
++                current.chunks.put(key, layers);
++                changed(current);
++            } else if (message instanceof NativeBlockIdentifiers.Update update) {
++                final var position = update.position();
++                final var layers = current.chunks.get(key(position.x() >> 4, position.z() >> 4));
++                final int index = sectionIndex(current.world, position.y());
++                if (layers != null && index >= 0 && index < layers[update.layer()].length) {
++                    final var replacement = copyLayers(layers, update.layer());
++                    final var sections = replacement[update.layer()];
++                    final var previous = sections[index] != null ? sections[index]
++                            : new NativeBlockSection(new int[]{current.world.air()}, new long[0]);
++                    sections[index] = previous.with(NativeBlockSection.index(position.x(), position.y(), position.z()), update.state());
++                    current.chunks.put(key(position.x() >> 4, position.z() >> 4), replacement);
++                    changed(current);
++                }
++            } else if (message instanceof NativeBlockIdentifiers.Dictionary dictionary) {
++                final Map<Integer, NativeBlockIdentifiers.Name> updates = new HashMap<>();
++                for (final var name : dictionary.names()) {
++                    updates.put(name.state(), name);
++                }
++                int bytes = current.dictionaryBytes;
++                int states = current.names.size();
++                for (final var name : updates.values()) {
++                    final var previous = current.names.get(name.state());
++                    bytes += name.encodedSize() - (previous == null ? 0 : previous.encodedSize());
++                    states += previous == null ? 1 : 0;
++                }
++                if (states > 1_000_000 || bytes > 64 * 1024 * 1024) {
++                    throw new IllegalArgumentException("Native block dictionary exceeds its retained limits");
++                }
++                current.names.putAll(updates);
++                current.dictionaryBytes = bytes;
++            } else if (message instanceof NativeBlockIdentifiers.Forget forget) {
++                current.chunks.remove(key(forget.chunkX(), forget.chunkZ()));
++                changed(current);
++            }
++        }
++    }
++
++    public String block(final int x, final int y, final int z) {
++        final var state = this.state(x, y, z, 0);
++        return state == null || state.identifier().isEmpty() ? null : state.identifier();
++    }
++
++    /** Returns the authoritative state, native air outside loaded data, or null before reset/for unknown IDs. */
++    public NativeBlockIdentifiers.Name state(final int x, final int y, final int z, final int layer) {
++        NativeBlockIdentifiers.layer(layer);
++        return state(this.snapshot, x, y, z, layer);
++    }
++
++    /** Java liquid state selected from native layers, -1 for no fluid, or null for unknown data. */
++    public Integer fluidJavaId(final int x, final int y, final int z) {
++        final Snapshot current = this.snapshot;
++        final var secondary = state(current, x, y, z, 1);
++        if (secondary == null || secondary.identifier().isEmpty()) {
++            return null;
++        }
++        final var selected = secondary.identifier().equals("minecraft:air") ? state(current, x, y, z, 0) : secondary;
++        return selected == null || selected.identifier().isEmpty() ? null : selected.fluidJavaId();
++    }
++
++    private static NativeBlockIdentifiers.Name state(final Snapshot current, final int x, final int y, final int z, final int layer) {
++        if (current == null) {
++            return null;
++        }
++        final var layers = chunk(current, x >> 4, z >> 4);
++        final int index = sectionIndex(current.world, y);
++        // ChunkTracker uses native air outside loaded sections and the dimension's vertical bounds.
++        if (layers == null || index < 0 || index >= layers[layer].length || layers[layer][index] == null) {
++            return current.air;
++        }
++        final int state = layers[layer][index].state(NativeBlockSection.index(x, y, z));
++        return state == current.world.air() ? current.air : current.names.get(state);
++    }
++
++    /**
++     * Fluid rendering reads the same chunk for neighbouring blocks, and ambient block ticks read random positions in
++     * the chunks around the camera. Each map lookup boxes its key, so recent chunks stay in a small table indexed by
++     * their low coordinate bits. Writers publish a chunk before advancing the version, and readers record the version
++     * they read before the lookup, so a cached chunk from an older version is never reused. Entries are immutable,
++     * so a reader on another thread sees either a complete entry or an older one.
++     */
++    private static NativeBlockSection[][] chunk(final Snapshot current, final int chunkX, final int chunkZ) {
++        final long key = key(chunkX, chunkZ);
++        final int slot = (chunkX & 7) | (chunkZ & 7) << 3;
++        final LastChunk last = current.recent[slot];
++        final int version = current.version;
++        if (last != null && last.key == key && last.version == version) {
++            return last.layers;
++        }
++        final var layers = current.chunks.get(key);
++        current.recent[slot] = new LastChunk(key, layers, version);
++        return layers;
++    }
++
++    private static void changed(final Snapshot current) {
++        current.version++;
++    }
++
++    private static int sectionIndex(final NativeBlockIdentifiers.Reset world, final int y) {
++        final long offset = (long) y - world.minY();
++        return offset < 0 || offset >= world.height() ? -1 : (int) (offset >> 4);
++    }
++
++    private static NativeBlockSection[][] copyLayers(final NativeBlockSection[][] previous, final int layer) {
++        final var copy = previous.clone();
++        copy[layer] = previous[layer].clone();
++        return copy;
++    }
++
++    private static long key(final int x, final int z) {
++        // Long.hashCode XORs the coordinates, so nearby chunks collide and the map degrades into tree bins that
++        // compare keys reflectively. An odd multiplier is a bijection, so keys stay unique and spread across bins.
++        return ((long) x << 32 | z & 0xFFFFFFFFL) * 0x9E3779B97F4A7C15L;
++    }
++
++    private record LastChunk(long key, NativeBlockSection[][] layers, int version) {
++    }
++
++    /** Published section arrays and sections are immutable; writers replace only the changed layer. */
++    private static final class Snapshot {
++        private final NativeBlockIdentifiers.Reset world;
++        private final NativeBlockIdentifiers.Name air;
++        private final Map<Long, NativeBlockSection[][]> chunks = new ConcurrentHashMap<>();
++        private final Map<Integer, NativeBlockIdentifiers.Name> names = new ConcurrentHashMap<>();
++        private int dictionaryBytes;
++        private volatile int version;
++        private final LastChunk[] recent = new LastChunk[64];
++
++        private Snapshot(final NativeBlockIdentifiers.Reset world) {
++            this.world = world;
++            this.air = new NativeBlockIdentifiers.Name(world.air(), "minecraft:air", Map.of(), -1);
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockViewTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockViewTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9140b86b29c40272da67ea672cb24e27029ea235
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockViewTest.java
+@@ -0,0 +1,250 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.HashMap;
++import java.util.Map;
++import java.util.Random;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class NativeBlockViewTest {
++
++    @Test
++    void preservesEveryCellAcrossBitWidthsAndPaletteExpansion() {
++        final Random random = new Random(2193);
++        for (final int cardinality : new int[]{1, 2, 3, 17, 257, 4096}) {
++            final int[] expected = new int[4096];
++            for (int index = 0; index < expected.length; index++) {
++                expected[index] = index % cardinality + Integer.MIN_VALUE;
++            }
++            NativeBlockSection section = NativeBlockSection.create(index -> expected[index]);
++            for (int step = 0; step < 24; step++) {
++                final int cell = random.nextInt(4096);
++                final int state = random.nextInt();
++                expected[cell] = state;
++                final NativeBlockSection old = section;
++                section = section.with(cell, state);
++                assertNotEquals(old.state(cell), section.state(cell));
++                for (int index = 0; index < expected.length; index++) {
++                    assertEquals(expected[index], section.state(index));
++                }
++            }
++            final int[] palette = section.palette();
++            final long[] data = section.data();
++            palette[0] = 0;
++            if (data.length > 0) {
++                data[0] = 0;
++            }
++            assertEquals(expected[0], section.state(0));
++        }
++    }
++
++    @Test
++    void mirrorsNegativeCoordinatesChangesUnknownStatesAndDimensionLifecycles() {
++        final NativeBlockView view = new NativeBlockView();
++        assertNull(view.block(-31, -63, -47));
++        view.accept(new NativeBlockIdentifiers.Reset(0, -64, 384, 0));
++        view.accept(new NativeBlockIdentifiers.Dictionary(0, List.of(
++                new NativeBlockIdentifiers.Name(1, "test:native_carrier_a", Map.of("variant", "a"), -1),
++                new NativeBlockIdentifiers.Name(2, "test:native_carrier_b", Map.of("variant", "b"), -1))));
++        view.accept(new NativeBlockIdentifiers.Section(0, -2, -4, -3, 0, NativeBlockSection.create(index -> 1)));
++        final BlockPosition position = new BlockPosition(-31, -63, -47);
++        view.accept(new NativeBlockIdentifiers.Update(1, position, 0, 2));
++        assertEquals("test:native_carrier_a", view.block(-31, -63, -47));
++        view.accept(new NativeBlockIdentifiers.Update(0, position, 0, 2));
++        assertEquals("test:native_carrier_b", view.block(-31, -63, -47));
++        assertEquals("test:native_carrier_a", view.block(-32, -64, -48));
++        view.accept(new NativeBlockIdentifiers.Update(0, position, 0, 3));
++        assertNull(view.block(-31, -63, -47));
++        assertEquals("minecraft:air", view.block(-31, Integer.MAX_VALUE, -47));
++        assertEquals("minecraft:air", view.block(-31, Integer.MIN_VALUE, -47));
++        view.accept(new NativeBlockIdentifiers.Forget(0, -2, -3));
++        assertEquals("minecraft:air", view.block(-31, -63, -47));
++        view.accept(new NativeBlockIdentifiers.Reset(1, 0, 256, 0));
++        view.accept(new NativeBlockIdentifiers.Section(0, -2, 0, -3, 0, NativeBlockSection.create(index -> 1)));
++        assertEquals("minecraft:air", view.block(-31, 1, -47));
++        view.accept(new NativeBlockIdentifiers.Section(1, -2, 0, -3, 0, NativeBlockSection.create(index -> 1)));
++        assertNull(view.block(-31, 1, -47));
++        view.clear();
++        assertFalse(view.ready());
++    }
++
++    @Test
++    void roundtripsAllMessagesWithoutConsumingFollowingFields() {
++        final var section = NativeBlockSection.create(index -> index * 17 - 4096);
++        final List<NativeBlockIdentifiers> messages = List.of(
++                new NativeBlockIdentifiers.Reset(0, -64, 384, 0),
++                new NativeBlockIdentifiers.Dictionary(0, List.of(new NativeBlockIdentifiers.Name(Integer.MIN_VALUE, "test:custom", Map.of("test:mode", "mixed_α"), 1234))),
++                new NativeBlockIdentifiers.Section(0, -5, -4, 7, 1, section),
++                new NativeBlockIdentifiers.Update(0, new BlockPosition(-79, -62, 115), 1, Integer.MAX_VALUE),
++                new NativeBlockIdentifiers.Forget(0, -5, 7));
++        for (final var expected : messages) {
++            final var buffer = Unpooled.buffer();
++            try {
++                NativeBlockIdentifiers.TYPE.write(buffer, expected);
++                buffer.writeInt(0x78563412);
++                final var actual = NativeBlockIdentifiers.TYPE.read(buffer);
++                if (expected instanceof NativeBlockIdentifiers.Section left) {
++                    final var right = (NativeBlockIdentifiers.Section) actual;
++                    assertEquals(left.chunkX(), right.chunkX());
++                    assertEquals(left.sectionY(), right.sectionY());
++                    assertEquals(left.chunkZ(), right.chunkZ());
++                    assertEquals(left.layer(), right.layer());
++                    assertArrayEquals(left.blocks().palette(), right.blocks().palette());
++                    assertArrayEquals(left.blocks().data(), right.blocks().data());
++                } else {
++                    assertEquals(expected, actual);
++                }
++                assertEquals(0x78563412, buffer.readInt());
++                assertEquals(0, buffer.readableBytes());
++            } finally {
++                buffer.release();
++            }
++        }
++    }
++
++    @Test
++    void keepsLayersAndSameNamedStatesIndependentAcrossSnapshotsAndChanges() {
++        final var view = new NativeBlockView();
++        final var primary = new NativeBlockIdentifiers.Name(-17, "test:state", Map.of("variant", "primary"), -1);
++        final var extra = new NativeBlockIdentifiers.Name(41, "test:state", Map.of("variant", "extra", "liquid_depth", "0"), -1);
++        final var changed = new NativeBlockIdentifiers.Name(43, "test:state", Map.of("variant", "changed"), -1);
++        final var position = new BlockPosition(-31, -63, -47);
++        view.accept(new NativeBlockIdentifiers.Reset(0, -64, 384, Integer.MIN_VALUE));
++        view.accept(new NativeBlockIdentifiers.Dictionary(0, List.of(primary, extra, changed)));
++        view.accept(new NativeBlockIdentifiers.Section(0, -2, -4, -3, 0, NativeBlockSection.create(index -> -17)));
++        assertEquals(Integer.MIN_VALUE, view.state(-31, -63, -47, 1).state());
++        // An extra-layer update also works when its all-air section has no explicit palette yet.
++        view.accept(new NativeBlockIdentifiers.Update(0, position, 1, 41));
++        assertEquals(primary, view.state(-31, -63, -47, 0));
++        assertEquals(extra, view.state(-31, -63, -47, 1));
++        assertEquals(Integer.MIN_VALUE, view.state(-32, -64, -48, 1).state());
++        view.accept(new NativeBlockIdentifiers.Section(0, -2, -4, -3, 1, NativeBlockSection.create(index -> 41)));
++        view.accept(new NativeBlockIdentifiers.Update(0, position, 0, 43));
++        assertEquals(changed, view.state(-31, -63, -47, 0));
++        assertEquals(extra, view.state(-31, -63, -47, 1));
++        assertEquals(primary.identifier(), view.block(-31, -63, -47));
++        view.accept(new NativeBlockIdentifiers.Update(1, position, 1, 43));
++        assertEquals(extra, view.state(-31, -63, -47, 1));
++        view.accept(new NativeBlockIdentifiers.Forget(0, -2, -3));
++        for (int layer = 0; layer < 2; layer++) {
++            assertEquals(Integer.MIN_VALUE, view.state(-31, -63, -47, layer).state());
++        }
++        view.accept(new NativeBlockIdentifiers.Reset(1, -64, 384, 19));
++        view.accept(new NativeBlockIdentifiers.Section(1, -2, -4, -3, 1, NativeBlockSection.create(index -> 41)));
++        assertNull(view.state(-31, -63, -47, 1));
++        assertEquals(19, view.state(-31, -63, -47, 0).state());
++    }
++
++    @Test
++    void selectsTheNativeFluidLayerWithoutInferringFromTheJavaCarrier() {
++        final var view = new NativeBlockView();
++        final var position = new BlockPosition(-17, -1, -33);
++        final var definitions = List.of(
++                new NativeBlockIdentifiers.Name(0, "minecraft:air", Map.of(), -1),
++                new NativeBlockIdentifiers.Name(1, "minecraft:bedrock", Map.of(), -1),
++                new NativeBlockIdentifiers.Name(2, "minecraft:water", Map.of("liquid_depth", "0"), 100),
++                new NativeBlockIdentifiers.Name(3, "minecraft:flowing_water", Map.of("liquid_depth", "5"), 105),
++                new NativeBlockIdentifiers.Name(4, "minecraft:lava", Map.of("liquid_depth", "8"), 208),
++                new NativeBlockIdentifiers.Name(5, "minecraft:snow_layer", Map.of(), -1),
++                new NativeBlockIdentifiers.Name(6, "minecraft:air", Map.of(), -1));
++        assertNull(view.fluidJavaId(position.x(), position.y(), position.z()));
++        view.accept(new NativeBlockIdentifiers.Reset(0, -64, 384, 0));
++        view.accept(new NativeBlockIdentifiers.Dictionary(0, definitions));
++        view.accept(new NativeBlockIdentifiers.Section(0, -2, -1, -3, 0, NativeBlockSection.create(index -> 0)));
++        for (final var primary : definitions) {
++            for (final var secondary : definitions) {
++                view.accept(new NativeBlockIdentifiers.Update(0, position, 0, primary.state()));
++                view.accept(new NativeBlockIdentifiers.Update(0, position, 1, secondary.state()));
++                final var selected = secondary.identifier().equals("minecraft:air") ? primary : secondary;
++                assertEquals(selected.fluidJavaId(), view.fluidJavaId(position.x(), position.y(), position.z()));
++                assertEquals(-1, view.fluidJavaId(position.x(), -65, position.z()));
++                assertEquals(-1, view.fluidJavaId(position.x(), 320, position.z()));
++                assertEquals(-1, view.fluidJavaId(0, position.y(), 0));
++            }
++        }
++        view.accept(new NativeBlockIdentifiers.Update(0, position, 1, Integer.MIN_VALUE));
++        assertNull(view.fluidJavaId(position.x(), position.y(), position.z()));
++        view.accept(new NativeBlockIdentifiers.Dictionary(0, List.of(
++                new NativeBlockIdentifiers.Name(Integer.MIN_VALUE, "", Map.of(), -1))));
++        assertNull(view.fluidJavaId(position.x(), position.y(), position.z()));
++        view.accept(new NativeBlockIdentifiers.Forget(0, -2, -3));
++        assertEquals(-1, view.fluidJavaId(position.x(), position.y(), position.z()));
++        view.clear();
++        assertNull(view.fluidJavaId(position.x(), position.y(), position.z()));
++    }
++
++    @Test
++    void boundsDictionaryBytesAndCopiesStateProperties() {
++        final Map<String, String> properties = new HashMap<>();
++        for (int index = 0; index < 64; index++) {
++            properties.put("€".repeat(250) + index, "€".repeat(256));
++        }
++        final var name = new NativeBlockIdentifiers.Name(17, "test:block", properties, -1);
++        properties.clear();
++        assertEquals(64, name.properties().size());
++        final var buffer = Unpooled.buffer();
++        try {
++            final var accepted = new NativeBlockIdentifiers.Dictionary(0, List.of(name, name));
++            NativeBlockIdentifiers.TYPE.write(buffer, accepted);
++            assertEquals(accepted, NativeBlockIdentifiers.TYPE.read(buffer));
++            assertTrue(name.encodedSize() * 3 > NativeBlockIdentifiers.MAX_DICTIONARY_BYTES);
++            assertThrows(IllegalArgumentException.class, () -> new NativeBlockIdentifiers.Dictionary(0, List.of(name, name, name)));
++            buffer.clear();
++            Types.VAR_INT.writePrimitive(buffer, 3);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            buffer.writeByte(4);
++            Types.VAR_INT.writePrimitive(buffer, 0);
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            buffer.writeInt(17);
++            Types.STRING.write(buffer, "test:block");
++            buffer.writeInt(-1);
++            Types.VAR_INT.writePrimitive(buffer, 65);
++            assertThrows(IllegalArgumentException.class, () -> NativeBlockIdentifiers.TYPE.read(buffer));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void rejectsInvalidPackedIndexesDimensionsAndUnboundedWireCounts() {
++        assertThrows(IllegalArgumentException.class, () -> new NativeBlockSection(new int[0], new long[0]));
++        assertThrows(IllegalArgumentException.class, () -> new NativeBlockSection(new int[]{1, 2}, new long[0]));
++        final long[] invalid = new long[128];
++        invalid[0] = 3;
++        assertThrows(IllegalArgumentException.class, () -> new NativeBlockSection(new int[]{1, 2, 3}, invalid));
++        assertThrows(IllegalArgumentException.class, () -> new NativeBlockIdentifiers.Reset(0, -63, 384, 0));
++        assertThrows(IllegalArgumentException.class, () -> new NativeBlockIdentifiers.Reset(0, -64, 4097, 0));
++        assertThrows(IllegalArgumentException.class, () -> new NativeBlockIdentifiers.Section(0, 0, 0, 0, 2,
++                NativeBlockSection.create(index -> 0)));
++        assertThrows(IllegalArgumentException.class, () -> new NativeBlockIdentifiers.Update(0, new BlockPosition(0, 0, 0), -1, 0));
++        final var buffer = Unpooled.buffer();
++        try {
++            Types.VAR_INT.writePrimitive(buffer, 3);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION + 1);
++            assertThrows(IllegalArgumentException.class, () -> NativeBlockIdentifiers.TYPE.read(buffer));
++            buffer.clear();
++            Types.VAR_INT.writePrimitive(buffer, 3);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            buffer.writeByte(1);
++            Types.VAR_INT.writePrimitive(buffer, 0);
++            buffer.writeInt(0).writeInt(0).writeInt(0).writeByte(0);
++            Types.VAR_INT.writePrimitive(buffer, 4097);
++            assertThrows(IllegalArgumentException.class, () -> NativeBlockIdentifiers.TYPE.read(buffer));
++        } finally {
++            buffer.release();
++        }
++    }
++
++}

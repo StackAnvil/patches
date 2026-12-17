@@ -1,0 +1,1001 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:35 +0200
+Subject: [PATCH] feat(blocks): resolve runtime block palettes
+
+Map block item states to runtime identifiers before selecting their visuals.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemDescriptor.java b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemDescriptor.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd235231f3bb86ecdc28e5e6ee0688d8470d6f8e
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemDescriptor.java
+@@ -0,0 +1,29 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.chunk.blockstate;
++
++/** Native BlockLegacy identity and the auxiliary value stored by its canonical palette entry. */
++public record BlockItemDescriptor(int legacyId, short auxiliary) {
++
++    public BlockItemDescriptor {
++        if (legacyId < 0 || legacyId > 0xFFFF) {
++            throw new IllegalArgumentException("Block legacy ID must fit an unsigned short");
++        }
++    }
++
++    public int numericItemId() {
++        return numericItemId(this.legacyId);
++    }
++
++    /** Numeric ownership does not depend on an archetype's auxiliary encoding. */
++    public static int numericItemId(final int legacyId) {
++        if (legacyId < 0 || legacyId > 0xFFFF) {
++            throw new IllegalArgumentException("Block legacy ID must fit an unsigned short");
++        }
++        return legacyId <= 255 ? legacyId : (255 - legacyId) & 0xFFFF;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemDescriptors.java b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemDescriptors.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2d290afe63e5752154862da017471fb70ebba55c
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemDescriptors.java
+@@ -0,0 +1,141 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.chunk.blockstate;
++
++import com.viaversion.nbt.tag.IntTag;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import net.raphimc.viabedrock.api.model.BedrockBlockState;
++import net.raphimc.viabedrock.api.model.BlockState;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.IdentityHashMap;
++import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++
++/** Canonical block-item metadata, independent of connection runtime IDs and saved-item auxiliary lookup. */
++public final class BlockItemDescriptors {
++
++    private static final Map<String, List<String>> PROPERTY_VALUES = loadPropertyValues();
++
++    private final Map<BlockState, BlockItemDescriptor> builtin;
++    private final Map<BlockState, BlockItemDescriptor> custom;
++
++    public BlockItemDescriptors(final List<BedrockBlockState> palette, final Map<BlockState, BlockItemDescriptor> custom) {
++        final Map<String, List<BedrockBlockState>> groups = new LinkedHashMap<>();
++        final Set<BlockState> registered = Collections.newSetFromMap(new IdentityHashMap<>());
++        registered.addAll(palette);
++        for (final BedrockBlockState state : palette) {
++            if (state.blockStateTag().get("block_id") instanceof IntTag) {
++                groups.computeIfAbsent(state.namespacedIdentifier(), ignored -> new ArrayList<>()).add(state);
++            }
++        }
++        final Map<BlockState, BlockItemDescriptor> builtin = new HashMap<>();
++        for (final List<BedrockBlockState> states : groups.values()) {
++            appendBuiltin(states, builtin);
++        }
++        final Map<BlockState, BlockItemDescriptor> ownedCustom = new IdentityHashMap<>();
++        for (final var entry : custom.entrySet()) {
++            if (!registered.contains(entry.getKey()) || groups.containsKey(entry.getKey().namespacedIdentifier())) {
++                throw new IllegalArgumentException("Custom descriptor must refer to a registered custom state");
++            }
++            ownedCustom.put(entry.getKey(), entry.getValue());
++        }
++        this.builtin = Map.copyOf(builtin);
++        this.custom = Collections.unmodifiableMap(ownedCustom);
++    }
++
++    public BlockItemDescriptor resolve(final BlockState state) {
++        if (state == null) {
++            return null;
++        }
++        final BlockItemDescriptor custom = this.custom.get(state);
++        return custom != null ? custom : this.builtin.get(state);
++    }
++
++    private static void appendBuiltin(final List<BedrockBlockState> states, final Map<BlockState, BlockItemDescriptor> result) {
++        final BedrockBlockState first = states.getFirst();
++        final int legacyId = first.blockStateTag().getIntTag("block_id").asInt();
++        final List<Domain> domains = new ArrayList<>();
++        for (final String property : first.properties().keySet()) {
++            final Set<String> observed = new LinkedHashSet<>();
++            int firstChange = states.size();
++            for (int index = 0; index < states.size(); index++) {
++                final String value = states.get(index).properties().get(property);
++                if (observed.add(value) && observed.size() == 2) {
++                    firstChange = index;
++                }
++            }
++            final List<String> values = PROPERTY_VALUES.get(property);
++            if (values == null || observed.size() > values.size()
++                    || !List.copyOf(observed).equals(values.subList(0, observed.size()))) {
++                throw new IllegalStateException("Unexpected canonical block property domain: " + property);
++            }
++            domains.add(new Domain(property, values.subList(0, observed.size()), firstChange));
++        }
++        // The bundled palette follows native auxiliary order. The first changing
++        // domain owns the low bits; non-power-of-two domains leave sparse slots.
++        domains.sort(Comparator.comparingInt(Domain::firstChange));
++        final Map<String, Integer> shifts = new HashMap<>();
++        int bits = 0;
++        for (final Domain domain : domains) {
++            shifts.put(domain.name, bits);
++            bits += 32 - Integer.numberOfLeadingZeros(domain.values.size() - 1);
++        }
++        if (bits > 16) {
++            throw new IllegalStateException("Canonical block metadata exceeds an unsigned short");
++        }
++        int previous = -1;
++        for (final BedrockBlockState state : states) {
++            if (state.blockStateTag().getIntTag("block_id").asInt() != legacyId
++                    || !state.properties().keySet().equals(first.properties().keySet())) {
++                throw new IllegalStateException("Inconsistent canonical block palette");
++            }
++            int auxiliary = 0;
++            for (final Domain domain : domains) {
++                auxiliary |= domain.values.indexOf(state.properties().get(domain.name)) << shifts.get(domain.name);
++            }
++            if (auxiliary <= previous) {
++                throw new IllegalStateException("Canonical block palette is outside auxiliary order");
++            }
++            result.put(state, new BlockItemDescriptor(legacyId, (short) auxiliary));
++            previous = auxiliary;
++        }
++    }
++
++    private static Map<String, List<String>> loadPropertyValues() {
++        try (var stream = BlockItemDescriptors.class.getResourceAsStream("/assets/viabedrock/data/bedrock/block_property_values.json")) {
++            if (stream == null) {
++                throw new IllegalStateException("Missing native block property values");
++            }
++            final var data = JsonParser.parseReader(new InputStreamReader(stream, StandardCharsets.UTF_8)).getAsJsonObject();
++            if (data.get("format").getAsInt() != 1 || data.get("protocol").getAsInt() != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalStateException("Native block property values do not match the target protocol");
++            }
++            final Map<String, List<String>> values = new HashMap<>();
++            for (final var entry : data.getAsJsonObject("properties").entrySet()) {
++                final List<String> domain = new ArrayList<>();
++                entry.getValue().getAsJsonArray().forEach(value -> domain.add(value.getAsString()));
++                values.put(entry.getKey(), List.copyOf(domain));
++            }
++            return Map.copyOf(values);
++        } catch (final IOException error) {
++            throw new IllegalStateException("Failed to load native block property values", error);
++        }
++    }
++
++    private record Domain(String name, List<String> values, int firstChange) { }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemStates.java b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemStates.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..492e3ed4097ce442dd3d16e7c9b774bdebd876bf
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemStates.java
+@@ -0,0 +1,134 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.chunk.blockstate;
++
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import net.raphimc.viabedrock.api.model.BedrockBlockState;
++import net.raphimc.viabedrock.api.model.BlockState;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.nio.charset.StandardCharsets;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++/** Resolves a block item's legacy auxiliary value before concrete descriptor conversion. */
++public final class BlockItemStates {
++
++    private static final Definitions DEFINITIONS = loadDefinitions();
++
++    private final BlockRegistryNames names;
++    private final Map<String, BedrockBlockState> defaults;
++    private final Map<String, Map<Short, BedrockBlockState>> auxiliary;
++    private final Map<String, Integer> legacyIds;
++    private final Map<Integer, BedrockBlockState> legacyStates;
++    private final Map<String, Map<Short, BedrockBlockState>> cache = new HashMap<>();
++
++    public BlockItemStates(final List<BedrockBlockState> palette, final BlockRegistryNames names,
++                           final BlockItemDescriptors descriptors, final Map<String, Integer> legacyIds,
++                           final Map<Integer, BedrockBlockState> legacyStates) {
++        this.names = names;
++        this.legacyIds = Map.copyOf(legacyIds);
++        final Map<BlockState, BedrockBlockState> registered = new HashMap<>();
++        final Map<String, BedrockBlockState> defaults = new HashMap<>();
++        for (final BedrockBlockState state : palette) {
++            // Unmodeled custom archetypes must not acquire a generic default.
++            if (descriptors.resolve(state) != null) {
++                registered.putIfAbsent(state, state);
++                defaults.putIfAbsent(state.namespacedIdentifier(), state);
++            }
++        }
++        DEFINITIONS.defaults.forEach((name, state) -> {
++            if (defaults.containsKey(name)) {
++                defaults.put(name, requireRegistered(registered, state));
++            }
++        });
++        final Map<Integer, BedrockBlockState> canonicalLegacy = new HashMap<>();
++        legacyStates.forEach((id, state) -> canonicalLegacy.put(id, requireRegistered(registered, state)));
++        this.legacyStates = Map.copyOf(canonicalLegacy);
++        this.defaults = Map.copyOf(defaults);
++        final Map<String, Map<Short, BedrockBlockState>> auxiliary = new HashMap<>();
++        DEFINITIONS.auxiliary.forEach((name, variants) -> {
++            if (!defaults.containsKey(name)) {
++                return;
++            }
++            final Map<Short, BedrockBlockState> resolved = new HashMap<>();
++            variants.forEach((metadata, state) -> resolved.put(metadata, requireRegistered(registered, state)));
++            auxiliary.put(name, Map.copyOf(resolved));
++        });
++        this.auxiliary = Map.copyOf(auxiliary);
++    }
++
++    public BedrockBlockState resolve(final String identifier, final short metadata) {
++        final String registered = this.names.resolve(identifier);
++        if (registered == null) {
++            return null;
++        }
++        final BedrockBlockState fallback = this.defaults.get(registered);
++        if (fallback == null || metadata < 0 || metadata > 63 || !registered.startsWith("minecraft:")) {
++            return fallback;
++        }
++        return this.cache.computeIfAbsent(registered, ignored -> new HashMap<>())
++                .computeIfAbsent(metadata, ignored -> this.resolveUncached(registered, metadata, fallback));
++    }
++
++    private BedrockBlockState resolveUncached(final String identifier, final short metadata, final BedrockBlockState fallback) {
++        final BedrockBlockState variant = this.auxiliary.getOrDefault(identifier, Map.of()).get(metadata);
++        if (variant != null) {
++            return variant;
++        }
++        // Serialization names select the legacy-data conversion, independently
++        // of primary-name and registry-alias lookup above.
++        final String legacyName = DEFINITIONS.legacyNames.getOrDefault(identifier, identifier);
++        final Integer legacyId = this.legacyIds.get(legacyName);
++        return legacyId != null ? this.legacyStates.getOrDefault(legacyId << 6 | metadata, fallback) : fallback;
++    }
++
++    private static BedrockBlockState requireRegistered(final Map<BlockState, BedrockBlockState> registered, final BlockState state) {
++        final BedrockBlockState resolved = registered.get(state);
++        if (resolved == null) {
++            throw new IllegalStateException("Unregistered block item state: " + state.toBlockStateString());
++        }
++        return resolved;
++    }
++
++    private static Definitions loadDefinitions() {
++        try (var stream = BlockItemStates.class.getResourceAsStream("/assets/viabedrock/data/bedrock/block_item_states.json")) {
++            if (stream == null) {
++                throw new IllegalStateException("Missing block item state definitions");
++            }
++            final var data = JsonParser.parseReader(new InputStreamReader(stream, StandardCharsets.UTF_8)).getAsJsonObject();
++            if (data.get("format").getAsInt() != 1 || data.get("protocol").getAsInt() != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalStateException("Block item state definitions do not match the target protocol");
++            }
++            final Map<String, BlockState> defaults = new HashMap<>();
++            data.getAsJsonObject("defaults").entrySet().forEach(entry -> defaults.put(entry.getKey(), BlockState.fromString(entry.getValue().getAsString())));
++            final Map<String, Map<Short, BlockState>> auxiliary = new HashMap<>();
++            data.getAsJsonObject("auxiliary").entrySet().forEach(entry -> {
++                final Map<Short, BlockState> variants = new HashMap<>();
++                entry.getValue().getAsJsonObject().entrySet().forEach(variant -> {
++                    final short metadata = Short.parseShort(variant.getKey());
++                    if (metadata < 0 || metadata > 63) {
++                        throw new IllegalStateException("Block item auxiliary value is outside the native cache range");
++                    }
++                    variants.put(metadata, BlockState.fromString(variant.getValue().getAsString()));
++                });
++                auxiliary.put(entry.getKey(), Map.copyOf(variants));
++            });
++            final Map<String, String> legacyNames = new HashMap<>();
++            data.getAsJsonObject("legacyNames").entrySet().forEach(entry -> legacyNames.put(entry.getKey(), entry.getValue().getAsString()));
++            return new Definitions(Map.copyOf(defaults), Map.copyOf(auxiliary), Map.copyOf(legacyNames));
++        } catch (final IOException error) {
++            throw new IllegalStateException("Failed to load block item state definitions", error);
++        }
++    }
++
++    private record Definitions(Map<String, BlockState> defaults, Map<String, Map<Short, BlockState>> auxiliary,
++                               Map<String, String> legacyNames) { }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNames.java b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNames.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..48aa5dd450c23eeedd673aacc0dceb030a185c9e
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNames.java
+@@ -0,0 +1,146 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.chunk.blockstate;
++
++import com.viaversion.viaversion.libs.gson.JsonParser;
++
++import java.io.IOException;
++import java.io.InputStreamReader;
++import java.nio.charset.StandardCharsets;
++import java.util.Arrays;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.TreeSet;
++import java.util.function.Function;
++
++/** Resolves native primary registrations before aliases and namespace fallback. */
++public final class BlockRegistryNames {
++
++    private static final Map<String, String> BUILTIN_ALIASES = loadAliases();
++    private static final Map<String, List<String>> RESTRICTION_GROUPS = loadRestrictionGroups();
++
++    private final Set<String> primary;
++    private final Map<String, String> aliases;
++    private final Set<String> namespaces;
++
++    public BlockRegistryNames(final Collection<String> primary) {
++        this(primary, BUILTIN_ALIASES);
++    }
++
++    public BlockRegistryNames(final Collection<String> primary, final Map<String, String> aliases) {
++        this.primary = Set.copyOf(primary);
++        this.aliases = Map.copyOf(aliases);
++        final Set<String> namespaces = new TreeSet<>((first, second) -> Arrays.compareUnsigned(
++                first.getBytes(StandardCharsets.UTF_8), second.getBytes(StandardCharsets.UTF_8)));
++        for (final String identifier : this.primary) {
++            final int separator = identifier.indexOf(':');
++            if (separator >= 0) {
++                namespaces.add(identifier.substring(0, separator));
++            }
++        }
++        this.namespaces = Collections.unmodifiableSet(namespaces);
++    }
++
++    /** Legacy group names use their exact qualified spelling before individual Block lookup. */
++    public boolean isRestrictionGroup(final String identifier) {
++        return RESTRICTION_GROUPS.containsKey(identifier);
++    }
++
++    public String resolve(final String identifier) {
++        if (this.primary.contains(identifier)) {
++            return identifier;
++        }
++        final StringBuilder folded = new StringBuilder(identifier.length());
++        for (int index = 0; index < identifier.length(); index++) {
++            final char value = identifier.charAt(index);
++            folded.append(value >= 'A' && value <= 'Z' ? (char) (value + 'a' - 'A') : value);
++        }
++        final String normalized = folded.toString();
++        final boolean qualified = normalized.indexOf(':') >= 0;
++        final String name = qualified ? normalized : "minecraft:" + normalized;
++        if (this.primary.contains(name)) {
++            return name;
++        }
++        final String alias = this.aliases.get(name);
++        if (alias != null && this.primary.contains(alias)) {
++            return alias;
++        }
++        if (!qualified) {
++            for (final String namespace : this.namespaces) {
++                final String candidate = namespace + ':' + normalized;
++                if (this.primary.contains(candidate)) {
++                    return candidate;
++                }
++            }
++        }
++        return null;
++    }
++
++    /** Exact legacy groups precede normal registered Block lookup, including its name normalization. */
++    public Set<String> restrictionBlocks(final String[] identifiers) {
++        return this.restrictionBlocks(identifiers, this::resolve);
++    }
++
++    Set<String> restrictionBlocks(final String[] identifiers, final Function<String, String> lookup) {
++        final Set<String> result = new HashSet<>();
++        for (final String identifier : identifiers) {
++            final String qualified = identifier.indexOf(':') >= 0 ? identifier : "minecraft:" + identifier;
++            final List<String> group = RESTRICTION_GROUPS.get(qualified);
++            if (group != null) {
++                for (final String member : group) {
++                    final String resolved = lookup.apply(member);
++                    if (resolved == null) {
++                        break;
++                    }
++                    result.add(resolved);
++                }
++            } else {
++                final String resolved = lookup.apply(qualified);
++                if (resolved != null) {
++                    result.add(resolved);
++                }
++            }
++        }
++        return Set.copyOf(result);
++    }
++
++    private static Map<String, List<String>> loadRestrictionGroups() {
++        final String path = "/assets/viabedrock/data/bedrock/block_restriction_groups.json";
++        try (var input = BlockRegistryNames.class.getResourceAsStream(path)) {
++            if (input == null) {
++                throw new IllegalStateException("Missing native block restriction groups");
++            }
++            final var json = JsonParser.parseReader(new InputStreamReader(input, StandardCharsets.UTF_8)).getAsJsonObject();
++            final Map<String, List<String>> groups = new HashMap<>();
++            json.entrySet().forEach(entry -> groups.put(entry.getKey(), entry.getValue().getAsJsonArray().asList()
++                    .stream().map(value -> value.getAsString()).toList()));
++            return Map.copyOf(groups);
++        } catch (final IOException error) {
++            throw new IllegalStateException("Failed to load native block restriction groups", error);
++        }
++    }
++
++    private static Map<String, String> loadAliases() {
++        final String path = "/assets/viabedrock/data/bedrock/block_registry_aliases.json";
++        try (var input = BlockRegistryNames.class.getResourceAsStream(path)) {
++            if (input == null) {
++                throw new IllegalStateException("Missing native block registry aliases");
++            }
++            final var json = JsonParser.parseReader(new InputStreamReader(input, StandardCharsets.UTF_8)).getAsJsonObject();
++            final Map<String, String> aliases = new HashMap<>();
++            json.entrySet().forEach(entry -> aliases.put(entry.getKey(), entry.getValue().getAsString()));
++            return Map.copyOf(aliases);
++        } catch (final IOException error) {
++            throw new IllegalStateException("Failed to load native block registry aliases", error);
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/RuntimeBlockPalette.java b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/RuntimeBlockPalette.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..72d7bd191c4798e5c8a71d6d3be0c052e18f1448
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/RuntimeBlockPalette.java
+@@ -0,0 +1,68 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.chunk.blockstate;
++
++import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectMap;
++import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectOpenHashMap;
++import net.raphimc.viabedrock.api.model.BedrockBlockState;
++import net.raphimc.viabedrock.api.model.BlockState;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.IdentityHashMap;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++/** Runtime slots retain their state objects even when several slots serialize equally. */
++public final class RuntimeBlockPalette {
++
++    private final Int2ObjectMap<BedrockBlockState> states;
++    private final Map<BlockState, Integer> identifiers;
++    private final Map<BedrockBlockState, Integer> registeredIdentifiers;
++    private final List<Registration> registrations;
++
++    public RuntimeBlockPalette(final List<BedrockBlockState> palette, final boolean hashedIdentifiers) {
++        this.states = new Int2ObjectOpenHashMap<>(palette.size());
++        final Map<BlockState, Integer> identifiers = new HashMap<>();
++        final Map<BedrockBlockState, Integer> registeredIdentifiers = new IdentityHashMap<>();
++        final List<Registration> registrations = new ArrayList<>(palette.size());
++        for (int index = 0; index < palette.size(); index++) {
++            final BedrockBlockState state = palette.get(index);
++            int identifier = hashedIdentifiers ? state.blockStateTag().getIntTag("network_id").asInt() : index;
++            while (hashedIdentifiers && this.states.containsKey(identifier)) {
++                identifier++;
++            }
++            this.states.put(identifier, state);
++            identifiers.put(state, identifier);
++            registeredIdentifiers.put(state, identifier);
++            registrations.add(new Registration(identifier, state));
++        }
++        this.identifiers = Map.copyOf(identifiers);
++        this.registeredIdentifiers = Collections.unmodifiableMap(registeredIdentifiers);
++        this.registrations = List.copyOf(registrations);
++    }
++
++    public BedrockBlockState state(final int identifier) {
++        return this.states.get(identifier);
++    }
++
++    public int identifier(final BlockState state) {
++        return state != null ? this.identifiers.getOrDefault(state, -1) : -1;
++    }
++
++    /** Resolve an owned native state object without collapsing equal serialized states. */
++    public int registeredIdentifier(final BedrockBlockState state) {
++        return this.registeredIdentifiers.getOrDefault(state, -1);
++    }
++
++    public List<Registration> registrations() {
++        return this.registrations;
++    }
++
++    public record Registration(int identifier, BedrockBlockState state) { }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemDescriptorsTest.java b/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemDescriptorsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..56bc85da9c0736fd5b27ea7a8122397948e0b834
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemDescriptorsTest.java
+@@ -0,0 +1,119 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.chunk.blockstate;
++
++import com.viaversion.nbt.io.NBTIO;
++import com.viaversion.nbt.limiter.TagLimiter;
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import net.raphimc.viabedrock.api.model.BedrockBlockState;
++import net.raphimc.viabedrock.api.model.BlockState;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++
++import java.io.DataInputStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.IdentityHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.zip.GZIPInputStream;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class BlockItemDescriptorsTest {
++
++    @Test
++    void blockItemNumbersPreserveUnsignedLegacyBoundaries() {
++        final int[] legacy = {0, 1, 255, 256, 32768, 65535};
++        final int[] item = {0, 1, 255, 65535, 33023, 256};
++        for (int index = 0; index < legacy.length; index++) {
++            assertEquals(item[index], new BlockItemDescriptor(legacy[index], (short) 0).numericItemId());
++            assertEquals(item[index], BlockItemDescriptor.numericItemId(legacy[index]));
++        }
++        assertThrows(IllegalArgumentException.class, () -> new BlockItemDescriptor(-1, (short) 0));
++        assertThrows(IllegalArgumentException.class, () -> new BlockItemDescriptor(65536, (short) 0));
++        assertThrows(IllegalArgumentException.class, () -> BlockItemDescriptor.numericItemId(-1));
++        assertThrows(IllegalArgumentException.class, () -> BlockItemDescriptor.numericItemId(65536));
++    }
++
++    @Test
++    void reconstructsSparseMetadataFromThePinnedCanonicalPalette() throws Exception {
++        final var palette = palette();
++        final var descriptors = new BlockItemDescriptors(palette, Map.of());
++        assertEquals(new BlockItemDescriptor(395, (short) 8), descriptors.resolve(BlockState.fromString(
++                "minecraft:acacia_button[button_pressed_bit=1,facing_direction=0]")));
++        assertEquals(new BlockItemDescriptor(53, (short) 35), descriptors.resolve(BlockState.fromString(
++                "minecraft:oak_stairs[minecraft:corner=outer_right,upside_down_bit=0,weirdo_direction=3]")));
++        for (final var state : palette) {
++            assertEquals(state.blockStateTag().getIntTag("block_id").asInt(), descriptors.resolve(state).legacyId());
++        }
++        assertNull(descriptors.resolve(BlockState.fromString("probe:missing")));
++        assertNull(descriptors.resolve(null));
++    }
++
++    @Test
++    void keepsAliasedCustomMetadataByObjectIdentityAndOwnsItsInputMap() throws Exception {
++        final var palette = new ArrayList<>(palette());
++        final Map<BlockState, BlockItemDescriptor> custom = new IdentityHashMap<>();
++        for (final short auxiliary : new short[]{0, 1, 4}) {
++            final CompoundTag tag = new CompoundTag();
++            tag.putString("name", "probe:aliased");
++            tag.put("states", new CompoundTag());
++            final var state = BedrockBlockState.fromNbt(tag);
++            palette.add(state);
++            custom.put(state, new BlockItemDescriptor(60000, auxiliary));
++        }
++        final var descriptors = new BlockItemDescriptors(palette, custom);
++        for (final var entry : custom.entrySet()) {
++            assertEquals(entry.getValue(), descriptors.resolve(entry.getKey()));
++        }
++        custom.clear();
++        assertEquals(new BlockItemDescriptor(60000, (short) 4), descriptors.resolve(palette.getLast()));
++        assertNull(descriptors.resolve(BedrockBlockState.fromNbt(palette.getLast().blockStateTag().copy())));
++        assertThrows(IllegalArgumentException.class, () -> new BlockItemDescriptors(palette,
++                Map.of(palette.getFirst(), new BlockItemDescriptor(1, (short) 0))));
++        assertThrows(IllegalArgumentException.class, () -> new BlockItemDescriptors(palette,
++                Map.of(BlockState.fromString("probe:unregistered"), new BlockItemDescriptor(1, (short) 0))));
++    }
++
++    @Test
++    void rejectsReorderedOrIncompleteBuiltinDomains() throws Exception {
++        final var states = palette().stream().filter(state -> state.namespacedIdentifier().equals("minecraft:acacia_button")).toList();
++        final var reversed = new ArrayList<>(states.reversed());
++        assertThrows(IllegalStateException.class, () -> new BlockItemDescriptors(reversed, Map.of()));
++        final var nonPrefix = states.stream().filter(state -> !state.properties().get("facing_direction").equals("0")).toList();
++        assertThrows(IllegalStateException.class, () -> new BlockItemDescriptors(nonPrefix, Map.of()));
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_NATIVE_CANONICAL_BLOCK_DESCRIPTORS", matches = ".+")
++    void matchesExecutedNativePaletteConstructionAndSerialization() throws Exception {
++        final var descriptors = new BlockItemDescriptors(palette(), Map.of());
++        final var reference = JsonParser.parseString(Files.readString(Path.of(
++                System.getenv("STACKANVIL_NATIVE_CANONICAL_BLOCK_DESCRIPTORS")))).getAsJsonObject();
++        for (final var entry : reference.getAsJsonArray("rows")) {
++            final var row = entry.getAsJsonObject();
++            final CompoundTag tag = new CompoundTag();
++            tag.putString("name", row.get("name").getAsString());
++            final CompoundTag states = new CompoundTag();
++            row.getAsJsonObject("states").entrySet().forEach(property -> states.putString(property.getKey(), property.getValue().getAsString()));
++            tag.put("states", states);
++            final var expected = new BlockItemDescriptor(row.get("legacyId").getAsInt(), (short) row.get("auxiliary").getAsInt());
++            assertEquals(expected, descriptors.resolve(BedrockBlockState.fromNbt(tag)), row::toString);
++        }
++        assertFalse(reference.getAsJsonArray("rows").isEmpty());
++    }
++
++    private static List<BedrockBlockState> palette() throws Exception {
++        try (var input = BlockItemDescriptorsTest.class.getResourceAsStream("/assets/viabedrock/data/bedrock/block_palette.nbt")) {
++            final var root = NBTIO.readTag(new DataInputStream(new GZIPInputStream(input)), TagLimiter.noop(), true, CompoundTag.class);
++            return root.getListTag("blocks", CompoundTag.class).getValue().stream().map(BedrockBlockState::fromNbt).toList();
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemStatesTest.java b/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemStatesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9d8158b0548ed925e607ab3f994bd4adabfec1a
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockItemStatesTest.java
+@@ -0,0 +1,135 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.chunk.blockstate;
++
++import com.viaversion.nbt.io.NBTIO;
++import com.viaversion.nbt.limiter.TagLimiter;
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import net.raphimc.viabedrock.api.model.BedrockBlockState;
++import net.raphimc.viabedrock.api.model.BlockState;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++
++import java.io.DataInputStream;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.IdentityHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.zip.GZIPInputStream;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class BlockItemStatesTest {
++
++    @Test
++    void distinguishesLegacyMetadataFromCanonicalMetadataAndRegisteredDefaults() throws Exception {
++        final var states = resolver(palette(), Map.of(), Map.of(), Map.of());
++        assertEquals("x", states.resolve("BASALT", (short) 1).properties().get("pillar_axis"));
++        assertEquals("16", states.resolve("minecraft:glow_lichen", (short) 4).properties().get("multi_face_direction_bits"));
++        assertEquals("0", states.resolve("minecraft:glow_lichen", (short) 0).properties().get("multi_face_direction_bits"));
++        for (final short metadata : new short[]{-1, Short.MIN_VALUE, 64, 255, Short.MAX_VALUE}) {
++            assertEquals("63", states.resolve("minecraft:glow_lichen", metadata).properties().get("multi_face_direction_bits"));
++            assertEquals("14", states.resolve("minecraft:red_mushroom_block", metadata).properties().get("huge_mushroom_bits"));
++        }
++        assertNull(states.resolve("tile.basalt", (short) 0));
++        assertNull(states.resolve("probe:missing", (short) 0));
++    }
++
++    @Test
++    void legacySerializationNamesUseSixBitMetadataWithoutWrappingAndOwnTheirInputs() throws Exception {
++        final var palette = palette();
++        final BedrockBlockState red = palette.stream().filter(state -> state.namespacedIdentifier().equals("minecraft:red_wool")).findFirst().orElseThrow();
++        final var ids = new HashMap<>(Map.of("minecraft:wool", 35));
++        final var legacy = new HashMap<>(Map.of(35 << 6 | 14, BedrockBlockState.fromNbt(red.blockStateTag().copy())));
++        final var states = resolver(palette, Map.of(), ids, legacy);
++        ids.clear();
++        legacy.clear();
++        assertSame(red, states.resolve("wool", (short) 14));
++        assertSame(red, states.resolve("minecraft:white_wool", (short) 14));
++        assertEquals("minecraft:white_wool", states.resolve("wool", (short) 64).namespacedIdentifier());
++        assertEquals("minecraft:white_wool", states.resolve("wool", (short) -1).namespacedIdentifier());
++    }
++
++    @Test
++    void genericCustomMetadataAlwaysSelectsTheExactOriginalDefault() throws Exception {
++        final var palette = new ArrayList<>(palette());
++        final Map<BlockState, BlockItemDescriptor> custom = new IdentityHashMap<>();
++        for (final short metadata : new short[]{0, 1, 4}) {
++            final CompoundTag tag = new CompoundTag();
++            tag.putString("name", "probe:repeated");
++            tag.put("states", new CompoundTag());
++            final var state = BedrockBlockState.fromNbt(tag);
++            palette.add(state);
++            custom.put(state, new BlockItemDescriptor(60000, metadata));
++        }
++        final var states = resolver(palette, custom, Map.of(), Map.of());
++        final var expected = palette.get(palette.size() - 3);
++        final var runtime = new RuntimeBlockPalette(palette, false);
++        assertEquals(palette.size() - 1, runtime.identifier(expected));
++        assertEquals(palette.size() - 3, runtime.registeredIdentifier(expected));
++        for (final short metadata : new short[]{Short.MIN_VALUE, -1, 0, 1, 4, 63, 64, Short.MAX_VALUE}) {
++            assertSame(expected, states.resolve("probe:repeated", metadata));
++        }
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_NATIVE_BDS_BLOCK_DEFAULTS", matches = ".+")
++    void matchesAllPinnedServerRegisteredDefaults() throws Exception {
++        final var states = resolver(palette(), Map.of(), Map.of(), Map.of());
++        final var reference = JsonParser.parseString(Files.readString(Path.of(System.getenv("STACKANVIL_NATIVE_BDS_BLOCK_DEFAULTS")))).getAsJsonObject();
++        for (final var entry : reference.getAsJsonObject("defaults").entrySet()) {
++            final var expected = state(entry.getKey(), entry.getValue().getAsJsonObject());
++            assertEquals(expected, states.resolve(entry.getKey(), (short) -1));
++            assertEquals(expected, states.resolve(entry.getKey(), (short) 64));
++        }
++        assertFalse(reference.getAsJsonObject("defaults").isEmpty());
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_NATIVE_BDS_BLOCK_AUXILIARY", matches = ".+")
++    void matchesPinnedServerItemConstructionAcrossAvailableCommandTypes() throws Exception {
++        final var states = resolver(palette(), Map.of(), Map.of(), Map.of());
++        final var reference = JsonParser.parseString(Files.readString(Path.of(System.getenv("STACKANVIL_NATIVE_BDS_BLOCK_AUXILIARY")))).getAsJsonObject();
++        int compared = 0;
++        for (final var entry : reference.getAsJsonArray("rows")) {
++            final var row = entry.getAsJsonObject();
++            if (!row.has("count") || row.get("count").getAsInt() != 1) {
++                continue;
++            }
++            assertEquals(state(row.get("block").getAsString(), row.getAsJsonObject("states")),
++                    states.resolve(row.get("name").getAsString(), row.get("metadata").getAsShort()), row::toString);
++            compared++;
++        }
++        assertTrue(compared > 0);
++    }
++
++    private static BlockState state(final String name, final JsonObject properties) {
++        final Map<String, String> values = new HashMap<>();
++        properties.entrySet().forEach(entry -> values.put(entry.getKey(), entry.getValue().getAsJsonPrimitive().isBoolean()
++                ? entry.getValue().getAsBoolean() ? "1" : "0" : entry.getValue().getAsString()));
++        final String[] identity = name.split(":", 2);
++        return new BlockState(identity[0], identity[1], values);
++    }
++
++    private static BlockItemStates resolver(final List<BedrockBlockState> palette, final Map<BlockState, BlockItemDescriptor> custom,
++                                            final Map<String, Integer> legacyIds, final Map<Integer, BedrockBlockState> legacyStates) {
++        return new BlockItemStates(palette, new BlockRegistryNames(palette.stream().map(BlockState::namespacedIdentifier).toList()),
++                new BlockItemDescriptors(palette, custom), legacyIds, legacyStates);
++    }
++
++    private static List<BedrockBlockState> palette() throws Exception {
++        try (var input = BlockItemStatesTest.class.getResourceAsStream("/assets/viabedrock/data/bedrock/block_palette.nbt")) {
++            final var root = NBTIO.readTag(new DataInputStream(new GZIPInputStream(input)), TagLimiter.noop(), true, CompoundTag.class);
++            return root.getListTag("blocks", CompoundTag.class).getValue().stream().map(BedrockBlockState::fromNbt).toList();
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNamesTest.java b/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNamesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5718411d7a2c23871781ee7bd04fae0fcdcdfdea
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNamesTest.java
+@@ -0,0 +1,107 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.chunk.blockstate;
++
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++import com.google.gson.JsonParser;
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class BlockRegistryNamesTest {
++
++    @Test
++    void restrictionsExpandGroupsBeforePrimaryNamesAndKeepPartialGroups() {
++        final var names = new BlockRegistryNames(List.of("minecraft:log", "minecraft:oak_log", "minecraft:spruce_log",
++                "minecraft:jungle_log", "pack:other"), Map.of("minecraft:alias", "pack:other"));
++        assertEquals(Set.of("minecraft:oak_log", "minecraft:spruce_log"), names.restrictionBlocks(new String[]{"log"}));
++        assertEquals(Set.of("minecraft:oak_log", "minecraft:spruce_log", "minecraft:jungle_log", "pack:other"),
++                names.restrictionBlocks(new String[]{"minecraft:log", "jungle_log", "alias", "pack:other", "alias"}));
++        assertEquals(Set.of("minecraft:log", "minecraft:oak_log"),
++                names.restrictionBlocks(new String[]{"LOG", "other", "MINECRAFT:oak_log", "missing"}));
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_NATIVE_RESTRICTION_GROUPS", matches = ".+")
++    void restrictionGroupsMatchNativeInstallationAndResolution() throws Exception {
++        final var fixture = JsonParser.parseString(Files.readString(Path.of(
++                System.getenv("STACKANVIL_NATIVE_RESTRICTION_GROUPS")))).getAsJsonObject();
++        final Set<String> primary = new HashSet<>();
++        fixture.getAsJsonArray("installed").forEach(value -> value.getAsJsonObject().getAsJsonArray("members")
++                .forEach(member -> primary.add(member.getAsString())));
++        final var names = new BlockRegistryNames(primary);
++        assertFalse(fixture.getAsJsonArray("restrictions").isEmpty());
++        for (final var value : fixture.getAsJsonArray("restrictions")) {
++            final var row = value.getAsJsonObject();
++            final Set<String> expected = new HashSet<>();
++            row.getAsJsonArray("resolved").forEach(member -> expected.add(member.getAsString()));
++            // This original group control supplies case-sensitive primary-name answers, not the complete registry lookup.
++            assertEquals(expected, names.restrictionBlocks(new String[]{row.get("input").getAsString()},
++                    name -> primary.contains(name) ? name : null), row::toString);
++        }
++    }
++
++    @Test
++    void primaryNamesWinBeforeNormalizedAliasesAndNamespaceFallback() {
++        final var names = new BlockRegistryNames(List.of("minecraft:stone", "minecraft:legacy", "pack:stone", "pack:other", "Exact:Case"),
++                Map.of("minecraft:legacy", "pack:other", "minecraft:alias", "pack:other"));
++        assertEquals("Exact:Case", names.resolve("Exact:Case"));
++        assertNull(names.resolve("exact:case"));
++        assertEquals("minecraft:stone", names.resolve("STONE"));
++        assertEquals("minecraft:legacy", names.resolve("legacy"));
++        assertEquals("pack:other", names.resolve("alias"));
++        assertEquals("pack:other", names.resolve("other"));
++        assertNull(names.resolve("missing:other"));
++        assertNull(names.resolve("missing"));
++    }
++
++    @Test
++    void ownsInputCollectionsAndUsesUnsignedUtf8NamespaceOrder() {
++        final var primary = new ArrayList<>(List.of("𐀀:value", ":value", "pack:target"));
++        final var aliases = new HashMap<>(Map.of("minecraft:alias", "pack:target"));
++        final var names = new BlockRegistryNames(primary, aliases);
++        primary.clear();
++        aliases.clear();
++        assertEquals(":value", names.resolve("value"));
++        assertEquals("pack:target", names.resolve("alias"));
++        assertEquals("𐀀:value", names.resolve("𐀀:value"));
++    }
++
++    @Test
++    void builtinAliasesRequireTheirActualTargetRegistration() {
++        final var names = new BlockRegistryNames(List.of("minecraft:white_carpet", "minecraft:iron_chain"));
++        assertEquals("minecraft:white_carpet", names.resolve("CARPET"));
++        assertEquals("minecraft:iron_chain", names.resolve("CHAIN"));
++        assertNull(names.resolve("chemistry_table"));
++        assertNull(names.resolve("tile.chain"));
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_NATIVE_BLOCK_REGISTRY_NAMES", matches = ".+")
++    void matchesTargetRegistryAndAliasLookups() throws Exception {
++        final var fixture = JsonParser.parseString(Files.readString(Path.of(System.getenv("STACKANVIL_NATIVE_BLOCK_REGISTRY_NAMES")))).getAsJsonObject();
++        final var primary = new ArrayList<String>();
++        fixture.getAsJsonArray("primary").forEach(value -> primary.add(value.getAsString()));
++        final Map<String, String> aliases = new HashMap<>();
++        fixture.getAsJsonObject("aliases").entrySet().forEach(entry -> aliases.put(entry.getKey(), entry.getValue().getAsString()));
++        final var names = new BlockRegistryNames(primary, aliases);
++        for (final var value : fixture.getAsJsonArray("cases")) {
++            final var row = value.getAsJsonObject();
++            assertEquals(row.get("expected").isJsonNull() ? null : row.get("expected").getAsString(), names.resolve(row.get("input").getAsString()));
++        }
++        assertFalse(fixture.getAsJsonArray("cases").isEmpty());
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/RuntimeBlockPaletteTest.java b/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/RuntimeBlockPaletteTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ce3c2bdee9801a0fb3f2eb4453bd45574936395
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/chunk/blockstate/RuntimeBlockPaletteTest.java
+@@ -0,0 +1,61 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.chunk.blockstate;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import net.raphimc.viabedrock.api.model.BedrockBlockState;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class RuntimeBlockPaletteTest {
++
++    @Test
++    void numericSlotsKeepDistinctObjectsWithEqualSerializedProperties() {
++        final var first = state(10);
++        final var second = state(10);
++        assertEquals(first, second);
++        final var input = new ArrayList<>(List.of(first, second));
++        final var palette = new RuntimeBlockPalette(input, false);
++        input.clear();
++        assertSame(first, palette.state(0));
++        assertSame(second, palette.state(1));
++        assertEquals(1, palette.identifier(first));
++        assertEquals(0, palette.registeredIdentifier(first));
++        assertEquals(1, palette.registeredIdentifier(second));
++        assertEquals(-1, palette.registeredIdentifier(state(10)));
++        assertEquals(-1, palette.registeredIdentifier(null));
++        assertNull(palette.state(2));
++        assertEquals(-1, palette.identifier(null));
++        assertEquals(List.of(0, 1), palette.registrations().stream().map(RuntimeBlockPalette.Registration::identifier).toList());
++        assertThrows(UnsupportedOperationException.class, () -> palette.registrations().clear());
++    }
++
++    @Test
++    void hashCollisionsRetainEverySlotAcrossWraparoundAndOccupiedSuccessors() {
++        final var states = List.of(state(Integer.MAX_VALUE), state(Integer.MIN_VALUE), state(Integer.MAX_VALUE), state(Integer.MAX_VALUE));
++        final var palette = new RuntimeBlockPalette(states, true);
++        final var expected = List.of(Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE + 1, Integer.MIN_VALUE + 2);
++        assertEquals(expected, palette.registrations().stream().map(RuntimeBlockPalette.Registration::identifier).toList());
++        for (int index = 0; index < states.size(); index++) {
++            assertSame(states.get(index), palette.state(expected.get(index)));
++            assertEquals(expected.get(index), palette.registeredIdentifier(states.get(index)));
++        }
++        assertEquals(Integer.MIN_VALUE + 2, palette.identifier(states.getFirst()));
++    }
++
++    private static BedrockBlockState state(final int hash) {
++        final var tag = new CompoundTag();
++        tag.putString("name", "probe:block");
++        tag.put("states", new CompoundTag());
++        tag.putInt("network_id", hash);
++        return BedrockBlockState.fromNbt(tag);
++    }
++
++}

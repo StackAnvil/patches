@@ -1,0 +1,456 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:37 +0200
+Subject: [PATCH] feat(items): model item storage and stacking
+
+Apply component and legacy stacking rules when matching stored items.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeItemStacking.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeItemStacking.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bd1f5b705e322af1a9fead0885fc14f01c92656
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeItemStacking.java
+@@ -0,0 +1,85 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.DoubleTag;
++import com.viaversion.nbt.tag.FloatTag;
++import com.viaversion.nbt.tag.ListTag;
++import com.viaversion.nbt.tag.Tag;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.ItemStackingProperties;
++
++import java.util.Objects;
++import java.util.Set;
++import java.util.function.Function;
++
++/** Native occupied-slot merge eligibility, separate from transfer identity and capacity. */
++public final class NativeItemStacking {
++
++    public static boolean canMerge(final BedrockItem source, final BedrockItem destination,
++                                   final ItemStackingProperties properties,
++                                   final Function<BedrockItem, Short> auxiliary,
++                                   final Function<String[], Set<String>> restrictions) {
++        if (source == null || destination == null || source.isEmpty() || destination.isEmpty()
++                || source.identifier() != destination.identifier() || properties == null
++                || !properties.stackable(destination)) {
++            return false;
++        }
++        if (properties.stackedByData()) {
++            final Short sourceAuxiliary = auxiliary.apply(source);
++            final Short destinationAuxiliary = auxiliary.apply(destination);
++            if (sourceAuxiliary == null || !sourceAuxiliary.equals(destinationAuxiliary)) {
++                return false;
++            }
++        }
++        return userDataEqual(source.tag(), destination.tag())
++                && source.blockingTicks() == destination.blockingTicks()
++                && restrictions.apply(source.canPlace()).equals(restrictions.apply(destination.canPlace()))
++                && restrictions.apply(source.canBreak()).equals(restrictions.apply(destination.canBreak()));
++    }
++
++    public static boolean userDataEqual(final CompoundTag first, final CompoundTag second) {
++        if (first == null) {
++            return second == null || second.isEmpty();
++        }
++        return second == null ? first.isEmpty() : tagsEqual(first, second);
++    }
++
++    /** Native Tag equality uses numeric floating comparison and retains empty-list element types. */
++    public static boolean tagsEqual(final Tag first, final Tag second) {
++        if (first == null || second == null || first.getClass() != second.getClass()) {
++            return false;
++        }
++        return switch (first) {
++            case FloatTag value -> value.asFloat() == ((FloatTag) second).asFloat();
++            case DoubleTag value -> value.asDouble() == ((DoubleTag) second).asDouble();
++            case ListTag<?> values -> {
++                final var other = (ListTag<?>) second;
++                boolean equal = Objects.equals(values.getElementType(), other.getElementType()) && values.size() == other.size();
++                for (int index = 0; equal && index < values.size(); index++) {
++                    equal = tagsEqual(values.get(index), other.get(index));
++                }
++                yield equal;
++            }
++            case CompoundTag values -> {
++                final var other = (CompoundTag) second;
++                boolean equal = values.keySet().equals(other.keySet());
++                for (final String key : values.keySet()) {
++                    if (!equal || !tagsEqual(values.get(key), other.get(key))) {
++                        equal = false;
++                        break;
++                    }
++                }
++                yield equal;
++            }
++            default -> first.equals(second);
++        };
++    }
++
++    private NativeItemStacking() { }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeItemStorageData.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeItemStorageData.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c95fff7a9b0baa3eea9e63d608edcb3451ce9fa6
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeItemStorageData.java
+@@ -0,0 +1,123 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.IntTag;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.ItemStorageProperties;
++
++import java.util.HashSet;
++import java.util.Set;
++
++/** Native storage weight is independent of the Java bundle component and its capacity rules. */
++public record NativeItemStorageData(int modifier, int weight, int capacity) {
++
++    public static final String TAG = "viabedrock:item_storage";
++    public static final int VERSION = 1;
++    private static final int MAX_ITEMS = 4096;
++    private static final int MAX_DEPTH = 64;
++
++    public boolean visible() {
++        return this.weight != 0;
++    }
++
++    public CompoundTag toTag() {
++        final var tag = new CompoundTag();
++        tag.putInt("version", VERSION);
++        tag.putInt("modifier", this.modifier);
++        tag.putInt("weight", this.weight);
++        tag.putInt("capacity", this.capacity);
++        return tag;
++    }
++
++    public static NativeItemStorageData fromTag(final CompoundTag tag) {
++        return tag != null && tag.get("version") instanceof IntTag version && version.asInt() == VERSION
++                && tag.get("modifier") instanceof IntTag modifier && tag.get("weight") instanceof IntTag weight
++                && tag.get("capacity") instanceof IntTag capacity
++                ? new NativeItemStorageData(modifier.asInt(), weight.asInt(), capacity.asInt()) : null;
++    }
++
++    public static NativeItemStorageData resolve(final BedrockItem item, final Source source) {
++        final var work = new Work();
++        return resolve(item, source, work, 0, new HashSet<>());
++    }
++
++    /** Native presence and typed lookup are separate: a present non-integer identity reads as zero. */
++    public static Integer containerIdentity(final BedrockItem item) {
++        final CompoundTag tag = item.tag();
++        return tag == null || !tag.contains("bundle_id") ? null
++                : tag.get("bundle_id") instanceof IntTag id ? id.asInt() : 0;
++    }
++
++    private static NativeItemStorageData resolve(final BedrockItem item, final Source source, final Work work,
++                                                final int depth, final Set<Integer> path) {
++        if (++work.items > MAX_ITEMS || depth > MAX_DEPTH) {
++            work.incomplete = true;
++            return null;
++        }
++        final ItemStorageProperties properties = source.properties(item);
++        if (item.isEmpty() || properties == null || !properties.complete()) {
++            return null;
++        }
++        final CompoundTag tag = item.tag();
++        if (tag != null && tag.get("bundle_weight") instanceof IntTag cached && cached.asInt() != 0) {
++            return new NativeItemStorageData(properties.modifier(), cached.asInt() - properties.modifier(), properties.capacity());
++        }
++        final Integer identity = containerIdentity(item);
++        if (identity == null) {
++            return new NativeItemStorageData(properties.modifier(), 0, properties.capacity());
++        }
++        if (!path.add(identity)) {
++            work.incomplete = true;
++            return null;
++        }
++        try {
++            final BedrockItem[] contents = source.contents(identity);
++            if (contents == null) {
++                return null;
++            }
++            int weight = 0;
++            for (final BedrockItem child : contents) {
++                if (child.isEmpty()) {
++                    continue;
++                }
++                final var nested = resolve(child, source, work, depth + 1, path);
++                if (work.incomplete) {
++                    return null;
++                }
++                if (nested != null) {
++                    // The native producer adds one storage weight, independently of its count byte.
++                    weight += nested.modifier + nested.weight;
++                } else {
++                    final int maximum = source.maximum(child);
++                    if (maximum <= 0 || maximum > 255) {
++                        work.incomplete = true;
++                        return null;
++                    }
++                    weight += child.amount() * (64 / maximum);
++                }
++            }
++            return new NativeItemStorageData(properties.modifier(), weight, properties.capacity());
++        } finally {
++            path.remove(identity);
++        }
++    }
++
++    public interface Source {
++        ItemStorageProperties properties(BedrockItem item);
++
++        BedrockItem[] contents(int identity);
++
++        int maximum(BedrockItem item);
++    }
++
++    private static final class Work {
++        private int items;
++        private boolean incomplete;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeItemStackMatcher.java b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeItemStackMatcher.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a74ce38d0754dbf739c855779f8ce9b1d2f99b2
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeItemStackMatcher.java
+@@ -0,0 +1,48 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model.container;
++
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.api.model.NativeItemStacking;
++
++import java.util.Set;
++import java.util.function.Function;
++
++/** Native item queries compare network-loaded stacks in one stable connection registry. */
++public final class NativeItemStackMatcher {
++
++    public static boolean matches(final BedrockItem query, final BedrockItem candidate,
++                                  final Function<Integer, ?> blocks, final Function<String[], Set<String>> restrictions) {
++        return query != null && candidate != null && !query.isEmpty() && !candidate.isEmpty()
++                && matchesIdentity(query, candidate, blocks, restrictions);
++    }
++
++    /** Compare defined stack values, including zero-quantity catalog icons, independently of root quantity. */
++    public static boolean matchesIdentity(final BedrockItem query, final BedrockItem candidate,
++                                          final Function<Integer, ?> blocks, final Function<String[], Set<String>> restrictions) {
++        if (query == null || candidate == null || query.identifier() == 0 || query.identifier() == -1
++                || query.identifier() != candidate.identifier()
++                || query.data() != candidate.data() && query.data() != Short.MAX_VALUE && candidate.data() != Short.MAX_VALUE) {
++            return false;
++        }
++        if (query.hasBlockState()) {
++            final Object block = blocks.apply(query.blockRuntimeId());
++            if (!candidate.hasBlockState() || block == null || block != blocks.apply(candidate.blockRuntimeId())) {
++                return false;
++            }
++        }
++        // The full network userdata also determines chargedItem construction in the same registry.
++        // Do not use this comparison for native stacks whose child has been mutated independently.
++        return NativeItemStacking.userDataEqual(query.tag(), candidate.tag())
++                && query.blockingTicks() == candidate.blockingTicks()
++                && restrictions.apply(query.canPlace()).equals(restrictions.apply(candidate.canPlace()))
++                && restrictions.apply(query.canBreak()).equals(restrictions.apply(candidate.canBreak()));
++    }
++
++    private NativeItemStackMatcher() {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/ItemStoragePolicy.java b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemStoragePolicy.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0e59c214701f47c7240c48487fbf64ad7d8c5e60
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemStoragePolicy.java
+@@ -0,0 +1,61 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.model;
++
++import com.viaversion.nbt.tag.ByteTag;
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.IntTag;
++import com.viaversion.nbt.tag.ListTag;
++import com.viaversion.nbt.tag.StringTag;
++import com.viaversion.nbt.tag.Tag;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++/** Definition-owned storage rules, before descriptor resolution through the native registry. */
++public record ItemStoragePolicy(int maxSlots, boolean allowNested, List<Map<String, String>> allowedItems,
++                                List<Map<String, String>> bannedItems) {
++
++    public ItemStoragePolicy {
++        allowedItems = allowedItems.stream().map(Map::copyOf).toList();
++        bannedItems = bannedItems.stream().map(Map::copyOf).toList();
++    }
++
++    /** Unavailable fields cannot silently become empty filters or an invented slot limit. */
++    public static ItemStoragePolicy fromComponent(final CompoundTag component) {
++        if (!(component.get("max_slots") instanceof IntTag slots)
++                || !(component.get("allow_nested_storage_items") instanceof ByteTag nested)) {
++            return null;
++        }
++        final var allowed = descriptors(component.get("allowed_items"));
++        final var banned = descriptors(component.get("banned_items"));
++        return allowed != null && banned != null ? new ItemStoragePolicy(slots.asInt(), nested.asByte() != 0, allowed, banned) : null;
++    }
++
++    private static List<Map<String, String>> descriptors(final Tag input) {
++        if (!(input instanceof ListTag<?> values)) {
++            return null;
++        }
++        final List<Map<String, String>> result = new ArrayList<>(values.size());
++        for (final var value : values) {
++            if (!(value instanceof CompoundTag descriptor)) {
++                return null;
++            }
++            final Map<String, String> fields = new HashMap<>();
++            for (final var field : descriptor.getValue().entrySet()) {
++                if (!(field.getValue() instanceof StringTag text)) {
++                    return null;
++                }
++                fields.put(field.getKey(), text.getValue());
++            }
++            result.add(fields);
++        }
++        return result;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/ItemStorageProperties.java b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemStorageProperties.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d70dedd6b2f23f48fc0cb416999d55cc250d6f9
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemStorageProperties.java
+@@ -0,0 +1,45 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.model;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.IntTag;
++
++/** Storage components belong to the selected native Item definition. */
++public record ItemStorageProperties(boolean storage, Integer modifier, Integer capacity, Integer viewableSlots, ItemStoragePolicy policy) {
++
++    public static final ItemStorageProperties NONE = new ItemStorageProperties(false, null, null);
++
++    public ItemStorageProperties(final boolean storage, final Integer modifier, final Integer capacity) {
++        this(storage, modifier, capacity, null, null);
++    }
++
++    public ItemStorageProperties(final boolean storage, final Integer modifier, final Integer capacity, final Integer viewableSlots) {
++        this(storage, modifier, capacity, viewableSlots, null);
++    }
++
++    public ItemStorageProperties withComponentData(final CompoundTag components) {
++        final boolean storage = this.storage || components.get("minecraft:storage_item") instanceof CompoundTag;
++        return new ItemStorageProperties(storage,
++                integer(components, "minecraft:storage_weight_modifier", "weight_in_storage_item", this.modifier),
++                integer(components, "minecraft:storage_weight_limit", "max_weight_limit", this.capacity),
++                integer(components, "minecraft:bundle_interaction", "num_viewable_slots", this.viewableSlots),
++                components.get("minecraft:storage_item") instanceof CompoundTag value ? ItemStoragePolicy.fromComponent(value) : this.policy);
++    }
++
++    public boolean complete() {
++        return this.storage && this.modifier != null && this.capacity != null;
++    }
++
++    private static Integer integer(final CompoundTag components, final String component, final String field, final Integer previous) {
++        if (!(components.get(component) instanceof CompoundTag value)) {
++            return previous;
++        }
++        // An unverified component default cannot become an invented storage amount.
++        return value.get(field) instanceof IntTag integer ? integer.asInt() : null;
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/model/ItemStoragePolicyTest.java b/src/test/java/net/raphimc/viabedrock/protocol/model/ItemStoragePolicyTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc8b196204a5e3ce9ca6f2514e0c59dfe5d7ce83
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/model/ItemStoragePolicyTest.java
+@@ -0,0 +1,51 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.model;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.ListTag;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class ItemStoragePolicyTest {
++
++    @Test
++    void absentComponentsRetainPolicyButUnverifiedReplacementCannotClearItsFilters() {
++        final var storage = new CompoundTag();
++        storage.putInt("max_slots", 64);
++        storage.putByte("allow_nested_storage_items", (byte) 1);
++        storage.put("allowed_items", new ListTag<>(CompoundTag.class));
++        final var descriptor = new CompoundTag();
++        descriptor.putString("tags", "q.any_tag('fixture')");
++        descriptor.putString("name", "minecraft:stone:3");
++        final var banned = new ListTag<>(CompoundTag.class);
++        banned.add(descriptor);
++        storage.put("banned_items", banned);
++        final var components = new CompoundTag();
++        components.put("minecraft:storage_item", storage);
++        final var properties = ItemStorageProperties.NONE.withComponentData(components);
++        assertEquals(new ItemStoragePolicy(64, true, List.of(),
++                List.of(Map.of("tags", "q.any_tag('fixture')", "name", "minecraft:stone:3"))), properties.policy());
++        assertSame(properties.policy(), properties.withComponentData(new CompoundTag()).policy());
++        descriptor.putInt("name", 3);
++        assertNull(properties.withComponentData(components).policy());
++        descriptor.putString("name", "minecraft:stone:3");
++        storage.remove("allowed_items");
++        assertNull(properties.withComponentData(components).policy());
++        storage.put("allowed_items", new ListTag<>(CompoundTag.class));
++        storage.putString("allow_nested_storage_items", "true");
++        assertNull(properties.withComponentData(components).policy());
++        storage.putByte("allow_nested_storage_items", (byte) 1);
++        storage.putShort("max_slots", (short) 64);
++        assertNull(properties.withComponentData(components).policy());
++        assertEquals("minecraft:stone:3", properties.policy().bannedItems().getFirst().get("name"));
++    }
++
++}

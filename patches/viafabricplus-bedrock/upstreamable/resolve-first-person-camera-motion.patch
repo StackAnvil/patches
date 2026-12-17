@@ -1,0 +1,954 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:35 +0200
+Subject: [PATCH] feat(render): resolve first person camera motion
+
+Compute hand and camera transforms independently of renderer hooks.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonActor.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonActor.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4b34161d8a62e8dc2c99e6f34f4de911f5f503d
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonActor.java
+@@ -0,0 +1,38 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import org.joml.Matrix4f;
++import org.joml.Vector3f;
++
++/** Camera-space root for the converted actor hierarchy, whose vertices use sixteen pixels per block. */
++final class BedrockFirstPersonActor {
++    // Native player constructor 0x1401dc620 initializes the render offset separately from camera posture.
++    static final float PLAYER_RENDER_HEIGHT = 1.62001F;
++
++    private BedrockFirstPersonActor() {}
++
++    static Matrix4f root(final float heightOffset, final float modelScale, final Vector3f scriptScale,
++                         final boolean skipOffset, final Matrix4f global) {
++        final var matrix = new Matrix4f().translation(0, -heightOffset, 0)
++                .scale(-1, 1, -1).mul(global).scale(-scriptScale.x, -scriptScale.y, scriptScale.z);
++        if (!skipOffset) matrix.translate(0, modelScale * -24F - 1F / 128F, 0);
++        // Native and converted bones already contain the 24-pixel bind origin.
++        return matrix.scale(modelScale * 16F);
++    }
++
++    static Matrix4f global(final int deathTicks, final float frameAlpha, final String name, final float height) {
++        final var matrix = new Matrix4f();
++        if (deathTicks > 0) {
++            final float progress = (float) Math.sqrt(((deathTicks + frameAlpha - 1F) / 20F) * 1.6F);
++            matrix.rotateZ(Math.min(1F, progress) * 90F * .017453292F);
++        }
++        if ("Dinnerbone".equals(name) || "Grumm".equals(name))
++            matrix.rotateZ((float) Math.PI).translate(0, -(height + .1F), 0);
++        // The native first-person player flag suppresses gliding and riptide rotations.
++        return matrix;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonCamera.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonCamera.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..32d6cd849b09a0392c073a9294b817ad8a4fbfa8
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonCamera.java
+@@ -0,0 +1,61 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++/** Retains the target client's first-person rotation spring independently of Java hand bobbing. */
++final class BedrockFirstPersonCamera {
++    private float previousPitch, previousYaw;
++    private float angularPitch, angularYaw;
++    private float pitch, yaw;
++    private float velocityPitch, velocityYaw;
++    private double previousTime;
++
++    Rotation sample(final float oldPitch, final float currentPitch, final float oldYaw, final float currentYaw,
++                    final float alpha, final double now) {
++        final float elapsed = (float) (now - this.previousTime);
++        this.previousTime = now;
++        return this.update(oldPitch, currentPitch, oldYaw, currentYaw, alpha, elapsed);
++    }
++
++    Rotation update(final float oldPitch, final float currentPitch, final float oldYaw, final float currentYaw,
++                    final float alpha, final float elapsed) {
++        final float sampledPitch = wrap(currentPitch - oldPitch) * alpha + oldPitch;
++        final float sampledYaw = wrap(currentYaw - oldYaw) * alpha + oldYaw;
++        // The native clock caps long frames and substitutes 0.2 only below negative float epsilon.
++        final float delta = !(elapsed > -Math.ulp(1F)) ? .2F : Math.min(elapsed, .2F);
++        this.angularPitch = clamp(this.angularPitch * .8F + ((sampledPitch - this.previousPitch) / delta) * .2F);
++        this.angularYaw = clamp(this.angularYaw * .8F + (wrap(sampledYaw - this.previousYaw) / delta) * .2F);
++        final float drivePitch = this.angularPitch * 90F;
++        final float driveYaw = this.angularYaw * 90F;
++        for (float remaining = delta; remaining > 0F;) {
++            final float step = Math.min(remaining, 1F / 120F);
++            remaining -= step;
++            this.velocityPitch += ((this.velocityPitch * -42F - this.pitch * 900F) + drivePitch) * step;
++            this.velocityYaw += ((this.velocityYaw * -42F - this.yaw * 900F) + driveYaw) * step;
++            this.pitch += step * this.velocityPitch;
++            this.yaw += step * this.velocityYaw;
++        }
++        if (!(Math.abs(this.velocityPitch) < 1000F) || !(Math.abs(this.velocityYaw) < 1000F)) {
++            this.velocityPitch = this.velocityYaw = 0F;
++        }
++        this.previousPitch = sampledPitch;
++        this.previousYaw = sampledYaw;
++        return new Rotation(this.pitch, this.yaw);
++    }
++
++    private static float wrap(final float angle) {
++        final float remainder = (angle + 180F) % 360F;
++        return (remainder < 0F ? remainder + 360F : remainder) - 180F;
++    }
++
++    private static float clamp(final float velocity) {
++        return Math.clamp(velocity, -50F, 50F);
++    }
++
++    record Rotation(float pitch, float yaw) {
++        static final Rotation ZERO = new Rotation(0F, 0F);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonItemRendering.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonItemRendering.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..33ac94dfba915fb7d2af3c15ba958541b7af42e1
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonItemRendering.java
+@@ -0,0 +1,27 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import net.minecraft.core.component.DataComponents;
++import net.minecraft.world.item.ItemStack;
++import net.minecraft.world.item.Items;
++
++/** Keeps unsupported dedicated item renderers in one coherent hand and camera path. */
++final class BedrockFirstPersonItemRendering {
++    private BedrockFirstPersonItemRendering() {}
++
++    static boolean usesJavaRenderer(final ItemStack main, final ItemStack off, final ItemStack active) {
++        return main.is(Items.FILLED_MAP) || off.is(Items.FILLED_MAP) || active.is(Items.CROSSBOW);
++    }
++
++    static int animationFrame(final ItemStack stack) {
++        if (!stack.is(Items.CROSSBOW)) return 0;
++        final var projectiles = stack.get(DataComponents.CHARGED_PROJECTILES);
++        if (projectiles == null || projectiles.isEmpty()) return 0;
++        // The target-native crossbow controller's array stores arrow and rocket at4 and5.
++        return projectiles.contains(Items.FIREWORK_ROCKET) ? 5 : 4;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonProjection.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonProjection.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9234b83bfa05957eb410897943234049011af623
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonProjection.java
+@@ -0,0 +1,28 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++/** The ordinary hand camera in Bedrock 1.26.51.1, independent of the world FOV slider. */
++final class BedrockFirstPersonProjection {
++    static final float NEAR_PLANE = .025F;
++
++    private BedrockFirstPersonProjection() {}
++
++    static float fieldOfView(final boolean effects, final boolean underwater, final boolean alive,
++                             final int deathTicks, final float partialTick) {
++        float fov = 70F;
++        if (effects) {
++            if (underwater) fov = fov * 60F / 70F;
++            if (!alive) {
++                // DeathTickingComponent stores a signed short. The native curve has no 20-tick cap.
++                final float elapsed = (float) (short) deathTicks + partialTick;
++                final float factor = 1F - 500F / (elapsed + 500F);
++                fov /= factor + factor + 1F;
++            }
++        }
++        return Math.clamp(fov, 5F, 130F);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerBodyRotation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerBodyRotation.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..be56b6854fd5e7e15a044b4fbcdf0e0856d1bc71
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerBodyRotation.java
+@@ -0,0 +1,43 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++/** The player body control uses different turn limits from the generic mob control. */
++public final class BedrockPlayerBodyRotation {
++    private boolean ticked;
++
++    public float beginTick(final boolean nativeActor, final float body) {
++        final boolean firstTick = !this.ticked;
++        this.ticked = true;
++        // Native players start body control at zero rather than inheriting their spawn yaw.
++        // A late native snapshot must preserve rotation already established by Java.
++        return firstTick && nativeActor ? 0F : body;
++    }
++
++    public static float tick(final float body, final float yaw, final float dx, final float dz,
++                             final boolean attacking, final boolean passenger) {
++        float target = body;
++        if ((float) Math.sqrt(dz * dz + dx * dx) > .05F) {
++            target = (float) Math.atan2(dz, dx) * 57.295776F - 90F;
++        }
++        if (attacking) target = yaw;
++        final float smoothed = wrap(target - body) * .3F + body;
++        if (passenger) return wrap(smoothed);
++
++        float relative = Math.clamp(wrap(yaw - smoothed), -75F, 75F);
++        final float excess = Math.abs(relative) - 50F;
++        if (excess > 0F) {
++            relative += relative > 0F ? -(excess * .75F) : excess * .75F;
++        }
++        return wrap(yaw - relative);
++    }
++
++    private static float wrap(final float angle) {
++        float wrapped = (angle + 180F) % 360F;
++        if (wrapped < 0F) wrapped += 360F;
++        return wrapped - 180F;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockViewBobbing.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockViewBobbing.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..389807aa409de7d66a4b1eb0502d40279f5cb552
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockViewBobbing.java
+@@ -0,0 +1,51 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import net.raphimc.viabedrock.api.util.BedrockTrigonometry;
++import org.joml.Matrix4f;
++
++/** Bedrock 1.26.51 PlayerBob and Mob tilt, sampled independently of Java's bob. */
++final class BedrockViewBobbing {
++    private float bob;
++    private float previousBob;
++    private float tilt;
++    private float previousTilt;
++
++    void tick(final float velocityX, final float velocityY, final float velocityZ, final boolean onGround,
++              final boolean swimming, final boolean alive, final boolean riding) {
++        this.previousBob = this.bob;
++        float target = 0;
++        if (onGround && !swimming && alive) {
++            final float speed = (float) Math.sqrt(velocityX * velocityX + velocityZ * velocityZ);
++            target = speed <= 0.1F ? speed : 0.1F;
++        }
++        this.bob += (target - this.bob) * 0.08F;
++        if (riding) {
++            this.previousBob = this.bob;
++            this.bob = 0;
++        }
++        this.previousTilt = this.tilt;
++        final float targetTilt = !onGround && alive ? (float) Math.atan(velocityY * -0.2F) * 15F : 0;
++        this.tilt += (targetTilt - this.tilt) * 0.4F;
++    }
++
++    Matrix4f matrix(final float walkingDistance, final float frameAlpha) {
++        return transform(new Matrix4f(), walkingDistance,
++                (this.bob - this.previousBob) * frameAlpha + this.previousBob,
++                (this.tilt - this.previousTilt) * frameAlpha + this.previousTilt);
++    }
++
++    static Matrix4f transform(final Matrix4f matrix, final float walkingDistance, final float bob, final float tilt) {
++        final float phase = -walkingDistance * (float) Math.PI;
++        final float sine = BedrockTrigonometry.sine(phase);
++        final float radians = (float) Math.PI / 180F;
++        return matrix.translate(sine * bob * 0.65F, -Math.abs(BedrockTrigonometry.cosine(phase) * bob), 0)
++                .rotateZ(sine * bob * 3F * radians)
++                .rotateX(Math.abs(bob * BedrockTrigonometry.cosine(phase - 0.2F)) * 5F * radians)
++                .rotateX(tilt * radians);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockWalkingAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockWalkingAnimation.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0888be785f66251849e6465213f02b76523c08fb
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockWalkingAnimation.java
+@@ -0,0 +1,35 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++/** Native walking distance, independent of Java's local hand bob and limb swing. */
++public final class BedrockWalkingAnimation {
++    final BedrockViewBobbing viewBobbing = new BedrockViewBobbing();
++    private float distance;
++    private float previousDistance;
++
++    public void tick(final float deltaX, final float deltaZ) {
++        this.previousDistance = this.distance;
++        this.distance += (float) Math.sqrt(deltaX * deltaX + deltaZ * deltaZ);
++    }
++
++    public void tickView(final float velocityX, final float velocityY, final float velocityZ, final boolean onGround,
++                         final boolean swimming, final boolean alive, final boolean riding) {
++        this.viewBobbing.tick(velocityX, velocityY, velocityZ, onGround, swimming, alive, riding);
++    }
++
++    public float sample(final float frameAlpha) {
++        return sample(this.distance, this.previousDistance, frameAlpha);
++    }
++
++    static float sample(final float distance, final float previousDistance, final float frameAlpha) {
++        return (distance + frameAlpha * (distance - previousDistance)) * 0.6F;
++    }
++
++    public interface Provider {
++        BedrockWalkingAnimation bedrockWalkingAnimation();
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonActorTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonActorTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..720a3c4ef4f0fcb70f7f3dcbc129099cee34cfeb
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonActorTest.java
+@@ -0,0 +1,117 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++import com.google.gson.JsonParser;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import org.joml.Matrix4f;
++import org.joml.Vector3f;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++
++final class BedrockFirstPersonActorTest {
++    @Test
++    void placesConvertedPixelsInCameraSpaceWithoutJavaHandTransforms() {
++        final var matrix = BedrockFirstPersonActor.root(.9F, 1F / 16F, new Vector3f(1), false, new Matrix4f());
++        final var pivot = matrix.transformPosition(new Vector3f(5F / 16F, 26F / 16F, 0));
++        assertEquals(5F / 16F, pivot.x);
++        assertEquals(1.5078125F - .9F - 26F / 16F, pivot.y, .000001F);
++        assertEquals(0, pivot.z);
++        final var near = matrix.transformPosition(new Vector3f(0, 0, 12F / 16F));
++        assertEquals(-12F / 16F, near.z);
++    }
++
++    @Test
++    void matchesVisibleGeometryAgainstTheLiveNativeHandMatrix() {
++        // Standing actor and posed bone matrices captured in Bedrock 1.26.51.1.
++        final var nativeRoot = new Matrix4f().scaling(-.0546875F, -.0546875F, .0546875F)
++                .setTranslation(0, -.30067408084869385F, 0);
++        final var convertedRoot = BedrockFirstPersonActor.root(BedrockFirstPersonActor.PLAYER_RENDER_HEIGHT, 1F / 16F,
++                new Vector3f(.875F), false, new Matrix4f());
++        final var nativeBones = new Vector3f[]{new Vector3f(8, 15, 10), new Vector3f(1, 18, -1)};
++        final var origins = new float[]{-8, 4};
++        for (int bone = 0; bone < nativeBones.length; bone++) {
++            final var pivot = nativeBones[bone];
++            for (final float x : new float[]{origins[bone], origins[bone] + 4})
++                for (final float y : new float[]{-12, -8}) for (final float z : new float[]{16, 20}) {
++                    final var posedPixel = new Vector3f(x, y, z).add(pivot);
++                    final var nativePoint = nativeRoot.transformPosition(new Vector3f(posedPixel));
++                    final var convertedPoint = convertedRoot.transformPosition(new Vector3f(posedPixel).div(16F));
++                    // The Java camera faces the opposite X/Z basis from the native hand pass.
++                    assertEquals(-nativePoint.x, convertedPoint.x, .000001F);
++                    assertEquals(nativePoint.y, convertedPoint.y, .000001F);
++                    assertEquals(-nativePoint.z, convertedPoint.z, .000001F);
++                }
++        }
++    }
++
++    @Test
++    void retainsSignedScriptScaleAndZeroModelScale() {
++        final var collapsed = BedrockFirstPersonActor.root(.9F, 0, new Vector3f(2, -3, 4), false, new Matrix4f());
++        final var point = collapsed.transformPosition(new Vector3f(9, 18, 27));
++        assertEquals(0, point.x);
++        assertEquals(-.9F - 3F / 128F, point.y);
++        assertEquals(0, point.z);
++        final var skipped = BedrockFirstPersonActor.root(.9F, .125F, new Vector3f(2, -3, 4), true, new Matrix4f());
++        final var expanded = skipped.transformPosition(new Vector3f(1, 2.5F, 3));
++        assertEquals(4, expanded.x);
++        assertEquals(14.1F, expanded.y, .000001F);
++        assertEquals(-24, expanded.z);
++    }
++
++    @Test
++    void composesDeathAndNamedTransformsBeforeAxisConversionAndModelOffsets() {
++        final var normal = BedrockFirstPersonActor.global(0, .5F, "other", 1.8F);
++        assertEquals(new Matrix4f(), normal);
++        final var dying = BedrockFirstPersonActor.global(21, 0, "Dinnerbone", 1.8F);
++        final var root = BedrockFirstPersonActor.root(.9F, 1F / 16F, new Vector3f(1), false, dying);
++        final var point = root.transformPosition(new Vector3f(0, 24F / 16F, 0));
++        assertEquals(1.8921875F, point.x, .000001F);
++        assertEquals(-.9F, point.y, .000001F);
++        assertEquals(0, point.z, .000001F);
++        assertEquals(new Matrix4f(), BedrockFirstPersonActor.global(0, 0, "dinnerbone", 1.8F));
++        assertEquals(new Matrix4f(), BedrockFirstPersonActor.global(0, 0, "§aDinnerbone", 1.8F));
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_GLOBAL_FIRST_PERSON", matches = ".+")
++    void matchesGlobalTransformsFromTheTargetExecutable() throws Exception {
++        final var fixture = JsonParser.parseString(Files.readString(Path.of(System.getenv("STACKANVIL_GLOBAL_FIRST_PERSON")))).getAsJsonObject();
++        for (final var entry : fixture.getAsJsonArray("cases")) {
++            final var row = entry.getAsJsonObject();
++            final float[] input = new float[16];
++            for (int i = 0; i < 16; i++) input[i] = row.getAsJsonArray("input").get(i).getAsFloat();
++            final var actual = new Matrix4f().set(input).mul(BedrockFirstPersonActor.global(
++                    row.get("death").getAsInt(), row.get("alpha").getAsFloat(), row.get("name").getAsString(),
++                    row.get("height").getAsFloat())).get(new float[16]);
++            for (int i = 0; i < 16; i++) assertEquals(row.getAsJsonArray("result").get(i).getAsFloat(), actual[i], .00001F);
++        }
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_ACTOR_ROOT", matches = ".+")
++    void matchesTargetExecutableRootMatrices() throws Exception {
++        final var fixture = JsonParser.parseString(Files.readString(Path.of(System.getenv("STACKANVIL_ACTOR_ROOT")))).getAsJsonObject();
++        for (final var entry : fixture.getAsJsonArray("cases")) {
++            final var row = entry.getAsJsonObject();
++            if (row.get("yaw").getAsFloat() != 0) continue;
++            final float[] input = new float[16];
++            for (int i = 0; i < 16; i++) input[i] = row.getAsJsonArray("input").get(i).getAsFloat();
++            final var script = row.getAsJsonArray("script_scale");
++            final var scale = row.get("uniform").isJsonNull()
++                    ? new Vector3f(script.get(0).getAsFloat(), script.get(1).getAsFloat(), script.get(2).getAsFloat())
++                    : new Vector3f(row.get("uniform").getAsFloat());
++            final var position = row.getAsJsonArray("position");
++            final var actual = new Matrix4f().set(input).translate(position.get(0).getAsFloat(), position.get(1).getAsFloat(), position.get(2).getAsFloat())
++                    .mul(BedrockFirstPersonActor.root(row.get("height").getAsFloat(), row.get("model_scale").getAsFloat(), scale, row.get("skip_offset").getAsBoolean(), new Matrix4f()))
++                    .scale(1F / 16F).get(new float[16]);
++            for (int i = 0; i < 16; i++) assertEquals(row.getAsJsonArray("result").get(i).getAsFloat(), actual[i], .00001F);
++        }
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonCameraTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonCameraTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a820ceb723d1131a14f2a9f9dfbcdb87a335cc96
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonCameraTest.java
+@@ -0,0 +1,86 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++
++final class BedrockFirstPersonCameraTest {
++    private static final String[] FIELDS = {"previousPitch", "previousYaw", "angularPitch", "angularYaw",
++            "pitch", "yaw", "velocityPitch", "velocityYaw"};
++
++    @Test
++    void wrapsCameraYawAndIntegratesIndependentSpringsWithNativeSubsteps() {
++        final var camera = new BedrockFirstPersonCamera();
++        final var rotation = camera.update(10, 20, -170, 170, .5F, 1F / 64F);
++        assertEquals(Float.intBitsToFloat(1060764672), rotation.pitch());
++        assertEquals(Float.intBitsToFloat((int) 3208248320L), rotation.yaw());
++        final var longFrame = new BedrockFirstPersonCamera().update(10, 20, -170, 170, .5F, 1F);
++        assertEquals(Float.intBitsToFloat(1069645305), longFrame.pitch());
++        assertEquals(Float.intBitsToFloat((int) 3231792720L), longFrame.yaw());
++        assertEquals(longFrame, new BedrockFirstPersonCamera().update(10, 20, -170, 170, .5F, .2F));
++    }
++
++    @Test
++    void keepsTheClockAndStateLocalToEachAppearance() {
++        final var camera = new BedrockFirstPersonCamera();
++        assertEquals(new BedrockFirstPersonCamera().update(10, 20, -170, 170, .5F, .2F),
++                camera.sample(10, 20, -170, 170, .5F, 100D));
++        final var next = camera.sample(20, 20, 170, 170, .5F, 100D + 1D / 64D);
++        final var reference = new BedrockFirstPersonCamera();
++        reference.update(10, 20, -170, 170, .5F, .2F);
++        assertEquals(reference.update(20, 20, 170, 170, .5F, 1F / 64F), next);
++        assertEquals(BedrockFirstPersonCamera.Rotation.ZERO,
++                new BedrockFirstPersonCamera().sample(0, 0, 0, 0, .5F, 101D));
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_CAMERA_SPRING", matches = ".+")
++    void matchesExecutableInterpolationDampingAndRetainedFrameSchedules() throws Exception {
++        final var fixture = JsonParser.parseString(Files.readString(Path.of(System.getenv("STACKANVIL_CAMERA_SPRING"))))
++                .getAsJsonObject();
++        for (final var entry : fixture.getAsJsonArray("cases")) {
++            final var camera = new BedrockFirstPersonCamera();
++            final var row = entry.getAsJsonObject();
++            load(camera, row.getAsJsonArray("state"));
++            compare(camera, row);
++        }
++        for (final var sequence : fixture.getAsJsonArray("sequences")) {
++            final var camera = new BedrockFirstPersonCamera();
++            for (final var row : sequence.getAsJsonObject().getAsJsonArray("frames")) compare(camera, row.getAsJsonObject());
++        }
++    }
++
++    private static void load(final BedrockFirstPersonCamera camera, final JsonArray state) throws Exception {
++        for (int i = 0; i < FIELDS.length; i++) {
++            final var field = BedrockFirstPersonCamera.class.getDeclaredField(FIELDS[i]);
++            field.setAccessible(true);
++            field.setFloat(camera, state.get(i).getAsFloat());
++        }
++    }
++
++    private static void compare(final BedrockFirstPersonCamera camera, final JsonObject row) throws Exception {
++        final var angles = row.getAsJsonArray("angles");
++        camera.update(angles.get(2).getAsFloat(), angles.get(0).getAsFloat(),
++                angles.get(3).getAsFloat(), angles.get(1).getAsFloat(), row.get("alpha").getAsFloat(), row.get("elapsed").getAsFloat());
++        for (int i = 0; i < FIELDS.length; i++) {
++            final var field = BedrockFirstPersonCamera.class.getDeclaredField(FIELDS[i]);
++            field.setAccessible(true);
++            final float actual = field.getFloat(camera);
++            final int expected = row.getAsJsonArray("result").get(i).getAsInt();
++            if (Float.isNaN(Float.intBitsToFloat(expected))) assertTrue(Float.isNaN(actual));
++            else assertEquals(expected, Float.floatToRawIntBits(actual), FIELDS[i]);
++        }
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonItemRenderingTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonItemRenderingTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..eab20f4a797d46f265e77ca43eaa82f83ff29d85
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonItemRenderingTest.java
+@@ -0,0 +1,53 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import net.minecraft.SharedConstants;
++import net.minecraft.core.component.DataComponentMap;
++import net.minecraft.core.component.DataComponents;
++import net.minecraft.server.Bootstrap;
++import net.minecraft.world.item.ItemStack;
++import net.minecraft.world.item.Items;
++import net.minecraft.world.item.component.ChargedProjectiles;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockFirstPersonItemRenderingTest {
++    @BeforeAll
++    static void bootstrap() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++        for (final var item : List.of(Items.CROSSBOW, Items.ARROW, Items.FIREWORK_ROCKET, Items.FILLED_MAP)) {
++            if (!item.builtInRegistryHolder().areComponentsBound()) item.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
++        }
++    }
++
++    @Test
++    void distinguishesStandbyAndLoadedProjectileGeometriesWithoutRetainingTheOldCharge() {
++        final var crossbow = new ItemStack(Items.CROSSBOW);
++        assertEquals(0, BedrockFirstPersonItemRendering.animationFrame(crossbow));
++        crossbow.set(DataComponents.CHARGED_PROJECTILES, ChargedProjectiles.ofNonEmpty(List.of(new ItemStack(Items.ARROW))));
++        assertEquals(4, BedrockFirstPersonItemRendering.animationFrame(crossbow));
++        crossbow.set(DataComponents.CHARGED_PROJECTILES, ChargedProjectiles.ofNonEmpty(List.of(new ItemStack(Items.FIREWORK_ROCKET))));
++        assertEquals(5, BedrockFirstPersonItemRendering.animationFrame(crossbow));
++        crossbow.set(DataComponents.CHARGED_PROJECTILES, ChargedProjectiles.EMPTY);
++        assertEquals(0, BedrockFirstPersonItemRendering.animationFrame(crossbow));
++    }
++
++    @Test
++    void keepsDedicatedMapsAndUnverifiedChargingInTheJavaCameraAndHandPath() {
++        final var map = new ItemStack(Items.FILLED_MAP);
++        final var crossbow = new ItemStack(Items.CROSSBOW);
++        assertTrue(BedrockFirstPersonItemRendering.usesJavaRenderer(map, ItemStack.EMPTY, ItemStack.EMPTY));
++        assertTrue(BedrockFirstPersonItemRendering.usesJavaRenderer(crossbow, map, ItemStack.EMPTY));
++        assertTrue(BedrockFirstPersonItemRendering.usesJavaRenderer(crossbow, ItemStack.EMPTY, crossbow));
++        assertFalse(BedrockFirstPersonItemRendering.usesJavaRenderer(crossbow, ItemStack.EMPTY, ItemStack.EMPTY));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonProjectionTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonProjectionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7116a95cef4e40756ac25563213e68b0e9f553c5
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockFirstPersonProjectionTest.java
+@@ -0,0 +1,88 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import org.joml.Matrix4f;
++import org.joml.Vector4f;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++
++final class BedrockFirstPersonProjectionTest {
++    @Test
++    void usesWaterAndDeathEffectsWithTheNativeCounterWidth() {
++        assertEquals(70F, BedrockFirstPersonProjection.fieldOfView(false, true, false, 120, .5F));
++        assertEquals(60F, BedrockFirstPersonProjection.fieldOfView(true, true, true, 0, .5F));
++        assertEquals(35F, BedrockFirstPersonProjection.fieldOfView(true, false, false, 500, 0));
++        assertEquals(30F, BedrockFirstPersonProjection.fieldOfView(true, true, false, 500, 0));
++        assertTrue(BedrockFirstPersonProjection.fieldOfView(true, false, false, 120, .5F)
++                < BedrockFirstPersonProjection.fieldOfView(true, false, false, 20, .5F));
++        assertEquals(BedrockFirstPersonProjection.fieldOfView(true, false, false, -32768, .5F),
++                BedrockFirstPersonProjection.fieldOfView(true, false, false, 32768, .5F));
++        assertEquals(70F, BedrockFirstPersonProjection.fieldOfView(true, false, false, 65536, 0));
++    }
++
++    @Test
++    void preservesReversedDepthAtTheNativeNearPlane() {
++        for (final boolean zeroToOne : new boolean[]{false, true}) {
++            final var matrix = projection(70F, 1920F, 1080F, 128F, zeroToOne);
++            final var near = matrix.transform(new Vector4f(0, 0, -BedrockFirstPersonProjection.NEAR_PLANE, 1));
++            final var far = matrix.transform(new Vector4f(0, 0, -128F, 1));
++            assertEquals(1F, near.z / near.w, 1E-6F);
++            assertEquals(zeroToOne ? 0F : -1F, far.z / far.w, 1E-6F);
++        }
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_HAND_PROJECTION", matches = ".+")
++    void matchesExecutableOrdinaryHandFovBits() throws Exception {
++        for (final var entry : fixture().getAsJsonArray("cases")) {
++            final var row = entry.getAsJsonObject();
++            // The separate native DeathCameraComponent controller still needs integration.
++            if (row.get("death_camera").getAsBoolean()) continue;
++            final float actual = BedrockFirstPersonProjection.fieldOfView(row.get("effects").getAsBoolean(),
++                    row.get("water").getAsBoolean(), row.get("alive").getAsBoolean(),
++                    row.get("ticks").getAsInt(), row.get("alpha").getAsFloat());
++            assertEquals(row.get("result").getAsInt(), Float.floatToRawIntBits(actual), row::toString);
++        }
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_HAND_PROJECTION", matches = ".+")
++    void matchesExecutableProjectionWithBothGpuDepthRanges() throws Exception {
++        for (final var entry : fixture().getAsJsonArray("matrices")) {
++            final var row = entry.getAsJsonObject();
++            for (final boolean zeroToOne : new boolean[]{false, true}) {
++                final float[] actual = new float[16];
++                projection(row.get("fov").getAsFloat(), row.get("width").getAsFloat(),
++                        row.get("height").getAsFloat(), row.get("far").getAsFloat(), zeroToOne).get(actual);
++                for (int i = 0; i < actual.length; i++) {
++                    final float nativeValue = row.getAsJsonArray("result").get(i).getAsFloat();
++                    final float expected = i == 10 ? zeroToOne ? (-1F - nativeValue) * .5F : -nativeValue
++                            : i == 14 ? zeroToOne ? -nativeValue * .5F : -nativeValue : nativeValue;
++                    assertEquals(expected, actual[i], Math.max(2E-6F, Math.abs(expected) * 1E-6F));
++                }
++            }
++        }
++    }
++
++    private static Matrix4f projection(final float fov, final float width, final float height,
++                                       final float far, final boolean zeroToOne) {
++        // Projection.getMatrix passes physical far before physical near for reversed depth.
++        return new Matrix4f().setPerspective(fov * .017453292F, width / height,
++                far, BedrockFirstPersonProjection.NEAR_PLANE, zeroToOne);
++    }
++
++    private static JsonObject fixture() throws Exception {
++        return JsonParser.parseString(Files.readString(Path.of(System.getenv("STACKANVIL_HAND_PROJECTION")))).getAsJsonObject();
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerBodyRotationTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerBodyRotationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..45ef34246deeb136dc1725d03ddcc732397e0b80
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockPlayerBodyRotationTest.java
+@@ -0,0 +1,77 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++final class BedrockPlayerBodyRotationTest {
++    @Test
++    void settlesFreshNativePlayersFromZeroInsteadOfTheirSpawnYaw() {
++        final float[][] cases = {{0F, 0F}, {180F, -130F}, {90F, 40F}, {-90F, -40F}, {-180F, -130F}};
++        for (final float[] value : cases) {
++            final var control = new BedrockPlayerBodyRotation();
++            float body = value[0];
++            for (int tick = 0; tick < 25; tick++) {
++                body = BedrockPlayerBodyRotation.tick(control.beginTick(true, body), value[0], 0F, 0F, false, false);
++            }
++            assertEquals(value[1], body);
++        }
++    }
++
++    @Test
++    void preservesEstablishedRotationWhenNativeStateArrivesLate() {
++        final var control = new BedrockPlayerBodyRotation();
++        assertEquals(135F, control.beginTick(false, 135F));
++        assertEquals(120F, control.beginTick(false, 120F));
++        float body = BedrockPlayerBodyRotation.tick(control.beginTick(true, 120F), 135F, 0F, 0F, false, false);
++        assertEquals(120F, body);
++        body = BedrockPlayerBodyRotation.tick(control.beginTick(true, body), 135F, .1F, 0F, false, false);
++        assertEquals(165F, body);
++    }
++
++    @Test
++    void appliesThePlayerSoftLimitAfterAStandingHalfTurn() {
++        float body = -45F;
++        body = BedrockPlayerBodyRotation.tick(body, 135F, 0F, 0F, false, false);
++        assertEquals(-168.75F, body);
++        for (int tick = 0; tick < 24; tick++) {
++            body = BedrockPlayerBodyRotation.tick(body, 135F, 0F, 0F, false, false);
++        }
++        assertEquals(-175F, body);
++    }
++
++    @Test
++    void usesMovementBeyondTheNativeThresholdAndSkipsTheLimitForPassengers() {
++        assertEquals(0F, BedrockPlayerBodyRotation.tick(0F, 0F, .05F, 0F, false, true));
++        assertEquals(-27F, BedrockPlayerBodyRotation.tick(0F, 0F, .051F, 0F, false, true));
++        assertEquals(27F, BedrockPlayerBodyRotation.tick(0F, 90F, .051F, 0F, true, true));
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_NATIVE_PLAYER_BODY", matches = ".+")
++    void matchesNativePlayerBodyControlAndSystemNormalization() throws Exception {
++        final var fixture = JsonParser.parseString(Files.readString(Path.of(System.getenv("STACKANVIL_NATIVE_PLAYER_BODY"))))
++                .getAsJsonObject();
++        for (final var value : fixture.getAsJsonArray("cases")) compare(value.getAsJsonObject());
++        for (final var sequence : fixture.getAsJsonArray("chains")) {
++            for (final var value : sequence.getAsJsonArray()) compare(value.getAsJsonObject());
++        }
++    }
++
++    private static void compare(final JsonObject row) {
++        final float actual = BedrockPlayerBodyRotation.tick(row.get("body").getAsFloat(), row.get("yaw").getAsFloat(),
++                row.get("dx").getAsFloat(), row.get("dz").getAsFloat(), row.get("attacking").getAsBoolean(),
++                row.get("mounted").getAsBoolean());
++        assertEquals(Float.floatToRawIntBits(row.get("result").getAsFloat()), Float.floatToRawIntBits(actual));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockViewBobbingTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockViewBobbingTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac88f64a6a171f5d4895113b1971bb40ea8086b4
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockViewBobbingTest.java
+@@ -0,0 +1,94 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import org.joml.Matrix4f;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++
++final class BedrockViewBobbingTest {
++    @Test
++    void samplesNativeSidewaysOffsetAndSeparateAirborneTilt() {
++        final var view = new BedrockViewBobbing();
++        view.tick(.3F, .42F, .4F, true, false, true, false);
++        final var matrix = view.matrix(.3F, .5F);
++        assertEquals(-.0021033855F, matrix.m30(), 1E-9F);
++        assertEquals(-.002350955F, matrix.m31(), 1E-9F);
++        assertEquals(-.0001694354F, matrix.m01(), 1E-9F);
++        assertEquals(.00014496568F, matrix.m12(), 1E-9F);
++        final var airborne = new BedrockViewBobbing();
++        airborne.tick(0, .42F, 0, false, false, true, false);
++        final var tilt = airborne.matrix(0, 1);
++        assertEquals(0F, tilt.m30(), 0F);
++        assertEquals(0F, tilt.m31(), 0F);
++        assertEquals(-.008775744F, tilt.m12(), 1E-7F);
++        final var dead = new BedrockViewBobbing();
++        dead.tick(.3F, .42F, .4F, false, false, false, false);
++        assertTrue(new Matrix4f().equals(dead.matrix(.3F, 1), 0F));
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_WALK_BOB", matches = ".+")
++    void matchesExecutableBobAndTiltComponentUpdates() throws Exception {
++        final var fixture = fixture();
++        for (final var entry : fixture.getAsJsonArray("updates")) {
++            final var row = entry.getAsJsonObject();
++            final var view = new BedrockViewBobbing();
++            set(view, "bob", row.get("current").getAsFloat());
++            set(view, "tilt", row.get("tilt").getAsFloat());
++            final var velocity = row.getAsJsonArray("velocity");
++            view.tick(velocity.get(0).getAsFloat(), velocity.get(1).getAsFloat(), velocity.get(2).getAsFloat(),
++                    row.get("ground").getAsBoolean(), row.get("swimming").getAsBoolean(),
++                    row.get("health").getAsFloat() > 0, row.get("riding").getAsBoolean());
++            assertEquals(row.getAsJsonArray("bob").get(0).getAsInt(), Float.floatToRawIntBits(get(view, "bob")));
++            assertEquals(row.getAsJsonArray("bob").get(1).getAsInt(), Float.floatToRawIntBits(get(view, "previousBob")));
++            assertEquals(Float.intBitsToFloat(row.get("tilt_result").getAsInt()), get(view, "tilt"), 1E-6F);
++            assertEquals(row.get("tilt").getAsFloat(), get(view, "previousTilt"));
++        }
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_WALK_BOB", matches = ".+")
++    void matchesExecutableMatrixCompositionWithExistingCameraTransforms() throws Exception {
++        for (final var entry : fixture().getAsJsonArray("matrices")) {
++            final var row = entry.getAsJsonObject();
++            final var values = new float[16];
++            for (int i = 0; i < values.length; i++) values[i] = row.getAsJsonArray("input").get(i).getAsFloat();
++            final float alpha = row.get("alpha").getAsFloat();
++            final float previous = row.get("previous").getAsFloat();
++            final float oldTilt = row.get("old_tilt").getAsFloat();
++            BedrockViewBobbing.transform(new Matrix4f().set(values), row.get("distance").getAsFloat() * .6F,
++                    (row.get("amplitude").getAsFloat() - previous) * alpha + previous,
++                    (row.get("tilt").getAsFloat() - oldTilt) * alpha + oldTilt).get(values);
++            for (int i = 0; i < values.length; i++) {
++                assertEquals(row.getAsJsonArray("result").get(i).getAsFloat(), values[i], 2E-6F);
++            }
++        }
++    }
++
++    private static JsonObject fixture() throws Exception {
++        return JsonParser.parseString(Files.readString(Path.of(System.getenv("STACKANVIL_WALK_BOB")))).getAsJsonObject();
++    }
++
++    private static void set(final BedrockViewBobbing view, final String name, final float value) throws Exception {
++        final var field = BedrockViewBobbing.class.getDeclaredField(name);
++        field.setAccessible(true);
++        field.setFloat(view, value);
++    }
++
++    private static float get(final BedrockViewBobbing view, final String name) throws Exception {
++        final var field = BedrockViewBobbing.class.getDeclaredField(name);
++        field.setAccessible(true);
++        return field.getFloat(view);
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockWalkingAnimationTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockWalkingAnimationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8692908b933d5015136e5742c3bcfac9b64ed856
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockWalkingAnimationTest.java
+@@ -0,0 +1,65 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++import com.google.gson.JsonParser;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++
++final class BedrockWalkingAnimationTest {
++    @Test
++    void preservesTickDistanceAndExtrapolatesWithoutClampingFrameAlpha() {
++        final var walking = new BedrockWalkingAnimation();
++        walking.tick(3, 4);
++        assertEquals(3F, walking.sample(0));
++        assertEquals(4.5F, walking.sample(0.5F));
++        assertEquals(6F, walking.sample(1));
++        walking.tick(0, 0);
++        assertEquals(3F, walking.sample(1));
++        walking.tick(-3, -4);
++        assertEquals(6F, walking.sample(0));
++        assertEquals(10.5F, walking.sample(1.5F));
++        assertEquals(4.5F, walking.sample(-0.5F));
++    }
++
++    @Test
++    void appliesScaleAfterAccumulationAndExtrapolation() {
++        final var walking = new BedrockWalkingAnimation();
++        for (int tick = 0; tick < 1000; tick++) walking.tick(0.023F, -0.019F);
++        // Native 1.26.51.1 component update and query callbacks, after 1,000 ticks.
++        assertEquals(0x418f4e18, Float.floatToRawIntBits(walking.sample(0.75F)));
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_WALK_QUERIES", matches = ".+")
++    void matchesTargetExecutableComponentUpdatesAndQueryResults() throws Exception {
++        final var fixture = JsonParser.parseString(Files.readString(
++                Path.of(System.getenv("STACKANVIL_WALK_QUERIES")))).getAsJsonObject();
++        for (final var value : fixture.getAsJsonArray("cases")) {
++            final var row = value.getAsJsonObject();
++            if (!row.get("actor").getAsBoolean()) continue;
++            assertEquals(row.get("value").getAsFloat(), BedrockWalkingAnimation.sample(
++                    row.get("first").getAsFloat(), row.get("second").getAsFloat(), row.get("alpha").getAsFloat()));
++        }
++        final var walking = new BedrockWalkingAnimation();
++        for (final var value : fixture.getAsJsonArray("updates")) {
++            final var row = value.getAsJsonObject();
++            final float dx = row.get("skip").getAsBoolean() ? 0
++                    : row.get("x").getAsFloat() - row.get("old_x").getAsFloat();
++            final float dz = row.get("skip").getAsBoolean() ? 0
++                    : row.get("z").getAsFloat() - row.get("old_z").getAsFloat();
++            walking.tick(dx, dz);
++            for (final var sample : row.getAsJsonArray("samples")) {
++                final var point = sample.getAsJsonObject();
++                assertEquals(point.get("value").getAsFloat(), walking.sample(point.get("alpha").getAsFloat()));
++            }
++        }
++    }
++}

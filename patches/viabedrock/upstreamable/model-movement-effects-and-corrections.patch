@@ -1,0 +1,2088 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:36 +0200
+Subject: [PATCH] feat(movement): model movement effects and corrections
+
+Keep correction clocks and effect duration independent of packet arrival.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MovementCorrectionTiming.java b/src/main/java/net/raphimc/viabedrock/api/model/MovementCorrectionTiming.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3018f5d393d09c032f2c67b7bd025089d9902464
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/MovementCorrectionTiming.java
+@@ -0,0 +1,56 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++/** Native unsigned input clocks bound to the connection's monotonically increasing physics frames. */
++public record MovementCorrectionTiming(long serverTick, long inputTick, long inputFrame, long historyStartTick, long followingFrame) {
++
++    public MovementCorrectionTiming {
++        if (inputFrame < 0 || followingFrame < -1) {
++            throw new IllegalArgumentException("Invalid correction frame binding");
++        }
++    }
++
++    /** The receiver queues into the following snapshot, capped at the newest retained snapshot. */
++    public Placement locate(final long oldestFrame, final long completedFrame) {
++        return this.locate(oldestFrame, completedFrame, false);
++    }
++
++    /** Explicit velocity commands clamp old clocks to the oldest retained native input. */
++    public Placement locateMotion(final long oldestFrame, final long completedFrame) {
++        return this.locate(oldestFrame, completedFrame, true);
++    }
++
++    private Placement locate(final long oldestFrame, final long completedFrame, final boolean clampExpired) {
++        if (this.serverTick == 0 || oldestFrame < 0 || completedFrame < oldestFrame || this.inputFrame > completedFrame) {
++            return null;
++        }
++        final long age = this.inputTick - this.historyStartTick;
++        final long oldest = Long.compareUnsigned(age, this.inputFrame) <= 0
++                ? Math.max(oldestFrame, this.inputFrame - age) : oldestFrame;
++        if (oldest > completedFrame) {
++            return null;
++        }
++        final long clock = this.inputTick + completedFrame - this.inputFrame;
++        final long firstTick = this.inputTick + oldest - this.inputFrame;
++        final long serverTick = clampExpired && Long.compareUnsigned(this.serverTick, firstTick) < 0 ? firstTick : this.serverTick;
++        if (Long.compareUnsigned(serverTick, firstTick) < 0) {
++            return null;
++        }
++        if (serverTick == clock) {
++            return completedFrame == Long.MAX_VALUE ? null : new Placement(completedFrame + 1, true, true);
++        }
++        final long offset = serverTick - firstTick;
++        final long last = completedFrame - oldest;
++        // Cap before adding one: unsigned MAX_VALUE must not wrap back to the oldest frame.
++        final long target = Long.compareUnsigned(offset, last) < 0 && this.followingFrame >= oldest && this.followingFrame <= completedFrame
++                ? this.followingFrame : Long.compareUnsigned(offset, last) >= 0 ? completedFrame : oldest + offset + 1;
++        return new Placement(target, Long.compareUnsigned(serverTick, clock) < 0, false);
++    }
++
++    public record Placement(long frame, boolean dirty, boolean pending) { }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MovementEffect.java b/src/main/java/net/raphimc/viabedrock/api/model/MovementEffect.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..28720bcdf23db4a82331bf74300238d38d646003
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/MovementEffect.java
+@@ -0,0 +1,100 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.MovementEffectType;
++
++/** Confirmed effect, exact history binding and the latest paired input clock. */
++public record MovementEffect(int entityId, int type, int duration, long serverTick, long clientFrame, long inputTick, long inputFrame, long historyStartTick) {
++
++    public static final String CHANNEL = "viabedrock:movement_effect_v3";
++    public static final Type<MovementEffect> TYPE = new Type<>(MovementEffect.class) {
++        @Override
++        public MovementEffect read(final ByteBuf buffer) {
++            if (Types.VAR_INT.readPrimitive(buffer) != 3
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported movement effect");
++            }
++            return new MovementEffect(Types.VAR_INT.readPrimitive(buffer), Types.VAR_INT.readPrimitive(buffer),
++                    Types.VAR_INT.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer),
++                    Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer));
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final MovementEffect effect) {
++            Types.VAR_INT.writePrimitive(buffer, 3);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_INT.writePrimitive(buffer, effect.entityId());
++            Types.VAR_INT.writePrimitive(buffer, effect.type());
++            Types.VAR_INT.writePrimitive(buffer, effect.duration());
++            Types.VAR_LONG.writePrimitive(buffer, effect.serverTick());
++            Types.VAR_LONG.writePrimitive(buffer, effect.clientFrame());
++            Types.VAR_LONG.writePrimitive(buffer, effect.inputTick());
++            Types.VAR_LONG.writePrimitive(buffer, effect.inputFrame());
++            Types.VAR_LONG.writePrimitive(buffer, effect.historyStartTick());
++        }
++    };
++
++    public MovementEffect {
++        if (clientFrame < -1 || inputFrame < -1) {
++            throw new IllegalArgumentException("Invalid movement effect context");
++        }
++    }
++
++    public boolean isGlideBoost() {
++        return this.type == MovementEffectType.GLIDE_BOOST.getValue();
++    }
++
++    /** Native command construction uses unsigned clock order and signed 32-bit duration arithmetic. */
++    public int adjustedDuration(final long tick) {
++        final int normalized = this.duration < -1 ? 0 : this.duration;
++        if (normalized != -1 && Long.compareUnsigned(this.serverTick, tick) < 0) {
++            return Math.max(0, (int) this.serverTick - (int) tick + normalized);
++        }
++        return normalized;
++    }
++
++    public boolean hasTiming() {
++        return this.clientFrame >= 0 || this.duration <= 0 || this.hasInputClock();
++    }
++
++    private boolean hasInputClock() {
++        return this.inputFrame >= 0;
++    }
++
++    /** Age a confirmed snapshot from its paired frame without inventing an evicted frame identity. */
++    public int remainingAt(final long frame) {
++        if (frame < 0) {
++            return 0;
++        }
++        final long start;
++        final int remaining;
++        if (this.hasInputClock()) {
++            start = this.inputFrame;
++            remaining = this.adjustedDuration(this.inputTick);
++        } else {
++            start = this.clientFrame;
++            remaining = this.duration < -1 ? 0 : this.duration;
++            if (remaining == -1 && start < 0) {
++                return -1;
++            }
++        }
++        if (start < 0 || frame < start) {
++            return 0;
++        }
++        return remaining == -1 ? -1 : (int) Math.max(0L, remaining - (frame - start));
++    }
++
++    public boolean activeAt(final long frame) {
++        final int remaining = this.remainingAt(frame);
++        return remaining == -1 || remaining > 0;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MovementEffectTimeline.java b/src/main/java/net/raphimc/viabedrock/api/model/MovementEffectTimeline.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..78aeb68c452a0de7fa9daa873fe0c644a23c5e83
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/MovementEffectTimeline.java
+@@ -0,0 +1,483 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.MovementEffectType;
++
++import java.util.EnumMap;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.SequencedMap;
++import java.util.Set;
++import java.util.function.IntPredicate;
++
++/** Client frame clock, local effect prediction and server confirmations. */
++public final class MovementEffectTimeline {
++
++    private long completedFrame = -1;
++    private final Map<Integer, Map<MovementEffectType, EffectState>> effects = new HashMap<>();
++    private final SequencedMap<Long, Frame> history = new LinkedHashMap<>();
++    private final List<Command> pending = new ArrayList<>();
++    private final Set<Integer> movementMasks = new HashSet<>();
++    /** Every actor any retained frame names, so pruning walks the frames only after one of them leaves. */
++    private final Set<Integer> framedActors = new HashSet<>();
++    private Frame capturing;
++
++    /** Open the input record before local world and player simulation. Repeated calls do not replace it. */
++    public void beginFrame() {
++        if (this.capturing != null) {
++            return;
++        }
++        this.capturing = new Frame(this.completedFrame + 1);
++        this.history.put(this.capturing.id, this.capturing);
++        this.effects.forEach((entityId, states) -> {
++            final Map<MovementEffectType, EffectSnapshot> snapshot = new EnumMap<>(MovementEffectType.class);
++            states.forEach((type, state) -> snapshot.put(type, new EffectSnapshot(state.effect, state.predictedFrame,
++                    state.remainingAt(this.completedFrame), state.presentAt(this.completedFrame))));
++            this.capturing.effects.put(entityId, snapshot);
++            this.framedActors.add(entityId);
++        });
++        for (Command command : this.pending) {
++            this.enqueue(this.capturing, command, true);
++        }
++        this.pending.clear();
++        if (this.history.size() > 1000) {
++            this.history.pollFirstEntry();
++        }
++    }
++
++    public long frameId() {
++        return this.completedFrame + 1;
++    }
++
++    /** Immutable values for one actor; command and frame ownership remain in this timeline. */
++    public EffectValues captureValues(final int entityId) {
++        return new EffectValues(this.effects.getOrDefault(entityId, Map.of()));
++    }
++
++    public void restoreValues(final int entityId, final EffectValues snapshot) {
++        final Map<MovementEffectType, EffectState> restored = new EnumMap<>(MovementEffectType.class);
++        restored.putAll(snapshot.values);
++        this.effects.put(entityId, restored);
++    }
++
++    public long pendingPhysicalFrame(final IntPredicate predictedActor) {
++        // Runs every client tick over up to 1000 frames, and most ticks have no masked actor at all.
++        if (this.movementMasks.isEmpty()) {
++            return -1;
++        }
++        for (Frame frame : this.history.values()) {
++            for (int id : frame.dirtyActors) {
++                if (predictedActor.test(id) && this.movementMasks.contains(id)) {
++                    return frame.id;
++                }
++            }
++        }
++        return -1;
++    }
++
++    /** Called after restored snapshots and between-frame writes, before the recorded physical input. */
++    public void applyPhysicalCommands(final long frameId, final IntPredicate predictedActor) {
++        final Frame frame = this.history.get(frameId);
++        if (frame == null) {
++            return;
++        }
++        for (int entityId : Set.copyOf(this.effects.keySet())) {
++            if (!predictedActor.test(entityId)) {
++                continue;
++            }
++            final Map<MovementEffectType, EffectSnapshot> snapshot = new EnumMap<>(MovementEffectType.class);
++            this.effects.get(entityId).forEach((type, value) -> snapshot.put(type,
++                    new EffectSnapshot(value.effect, value.predictedFrame, value.remainingAt(frameId - 1), value.presentAt(frameId - 1))));
++            frame.effects.put(entityId, snapshot);
++            this.framedActors.add(entityId);
++        }
++        frame.inputs.removeIf(input -> predictedActor.test(input.entityId()));
++        for (Command command : frame.commands) {
++            final MovementEffect effect = command.effect;
++            if (!predictedActor.test(effect.entityId())) {
++                continue;
++            }
++            this.effects.computeIfAbsent(effect.entityId(), ignored -> new EnumMap<>(MovementEffectType.class))
++                    .put(MovementEffectType.getByValue(effect.type()),
++                            new ReplayValue(effect, -1, effect.duration() < -1 ? 0 : effect.duration(), true).snapshot(frameId - 1));
++        }
++    }
++
++    public void finishPhysicalReplay(final IntPredicate predictedActor) {
++        this.movementMasks.removeIf(predictedActor::test);
++        this.history.values().forEach(frame -> frame.dirtyActors.removeIf(predictedActor::test));
++    }
++
++    public long completeFrame() {
++        this.capturing = null;
++        return ++this.completedFrame;
++    }
++
++    public void accept(final MovementEffect effect) {
++        final MovementEffectType type = MovementEffectType.getByValue(effect.type());
++        if (type == null) {
++            return;
++        }
++        if (effect.inputFrame() >= 0) {
++            final long age = effect.inputTick() - effect.historyStartTick();
++            if (Long.compareUnsigned(age, effect.inputFrame()) <= 0) {
++                final long oldestFrame = effect.inputFrame() - age;
++                while (!this.history.isEmpty() && this.history.firstEntry().getKey() < oldestFrame) {
++                    this.history.pollFirstEntry();
++                }
++            }
++        }
++        final Map<MovementEffectType, EffectState> actorEffects = this.effects.computeIfAbsent(effect.entityId(), ignored -> new EnumMap<>(MovementEffectType.class));
++        final EffectState previous = actorEffects.get(type);
++        final EffectState incoming = this.state(effect, -1);
++        final boolean knownIncomingState = effect.hasTiming();
++        final boolean forced = previous != null && knownIncomingState
++                && previous.activeAt(this.completedFrame) != incoming.activeAt(this.completedFrame);
++        // Native commands clear their ordering timestamp after application. Only local prediction
++        // can retain a newer timestamp; an active/inactive transition forces application regardless.
++        if (previous == null || previous.predictedFrame() < 0 || !previous.activeAt(this.completedFrame)
++                || effect.clientFrame() >= previous.predictedFrame()
++                || effect.inputFrame() >= previous.predictedFrame()
++                    && Long.compareUnsigned(effect.serverTick(), effect.inputTick()) >= 0
++                || forced) {
++            actorEffects.put(type, incoming);
++        }
++        // Native command masks compare marker presence, including the zero-duration marker,
++        // with incoming activity. The command remains queued even when its immediate write is ignored.
++        this.schedule(new Command(effect, (previous != null && previous.presentAt(this.completedFrame))
++                != incoming.activeAt(this.completedFrame)));
++    }
++
++    public boolean hasGlideBoost(final int entityId) {
++        return this.hasEffect(entityId, MovementEffectType.GLIDE_BOOST);
++    }
++
++    public boolean hasGlideBoost(final int entityId, final long completedFrame) {
++        final EffectState state = this.effects.getOrDefault(entityId, Map.of()).get(MovementEffectType.GLIDE_BOOST);
++        return state != null && state.activeAt(completedFrame);
++    }
++
++    public boolean hasDolphinBoost(final int entityId) {
++        return this.hasEffect(entityId, MovementEffectType.DOLPHIN_BOOST);
++    }
++
++    public boolean hasDolphinBoost(final int entityId, final long completedFrame) {
++        final EffectState state = this.effects.getOrDefault(entityId, Map.of()).get(MovementEffectType.DOLPHIN_BOOST);
++        return state != null && state.activeAt(completedFrame);
++    }
++
++    /** Native SwimSpeedMultiplier uses marker presence, including the final zero-duration frame. */
++    public float swimSpeedMultiplier(final int entityId, final boolean swimming, final long completedFrame) {
++        final EffectState state = this.effects.getOrDefault(entityId, Map.of()).get(MovementEffectType.DOLPHIN_BOOST);
++        return swimming && state != null && state.presentAt(completedFrame) ? 2F : 1F;
++    }
++
++    public boolean hasGeyserBoost(final int entityId) {
++        return this.hasEffect(entityId, MovementEffectType.GEYSER_BOOST);
++    }
++
++    public boolean hasGeyserBoost(final int entityId, final long completedFrame) {
++        final EffectState state = this.effects.getOrDefault(entityId, Map.of()).get(MovementEffectType.GEYSER_BOOST);
++        return state != null && state.activeAt(completedFrame);
++    }
++
++    /** The native sulfur ticker refreshes a 100-tick effect without shortening a longer active effect. */
++    public void predictGeyserBoost(final int entityId) {
++        this.predictGeyserBoost(entityId, this.completedFrame + 1);
++    }
++
++    public void predictGeyserBoost(final int entityId, final long frame) {
++        final long completedFrame = frame - 1;
++        final MovementEffectType type = MovementEffectType.GEYSER_BOOST;
++        final Map<MovementEffectType, EffectState> actorEffects = this.effects.computeIfAbsent(entityId, ignored -> new EnumMap<>(MovementEffectType.class));
++        final EffectState state = actorEffects.get(type);
++        final MovementEffect previous = state == null ? null : state.effect();
++        if (state != null && state.activeAt(completedFrame)
++                && (state.remainingAt(completedFrame) == -1 || state.remainingAt(completedFrame) > 100)) {
++            return;
++        }
++        // Keep the wire tick as evidence, separately from the native local ordering timestamp.
++        final MovementEffect admission = new MovementEffect(entityId, type.getValue(), 100,
++                previous == null ? 0 : previous.serverTick(), frame, 0, -1, 0);
++        actorEffects.put(type, this.state(admission, frame, completedFrame));
++        final Frame input = this.history.get(frame);
++        if (input != null) {
++            input.inputs.add(admission);
++            this.framedActors.add(entityId);
++        }
++    }
++
++    /**
++     * Native admits a local glide boost when a rocket is used during a glide, before the server confirms it. Without a
++     * confirmation it moves the 19 inputs from {@code frame}, the first input after the use. Its timestamp is the input
++     * before, which carries the server's MovementEffect tick, so that confirmation replaces it at once with the
++     * rocket's real duration.
++     */
++    public void predictGlideBoost(final int entityId, final long frame) {
++        final long previousInput = frame - 1;
++        final MovementEffectType type = MovementEffectType.GLIDE_BOOST;
++        final Map<MovementEffectType, EffectState> actorEffects = this.effects.computeIfAbsent(entityId, ignored -> new EnumMap<>(MovementEffectType.class));
++        final EffectState state = actorEffects.get(type);
++        final MovementEffect admission = new MovementEffect(entityId, type.getValue(), 20,
++                state == null ? 0 : state.effect().serverTick(), previousInput, 0, -1, 0);
++        actorEffects.put(type, this.state(admission, previousInput, previousInput));
++        final Frame input = this.history.get(frame);
++        if (input != null) {
++            input.inputs.add(admission);
++            this.framedActors.add(entityId);
++        }
++    }
++
++    private EffectState state(final MovementEffect effect, final long predictedFrame) {
++        return this.state(effect, predictedFrame, this.completedFrame);
++    }
++
++    private EffectState state(final MovementEffect effect, final long predictedFrame, final long completedFrame) {
++        final long frame = predictedFrame < 0 ? Math.max(0, completedFrame) : completedFrame + 1;
++        final int remaining = effect.remainingAt(frame);
++        final long markerThrough = remaining == -1 ? Long.MAX_VALUE
++                : frame + remaining - (predictedFrame < 0 ? 0 : 1);
++        return new EffectState(effect, predictedFrame, markerThrough, -1, 0);
++    }
++
++    private void schedule(final Command command) {
++        final MovementEffect effect = command.effect;
++        if (effect.inputFrame() < 0 || this.history.isEmpty()) {
++            return;
++        }
++        final long oldest = this.history.firstEntry().getKey();
++        final long clock = effect.inputTick() + this.completedFrame - effect.inputFrame();
++        final long tick = Long.compareUnsigned(effect.serverTick(), effect.historyStartTick()) < 0
++                ? effect.historyStartTick() : effect.serverTick();
++        final boolean future = Long.compareUnsigned(tick, clock) > 0;
++        final long target;
++        if (future) {
++            target = this.completedFrame;
++        } else {
++            final long age = clock - tick;
++            final long correctedFrame;
++            if (tick == effect.serverTick() && effect.clientFrame() >= 0) {
++                correctedFrame = Math.max(oldest, effect.clientFrame());
++            } else if (Long.compareUnsigned(age, this.completedFrame - oldest) >= 0) {
++                correctedFrame = oldest;
++            } else {
++                correctedFrame = this.completedFrame - age;
++            }
++            target = correctedFrame + 1;
++        }
++        final Frame frame = this.history.get(target);
++        if (frame != null) {
++            this.enqueue(frame, command, !future);
++        } else if (target == this.completedFrame + 1) {
++            this.pending.add(command);
++        }
++    }
++
++    private void enqueue(final Frame frame, final Command command, final boolean dirty) {
++        frame.commands.add(command);
++        this.framedActors.add(command.effect.entityId());
++        if (dirty) {
++            frame.dirtyActors.add(command.effect.entityId());
++        }
++        if (command.forcesMovement) {
++            this.movementMasks.add(command.effect.entityId());
++        }
++    }
++
++    /** Replay mutable effect values in native command/input/countdown order, before current physics. */
++    public void replayCorrections() {
++        if (this.history.isEmpty()) {
++            return;
++        }
++        for (int entityId : Set.copyOf(this.movementMasks)) {
++            final Long dirty = this.history.values().stream().filter(frame -> frame.dirtyActors.contains(entityId))
++                    .map(frame -> frame.id).findFirst().orElse(null);
++            if (dirty == null) {
++                continue;
++            }
++            final Map<MovementEffectType, EffectState> states = this.effects.computeIfAbsent(entityId, ignored -> new EnumMap<>(MovementEffectType.class));
++            final Map<MovementEffectType, ReplayValue> values = new EnumMap<>(MovementEffectType.class);
++            final Map<MovementEffectType, EffectSnapshot> restored = this.history.get(dirty).effects.get(entityId);
++            if (restored != null) {
++                restored.forEach((type, snapshot) -> values.put(type, snapshot.restore()));
++            }
++            for (Frame frame : this.history.values()) {
++                if (frame.id < dirty) {
++                    continue;
++                }
++                // Native replay refreshes subsequent snapshots before their commands and inputs.
++                if (frame.id != dirty) {
++                    final Map<MovementEffectType, EffectSnapshot> snapshot = new EnumMap<>(MovementEffectType.class);
++                    values.forEach((type, value) -> snapshot.put(type, value.capture()));
++                    frame.effects.put(entityId, snapshot);
++                    this.framedActors.add(entityId);
++                }
++                for (Command command : frame.commands) {
++                    if (command.effect.entityId() == entityId) {
++                        final MovementEffect effect = command.effect;
++                        values.put(MovementEffectType.getByValue(effect.type()), new ReplayValue(effect, -1,
++                                effect.duration() < -1 ? 0 : effect.duration(), true));
++                    }
++                }
++                for (MovementEffect input : frame.inputs) {
++                    if (input.entityId() == entityId) {
++                        // A local admission keeps its own timestamp, which can precede the frame that admitted it.
++                        values.put(MovementEffectType.getByValue(input.type()), new ReplayValue(input, input.clientFrame(), input.remainingAt(frame.id), true));
++                    }
++                }
++                // An open frame still has to run physical movement, which consumes the duration
++                // before countdown. Completed frames replay their original countdown now.
++                if (frame.id <= this.completedFrame) {
++                    values.values().forEach(ReplayValue::countdown);
++                }
++                frame.dirtyActors.remove(entityId);
++            }
++            states.clear();
++            values.forEach((type, value) -> states.put(type, value.snapshot(this.completedFrame)));
++            this.movementMasks.remove(entityId);
++        }
++    }
++
++    private boolean hasEffect(final int entityId, final MovementEffectType type) {
++        final Map<MovementEffectType, EffectState> actorEffects = this.effects.get(entityId);
++        final EffectState state = actorEffects == null ? null : actorEffects.get(type);
++        return state != null && state.activeAt(this.completedFrame);
++    }
++
++    public void retainEntities(final IntPredicate present) {
++        this.effects.keySet().removeIf(id -> !present.test(id));
++        this.movementMasks.removeIf(id -> !present.test(id));
++        this.pending.removeIf(command -> !present.test(command.effect.entityId()));
++        // This runs every client tick, and walking up to 1000 frames is needed only after a framed actor leaves.
++        final Set<Integer> departed = new HashSet<>();
++        this.framedActors.removeIf(id -> !present.test(id) && departed.add(id));
++        if (departed.isEmpty()) {
++            return;
++        }
++        for (Frame frame : this.history.values()) {
++            frame.effects.keySet().removeAll(departed);
++            frame.commands.removeIf(command -> departed.contains(command.effect.entityId()));
++            frame.inputs.removeIf(input -> departed.contains(input.entityId()));
++            frame.dirtyActors.removeAll(departed);
++        }
++    }
++
++    public void clear() {
++        this.resetHistory();
++        this.completedFrame = -1;
++    }
++
++    /** A replacement play listener discards actor state without reusing the connection's completed frame IDs. */
++    public void resetHistory() {
++        this.effects.clear();
++        this.history.clear();
++        this.pending.clear();
++        this.movementMasks.clear();
++        this.framedActors.clear();
++        this.capturing = null;
++    }
++
++    public static final class EffectValues {
++
++        private final Map<MovementEffectType, EffectState> values;
++
++        private EffectValues(final Map<MovementEffectType, EffectState> values) {
++            this.values = Map.copyOf(values);
++        }
++
++        @Override
++        public boolean equals(final Object other) {
++            return other instanceof EffectValues snapshot && this.values.equals(snapshot.values);
++        }
++
++        @Override
++        public int hashCode() {
++            return this.values.hashCode();
++        }
++
++    }
++
++    private record EffectState(MovementEffect effect, long predictedFrame, long markerThroughFrame, long snapshotFrame, int remaining) {
++
++        private int remainingAt(final long completedFrame) {
++            if (this.snapshotFrame >= 0) {
++                return this.remaining == -1 ? -1 : (int) Math.max(0, this.remaining - (completedFrame - this.snapshotFrame));
++            }
++            // Server snapshots describe the completed frame. Native movement consumes their
++            // remaining duration before countdown. Local admission occurs in the next physics step.
++            final long frame = this.predictedFrame < 0 ? Math.max(0, completedFrame) : completedFrame + 1;
++            return this.effect.remainingAt(frame);
++        }
++
++        private boolean activeAt(final long completedFrame) {
++            final int remaining = this.remainingAt(completedFrame);
++            return remaining == -1 || remaining > 0;
++        }
++
++        private boolean presentAt(final long completedFrame) {
++            return completedFrame <= this.markerThroughFrame;
++        }
++    }
++
++    private record EffectSnapshot(MovementEffect effect, long predictedFrame, int remaining, boolean present) {
++
++        private ReplayValue restore() {
++            return new ReplayValue(this.effect, this.predictedFrame, this.remaining, this.present);
++        }
++    }
++
++    private record Command(MovementEffect effect, boolean forcesMovement) {
++    }
++
++    private static final class Frame {
++        private final long id;
++        private final Map<Integer, Map<MovementEffectType, EffectSnapshot>> effects = new HashMap<>();
++        private final List<Command> commands = new ArrayList<>();
++        private final List<MovementEffect> inputs = new ArrayList<>();
++        private final Set<Integer> dirtyActors = new HashSet<>();
++
++        private Frame(final long id) {
++            this.id = id;
++        }
++    }
++
++    private static final class ReplayValue {
++        private final MovementEffect effect;
++        private final long predictedFrame;
++        private int remaining;
++        private boolean present;
++
++        private ReplayValue(final MovementEffect effect, final long predictedFrame, final int remaining, final boolean present) {
++            this.effect = effect;
++            this.predictedFrame = predictedFrame;
++            this.remaining = remaining;
++            this.present = present;
++        }
++
++        private EffectSnapshot capture() {
++            return new EffectSnapshot(this.effect, this.predictedFrame, this.remaining, this.present);
++        }
++
++        private void countdown() {
++            if (this.remaining > 0) {
++                this.remaining--;
++            } else if (this.remaining == 0) {
++                this.present = false;
++            }
++        }
++
++        private EffectState snapshot(final long frame) {
++            final long markerThrough = !this.present ? frame - 1 : this.remaining == -1 ? Long.MAX_VALUE : frame + this.remaining;
++            return new EffectState(this.effect, this.predictedFrame, markerThrough, frame, this.remaining);
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerCorrection.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerCorrection.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a4ecd49f863c48e6b29f25bad16718251577ea0
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerCorrection.java
+@@ -0,0 +1,163 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.model.Position2f;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++import java.util.Objects;
++import java.util.UUID;
++
++/**
++ * Exact native correction, paired with a Java player or controlled-vehicle position packet.
++ * A teleport is an admitted near MovePlayer command. It writes position and the packet's ground state and clears motion.
++ */
++public record PlayerCorrection(int entityId, UUID uuid, UUID lifetime, int teleportId, long vehicleEpoch,
++                               MovementCorrectionTiming timing, Position3f position, Position3f motion,
++                               Position2f rotation, Float angularVelocity, float originOffset, float yawOffset, boolean onGround,
++                               boolean teleport) {
++
++    public static final String CHANNEL = "viabedrock:player_correction_v3";
++    public static final Type<PlayerCorrection> TYPE = new Type<>(PlayerCorrection.class) {
++        @Override
++        public PlayerCorrection read(final ByteBuf buffer) {
++            if (Types.VAR_INT.readPrimitive(buffer) != 3
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported player correction");
++            }
++            final PlayerCorrection correction = new PlayerCorrection(Types.VAR_INT.readPrimitive(buffer), Types.UUID.read(buffer),
++                    Types.UUID.read(buffer), Types.VAR_INT.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer),
++                    new MovementCorrectionTiming(Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer),
++                            Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer)),
++                    readVector(buffer), readVector(buffer), new Position2f(buffer.readFloat(), buffer.readFloat()),
++                    buffer.readBoolean() ? buffer.readFloat() : null, buffer.readFloat(), buffer.readFloat(), buffer.readBoolean(),
++                    buffer.readBoolean());
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Unexpected player correction fields");
++            }
++            return correction;
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final PlayerCorrection value) {
++            Types.VAR_INT.writePrimitive(buffer, 3);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_INT.writePrimitive(buffer, value.entityId);
++            Types.UUID.write(buffer, value.uuid);
++            Types.UUID.write(buffer, value.lifetime);
++            Types.VAR_INT.writePrimitive(buffer, value.teleportId);
++            Types.VAR_LONG.writePrimitive(buffer, value.vehicleEpoch);
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.serverTick());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.inputTick());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.inputFrame());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.historyStartTick());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.followingFrame());
++            writeVector(buffer, value.position);
++            writeVector(buffer, value.motion);
++            buffer.writeFloat(value.rotation.x());
++            buffer.writeFloat(value.rotation.y());
++            buffer.writeBoolean(value.angularVelocity != null);
++            if (value.angularVelocity != null) {
++                buffer.writeFloat(value.angularVelocity);
++            }
++            buffer.writeFloat(value.originOffset);
++            buffer.writeFloat(value.yawOffset);
++            buffer.writeBoolean(value.onGround);
++            buffer.writeBoolean(value.teleport);
++        }
++    };
++
++    public PlayerCorrection {
++        Objects.requireNonNull(uuid, "uuid");
++        Objects.requireNonNull(lifetime, "lifetime");
++        Objects.requireNonNull(timing, "timing");
++        if (entityId < 0 || (teleportId == 0 ? vehicleEpoch < 0 : vehicleEpoch != -1) || teleport && teleportId == 0) {
++            throw new IllegalArgumentException("Invalid player correction identity");
++        }
++        requireFinite(position);
++        requireFinite(motion);
++        if (rotation == null || !Float.isFinite(rotation.x()) || !Float.isFinite(rotation.y())
++                || angularVelocity != null && !Float.isFinite(angularVelocity)
++                || !Float.isFinite(originOffset) || !Float.isFinite(yawOffset)) {
++            throw new IllegalArgumentException("Non-finite player correction");
++        }
++    }
++
++    public PlayerCorrection(final int entityId, final UUID uuid, final UUID lifetime, final int teleportId, final long vehicleEpoch,
++                            final MovementCorrectionTiming timing, final Position3f position, final Position3f motion,
++                            final Position2f rotation, final Float angularVelocity, final float originOffset, final float yawOffset,
++                            final boolean onGround) {
++        this(entityId, uuid, lifetime, teleportId, vehicleEpoch, timing, position, motion, rotation, angularVelocity, originOffset,
++                yawOffset, onGround, false);
++    }
++
++    /**
++     * Native MovePlayer command core 0x1410ea600 writes StateVector position, zeroes all motion
++     * and sets or erases OnGround from the packet (0x1410ea691 -> 0x1410e9680).
++     */
++    public static PlayerCorrection teleport(final int entityId, final UUID uuid, final UUID lifetime, final int teleportId,
++                                            final MovementCorrectionTiming timing, final Position3f position, final float originOffset,
++                                            final boolean onGround) {
++        return new PlayerCorrection(entityId, uuid, lifetime, teleportId, -1, timing, position, Position3f.ZERO,
++                new Position2f(0F, 0F), null, originOffset, 0F, onGround, true);
++    }
++
++    public boolean vehicle() {
++        return this.teleportId == 0;
++    }
++
++    public Position3f javaPosition() {
++        return this.position.subtract(0F, this.originOffset, 0F);
++    }
++
++    public float javaYaw() {
++        return this.rotation.y() - this.yawOffset;
++    }
++
++    /** Match native float subtraction, multiplication and addition order, without wrapped-angle heuristics. */
++    public boolean differs(final Position3f javaPosition, final Position3f velocity, final boolean ground,
++                           final Position2f javaRotation, final Float angular) {
++        final Position3f nativePosition = javaPosition.add(0F, this.originOffset, 0F);
++        return this.onGround != ground || squaredDifference(this.position, nativePosition) > 0.00001F
++                || squaredDifference(this.motion, velocity) > 0.00001F
++                || this.vehicle() && (squaredDifference(this.rotation, new Position2f(javaRotation.x(), javaRotation.y() + this.yawOffset)) > 0.00001F
++                || this.angularVelocity != null && angular != null && Math.abs(angular - this.angularVelocity) > 0.0001F);
++    }
++
++    private static float squaredDifference(final Position3f a, final Position3f b) {
++        final float x = a.x() - b.x();
++        final float y = a.y() - b.y();
++        final float z = a.z() - b.z();
++        return (y * y + x * x) + z * z;
++    }
++
++    private static float squaredDifference(final Position2f a, final Position2f b) {
++        final float x = a.x() - b.x();
++        final float y = a.y() - b.y();
++        return y * y + x * x;
++    }
++
++    private static void requireFinite(final Position3f value) {
++        if (value == null || !Float.isFinite(value.x()) || !Float.isFinite(value.y()) || !Float.isFinite(value.z())) {
++            throw new IllegalArgumentException("Non-finite player correction");
++        }
++    }
++
++    private static Position3f readVector(final ByteBuf buffer) {
++        return new Position3f(buffer.readFloat(), buffer.readFloat(), buffer.readFloat());
++    }
++
++    private static void writeVector(final ByteBuf buffer, final Position3f value) {
++        buffer.writeFloat(value.x());
++        buffer.writeFloat(value.y());
++        buffer.writeFloat(value.z());
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerCorrectionTracker.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerCorrectionTracker.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a719b95d09648cc58b6df9baba63e0564907dbd
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerCorrectionTracker.java
+@@ -0,0 +1,36 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++/** Connection-scoped pairing for a correction payload followed by its standard Java position packet. */
++public final class PlayerCorrectionTracker {
++
++    private PlayerCorrection pending;
++
++    public void accept(final PlayerCorrection correction) {
++        this.pending = correction;
++    }
++
++    public PlayerCorrection consumePlayer(final int teleportId) {
++        final PlayerCorrection correction = this.pending;
++        this.clear();
++        return correction != null && !correction.vehicle() && correction.teleportId() == teleportId ? correction : null;
++    }
++
++    public PlayerCorrection consumeVehicle(final Position3f position, final float yaw, final float pitch) {
++        final PlayerCorrection correction = this.pending;
++        this.clear();
++        return correction != null && correction.vehicle() && correction.javaPosition().equals(position)
++                && correction.javaYaw() == yaw && correction.rotation().x() == pitch ? correction : null;
++    }
++
++    public void clear() {
++        this.pending = null;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerModeMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerModeMessage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d74bae2d6ae8cc1c2e230d9a286c99623585627
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerModeMessage.java
+@@ -0,0 +1,175 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.EnumMap;
++import java.util.EnumSet;
++import java.util.List;
++import java.util.Objects;
++import java.util.UUID;
++import java.util.Set;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.SerializedAbilitiesData_SerializedAbilitiesLayer;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++
++/** A negotiated local mode event and an immutable copy of all native ability owners. */
++public record PlayerModeMessage(int entityId, UUID uuid, UUID lifetime, long sequence, State state,
++                                boolean change, PlayerModeTiming timing) {
++
++    public static final String CHANNEL = "viabedrock:player_mode_v1";
++    public static final int MAX_PAYLOAD_BYTES = 512;
++    public static final Type<PlayerModeMessage> TYPE = new Type<>(PlayerModeMessage.class) {
++        @Override
++        public PlayerModeMessage read(final ByteBuf buffer) {
++            if (buffer.readableBytes() > MAX_PAYLOAD_BYTES || Types.VAR_INT.readPrimitive(buffer) != 1
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported player mode message");
++            }
++            final int entityId = Types.VAR_INT.readPrimitive(buffer);
++            final UUID uuid = Types.UUID.read(buffer);
++            final UUID lifetime = Types.UUID.read(buffer);
++            final long sequence = Types.VAR_LONG.readPrimitive(buffer);
++            final int gameType = Types.VAR_INT.readPrimitive(buffer);
++            final int levelGameType = Types.VAR_INT.readPrimitive(buffer);
++            final int portalDuration = Types.VAR_INT.readPrimitive(buffer);
++            final int count = buffer.readUnsignedByte();
++            if (count > 6) {
++                throw new IllegalArgumentException("Too many player ability layers");
++            }
++            final List<Layer> layers = new ArrayList<>(count);
++            for (int i = 0; i < count; i++) {
++                layers.add(new Layer(buffer.readUnsignedByte(), buffer.readInt(), buffer.readInt(), buffer.readInt(), buffer.readInt(), buffer.readInt()));
++            }
++            final boolean change = buffer.readBoolean();
++            final PlayerModeTiming timing = buffer.readBoolean() ? new PlayerModeTiming(Types.VAR_LONG.readPrimitive(buffer),
++                    Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer),
++                    Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer)) : null;
++            final var value = new PlayerModeMessage(entityId, uuid, lifetime, sequence, new State(gameType, levelGameType, portalDuration, layers), change, timing);
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Trailing player mode data");
++            }
++            return value;
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final PlayerModeMessage value) {
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_INT.writePrimitive(buffer, value.entityId);
++            Types.UUID.write(buffer, value.uuid);
++            Types.UUID.write(buffer, value.lifetime);
++            Types.VAR_LONG.writePrimitive(buffer, value.sequence);
++            Types.VAR_INT.writePrimitive(buffer, value.state.gameType);
++            Types.VAR_INT.writePrimitive(buffer, value.state.levelGameType);
++            Types.VAR_INT.writePrimitive(buffer, value.state.portalDuration);
++            buffer.writeByte(value.state.layers.size());
++            for (Layer layer : value.state.layers) {
++                buffer.writeByte(layer.id);
++                buffer.writeInt(layer.declared);
++                buffer.writeInt(layer.enabled);
++                buffer.writeInt(layer.walkBits);
++                buffer.writeInt(layer.flyBits);
++                buffer.writeInt(layer.verticalBits);
++            }
++            buffer.writeBoolean(value.change);
++            buffer.writeBoolean(value.timing != null);
++            if (value.timing != null) {
++                Types.VAR_LONG.writePrimitive(buffer, value.timing.tick());
++                Types.VAR_LONG.writePrimitive(buffer, value.timing.inputTick());
++                Types.VAR_LONG.writePrimitive(buffer, value.timing.inputFrame());
++                Types.VAR_LONG.writePrimitive(buffer, value.timing.historyStartTick());
++                Types.VAR_LONG.writePrimitive(buffer, value.timing.sourceFrame());
++                Types.VAR_LONG.writePrimitive(buffer, value.timing.followingFrame());
++            }
++        }
++    };
++
++    public PlayerModeMessage {
++        Objects.requireNonNull(uuid);
++        Objects.requireNonNull(lifetime);
++        Objects.requireNonNull(state);
++        if (sequence < 0 || !change && timing != null) {
++            throw new IllegalArgumentException("Invalid player mode message");
++        }
++    }
++
++    public record State(int gameType, int levelGameType, int portalDuration, List<Layer> layers) {
++        public State {
++            layers = layers.stream().sorted(Comparator.comparingInt(Layer::id)).toList();
++            if (gameType < -1 || gameType > 6 || levelGameType < -1 || levelGameType > 6
++                    || portalDuration < 0 || portalDuration > 80 || layers.size() > 6
++                    || layers.stream().map(Layer::id).distinct().count() != layers.size()) {
++                throw new IllegalArgumentException("Invalid native player mode state");
++            }
++        }
++
++        public static State capture(final int gameType, final int levelGameType, final int portalDuration, final PlayerAbilities abilities) {
++            final List<Layer> layers = new ArrayList<>();
++            abilities.abilityLayers().forEach((id, layer) -> layers.add(new Layer(id.getValue(), mask(layer.abilitiesSet()),
++                    mask(layer.abilityValues()) & mask(layer.abilitiesSet()), Float.floatToRawIntBits(layer.walkSpeed()),
++                    Float.floatToRawIntBits(layer.flySpeed()), Float.floatToRawIntBits(layer.verticalFlySpeed()))));
++            return new State(gameType, levelGameType, portalDuration, layers);
++        }
++
++        public PlayerAbilities abilities() {
++            final var result = new PlayerAbilities(0, (byte) 0, (byte) 0, new EnumMap<>(SerializedAbilitiesData_SerializedAbilitiesLayer.class));
++            for (Layer layer : this.layers) {
++                result.abilityLayers().put(SerializedAbilitiesData_SerializedAbilitiesLayer.getByValue(layer.id),
++                        new PlayerAbilities.AbilitiesLayer(values(layer.declared), values(layer.enabled), Float.intBitsToFloat(layer.walkBits),
++                                Float.intBitsToFloat(layer.flyBits), Float.intBitsToFloat(layer.verticalBits)));
++            }
++            return result;
++        }
++
++        public int eventMode() {
++            return this.gameType == 5 ? this.levelGameType : this.gameType;
++        }
++
++        public static int portalDuration(final int mode, final int previous) {
++            return switch (mode) {
++                case 0, 2 -> 80;
++                case 1 -> 0;
++                default -> previous;
++            };
++        }
++
++        private static int mask(final Set<AbilitiesIndex> values) {
++            int mask = 0;
++            for (AbilitiesIndex value : values) {
++                if (value != AbilitiesIndex.Invalid) {
++                    mask |= 1 << value.getValue();
++                }
++            }
++            return mask;
++        }
++
++        private static EnumSet<AbilitiesIndex> values(final int mask) {
++            final var result = EnumSet.noneOf(AbilitiesIndex.class);
++            for (AbilitiesIndex value : AbilitiesIndex.values()) {
++                if (value != AbilitiesIndex.Invalid && (mask & 1 << value.getValue()) != 0) {
++                    result.add(value);
++                }
++            }
++            return result;
++        }
++    }
++
++    /** Float bits preserve signed zero and NaN payloads in historical state and equality. */
++    public record Layer(int id, int declared, int enabled, int walkBits, int flyBits, int verticalBits) {
++        public Layer {
++            if (id < 0 || id >= 6 || (declared & ~0xFFFFF) != 0 || (enabled & ~declared) != 0) {
++                throw new IllegalArgumentException("Invalid native player ability layer");
++            }
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerModeTiming.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerModeTiming.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cd81fa724841e91c095c1ca26aaa604261f0ac7
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerModeTiming.java
+@@ -0,0 +1,52 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++/** Exact input bindings for a native tick-bound player event, including holes in retained history. */
++public record PlayerModeTiming(long tick, long inputTick, long inputFrame, long historyStartTick,
++                               long sourceFrame, long followingFrame) {
++
++    public PlayerModeTiming {
++        if (tick == 0 || inputFrame < 0 || sourceFrame < -1 || followingFrame < -1
++                || sourceFrame > inputFrame || followingFrame > inputFrame
++                || Long.compareUnsigned(tick, historyStartTick) < 0) {
++            throw new IllegalArgumentException("Invalid player mode input binding");
++        }
++    }
++
++    public MovementCorrectionTiming.Placement locate(final long oldest, final long completed) {
++        if (oldest < 0 || completed < oldest || this.inputFrame > completed) {
++            return null;
++        }
++        final long clock = this.inputTick + completed - this.inputFrame;
++        final long firstTick = this.inputTick + oldest - this.inputFrame;
++        if (Long.compareUnsigned(this.tick, firstTick) < 0) {
++            return null;
++        }
++        if (this.tick == clock) {
++            return completed == Long.MAX_VALUE ? null : new MovementCorrectionTiming.Placement(completed + 1, true, true);
++        }
++        // Do not invent a snapshot for a missing binding in already emitted auth input.
++        long source = this.sourceFrame;
++        long following = this.followingFrame;
++        if (Long.compareUnsigned(this.tick, this.inputTick) > 0
++                && Long.compareUnsigned(this.tick, clock) < 0) {
++            source = this.inputFrame + (this.tick - this.inputTick);
++            following = source + 1;
++        } else if (this.tick == this.inputTick && completed > this.inputFrame) {
++            source = this.inputFrame;
++            following = source + 1;
++        }
++        if (source < oldest || source > completed) {
++            return new MovementCorrectionTiming.Placement(completed, false, false);
++        }
++        if (following < oldest || following > completed) {
++            return completed == Long.MAX_VALUE ? null : new MovementCorrectionTiming.Placement(completed + 1, true, true);
++        }
++        return new MovementCorrectionTiming.Placement(following, Long.compareUnsigned(this.tick, clock) < 0, false);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerPosture.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerPosture.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c66d743c2861fc480e13ac7004c766d8142344c7
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerPosture.java
+@@ -0,0 +1,63 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++/** Independent native posture flags, evaluated after the swimming trigger and before travel. */
++public record PlayerPosture(boolean swimming, boolean crawling, boolean sneaking) {
++
++    public static final PlayerPosture STANDING = new PlayerPosture(false, false, false);
++    private static final float SWIMMING_MOVEMENT_THRESHOLD = 0.49999997F;
++
++    /** SneakingComponent uses separate float multiply/add operations and caps the equipped enchantment bonus at one. */
++    public float sneakingInputScale(final int swiftSneakLevel) {
++        return this.sneaking || this.crawling ? Math.min(1F, 0.3F + Math.max(0, swiftSneakLevel) * 0.15F) : 0.3F;
++    }
++
++    /** Input scaling precedes the posture trigger and bypasses slowdown during flight, swimming or water contact. */
++    public boolean slowsMovementInput(final boolean sneakHeld, final boolean flying, final boolean inWater) {
++        return !flying && !inWater && !this.swimming && (sneakHeld || this.sneaking || this.crawling);
++    }
++
++    public PlayerPosture next(final Space space, final Input input) {
++        final boolean requestedSneak = input.sneakHeld() && !input.sneakDisabled();
++        if (input.forceStanding() || space.standing()) {
++            return new PlayerPosture(this.swimming, false, requestedSneak);
++        }
++        if (!space.crouching()) {
++            if (!input.crawlingAllowed() || !space.crawling()) {
++                return new PlayerPosture(this.swimming, this.crawling, requestedSneak);
++            }
++            if (!this.swimming) {
++                return new PlayerPosture(input.inWater(), !input.inWater(), this.sneaking);
++            }
++            if (!input.inWater()) {
++                return new PlayerPosture(false, true, this.sneaking);
++            }
++            return new PlayerPosture(true, this.crawling, requestedSneak);
++        }
++        if (this.crawling) {
++            return new PlayerPosture(this.swimming, false, true);
++        }
++        if (this.swimming) {
++            return input.movementSquared() < SWIMMING_MOVEMENT_THRESHOLD
++                    ? new PlayerPosture(false, false, true) : this;
++        }
++        return new PlayerPosture(false, false, true);
++    }
++
++    public record Space(boolean standing, boolean crouching, boolean crawling) {
++    }
++
++    public record Input(boolean sneakHeld, boolean sneakDisabled, boolean forceStanding,
++                        boolean inWater, float movementSquared, boolean crawlingAllowed) {
++        public Input {
++            if (!Float.isFinite(movementSquared) || movementSquared < 0F) {
++                throw new IllegalArgumentException("Invalid posture movement");
++            }
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerPrediction.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerPrediction.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4a7fcd7eade73950acb6d56335559cfb2b02007
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerPrediction.java
+@@ -0,0 +1,90 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++import java.util.Objects;
++
++/**
++ * Completed local physics for one Java movement frame, admitted through the Java movement gates.
++ * {@code serverCrawling} is the CRAWLING actor flag that the client had received from the server when it evaluated the frame.
++ * {@code stopGliding} reports that the frame ended a glide locally, before its travel, as native StopGlidingIntentSystem does.
++ */
++public record PlayerPrediction(long frameId, Position3f position, Position3f motion, PlayerPosture posture, boolean horizontalCollision, boolean verticalCollision, boolean groundJump, boolean inWater, float itemUseScale, boolean serverCrawling, boolean stopGliding) {
++
++    public static final String CHANNEL = "viabedrock:player_prediction_v9";
++    public static final Type<PlayerPrediction> TYPE = new Type<>(PlayerPrediction.class) {
++        @Override
++        public PlayerPrediction read(final ByteBuf buffer) {
++            if (Types.VAR_INT.readPrimitive(buffer) != 9
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported player prediction");
++            }
++            final long frameId = Types.VAR_LONG.readPrimitive(buffer);
++            final Position3f position = readVector(buffer);
++            final Position3f motion = readVector(buffer);
++            final int flags = buffer.readUnsignedByte();
++            return new PlayerPrediction(frameId, position, motion, new PlayerPosture((flags & 1) != 0, (flags & 16) != 0, (flags & 32) != 0), (flags & 2) != 0, (flags & 4) != 0, (flags & 8) != 0, (flags & 64) != 0, buffer.readFloat(), (flags & 128) != 0, (buffer.readUnsignedByte() & 1) != 0);
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final PlayerPrediction value) {
++            Types.VAR_INT.writePrimitive(buffer, 9);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_LONG.writePrimitive(buffer, value.frameId());
++            writeVector(buffer, value.position());
++            writeVector(buffer, value.motion());
++            buffer.writeByte((value.posture().swimming() ? 1 : 0) | (value.horizontalCollision() ? 2 : 0) | (value.verticalCollision() ? 4 : 0) | (value.groundJump() ? 8 : 0)
++                    | (value.posture().crawling() ? 16 : 0) | (value.posture().sneaking() ? 32 : 0) | (value.inWater() ? 64 : 0) | (value.serverCrawling() ? 128 : 0));
++            buffer.writeFloat(value.itemUseScale());
++            buffer.writeByte(value.stopGliding() ? 1 : 0);
++        }
++    };
++
++    public PlayerPrediction {
++        Objects.requireNonNull(posture, "posture");
++        if (frameId < 0) {
++            throw new IllegalArgumentException("Invalid player prediction frame identity");
++        }
++        requireFinite(position);
++        requireFinite(motion);
++        if (!Float.isFinite(itemUseScale) || itemUseScale < 0F) {
++            throw new IllegalArgumentException("Invalid item-use movement scale");
++        }
++    }
++
++    public boolean matches(final Position3f position) {
++        return close(this.position.x(), position.x()) && close(this.position.y(), position.y())
++                && close(this.position.z(), position.z());
++    }
++
++    private static boolean close(final float expected, final float actual) {
++        // Java omits moves below 0.0002 blocks; eye-offset conversion also rounds float coordinates.
++        return Math.abs(expected - actual) <= Math.max(0.001F, Math.ulp(actual) * 2F);
++    }
++
++    private static void requireFinite(final Position3f vector) {
++        if (vector == null || !Float.isFinite(vector.x()) || !Float.isFinite(vector.y()) || !Float.isFinite(vector.z())) {
++            throw new IllegalArgumentException("Non-finite player prediction");
++        }
++    }
++
++    private static Position3f readVector(final ByteBuf buffer) {
++        return new Position3f(buffer.readFloat(), buffer.readFloat(), buffer.readFloat());
++    }
++
++    private static void writeVector(final ByteBuf buffer, final Position3f vector) {
++        buffer.writeFloat(vector.x());
++        buffer.writeFloat(vector.y());
++        buffer.writeFloat(vector.z());
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerUpdateTiming.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerUpdateTiming.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f5e69355e4ab65fd0e9bd728eee68ba66d2d61d
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerUpdateTiming.java
+@@ -0,0 +1,57 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import java.util.Objects;
++import java.util.UUID;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++/** The server tick of the local player's next Java attribute or mob effect update, bound to retained input frames. */
++public record PlayerUpdateTiming(int entityId, UUID uuid, UUID lifetime, PlayerModeTiming timing) {
++
++    public static final String CHANNEL = "viabedrock:player_update_timing_v1";
++    public static final Type<PlayerUpdateTiming> TYPE = new Type<>(PlayerUpdateTiming.class) {
++        @Override
++        public PlayerUpdateTiming read(final ByteBuf buffer) {
++            if (Types.VAR_INT.readPrimitive(buffer) != 1
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported player update timing");
++            }
++            final var value = new PlayerUpdateTiming(Types.VAR_INT.readPrimitive(buffer), Types.UUID.read(buffer), Types.UUID.read(buffer),
++                    new PlayerModeTiming(Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer),
++                            Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer), Types.VAR_LONG.readPrimitive(buffer)));
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Trailing player update timing data");
++            }
++            return value;
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final PlayerUpdateTiming value) {
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_INT.writePrimitive(buffer, value.entityId);
++            Types.UUID.write(buffer, value.uuid);
++            Types.UUID.write(buffer, value.lifetime);
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.tick());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.inputTick());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.inputFrame());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.historyStartTick());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.sourceFrame());
++            Types.VAR_LONG.writePrimitive(buffer, value.timing.followingFrame());
++        }
++    };
++
++    public PlayerUpdateTiming {
++        Objects.requireNonNull(uuid);
++        Objects.requireNonNull(lifetime);
++        Objects.requireNonNull(timing);
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/MovementCorrectionTimingTest.java b/src/test/java/net/raphimc/viabedrock/api/model/MovementCorrectionTimingTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d03a8b0905c9ceb9bc47fafb5748763a66a2101
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/MovementCorrectionTimingTest.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++class MovementCorrectionTimingTest {
++
++    @Test
++    void queuesTheFollowingSnapshotAndRejectsExpiredUnsignedClocks() {
++        assertNull(new MovementCorrectionTiming(0, 105, 25, 100, -1).locate(20, 25));
++        assertNull(new MovementCorrectionTiming(99, 105, 25, 100, -1).locate(20, 25));
++        assertEquals(new MovementCorrectionTiming.Placement(21, true, false), new MovementCorrectionTiming(100, 105, 25, 100, -1).locate(20, 25));
++        assertEquals(new MovementCorrectionTiming.Placement(25, true, false), new MovementCorrectionTiming(104, 105, 25, 100, -1).locate(20, 25));
++        assertEquals(new MovementCorrectionTiming.Placement(26, true, true), new MovementCorrectionTiming(105, 105, 25, 100, -1).locate(20, 25));
++        assertEquals(new MovementCorrectionTiming.Placement(25, false, false), new MovementCorrectionTiming(-1, 105, 25, 100, -1).locate(20, 25));
++    }
++
++    @Test
++    void projectsTheClockAtReceiptAndIntersectsBothHistoryWindows() {
++        assertEquals(new MovementCorrectionTiming.Placement(26, true, false), new MovementCorrectionTiming(105, 105, 25, 100, -1).locate(20, 28));
++        assertEquals(new MovementCorrectionTiming.Placement(29, true, true), new MovementCorrectionTiming(108, 105, 25, 100, -1).locate(20, 28));
++        assertNull(new MovementCorrectionTiming(102, 105, 25, 100, -1).locate(24, 28));
++        assertNull(new MovementCorrectionTiming(100, 105, 25, 100, -1).locate(26, 25));
++        assertNull(new MovementCorrectionTiming(100, 105, 25, 100, -1).locate(20, 24));
++    }
++
++    @Test
++    void preservesNativeWrapOrderingAndCapsBeforeIncrementing() {
++        assertEquals(new MovementCorrectionTiming.Placement(24, false, false), new MovementCorrectionTiming(-1, 1, 25, -4, -1).locate(20, 25));
++        assertNull(new MovementCorrectionTiming(1, 1, 25, -4, -1).locate(20, 25));
++        assertEquals(new MovementCorrectionTiming.Placement(25, false, false), new MovementCorrectionTiming(-1, 5, 25, 0, 20).locate(20, 25));
++        assertEquals(new MovementCorrectionTiming.Placement(23, true, false), new MovementCorrectionTiming(100, 105, 25, 100, 23).locate(20, 25));
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/MovementEffectTest.java b/src/test/java/net/raphimc/viabedrock/api/model/MovementEffectTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dffd3d959e3526ffc0817297f2082cb57313471c
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/MovementEffectTest.java
+@@ -0,0 +1,127 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import io.netty.buffer.Unpooled;
++import com.viaversion.viaversion.api.type.Types;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import com.google.gson.JsonParser;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.junit.jupiter.api.Assumptions.assumeTrue;
++
++class MovementEffectTest {
++
++    @Test
++    void transportsUnsignedHistoryClocksAndRejectsContextsWithoutThem() {
++        final var buffer = Unpooled.buffer();
++        try {
++            for (long oldest : new long[]{0, 100, Long.MIN_VALUE, -1}) {
++                final var effect = new MovementEffect(1, 2, 100, 105, 5, 105, 5, oldest);
++                MovementEffect.TYPE.write(buffer, effect);
++                assertEquals(effect, MovementEffect.TYPE.read(buffer));
++                assertFalse(buffer.isReadable());
++                buffer.clear();
++            }
++            Types.VAR_INT.writePrimitive(buffer, 2);
++            Types.VAR_INT.writePrimitive(buffer,
++                    ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            assertThrows(IllegalArgumentException.class, () -> MovementEffect.TYPE.read(buffer));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void expiresAgainstTheOriginalFrameInsteadOfReceiptTime() {
++        final MovementEffect effect = new MovementEffect(10, 0, 20, 81, 7, 0, -1, 0);
++        assertFalse(effect.activeAt(6));
++        assertTrue(effect.activeAt(7));
++        assertTrue(effect.activeAt(26));
++        assertFalse(effect.activeAt(27));
++        assertFalse(effect.activeAt(100));
++        assertFalse(new MovementEffect(10, 0, 20, 81, -1, 0, -1, 0).activeAt(7));
++        assertTrue(new MovementEffect(10, 0, -1, 81, 7, 0, -1, 0).activeAt(Long.MAX_VALUE));
++        assertTrue(new MovementEffect(10, 0, -1, 81, -1, 0, -1, 0).activeAt(Long.MAX_VALUE));
++        assertFalse(new MovementEffect(10, 0, 0, 81, 7, 0, -1, 0).activeAt(7));
++        assertFalse(new MovementEffect(10, 0, -2, 81, 7, 0, -1, 0).activeAt(7));
++    }
++
++    @Test
++    void agesMissingHistoryAgainstThePairedInputClock() {
++        final MovementEffect startup = new MovementEffect(1, 2, 100, 0, -1, 53, 8, 0);
++        assertEquals(-1, startup.clientFrame());
++        assertEquals(47, startup.remainingAt(8));
++        assertEquals(46, startup.remainingAt(9));
++        assertEquals(1, startup.remainingAt(54));
++        assertFalse(startup.activeAt(55));
++        final MovementEffect evicted = new MovementEffect(1, 0, 1000, 1, -1, 513, 100, 0);
++        assertEquals(488, evicted.remainingAt(100));
++        assertFalse(evicted.activeAt(588));
++        // Actual input ticks can advance more than completed frames during a prediction gap.
++        final MovementEffect gap = new MovementEffect(1, 1, 100, 100, 5, 180, 8, 0);
++        assertEquals(20, gap.remainingAt(8));
++        assertFalse(gap.activeAt(28));
++        final MovementEffect future = new MovementEffect(1, 0, 100, 514, -1, 513, 100, 0);
++        assertEquals(100, future.remainingAt(100));
++        assertTrue(future.activeAt(199));
++        assertFalse(future.activeAt(200));
++        assertFalse(new MovementEffect(1, 0, 100, 1, -1, 513, -1, 0).activeAt(100));
++    }
++
++    @Test
++    void usesNativeUnsignedClockComparisonAndSignedDurationWrap() {
++        assertEquals(97, new MovementEffect(1, 0, 100, 0x7FFF_FFFEL, -1, 0, -1, 0).adjustedDuration(0x8000_0001L));
++        assertEquals(97, new MovementEffect(1, 0, 100, 0xFFFF_FFFEL, -1, 0, -1, 0).adjustedDuration(0x1_0000_0001L));
++        assertEquals(100, new MovementEffect(1, 0, 100, Long.MIN_VALUE, -1, 0, -1, 0).adjustedDuration(Long.MAX_VALUE));
++        assertEquals(0, new MovementEffect(1, 0, Integer.MAX_VALUE, 0, -1, 0, -1, 0).adjustedDuration(0xFFFF_FFFFL));
++        assertEquals(-1, new MovementEffect(1, 0, -1, 0, -1, 0, -1, 0).adjustedDuration(-1));
++        assertEquals(0, new MovementEffect(1, 0, Integer.MIN_VALUE, 0, -1, 0, -1, 0).adjustedDuration(0));
++    }
++
++    @Test
++    void matchesTheOriginalNativeCommandConstructor() throws Exception {
++        final String reference = System.getenv("STACKANVIL_MOVEMENT_EFFECT_REFERENCE");
++        assumeTrue(reference != null);
++        final var cases = JsonParser.parseString(Files.readString(Path.of(reference))).getAsJsonArray();
++        for (final var entry : cases) {
++            final var scenario = entry.getAsJsonObject();
++            final long tick = Long.parseUnsignedLong(scenario.get("tick").getAsString());
++            final long clock = Long.parseUnsignedLong(scenario.get("clock").getAsString());
++            final MovementEffect effect = new MovementEffect(1, scenario.get("kind").getAsInt(),
++                    scenario.get("duration").getAsInt(), tick, -1, clock, 10, 0);
++            assertEquals(scenario.get("adjusted").getAsInt(), effect.adjustedDuration(clock));
++            assertEquals(scenario.get("adjusted").getAsInt(), effect.remainingAt(10));
++        }
++    }
++
++    @Test
++    void preservesSignedDurationsUnsignedTickBitsAndMissingFrameBindings() {
++        final var buffer = Unpooled.buffer();
++        try {
++            for (int type : new int[]{0, 1, 2, 900}) {
++                for (int duration : new int[]{-1, 0, 1, Integer.MAX_VALUE}) {
++                    for (long tick : new long[]{0, 127, 128, Long.MIN_VALUE, -1}) {
++                        for (long frame : new long[]{-1, 0, Long.MAX_VALUE}) {
++                            final MovementEffect effect = new MovementEffect(99, type, duration, tick, frame, tick ^ Long.MIN_VALUE, frame, 0);
++                            MovementEffect.TYPE.write(buffer, effect);
++                            assertEquals(effect, MovementEffect.TYPE.read(buffer));
++                            assertFalse(buffer.isReadable());
++                            buffer.clear();
++                        }
++                    }
++                }
++            }
++        } finally {
++            buffer.release();
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/MovementEffectTimelineTest.java b/src/test/java/net/raphimc/viabedrock/api/model/MovementEffectTimelineTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f13e8246f2ead629fed2b7c96cb9853df0ef6fb0
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/MovementEffectTimelineTest.java
+@@ -0,0 +1,307 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.google.gson.JsonParser;
++import org.junit.jupiter.api.Test;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.ArrayList;
++import java.util.List;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.MovementEffectType;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.junit.jupiter.api.Assumptions.assumeTrue;
++
++class MovementEffectTimelineTest {
++
++    @Test
++    void matchesNativeRegisteredMovementBeforeEffectCountdown() throws Exception {
++        final String reference = System.getenv("STACKANVIL_MOVEMENT_PHASE_REFERENCE");
++        assumeTrue(reference != null);
++        final var cases = JsonParser.parseString(Files.readString(Path.of(reference))).getAsJsonArray();
++        for (final var entry : cases) {
++            final var scenario = entry.getAsJsonObject();
++            final int remaining = scenario.getAsJsonArray("initial").get(1).getAsInt();
++            // Zero-duration marker removal needs the full packet/world phase boundary.
++            if (remaining == 0) {
++                continue;
++            }
++            final MovementEffectTimeline timeline = new MovementEffectTimeline();
++            for (int frame = 0; frame <= 10; frame++) {
++                timeline.completeFrame();
++            }
++            final MovementEffect effect = new MovementEffect(1, 2, scenario.get("duration").getAsInt(),
++                    scenario.get("tick").getAsLong(), -1, scenario.get("clock").getAsLong(), 10, 0);
++            timeline.accept(effect);
++            for (final var step : scenario.getAsJsonArray("steps")) {
++                assertEquals(step.getAsJsonObject().get("velocity").getAsFloat() != 0F, timeline.hasGeyserBoost(1));
++                timeline.completeFrame();
++            }
++        }
++    }
++
++    @Test
++    void consumesConfirmedDurationBeforeCountdownWithoutExtendingLocalPrediction() {
++        for (final int duration : new int[]{1, 2, 3, 20, 100}) {
++            final MovementEffectTimeline confirmed = new MovementEffectTimeline();
++            final MovementEffectTimeline predicted = new MovementEffectTimeline();
++            for (int frame = 0; frame <= 10; frame++) {
++                confirmed.completeFrame();
++                predicted.completeFrame();
++            }
++            final MovementEffect effect = new MovementEffect(1, 2, duration, 105, 10, 105, 10, 0);
++            confirmed.accept(effect);
++            predicted.predictGeyserBoost(1);
++            for (int step = 0; step <= 100; step++) {
++                confirmed.accept(effect);
++                assertEquals(step < duration, confirmed.hasGeyserBoost(1));
++                assertEquals(step < 100, predicted.hasGeyserBoost(1));
++                confirmed.completeFrame();
++                predicted.completeFrame();
++            }
++        }
++    }
++
++    @Test
++    void aRocketUseBoostsNineteenInputsUntilTheServerConfirmsItsDuration() {
++        // Native 1.26.60.5 on BDS 1.26.66.1: with no MovementEffect in reach, a rocket boosted the 19 inputs after the
++        // use. A MovementEffect for the input before the use, with duration 23, boosted exactly the 23 inputs after it.
++        assertEquals(List.of(10, 28), boostedFrames(-1));
++        assertEquals(List.of(10, 32), boostedFrames(23));
++    }
++
++    private static List<Integer> boostedFrames(final int confirmedDuration) {
++        final MovementEffectTimeline timeline = new MovementEffectTimeline();
++        final List<Integer> boosted = new ArrayList<>();
++        for (int frame = 0; frame < 60; frame++) {
++            timeline.beginFrame();
++            if (frame == 10) {
++                timeline.predictGlideBoost(1, frame);
++            }
++            if (timeline.hasGlideBoost(1)) {
++                boosted.add(frame);
++            }
++            timeline.completeFrame();
++            if (frame == 11 && confirmedDuration >= 0) {
++                // Server tick 109 belongs to input frame 9; the confirmation arrives after input 111 (frame 11).
++                timeline.accept(new MovementEffect(1, MovementEffectType.GLIDE_BOOST.getValue(), confirmedDuration, 109, 9, 111, 11, 100));
++            }
++        }
++        for (int index = 1; index < boosted.size(); index++) {
++            assertEquals(boosted.get(index - 1) + 1, boosted.get(index));
++        }
++        return List.of(boosted.getFirst(), boosted.getLast());
++    }
++
++    @Test
++    void appliesFutureCommandsImmediatelyWithoutRenewingRetainedSnapshots() {
++        final MovementEffectTimeline timeline = new MovementEffectTimeline();
++        for (int frame = 0; frame < 5; frame++) {
++            timeline.completeFrame();
++        }
++        timeline.predictGeyserBoost(1);
++        timeline.completeFrame();
++        final MovementEffect future = new MovementEffect(1, 2, 20, 150, -1, 105, 5, 0);
++        timeline.accept(future);
++        for (int frame = 5; frame < 15; frame++) {
++            assertTrue(timeline.hasGeyserBoost(1));
++            timeline.completeFrame();
++        }
++        timeline.accept(future);
++        for (int frame = 15; frame < 25; frame++) {
++            assertTrue(timeline.hasGeyserBoost(1));
++            timeline.completeFrame();
++        }
++        assertFalse(timeline.hasGeyserBoost(1));
++        timeline.accept(future);
++        assertFalse(timeline.hasGeyserBoost(1));
++        timeline.accept(new MovementEffect(1, 0, -1, -1, -1, Long.MIN_VALUE, 25, 0));
++        assertTrue(timeline.hasGlideBoost(1));
++        timeline.accept(new MovementEffect(1, 0, 0, -1, -1, Long.MIN_VALUE, 25, 0));
++        assertFalse(timeline.hasGlideBoost(1));
++        timeline.clear();
++        assertFalse(timeline.hasGlideBoost(1));
++    }
++
++    @Test
++    void appliesAndExpiresUnboundConfirmationsWithoutRenewingThemOnReceipt() {
++        final MovementEffectTimeline timeline = new MovementEffectTimeline();
++        for (int frame = 0; frame < 10; frame++) {
++            timeline.completeFrame();
++        }
++        final MovementEffect startup = new MovementEffect(1, 2, 100, 0, -1, 53, 8, 0);
++        timeline.accept(startup);
++        assertTrue(timeline.hasGeyserBoost(1));
++        for (int frame = 10; frame <= 55; frame++) {
++            timeline.completeFrame();
++        }
++        assertFalse(timeline.hasGeyserBoost(1));
++        timeline.accept(startup);
++        assertFalse(timeline.hasGeyserBoost(1));
++        timeline.predictGeyserBoost(1);
++        timeline.accept(new MovementEffect(1, 2, 100, 0, -1, 200, 55, 0));
++        assertFalse(timeline.hasGeyserBoost(1));
++        timeline.accept(new MovementEffect(1, 2, 400, 0, -1, 200, 55, 0));
++        timeline.predictGeyserBoost(1);
++        for (int frame = 55; frame < 200; frame++) {
++            timeline.completeFrame();
++        }
++        assertTrue(timeline.hasGeyserBoost(1));
++        timeline.clear();
++        assertFalse(timeline.hasGeyserBoost(1));
++    }
++
++    @Test
++    void followsNativeCommandOrderingAcrossRemovalActivationAndInfiniteEffects() {
++        final MovementEffectTimeline timeline = new MovementEffectTimeline();
++        for (int frame = 0; frame < 10; frame++) {
++            timeline.completeFrame();
++        }
++        timeline.accept(new MovementEffect(1, 2, 20, 10, 10, 0, -1, 0));
++        timeline.completeFrame();
++        timeline.completeFrame();
++        assertTrue(timeline.hasGeyserBoost(1));
++        timeline.accept(new MovementEffect(1, 2, 0, 9, 9, 0, -1, 0));
++        timeline.completeFrame();
++        assertFalse(timeline.hasGeyserBoost(1));
++        timeline.accept(new MovementEffect(1, 2, 100, 8, 8, 0, -1, 0));
++        for (int frame = 0; frame < 25; frame++) {
++            timeline.completeFrame();
++        }
++        assertTrue(timeline.hasGeyserBoost(1));
++        timeline.accept(new MovementEffect(1, 2, -1, 0, 0, 0, -1, 0));
++        for (int frame = 0; frame < 100; frame++) {
++            timeline.completeFrame();
++        }
++        assertTrue(timeline.hasGeyserBoost(1));
++    }
++
++    @Test
++    void refreshesLocallyAdmittedGeysersAndExpiresAfterTheLastAdmission() {
++        final MovementEffectTimeline timeline = new MovementEffectTimeline();
++        timeline.accept(new MovementEffect(1, 2, 100, 0, -1, 0, -1, 0));
++        assertFalse(timeline.hasGeyserBoost(1));
++        timeline.predictGeyserBoost(1);
++        for (int frame = 0; frame < 17; frame++) {
++            assertTrue(timeline.hasGeyserBoost(1));
++            timeline.completeFrame();
++        }
++        timeline.predictGeyserBoost(1);
++        for (int frame = 0; frame < 100; frame++) {
++            assertTrue(timeline.hasGeyserBoost(1));
++            assertFalse(timeline.hasGeyserBoost(2));
++            timeline.completeFrame();
++        }
++        assertFalse(timeline.hasGeyserBoost(1));
++        timeline.accept(new MovementEffect(1, 2, 100, 0, -1, 0, -1, 0));
++        assertFalse(timeline.hasGeyserBoost(1));
++    }
++
++    @Test
++    void localAdmissionPreservesLongerEffectsAndAllowsForcedTransitions() {
++        final MovementEffectTimeline timeline = new MovementEffectTimeline();
++        timeline.accept(new MovementEffect(1, 2, 150, 81, 0, 0, -1, 0));
++        timeline.predictGeyserBoost(1);
++        for (int i = 0; i < 100; i++) {
++            timeline.completeFrame();
++        }
++        assertTrue(timeline.hasGeyserBoost(1));
++        timeline.predictGeyserBoost(1);
++        timeline.accept(new MovementEffect(1, 2, 5, 180, 99, 0, -1, 0));
++        for (int i = 0; i < 10; i++) {
++            timeline.completeFrame();
++        }
++        assertTrue(timeline.hasGeyserBoost(1));
++        timeline.accept(new MovementEffect(1, 2, 0, 180, 99, 0, -1, 0));
++        assertFalse(timeline.hasGeyserBoost(1));
++        timeline.accept(new MovementEffect(1, 2, -1, 181, 100, 0, -1, 0));
++        timeline.predictGeyserBoost(1);
++        for (int i = 0; i < 101; i++) {
++            timeline.completeFrame();
++        }
++        assertTrue(timeline.hasGeyserBoost(1));
++        timeline.clear();
++        assertFalse(timeline.hasGeyserBoost(1));
++    }
++
++    @Test
++    void boundsLateBoostsToConfirmedFramesAndAppliesOlderRemovals() {
++        final MovementEffectTimeline timeline = new MovementEffectTimeline();
++        for (int frame = 0; frame < 10; frame++) {
++            assertEquals(frame, timeline.completeFrame());
++        }
++        timeline.accept(new MovementEffect(1, 0, 20, 100, 0, 0, -1, 0));
++        assertTrue(timeline.hasGlideBoost(1));
++        assertFalse(timeline.hasGlideBoost(2));
++        timeline.accept(new MovementEffect(1, 0, 1, 99, 0, 0, -1, 0));
++        assertFalse(timeline.hasGlideBoost(1));
++        timeline.accept(new MovementEffect(1, 0, 20, 98, 0, 0, -1, 0));
++        assertTrue(timeline.hasGlideBoost(1));
++        for (int frame = 10; frame <= 20; frame++) {
++            assertTrue(timeline.hasGlideBoost(1));
++            timeline.completeFrame();
++        }
++        assertFalse(timeline.hasGlideBoost(1));
++        timeline.accept(new MovementEffect(1, 0, 5, 101, 0, 0, -1, 0));
++        assertFalse(timeline.hasGlideBoost(1));
++        timeline.accept(new MovementEffect(1, 0, -1, 102, -1, 0, -1, 0));
++        assertTrue(timeline.hasGlideBoost(1));
++    }
++
++    @Test
++    void swimProjectionKeepsTheFinalMarkerFrameAcrossRestoredEffectValues() {
++        final MovementEffectTimeline timeline = new MovementEffectTimeline();
++        timeline.completeFrame();
++        timeline.accept(new MovementEffect(1, 1, 1, 0, 0, 0, -1, 0));
++        final var retained = timeline.captureValues(1);
++        assertEquals(2F, timeline.swimSpeedMultiplier(1, true, 0));
++        assertEquals(1F, timeline.swimSpeedMultiplier(1, false, 0));
++        assertEquals(1F, timeline.swimSpeedMultiplier(2, true, 0));
++        assertFalse(timeline.hasDolphinBoost(1, 1));
++        assertEquals(2F, timeline.swimSpeedMultiplier(1, true, 1));
++        assertEquals(1F, timeline.swimSpeedMultiplier(1, true, 2));
++        timeline.clear();
++        assertEquals(1F, timeline.swimSpeedMultiplier(1, true, 0));
++        timeline.restoreValues(1, retained);
++        assertEquals(2F, timeline.swimSpeedMultiplier(1, true, 1));
++        timeline.accept(new MovementEffect(2, 0, -1, 0, 0, 0, -1, 0));
++        assertEquals(1F, timeline.swimSpeedMultiplier(2, true, 0));
++    }
++
++    @Test
++    void keepsActorsAndEffectKindsIndependentAndClearsConnectionState() {
++        final MovementEffectTimeline timeline = new MovementEffectTimeline();
++        assertEquals(0, timeline.completeFrame());
++        timeline.accept(new MovementEffect(1, 0, -1, Long.MIN_VALUE, 0, 0, -1, 0));
++        timeline.accept(new MovementEffect(1, 0, 0, Long.MAX_VALUE, 0, 0, -1, 0));
++        assertFalse(timeline.hasGlideBoost(1));
++        timeline.accept(new MovementEffect(1, 0, -1, 0, 0, 0, -1, 0));
++        timeline.accept(new MovementEffect(1, 1, 1, Long.MIN_VALUE, 0, 0, -1, 0));
++        timeline.accept(new MovementEffect(2, 2, -1, 0, 0, 0, -1, 0));
++        assertTrue(timeline.hasGlideBoost(1));
++        assertTrue(timeline.hasDolphinBoost(1));
++        assertFalse(timeline.hasGlideBoost(2));
++        assertFalse(timeline.hasDolphinBoost(2));
++        assertTrue(timeline.hasGeyserBoost(2));
++        assertFalse(timeline.hasGeyserBoost(1));
++        assertEquals(1, timeline.completeFrame());
++        assertTrue(timeline.hasGlideBoost(1));
++        assertFalse(timeline.hasDolphinBoost(1));
++        timeline.retainEntities(id -> id != 1);
++        assertFalse(timeline.hasGlideBoost(1));
++        timeline.accept(new MovementEffect(2, 0, 1, 0, 1, 0, -1, 0));
++        assertTrue(timeline.hasGlideBoost(2));
++        assertEquals(2, timeline.completeFrame());
++        assertFalse(timeline.hasGlideBoost(2));
++        timeline.clear();
++        assertFalse(timeline.hasGeyserBoost(2));
++        assertFalse(timeline.hasGlideBoost(2));
++        assertEquals(0, timeline.completeFrame());
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/PlayerCorrectionTest.java b/src/test/java/net/raphimc/viabedrock/api/model/PlayerCorrectionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce97e60bea1c77f77514ac587cb4519c0b4a8cb1
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/PlayerCorrectionTest.java
+@@ -0,0 +1,129 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.model.Position2f;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++import java.util.UUID;
++import static org.junit.jupiter.api.Assertions.*;
++
++class PlayerCorrectionTest {
++
++    private static final UUID ACTOR = UUID.randomUUID();
++    private static final UUID LIFETIME = UUID.randomUUID();
++
++    private static PlayerCorrection correction(final int teleport, final long tick, final Float angular) {
++        return new PlayerCorrection(42, ACTOR, LIFETIME, teleport, teleport == 0 ? 7 : -1,
++                new MovementCorrectionTiming(tick, 105, 5, 100, -1),
++                new Position3f(2F, 65.62F, -3F), new Position3f(0.25F, -0.5F, 1F),
++                new Position2f(5F, 90F), angular, 1.62F, 90F, true);
++    }
++
++    @Test
++    void nearTeleportClearsMotionAndCarriesThePacketGroundState() {
++        final var timing = new MovementCorrectionTiming(9, 10, 2, 8, 3);
++        final var teleport = PlayerCorrection.teleport(42, ACTOR, LIFETIME, 5, timing, new Position3f(0.5F, 66.51F, 1.39F), 1.62F, true);
++        final var buffer = Unpooled.buffer();
++        try {
++            PlayerCorrection.TYPE.write(buffer, teleport);
++            assertEquals(teleport, PlayerCorrection.TYPE.read(buffer));
++        } finally {
++            buffer.release();
++        }
++        assertTrue(teleport.teleport());
++        assertTrue(teleport.onGround());
++        assertEquals(Position3f.ZERO, teleport.motion());
++        final var feet = new Position3f(0.5F, 66.51F - 1.62F, 1.39F);
++        final var still = new Position2f(0F, 0F);
++        assertFalse(teleport.differs(feet, Position3f.ZERO, true, still, null));
++        // Native 0x1410ea691 writes the packet ground, so an airborne frame still needs the command.
++        assertTrue(teleport.differs(feet, Position3f.ZERO, false, still, null));
++        assertTrue(teleport.differs(feet, new Position3f(0F, -0.0784F, 0F), true, still, null));
++        assertTrue(teleport.differs(feet.add(0F, 0F, 0.01F), Position3f.ZERO, true, still, null));
++        final var airborne = PlayerCorrection.teleport(42, ACTOR, LIFETIME, 5, timing, new Position3f(0.5F, 66.51F, 1.39F), 1.62F, false);
++        assertFalse(airborne.onGround());
++        assertFalse(airborne.differs(feet, Position3f.ZERO, false, still, null));
++        assertTrue(airborne.differs(feet, Position3f.ZERO, true, still, null));
++        assertThrows(IllegalArgumentException.class, () -> PlayerCorrection.teleport(42, ACTOR, LIFETIME, 0, timing, Position3f.ZERO, 0F, false));
++    }
++
++    @Test
++    void retainsUnsignedClocksExactMotionAndOptionalAngularState() {
++        final var buffer = Unpooled.buffer();
++        try {
++            for (int teleport : new int[]{0, Integer.MIN_VALUE}) {
++                for (long tick : new long[]{0, 1, Long.MAX_VALUE, Long.MIN_VALUE, -1}) {
++                    for (Float angular : new Float[]{null, 0F, 0.75F}) {
++                        final var correction = correction(teleport, tick, angular);
++                        PlayerCorrection.TYPE.write(buffer, correction);
++                        assertEquals(correction, PlayerCorrection.TYPE.read(buffer));
++                        assertFalse(buffer.isReadable());
++                        buffer.clear();
++                    }
++                }
++            }
++            for (int version : new int[]{0, 1, 2, 4}) {
++                Types.VAR_INT.writePrimitive(buffer, version);
++                assertThrows(IllegalArgumentException.class, () -> PlayerCorrection.TYPE.read(buffer));
++                buffer.clear();
++            }
++            Types.VAR_INT.writePrimitive(buffer, 3);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION + 1);
++            assertThrows(IllegalArgumentException.class, () -> PlayerCorrection.TYPE.read(buffer));
++            buffer.clear();
++            PlayerCorrection.TYPE.write(buffer, correction(-3, 100, null));
++            buffer.writeByte(1);
++            assertThrows(IllegalArgumentException.class, () -> PlayerCorrection.TYPE.read(buffer));
++            assertThrows(IllegalArgumentException.class, () -> correction(-3, 100, Float.NaN));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void consumesOnlyThePairedPacketAndDoesNotRequireTodaysActorToStillExist() {
++        final var tracker = new PlayerCorrectionTracker();
++        final var player = correction(-3, 100, null);
++        tracker.accept(player);
++        assertSame(player, tracker.consumePlayer(-3));
++        assertNull(tracker.consumePlayer(-3));
++        tracker.accept(player);
++        assertNull(tracker.consumePlayer(-4));
++        assertNull(tracker.consumePlayer(-3));
++        final var vehicle = correction(0, 100, 0.75F);
++        tracker.accept(vehicle);
++        assertSame(vehicle, tracker.consumeVehicle(vehicle.javaPosition(), vehicle.javaYaw(), vehicle.rotation().x()));
++        tracker.accept(vehicle);
++        assertNull(tracker.consumeVehicle(Position3f.ZERO, vehicle.javaYaw(), vehicle.rotation().x()));
++        assertNull(tracker.consumeVehicle(vehicle.javaPosition(), vehicle.javaYaw(), vehicle.rotation().x()));
++        tracker.accept(player);
++        tracker.clear();
++        assertNull(tracker.consumePlayer(-3));
++    }
++
++    @Test
++    void comparesNativeFloatSquaredToleranceAndOnlyPresentVehicleFields() {
++        final var correction = correction(0, 100, 0.75F);
++        final var position = correction.javaPosition();
++        final var motion = correction.motion();
++        final var rotation = new Position2f(5F, 0F);
++        assertFalse(correction.differs(position, motion, true, rotation, 0.75F));
++        assertFalse(correction.differs(position.add(0.003F, 0F, 0F), motion, true, rotation, 0.75F));
++        assertTrue(correction.differs(position.add(0.004F, 0F, 0F), motion, true, rotation, 0.75F));
++        assertTrue(correction.differs(position, motion.add(0F, 0.004F, 0F), true, rotation, 0.75F));
++        assertTrue(correction.differs(position, motion, false, rotation, 0.75F));
++        assertTrue(correction.differs(position, motion, true, new Position2f(5.004F, 0F), 0.75F));
++        assertFalse(correction.differs(position, motion, true, rotation, null));
++        assertFalse(correction.differs(position, motion, true, rotation, 0.75009F));
++        assertTrue(correction.differs(position, motion, true, rotation, 0.7502F));
++        assertFalse(correction(-3, 100, null).differs(position, motion, true, new Position2f(90F, 180F), 2F));
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/PlayerModeMessageTest.java b/src/test/java/net/raphimc/viabedrock/api/model/PlayerModeMessageTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..69d10e540681c160900b43aeaa1196caf0d56f72
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/PlayerModeMessageTest.java
+@@ -0,0 +1,113 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import io.netty.buffer.Unpooled;
++import com.google.gson.JsonParser;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.UUID;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++class PlayerModeMessageTest {
++
++    @Test
++    void ownsEveryLayerAndPreservesFloatBitsAcrossTheWire() {
++        final var layers = new ArrayList<PlayerModeMessage.Layer>();
++        for (int i = 0; i < 6; i++) {
++            layers.add(new PlayerModeMessage.Layer(i, 0xFFFFF, 1 << i, 0x80000000, 0x7FC00001 + i, 1));
++        }
++        final var state = new PlayerModeMessage.State(5, 6, 0, layers);
++        final var message = new PlayerModeMessage(10, UUID.randomUUID(), UUID.randomUUID(), 17, state, true,
++                new PlayerModeTiming(-1, 105, 25, 100, -1, -1));
++        layers.clear();
++        assertEquals(6, state.layers().size());
++        final var decodedAbilities = state.abilities();
++        decodedAbilities.abilityLayers().clear();
++        assertEquals(6, state.abilities().abilityLayers().size());
++        final var buffer = Unpooled.buffer();
++        try {
++            PlayerModeMessage.TYPE.write(buffer, message);
++            assertTrue(buffer.readableBytes() <= PlayerModeMessage.MAX_PAYLOAD_BYTES);
++            final int length = buffer.readableBytes();
++            assertEquals(message, PlayerModeMessage.TYPE.read(buffer));
++            for (int i = 0; i < length; i++) {
++                final var truncated = buffer.slice(0, i);
++                assertThrows(RuntimeException.class, () -> PlayerModeMessage.TYPE.read(truncated));
++            }
++            buffer.readerIndex(0).writeByte(0);
++            assertThrows(IllegalArgumentException.class, () -> PlayerModeMessage.TYPE.read(buffer));
++        } finally {
++            buffer.release();
++        }
++        assertThrows(IllegalArgumentException.class, () -> new PlayerModeMessage.State(0, 0, 80, List.of(state.layers().getFirst(), state.layers().getFirst())));
++        assertThrows(IllegalArgumentException.class, () -> new PlayerModeMessage.Layer(6, 0, 0, 0, 0, 0));
++        assertThrows(IllegalArgumentException.class, () -> new PlayerModeMessage.Layer(0, 0, 1, 0, 0, 0));
++    }
++
++    @Test
++    void snapshotsRetainDeclarationsWithoutSharingMutableAbilitySets() {
++        final var abilities = new PlayerAbilities(10, (byte) 0, (byte) 0);
++        final var state = PlayerModeMessage.State.capture(5, 1, 0, abilities);
++        abilities.abilityLayers().values().forEach(layer -> layer.setAbility(AbilitiesIndex.Flying, true));
++        assertFalse(state.abilities().getBooleanValue(AbilitiesIndex.Flying));
++        assertEquals(1, state.eventMode());
++        assertEquals(80, PlayerModeMessage.State.portalDuration(0, 0));
++        assertEquals(0, PlayerModeMessage.State.portalDuration(6, 0));
++        assertEquals(80, PlayerModeMessage.State.portalDuration(6, 80));
++    }
++
++    @Test
++    void distinguishesExactFollowingBindingsMissingInputsAndExpiredHistory() {
++        assertEquals(new MovementCorrectionTiming.Placement(24, true, false), new PlayerModeTiming(102, 105, 25, 100, 22, 24).locate(20, 25));
++        assertEquals(new MovementCorrectionTiming.Placement(25, false, false), new PlayerModeTiming(102, 105, 25, 100, -1, 24).locate(20, 25));
++        assertEquals(new MovementCorrectionTiming.Placement(26, true, true), new PlayerModeTiming(102, 105, 25, 100, 22, -1).locate(20, 25));
++        assertEquals(new MovementCorrectionTiming.Placement(26, true, true), new PlayerModeTiming(105, 105, 25, 100, 25, -1).locate(20, 25));
++        assertEquals(new MovementCorrectionTiming.Placement(25, false, false), new PlayerModeTiming(-1, 105, 25, 100, -1, -1).locate(20, 25));
++        assertNull(new PlayerModeTiming(102, 105, 25, 100, 22, 24).locate(24, 25));
++        assertEquals(new MovementCorrectionTiming.Placement(27, true, false), new PlayerModeTiming(106, 105, 25, 100, -1, -1).locate(20, 28));
++        assertThrows(IllegalArgumentException.class, () -> new PlayerModeTiming(99, 105, 25, 100, -1, -1));
++        assertThrows(IllegalArgumentException.class, () -> new PlayerModeTiming(0, 105, 25, 100, -1, -1));
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_NATIVE_MODE_PLACEMENT", matches = ".+")
++    void matchesOriginalModeEventPlacementWithSparseInputBindings() throws Exception {
++        final var reference = JsonParser.parseString(Files.readString(Path.of(System.getenv("STACKANVIL_NATIVE_MODE_PLACEMENT")))).getAsJsonObject();
++        int compared = 0;
++        for (var entry : reference.getAsJsonArray("cases")) {
++            final var row = entry.getAsJsonObject();
++            final int count = row.get("count").getAsInt();
++            final int current = row.get("currentOffset").getAsInt();
++            final int present = row.get("present").getAsInt();
++            final long start = Long.parseUnsignedLong(row.get("start").getAsString());
++            final long tick = Long.parseUnsignedLong(row.get("tick").getAsString());
++            if (!row.get("hasHistory").getAsBoolean() || !row.get("accepted").getAsBoolean() || !row.get("local").getAsBoolean()
++                    || current != count - 1 || (present & 1 << current) == 0 || tick == 0 || Long.compareUnsigned(tick, start) < 0) {
++                continue;
++            }
++            final long offset = tick - start;
++            final long source = Long.compareUnsigned(offset, count) < 0 && (present & 1 << (int) offset) != 0 ? offset : -1;
++            final long next = source >= 0 && source + 1 < count && (present & 1 << (int) (source + 1)) != 0 ? source + 1 : -1;
++            final var placement = new PlayerModeTiming(tick, start + current, current, start, source, next).locate(0, current);
++            assertNotNull(placement);
++            assertEquals(row.get("pending").getAsInt() != 0, placement.pending());
++            if (!placement.pending()) {
++                assertEquals(row.getAsJsonArray("cachedOffsets").get(0).getAsLong(), placement.frame());
++            }
++            assertEquals(!row.getAsJsonArray("dirty").isEmpty(), placement.dirty() && !placement.pending());
++            compared++;
++        }
++        assertTrue(compared >= 100);
++    }
++
++}

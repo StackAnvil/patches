@@ -1,0 +1,866 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:35 +0200
+Subject: [PATCH] feat(actors): encode native actor snapshots
+
+Define the snapshot format separately from the entity updates that populate it.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeActorBoundsMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorBoundsMessage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b12ea63724222a977c0efe1135465dc43daa354
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorBoundsMessage.java
+@@ -0,0 +1,75 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import java.util.Objects;
++import java.util.UUID;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++/** Physical actor dimensions, independent of interactive picking boxes and Java entity dimensions. */
++public record NativeActorBoundsMessage(UUID uuid, UUID lifetime, boolean localPlayer, Float width, Float height) {
++
++    public static final String CHANNEL = "viabedrock:actor_bounds";
++    public static final int MAX_PAYLOAD_BYTES = 64;
++    public static final Type<NativeActorBoundsMessage> TYPE = new Type<>(NativeActorBoundsMessage.class) {
++        @Override
++        public NativeActorBoundsMessage read(final ByteBuf buffer) {
++            if (buffer.readableBytes() > MAX_PAYLOAD_BYTES || Types.VAR_INT.readPrimitive(buffer) != 1
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported native actor bounds");
++            }
++            final var message = new NativeActorBoundsMessage(Types.UUID.read(buffer), Types.UUID.read(buffer), buffer.readBoolean(),
++                    readDimension(buffer), readDimension(buffer));
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Trailing native actor bounds data");
++            }
++            return message;
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final NativeActorBoundsMessage message) {
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.UUID.write(buffer, message.uuid);
++            Types.UUID.write(buffer, message.lifetime);
++            buffer.writeBoolean(message.localPlayer);
++            writeDimension(buffer, message.width);
++            writeDimension(buffer, message.height);
++        }
++
++        private static Float readDimension(final ByteBuf buffer) {
++            return buffer.readBoolean() ? buffer.readFloat() : null;
++        }
++
++        private static void writeDimension(final ByteBuf buffer, final Float value) {
++            buffer.writeBoolean(value != null);
++            if (value != null) {
++                buffer.writeFloat(value);
++            }
++        }
++    };
++
++    public NativeActorBoundsMessage {
++        Objects.requireNonNull(uuid);
++        Objects.requireNonNull(lifetime);
++    }
++
++    /** Retain raw metadata in transport; only physical bounds apply scale and the native collapsed-box clamp. */
++    public static float scaledDimension(final Float base, final float scale) {
++        if (base == null || !Float.isFinite(base) || base < 0 || !Float.isFinite(scale)) {
++            throw new IllegalArgumentException("Native actor dimension is unavailable");
++        }
++        final float value = Math.max(.005F, base * scale);
++        if (!Float.isFinite(value) || value >= 1E9F) {
++            throw new IllegalArgumentException("Invalid native actor dimension");
++        }
++        return value;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeActorMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorMessage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..69d3a0f1c454859f4ba0c03ad654ea877e8bbca2
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorMessage.java
+@@ -0,0 +1,369 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.api.type.types.StringType;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++
++import java.util.Comparator;
++import java.util.EnumMap;
++import java.util.List;
++import java.util.function.Predicate;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.Map;
++import java.util.Set;
++import java.util.UUID;
++import java.util.TreeMap;
++
++/** Immutable native inputs, independent of frontend translation objects. */
++public sealed interface NativeActorMessage permits NativeActorMessage.Snapshot, NativeActorMessage.Remove {
++
++    String CHANNEL = "viabedrock:actor_state_v2";
++    String CURRENT_CHANNEL = "viabedrock:actor_state_v3";
++    String QUERY_CHANNEL = "viabedrock:actor_state_v4";
++    String METADATA_CHANNEL = "viabedrock:actor_state_v5";
++    String COLOR_CHANNEL = "viabedrock:actor_state_v6";
++    String DATA_CHANNEL = "viabedrock:actor_state_v7";
++    int MAX_PAYLOAD_BYTES = 1 << 20;
++    int MAX_PROPERTIES = 4096;
++    StringType STRING = new StringType(4096);
++    Type<NativeActorMessage> TYPE = codec(2);
++    Type<NativeActorMessage> CURRENT_TYPE = codec(3);
++    Type<NativeActorMessage> QUERY_TYPE = codec(4);
++
++    Type<NativeActorMessage> METADATA_TYPE = codec(5);
++    Type<NativeActorMessage> COLOR_TYPE = codec(6);
++    Type<NativeActorMessage> DATA_TYPE = codec(7);
++    List<String> CHANNELS = List.of(DATA_CHANNEL, COLOR_CHANNEL, METADATA_CHANNEL, QUERY_CHANNEL, CURRENT_CHANNEL, CHANNEL);
++
++    static String preferredChannel(final Predicate<String> registered) {
++        for (final String channel : CHANNELS) {
++            if (registered.test(channel)) {
++                return channel;
++            }
++        }
++        return null;
++    }
++
++    static boolean hasStateChannel(final Predicate<String> registered) {
++        return preferredChannel(registered) != null;
++    }
++
++    static boolean hasIdentityChannel(final Predicate<String> registered) {
++        final String channel = preferredChannel(registered);
++        return channel != null && !CHANNEL.equals(channel);
++    }
++
++    static Type<NativeActorMessage> type(final String channel) {
++        return switch (channel) {
++            case DATA_CHANNEL -> DATA_TYPE;
++            case COLOR_CHANNEL -> COLOR_TYPE;
++            case METADATA_CHANNEL -> METADATA_TYPE;
++            case QUERY_CHANNEL -> QUERY_TYPE;
++            case CURRENT_CHANNEL -> CURRENT_TYPE;
++            case CHANNEL -> TYPE;
++            default -> throw new IllegalArgumentException("Unknown native actor channel");
++        };
++    }
++
++    private static Type<NativeActorMessage> codec(final int revision) {
++        return new Type<>(NativeActorMessage.class) {
++            // values() copies the constant array on every call, so read the limits once per codec.
++            private final int maxFlags = ActorFlags.values().length;
++            private final int maxMetadata = ActorDataIds.values().length;
++
++            @Override
++            public NativeActorMessage read(final ByteBuf buffer) {
++                if (buffer.readableBytes() > MAX_PAYLOAD_BYTES
++                        || Types.VAR_INT.readPrimitive(buffer) != revision
++                        || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                    throw new IllegalArgumentException("Unsupported native actor state");
++                }
++                final int kind = buffer.readUnsignedByte();
++                final UUID uuid = Types.UUID.read(buffer);
++                final UUID lifetime = Types.UUID.read(buffer);
++                final boolean local = buffer.readBoolean();
++                final NativeActorMessage message;
++                if (kind == 0) {
++                    final long runtimeId = buffer.readLong();
++                    final Long uniqueId = revision >= 3 ? buffer.readLong() : null;
++                    final Long targetId = revision >= 4 ? buffer.readLong() : null;
++                    final String identifier = STRING.read(buffer);
++                    final String actorName = STRING.read(buffer);
++                    final float scale = buffer.readFloat();
++                    final int variant = buffer.readInt();
++                    final int markVariant = buffer.readInt();
++                    final Integer spellColor = buffer.readBoolean() ? buffer.readInt() : null;
++                    final Set<ActorFlags> flags = new HashSet<>();
++                    final int flagCount = count(buffer, this.maxFlags);
++                    for (int i = 0; i < flagCount; i++) {
++                        final ActorFlags flag = ActorFlags.getByValue(Types.VAR_INT.readPrimitive(buffer));
++                        if (flag == null || !flags.add(flag)) {
++                            throw new IllegalArgumentException("Invalid native actor flag");
++                        }
++                    }
++                    final Map<String, Object> properties = new HashMap<>();
++                    final int propertyCount = count(buffer, MAX_PROPERTIES);
++                    for (int i = 0; i < propertyCount; i++) {
++                        final String name = STRING.read(buffer);
++                        final Object value = switch (buffer.readUnsignedByte()) {
++                            case 0 -> STRING.read(buffer);
++                            case 1 -> buffer.readBoolean();
++                            case 2 -> buffer.readInt();
++                            case 3 -> buffer.readLong();
++                            case 4 -> buffer.readFloat();
++                            case 5 -> buffer.readDouble();
++                            default -> throw new IllegalArgumentException("Unknown native actor property type");
++                        };
++                        if (properties.putIfAbsent(name, value) != null) {
++                            throw new IllegalArgumentException("Duplicate native actor property");
++                        }
++                    }
++                    final Map<ActorDataIds, Integer> integerMetadata;
++                    if (revision >= 5) {
++                        integerMetadata = new EnumMap<>(ActorDataIds.class);
++                        final int metadataCount = count(buffer, this.maxMetadata);
++                        for (int i = 0; i < metadataCount; i++) {
++                            final var id = ActorDataIds.getByValue(Types.VAR_INT.readPrimitive(buffer));
++                            if (id == null || integerMetadata.putIfAbsent(id, buffer.readInt()) != null) {
++                                throw new IllegalArgumentException("Invalid native actor integer metadata");
++                            }
++                        }
++                    } else {
++                        integerMetadata = null;
++                    }
++                    final Colors colors = revision >= 6 ? new Colors(buffer.readUnsignedByte(), buffer.readUnsignedByte()) : null;
++                    final Map<ActorDataIds, Number> numericMetadata;
++                    if (revision >= 7) {
++                        numericMetadata = new EnumMap<>(ActorDataIds.class);
++                        final int metadataCount = count(buffer, this.maxMetadata);
++                        for (int i = 0; i < metadataCount; i++) {
++                            final var id = ActorDataIds.getByValue(Types.VAR_INT.readPrimitive(buffer));
++                            final Number value = switch (buffer.readUnsignedByte()) {
++                                case 0 -> buffer.readShort();
++                                case 1 -> buffer.readLong();
++                                case 2 -> buffer.readFloat();
++                                default -> throw new IllegalArgumentException("Invalid native actor data type");
++                            };
++                            if (id == null || numericMetadata.putIfAbsent(id, value) != null) {
++                                throw new IllegalArgumentException("Invalid native actor data");
++                            }
++                        }
++                    } else {
++                        numericMetadata = null;
++                    }
++                    message = new Snapshot(uuid, lifetime, local, runtimeId, identifier, actorName, scale, flags, variant, markVariant, spellColor, properties, uniqueId, targetId, integerMetadata, colors, numericMetadata);
++                } else if (kind == 1) {
++                    message = new Remove(uuid, lifetime, local);
++                } else {
++                    throw new IllegalArgumentException("Unknown native actor state message");
++                }
++                if (buffer.isReadable()) {
++                    throw new IllegalArgumentException("Trailing native actor state data");
++                }
++                return message;
++            }
++
++            @Override
++            public void write(final ByteBuf buffer, final NativeActorMessage message) {
++                if (revision >= 3 && message instanceof Snapshot snapshot && snapshot.uniqueId == null) {
++                    throw new IllegalArgumentException("Missing native actor unique ID");
++                }
++                if (revision >= 4 && message instanceof Snapshot snapshot && snapshot.targetId == null) {
++                    throw new IllegalArgumentException("Missing native actor target metadata");
++                }
++                if (revision >= 5 && message instanceof Snapshot snapshot && snapshot.integerMetadata == null) {
++                    throw new IllegalArgumentException("Missing native actor integer metadata");
++                }
++                if (revision >= 7 && message instanceof Snapshot snapshot && snapshot.numericMetadata == null) {
++                    throw new IllegalArgumentException("Native actor data is unavailable");
++                }
++                if (revision >= 6 && message instanceof Snapshot snapshot && snapshot.colors == null) {
++                    throw new IllegalArgumentException("Native actor color metadata is unavailable");
++                }
++                final int start = buffer.writerIndex();
++                Types.VAR_INT.writePrimitive(buffer, revision);
++                Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++                buffer.writeByte(message instanceof Snapshot ? 0 : 1);
++                Types.UUID.write(buffer, message.uuid());
++                Types.UUID.write(buffer, message.lifetime());
++                buffer.writeBoolean(message.localPlayer());
++                if (message instanceof Snapshot snapshot) {
++                    buffer.writeLong(snapshot.runtimeId);
++                    if (revision >= 3) {
++                        buffer.writeLong(snapshot.uniqueId);
++                    }
++                    if (revision >= 4) {
++                        buffer.writeLong(snapshot.targetId);
++                    }
++                    STRING.write(buffer, snapshot.identifier);
++                    STRING.write(buffer, snapshot.name);
++                    buffer.writeFloat(snapshot.scale).writeInt(snapshot.variant).writeInt(snapshot.markVariant);
++                    buffer.writeBoolean(snapshot.spellColor != null);
++                    if (snapshot.spellColor != null) {
++                        buffer.writeInt(snapshot.spellColor);
++                    }
++                    Types.VAR_INT.writePrimitive(buffer, snapshot.flags.size());
++                    for (ActorFlags flag : snapshot.flags.stream().sorted(Comparator.comparingInt(ActorFlags::getValue)).toList()) {
++                        Types.VAR_INT.writePrimitive(buffer, flag.getValue());
++                    }
++                    if (snapshot.properties.size() > MAX_PROPERTIES) {
++                        throw new IllegalArgumentException("Too many native actor properties");
++                    }
++                    Types.VAR_INT.writePrimitive(buffer, snapshot.properties.size());
++                    for (var entry : new TreeMap<>(snapshot.properties).entrySet()) {
++                        STRING.write(buffer, entry.getKey());
++                        switch (entry.getValue()) {
++                            case String string -> {
++                                buffer.writeByte(0);
++                                STRING.write(buffer, string);
++                            }
++                            case Boolean bool -> buffer.writeByte(1).writeBoolean(bool);
++                            case Integer integer -> buffer.writeByte(2).writeInt(integer);
++                            case Long integer -> buffer.writeByte(3).writeLong(integer);
++                            case Float number -> buffer.writeByte(4).writeFloat(number);
++                            case Double number -> buffer.writeByte(5).writeDouble(number);
++                            default -> throw new IllegalArgumentException("Unsupported native actor property type");
++                        }
++                        checkSize(buffer, start);
++                    }
++                    if (revision >= 5) {
++                        Types.VAR_INT.writePrimitive(buffer, snapshot.integerMetadata.size());
++                        for (var entry : snapshot.integerMetadata.entrySet().stream()
++                                .sorted(Comparator.comparingInt(value -> value.getKey().getValue())).toList()) {
++                            Types.VAR_INT.writePrimitive(buffer, entry.getKey().getValue());
++                            buffer.writeInt(entry.getValue());
++                            checkSize(buffer, start);
++                        }
++                    }
++                    if (revision >= 6) {
++                        buffer.writeByte(snapshot.colors.primary).writeByte(snapshot.colors.secondary);
++                    }
++                    if (revision >= 7) {
++                        Types.VAR_INT.writePrimitive(buffer, snapshot.numericMetadata.size());
++                        for (var entry : snapshot.numericMetadata.entrySet().stream()
++                                .sorted(Comparator.comparingInt(value -> value.getKey().getValue())).toList()) {
++                            Types.VAR_INT.writePrimitive(buffer, entry.getKey().getValue());
++                            switch (entry.getValue()) {
++                                case Short value -> buffer.writeByte(0).writeShort(value);
++                                case Long value -> buffer.writeByte(1).writeLong(value);
++                                case Float value -> buffer.writeByte(2).writeFloat(value);
++                                default -> throw new IllegalArgumentException("Unsupported native actor data type");
++                            }
++                            checkSize(buffer, start);
++                        }
++                    }
++                }
++                checkSize(buffer, start);
++            }
++
++            private static int count(final ByteBuf buffer, final int maximum) {
++                final int count = Types.VAR_INT.readPrimitive(buffer);
++                if (count < 0 || count > maximum) {
++                    throw new IllegalArgumentException("Invalid native actor state count");
++                }
++                return count;
++            }
++
++            private static void checkSize(final ByteBuf buffer, final int start) {
++                if (buffer.writerIndex() - start > MAX_PAYLOAD_BYTES) {
++                    throw new IllegalArgumentException("Native actor state exceeds the payload limit");
++                }
++            }
++        };
++    }
++
++    UUID uuid();
++
++    UUID lifetime();
++
++    boolean localPlayer();
++
++    record Snapshot(UUID uuid, UUID lifetime, boolean localPlayer, long runtimeId, String identifier, String name,
++                    float scale, Set<ActorFlags> flags, int variant, int markVariant, Integer spellColor,
++                    Map<String, Object> properties, Long uniqueId, Long targetId,
++                    Map<ActorDataIds, Integer> integerMetadata, Colors colors,
++                    Map<ActorDataIds, Number> numericMetadata) implements NativeActorMessage {
++        /** Legacy snapshots have no native unique ID association. */
++        public Snapshot(final UUID uuid, final UUID lifetime, final boolean localPlayer, final long runtimeId,
++                        final String identifier, final String name, final float scale, final Set<ActorFlags> flags,
++                        final int variant, final int markVariant, final Integer spellColor, final Map<String, Object> properties) {
++            this(uuid, lifetime, localPlayer, runtimeId, identifier, name, scale, flags, variant, markVariant, spellColor, properties, null, null, null, null, null);
++        }
++
++        /** Identity-only snapshots do not carry native query metadata. */
++        public Snapshot(final UUID uuid, final UUID lifetime, final boolean localPlayer, final long runtimeId,
++                        final String identifier, final String name, final float scale, final Set<ActorFlags> flags,
++                        final int variant, final int markVariant, final Integer spellColor, final Map<String, Object> properties,
++                        final Long uniqueId) {
++            this(uuid, lifetime, localPlayer, runtimeId, identifier, name, scale, flags, variant, markVariant, spellColor, properties, uniqueId, null, null, null, null);
++        }
++
++        /** Target-aware legacy snapshots have no typed integer metadata view. */
++        public Snapshot(final UUID uuid, final UUID lifetime, final boolean localPlayer, final long runtimeId,
++                        final String identifier, final String name, final float scale, final Set<ActorFlags> flags,
++                        final int variant, final int markVariant, final Integer spellColor, final Map<String, Object> properties,
++                        final Long uniqueId, final Long targetId) {
++            this(uuid, lifetime, localPlayer, runtimeId, identifier, name, scale, flags, variant, markVariant,
++                    spellColor, properties, uniqueId, targetId, null, null, null);
++        }
++
++        /** Integer-metadata snapshots predate native byte-sized palette indices. */
++        public Snapshot(final UUID uuid, final UUID lifetime, final boolean localPlayer, final long runtimeId,
++                        final String identifier, final String name, final float scale, final Set<ActorFlags> flags,
++                        final int variant, final int markVariant, final Integer spellColor, final Map<String, Object> properties,
++                        final Long uniqueId, final Long targetId, final Map<ActorDataIds, Integer> integerMetadata) {
++            this(uuid, lifetime, localPlayer, runtimeId, identifier, name, scale, flags, variant, markVariant,
++                    spellColor, properties, uniqueId, targetId, integerMetadata, null, null);
++        }
++
++        /** Palette snapshots predate the short, long and float actor data view. */
++        public Snapshot(final UUID uuid, final UUID lifetime, final boolean localPlayer, final long runtimeId,
++                        final String identifier, final String name, final float scale, final Set<ActorFlags> flags,
++                        final int variant, final int markVariant, final Integer spellColor, final Map<String, Object> properties,
++                        final Long uniqueId, final Long targetId, final Map<ActorDataIds, Integer> integerMetadata,
++                        final Colors colors) {
++            this(uuid, lifetime, localPlayer, runtimeId, identifier, name, scale, flags, variant, markVariant,
++                    spellColor, properties, uniqueId, targetId, integerMetadata, colors, null);
++        }
++
++        public Snapshot {
++            integerMetadata = integerMetadata == null ? null : Map.copyOf(integerMetadata);
++            numericMetadata = numericMetadata == null ? null : Map.copyOf(numericMetadata);
++            if (numericMetadata != null && !numericMetadata.values().stream()
++                    .allMatch(value -> value instanceof Short || value instanceof Long || value instanceof Float)) {
++                throw new IllegalArgumentException("Unsupported native actor data type");
++            }
++            flags = Set.copyOf(flags);
++            properties = Map.copyOf(properties);
++            for (Object value : properties.values()) {
++                if (!(value instanceof String || value instanceof Boolean || value instanceof Integer
++                        || value instanceof Long || value instanceof Float || value instanceof Double)) {
++                    throw new IllegalArgumentException("Unsupported native actor property type");
++                }
++            }
++        }
++    }
++
++    /** Raw unsigned native palette indices, independent of frontend dye colors. */
++    record Colors(int primary, int secondary) {
++        public Colors {
++            if (primary < 0 || primary > 255 || secondary < 0 || secondary > 255) {
++                throw new IllegalArgumentException("Native actor palette index must fit an unsigned byte");
++            }
++        }
++    }
++
++    record Remove(UUID uuid, UUID lifetime, boolean localPlayer) implements NativeActorMessage {
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeActorMessageTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeActorMessageTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a57ea9bd3c8930dd4d4dc4ae0e1e9d3cec9e25fc
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeActorMessageTest.java
+@@ -0,0 +1,397 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import org.junit.jupiter.api.Test;
++
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class NativeActorMessageTest {
++
++    @Test
++    void colorCodecRetainsUnsignedIndicesAndPreservesOlderStateBytes() {
++        for (final int primary : new int[]{0, 15, 128, 255}) {
++            final var snapshot = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 91,
++                    "minecraft:cat", "", .4F, Set.of(ActorFlags.BABY), 0, 0, null, Map.of(), -7L, 0L,
++                    Map.of(ActorDataIds.SKIN_ID, 3), new NativeActorMessage.Colors(primary, 255 - primary));
++            final var bytes = Unpooled.buffer();
++            try {
++                NativeActorMessage.COLOR_TYPE.write(bytes, snapshot);
++                assertEquals(snapshot, NativeActorMessage.COLOR_TYPE.read(bytes));
++                final int size = bytes.writerIndex();
++                for (final int length : new int[]{size - 2, size - 1}) {
++                    final var truncated = bytes.copy(0, length);
++                    try {
++                        assertThrows(RuntimeException.class, () -> NativeActorMessage.COLOR_TYPE.read(truncated));
++                    } finally {
++                        truncated.release();
++                    }
++                }
++                for (final var legacy : List.of(NativeActorMessage.TYPE, NativeActorMessage.CURRENT_TYPE,
++                        NativeActorMessage.QUERY_TYPE, NativeActorMessage.METADATA_TYPE)) {
++                    bytes.clear();
++                    legacy.write(bytes, snapshot);
++                    final var previous = (NativeActorMessage.Snapshot) legacy.read(bytes);
++                    assertNull(previous.colors());
++                    final var original = bytes.copy(0, bytes.writerIndex());
++                    try {
++                        bytes.clear();
++                        legacy.write(bytes, previous);
++                        assertEquals(original, bytes);
++                    } finally {
++                        original.release();
++                    }
++                    bytes.clear();
++                    assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.COLOR_TYPE.write(bytes, previous));
++                    assertEquals(0, bytes.writerIndex());
++                }
++            } finally {
++                bytes.release();
++            }
++        }
++        assertThrows(IllegalArgumentException.class, () -> new NativeActorMessage.Colors(-1, 0));
++        assertThrows(IllegalArgumentException.class, () -> new NativeActorMessage.Colors(0, 256));
++    }
++
++    @Test
++    void dataCodecRetainsShortLongAndFloatActorDataAndRejectsSnapshotsWithoutIt() {
++        final var colors = new NativeActorMessage.Colors(0, 0);
++        final var snapshot = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 91,
++                "minecraft:wither", "", 1F, Set.of(), 0, 0, null, Map.of(), -7L, 0L, Map.of(), colors,
++                Map.of(ActorDataIds.AERIAL_ATTACK, (short) -2, ActorDataIds.OWNER, -1L, ActorDataIds.SITTING_AMOUNT, Float.NaN));
++        final var bytes = Unpooled.buffer();
++        try {
++            NativeActorMessage.DATA_TYPE.write(bytes, snapshot);
++            final var decoded = (NativeActorMessage.Snapshot) NativeActorMessage.DATA_TYPE.read(bytes);
++            assertEquals((short) -2, decoded.numericMetadata().get(ActorDataIds.AERIAL_ATTACK));
++            assertEquals(-1L, decoded.numericMetadata().get(ActorDataIds.OWNER));
++            assertTrue(Float.isNaN((Float) decoded.numericMetadata().get(ActorDataIds.SITTING_AMOUNT)));
++            bytes.clear();
++            NativeActorMessage.COLOR_TYPE.write(bytes, snapshot);
++            final var older = (NativeActorMessage.Snapshot) NativeActorMessage.COLOR_TYPE.read(bytes);
++            assertNull(older.numericMetadata());
++            bytes.clear();
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.DATA_TYPE.write(bytes, older));
++        } finally {
++            bytes.release();
++        }
++        assertThrows(IllegalArgumentException.class, () -> new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(),
++                false, 1, "", "", 1F, Set.of(), 0, 0, null, Map.of(), 0L, 0L, Map.of(), colors, Map.of(ActorDataIds.OWNER, 1)));
++    }
++
++    @Test
++    void metadataCodecRetainsRawIntegersAndLegacyAvailabilityWithoutChangingLegacyBytes() {
++        final Map<ActorDataIds, Integer> metadata = new HashMap<>(Map.of(ActorDataIds.SKIN_ID, Integer.MIN_VALUE,
++                ActorDataIds.TRADE_TIER, Integer.MAX_VALUE, ActorDataIds.VARIANT, 17));
++        final var snapshot = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 91,
++                "minecraft:villager_v2", "", 1F, Set.of(), 17, 0, null, Map.of(), -7L, 0L, metadata);
++        metadata.clear();
++        final var bytes = Unpooled.buffer();
++        try {
++            NativeActorMessage.METADATA_TYPE.write(bytes, snapshot);
++            final var decoded = (NativeActorMessage.Snapshot) NativeActorMessage.METADATA_TYPE.read(bytes);
++            assertEquals(snapshot, decoded);
++            assertThrows(UnsupportedOperationException.class, () -> decoded.integerMetadata().clear());
++            final byte[] encoded = new byte[bytes.writerIndex()];
++            bytes.getBytes(0, encoded);
++            for (int length = 0; length < encoded.length; length++) {
++                final var truncated = Unpooled.wrappedBuffer(encoded, 0, length);
++                try {
++                    assertThrows(RuntimeException.class, () -> NativeActorMessage.METADATA_TYPE.read(truncated));
++                } finally {
++                    truncated.release();
++                }
++            }
++            for (final var legacy : List.of(NativeActorMessage.TYPE, NativeActorMessage.CURRENT_TYPE, NativeActorMessage.QUERY_TYPE)) {
++                bytes.clear();
++                legacy.write(bytes, snapshot);
++                final var old = (NativeActorMessage.Snapshot) legacy.read(bytes);
++                assertNull(old.integerMetadata());
++                final var original = bytes.copy(0, bytes.writerIndex());
++                try {
++                    bytes.clear();
++                    legacy.write(bytes, old);
++                    assertEquals(original, bytes);
++                } finally {
++                    original.release();
++                }
++                bytes.clear();
++                assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.METADATA_TYPE.write(bytes, old));
++                assertEquals(0, bytes.writerIndex());
++            }
++        } finally {
++            bytes.release();
++        }
++    }
++
++    @Test
++    void rejectsInvalidIntegerMetadataEntriesAndKeepsRemovalRevisionSpecific() {
++        final var snapshot = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 7,
++                "minecraft:villager_v2", "", 1F, Set.of(), 0, 0, null, Map.of(), 7L, 0L, Map.of());
++        final var buffer = Unpooled.buffer();
++        try {
++            NativeActorMessage.QUERY_TYPE.write(buffer, snapshot);
++            final int start = buffer.writerIndex();
++            buffer.clear();
++            NativeActorMessage.METADATA_TYPE.write(buffer, snapshot);
++            final byte[] valid = new byte[buffer.writerIndex()];
++            buffer.getBytes(0, valid);
++            for (int count : new int[]{-1, ActorDataIds.values().length + 1}) {
++                buffer.clear().writeBytes(valid, 0, start);
++                Types.VAR_INT.writePrimitive(buffer, count);
++                assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.METADATA_TYPE.read(buffer));
++            }
++            buffer.clear().writeBytes(valid, 0, start);
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, -1);
++            buffer.writeInt(3);
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.METADATA_TYPE.read(buffer));
++            buffer.clear().writeBytes(valid, 0, start);
++            Types.VAR_INT.writePrimitive(buffer, 2);
++            for (int i = 0; i < 2; i++) {
++                Types.VAR_INT.writePrimitive(buffer, ActorDataIds.SKIN_ID.getValue());
++                buffer.writeInt(i);
++            }
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.METADATA_TYPE.read(buffer));
++            buffer.clear().writeBytes(valid).writeByte(0);
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.METADATA_TYPE.read(buffer));
++            final var remove = new NativeActorMessage.Remove(snapshot.uuid(), snapshot.lifetime(), false);
++            for (final String channel : NativeActorMessage.CHANNELS) {
++                buffer.clear();
++                final var codec = NativeActorMessage.type(channel);
++                codec.write(buffer, remove);
++                assertEquals(remove, codec.read(buffer));
++            }
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void selectsAndWithdrawsEveryStateRevisionWithoutLosingIdentityEligibility() {
++        final var registered = new HashSet<String>();
++        assertNull(NativeActorMessage.preferredChannel(registered::contains));
++        assertFalse(NativeActorMessage.hasIdentityChannel(registered::contains));
++        for (final String channel : NativeActorMessage.CHANNELS.reversed()) {
++            registered.add(channel);
++            assertEquals(channel, NativeActorMessage.preferredChannel(registered::contains));
++            assertTrue(NativeActorMessage.hasStateChannel(registered::contains));
++            assertEquals(!channel.equals(NativeActorMessage.CHANNEL), NativeActorMessage.hasIdentityChannel(registered::contains));
++        }
++        for (final String channel : NativeActorMessage.CHANNELS) {
++            assertEquals(channel, NativeActorMessage.preferredChannel(registered::contains));
++            registered.remove(channel);
++        }
++        assertFalse(NativeActorMessage.hasStateChannel(registered::contains));
++        assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.type("unknown"));
++    }
++
++    @Test
++    void queryCodecPreservesSignedTargetMetadataAndBothLegacyRepresentations() {
++        for (long target : new long[]{0, 1, -1, Long.MIN_VALUE, Long.MAX_VALUE}) {
++            final var snapshot = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 91,
++                    "minecraft:guardian", "", 1F, Set.of(), 0, 0, null, Map.of(), -7L, target);
++            final var encoded = Unpooled.buffer();
++            try {
++                NativeActorMessage.QUERY_TYPE.write(encoded, snapshot);
++                assertEquals(snapshot, NativeActorMessage.QUERY_TYPE.read(encoded));
++                final byte[] bytes = new byte[encoded.writerIndex()];
++                encoded.getBytes(0, bytes);
++                for (int length = 0; length < bytes.length; length++) {
++                    final var truncated = Unpooled.wrappedBuffer(bytes, 0, length);
++                    try {
++                        assertThrows(RuntimeException.class, () -> NativeActorMessage.QUERY_TYPE.read(truncated));
++                    } finally {
++                        truncated.release();
++                    }
++                }
++                for (var legacy : List.of(NativeActorMessage.TYPE, NativeActorMessage.CURRENT_TYPE)) {
++                    encoded.clear();
++                    legacy.write(encoded, snapshot);
++                    final var decoded = (NativeActorMessage.Snapshot) legacy.read(encoded);
++                    assertNull(decoded.targetId());
++                    assertEquals(snapshot.runtimeId(), decoded.runtimeId());
++                    assertEquals(legacy == NativeActorMessage.TYPE ? null : snapshot.uniqueId(), decoded.uniqueId());
++                    encoded.clear();
++                    legacy.write(encoded, decoded);
++                    final var expected = Unpooled.buffer();
++                    try {
++                        legacy.write(expected, snapshot);
++                        assertEquals(expected, encoded);
++                    } finally {
++                        expected.release();
++                    }
++                }
++                encoded.clear();
++                final var identityOnly = new NativeActorMessage.Snapshot(snapshot.uuid(), snapshot.lifetime(), false, 91,
++                        snapshot.identifier(), "", 1F, Set.of(), 0, 0, null, Map.of(), -7L);
++                assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.QUERY_TYPE.write(encoded, identityOnly));
++                assertEquals(0, encoded.writerIndex());
++                final var remove = new NativeActorMessage.Remove(snapshot.uuid(), snapshot.lifetime(), false);
++                NativeActorMessage.QUERY_TYPE.write(encoded, remove);
++                assertEquals(remove, NativeActorMessage.QUERY_TYPE.read(encoded));
++            } finally {
++                encoded.release();
++            }
++        }
++    }
++
++    @Test
++    void currentCodecCarriesSignedUniqueIdentityWithoutChangingLegacyBytes() {
++        final var legacy = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 91,
++                "minecraft:player", "", 1F, Set.of(), 0, 0, null, Map.of());
++        for (long uniqueId : new long[]{Long.MIN_VALUE, -1, 0, Long.MAX_VALUE}) {
++            final var current = new NativeActorMessage.Snapshot(legacy.uuid(), legacy.lifetime(), false, 91,
++                    legacy.identifier(), legacy.name(), legacy.scale(), legacy.flags(), 0, 0, null, Map.of(), uniqueId);
++            final var oldBytes = Unpooled.buffer();
++            final var downgraded = Unpooled.buffer();
++            final var newBytes = Unpooled.buffer();
++            try {
++                NativeActorMessage.TYPE.write(oldBytes, legacy);
++                NativeActorMessage.TYPE.write(downgraded, current);
++                assertEquals(oldBytes, downgraded);
++                assertNull(((NativeActorMessage.Snapshot) NativeActorMessage.TYPE.read(downgraded)).uniqueId());
++                NativeActorMessage.CURRENT_TYPE.write(newBytes, current);
++                assertEquals(oldBytes.writerIndex() + Long.BYTES, newBytes.writerIndex());
++                assertEquals(current, NativeActorMessage.CURRENT_TYPE.read(newBytes));
++                newBytes.readerIndex(0);
++                assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.TYPE.read(newBytes));
++                oldBytes.readerIndex(0);
++                assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.CURRENT_TYPE.read(oldBytes));
++            } finally {
++                oldBytes.release();
++                downgraded.release();
++                newBytes.release();
++            }
++        }
++        final var buffer = Unpooled.buffer();
++        try {
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.CURRENT_TYPE.write(buffer, legacy));
++            buffer.clear();
++            final var remove = new NativeActorMessage.Remove(legacy.uuid(), legacy.lifetime(), false);
++            NativeActorMessage.CURRENT_TYPE.write(buffer, remove);
++            assertEquals(remove, NativeActorMessage.CURRENT_TYPE.read(buffer));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void retainsAllInputTypesIdentityAndOptionalColorWithoutCoercion() {
++        final Map<String, Object> properties = new HashMap<>(Map.of(
++                "enum", "MixedCase", "bool", true, "int", Integer.MIN_VALUE, "long", Long.MIN_VALUE,
++                "float", -0F, "double", .125D));
++        final var snapshot = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), true,
++                Long.MIN_VALUE, "fixture:player", "§aDinnerbone", -2F, Set.of(ActorFlags.CHARGING, ActorFlags.USINGITEM),
++                -17, 43, 0x89ABCDEF, properties);
++        properties.clear();
++        final var decoded = (NativeActorMessage.Snapshot) roundTrip(snapshot);
++        assertEquals(snapshot, decoded);
++        assertInstanceOf(Float.class, decoded.properties().get("float"));
++        assertEquals(Float.floatToRawIntBits(-0F), Float.floatToRawIntBits((Float) decoded.properties().get("float")));
++        assertThrows(UnsupportedOperationException.class, () -> decoded.properties().clear());
++        assertThrows(UnsupportedOperationException.class, () -> decoded.flags().clear());
++        final var absent = new NativeActorMessage.Snapshot(snapshot.uuid(), snapshot.lifetime(), false, 2,
++                "fixture:actor", "", 0F, Set.of(), 0, 0, null, Map.of());
++        assertEquals(absent, roundTrip(absent));
++        assertEquals(new NativeActorMessage.Remove(snapshot.uuid(), snapshot.lifetime(), true),
++                roundTrip(new NativeActorMessage.Remove(snapshot.uuid(), snapshot.lifetime(), true)));
++    }
++
++    @Test
++    void rejectsUnknownKindsVersionsTruncationAndTrailingData() {
++        final var buffer = Unpooled.buffer();
++        try {
++            NativeActorMessage.TYPE.write(buffer, new NativeActorMessage.Remove(UUID.randomUUID(), UUID.randomUUID(), false));
++            final byte[] valid = new byte[buffer.readableBytes()];
++            buffer.getBytes(0, valid);
++            buffer.setByte(0, 3);
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.TYPE.read(buffer));
++            buffer.clear().writeBytes(valid).setByte(1, 0);
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.TYPE.read(buffer));
++            buffer.clear().writeBytes(valid).setByte(3, 99);
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.TYPE.read(buffer));
++            buffer.clear().writeBytes(valid).writeByte(0);
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.TYPE.read(buffer));
++            buffer.clear().writeBytes(valid).writerIndex(valid.length - 1);
++            assertThrows(IndexOutOfBoundsException.class, () -> NativeActorMessage.TYPE.read(buffer));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void rejectsDuplicatePropertiesAndUnknownPropertyTypes() {
++        final var buffer = Unpooled.buffer();
++        try {
++            final var snapshot = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 1,
++                    "fixture:actor", "", 1F, Set.of(), 0, 0, null, Map.of());
++            for (int tag : new int[]{2, 99}) {
++                buffer.clear();
++                NativeActorMessage.TYPE.write(buffer, snapshot);
++                buffer.writerIndex(buffer.writerIndex() - 1);
++                Types.VAR_INT.writePrimitive(buffer, 2);
++                for (int i = 0; i < 2; i++) {
++                    Types.STRING.write(buffer, "property");
++                    buffer.writeByte(tag).writeInt(i);
++                }
++                assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.TYPE.read(buffer));
++            }
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void boundsPropertyCountsBytesAndMutableValues() {
++        final var buffer = Unpooled.buffer();
++        try {
++            final Map<String, Object> properties = new HashMap<>();
++            for (int i = 0; i <= NativeActorMessage.MAX_PROPERTIES; i++) {
++                properties.put("key" + i, 1);
++            }
++            final var tooMany = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 1,
++                    "fixture:actor", "", 1F, Set.of(), 0, 0, null, properties);
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.TYPE.write(buffer, tooMany));
++            properties.clear();
++            for (int i = 0; i < 300; i++) {
++                properties.put("key" + i, "x".repeat(4096));
++            }
++            final var tooLarge = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 1,
++                    "fixture:actor", "", 1F, Set.of(), 0, 0, null, properties);
++            buffer.clear();
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.TYPE.write(buffer, tooLarge));
++            buffer.clear().writeZero(NativeActorMessage.MAX_PAYLOAD_BYTES + 1);
++            assertThrows(IllegalArgumentException.class, () -> NativeActorMessage.TYPE.read(buffer));
++            assertThrows(IllegalArgumentException.class, () -> new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 1,
++                    "fixture:actor", "", 1F, Set.of(), 0, 0, null, Map.of("mutable", new int[]{1})));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    private static NativeActorMessage roundTrip(final NativeActorMessage message) {
++        final var buffer = Unpooled.buffer();
++        try {
++            NativeActorMessage.TYPE.write(buffer, message);
++            return NativeActorMessage.TYPE.read(buffer);
++        } finally {
++            buffer.release();
++        }
++    }
++
++}

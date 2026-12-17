@@ -1,0 +1,1570 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:35 +0200
+Subject: [PATCH] feat(movement): compute client movement and collision
+ responses
+
+Isolate collision and movement calculations from client mixins.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockBlockSlowdown.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockBlockSlowdown.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..27d203f183b7ca91bcc333fff829084c60744c11
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockBlockSlowdown.java
+@@ -0,0 +1,68 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import net.minecraft.client.player.LocalPlayer;
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.registries.Registries;
++import net.minecraft.world.entity.EquipmentSlot;
++import net.minecraft.world.item.enchantment.EnchantmentHelper;
++import net.minecraft.world.item.enchantment.Enchantments;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.phys.AABB;
++
++/** Native block slowdowns of a walking local player. */
++public final class BedrockBlockSlowdown {
++    /**
++     * Native soul sand scales the ground input impulse and keeps the motion it already has. From rest, 1.26.60.5 moves
++     * 0.0533110 blocks in the first tick where stone gives 0.098, and coasts with the plain 0.546 ground friction after
++     * a release. The factor reproduces paired runs with no effect, Speed II and Slowness II in every tick.
++     */
++    public static final float SOUL_SAND_GROUND_SPEED = 0.543991F;
++    /** Native 1.26.60.5 adds this float to the feet height before it floors the ground block (0x146d0b720). */
++    private static final float GROUND_DEPTH = -0.1F;
++    private static final double INSIDE_DEFLATION = 1.0E-5F;
++
++    private BedrockBlockSlowdown() {
++    }
++
++    /** Applies the soul sand factor to the ground impulse. Air ticks and Soul Speed boots keep the full impulse. */
++    public static float groundSpeed(final float speed, final boolean onGround, final boolean soulSandBelow, final boolean soulSpeed) {
++        return onGround && soulSandBelow && !soulSpeed ? speed * SOUL_SAND_GROUND_SPEED : speed;
++    }
++
++    public static float groundSpeed(final LocalPlayer player, final float speed) {
++        if (!player.onGround()) {
++            return speed;
++        }
++        final boolean soulSand = player.level().getBlockState(groundPos(player.getX(), player.getY(), player.getZ())).is(Blocks.SOUL_SAND);
++        if (!soulSand) {
++            return speed;
++        }
++        final var enchantment = player.level().registryAccess().lookupOrThrow(Registries.ENCHANTMENT).getOrThrow(Enchantments.SOUL_SPEED);
++        final boolean soulSpeed = EnchantmentHelper.getItemEnchantmentLevel(enchantment, player.getItemBySlot(EquipmentSlot.FEET)) > 0;
++        return groundSpeed(speed, true, true, soulSpeed);
++    }
++
++    /**
++     * The block whose friction and soul sand factor apply to a walking player. Native takes the block 0.1 below the
++     * feet under the player's center, and air there counts as the default 0.6 friction. Java takes the block 0.5 below
++     * the supporting block, so a bottom slab, closed trapdoor or repeater on ice slid with ice friction, and a player
++     * whose center was past an ice edge kept the ice friction.
++     */
++    public static BlockPos groundPos(final double x, final double feetY, final double z) {
++        return BlockPos.containing(x, (float) feetY + GROUND_DEPTH, z);
++    }
++
++    /**
++     * Native sticks a player in cobweb, sweet berry bush and powder snow only while its box after the move overlaps the
++     * block. Java also checks the swept path and so keeps the player stuck one tick after leaving the block. For powder
++     * snow, Java additionally requires the block at the player's feet position and so sticks one tick late on entry.
++     */
++    public static boolean touches(final AABB box, final BlockPos pos) {
++        return box.deflate(INSIDE_DEFLATION).intersects(new AABB(pos));
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockClimbingPhysics.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockClimbingPhysics.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..78e813043ab9201cf77a6bd0d1e70ecc573e577c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockClimbingPhysics.java
+@@ -0,0 +1,81 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import net.minecraft.client.player.LocalPlayer;
++import net.minecraft.world.level.block.Blocks;
++
++/** Target 1.26.60.5 climbing stages, before collision and after ordinary gravity. */
++public final class BedrockClimbingPhysics {
++
++    private static final float CLIMB_SPEED = 0.2F;
++    private static final float SCAFFOLDING_SPEED = 0.15F;
++    private static final int SCAFFOLDING_JUMP_TICKS = 6;
++
++    private BedrockClimbingPhysics() {
++    }
++
++    public static boolean applies(final LocalPlayer player) {
++        if (!climbs(player) || !player.onClimbable()) {
++            return false;
++        }
++        final var state = player.getInBlockState();
++        return state.is(Blocks.LADDER) || state.is(Blocks.VINE)
++                || state.is(Blocks.TWISTING_VINES) || state.is(Blocks.TWISTING_VINES_PLANT)
++                || state.is(Blocks.WEEPING_VINES) || state.is(Blocks.WEEPING_VINES_PLANT);
++    }
++
++    public static boolean inScaffolding(final LocalPlayer player) {
++        return climbs(player) && player.getInBlockState().is(Blocks.SCAFFOLDING);
++    }
++
++    public static boolean overScaffolding(final LocalPlayer player) {
++        return climbs(player) && player.level().getBlockState(player.blockPosition().below()).is(Blocks.SCAFFOLDING);
++    }
++
++    private static boolean climbs(final LocalPlayer player) {
++        return BedrockInputPermissions.isBedrockConnection() && !player.getAbilities().flying
++                && !player.isSpectator() && !player.isFallFlying() && !player.isSwimming()
++                && !player.isInWater() && !player.isInLava();
++    }
++
++    public static double beforeMovement(final double verticalMotion, final boolean jumping, final boolean sneaking) {
++        if (jumping) {
++            return CLIMB_SPEED;
++        }
++        return sneaking && verticalMotion < 0 ? 0 : Math.max(verticalMotion, -CLIMB_SPEED);
++    }
++
++    public static double afterGravity(final double verticalMotion, final boolean horizontalCollision) {
++        return horizontalCollision ? CLIMB_SPEED : verticalMotion;
++    }
++
++    /** Native scaffolding sets its speed before the move and does not clamp a fall or horizontal motion. */
++    public static double beforeScaffoldingMovement(final double verticalMotion, final boolean jumping, final boolean sneaking,
++                                                   final boolean inScaffolding, final boolean overScaffolding) {
++        if (jumping && inScaffolding) {
++            return SCAFFOLDING_SPEED;
++        }
++        return descendsScaffolding(jumping, sneaking, inScaffolding, overScaffolding) ? -SCAFFOLDING_SPEED : verticalMotion;
++    }
++
++    /** A native scaffolding descent skips gravity for that tick; only drag applies after the move. */
++    public static boolean descendsScaffolding(final boolean jumping, final boolean sneaking,
++                                              final boolean inScaffolding, final boolean overScaffolding) {
++        return sneaking && overScaffolding && !(jumping && inScaffolding);
++    }
++
++    public static int scaffoldingJumpTicks(final int previousTicks, final boolean holdingOnScaffolding) {
++        return holdingOnScaffolding ? previousTicks + 1 : 0;
++    }
++
++    /** Native jumps from a scaffolding top only on the sixth grounded tick with jump held. */
++    public static boolean releasesScaffoldingJump(final int ticks) {
++        return ticks >= SCAFFOLDING_JUMP_TICKS;
++    }
++
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockCollisionContacts.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockCollisionContacts.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2c8a81d5f7c998e30928eeec736874e1b15cb2c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockCollisionContacts.java
+@@ -0,0 +1,130 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import net.minecraft.core.Direction;
++import net.minecraft.world.entity.player.Player;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.Vec3;
++import net.minecraft.world.phys.shapes.Shapes;
++import net.minecraft.world.phys.shapes.VoxelShape;
++import net.raphimc.viabedrock.api.model.CollisionContact;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++import java.util.ArrayList;
++import java.util.List;
++
++public final class BedrockCollisionContacts {
++
++    private static final double CONTACT_EPSILON = 0.000001F;
++    /**
++     * The local player's depenetration flags (0x10 from actor flag 109) select the zero default, so only its own
++     * 0.01 allowance remains. A local-player trace observed flags 0x10 and 0.01 on all axes.
++     */
++    public static final Position3f LOCAL_PLAYER_ALLOWANCE = new Position3f(0.01F, 0.01F, 0.01F);
++    /**
++     * Native ConfigureDepenetration 0x147b41950 starts from (1, 1, 1) (0x14effd428) for an actor whose depenetration
++     * flags have none of 0x1, 0x4 and 0x10 and that excludes no actors, or that has flag 0x8. Other actors start from
++     * zero (0x14effdc20). Each axis then takes the larger of that default, the component's own allowance and an
++     * optional custom one.
++     */
++    public static final Position3f DEFAULT_ALLOWANCE = new Position3f(1F, 1F, 1F);
++
++    private BedrockCollisionContacts() {
++    }
++
++    /** Returns native overlap resolution within the allowance, or null to keep ordinary precise Java contacts. */
++    public static Vec3 recover(final Vec3 requested, final AABB body, final List<VoxelShape> shapes, final Position3f allowance) {
++        final List<CollisionContact.Box> obstacles = new ArrayList<>();
++        for (final VoxelShape shape : shapes) {
++            shape.forAllBoxes((minX, minY, minZ, maxX, maxY, maxZ) -> obstacles.add(new CollisionContact.Box(
++                    (float) minX, (float) minY, (float) minZ, (float) maxX, (float) maxY, (float) maxZ)));
++        }
++        final Position3f resolved = CollisionContact.recover(nativeBox(body),
++                new Position3f((float) requested.x, (float) requested.y, (float) requested.z), obstacles, allowance);
++        return resolved == null ? null : new Vec3(resolved.x(), resolved.y(), resolved.z());
++    }
++
++    public static double collide(final VoxelShape shape, final Direction.Axis axis, final AABB box, final double distance) {
++        if (distance == 0 || shape.isEmpty()) {
++            return distance;
++        }
++        final AxisCollision collision = new AxisCollision(axis, box, distance);
++        shape.forAllBoxes(collision);
++        return collision.distance;
++    }
++
++    public static boolean canFallAtLeast(final Player player, final double x, final double z, final double distance) {
++        final AABB body = player.getBoundingBox().move(x, 0, z);
++        final AABB probe = new AABB(body.minX, body.minY - distance - Shapes.EPSILON, body.minZ,
++                body.maxX, body.minY, body.maxZ);
++        return canFallAtLeast(player.level().getCollisions(player, probe), body, distance);
++    }
++
++    static boolean canFallAtLeast(final Iterable<VoxelShape> shapes, final AABB body, final double distance) {
++        final double requested = -distance;
++        for (final VoxelShape shape : shapes) {
++            if (collide(shape, Direction.Axis.Y, body, requested) != requested) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    private static CollisionContact.Box nativeBox(final AABB box) {
++        return new CollisionContact.Box((float) box.minX, (float) box.minY, (float) box.minZ, (float) box.maxX, (float) box.maxY, (float) box.maxZ);
++    }
++
++    private static final class AxisCollision implements Shapes.DoubleLineConsumer {
++
++        private final Direction.Axis axis;
++        private final AABB box;
++        private final CollisionContact.Box moving;
++        private final Position3f probe;
++        private double distance;
++
++        private AxisCollision(final Direction.Axis axis, final AABB box, final double distance) {
++            this.axis = axis;
++            this.box = box;
++            this.moving = nativeBox(box);
++            this.distance = distance;
++            // Find the native contact face independently of rounding the Java request to float.
++            final float direction = distance > 0 ? Float.MAX_VALUE : -Float.MAX_VALUE;
++            this.probe = switch (axis) {
++                case X -> new Position3f(direction, 0F, 0F);
++                case Y -> new Position3f(0F, direction, 0F);
++                case Z -> new Position3f(0F, 0F, direction);
++            };
++        }
++
++        @Override
++        public void consume(final double minX, final double minY, final double minZ,
++                            final double maxX, final double maxY, final double maxZ) {
++            if (this.distance == 0) {
++                return;
++            }
++            final Position3f clipped = CollisionContact.clip(new CollisionContact.Box((float) minX, (float) minY, (float) minZ,
++                    (float) maxX, (float) maxY, (float) maxZ), this.moving, this.probe);
++            if (clipped == this.probe) {
++                return;
++            }
++            final double gap = this.distance > 0 ? switch (this.axis) {
++                case X -> minX - this.box.maxX;
++                case Y -> minY - this.box.maxY;
++                case Z -> minZ - this.box.maxZ;
++            } : switch (this.axis) {
++                case X -> maxX - this.box.minX;
++                case Y -> maxY - this.box.minY;
++                case Z -> maxZ - this.box.minZ;
++            };
++            // Native stores a rounded box after clipping. Java retains double bounds, so
++            // applying the native float gap can put it through the contact face.
++            final double contact = Math.abs(gap) <= CONTACT_EPSILON ? 0 : gap;
++            this.distance = this.distance > 0 ? Math.min(this.distance, Math.max(0, contact))
++                    : Math.max(this.distance, Math.min(0, contact));
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockDepenetration.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockDepenetration.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..978fa03b99842c9103c7fe5c63cdad6f6e950d4e
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockDepenetration.java
+@@ -0,0 +1,119 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.Vec2;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Native 1.26.60.5 MoveTowardsClosestSpace push (per-actor body 0x1436273e0). It works on float boxes and changes only
++ * the horizontal motion.
++ */
++public final class BedrockDepenetration {
++
++    private static final float EPSILON = 1.1920929E-7F;
++    private static final float MIN_LENGTH = 1.0E-4F;
++    private static final float MAGNITUDE = 0.1F;
++
++    private BedrockDepenetration() {
++    }
++
++    /** The collision boxes native fetches: the body grown by one block on x and z. */
++    public static AABB searchArea(final AABB body) {
++        return new AABB(body.minX - 1D, body.minY, body.minZ - 1D, body.maxX + 1D, body.maxY, body.maxZ + 1D);
++    }
++
++    /**
++     * Returns the push for a body among the collision boxes of its search area, or {@link Vec2#ZERO} when the body
++     * overlaps no box. {@link Vec2#x} is the x push and {@link Vec2#y} is the z push.
++     */
++    public static Vec2 push(final AABB body, final List<AABB> boxes) {
++        final float bodyMinX = (float) body.minX;
++        final float bodyMinY = (float) body.minY;
++        final float bodyMinZ = (float) body.minZ;
++        final float bodyMaxX = (float) body.maxX;
++        final float bodyMaxY = (float) body.maxY;
++        final float bodyMaxZ = (float) body.maxZ;
++        final List<AABB> obstacles = new ArrayList<>();
++        float centerX = 0F;
++        float centerZ = 0F;
++        int overlapping = 0;
++        for (final AABB box : boxes) {
++            final float minX = (float) box.minX;
++            final float minZ = (float) box.minZ;
++            final float maxX = (float) box.maxX;
++            final float maxZ = (float) box.maxZ;
++            if (bodyMaxX <= minX || maxX <= bodyMinX || bodyMaxY <= (float) box.minY || (float) box.maxY <= bodyMinY
++                    || bodyMaxZ <= minZ || maxZ <= bodyMinZ) {
++                obstacles.add(box);
++                continue;
++            }
++            centerZ = centerZ + (maxZ - minZ) * 0.5F + minZ;
++            centerX = centerX + (maxX - minX) * 0.5F + minX;
++            overlapping++;
++        }
++        if (overlapping == 0) {
++            return Vec2.ZERO;
++        }
++        // The body's footprint is placed on the mean center of the boxes it overlaps, and each axis moves away from it.
++        centerX *= 1F / overlapping;
++        centerZ *= 1F / overlapping;
++        final float halfX = (bodyMaxX - bodyMinX) * 0.5F;
++        final float halfZ = (bodyMaxZ - bodyMinZ) * 0.5F;
++        float x = (bodyMinX + halfX) - centerX;
++        float z = (bodyMinZ + halfZ) - centerZ;
++        if (Math.abs(z) < EPSILON && Math.abs(x) < EPSILON) {
++            x = 1F;
++            z = 1F;
++        }
++        final Footprint footprint = new Footprint(Math.min(centerX - halfX, centerX + halfX), Math.max(centerX - halfX, centerX + halfX),
++                Math.min(bodyMinY, bodyMaxY), Math.max(bodyMinY, bodyMaxY),
++                Math.min(centerZ - halfZ, centerZ + halfZ), Math.max(centerZ - halfZ, centerZ + halfZ));
++        // Each axis tries its own side, then the opposite side, with the other axis kept on the center.
++        x = footprint.free(obstacles, Math.signum(x), 0F) ? x : footprint.free(obstacles, -Math.signum(x), 0F) ? -x : 0F;
++        z = footprint.free(obstacles, 0F, Math.signum(z)) ? z : footprint.free(obstacles, 0F, -Math.signum(z)) ? -z : 0F;
++        if (Math.abs(x) < EPSILON && Math.abs(z) < EPSILON) {
++            return Vec2.ZERO;
++        }
++        final float length = (float) Math.sqrt(z * z + x * x);
++        if (length < MIN_LENGTH) {
++            return Vec2.ZERO;
++        }
++        return new Vec2(x / length * MAGNITUDE, z / length * MAGNITUDE);
++    }
++
++    /** Native adds the push only while the motion on that axis is slower than it, and caps the sum at its size. */
++    public static double accumulate(final double motion, final float push) {
++        final float limit = Math.abs(push);
++        if (!(Math.abs(motion) < limit)) {
++            return motion;
++        }
++        final double sum = motion + push;
++        return limit < sum ? limit : Math.max(sum, -limit);
++    }
++
++    private record Footprint(float minX, float maxX, float minY, float maxY, float minZ, float maxZ) {
++
++        /** Whether the footprint, stretched one block along x or z by the given signs, misses every obstacle. */
++        boolean free(final List<AABB> obstacles, final float x, final float z) {
++            final float minX = this.minX + Math.min(x, 0F);
++            final float maxX = this.maxX + Math.max(x, 0F);
++            final float minZ = this.minZ + Math.min(z, 0F);
++            final float maxZ = this.maxZ + Math.max(z, 0F);
++            for (final AABB box : obstacles) {
++                if ((float) box.minX < maxX && minX < (float) box.maxX && (float) box.minY < this.maxY && this.minY < (float) box.maxY
++                        && (float) box.minZ < maxZ && minZ < (float) box.maxZ) {
++                    return false;
++                }
++            }
++            return true;
++        }
++    }
++
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockFluidPhysics.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockFluidPhysics.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4f3e57e659f70b84b04928ef63cfb81bdca5acc
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockFluidPhysics.java
+@@ -0,0 +1,170 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import net.minecraft.core.BlockPos;
++import net.minecraft.tags.FluidTags;
++import net.minecraft.tags.TagKey;
++import net.minecraft.util.Mth;
++import net.minecraft.world.level.BlockGetter;
++import net.minecraft.world.level.material.Fluid;
++import net.minecraft.world.level.material.FluidState;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.Vec3;
++import org.jetbrains.annotations.Nullable;
++
++import java.util.ArrayList;
++import java.util.List;
++
++public final class BedrockFluidPhysics {
++
++    private BedrockFluidPhysics() {
++    }
++
++    public static float bubbleColumnY(final double motionY, final boolean descending, final boolean surface) {
++        // Native InsideBubbleColumn rounds each contact before the next cell reads motion.
++        final float accelerated = (float) motionY + (descending ? -0.03F : surface ? 0.1F : 0.06F);
++        return descending ? Math.max(surface ? -0.9F : -0.3F, accelerated)
++                : Math.min(surface ? 1.8F : 0.7F, accelerated);
++    }
++
++    public static BlockPos aboveBodyCenter(final AABB box) {
++        // The native trigger calculates its center in single precision before flooring each coordinate.
++        final float x = (float) box.minX + ((float) box.maxX - (float) box.minX) * 0.5F;
++        final float y = (float) box.minY + ((float) box.maxY - (float) box.minY) * 0.5F;
++        final float z = (float) box.minZ + ((float) box.maxZ - (float) box.minZ) * 0.5F;
++        return BlockPos.containing(x, y, z).above();
++    }
++
++    public static boolean shouldCapSwimming(final double lookY, final boolean breathingInLiquid) {
++        return lookY > 0 && !breathingInLiquid;
++    }
++
++    public static boolean isHeadInWater(final BlockGetter level, final Vec3 breathingPoint) {
++        final BlockPos position = BlockPos.containing((float) breathingPoint.x, (float) breathingPoint.y, (float) breathingPoint.z);
++        final FluidState fluid = level.getFluidState(position);
++        if (!fluid.is(FluidTags.WATER)) {
++            return false;
++        }
++        final int depth = fluid.isFalling() ? 8 : 8 - fluid.getAmount();
++        return (float) breathingPoint.y < waterSurface(position.getY(), depth);
++    }
++
++    public static float waterSurface(final int blockY, final int depth) {
++        final int effectiveDepth = depth < 8 ? depth + 1 : 1;
++        // Native adds the block top after the depth division and offset, with float rounding at each step.
++        return (float) (blockY + 1) - (effectiveDepth / 9F - 1F / 9F);
++    }
++
++    public static boolean shouldSuppressLiquidJump(final float swimAmount, final boolean swimming, final boolean headInWater) {
++        return swimming && !headInWater || swimAmount > 0F && swimAmount < 1F;
++    }
++
++    public static boolean canRemainSwimmingAtSurface(final Vec3 look) {
++        final float x = (float) look.x;
++        final float z = (float) look.z;
++        final float angle = (float) Math.acos(x * x + z * z) * Mth.RAD_TO_DEG;
++        return angle <= 45F || look.y <= 0;
++    }
++
++    public static boolean canStartSwimming(final double lookY, final boolean breathingInAir, final boolean airAboveBodyCenter) {
++        return lookY < 0.15F || (!breathingInAir && !airAboveBodyCenter);
++    }
++
++    /** Native lava travel queries block materials in a float-contracted body, independently of water sensing. */
++    public static boolean isInLava(final BlockGetter level, final AABB body) {
++        final AABB box = lavaInteractionBox(body);
++        for (final BlockPos position : BlockPos.betweenClosed(Mth.floor(box.minX), Mth.floor(box.minY), Mth.floor(box.minZ),
++                Mth.floor(box.maxX), Mth.floor(box.maxY), Mth.floor(box.maxZ))) {
++            if (level.getFluidState(position).is(FluidTags.LAVA)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /**
++     * Returns the cells whose flow pushes the body, or null when native applies no liquid push.
++     * Native 1.26.60.5 0x14ad2c200 collects lava in the lava body first and lets water collect only without lava.
++     */
++    public static @Nullable CurrentContact currentContact(final BlockGetter level, final AABB body, final AABB waterBox) {
++        final FluidCells lava = fluidCells(level, lavaInteractionBox(body), FluidTags.LAVA);
++        if (!lava.cells().isEmpty()) {
++            return lava.flowing() ? new CurrentContact(FluidTags.LAVA, lava.cells()) : null;
++        }
++        final FluidCells water = fluidCells(level, waterBox, FluidTags.WATER);
++        return water.flowing() ? new CurrentContact(FluidTags.WATER, water.cells()) : null;
++    }
++
++    private static FluidCells fluidCells(final BlockGetter level, final AABB box, final TagKey<Fluid> fluid) {
++        final int minX = Mth.floor(box.minX), minY = Mth.floor(box.minY), minZ = Mth.floor(box.minZ);
++        final int maxX = Mth.floor(box.maxX), maxY = Mth.floor(box.maxY), maxZ = Mth.floor(box.maxZ);
++        final List<BlockPos> cells = new ArrayList<>();
++        boolean flowing = false;
++        // Collector 0x14ad354e0 visits Y, then Z, then X. The float flow sum depends on this order.
++        for (int y = minY; y <= maxY; y++) {
++            for (int z = minZ; z <= maxZ; z++) {
++                for (int x = minX; x <= maxX; x++) {
++                    final BlockPos position = new BlockPos(x, y, z);
++                    final FluidState state = level.getFluidState(position);
++                    if (!state.is(fluid)) {
++                        continue;
++                    }
++                    cells.add(position);
++                    // The push needs liquid_depth != 0 in a contacted cell or in a same-fluid outward neighbor of an edge cell.
++                    flowing = flowing || !state.isSource()
++                            || x == minX && isFlowing(level, position.west(), fluid) || x == maxX && isFlowing(level, position.east(), fluid)
++                            || z == minZ && isFlowing(level, position.north(), fluid) || z == maxZ && isFlowing(level, position.south(), fluid);
++                }
++            }
++        }
++        return new FluidCells(cells, flowing);
++    }
++
++    private static boolean isFlowing(final BlockGetter level, final BlockPos position, final TagKey<Fluid> fluid) {
++        final FluidState state = level.getFluidState(position);
++        return state.is(fluid) && !state.isSource();
++    }
++
++    public record CurrentContact(TagKey<Fluid> fluid, List<BlockPos> cells) {
++    }
++
++    private record FluidCells(List<BlockPos> cells, boolean flowing) {
++    }
++
++    public static AABB lavaInteractionBox(final AABB box) {
++        float minX = (float) box.minX + 0.1F, maxX = (float) box.maxX - 0.1F;
++        float minY = (float) box.minY + 0.4F, maxY = (float) box.maxY - 0.4F;
++        float minZ = (float) box.minZ + 0.1F, maxZ = (float) box.maxZ - 0.1F;
++        // The original helper collapses short axes at (min + max) * 0.5F before voxel iteration.
++        if (minX > maxX) minX = maxX = ((float) box.minX + (float) box.maxX) * 0.5F;
++        if (minY > maxY) minY = maxY = ((float) box.minY + (float) box.maxY) * 0.5F;
++        if (minZ > maxZ) minZ = maxZ = ((float) box.minZ + (float) box.maxZ) * 0.5F;
++        return new AABB(minX, minY, minZ, maxX, maxY, maxZ);
++    }
++
++    public static AABB interactionBox(final AABB box) {
++        final double inset = Math.min(0.4, box.getYsize() * 0.5);
++        return new AABB(box.minX, box.minY + inset, box.minZ, box.maxX, box.maxY - inset, box.maxZ);
++    }
++
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockMoveRelative.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockMoveRelative.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0539cb423123ace728b3e25873b0a347fe0d8c7b
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockMoveRelative.java
+@@ -0,0 +1,35 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import net.minecraft.world.phys.Vec3;
++
++/** Native float input impulse shared by ground, air and water travel. */
++public final class BedrockMoveRelative {
++    private static final float IMPULSE_CUTOFF_SQUARED = 1.0E-4F;
++    private static final float DEGREES_TO_RADIANS = 0.017453292F;
++
++    private BedrockMoveRelative() {
++    }
++
++    /** Adds the relative input impulse in the native float operation order. */
++    public static Vec3 accelerate(final Vec3 motion, final Vec3 input, final float speed, final float yaw) {
++        final float x = (float) input.x, y = (float) input.y, z = (float) input.z;
++        final float lengthSquared = z * z + (x * x + y * y);
++        if (IMPULSE_CUTOFF_SQUARED > lengthSquared) {
++            // Native leaves its motion untouched here, so the entering doubles survive.
++            return motion;
++        }
++        final float scale = speed / Math.max(1F, (float) Math.sqrt(lengthSquared));
++        final float scaledX = x * scale, scaledY = y * scale, scaledZ = z * scale;
++        // Native calls CRT sinf/cosf. Java's continuous functions avoid the Mth table; CRT bit parity is unmeasured.
++        final float radians = yaw * DEGREES_TO_RADIANS;
++        final float sin = (float) Math.sin(radians), cos = (float) Math.cos(radians);
++        return new Vec3((float) motion.x + (scaledX * cos - sin * scaledZ), (float) motion.y + scaledY,
++                (scaledX * sin + scaledZ * cos) + (float) motion.z);
++    }
++
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSneakSupport.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSneakSupport.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d3093729453d0dc26de1f13b21e408df283f93d
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSneakSupport.java
+@@ -0,0 +1,88 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import net.raphimc.viabedrock.api.model.CollisionContact;
++import net.raphimc.viabedrock.api.model.MotionFriction;
++
++import java.util.List;
++
++/**
++ * Native SneakMovementSystem support probe from callback 0x14b328cf0.
++ * It insets the body horizontally, lowers the whole body by the step height and reduces
++ * unsupported X, then Z, then both together in float steps.
++ */
++public final class BedrockSneakSupport {
++    private static final float INSET = 0.025F;
++    private static final float DEPTH_SCALE = 1.01F;
++    private static final float STEP = 0.05F;
++
++    private BedrockSneakSupport() {
++    }
++
++    /** Returns the adjusted horizontal request and whether each motion axis reached the native cutoff. */
++    public static Result adjust(final CollisionContact.Box body, final float stepHeight, final float requestX, final float requestZ,
++                                final List<CollisionContact.Box> colliders) {
++        final float depth = stepHeight * DEPTH_SCALE;
++        final float minY = body.minY(), maxY = body.maxY();
++        final float midY = (minY + maxY) * 0.5F;
++        final float lowY = minY <= maxY ? minY + 0F : midY;
++        final float highY = maxY < minY ? midY : maxY;
++        final float probeMinY = Math.min(lowY, highY) - depth;
++        final float probeMaxY = Math.max(lowY, highY) - depth;
++        final float[] x = inset(body.minX(), body.maxX());
++        final float[] z = inset(body.minZ(), body.maxZ());
++
++        float moveX = requestX;
++        while (moveX != 0F && !supported(x, moveX, z, 0F, probeMinY, probeMaxY, colliders)) {
++            moveX = reduce(moveX);
++        }
++        float moveZ = requestZ;
++        while (moveZ != 0F && !supported(x, 0F, z, moveZ, probeMinY, probeMaxY, colliders)) {
++            moveZ = reduce(moveZ);
++        }
++        while ((moveX != 0F || moveZ != 0F) && !supported(x, moveX, z, moveZ, probeMinY, probeMaxY, colliders)) {
++            moveX = reduce(moveX);
++            moveZ = reduce(moveZ);
++        }
++        return new Result(moveX, moveZ, MotionFriction.belowCutoff(moveX), MotionFriction.belowCutoff(moveZ));
++    }
++
++    private static float[] inset(final float min, final float max) {
++        // Narrow bounds collapse to their midpoint instead of inverting.
++        final boolean narrow = max + -INSET < min + INSET;
++        final float middle = (max + min) * 0.5F;
++        final float first = narrow ? middle : min + INSET;
++        final float second = narrow ? middle : max + -INSET;
++        return new float[]{Math.min(first, second), Math.max(first, second)};
++    }
++
++    private static float reduce(final float value) {
++        if (value >= 0F) {
++            final float next = value - STEP;
++            return next <= 0F ? 0F : next;
++        }
++        final float next = value + STEP;
++        return next > 0F ? 0F : next;
++    }
++
++    private static boolean supported(final float[] x, final float moveX, final float[] z, final float moveZ,
++                                     final float minY, final float maxY, final List<CollisionContact.Box> colliders) {
++        final float minX = Math.min(x[0] + moveX, x[1] + moveX), maxX = Math.max(x[0] + moveX, x[1] + moveX);
++        final float minZ = Math.min(z[0] + moveZ, z[1] + moveZ), maxZ = Math.max(z[0] + moveZ, z[1] + moveZ);
++        for (CollisionContact.Box collider : colliders) {
++            if (collider.minX() < maxX && minX < collider.maxX() && collider.minY() < maxY && minY < collider.maxY()
++                    && collider.minZ() < maxZ && minZ < collider.maxZ()) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /** The native callback clears state-vector motion on an axis whose adjusted request reaches 2^-23. */
++    public record Result(float x, float z, boolean clearMotionX, boolean clearMotionZ) {
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSprintCollision.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSprintCollision.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..94ef26e698608e421eeb1aa8ee398d54765326f8
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSprintCollision.java
+@@ -0,0 +1,27 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++/**
++ * The wall check of native 1.26.60.5 IntentSprintTriggerSystem (per-entity callback 0x14b341890).
++ * Native keeps a sprint while the last move covered at least 5e-5 blocks along the dominant horizontal
++ * axis of its requested movement. Java instead stops on any horizontal collision that is not minor.
++ */
++public final class BedrockSprintCollision {
++
++    private static final float MIN_DISPLACEMENT = 5.0E-5F;
++
++    private BedrockSprintCollision() {
++    }
++
++    /** Whether a move that requested the given horizontal movement and covered the given displacement stops a sprint. */
++    public static boolean blocksSprint(final double requestedX, final double requestedZ, final double movedX, final double movedZ) {
++        final double x = Math.abs(requestedX);
++        final double z = Math.abs(requestedZ);
++        // An equal request on both axes checks neither, so native does not stop the sprint.
++        return z > x && Math.abs(movedZ) < MIN_DISPLACEMENT || x > z && Math.abs(movedX) < MIN_DISPLACEMENT;
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockBlockSlowdownTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockBlockSlowdownTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9d8b5819b53cb5e923f395aebd01c3ac9158ef2
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockBlockSlowdownTest.java
+@@ -0,0 +1,67 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.Vec3;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockBlockSlowdownTest {
++    @Test
++    void walkingFromRestOnSoulSandMatchesNativeSteps() {
++        // Native 1.26.60.5 auth-input steps from rest on soul sand. Java's 0.4 velocity factor gives 0.098 first.
++        final double[] nativeSteps = {0.053314, 0.082420, 0.098312, 0.106987, 0.111725, 0.114311, 0.115730, 0.116501};
++        final float speed = BedrockBlockSlowdown.groundSpeed(0.1F, true, true, false);
++        double motion = 0D;
++        for (final double expected : nativeSteps) {
++            motion = BedrockMoveRelative.accelerate(new Vec3(0D, 0D, motion), new Vec3(0D, 0D, 0.98D), speed, 0F).z;
++            assertEquals(expected, motion, 1.5E-5);
++            // The ordinary 0.6 ground friction follows; native coasts from 0.11742 to 0.06412 after a release.
++            motion *= 0.546F;
++        }
++    }
++
++    @Test
++    void airTicksAndSoulSpeedKeepTheFullImpulse() {
++        assertEquals(0.1F, BedrockBlockSlowdown.groundSpeed(0.1F, false, true, false));
++        // Soul Speed III: BDS sends 0.1615 movement and native accelerates by 0.15827 from rest without the factor.
++        assertEquals(0.1615F, BedrockBlockSlowdown.groundSpeed(0.1615F, true, true, true));
++        assertEquals(0.1F, BedrockBlockSlowdown.groundSpeed(0.1F, true, false, false));
++    }
++
++    @Test
++    void groundFrictionComesFromTheBlockATenthBelowTheFeet() {
++        // Paired lanes over ice at y 199: native walked at stone speed on a bottom slab (feet 200.5), a closed trapdoor
++        // (200.1825) and a repeater (200.125), and slid like ice on a carpet (200.0625) and an open trapdoor (200.0).
++        assertEquals(200, BedrockBlockSlowdown.groundPos(20.5D, 200.5D, 0.5D).getY());
++        assertEquals(200, BedrockBlockSlowdown.groundPos(20.5D, 200.1825D, 0.5D).getY());
++        assertEquals(200, BedrockBlockSlowdown.groundPos(20.5D, 200.125D, 0.5D).getY());
++        assertEquals(199, BedrockBlockSlowdown.groundPos(20.5D, 200.0625D, 0.5D).getY());
++        assertEquals(199, BedrockBlockSlowdown.groundPos(20.5D, 200D, 0.5D).getY());
++        // With its box still on an ice strip at z 53 and its center over an air gap at z 54, native walked at stone
++        // speed: the block under the center is air, not the supporting ice.
++        assertEquals(new BlockPos(20, 199, 54), BedrockBlockSlowdown.groundPos(20.5D, 200D, 54.2D));
++    }
++
++    @Test
++    void stuckBlocksUseTheBoxAfterTheMove() {
++        // Native stays stuck in a sweet berry bush at x 116 until its box clears x 117, one tick before Java.
++        final BlockPos bush = new BlockPos(116, 200, 68);
++        assertTrue(BedrockBlockSlowdown.touches(player(117.27710D, 68.5D), bush));
++        assertFalse(BedrockBlockSlowdown.touches(player(117.35550D, 68.5D), bush));
++        // Native sticks in powder snow at x 115 once the box front overlaps it, before the center enters the block.
++        final BlockPos snow = new BlockPos(115, 200, 56);
++        assertFalse(BedrockBlockSlowdown.touches(player(114.69415D, 56.5D), snow));
++        assertTrue(BedrockBlockSlowdown.touches(player(114.91000D, 56.5D), snow));
++    }
++
++    private static AABB player(final double x, final double z) {
++        return new AABB(x - 0.3D, 200D, z - 0.3D, x + 0.3D, 201.8D, z + 0.3D);
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockClimbingPhysicsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockClimbingPhysicsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..daa2916ae882f8233cc1981568b41b2ca92f2384
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockClimbingPhysicsTest.java
+@@ -0,0 +1,98 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import net.minecraft.core.Direction;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.shapes.Shapes;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class BedrockClimbingPhysicsTest {
++
++    @Test
++    void advancesJumpClimbingBeforeGravityRatherThanMovingByThePreviousDampedImpulse() {
++        double position = 250;
++        double motion = -0.0784F;
++        for (int tick = 0; tick < 40; tick++) {
++            final double movement = BedrockClimbingPhysics.beforeMovement(motion, true, false);
++            position += movement;
++            motion = BedrockClimbingPhysics.afterGravity((movement - 0.08F) * 0.98F, false);
++            assertEquals(0.11760000884532928, motion, 0.00000001);
++        }
++        assertEquals(258, position, 0.000001);
++    }
++
++    @Test
++    void clampsNativeDescentAndRetainsSneakingHoldWithoutSuppressingUpwardMotion() {
++        assertEquals(-0.2F, BedrockClimbingPhysics.beforeMovement(-1, false, false));
++        assertEquals(-0.2744F, (BedrockClimbingPhysics.beforeMovement(-1, false, false) - 0.08F) * 0.98F, 0.00000002);
++        assertEquals(0, BedrockClimbingPhysics.beforeMovement(-1, false, true));
++        assertEquals(0.1, BedrockClimbingPhysics.beforeMovement(0.1, false, true));
++        assertEquals(0.2F, BedrockClimbingPhysics.beforeMovement(-1, true, true));
++    }
++
++    @Test
++    void wallContactAppliesItsImpulseAfterGravityAndJumpClimbingRetainsCeilingCollision() {
++        assertEquals(0.2F, BedrockClimbingPhysics.afterGravity(-0.0784F, true));
++        final var body = new AABB(0.2, 0, 0.2, 0.8, 1.8F, 0.8);
++        final double requested = BedrockClimbingPhysics.beforeMovement(-0.0784F, true, false);
++        final double clipped = BedrockCollisionContacts.collide(Shapes.box(0, 1.9, 0, 1, 2.9, 1), Direction.Axis.Y, body, requested);
++        assertEquals(0.1, clipped, 0.000001);
++        assertTrue(clipped < requested);
++        // Entity.restituteMovementAfterCollisions clears velocity at a non-bouncing ceiling.
++        final double collisionMotion = 0;
++        assertEquals(-0.0784F, BedrockClimbingPhysics.afterGravity((collisionMotion - 0.08F) * 0.98F, false), 0.00000001);
++    }
++
++    @Test
++    void scaffoldingAscentMovesByItsSpeedBeforeGravityAndReportsTheCapturedMotion() {
++        double feet = 150;
++        double motion = -0.0784F;
++        for (int tick = 0; tick < 10; tick++) {
++            final double movement = BedrockClimbingPhysics.beforeScaffoldingMovement(motion, true, false, true, true);
++            feet += movement;
++            motion = (movement - 0.08F) * 0.98F;
++        }
++        // Native 1.26.60.5 rose from 150.0 to 151.5 and sent a 0.0686 delta on each tick.
++        assertEquals(151.5, feet, 0.00001);
++        assertEquals(0.0686, motion, 0.00001);
++    }
++
++    @Test
++    void scaffoldingDescentSkipsGravityAndThenKeepsItsCarriedMotion() {
++        assertTrue(BedrockClimbingPhysics.descendsScaffolding(false, true, false, true));
++        final double movement = BedrockClimbingPhysics.beforeScaffoldingMovement(-0.0784F, false, true, false, true);
++        assertEquals(-0.15F, movement);
++        assertEquals(-0.147, movement * 0.98F, 0.000001);
++        // Below the last scaffolding block the player moves by the carried motion before gravity resumes.
++        assertFalse(BedrockClimbingPhysics.descendsScaffolding(false, true, true, false));
++        assertEquals(-0.147, BedrockClimbingPhysics.beforeScaffoldingMovement(-0.147, false, true, true, false), 0.000001);
++    }
++
++    @Test
++    void scaffoldingDoesNotClampAFallLikeJavaClimbing() {
++        assertEquals(-0.5, BedrockClimbingPhysics.beforeScaffoldingMovement(-0.5, false, false, true, true));
++        assertEquals(0.15F, BedrockClimbingPhysics.beforeScaffoldingMovement(-0.5, true, true, true, true));
++    }
++
++    @Test
++    void scaffoldingTopReleasesAHeldJumpOnTheSixthGroundedTick() {
++        int ticks = 0;
++        for (int tick = 1; tick <= 5; tick++) {
++            ticks = BedrockClimbingPhysics.scaffoldingJumpTicks(ticks, true);
++            assertFalse(BedrockClimbingPhysics.releasesScaffoldingJump(ticks));
++        }
++        ticks = BedrockClimbingPhysics.scaffoldingJumpTicks(ticks, true);
++        assertTrue(BedrockClimbingPhysics.releasesScaffoldingJump(ticks));
++        ticks = BedrockClimbingPhysics.scaffoldingJumpTicks(ticks, false);
++        assertFalse(BedrockClimbingPhysics.releasesScaffoldingJump(BedrockClimbingPhysics.scaffoldingJumpTicks(ticks, true)));
++    }
++
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockCollisionContactsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockCollisionContactsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..799802fc053a3cc4279c9262f07207f9be6738ba
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockCollisionContactsTest.java
+@@ -0,0 +1,138 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import net.minecraft.core.Direction;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.Vec3;
++import net.minecraft.world.phys.shapes.Shapes;
++import net.minecraft.world.phys.shapes.VoxelShape;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class BedrockCollisionContactsTest {
++
++    @Test
++    void recoversStationaryOverlapFromTheGatheredShapeBoxes() {
++        final AABB body = new AABB(0.405F, 65F, 0.2F, 1.005F, 66.8F, 0.8F);
++        final List<VoxelShape> shapes = List.of(Shapes.box(0, 64, 0, 1, 65, 1), Shapes.box(1, 65, 0, 2, 67, 1));
++        final Vec3 expected = new Vec3(Float.intBitsToFloat(0xbba3d700), 0D, 0D);
++        final var allowance = BedrockCollisionContacts.LOCAL_PLAYER_ALLOWANCE;
++        assertEquals(expected, BedrockCollisionContacts.recover(Vec3.ZERO, body, shapes, allowance));
++        assertEquals(expected, BedrockCollisionContacts.recover(new Vec3(0D, -0.0784F, 0D), body, shapes, allowance));
++        assertNull(BedrockCollisionContacts.recover(Vec3.ZERO, body.move(0.02, 0, 0), shapes, allowance));
++    }
++
++    @Test
++    void pushesAHorseOutOfAWallPlacedInsideItLikeNative() {
++        // A stone wall at x 8 filled across a ridden 1.4-wide horse, gathered x, then z, then y like the native query.
++        final List<VoxelShape> wall = new ArrayList<>();
++        wall.add(Shapes.box(-4, 200, -6, 71, 201, 7));
++        for (int z = -1; z <= 1; z++) {
++            for (int y = 201; y <= 202; y++) {
++                wall.add(Shapes.box(8, y, z, 9, y + 1, z + 1));
++            }
++        }
++        final Vec3 request = new Vec3(0.25, -0.0784, 0);
++        // Native moved the horse from (7.8383, 0.3326) to (7.3, 0.7) and from (7.3213, 0.3755) to (7.3, 0.3755).
++        final AABB deep = horse(7.8383, 0.3326);
++        final AABB deepAfter = deep.move(BedrockCollisionContacts.recover(request, deep, wall, BedrockCollisionContacts.DEFAULT_ALLOWANCE));
++        assertEquals(8D, deepAfter.maxX, 1.0E-6);
++        assertEquals(0D, deepAfter.minZ, 1.0E-6);
++        assertEquals(201D, deepAfter.minY, 1.0E-6);
++        final AABB shallow = horse(7.3213, 0.3755);
++        final AABB shallowAfter = shallow.move(BedrockCollisionContacts.recover(request, shallow, wall, BedrockCollisionContacts.DEFAULT_ALLOWANCE));
++        assertEquals(8D, shallowAfter.maxX, 1.0E-6);
++        assertEquals(shallow.minZ, shallowAfter.minZ, 1.0E-6);
++        // The local player's 0.01 allowance leaves both overlaps to Java, which moves through the wall.
++        assertNull(BedrockCollisionContacts.recover(request, deep, wall, BedrockCollisionContacts.LOCAL_PLAYER_ALLOWANCE));
++    }
++
++    private static AABB horse(final double x, final double z) {
++        return new AABB(x - 0.7F, 201, z - 0.7F, x + 0.7F, 201 + 1.6F, z + 0.7F);
++    }
++
++    @Test
++    void blocksTheRoundedTeleportAtTheFlowingChannelWall() {
++        final VoxelShape wall = Shapes.box(608, 250, 8, 609, 252, 9);
++        final float width = 0.6F;
++        for (final double center : new double[]{7.699999809265137, 7.700000762939453}) {
++            final AABB body = new AABB(608.5 - width / 2D, 250, center - width / 2D, 608.5 + width / 2D, 250 + 1.8F, center + width / 2D);
++            assertEquals(0D, BedrockCollisionContacts.collide(wall, Direction.Axis.Z, body, 0.014), 0D);
++            assertEquals(-0.014, BedrockCollisionContacts.collide(wall, Direction.Axis.Z, body, -0.014));
++        }
++    }
++
++    @Test
++    void retainsGapsBetweenSeparateShapeBoxes() {
++        final VoxelShape posts = Shapes.or(Shapes.box(0, 0, 0, 0.25, 1, 1), Shapes.box(0.75, 0, 0, 1, 1, 1));
++        final AABB throughGap = new AABB(0.3, 0, -1, 0.7, 0.8, -0.1);
++        assertEquals(0.5, BedrockCollisionContacts.collide(posts, Direction.Axis.Z, throughGap, 0.5));
++        final AABB intoPost = new AABB(0.05, 0, -1, 0.2, 0.8, -0.1);
++        assertEquals(0.1, BedrockCollisionContacts.collide(posts, Direction.Axis.Z, intoPost, 0.5));
++        assertEquals(0.5, BedrockCollisionContacts.collide(Shapes.empty(), Direction.Axis.Z, intoPost, 0.5));
++    }
++
++    @Test
++    void landsExactlyOnFullBlockFacesWithUnroundedJavaBounds() {
++        for (final Direction.Axis axis : Direction.Axis.values()) {
++            for (final double origin : new double[]{0, 250, 608, 8192, -8192}) {
++                final VoxelShape block = Shapes.box(origin, origin, origin, origin + 1, origin + 1, origin + 1);
++                for (final double gap : new double[]{0.014, 0.137, 0.499}) {
++                    final double[] lower = {origin + 0.2, origin + 0.2, origin + 0.2};
++                    final double[] upper = {origin + 0.8, origin + 0.8, origin + 0.8};
++                    final int component = axis.ordinal();
++                    lower[component] = origin - gap - 0.6;
++                    upper[component] = origin - gap;
++                    final AABB approachingPositive = new AABB(lower[0], lower[1], lower[2], upper[0], upper[1], upper[2]);
++                    final double positive = BedrockCollisionContacts.collide(block, axis, approachingPositive, 1);
++                    assertEquals(origin, approachingPositive.max(axis) + positive, 0D);
++                    assertEquals(-1, BedrockCollisionContacts.collide(block, axis, approachingPositive, -1));
++
++                    lower[component] = origin + 1 + gap;
++                    upper[component] = origin + 1 + gap + 0.6;
++                    final AABB approachingNegative = new AABB(lower[0], lower[1], lower[2], upper[0], upper[1], upper[2]);
++                    final double negative = BedrockCollisionContacts.collide(block, axis, approachingNegative, -1);
++                    assertEquals(origin + 1, approachingNegative.min(axis) + negative, 0D);
++                    assertEquals(1, BedrockCollisionContacts.collide(block, axis, approachingNegative, 1));
++                }
++            }
++        }
++    }
++
++    @Test
++    void clipsRequestsThatReachTheFaceBeforeTheirFloatRoundedDistance() {
++        final VoxelShape floor = Shapes.box(0, 249, 0, 1, 250, 1);
++        final AABB body = new AABB(0.2, 250.014, 0.2, 0.8, 251.814, 0.8);
++        final double requested = -(body.minY - 250) - 0.000001;
++        final double clipped = BedrockCollisionContacts.collide(floor, Direction.Axis.Y, body, requested);
++        assertEquals(250, body.minY + clipped, 0D);
++        assertTrue(clipped > requested);
++    }
++
++    @Test
++    void edgeGuardRequiresTheSameSupportAsVerticalCollision() {
++        final VoxelShape floor = Shapes.block();
++        for (final double origin : new double[]{0, 608, -608, 8192, -8192}) {
++            final VoxelShape translated = floor.move(origin, 0, 0);
++            final AABB touchingEdge = new AABB(origin + 0.9999995, 1, 0.2, origin + 1.5999995, 2.8, 0.8);
++            assertTrue(BedrockCollisionContacts.canFallAtLeast(List.of(translated), touchingEdge, 0.6));
++            assertEquals(-0.6, BedrockCollisionContacts.collide(translated, Direction.Axis.Y, touchingEdge, -0.6));
++
++            final AABB supported = touchingEdge.move(-0.05, 0, 0);
++            assertFalse(BedrockCollisionContacts.canFallAtLeast(List.of(translated), supported, 0.6));
++            assertEquals(0, BedrockCollisionContacts.collide(translated, Direction.Axis.Y, supported, -0.6));
++        }
++        assertTrue(BedrockCollisionContacts.canFallAtLeast(List.of(), new AABB(0, 1, 0, 0.6, 2.8, 0.6), 0.6));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockFluidPhysicsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockFluidPhysicsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..80e4419501299483e5002bcc628b1c76de653abe
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockFluidPhysicsTest.java
+@@ -0,0 +1,275 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import net.minecraft.SharedConstants;
++import net.minecraft.core.BlockPos;
++import net.minecraft.server.Bootstrap;
++import net.minecraft.tags.FluidTags;
++import net.minecraft.tags.TagKey;
++import net.minecraft.world.level.BlockGetter;
++import net.minecraft.world.level.material.Fluid;
++import net.minecraft.world.level.material.FluidState;
++import net.minecraft.world.phys.AABB;
++import net.minecraft.world.phys.Vec3;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++class BedrockFluidPhysicsTest {
++
++    @BeforeAll
++    static void bootstrap() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++    }
++
++    @Test
++    void bubbleContactsRoundBeforeTheNextContactAndCancelExactly() {
++        // Original 1.26.60.5 callback 0x145dcf4e0, supplied at the installed entry-frame motion.
++        final float entering = Float.intBitsToFloat(0xBDA0902E);
++        assertEquals(0x3CB0F27C, Float.floatToRawIntBits(BedrockFluidPhysics.bubbleColumnY(entering, false, true)));
++        final float firstInside = BedrockFluidPhysics.bubbleColumnY(entering, false, false);
++        assertEquals(0x3D2A64C2, Float.floatToRawIntBits(BedrockFluidPhysics.bubbleColumnY(firstInside, false, false)));
++        assertEquals(0, Float.floatToRawIntBits(BedrockFluidPhysics.bubbleColumnY(-0.1F, false, true)));
++        assertEquals(0, Float.floatToRawIntBits(BedrockFluidPhysics.bubbleColumnY(-0.06F, false, false)));
++        assertEquals(0x3FE66666, Float.floatToRawIntBits(BedrockFluidPhysics.bubbleColumnY(1.75F, false, true)));
++        assertEquals(0x3F333333, Float.floatToRawIntBits(BedrockFluidPhysics.bubbleColumnY(0.69F, false, false)));
++        assertEquals(0xBF666666, Float.floatToRawIntBits(BedrockFluidPhysics.bubbleColumnY(-0.89F, true, true)));
++        assertEquals(0xBE99999A, Float.floatToRawIntBits(BedrockFluidPhysics.bubbleColumnY(-0.29F, true, false)));
++    }
++
++    @Test
++    void lavaContactUsesItsOwnBodyInsetAtSourceEntryAndExit() {
++        final BlockGetter level = mock(BlockGetter.class);
++        final FluidState dry = mock(FluidState.class);
++        final FluidState lava = mock(FluidState.class);
++        when(lava.is(FluidTags.LAVA)).thenReturn(true);
++        when(level.getFluidState(any(BlockPos.class))).thenAnswer(invocation -> {
++            final BlockPos p = invocation.getArgument(0);
++            return p.getX() == 0 && p.getY() == 65 && p.getZ() == 3 ? lava : dry;
++        });
++
++        // Exact native fixture boxes: full-width fluid tracking already overlaps at the first boundary.
++        assertFalse(BedrockFluidPhysics.isInLava(level, new AABB(.35F, 65, 2.4651823F, .95F, 66.8F, 3.0651822F)));
++        assertTrue(BedrockFluidPhysics.isInLava(level, new AABB(.35F, 65, 2.6808898F, .95F, 66.8F, 3.2808897F)));
++        assertFalse(BedrockFluidPhysics.isInLava(level, new AABB(.35F, 65, 3.935642F, .95F, 66.8F, 4.535642F)));
++        assertTrue(BedrockFluidPhysics.isInLava(level, new AABB(0, 65, 2.5F, .6F, 66.8F, 3.1F)),
++                "The native material query includes the cell at an exact maximum edge");
++        when(lava.is(FluidTags.LAVA)).thenReturn(false);
++        when(lava.is(FluidTags.WATER)).thenReturn(true);
++        assertFalse(BedrockFluidPhysics.isInLava(level, new AABB(.35F, 65, 2.6808898F, .95F, 66.8F, 3.2808897F)));
++    }
++
++    @Test
++    void lavaContactCollapsesShortBodiesAndFloorsNegativeCellBounds() {
++        final BlockGetter level = mock(BlockGetter.class);
++        final FluidState dry = mock(FluidState.class);
++        final FluidState lava = mock(FluidState.class);
++        when(lava.is(FluidTags.LAVA)).thenReturn(true);
++        when(level.getFluidState(any(BlockPos.class))).thenAnswer(invocation -> {
++            final BlockPos p = invocation.getArgument(0);
++            return p.getY() == 64 || p.getX() == -1 && p.getY() == 65 && p.getZ() == -4 ? lava : dry;
++        });
++
++        assertFalse(BedrockFluidPhysics.isInLava(level, new AABB(-.3F, 64.75F, -.3F, .3F, 65.25F, .3F)),
++                "A collapsed Y range at 65 must not query the adjacent lava layer at 64");
++        assertTrue(BedrockFluidPhysics.isInLava(level, new AABB(-.95F, 65, -3.28F, -.35F, 66.8F, -2.68F)));
++    }
++
++    @Test
++    void lavaInTheNarrowBodySuppressesTheWaterCurrent() {
++        // Native 0x14ad2c200: the lava query runs first, and a lava hit gives water no output cells.
++        final AABB body = new AABB(.2F, 64, .2F, .8F, 65.8F, .8F);
++        final BlockPos lavaCell = new BlockPos(0, 65, 0);
++        final BedrockFluidPhysics.CurrentContact contact = currentContact(body, Map.of(
++                lavaCell, fluid(FluidTags.LAVA, false),
++                new BlockPos(0, 64, 0), fluid(FluidTags.WATER, false)));
++        assertEquals(FluidTags.LAVA, contact.fluid());
++        assertEquals(List.of(lavaCell), contact.cells());
++
++        assertNull(currentContact(body, Map.of(
++                lavaCell, fluid(FluidTags.LAVA, true),
++                new BlockPos(0, 64, 0), fluid(FluidTags.WATER, false))),
++                "Still lava still claims the contact, so flowing water beside it does not push");
++    }
++
++    @Test
++    void lavaOutsideTheNarrowBodyLeavesTheWaterCurrent() {
++        // The water body (0.001 inset) reaches cell x = 0. The lava body (0.1 inset) starts at x = 1.05.
++        final AABB body = new AABB(.95F, 64, .2F, 1.55F, 65.8F, .8F);
++        final BlockPos waterCell = new BlockPos(1, 64, 0);
++        final BedrockFluidPhysics.CurrentContact contact = currentContact(body, Map.of(
++                new BlockPos(0, 64, 0), fluid(FluidTags.LAVA, false),
++                waterCell, fluid(FluidTags.WATER, false)));
++        assertEquals(FluidTags.WATER, contact.fluid());
++        assertEquals(List.of(waterCell), contact.cells());
++    }
++
++    @Test
++    void stillContactPushesOnlyWithFlowingLiquidBehindAnEdge() {
++        final AABB body = new AABB(.95F, 64, .2F, 1.55F, 65.8F, .8F);
++        final BlockPos lower = new BlockPos(1, 64, 0);
++        final BlockPos upper = new BlockPos(1, 65, 0);
++        assertNull(currentContact(body, Map.of(lower, fluid(FluidTags.WATER, true), upper, fluid(FluidTags.WATER, true),
++                new BlockPos(2, 64, 0), fluid(FluidTags.WATER, true))));
++        assertNull(currentContact(body, Map.of(lower, fluid(FluidTags.WATER, true), upper, fluid(FluidTags.WATER, true),
++                new BlockPos(2, 64, 1), fluid(FluidTags.WATER, false))), "A diagonal cell is not an edge neighbor");
++        assertNull(currentContact(body, Map.of(lower, fluid(FluidTags.WATER, true), upper, fluid(FluidTags.WATER, true),
++                new BlockPos(2, 64, 0), fluid(FluidTags.LAVA, false))), "The neighbor must hold the same liquid");
++
++        final BedrockFluidPhysics.CurrentContact contact = currentContact(body, Map.of(lower, fluid(FluidTags.WATER, true),
++                upper, fluid(FluidTags.WATER, true), new BlockPos(2, 64, 0), fluid(FluidTags.WATER, false)));
++        assertEquals(FluidTags.WATER, contact.fluid());
++        assertEquals(List.of(lower, upper), contact.cells(), "The flowing neighbor gates the push but adds no flow");
++    }
++
++    private static BedrockFluidPhysics.CurrentContact currentContact(final AABB body, final Map<BlockPos, FluidState> fluids) {
++        final BlockGetter level = mock(BlockGetter.class);
++        final FluidState dry = mock(FluidState.class);
++        when(level.getFluidState(any(BlockPos.class))).thenAnswer(invocation -> fluids.getOrDefault(invocation.getArgument(0), dry));
++        return BedrockFluidPhysics.currentContact(level, body, BedrockFluidPhysics.interactionBox(body.deflate(0.001)));
++    }
++
++    private static FluidState fluid(final TagKey<Fluid> tag, final boolean source) {
++        final FluidState state = mock(FluidState.class);
++        when(state.is(tag)).thenReturn(true);
++        when(state.isSource()).thenReturn(source);
++        return state;
++    }
++
++    @Test
++    void breathingProbeRecognizesTheSourceWaterOnTheEntryFrame() {
++        final BlockGetter level = mock(BlockGetter.class);
++        final FluidState dry = mock(FluidState.class);
++        final FluidState water = mock(FluidState.class);
++        when(water.is(FluidTags.WATER)).thenReturn(true);
++        when(water.isFalling()).thenReturn(false);
++        when(water.getAmount()).thenReturn(8);
++        when(level.getFluidState(any(BlockPos.class))).thenAnswer(invocation -> {
++            final BlockPos position = invocation.getArgument(0);
++            return position.getX() == 0 && position.getY() == 66 && position.getZ() == 3 ? water : dry;
++        });
++
++        // Native entry: previous position is in the open gate, current position has crossed into source water.
++        assertFalse(BedrockFluidPhysics.isHeadInWater(level, new Vec3(0.65, 66.62, 2.8395243)));
++        assertTrue(BedrockFluidPhysics.isHeadInWater(level, new Vec3(0.65, 66.62, 3.0116806)));
++        assertFalse(BedrockFluidPhysics.isHeadInWater(level, new Vec3(0.65, 67, 3.0116806)));
++    }
++
++    @Test
++    void liquidJumpSuppressionIncludesTheHeadBoundaryAndBothBlendTransitions() {
++        for (final float blend : new float[]{0F, 0.1F, 0.5F, 0.9F, 1F}) {
++            assertTrue(BedrockFluidPhysics.shouldSuppressLiquidJump(blend, true, false));
++            assertEquals(blend > 0F && blend < 1F, BedrockFluidPhysics.shouldSuppressLiquidJump(blend, true, true));
++            assertEquals(blend > 0F && blend < 1F, BedrockFluidPhysics.shouldSuppressLiquidJump(blend, false, false));
++            assertEquals(blend > 0F && blend < 1F, BedrockFluidPhysics.shouldSuppressLiquidJump(blend, false, true));
++        }
++    }
++
++    @Test
++    void waterSurfaceUsesTheNativeDepthOffsetForSourceFlowingAndFallingWater() {
++        for (final int blockY : new int[]{-64, -1, 0, 104, 319}) {
++            assertEquals((float) (blockY + 1), BedrockFluidPhysics.waterSurface(blockY, 0));
++            for (int depth = 8; depth < 16; depth++) {
++                assertEquals(BedrockFluidPhysics.waterSurface(blockY, 0), BedrockFluidPhysics.waterSurface(blockY, depth));
++            }
++            for (int depth = 1; depth < 8; depth++) {
++                final float surface = BedrockFluidPhysics.waterSurface(blockY, depth);
++                assertTrue(surface > blockY);
++                assertTrue(surface < BedrockFluidPhysics.waterSurface(blockY, depth - 1));
++                assertEquals(blockY + 1 - depth / 9D, surface, 0.000016);
++            }
++        }
++    }
++
++    @Test
++    void everyUpwardDirectionCapsOutsideLiquidEvenWhenThePoseCannotChange() {
++        for (final double lookY : new double[]{Double.MIN_VALUE, 0.5, 0.57357644, 0.70710677, 1}) {
++            assertTrue(BedrockFluidPhysics.shouldCapSwimming(lookY, false));
++            assertFalse(BedrockFluidPhysics.shouldCapSwimming(lookY, true));
++        }
++        for (final double lookY : new double[]{-1, -0.5, 0}) {
++            assertFalse(BedrockFluidPhysics.shouldCapSwimming(lookY, false));
++            assertFalse(BedrockFluidPhysics.shouldCapSwimming(lookY, true));
++        }
++    }
++
++    @Test
++    void surfaceRetentionUsesTheNativeHorizontalDotProduct() {
++        for (final double lookY : new double[]{0, 0.5, 0.54, -0.70710677, -1}) {
++            assertTrue(BedrockFluidPhysics.canRemainSwimmingAtSurface(new Vec3(0, lookY, Math.sqrt(1 - lookY * lookY))));
++        }
++        for (final double lookY : new double[]{0.545, 0.57357644, 0.70710677, 1}) {
++            assertFalse(BedrockFluidPhysics.canRemainSwimmingAtSurface(new Vec3(0, lookY, Math.sqrt(1 - lookY * lookY))));
++        }
++        assertEquals(BedrockFluidPhysics.canRemainSwimmingAtSurface(new Vec3(0.5, 0.6, Math.sqrt(0.39))),
++                BedrockFluidPhysics.canRemainSwimmingAtSurface(new Vec3(Math.sqrt(0.39), 0.6, 0.5)));
++    }
++
++    @Test
++    void upwardSwimmingRequiresBothBreathingAndBodyProbesBelowAir() {
++        for (final double lookY : new double[]{0.15F, 0.5, 0.70710677}) {
++            assertTrue(BedrockFluidPhysics.canStartSwimming(lookY, false, false));
++            assertFalse(BedrockFluidPhysics.canStartSwimming(lookY, true, false));
++            assertFalse(BedrockFluidPhysics.canStartSwimming(lookY, false, true));
++            assertFalse(BedrockFluidPhysics.canStartSwimming(lookY, true, true));
++        }
++        for (final double lookY : new double[]{-1, 0, Math.nextDown(0.15F)}) {
++            assertTrue(BedrockFluidPhysics.canStartSwimming(lookY, true, true));
++        }
++    }
++
++    @Test
++    void standingBodyProbeCrossesTheWaterBoundaryAtTheNativeCenter() {
++        assertEquals(new BlockPos(-7, 105, 15), BedrockFluidPhysics.aboveBodyCenter(new AABB(-6.8, 103.17427, 15.2, -6.2, 104.97427, 15.8)));
++        assertEquals(new BlockPos(-7, 104, 15), BedrockFluidPhysics.aboveBodyCenter(new AABB(-6.8, 103.06353, 15.2, -6.2, 104.86353, 15.8)));
++        assertEquals(new BlockPos(-1, 0, -1), BedrockFluidPhysics.aboveBodyCenter(new AABB(-0.6, -1.9, -0.6, 0, -0.1, 0)));
++    }
++
++    @Test
++    void verticalInsetPreservesTheCenterAndNeverExpandsShortBoxes() {
++        for (final double height : new double[]{0, 0.2, 0.6, 0.8, 1.0, 1.8}) {
++            final AABB original = new AABB(-0.3, 104.7, -0.3, 0.3, 104.7 + height, 0.3);
++            final AABB adjusted = BedrockFluidPhysics.interactionBox(original);
++            assertEquals(original.getCenter().y, adjusted.getCenter().y, 1E-12);
++            assertEquals(Math.max(0, height - 0.8), adjusted.getYsize(), 1E-12);
++            assertTrue(adjusted.minY >= original.minY);
++            assertTrue(adjusted.maxY <= original.maxY);
++            assertEquals(original.minX, adjusted.minX);
++            assertEquals(original.maxX, adjusted.maxX);
++            assertEquals(original.minZ, adjusted.minZ);
++            assertEquals(original.maxZ, adjusted.maxZ);
++        }
++    }
++
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockMoveRelativeTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockMoveRelativeTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1350b70304681b5fbcbe76a3e4748574632c108
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockMoveRelativeTest.java
+@@ -0,0 +1,70 @@
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import net.minecraft.world.phys.Vec3;
++import net.raphimc.viabedrock.api.model.WaterMovement;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockMoveRelativeTest {
++    // Expected bits come from the original 1.26.60.5 helper instructions with supplied trig results.
++    @Test
++    void retainsEnteringMotionWhenInputIsBelowNativeSquaredCutoffThatJavaAccepts() {
++        final Vec3 motion = new Vec3(0.1D, -0.0784D, 0.003D);
++        assertSame(motion, BedrockMoveRelative.accelerate(motion, new Vec3(0.001F, 0.001F, 0.0012F), 0.1F, 0F));
++        assertSame(motion, BedrockMoveRelative.accelerate(motion, new Vec3(0.005F, 0F, 0F), 0.1F, 0F));
++        assertSame(motion, BedrockMoveRelative.accelerate(motion, new Vec3(0F, 0F, Math.nextDown(0.01F)), 0.1F, 0F));
++    }
++
++    @Test
++    void admitsInputWhoseSquaredLengthEqualsNativeCutoff() {
++        assertMotion(0x00000000, 0x00000000, 0x3A83126F,
++                BedrockMoveRelative.accelerate(Vec3.ZERO, new Vec3(0F, 0F, 0.01F), 0.1F, 0F));
++    }
++
++    @Test
++    void normalizesOnlyInputLongerThanOneBeforeScaling() {
++        assertMotion(0x3D90D0C3, 0x00000000, 0x3D90D0C3,
++                BedrockMoveRelative.accelerate(Vec3.ZERO, new Vec3(1F, 0F, 1F), 0.1F, 0F));
++        assertMotion(0x3CF5C290, 0x00000000, 0x3CF5C290,
++                BedrockMoveRelative.accelerate(Vec3.ZERO, new Vec3(0.3F, 0F, 0.3F), 0.1F, 0F));
++        assertMotion(0x3D77B03A, 0x3C8D8946, 0x3D9F3A6E,
++                BedrockMoveRelative.accelerate(Vec3.ZERO, new Vec3(0.7F, 0.2F, 0.9F), 0.1F, 0F));
++    }
++
++    @Test
++    void rotatesScaledInputByContinuousYawAndAddsFloatMotion() {
++        assertMotion(0x3D9B67F9, 0xBDA0902E, 0x3D9CDC94,
++                BedrockMoveRelative.accelerate(new Vec3(0.05F, -0.0784F, -0.02F), new Vec3(0.98F, 0F, 0.98F), 0.1F, 30F));
++        assertMotion(0x3DE92F10, 0x3E99999A, 0x3DB06A8A,
++                BedrockMoveRelative.accelerate(new Vec3(0.1F, 0.3F, 0.1F), new Vec3(0F, 0F, 0.98F), 0.02F, -135F));
++        assertMotion(0xB19630F2, 0x00000000, 0x3DCCCCCD,
++                BedrockMoveRelative.accelerate(Vec3.ZERO, new Vec3(1F, 0F, 0F), 0.1F, 90F));
++    }
++
++    @Test
++    void roundsImpulseIntoLargerEnteringMotionAsFloat() {
++        // Double-valued entering motion rounds to float before the add, as native stores float motion.
++        assertMotion(0x3FC0DC81, 0x3ED70A3D, 0xC02E6488,
++                BedrockMoveRelative.accelerate(new Vec3(1.5D, 0.42D, -2.75D), new Vec3(0.98F, 0F, 0.98F), 0.026F, 30F));
++    }
++
++    @Test
++    void roundsTheWaterImpulseBeforeDampingFromObservedForwardMotion() {
++        // Original 1.26.60.5 water-helper control, with supplied zero X/Y and captured CRT returns.
++        // Double multiplication/addition instead produces 0x3DF1EBC3, then 0x3DC18969.
++        final Vec3 motion = new Vec3(0F, 0F, Float.intBitsToFloat(0x3DC9C7B8));
++        final Vec3 accelerated = BedrockMoveRelative.accelerate(motion, new Vec3(0F, 0F, 0.98F), 0.02F, 0F);
++        assertMotion(0x00000000, 0x00000000, 0x3DF1EBC4, accelerated);
++        final Position3f damped = WaterMovement.damp(new Position3f((float) accelerated.x, (float) accelerated.y, (float) accelerated.z),
++                0, true, false, 0.8F, false);
++        assertEquals(0x3DC1896A, Float.floatToRawIntBits(damped.z()));
++    }
++
++    private static void assertMotion(final int x, final int y, final int z, final Vec3 motion) {
++        assertEquals(Float.intBitsToFloat(x), motion.x);
++        assertEquals(Float.intBitsToFloat(y), motion.y);
++        assertEquals(Float.intBitsToFloat(z), motion.z);
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSneakSupportTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSneakSupportTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..28a0e483b9666b6cebb7ba0fa1f37e8e0557ccd1
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSneakSupportTest.java
+@@ -0,0 +1,66 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import net.raphimc.viabedrock.api.model.CollisionContact;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++/** Expected values come from original Bedrock 1.26.60.5 SneakMovementSystem callback 0x14b328cf0. */
++final class BedrockSneakSupportTest {
++    private static final float REQUEST = 0.06467446684837341F;
++
++    private static CollisionContact.Box box(final float minX, final float minY, final float minZ, final float maxX, final float maxY, final float maxZ) {
++        return new CollisionContact.Box(minX, minY, minZ, maxX, maxY, maxZ);
++    }
++
++    private static CollisionContact.Box body(final float x, final float z, final float y) {
++        return box(x - 0.3F, y, z - 0.3F, x + 0.3F, y + 1.8F, z + 0.3F);
++    }
++
++    private static void assertNative(final BedrockSneakSupport.Result result, final float x, final float z, final boolean clearX, final boolean clearZ) {
++        assertEquals(x, result.x(), 0F);
++        assertEquals(z, result.z(), 0F);
++        assertEquals(clearX, result.clearMotionX());
++        assertEquals(clearZ, result.clearMotionZ());
++    }
++
++    @Test
++    void stopsAtTheCapturedStraightEdgeInBothSignsAndAxes() {
++        final var floor = List.of(box(-8, 64, -8, 17, 65, 1));
++        assertNative(BedrockSneakSupport.adjust(box(0.3499999761581421F, 65, 0.9198802232742309F, 0.9499999761581421F, 66.8F, 1.519880223274231F),
++                0.6F, 0F, REQUEST, floor), 0F, 0.014674466103315353F, true, false);
++        assertNative(BedrockSneakSupport.adjust(box(0.3499999761581421F, 65, -1.519880223274231F, 0.9499999761581421F, 66.8F, -0.9198802232742309F),
++                0.6F, 0F, -REQUEST, List.of(box(-17, 64, -1, 8, 65, 8))), 0F, -0.014674466103315353F, true, false);
++        assertNative(BedrockSneakSupport.adjust(box(0.9198802232742309F, 65, 0.3499999761581421F, 1.519880223274231F, 66.8F, 0.9499999761581421F),
++                0.6F, REQUEST, 0F, List.of(box(-8, 64, -8, 1, 65, 17))), 0.014674466103315353F, 0F, false, true);
++    }
++
++    @Test
++    void reducesDiagonalsThroughTheCombinedLoopAndClearsSettledMotion() {
++        final var corner = List.of(box(-8, 64, -8, 1, 65, 1));
++        assertNative(BedrockSneakSupport.adjust(body(1.2F, 1.2F, 65), 0.6F, 0.08F, 0.08F, corner),
++                0.029999997466802597F, 0.029999997466802597F, false, false);
++        assertNative(BedrockSneakSupport.adjust(body(1.31F, 1.31F, 65), 0.6F, 0.03F, 0.03F, corner), 0F, 0F, true, true);
++        assertNative(BedrockSneakSupport.adjust(body(1.3F, 0.5F, 65), 0.6F, 0.04F, 0F, List.of(box(-8, 64, -8, 1, 65, 17))), 0F, 0F, true, true);
++    }
++
++    @Test
++    void usesTheNarrowBodyMiddleAndTheLoweredFullHeightProbe() {
++        assertNative(BedrockSneakSupport.adjust(box(1.005F, 65, 0.4F, 1.035F, 66.8F, 0.6F), 0.6F, 0.03F, 0F,
++                List.of(box(-8, 64, -8, 1, 65, 17))), 0F, 0F, true, true);
++        // Java probes only below the feet; the native body probe also reaches this wall.
++        assertNative(BedrockSneakSupport.adjust(body(1.2F, 0.5F, 65), 0.6F, 0.1F, 0F, List.of(box(1.5F, 65, -8, 3, 68, 8))),
++                0.10000000149011612F, 0F, false, true);
++        assertNative(BedrockSneakSupport.adjust(body(1.25F, 0.5F, 65.6F), 0.6F, 0.1F, 0F, List.of(box(-8, 64, -8, 17, 65, 17))),
++                0.10000000149011612F, 0F, false, true);
++        assertNative(BedrockSneakSupport.adjust(body(0.65F, 1.2198802233F, 65), 0.6F, 0F, REQUEST, List.of(box(-8, 64, -8, 17, 65, 17))),
++                0F, REQUEST, true, false);
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSprintCollisionTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSprintCollisionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..436de24b39ac84e347a96aa4b925c89e65cbc60e
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/BedrockSprintCollisionTest.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.movement;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class BedrockSprintCollisionTest {
++
++    @Test
++    void stopsTheSprintOnceAFlatWallHoldsTheMoveInPlace() {
++        // Native 1.26.60.5 capture: the first wall tick still moved 0.1749, the next move covered nothing.
++        assertFalse(BedrockSprintCollision.blocksSprint(0D, 0.2806, 0D, 0.1749));
++        assertTrue(BedrockSprintCollision.blocksSprint(0D, 0.1274, 0D, 0D));
++    }
++
++    @Test
++    void keepsTheSprintWhileSlidingAlongAWallAtAnAngle() {
++        // At yaw -30 and -45 the blocked z request is smaller than the x slide, so native keeps sprinting.
++        assertFalse(BedrockSprintCollision.blocksSprint(0.1403, 0.1103, 0.1403, 0D));
++        assertFalse(BedrockSprintCollision.blocksSprint(0.1984, 0.0901, 0.1984, 0D));
++    }
++
++    @Test
++    void stopsWhenTheBlockedAxisDominatesTheRequest() {
++        assertTrue(BedrockSprintCollision.blocksSprint(-0.2, 0.05, 0.00004, 0.05));
++        assertFalse(BedrockSprintCollision.blocksSprint(-0.2, 0.05, -0.00005, 0.05));
++    }
++
++    @Test
++    void keepsTheSprintForAnEqualRequestOnBothAxes() {
++        assertFalse(BedrockSprintCollision.blocksSprint(0.1, -0.1, 0D, 0D));
++        assertFalse(BedrockSprintCollision.blocksSprint(0D, 0D, 0D, 0D));
++    }
++}

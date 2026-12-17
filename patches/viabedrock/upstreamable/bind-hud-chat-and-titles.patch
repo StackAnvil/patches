@@ -1,0 +1,1054 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:37 +0200
+Subject: [PATCH] feat(ui): bind HUD chat and titles
+
+Resolve HUD chat and title factories against the active program.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeUiHurtEvent.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeUiHurtEvent.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8f446aabc5f1756abecf8fa780c8b31a597e622
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeUiHurtEvent.java
+@@ -0,0 +1,55 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import java.util.Objects;
++import java.util.UUID;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ActorEvent;
++
++/** Original local-player damage cause, before Java damage registry mappings coalesce causes. */
++public record NativeUiHurtEvent(UUID lifetime, int event, int cause) {
++
++    public static final String CHANNEL = "viabedrock:native_ui_hurt_v1";
++    public static final Type<NativeUiHurtEvent> TYPE = new Type<>(NativeUiHurtEvent.class) {
++        @Override
++        public NativeUiHurtEvent read(final ByteBuf buffer) {
++            if (buffer.readableBytes() > 32 || Types.VAR_INT.readPrimitive(buffer) != 1
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported native UI hurt event");
++            }
++            final var event = new NativeUiHurtEvent(Types.UUID.read(buffer), buffer.readUnsignedByte(), Types.VAR_INT.readPrimitive(buffer));
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Trailing native UI hurt event data");
++            }
++            return event;
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final NativeUiHurtEvent event) {
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.UUID.write(buffer, event.lifetime);
++            buffer.writeByte(event.event);
++            Types.VAR_INT.writePrimitive(buffer, event.cause);
++        }
++    };
++
++    public NativeUiHurtEvent {
++        Objects.requireNonNull(lifetime);
++        if (!isHurt(event)) {
++            throw new IllegalArgumentException("Not a native hurt actor event");
++        }
++    }
++
++    public static boolean isHurt(final int event) {
++        return event == ActorEvent.HURT.getValue() || event == ActorEvent.HURT_WITHOUT_RECEIVING_DAMAGE.getValue();
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeUiHurtState.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeUiHurtState.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f7b0cb2a8b10e44c3a796348c3d830da3f2b563f
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeUiHurtState.java
+@@ -0,0 +1,48 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SharedTypes_Legacy_ActorDamageCause;
++
++/** Player-owned pending check and update counter, independent of the current screen's lifetime. */
++public final class NativeUiHurtState {
++
++    private boolean pending;
++    private int counter;
++
++    public void accept(final NativeUiHurtEvent event) {
++        final var cause = SharedTypes_Legacy_ActorDamageCause.getByValue(event.cause());
++        final boolean triggersCheck = switch (cause) {
++            case EntityAttack, Projectile, EntityExplosion, Magic, SonicBoom, MaceSmash -> true;
++            case null, default -> false;
++        };
++        if (triggersCheck) {
++            this.pending = true;
++        }
++    }
++
++    /** Consume the pending check, then decrement a positive counter during this player update. */
++    public boolean tick(final boolean closeOnPlayerHurt) {
++        boolean close = false;
++        if (this.pending) {
++            if (this.counter < 1) {
++                close = closeOnPlayerHurt;
++                this.counter = 100;
++            }
++            this.pending = false;
++        }
++        if (this.counter > 0) {
++            this.counter--;
++        }
++        return close;
++    }
++
++    public void clear() {
++        this.pending = false;
++        this.counter = 0;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudActionbarUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudActionbarUi.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..79ec855f9b7190e35dddfb8e6f3dd25860f2d54f
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudActionbarUi.java
+@@ -0,0 +1,20 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.ui;
++
++import com.viaversion.viaversion.libs.gson.JsonPrimitive;
++import java.util.Map;
++
++/** Resolves action-bar factories independently of title instances and title timing. */
++public final class HudActionbarUi extends HudFactoryUi {
++
++    public HudActionbarUi(final String text) {
++        super("hud_actionbar_text_factory", "hud_actionbar_text", Map.of(
++                "$actionbar_text", new JsonPrimitive(text),
++                "$actionbar_text_background_alpha", new JsonPrimitive(0.6)));
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudChatUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudChatUi.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..29b05a197d8a6ab976b3ccc14853236b6933c4f4
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudChatUi.java
+@@ -0,0 +1,164 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.ui;
++
++import com.viaversion.viaversion.libs.gson.JsonArray;
++import com.viaversion.viaversion.libs.gson.JsonElement;
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.JsonPrimitive;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * Every chat line draws through the authored chat_item_factory, as the native HUD does. Java chat keeps
++ * the lines that hud.chat_grid_item shows, so the chat screen still lists them.
++ */
++public final class HudChatUi extends HudFactoryUi {
++
++    private final String text;
++    private final List<UiFactoryInstances.Instance> instances;
++
++    public HudChatUi(final String text, final List<UiFactoryInstances.Instance> instances) {
++        // The native HUD supplies the chat duration option to chat_label animations. Bedrock 1.26.60.5
++        // stores chat_message_duration index 1 by default, the 10-second choice of 3, 10 and 30 seconds.
++        // The chat options supply the row style. By default the background opacity is 0.7, and the
++        // default typeface draws at scale 1 with line spacing round(1.0 * 10) / 10 + 0.001.
++        super("chat_item_factory", "chat_item", Map.of("#on_new_death_screen", new JsonPrimitive(false),
++                "$chat_item_lifetime", new JsonPrimitive(10), "$chat_background_opacity", new JsonPrimitive(0.7F),
++                "$chat_font_type", new JsonPrimitive("default"), "$chat_font_scale_factor", new JsonPrimitive(1F),
++                "$chat_line_spacing", new JsonPrimitive(1.001F)));
++        this.text = text;
++        this.instances = List.copyOf(instances);
++    }
++
++    /** Unknown or incomplete chat declarations must retain the original message. */
++    public boolean javaVisible(final JsonUiProgram program) {
++        try {
++            final var resolved = program.resolve("hud.chat_grid_item", new UiBindings() {
++
++                @Override
++                public boolean ownsCollection(final String name) {
++                    return HudChatUi.this.ownsCollection(name);
++                }
++
++                @Override
++                public String defaultCollection() {
++                    return "chat_text_grid";
++                }
++
++                @Override
++                public Collection collection(final String name, final Scope parent) {
++                    return HudChatUi.this.collection(name, parent);
++                }
++
++                @Override
++                public Map<String, JsonElement> globals() {
++                    return HudChatUi.this.chatValues();
++                }
++
++                @Override
++                public Map<String, JsonElement> variables(final Scope scope) {
++                    return this.globals();
++                }
++
++                @Override
++                public Map<String, JsonElement> bindings(final Scope scope) {
++                    return this.globals();
++                }
++
++                @Override
++                public String factoryKey() {
++                    return "chat_item";
++                }
++
++                @Override
++                public void decorate(final JsonObject node, final JsonObject control, final Map<String, JsonElement> values, final Scope scope) { }
++            });
++            return !resolved.requiredDefinitions().contains("hud.chat_grid_item") || resolved.root() == null
++                    || !resolved.missingTemplates().isEmpty() || hasText(resolved.root());
++        } catch (final RuntimeException unsupported) {
++            return true;
++        }
++    }
++
++    public static boolean hasContent(final JsonObject scene) {
++        return scene != null && content(scene.getAsJsonObject("root"), false);
++    }
++
++    private static boolean hasText(final JsonObject node) {
++        return content(node, true);
++    }
++
++    private static boolean content(final JsonObject node, final boolean textOnly) {
++        if (node.has("ignored") && UiExpression.truth(node.get("ignored"))
++                || node.has("visible") && !UiExpression.truth(node.get("visible"))) {
++            return false;
++        }
++        if (JsonUiProgram.string(node, "type").equals("label") && node.has("text") && !UiExpression.text(node.get("text")).isEmpty()
++                || !textOnly && JsonUiProgram.string(node, "type").equals("image") && !JsonUiProgram.string(node, "texture").isEmpty()) {
++            return true;
++        }
++        final JsonArray children = node.getAsJsonArray("children");
++        if (children != null) {
++            for (final JsonElement child : children) {
++                if (content(child.getAsJsonObject(), textOnly)) {
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
++    public static UiFactoryInstances.Instance instance(final long id, final String text) {
++        final JsonObject properties = new JsonObject();
++        properties.addProperty("control_id", "chat_item");
++        properties.addProperty("name", "chat_grid_item");
++        properties.addProperty("$chat_text", text);
++        properties.addProperty("#chat_text", text);
++        // Like the ordinary chat row below, an authored event row reads the message as #text
++        // even when its label replaces hud.chat_label's #chat_text binding with view filters.
++        properties.addProperty("#text", text);
++        return new UiFactoryInstances.Instance(id, properties);
++    }
++
++    @Override
++    public List<UiFactoryInstances.Instance> factoryInstances(final String name, final Scope scope) {
++        return name.equals("chat_item_factory") ? this.instances : null;
++    }
++
++    @Override
++    public boolean ownsCollection(final String name) {
++        return name.equals("chat_text_grid");
++    }
++
++    @Override
++    public Collection collection(final String name, final Scope parent) {
++        return name.equals("chat_text_grid") ? new Collection(List.of(this.chatValues()), Map.of()) : super.collection(name, parent);
++    }
++
++    private Map<String, JsonElement> chatValues() {
++        final Map<String, JsonElement> values = new HashMap<>(this.globals());
++        values.put("#chat_text", new JsonPrimitive(this.text));
++        // hud.chat_label binds #chat_text to #text. A pack row that declares only its own
++        // view bindings, such as MegaSMP's toast filter, still reads the message as #text.
++        values.put("#text", new JsonPrimitive(this.text));
++        return values;
++    }
++
++    @Override
++    public Map<String, JsonElement> bindings(final Scope scope) {
++        return scope != null && scope.collection().equals("chat_text_grid") ? this.chatValues() : super.bindings(scope);
++    }
++
++    @Override
++    public Map<String, JsonElement> variables(final Scope scope) {
++        // An event factory's property bag supplies its own text to every descendant.
++        // The ordinary chat row has no factory event, and receives the current message here.
++        return scope == null ? this.globals() : this.chatValues();
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudFactoryUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudFactoryUi.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..468764956ad5de146963f0c47227e4d538fc716c
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudFactoryUi.java
+@@ -0,0 +1,151 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.ui;
++
++import com.viaversion.viaversion.libs.gson.JsonArray;
++import com.viaversion.viaversion.libs.gson.JsonElement;
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.JsonPrimitive;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.nio.charset.StandardCharsets;
++
++/** Resolves native HUD factories from the bundled and accepted HUD definitions. */
++public abstract class HudFactoryUi implements UiBindings {
++
++    private final Map<String, JsonElement> values;
++
++    private final String factoryName;
++    private final String controlKey;
++
++    protected HudFactoryUi(final String factoryName, final String controlKey, final Map<String, JsonElement> controllerValues) {
++        this.factoryName = factoryName;
++        this.controlKey = controlKey;
++        final JsonArray collection = new JsonArray();
++        collection.add(controlKey);
++        final var values = new HashMap<>(controllerValues);
++        values.put("#hud_visible", new JsonPrimitive(true));
++        values.put("#hud_alpha", new JsonPrimitive(1));
++        values.put("#hud_propagate_alpha", new JsonPrimitive(true));
++        values.put("#collection_length", collection);
++        // root_panel/chat_stack holds the chat panel, and packs mount persistent panels in it. Outside Editor
++        // mode the native HUD controller (0x144b69350) shows the chat panel and applies no Editor offset or
++        // layout. A paired 1.26.60.5 capture starts the first chat row 50 GUI units down: the paper doll
++        // padding is visible (0x144b6d150) and the non-centered GUI padding is not (0x144b6d070).
++        final JsonArray editorOffset = new JsonArray();
++        editorOffset.add(0);
++        editorOffset.add(0);
++        values.put("#editor_chat_offset", editorOffset);
++        values.put("#editor_chat_visible", new JsonPrimitive(true));
++        values.put("#editor_chat_layout_active", new JsonPrimitive(false));
++        values.put("#paper_doll_visible", new JsonPrimitive(true));
++        values.put("#hud_visible_not_centered", new JsonPrimitive(false));
++        this.values = Map.copyOf(values);
++    }
++
++    public JsonObject resolve(final JsonUiProgram program) {
++        try {
++            return this.resolveScene(program);
++        } catch (final RuntimeException unsupported) {
++            return null;
++        }
++    }
++
++    private JsonObject resolveScene(final JsonUiProgram program) {
++        final JsonUiProgram.Resolution resolution = program.resolveHudFactory(this.factoryName, this);
++        final JsonObject root = this.factoryBranches(resolution.root());
++        if (root == null || !resolution.missingTemplates().isEmpty()) {
++            return null;
++        }
++        final JsonObject scene = new JsonObject();
++        scene.addProperty("format", 1);
++        scene.add("root", root);
++        if (scene.toString().getBytes(StandardCharsets.UTF_8).length > JsonUiProgram.MAX_PAYLOAD_BYTES) {
++            return null;
++        }
++        return scene;
++    }
++
++    private JsonObject factoryBranches(final JsonObject node) {
++        if (node == null || node.has("ignored") && UiExpression.truth(node.get("ignored"))
++                || node.has("visible") && !UiExpression.truth(node.get("visible"))) {
++            return null;
++        }
++        final JsonArray children = node.getAsJsonArray("children");
++        final boolean factory = this.factoryName.equals(node.has("factory_name") ? node.get("factory_name").getAsString() : "");
++        // The program kept a stack panel's earlier siblings, which draw nothing, for the factory's position.
++        final boolean stack = "stack_panel".equals(JsonUiProgram.string(node, "type"));
++        final JsonArray selected = new JsonArray();
++        final JsonArray before = new JsonArray();
++        if (children != null) {
++            for (final JsonElement child : children) {
++                final JsonObject branch = factory ? visibleBranch(child.getAsJsonObject()) : this.factoryBranches(child.getAsJsonObject());
++                if (branch != null) {
++                    selected.addAll(before);
++                    before.asList().clear();
++                    selected.add(branch);
++                } else if (stack && !factory) {
++                    before.add(child);
++                }
++            }
++        }
++        if (selected.isEmpty() && !factory) {
++            return null;
++        }
++        final JsonObject result = node.deepCopy();
++        result.add("children", selected);
++        return result;
++    }
++
++    private static JsonObject visibleBranch(final JsonObject node) {
++        if (node.has("ignored") && UiExpression.truth(node.get("ignored"))
++                || node.has("visible") && !UiExpression.truth(node.get("visible"))) {
++            return null;
++        }
++        return node;
++    }
++
++    @Override
++    public Map<String, JsonElement> globals() {
++        return this.values;
++    }
++
++    @Override
++    public String defaultCollection() {
++        return "";
++    }
++
++    @Override
++    public boolean ownsCollection(final String name) {
++        return false;
++    }
++
++    @Override
++    public Collection collection(final String name, final Scope parent) {
++        return new Collection(List.of(), Map.of());
++    }
++
++    @Override
++    public Map<String, JsonElement> variables(final Scope scope) {
++        return this.values;
++    }
++
++    @Override
++    public Map<String, JsonElement> bindings(final Scope scope) {
++        return this.values;
++    }
++
++    @Override
++    public String factoryKey() {
++        return this.controlKey;
++    }
++
++    @Override
++    public void decorate(final JsonObject node, final JsonObject control, final Map<String, JsonElement> resolved, final Scope scope) {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudTitleUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudTitleUi.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6bd10f1cf3109b9be328b178dd53331c8c1e294
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/HudTitleUi.java
+@@ -0,0 +1,42 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.ui;
++
++import com.viaversion.viaversion.libs.gson.JsonPrimitive;
++import java.util.Map;
++
++/** Resolves native title factories from the bundled and accepted HUD definitions. */
++public final class HudTitleUi extends HudFactoryUi {
++
++    private final UiRetainedBindings retained;
++
++    public HudTitleUi(final String title, final String subtitle, final int fadeIn, final int stay, final int fadeOut) {
++        this(title, subtitle, fadeIn, stay, fadeOut, null);
++    }
++
++    /** Retained state belongs to one created title factory and is replaced when the next title creates another. */
++    public HudTitleUi(final String title, final String subtitle, final int fadeIn, final int stay, final int fadeOut,
++                      final UiRetainedBindings retained) {
++        super("hud_title_text_factory", "hud_title_text", Map.ofEntries(
++                Map.entry("#hud_title_text_string", new JsonPrimitive(title)),
++                Map.entry("#hud_subtitle_text_string", new JsonPrimitive(subtitle)),
++                Map.entry("$title_text", new JsonPrimitive(title)),
++                Map.entry("$subtitle_text", new JsonPrimitive(subtitle)),
++                Map.entry("$subtitle_initially_visible", new JsonPrimitive(!subtitle.isEmpty())),
++                Map.entry("$title_alpha", new JsonPrimitive(0.6)),
++                Map.entry("$title_shadow", new JsonPrimitive(false)),
++                Map.entry("$title_fade_in_time", new JsonPrimitive(fadeIn / 20D)),
++                Map.entry("$title_stay_time", new JsonPrimitive(stay / 20D)),
++                Map.entry("$title_fade_out_time", new JsonPrimitive(fadeOut / 20D))));
++        this.retained = retained;
++    }
++
++    @Override
++    public UiRetainedBindings retainedBindings() {
++        return this.retained;
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeUiHurtStateTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeUiHurtStateTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..55e246cf950098c71b13038960cb3daa41077d7e
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeUiHurtStateTest.java
+@@ -0,0 +1,81 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import io.netty.buffer.Unpooled;
++import java.util.UUID;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class NativeUiHurtStateTest {
++
++    @Test
++    void consumesRapidChecksWithoutDeferringThemUntilTheSharedCounterExpires() {
++        final var state = new NativeUiHurtState();
++        final var hurt = new NativeUiHurtEvent(UUID.randomUUID(), 2, 14);
++        state.accept(hurt);
++        assertTrue(state.tick(true));
++        for (int tick = 0; tick < 98; tick++) {
++            assertFalse(state.tick(true));
++        }
++        state.accept(hurt);
++        assertFalse(state.tick(true));
++        assertFalse(state.tick(true));
++        state.accept(hurt);
++        assertTrue(state.tick(true));
++    }
++
++    @Test
++    void falsePolicyStillStartsTheCounterAndPlayerRetirementClearsIt() {
++        final var state = new NativeUiHurtState();
++        final var hurt = new NativeUiHurtEvent(UUID.randomUUID(), 2, 2);
++        state.accept(hurt);
++        assertFalse(state.tick(false));
++        state.accept(hurt);
++        assertFalse(state.tick(true));
++        state.clear();
++        assertFalse(state.tick(true));
++        state.accept(hurt);
++        assertTrue(state.tick(true));
++    }
++
++    @Test
++    void filtersOriginalCausesForBothNativeHurtEvents() {
++        final var state = new NativeUiHurtState();
++        final UUID lifetime = UUID.randomUUID();
++        for (final int event : new int[]{2, 81}) {
++            for (final int cause : new int[]{6, 10, 35, -1, Integer.MAX_VALUE}) {
++                state.accept(new NativeUiHurtEvent(lifetime, event, cause));
++                assertFalse(state.tick(true));
++            }
++            for (final int cause : new int[]{2, 3, 11, 14, 31, 34}) {
++                state.clear();
++                state.accept(new NativeUiHurtEvent(lifetime, event, cause));
++                assertTrue(state.tick(true));
++            }
++            state.clear();
++        }
++    }
++
++    @Test
++    void wireRetainsActorLifetimeAndRawCauseAndRejectsTrailingOrNonHurtEvents() {
++        final var buffer = Unpooled.buffer();
++        try {
++            final var event = new NativeUiHurtEvent(UUID.randomUUID(), 81, -1);
++            NativeUiHurtEvent.TYPE.write(buffer, event);
++            assertEquals(event, NativeUiHurtEvent.TYPE.read(buffer));
++            buffer.clear();
++            NativeUiHurtEvent.TYPE.write(buffer, event);
++            buffer.writeByte(0);
++            assertThrows(IllegalArgumentException.class, () -> NativeUiHurtEvent.TYPE.read(buffer));
++            assertThrows(IllegalArgumentException.class, () -> new NativeUiHurtEvent(event.lifetime(), 3, 14));
++        } finally {
++            buffer.release();
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudChatUiTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudChatUiTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..08712db9b4d80b996720bd5fafc79f6254fa8a6d
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudChatUiTest.java
+@@ -0,0 +1,221 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.ui;
++
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++class HudChatUiTest {
++
++    private static final String VANILLA_CHAT = """
++            {"namespace":"hud",
++             "chat_wait":{"anim_type":"wait","duration":"$chat_item_lifetime"},
++             "chat_label":{"type":"label","text":"#text","anims":["@hud.chat_wait"],"bindings":[
++               {"binding_name":"#chat_text","binding_name_override":"#text","binding_type":"collection","binding_collection_name":"chat_text_grid"}]},
++             "chat_grid_item":{"type":"panel","controls":[{"chat_text@hud.chat_label":{}}]},
++             "chat_panel":{"type":"panel","controls":[{"stack_panel":{"type":"stack_panel",
++               "factory":{"name":"chat_item_factory","control_ids":{"chat_item":"chat_item@hud.chat_grid_item"}}}}]},
++             "root_panel":{"type":"panel","controls":[{"chat_stack":{"type":"stack_panel","controls":[
++               {"padding":{"type":"panel"}},{"chat_panel@hud.chat_panel":{}}]}}]}}
++            """;
++
++    @Test
++    void filteredFactoryEventsKeepIndependentTextAndOrdinaryChatRemainsVisible() {
++        final var program = program();
++        final var first = HudChatUi.instance(1, "event:First");
++        final var second = HudChatUi.instance(2, "event:Second");
++        final var controller = new HudChatUi("event:Second", List.of(first, second));
++        assertFalse(controller.javaVisible(program));
++        assertTrue(new HudChatUi("Ordinary chat", List.of()).javaVisible(program));
++        final var scene = controller.resolve(program);
++        assertTrue(HudChatUi.hasContent(scene));
++        final List<String> labels = new ArrayList<>();
++        labels(scene.getAsJsonObject("root"), labels);
++        assertEquals(List.of("First", "Second"), labels);
++    }
++
++    @Test
++    void consecutiveEventsOnOneProgramEachResolveTheirOwnText() {
++        // The factory host search is cached per program; every event must still expand its own instances.
++        final var program = program();
++        for (final String text : List.of("First", "Second", "First")) {
++            final var scene = new HudChatUi("event:" + text, List.of(HudChatUi.instance(1, "event:" + text))).resolve(program);
++            final List<String> labels = new ArrayList<>();
++            labels(scene.getAsJsonObject("root"), labels);
++            assertEquals(List.of(text), labels);
++        }
++    }
++
++    @Test
++    void anIntentionallyEmptyFactoryIsSupportedWhileAnUnresolvedFactoryFallsBack() {
++        final var controller = new HudChatUi("Ordinary chat", List.of(HudChatUi.instance(1, "Ordinary chat")));
++        final var empty = controller.resolve(program());
++        assertNotNull(empty);
++        assertFalse(HudChatUi.hasContent(empty));
++        assertNull(controller.resolve(new JsonUiProgram(List.of())));
++        assertTrue(controller.javaVisible(new JsonUiProgram(List.of())));
++    }
++
++    @Test
++    void eachHostKeepsOnlyItsNewestAllowedNotificationCreations() {
++        final var controller = new HudChatUi("event:Second", List.of(
++                HudChatUi.instance(1, "event:First"), HudChatUi.instance(2, "event:Second")));
++        final var scene = controller.resolve(program(1));
++        final List<String> labels = new ArrayList<>();
++        labels(scene.getAsJsonObject("root"), labels);
++        assertEquals(List.of("Second"), labels);
++    }
++
++    @Test
++    void ordinaryChatStaysVisibleWhenPackRowOnlyFiltersToastText() {
++        final var program = new JsonUiProgram(List.of(Map.of("ui/hud_screen.json", """
++                {"namespace":"hud",
++                 "chat_label":{"type":"label","text":"#text","bindings":[
++                   {"binding_name":"#chat_text","binding_name_override":"#text","binding_type":"collection","binding_collection_name":"chat_text_grid"}]},
++                 "chat_grid_item":{"type":"panel","controls":[{"chat_text@hud.chat_label":{"bindings":[
++                   {"binding_type":"view","source_property_name":"(not(('%.7s' * #text) = '%toast%'))","target_property_name":"#visible"}]}}]}}
++                """.getBytes(StandardCharsets.UTF_8))));
++        assertTrue(new HudChatUi("You do not have the permission to do that.", List.of()).javaVisible(program));
++        assertFalse(new HudChatUi("%toast%cCoins received", List.of()).javaVisible(program));
++    }
++
++    @Test
++    void replacementChatAndKillfeedHostsShareEachEventAfterVanillaChatIsRemoved() {
++        final var program = new JsonUiProgram(Map.of("ui/hud_screen.json", VANILLA_CHAT.getBytes(StandardCharsets.UTF_8)),
++                List.of(Map.of("ui/hud_screen.json", """
++                        {"namespace":"hud",
++                         "root_panel":{"modifications":[{"array_name":"controls","operation":"insert_front","value":[
++                           {"kills@hud.kill_feed":{}},{"custom_chat@hud.custom_chat":{}}]}]},
++                         "root_panel/chat_stack":{"modifications":[{"control_name":"chat_panel","operation":"remove"}]},
++                         "chat_label":{"visible":false},
++                         "custom_chat":{"type":"panel","controls":[{"rows":{"type":"stack_panel",
++                           "factory":{"name":"chat_item_factory","control_ids":{"chat_item":"chat_item@hud.custom_row"}}}}]},
++                         "custom_row@hud.chat_grid_item":{"controls":[{"chat_text@chat_label":{"visible":true,"bindings":[
++                           {"binding_type":"view","source_property_name":"(not (('%.6s' * #text) = 'killf.'))","target_property_name":"#visible"}]}}]},
++                         "kill_feed":{"type":"stack_panel","factory":{"name":"chat_item_factory","control_ids":{"chat_item":"chat_item@hud.kill_row"}}},
++                         "kill_row":{"type":"label","text":"#victim","bindings":[
++                           {"binding_type":"view","source_control_name":"chat_label","source_property_name":"#text","target_property_name":"#text"},
++                           {"binding_type":"view","source_property_name":"(#text - 'killf.')","target_property_name":"#victim"},
++                           {"binding_type":"view","source_property_name":"(('%.6s' * #text) = 'killf.')","target_property_name":"#visible"}]}}
++                        """.getBytes(StandardCharsets.UTF_8))));
++        for (final String text : List.of("Player: hello", "killf.Victim")) {
++            final var controller = new HudChatUi(text, List.of(HudChatUi.instance(1, text)));
++            assertFalse(controller.javaVisible(program));
++            final List<String> labels = new ArrayList<>();
++            labels(controller.resolve(program).getAsJsonObject("root"), labels);
++            assertEquals(List.of(text.startsWith("killf.") ? "Victim" : text), labels);
++        }
++        // Rows inheriting chat_label keep the native default 10-second chat lifetime before fading.
++        final var row = new HudChatUi("Player: hello", List.of(HudChatUi.instance(1, "Player: hello"))).resolve(program).toString();
++        assertTrue(row.contains("\"anim_type\":\"wait\",\"duration\":10"), row);
++    }
++
++    @Test
++    void vanillaChatRowsDrawInTheNativeSceneAndStayInJavaHistory() {
++        final var program = new JsonUiProgram(Map.of("ui/hud_screen.json", VANILLA_CHAT.getBytes(StandardCharsets.UTF_8)),
++                List.of(Map.of("ui/hud_screen.json", """
++                        {"namespace":"hud",
++                         "chat_grid_item":{"controls":[{"chat_text@hud.chat_label":{"bindings":[
++                           {"binding_type":"view","source_property_name":"(not(('%.7s' * #text) = '%toast%'))","target_property_name":"#visible"}]}}]}}
++                        """.getBytes(StandardCharsets.UTF_8))));
++        final var ordinary = new HudChatUi("Player: hello", List.of(HudChatUi.instance(1, "Player: hello")));
++        assertTrue(ordinary.javaVisible(program));
++        final var labels = new ArrayList<String>();
++        labels(ordinary.resolve(program).getAsJsonObject("root"), labels);
++        assertEquals(List.of("Player: hello"), labels);
++        final var toast = new HudChatUi("%toast%cCoins received", List.of(HudChatUi.instance(2, "%toast%cCoins received")));
++        assertFalse(toast.javaVisible(program));
++        assertFalse(HudChatUi.hasContent(toast.resolve(program)));
++    }
++
++    @Test
++    void vanillaChatPanelShowsOutsideEditorBelowThePaperDollPadding() {
++        // The chat_stack shape of the 1.26.60.5 vanilla hud_screen.json.
++        final var program = new JsonUiProgram(List.of(Map.of("ui/hud_screen.json", """
++                {"namespace":"hud",
++                 "chat_label":{"type":"label","text":"#text","bindings":[
++                   {"binding_name":"#chat_text","binding_name_override":"#text","binding_type":"collection","binding_collection_name":"chat_text_grid"}]},
++                 "chat_grid_item":{"type":"panel","controls":[{"chat_text@hud.chat_label":{}}]},
++                 "chat_panel":{"type":"panel","controls":[{"stack_panel":{"type":"stack_panel",
++                   "factory":{"name":"chat_item_factory","control_ids":{"chat_item":"chat_item@hud.chat_grid_item"}}}}]},
++                 "root_panel":{"type":"panel","controls":[{"chat_stack":{"type":"stack_panel","controls":[
++                   {"paper_doll_padding":{"type":"panel","size":["100%",50],"bindings":[{"binding_name":"#paper_doll_visible"},
++                     {"binding_name":"#editor_chat_layout_active","binding_condition":"always"},
++                     {"binding_type":"view","source_property_name":"(#paper_doll_visible and not #editor_chat_layout_active)","target_property_name":"#visible"}]}},
++                   {"non_centered_gui_padding":{"type":"panel","size":["100%",32],"bindings":[{"binding_name":"#hud_visible_not_centered","binding_type":"global"},
++                     {"binding_name":"#editor_chat_layout_active","binding_condition":"always"},
++                     {"binding_type":"view","source_property_name":"(#hud_visible_not_centered and not #editor_chat_layout_active)","target_property_name":"#visible"}]}},
++                   {"chat_panel@hud.chat_panel":{"bindings":[{"binding_name":"#editor_chat_visible","binding_name_override":"#visible","binding_condition":"always"}]}}],
++                   "bindings":[{"binding_name":"#editor_chat_offset","binding_name_override":"#offset","binding_condition":"always"}]}}]}}
++                """.getBytes(StandardCharsets.UTF_8))));
++        final var root = new HudChatUi("You have been given Dirt * 2", List.of(HudChatUi.instance(1, "You have been given Dirt * 2")))
++                .resolve(program).getAsJsonObject("root");
++        final var labels = new ArrayList<String>();
++        labels(root, labels);
++        assertEquals(List.of("You have been given Dirt * 2"), labels);
++        final var visible = new ArrayList<String>();
++        visibleChildren(find(root, "chat_stack"), visible);
++        assertEquals(List.of("paper_doll_padding", "chat_panel"), visible);
++    }
++
++    private static JsonObject find(final JsonObject node, final String name) {
++        if (name.equals(JsonUiProgram.string(node, "name"))) {
++            return node;
++        }
++        for (final var child : node.getAsJsonArray("children")) {
++            final var found = find(child.getAsJsonObject(), name);
++            if (found != null) {
++                return found;
++            }
++        }
++        return null;
++    }
++
++    private static void visibleChildren(final JsonObject node, final List<String> names) {
++        for (final var child : node.getAsJsonArray("children")) {
++            final var object = child.getAsJsonObject();
++            if (!object.has("visible") || object.get("visible").getAsBoolean()) {
++                names.add(JsonUiProgram.string(object, "name"));
++            }
++        }
++    }
++
++    private static JsonUiProgram program() {
++        return program(15);
++    }
++
++    private static JsonUiProgram program(final int limit) {
++        return new JsonUiProgram(List.of(Map.of("ui/hud_screen.json", """
++                {"namespace":"hud","root_panel":{"type":"panel","controls":[
++                  {"events":{"type":"panel","factory":{"name":"chat_item_factory","max_children_size":%s,"control_ids":{"chat_item":"hud.event"}}}}]},
++                 "chat_grid_item":{"type":"label","text":"#text","bindings":[
++                   {"binding_name":"#chat_text","binding_name_override":"#text"},
++                   {"binding_type":"view","source_property_name":"((#text - 'event:') = #text)","target_property_name":"#visible"}]},
++                 "event":{"ignored":"$absent_optional_flag","type":"label","text":"#caption","bindings":[
++                   {"binding_name":"#chat_text","binding_name_override":"#text"},
++                   {"binding_type":"view","source_property_name":"(#text - 'event:')","target_property_name":"#caption"},
++                   {"binding_type":"view","source_property_name":"(not ((#chat_text - 'event:') = #chat_text))","target_property_name":"#visible"}]}}
++                """.formatted(limit).getBytes(StandardCharsets.UTF_8))));
++    }
++
++    private static void labels(final JsonObject node, final List<String> labels) {
++        if (node.has("visible") && !node.get("visible").getAsBoolean()) {
++            return;
++        }
++        if (node.has("text") && "label".equals(JsonUiProgram.string(node, "type"))) {
++            labels.add(node.get("text").getAsString());
++        }
++        for (final var child : node.getAsJsonArray("children")) {
++            labels(child.getAsJsonObject(), labels);
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudFactoryUiTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudFactoryUiTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..12da73546d3ae1e6b898a3146f4553eda27ca9b4
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/HudFactoryUiTest.java
+@@ -0,0 +1,106 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.ui;
++
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++class HudFactoryUiTest {
++
++    @Test
++    void screenBackgroundFactoriesPresentImagesWhileRoutingTextStaysHidden() {
++        final var program = new JsonUiProgram(List.of(Map.of("ui/hud_screen.json", """
++                {"namespace":"hud","hud_screen":{"type":"screen","$screen_bg_content":"hud.background","$screen_content":"hud.root_panel"},
++                 "background":{"type":"panel","factory":{"name":"hud_actionbar_text_factory",
++                   "control_ids":{"hud_actionbar_text":"hud.image"}}},
++                 "image":{"type":"image","texture":"textures/ui/crosshair","ignored":"(not ($actionbar_text = 'route.crosshair'))"},
++                 "root_panel":{"type":"panel","factory":{"name":"hud_actionbar_text_factory",
++                   "control_ids":{"hud_actionbar_text":"hud.label"}}},
++                 "label":{"type":"label","text":"$actionbar_text","$visible|default":true,
++                   "variables":[{"requires":"(($actionbar_text > 'route.') and ($actionbar_text < 'route/'))","$visible":false}],
++                   "visible":"$visible"}}
++                """.getBytes(StandardCharsets.UTF_8))));
++        final var routed = new HudActionbarUi("route.crosshair").resolve(program);
++        assertNotNull(routed);
++        final var visuals = new ArrayList<JsonObject>();
++        collect(routed.getAsJsonObject("root"), visuals);
++        assertEquals(List.of("image"), visuals.stream().map(node -> node.get("type").getAsString()).toList());
++        assertTrue(visuals.getFirst().has("texture"));
++        final var ordinary = new HudActionbarUi("Ordinary message").resolve(program);
++        visuals.clear();
++        collect(ordinary.getAsJsonObject("root"), visuals);
++        assertEquals(List.of("Ordinary message"), visuals.stream().map(node -> node.get("text").getAsString()).toList());
++    }
++
++    @Test
++    void aTrailingCommaInTheAcceptedHudStillRoutesPrefixedTitlesAwayFromTheTitleFactory() {
++        final var program = new JsonUiProgram(List.of(Map.of("ui/hud_screen.json", """
++                {"namespace":"hud","hud_screen":{"type":"screen","$screen_content":"hud.root_panel"},
++                 "root_panel":{"type":"panel","controls":[
++                   {"titles":{"type":"panel","factory":{"name":"hud_title_text_factory","control_ids":{"hud_title_text":"hud.title"}}}},
++                   {"routes":{"type":"panel","controls":[{"note":{"type":"panel"}},]}},
++                 ]},
++                 "title":{"type":"label","text":"#text","bindings":[
++                   {"binding_name":"#hud_title_text_string","binding_name_override":"#text"},
++                   {"binding_type":"view","source_property_name":"(not (#text = '') and ((#text < '%') or (#text > '&')))","target_property_name":"#visible"}]}}
++                """.getBytes(StandardCharsets.UTF_8))));
++        final var routed = new HudTitleUi("%obj%Chop 5 logs", "", 10, 70, 20).resolve(program);
++        assertNotNull(routed, "A resolved scene replaces the Java title");
++        final var visuals = new ArrayList<JsonObject>();
++        collect(routed.getAsJsonObject("root"), visuals);
++        assertEquals(List.of(), visuals);
++        final var ordinary = new HudTitleUi("Welcome", "", 10, 70, 20).resolve(program);
++        visuals.clear();
++        collect(ordinary.getAsJsonObject("root"), visuals);
++        assertEquals(List.of("Welcome"), visuals.stream().map(node -> node.get("text").getAsString()).toList());
++    }
++
++    @Test
++    void onceKeepsTheFactoryCreationSubtitleUntilAnotherTitleCreatesTheFactory() {
++        // The installed native observer fixture: subtitle-only updates keep ONCE, a new title starts it again.
++        final var program = new JsonUiProgram(List.of(Map.of("ui/hud_screen.json", """
++                {"namespace":"hud","hud_screen":{"type":"screen","$screen_content":"hud.root_panel"},
++                 "root_panel":{"type":"panel","controls":[
++                   {"titles":{"type":"panel","factory":{"name":"hud_title_text_factory","control_ids":{"hud_title_text":"hud.title"}}}}]},
++                 "title":{"type":"panel","controls":[
++                   {"once":{"type":"label","text":"#once","bindings":[
++                     {"binding_name":"#hud_subtitle_text_string","binding_name_override":"#once","binding_condition":"once"}]}},
++                   {"always":{"type":"label","text":"#always","bindings":[
++                     {"binding_name":"#hud_subtitle_text_string","binding_name_override":"#always","binding_condition":"always"}]}}]}}
++                """.getBytes(StandardCharsets.UTF_8))));
++        final var factory = new UiRetainedBindings();
++        assertEquals(List.of("A", "A"), labels(new HudTitleUi("ONE", "A", 10, 70, 20, factory).resolve(program)));
++        assertEquals(List.of("A", "BBBBBBBB"), labels(new HudTitleUi("ONE", "BBBBBBBB", 10, 70, 20, factory).resolve(program)));
++        final var replacement = new UiRetainedBindings();
++        assertEquals(List.of("", ""), labels(new HudTitleUi("TWO", "", 10, 70, 20, replacement).resolve(program)));
++        assertEquals(List.of("", "CC"), labels(new HudTitleUi("TWO", "CC", 10, 70, 20, replacement).resolve(program)));
++        // The frontend resolves from a snapshot of the same factory state.
++        assertEquals(List.of("", "EEEE"), labels(new HudTitleUi("TWO", "EEEE", 10, 70, 20,
++                UiRetainedBindings.fromJson(replacement.toJson())).resolve(program)));
++    }
++
++    private static List<String> labels(final JsonObject scene) {
++        assertNotNull(scene);
++        final var visuals = new ArrayList<JsonObject>();
++        collect(scene.getAsJsonObject("root"), visuals);
++        return visuals.stream().map(node -> node.get("text").getAsString()).toList();
++    }
++
++    private static void collect(final JsonObject node, final List<JsonObject> result) {
++        if (node.get("type").getAsString().equals("label") || node.get("type").getAsString().equals("image")) {
++            result.add(node);
++        }
++        for (final var child : node.getAsJsonArray("children")) {
++            collect(child.getAsJsonObject(), result);
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFactoryInstancesTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFactoryInstancesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0519d79c13ecfd5e4f69dc52aed51ad16143087
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFactoryInstancesTest.java
+@@ -0,0 +1,99 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.ui;
++
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++final class UiFactoryInstancesTest {
++
++    @Test
++    void onlyBooleanExclusiveRetiresEveryExactRuntimeName() {
++        // Bedrock 1.26.60.5: original 141917070 prefix, 1419225b0 retirement and 141922870 detach.
++        for (final String exclusive : List.of("true", "false", "1", "1.0", "\"true\"", "null")) {
++            final var factory = new UiFactoryInstances();
++            final var first = factory.create(event("popup_tip_text", "null"));
++            final var peer = factory.create(event("popup", "null"));
++            final var duplicate = factory.create(event("popup_tip_text", "null"));
++            final var created = factory.create(event("popup_tip_text", exclusive));
++            assertEquals(exclusive.equals("true") ? List.of(peer, created) : List.of(first, peer, duplicate, created), factory.instances());
++            assertFalse(factory.retire(created.id() + 1));
++            assertTrue(factory.retire(created.id()));
++            assertEquals(exclusive.equals("true") ? List.of(peer) : List.of(first, peer, duplicate), factory.instances());
++        }
++    }
++
++    @Test
++    void replacementOwnsItsPropertiesAndIgnoresLateRetirementOfThePreviousCreation() {
++        final var factory = new UiFactoryInstances();
++        final var properties = event("popup_tip_text", "true");
++        properties.add("#selected_hover_text", JsonParser.parseString("[\"original\"]"));
++        final var first = factory.create(properties);
++        properties.getAsJsonArray("#selected_hover_text").set(0, JsonParser.parseString("\"changed\""));
++        first.properties().getAsJsonArray("#selected_hover_text").set(0, JsonParser.parseString("\"external\""));
++        assertEquals(JsonParser.parseString("[\"original\"]"), first.properties().get("#selected_hover_text"));
++        final var replacement = factory.create(properties);
++        assertNotEquals(first.id(), replacement.id());
++        assertFalse(factory.retire(first.id()));
++        assertEquals(List.of(replacement), factory.instances());
++    }
++
++    @Test
++    void retainedStateBelongsToEachCreatedFactoryInstance() {
++        // The research composition control: both instances showed "First" and a replacement inherited it.
++        final var program = new JsonUiProgram(Map.of("ui/audit.json", """
++                {"namespace":"audit","root":{"type":"panel","controls":[
++                  {"details":{"type":"factory","control_name":"@audit.popup"}}
++                ]},"popup":{"type":"label","text":"#kept","bindings":[
++                  {"binding_type":"view","source_property_name":"true","target_property_name":"#visible"},
++                  {"binding_type":"view","source_property_name":"#message","target_property_name":"#kept","binding_condition":"visibility_changed"}
++                ]}}
++                """.getBytes(StandardCharsets.UTF_8)), List.of());
++        final var factory = new UiFactoryInstances();
++        factory.create(JsonParser.parseString("{\"name\":\"popup\",\"#message\":\"First\"}").getAsJsonObject());
++        factory.create(JsonParser.parseString("{\"name\":\"popup\",\"#message\":\"Second\"}").getAsJsonObject());
++        final var retained = new UiRetainedBindings();
++        assertEquals(List.of("First", "Second"), texts(program, factory, retained));
++        assertEquals(List.of("First", "Second"), texts(program, factory, retained));
++        factory.create(JsonParser.parseString("{\"name\":\"popup\",\"#message\":\"Replacement\",\"exclusive\":true}").getAsJsonObject());
++        assertEquals(List.of("Replacement"), texts(program, factory, retained));
++    }
++
++    private static List<String> texts(final JsonUiProgram program, final UiFactoryInstances factory, final UiRetainedBindings retained) {
++        final var bindings = new HudFactoryUi("", "", Map.of()) {
++            @Override
++            public List<UiFactoryInstances.Instance> factoryInstances(final String name, final Scope scope) {
++                return name.equals("details") ? factory.instances() : null;
++            }
++
++            @Override
++            public UiRetainedBindings retainedBindings() {
++                return retained;
++            }
++        };
++        final var children = program.resolve("audit.root", bindings).root().getAsJsonArray("children").get(0)
++                .getAsJsonObject().getAsJsonArray("children");
++        final List<String> texts = new ArrayList<>();
++        children.forEach(child -> texts.add(child.getAsJsonObject().get("text").getAsString()));
++        return texts;
++    }
++
++    private static JsonObject event(final String name, final String exclusive) {
++        final var properties = new JsonObject();
++        properties.addProperty("name", name);
++        if (!exclusive.equals("null")) {
++            properties.add("exclusive", JsonParser.parseString(exclusive));
++        }
++        return properties;
++    }
++
++}

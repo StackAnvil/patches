@@ -1,0 +1,621 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:35 +0200
+Subject: [PATCH] feat(servers): load featured server status
+
+Read the featured server catalog and probe availability before presenting the list.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockServerPings.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockServerPings.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0455b2b905850904a3d6a94d1542e76dc43f7a20
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockServerPings.java
+@@ -0,0 +1,64 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen;
++
++import com.viaversion.viafabricplus.bedrock.servers.BedrockServerCatalog.Server;
++import com.viaversion.viafabricplus.bedrock.servers.BedrockServerStatus.Status;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.Executor;
++import java.util.function.Function;
++import org.jetbrains.annotations.Nullable;
++
++/** Keeps one status ping in flight per catalog server and ignores replies for a replaced catalog. */
++final class BedrockServerPings {
++    private final Function<Server, CompletableFuture<Status>> ping;
++    private final Executor gameThread;
++    private final Map<String, Status> statuses = new HashMap<>();
++    private final Set<String> pending = new HashSet<>();
++    private int catalog;
++
++    BedrockServerPings(final Function<Server, CompletableFuture<Status>> ping, final Executor gameThread) {
++        this.ping = ping;
++        this.gameThread = gameThread;
++    }
++
++    /** Pings each server that has an address and no ping in flight. */
++    void ping(final List<Server> servers) {
++        final int current = this.catalog;
++        for (final Server server : servers) {
++            if (!server.hasAddress() || !this.pending.add(server.id())) continue;
++            this.ping.apply(server).whenComplete((status, error) -> this.gameThread.execute(() -> {
++                if (current != this.catalog) return;
++                this.pending.remove(server.id());
++                if (status != null) this.statuses.put(server.id(), status);
++            }));
++        }
++    }
++
++    /**
++     * Releases the pings in flight when a catalog load starts. Their replies are ignored, so a failed load would
++     * otherwise keep the old catalog's servers marked as pending and never ping them again.
++     */
++    void restart() {
++        this.catalog++;
++        this.pending.clear();
++    }
++
++    /** Forgets every status, for a newly loaded catalog or a signed-out account. */
++    void clear() {
++        this.restart();
++        this.statuses.clear();
++    }
++
++    @Nullable Status status(final String id) {
++        return this.statuses.get(id);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerCatalog.java b/src/main/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerCatalog.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..25dac942aeda9c84c45986e5722ecda3efd5096a
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerCatalog.java
+@@ -0,0 +1,265 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++package com.viaversion.viafabricplus.bedrock.servers;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.io.IOException;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.time.Duration;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.concurrent.CompletableFuture;
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++import net.raphimc.minecraftauth.extra.realms.model.RealmsJoinInformation;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import org.jetbrains.annotations.Nullable;
++
++/** The catalog behind Bedrock's Featured and Creator experiences on the Servers tab. */
++public final class BedrockServerCatalog {
++
++    private static final URI DISCOVERY = URI.create("https://client.discovery.minecraft-services.net/api/v1.0/discovery/MinecraftPE/builds/"
++        + ProtocolConstants.BEDROCK_VERSION_NAME);
++    private static final String SEARCH_PATH = "/api/v2.0/discovery/blob/client";
++    private static final String SCID = "4fc10100-5f7a-4470-899b-280835760c07";
++    private static final String FILTER = "(contentType eq '3PP_V2.0') and platforms/any(tp: tp eq 'xboxone.store' and tp eq 'title.bedrockvanilla')";
++    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
++    private static volatile @Nullable URI serviceUri;
++
++    private BedrockServerCatalog() {
++    }
++
++    public static CompletableFuture<List<Server>> load(final BedrockAuthManager account) {
++        return CompletableFuture.supplyAsync(() -> {
++            try {
++                final JsonObject query = new JsonObject();
++                query.addProperty("count", true);
++                query.addProperty("filter", FILTER);
++                query.addProperty("orderBy", "startDate desc");
++                query.addProperty("scid", SCID);
++                query.addProperty("select", "images");
++                query.addProperty("top", 75);
++                final HttpRequest listing = authorized(service().resolve(SEARCH_PATH), account)
++                    .timeout(Duration.ofSeconds(20))
++                    .header("Content-Type", "application/json")
++                    .header("Accept", "application/json")
++                    .header("Accept-Language", Locale.getDefault().toLanguageTag())
++                    .POST(HttpRequest.BodyPublishers.ofString(query.toString())).build();
++                return parse(request(listing));
++            } catch (Exception exception) {
++                throw new IllegalStateException("Could not load Bedrock servers", exception);
++            }
++        });
++    }
++
++    public static CompletableFuture<Map<String, Integer>> playerCounts(final BedrockAuthManager account) {
++        return CompletableFuture.supplyAsync(() -> {
++            try {
++                final JsonObject response = request(authorized(service().resolve("/api/v2.0/dataquery/playercounts"), account)
++                    .timeout(Duration.ofSeconds(15)).GET().build());
++                final JsonArray entries = array(response, "result");
++                if (entries == null) {
++                    throw new IOException("Bedrock player counts response has no entries");
++                }
++                final Map<String, Integer> counts = new HashMap<>();
++                for (final JsonElement element : entries) {
++                    if (element.isJsonObject()) {
++                        final JsonObject item = element.getAsJsonObject();
++                        final String id = string(item, "experienceId");
++                        if (!id.isBlank()) {
++                            counts.put(id, number(item, "playerCount", 0));
++                        }
++                    }
++                }
++                return Map.copyOf(counts);
++            } catch (Exception exception) {
++                throw new IllegalStateException("Could not load Bedrock player counts", exception);
++            }
++        });
++    }
++
++    public static CompletableFuture<JoinAddress> join(final BedrockAuthManager account, final Server server) {
++        return CompletableFuture.supplyAsync(() -> {
++            try {
++                final JsonObject body = new JsonObject();
++                body.addProperty("experienceId", server.experienceId());
++                final JsonObject response = request(authorized(service().resolve("/api/v2.0/join/experience"), account)
++                    .timeout(Duration.ofSeconds(20))
++                    .header("Content-Type", "application/json")
++                    .POST(HttpRequest.BodyPublishers.ofString(body.toString())).build());
++                return parseJoin(response);
++            } catch (Exception exception) {
++                throw new IllegalStateException("Could not join Bedrock experience", exception);
++            }
++        });
++    }
++
++    static JoinAddress parseJoin(final JsonObject response) throws IOException {
++        final JsonObject data = object(response, "result");
++        final String protocol = string(data, "networkProtocol");
++        if (protocol.equalsIgnoreCase(RealmsJoinInformation.PROTOCOL_NETHERNET_JSONRPC)) {
++            final String id = string(data, "netherNetId");
++            if (id.isBlank()) throw new IOException("Bedrock experience returned no usable NetherNet ID");
++            return new JoinAddress(id, protocol);
++        }
++        final boolean http = protocol.equalsIgnoreCase(RealmsJoinInformation.PROTOCOL_NETHERNET);
++        if (!protocol.isBlank() && !protocol.equalsIgnoreCase(RealmsJoinInformation.PROTOCOL_DEFAULT) && !http) {
++            throw new IOException("Bedrock experience returned an unsupported transport");
++        }
++        final String host = string(data, "ipV4Address");
++        final int port = data == null ? 0 : number(data, "port", 0);
++        if (host.isBlank() || port < 1 || port > 65535) {
++            throw new IOException("Bedrock experience returned no usable server address");
++        }
++        return new JoinAddress((http ? "nethernet://" : "") + host + ':' + port, protocol);
++    }
++
++    private static URI service() throws IOException, InterruptedException {
++        URI uri = serviceUri;
++        if (uri == null) {
++            final JsonObject discovery = request(HttpRequest.newBuilder(DISCOVERY).timeout(Duration.ofSeconds(15)).GET().build());
++            final JsonObject gatherings = object(object(object(discovery, "result"), "serviceEnvironments"), "gatherings");
++            uri = URI.create(string(object(gatherings, "prod"), "serviceUri"));
++            if (!"https".equals(uri.getScheme()) || uri.getHost() == null
++                || !uri.getHost().endsWith(".minecraft-services.net")) {
++                throw new IOException("Discovery returned an unexpected Bedrock gatherings service");
++            }
++            serviceUri = uri;
++        }
++        return uri;
++    }
++
++    private static HttpRequest.Builder authorized(final URI uri, final BedrockAuthManager account) throws Exception {
++        return HttpRequest.newBuilder(uri)
++            .header("Authorization", account.getMinecraftSession().getUpToDate().getAuthorizationHeader())
++            .header("Client-Version", ProtocolConstants.BEDROCK_VERSION_NAME)
++            .header("User-Agent", "libhttpclient/1.0.0.0");
++    }
++
++    private static JsonObject request(final HttpRequest request) throws IOException, InterruptedException {
++        final HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString());
++        if (response.statusCode() / 100 != 2) {
++            throw new IOException("Bedrock catalog returned HTTP " + response.statusCode());
++        }
++        final JsonElement json = JsonParser.parseString(response.body());
++        if (!json.isJsonObject()) {
++            throw new IOException("Bedrock catalog returned invalid JSON");
++        }
++        return json.getAsJsonObject();
++    }
++
++    static List<Server> parse(final JsonObject response) throws IOException {
++        final JsonArray items = array(object(response, "data"), "Items");
++        if (items == null) {
++            throw new IOException("Bedrock catalog response has no server items");
++        }
++        final List<Server> servers = new ArrayList<>();
++        for (final JsonElement item : items) {
++            if (!item.isJsonObject()) {
++                continue;
++            }
++            final JsonObject source = item.getAsJsonObject();
++            final JsonObject properties = object(source, "DisplayProperties");
++            final String id = string(source, "Id");
++            final String name = localized(object(source, "Title"));
++            if (id.isBlank() || name.isBlank() || properties == null) {
++                continue;
++            }
++            final Map<String, String> images = new HashMap<>();
++            final JsonArray imageEntries = array(source, "Images");
++            if (imageEntries != null) {
++                for (final JsonElement image : imageEntries) {
++                    if (image.isJsonObject()) {
++                        final JsonObject data = image.getAsJsonObject();
++                        images.putIfAbsent(string(data, "Tag").toLowerCase(Locale.ROOT), string(data, "Url"));
++                    }
++                }
++            }
++            final List<Activity> activities = new ArrayList<>();
++            final JsonArray games = array(properties, "availableGames");
++            if (games != null) {
++                for (final JsonElement game : games) {
++                    if (game.isJsonObject()) {
++                        final JsonObject data = game.getAsJsonObject();
++                        activities.add(new Activity(string(data, "title"), string(data, "subtitle"),
++                            string(data, "description"), images.getOrDefault(string(data, "imageTag").toLowerCase(Locale.ROOT), "")));
++                    }
++                }
++            }
++            final String experienceId = string(properties, "experienceId");
++            servers.add(new Server(id, experienceId.isBlank() ? id : experienceId,
++                name, localized(object(source, "Description")), string(properties, "creatorName"),
++                string(properties, "url"), number(properties, "port", ProtocolConstants.BEDROCK_DEFAULT_PORT),
++                string(properties, "newsTitle"), string(properties, "news"),
++                images.getOrDefault("icon", images.getOrDefault("thumbnail", "")),
++                images.getOrDefault("banner", ""), List.copyOf(activities)));
++        }
++        return List.copyOf(servers);
++    }
++
++    private static @Nullable JsonObject object(final @Nullable JsonObject source, final String key) {
++        final JsonElement value = source == null ? null : source.get(key);
++        return value != null && value.isJsonObject() ? value.getAsJsonObject() : null;
++    }
++
++    private static @Nullable JsonArray array(final @Nullable JsonObject source, final String key) {
++        final JsonElement value = source == null ? null : source.get(key);
++        return value != null && value.isJsonArray() ? value.getAsJsonArray() : null;
++    }
++
++    private static String string(final @Nullable JsonObject source, final String key) {
++        final JsonElement value = source == null ? null : source.get(key);
++        return value != null && value.isJsonPrimitive() ? value.getAsString() : "";
++    }
++
++    private static int number(final JsonObject source, final String key, final int fallback) {
++        final JsonElement value = source.get(key);
++        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()
++            ? value.getAsInt() : fallback;
++    }
++
++    private static String localized(final @Nullable JsonObject translations) {
++        if (translations == null) {
++            return "";
++        }
++        final String locale = Locale.getDefault().toString();
++        for (final String key : List.of(locale, locale.replace('_', '-'), "neutral", "NEUTRAL", "en_US", "en-US")) {
++            final String text = string(translations, key);
++            if (!text.isBlank()) {
++                return text;
++            }
++        }
++        return "";
++    }
++
++    public record Server(String id, String experienceId, String name, String description, String creator, String host, int port,
++                         String newsTitle, String news, String icon, String banner,
++                         List<Activity> activities) {
++
++        public boolean hasAddress() {
++            return !this.host.isBlank() && this.port > 0 && this.port <= 65535;
++        }
++
++        public String address() {
++            return this.host + ':' + this.port;
++        }
++    }
++
++    public record Activity(String title, String subtitle, String description, String image) {
++    }
++
++    public record JoinAddress(String address, String networkProtocol) { }
++
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerStatus.java b/src/main/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerStatus.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bfcb1cad29a333b739f757a5d18e4b1e03fba80
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerStatus.java
+@@ -0,0 +1,72 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++
++package com.viaversion.viafabricplus.bedrock.servers;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.io.IOException;
++import java.net.InetSocketAddress;
++import java.net.URI;
++import java.net.URISyntaxException;
++import java.util.concurrent.CompletableFuture;
++import net.raphimc.viabedrock.netty.nethernet.BedrockHttpSignaling;
++import org.jetbrains.annotations.Nullable;
++
++/** Reads optional server metadata through HTTP NetherNet signaling. */
++public final class BedrockServerStatus {
++
++    private BedrockServerStatus() {
++    }
++
++    public static CompletableFuture<@Nullable Status> ping(final BedrockServerCatalog.Server server) {
++        if (!server.hasAddress()) {
++            return CompletableFuture.completedFuture(null);
++        }
++        final InetSocketAddress address;
++        try {
++            // Validate the catalog value as a host before signaling builds a URL from it.
++            final URI endpoint = new URI("https", null, server.host(), server.port(), null, null, null);
++            if (endpoint.getPort() != server.port() || endpoint.getUserInfo() != null || !endpoint.getPath().isEmpty()) {
++                return CompletableFuture.completedFuture(null);
++            }
++            final String host = endpoint.getHost();
++            final String name = host.startsWith("[") ? host.substring(1, host.length() - 1) : host;
++            address = InetSocketAddress.createUnresolved(name, server.port());
++        } catch (URISyntaxException | IllegalArgumentException exception) {
++            return CompletableFuture.completedFuture(null);
++        }
++        final long start = System.nanoTime();
++        return BedrockHttpSignaling.requestJoinInfo(address).handle((response, error) -> {
++            if (error != null || response.statusCode() / 100 != 2 || response.body().isBlank()) {
++                return null;
++            }
++            try {
++                return parse(response.body(), (System.nanoTime() - start) / 1_000_000L);
++            } catch (IOException exception) {
++                return null;
++            }
++        });
++    }
++
++    static Status parse(final String body, final long latency) throws IOException {
++        try {
++            final JsonObject info = JsonParser.parseString(body).getAsJsonObject();
++            final int players = info.get("players").getAsInt();
++            final int maxPlayers = info.get("maxPlayers").getAsInt();
++            if (players < 0 || maxPlayers < 0 || players > maxPlayers) {
++                throw new IllegalArgumentException("Invalid player counts");
++            }
++            return new Status(players, maxPlayers, latency, info.get("name").getAsString(), info.get("version").getAsString());
++        } catch (RuntimeException exception) {
++            throw new IOException("Bedrock server sent invalid HTTP status metadata", exception);
++        }
++    }
++
++    public record Status(int players, int maxPlayers, long latencyMillis, String motd, String version) {
++    }
++
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockServerPingsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockServerPingsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8a29972e103a13c23ae0061ef3e2141efe69592
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/BedrockServerPingsTest.java
+@@ -0,0 +1,45 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen;
++
++import com.viaversion.viafabricplus.bedrock.servers.BedrockServerCatalog.Server;
++import com.viaversion.viafabricplus.bedrock.servers.BedrockServerStatus.Status;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.CompletableFuture;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockServerPingsTest {
++
++    @Test
++    void serversPingedDuringAFailedCatalogRefreshArePingedAgain() {
++        final List<CompletableFuture<Status>> started = new ArrayList<>();
++        final var pings = new BedrockServerPings(_ -> {
++            final var reply = new CompletableFuture<Status>();
++            started.add(reply);
++            return reply;
++        }, Runnable::run);
++        final var catalog = List.of(new Server("hive", "hive", "The Hive", "", "", "geo.hivebedrock.network", 19132,
++            "", "", "", "", List.of()));
++
++        pings.ping(catalog);
++        pings.ping(catalog);
++        assertEquals(1, started.size(), "one ping in flight per server");
++
++        // A refresh starts while the ping is in flight, then fails and keeps the old catalog.
++        pings.restart();
++        started.getFirst().complete(new Status(1, 10, 20, "stale", "1.26.60"));
++        assertNull(pings.status("hive"));
++
++        pings.ping(catalog);
++        assertEquals(2, started.size());
++        final var status = new Status(2, 10, 25, "current", "1.26.60");
++        started.get(1).complete(status);
++        assertEquals(status, pings.status("hive"));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerCatalogTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerCatalogTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..be4b6507448a2816bbc23c2f971466117319d11e
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerCatalogTest.java
+@@ -0,0 +1,70 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.servers;
++
++import com.google.gson.JsonParser;
++import java.io.IOException;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++class BedrockServerCatalogTest {
++
++    @Test
++    void keepsHostedAndDirectExperiencesTogetherInCatalogOrderRegardlessOfLegacyRank() throws Exception {
++        final var response = JsonParser.parseString("""
++            {"data":{"Items":[
++              {"Id":"hosted","Title":{"NEUTRAL":"Hosted"},"DisplayProperties":{"url":"","experienceId":"world"}},
++              {"Id":"direct","Title":{"NEUTRAL":"Direct"},"DisplayProperties":{"url":"example.test","port":19132}},
++              {"Id":"legacy","Title":{"NEUTRAL":"Legacy"},"DisplayProperties":{"rank":3}}
++            ]}}
++            """).getAsJsonObject();
++
++        final var servers = BedrockServerCatalog.parse(response);
++        assertEquals(3, servers.size());
++        assertEquals("world", servers.getFirst().experienceId());
++        assertFalse(servers.getFirst().hasAddress());
++        assertEquals("example.test:19132", servers.get(1).address());
++        assertEquals("legacy", servers.getLast().experienceId());
++    }
++
++    @Test
++    void creatorNetherNetJoinsKeepTheNetworkIdWithoutAnIpAddressOrPort() throws Exception {
++        final var response = JsonParser.parseString("""
++            {"result":{"networkProtocol":"NetherNet_JsonRpc","netherNetId":"12345678-1234-1234-1234-123456789abc",
++              "destinationInfo":{"experienceName":"Example"}}}
++            """).getAsJsonObject();
++        final var join = BedrockServerCatalog.parseJoin(response);
++        assertEquals("12345678-1234-1234-1234-123456789abc", join.address());
++        assertEquals("NetherNet_JsonRpc", join.networkProtocol());
++    }
++
++    @Test
++    void httpNetherNetJoinsUseTheSignalingHostAndPort() throws Exception {
++        final var response = JsonParser.parseString("""
++            {"result":{"networkProtocol":"NetherNet","ipV4Address":"example.test","port":19132}}
++            """).getAsJsonObject();
++        final var join = BedrockServerCatalog.parseJoin(response);
++        assertEquals("nethernet://example.test:19132", join.address());
++        assertEquals("NetherNet", join.networkProtocol());
++    }
++
++    @Test
++    void socketJoinsRetainTheirAdvertisedPort() throws Exception {
++        final var response = JsonParser.parseString("""
++            {"result":{"ipV4Address":"127.0.0.1","port":19132}}
++            """).getAsJsonObject();
++        assertEquals("127.0.0.1:19132", BedrockServerCatalog.parseJoin(response).address());
++    }
++
++    @Test
++    void aNetherNetJoinCannotUseAnIpFallbackWhenTheNetworkIdIsMissing() {
++        final var response = JsonParser.parseString("""
++            {"result":{"networkProtocol":"NetherNet_JsonRpc","ipV4Address":"127.0.0.1","port":19132}}
++            """).getAsJsonObject();
++        assertThrows(IOException.class, () -> BedrockServerCatalog.parseJoin(response));
++    }
++
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerStatusTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerStatusTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..153e121b7b6bd4a6d29723bda73e24f5fac8ecfc
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/servers/BedrockServerStatusTest.java
+@@ -0,0 +1,62 @@
++package com.viaversion.viafabricplus.bedrock.servers;
++
++import java.io.BufferedReader;
++import java.io.DataInputStream;
++import java.io.InputStreamReader;
++import java.net.InetAddress;
++import java.net.ServerSocket;
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.concurrent.TimeUnit;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockServerStatusTest {
++
++    @Test
++    void triesTlsBeforeReadingMetadataFromAPlaintextOnlyServer() throws Exception {
++        final String body = "{\"players\":2,\"maxPlayers\":8,\"name\":\"Local world\",\"version\":\"1.26.70\"}";
++        final var status = pingPlaintextServer(body);
++        assertNotNull(status);
++        assertEquals(2, status.players());
++        assertEquals(8, status.maxPlayers());
++        assertEquals("Local world", status.motd());
++        assertEquals("1.26.70", status.version());
++    }
++
++    @Test
++    void treatsEmptyAndInvalidServerMetadataAsUnavailable() throws Exception {
++        assertNull(pingPlaintextServer(""));
++        assertNull(pingPlaintextServer("{\"players\":9,\"maxPlayers\":8,\"name\":\"Test\",\"version\":\"1.26.70\"}"));
++    }
++
++    private static BedrockServerStatus.Status pingPlaintextServer(final String body) throws Exception {
++        try (final var listener = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))) {
++            listener.setSoTimeout(5000);
++            final var server = new BedrockServerCatalog.Server("local", "local", "Local", "", "", "127.0.0.1",
++                listener.getLocalPort(), "", "", "", "", List.of());
++            final var ping = BedrockServerStatus.ping(server);
++            try (final var tls = listener.accept()) {
++                tls.setSoTimeout(5000);
++                final var input = new DataInputStream(tls.getInputStream());
++                assertEquals(22, input.readUnsignedByte(), "TLS handshake");
++                input.skipNBytes(2);
++                input.skipNBytes(input.readUnsignedShort());
++                // Fatal handshake_failure, as returned by plaintext-only BDS.
++                tls.getOutputStream().write(new byte[]{21, 3, 3, 0, 2, 2, 40});
++            }
++            try (final var http = listener.accept()) {
++                http.setSoTimeout(5000);
++                final var input = new BufferedReader(new InputStreamReader(http.getInputStream(), StandardCharsets.US_ASCII));
++                assertEquals("GET /v1/join HTTP/1.1", input.readLine());
++                while (!input.readLine().isEmpty()) {
++                    // Consume the request headers.
++                }
++                http.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Length: " + body.length() + "\r\n\r\n" + body)
++                    .getBytes(StandardCharsets.US_ASCII));
++            }
++            return ping.get(5, TimeUnit.SECONDS);
++        }
++    }
++}

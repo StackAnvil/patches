@@ -1,0 +1,1147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:35 +0200
+Subject: [PATCH] feat(audio): play pack audio and captions
+
+Decode audio streams and apply volume envelopes and caption settings during playback.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4037fcc021c02b1b241a3c2eb300e0abf57c51e
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java
+@@ -0,0 +1,70 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import net.minecraft.client.sounds.AudioStream;
++
++import javax.sound.sampled.AudioFormat;
++import java.nio.ByteBuffer;
++import java.util.ArrayDeque;
++
++/** Repeats whole PCM frames without duplicating the sample, and tracks queued OpenAL frames. */
++public final class BedrockPcmStream implements AudioStream {
++    private final byte[] pcm;
++    private final AudioFormat format;
++    private final int frameCount;
++    private final int loops;
++    private final long end;
++    private final ArrayDeque<Integer> queued = new ArrayDeque<>();
++    private long cursor, processed;
++    private boolean closed;
++
++    BedrockPcmStream(final byte[] pcm, final AudioFormat format, final int loops, final float offset) {
++        if (pcm.length == 0 || pcm.length % format.getFrameSize() != 0 || loops < -1
++                || !Float.isFinite(offset) || offset < 0) throw new IllegalArgumentException("Invalid sound playback bounds");
++        this.pcm = pcm;
++        this.format = format;
++        this.frameCount = pcm.length / format.getFrameSize();
++        this.loops = loops;
++        this.end = loops == -1 ? Long.MAX_VALUE : (loops + 1L) * this.frameCount;
++        this.cursor = this.processed = Math.min(this.frameCount, (long) (offset * format.getSampleRate()));
++    }
++
++    @Override public AudioFormat getFormat() { return this.format; }
++
++    @Override
++    public ByteBuffer read(final int requested) {
++        if (requested < 0) throw new IllegalArgumentException("Negative PCM buffer size");
++        final int frames = this.closed ? 0 : (int) Math.min(requested / this.format.getFrameSize(), this.end - this.cursor);
++        if (frames == 0) return null;
++        final ByteBuffer bytes = ByteBuffer.allocateDirect(frames * this.format.getFrameSize());
++        int remaining = frames;
++        while (remaining > 0) {
++            final int start = (int) (this.cursor % this.frameCount);
++            final int count = Math.min(remaining, this.frameCount - start);
++            bytes.put(this.pcm, start * this.format.getFrameSize(), count * this.format.getFrameSize());
++            this.cursor += count;
++            remaining -= count;
++        }
++        if (frames > 0) this.queued.addLast(frames);
++        return bytes.flip();
++    }
++
++    /** Called on the sound executor after Channel removes processed OpenAL buffers. */
++    public void processed(final int count) {
++        for (int index = 0; index < count; index++) {
++            final Integer frames = this.queued.pollFirst();
++            if (frames == null) throw new IllegalStateException("Unexpected processed PCM buffer");
++            this.processed += frames;
++        }
++    }
++
++    int remainingLoops(final int sampleOffset) {
++        return this.loops == -1 ? -1 : (int) Math.max(0, this.loops - (this.processed + Math.max(0, sampleOffset)) / this.frameCount);
++    }
++
++    @Override public void close() { this.closed = true; }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerSounds.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerSounds.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e8074ee81147889ecc4681784d53e9557cd7a816
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerSounds.java
+@@ -0,0 +1,69 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.resources.sounds.SimpleSoundInstance;
++import net.minecraft.client.resources.sounds.SoundInstance;
++import net.minecraft.resources.Identifier;
++import net.minecraft.sounds.SoundSource;
++import net.minecraft.util.RandomSource;
++import net.raphimc.viabedrock.api.model.SoundPlaybackMessage;
++
++import java.io.IOException;
++import java.util.List;
++import java.util.concurrent.ThreadLocalRandom;
++
++/** Resolves transported server samples, already licensed assets, or the mapped Java fallback. */
++final class BedrockServerSounds {
++    private BedrockServerSounds() {}
++
++    record Caption(String key, String text) {}
++
++    static Caption caption(final SoundPlaybackMessage.Play play, final String locale) throws IOException {
++        final var resources = BedrockServerResources.library();
++        final var nativeSound = resources.soundDefinition(play.sound().name());
++        if (nativeSound != null) {
++            final String key = nativeSound.subtitle();
++            return key.isEmpty() ? null : new Caption(key, resources.translate(key, locale));
++        }
++        if (play.fallback().isEmpty()) return null;
++        final var mapped = Minecraft.getInstance().getSoundManager().getSoundEvent(Identifier.parse(play.fallback()));
++        if (mapped == null || mapped.getSubtitle() == null) return null;
++        final String text = mapped.getSubtitle().getString();
++        return new Caption(text, text);
++    }
++
++    static BedrockBuiltinAssets.Contents.ResolvedSound resolve(final SoundPlaybackMessage.Play play) throws IOException {
++        try {
++            final var nativeSound = BedrockServerResources.library().soundEvent(play.sound().name(), bound -> ThreadLocalRandom.current().nextInt(bound),
++                    play.sound().volume(), play.sound().pitch(), false);
++            if (nativeSound != null) return nativeSound;
++        } catch (IOException unavailable) {
++            if (play.fallback().isEmpty()) throw unavailable;
++        }
++        if (play.fallback().isEmpty()) return null;
++        final var minecraft = Minecraft.getInstance();
++        final var categories = SoundSource.values();
++        final var category = play.category() >= 0 && play.category() < categories.length ? categories[play.category()] : SoundSource.MASTER;
++        final var request = new SimpleSoundInstance(Identifier.parse(play.fallback()), category, 1, 1, RandomSource.create(),
++                false, 0, SoundInstance.Attenuation.LINEAR, 0, 0, 0, false);
++        if (!request.resolveAndSelectSound(minecraft.getSoundManager())) return null;
++        final var definition = request.getSoundEvent();
++        final var sound = request.getSound();
++        if (sound == null) return null;
++        final byte[] bytes;
++        try (var input = minecraft.getResourceManager().getResourceOrThrow(sound.getPath()).open()) {
++            bytes = input.readNBytes(BedrockBuiltinAssets.MAX_FILE_BYTES + 1);
++        }
++        final var sample = new BedrockSoundEvent.Sample(sound.getPath().toString(), request.getVolume(), request.getPitch(),
++                1, sound.shouldStream(), true, true, true);
++        final var event = new BedrockSoundEvent(category.getName(), definition.getSubtitle() == null ? "" : definition.getSubtitle().getString(),
++                1, sound.getAttenuationDistance(play.sound().volume()), false, List.of(sample));
++        return new BedrockBuiltinAssets.Contents.ResolvedSound(event,
++                event.select(_ -> 0, play.sound().volume(), play.sound().pitch(), false), BedrockSoundFile.read(bytes));
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundCaptions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundCaptions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2e980defaff5629f1e8ae1278df65cb0cc667dd
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundCaptions.java
+@@ -0,0 +1,146 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import com.mojang.blaze3d.audio.ListenerTransform;
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import com.viaversion.viafabricplus.bedrock.settings.base.CaptionPosition;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.network.chat.Component;
++import net.minecraft.util.FormattedCharSequence;
++import net.minecraft.world.phys.Vec3;
++import net.raphimc.viabedrock.api.model.SoundCaptions;
++import net.raphimc.viabedrock.api.model.SoundPlaybackMessage;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.ArrayBlockingQueue;
++import java.util.concurrent.ThreadPoolExecutor;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.atomic.AtomicLong;
++
++/** Client pose, asynchronous caption metadata lookup, and native caption HUD presentation. */
++public final class BedrockSoundCaptions {
++    private static final SoundCaptions STATE = new SoundCaptions();
++    private static final AtomicLong GENERATION = new AtomicLong();
++    private static final ThreadPoolExecutor LOOKUP = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
++            new ArrayBlockingQueue<>(256), Thread.ofPlatform().daemon().name("Bedrock caption lookup").factory(),
++            new ThreadPoolExecutor.DiscardPolicy());
++
++    private BedrockSoundCaptions() {}
++
++    static void accept(final SoundPlaybackMessage.Play play, final ListenerTransform listener) {
++        final var source = play.sound().positionEighths();
++        submit(play.sound().name(), play.sound().volume(),
++                new Position3f(source.x() / 8F, source.y() / 8F, source.z() / 8F), listener,
++                locale -> BedrockServerSounds.caption(play, locale));
++    }
++
++    static void accept(final BedrockResourceLibrary resources, final BedrockResourceLibrary.LevelSound sound,
++                       final Position3f source, final ListenerTransform listener) {
++        submit(sound.name(), sound.volume(), source, listener, locale -> {
++            final var definition = resources.soundDefinition(sound.name());
++            if (definition == null || definition.subtitle().isEmpty()) return null;
++            final String key = definition.subtitle();
++            return new BedrockServerSounds.Caption(key, resources.translate(key, locale));
++        });
++    }
++
++    private static void submit(final String event, final float volume, final Position3f source,
++                               final ListenerTransform listener, final CaptionLookup lookup) {
++        final var minecraft = Minecraft.getInstance();
++        final var settings = ViaFabricPlusBedrock.impl().settings();
++        if (!settings.captions().isActive() || !(volume > 0) || event.isEmpty()) return;
++        final boolean hideAmbient = settings.hideAmbientCaptions().isActive();
++        final int duration = settings.captionDuration().value().millis();
++        final String locale = minecraft.options.languageCode;
++        final Position3f player = minecraft.player == null ? Position3f.ZERO : position(minecraft.player.position());
++        // Individual particle sound events use the native unmarked local-emitter path.
++        final var direction = SoundCaptions.direction(source, player, position(listener.forward()), position(listener.up()), false);
++        final long generation = GENERATION.get();
++        LOOKUP.execute(() -> {
++            try {
++                final var caption = lookup.caption(locale);
++                if (caption == null || !SoundCaptions.admits(event, caption.key(), volume, true, hideAmbient)) return;
++                minecraft.execute(() -> {
++                    if (GENERATION.get() == generation && minecraft.level != null) {
++                        STATE.refresh(caption.text(), direction, false, duration);
++                    }
++                });
++            } catch (Exception error) {
++                ViaFabricPlusBedrock.impl().logger().warn("Could not load Bedrock sound caption {}", event, error);
++            }
++        });
++    }
++
++    @FunctionalInterface
++    private interface CaptionLookup {
++        BedrockServerSounds.Caption caption(String locale) throws IOException;
++    }
++
++    private static Position3f position(final Vec3 position) {
++        return new Position3f((float) position.x, (float) position.y, (float) position.z);
++    }
++
++    public static void clear() {
++        GENERATION.incrementAndGet();
++        LOOKUP.getQueue().clear();
++        STATE.clear();
++    }
++
++    public static void render(final GuiGraphicsExtractor graphics) {
++        STATE.advance(System.nanoTime());
++        final var minecraft = Minecraft.getInstance();
++        final var settings = ViaFabricPlusBedrock.impl().settings();
++        if (minecraft.level == null || minecraft.gui.hud.isHidden() || !settings.captions().isActive()) return;
++        final var captions = STATE.visible(settings.hideOwnCaptions().isActive());
++        if (captions.isEmpty()) return;
++        final int width = Math.max(1, (int) (graphics.guiWidth() * .3F));
++        final int left = graphics.guiWidth() - width - 50;
++        final int maxHeight = (int) (graphics.guiHeight() * .3F);
++        final var font = minecraft.font;
++        final int lineHeight = font.lineHeight + (int) (font.lineHeight * minecraft.options.chatLineSpacing().get()) + 2;
++        final var rows = new ArrayList<Row>();
++        int height = 0;
++        for (final var caption : captions) {
++            final var lines = font.split(Component.literal(caption.text()), Math.max(1, width - 18));
++            final int rowHeight = Math.max(1, lines.size()) * lineHeight;
++            rows.add(new Row(caption, lines, rowHeight));
++            height += rowHeight;
++        }
++        final boolean bottom = settings.captionPosition().value()
++                == CaptionPosition.BOTTOM_RIGHT;
++        final int top = bottom ? graphics.guiHeight() - Math.min(height, maxHeight) - 50 : 50;
++        graphics.enableScissor(left, top, left + width, top + maxHeight);
++        int y = top;
++        for (final var row : rows) {
++            final float opacity = row.caption.opacity();
++            final int alpha = (int) (255 * opacity);
++            if (alpha >= 4) {
++                final int background = (int) (alpha * minecraft.options.textBackgroundOpacity().get()) << 24;
++                final int color = alpha << 24 | 0xFFFFFF;
++                graphics.fill(left, y, left + width, y + row.height, background);
++                for (int index = 0; index < row.lines.size(); index++) {
++                    final var line = row.lines.get(index);
++                    graphics.text(font, line, left + (width - font.width(line)) / 2, y + index * lineHeight + 1, color, true);
++                }
++                if (!row.caption.ownSound()) {
++                    final int arrowY = y + (row.height - font.lineHeight) / 2;
++                    if (row.caption.direction() == SoundCaptions.Direction.LEFT) graphics.text(font, "<", left + 2, arrowY, color, true);
++                    else if (row.caption.direction() == SoundCaptions.Direction.RIGHT) graphics.text(font, ">", left + width - font.width(">") - 2, arrowY, color, true);
++                }
++            }
++            y += row.height;
++            if (y >= top + maxHeight) break;
++        }
++        graphics.disableScissor();
++    }
++
++    private record Row(SoundCaptions.Caption caption, List<FormattedCharSequence> lines, int height) {}
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundEnvelope.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundEnvelope.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..17d67df6a6afa02646ae66a5b8ed18f604ee448f
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundEnvelope.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++/** Volume requests and fades remain relative to the selected sample's authored gain. */
++final class BedrockSoundEnvelope {
++    private float start, target;
++    private long begins;
++    private double duration;
++
++    BedrockSoundEnvelope(final float volume) { this.set(volume); }
++
++    void set(final float volume) {
++        this.start = this.target = finite(volume);
++        this.duration = 0;
++    }
++
++    void fade(final float seconds, final float volume, final long now) {
++        final float next = finite(volume);
++        if (!Float.isFinite(seconds) || seconds < 0) throw new IllegalArgumentException("Invalid sound fade duration");
++        this.start = this.volume(now);
++        this.target = next;
++        this.begins = now;
++        this.duration = seconds * 1_000_000_000D;
++    }
++
++    float volume(final long now) {
++        if (this.duration == 0) return this.target;
++        final double amount = Math.clamp((now - this.begins) / this.duration, 0, 1);
++        return (float) (this.start + (this.target - this.start) * amount);
++    }
++
++    private static float finite(final float volume) {
++        if (!Float.isFinite(volume) || volume < 0) throw new IllegalArgumentException("Invalid sound volume");
++        return volume;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0881b9d002e0a997da32e0516e404697e0bcde62
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
+@@ -0,0 +1,432 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import com.mojang.blaze3d.audio.Channel;
++import com.mojang.blaze3d.audio.Library;
++import com.mojang.blaze3d.audio.SoundBuffer;
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockChannelAccess;
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockSoundEngine;
++import com.viaversion.viafabricplus.bedrock.injection.mixin.features.sound.MixinBedrockChannel;
++import com.viaversion.viafabricplus.bedrock.injection.mixin.features.sound.MixinBedrockSoundManager;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.sounds.AudioStream;
++import net.minecraft.client.sounds.ChannelAccess;
++import net.minecraft.client.sounds.SoundEngine;
++import net.minecraft.sounds.SoundSource;
++import net.raphimc.viabedrock.api.model.SoundPlaybackMessage;
++import net.raphimc.viabedrock.api.model.SoundListenerRange;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.model.SoundUpdate;
++import net.minecraft.world.phys.Vec3;
++import org.lwjgl.openal.AL;
++import org.lwjgl.openal.AL10;
++import org.lwjgl.openal.AL11;
++
++import javax.sound.sampled.AudioFormat;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.util.ArrayDeque;
++import java.util.Arrays;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ThreadLocalRandom;
++import java.util.concurrent.atomic.AtomicInteger;
++import java.util.concurrent.atomic.AtomicLong;
++
++/** Bedrock PCM channels in the client's existing audio device and listener. */
++public final class BedrockSoundPlayback {
++    private static final long MAX_ACTIVE_PCM_BYTES = 128L * 1024 * 1024;
++    private static final Map<String, SoundSource> CATEGORIES = Map.of(
++            "ambient", SoundSource.AMBIENT, "block", SoundSource.BLOCKS,
++            "hostile", SoundSource.HOSTILE, "neutral", SoundSource.NEUTRAL,
++            "player", SoundSource.PLAYERS, "record", SoundSource.RECORDS,
++            "weather", SoundSource.WEATHER, "music", SoundSource.MUSIC, "ui", SoundSource.MASTER);
++    private static final Map<SoundEngine, State> STATES = new ConcurrentHashMap<>();
++    private static final ExecutorService DECODER = Executors.newSingleThreadExecutor(
++            Thread.ofPlatform().daemon().name("Bedrock sound decoder").factory());
++
++    private BedrockSoundPlayback() {}
++
++    static void play(final BedrockResourceLibrary resources, final String event, final Vec3 position) {
++        // The native attached-sound backend snapshots position once and uses 2/1.
++        play(event, position, () -> resources.soundEvent(event, bound -> ThreadLocalRandom.current().nextInt(bound), 2, 1, false));
++    }
++
++    static void playLevel(final BedrockResourceLibrary resources, final String event, final Vec3 position) {
++        final var sound = resources.levelSound(event, ThreadLocalRandom.current());
++        if (sound == null) return;
++        final Minecraft minecraft = Minecraft.getInstance();
++        final SoundEngine engine = ((MixinBedrockSoundManager) minecraft.getSoundManager()).viaFabricPlusBedrock$engine();
++        final var listener = engine.getListenerTransform();
++        final Vec3 listenerPosition = listener.position();
++        final var source = new Position3f((float) position.x, (float) position.y, (float) position.z);
++        if (!SoundListenerRange.passes(source,
++                new Position3f((float) listenerPosition.x, (float) listenerPosition.y, (float) listenerPosition.z), sound.volume())) return;
++        BedrockSoundCaptions.accept(resources, sound, source, listener);
++        play(sound.name(), position, () -> resources.soundEvent(sound.name(),
++                bound -> ThreadLocalRandom.current().nextInt(bound), sound.volume(), sound.pitch(), false));
++    }
++
++    private static void play(final String event, final Vec3 position, final Resolver resolver) {
++        play(event, position, resolver, null);
++    }
++
++    private static void play(final String event, final Vec3 position, final Resolver resolver, final ServerRequest request) {
++        final Minecraft minecraft = Minecraft.getInstance();
++        final SoundEngine engine = ((MixinBedrockSoundManager) minecraft.getSoundManager()).viaFabricPlusBedrock$engine();
++        final var access = (IBedrockSoundEngine) engine;
++        if (!access.viaFabricPlusBedrock$isLoaded()) return;
++        if (request != null) {
++            final Vec3 listener = engine.getListenerTransform().position();
++            if (!request.play.sound().passesListenerRange((float) listener.x, (float) listener.y, (float) listener.z)) return;
++            BedrockSoundCaptions.accept(request.play, engine.getListenerTransform());
++        }
++        final State state = STATES.computeIfAbsent(engine, _ -> new State());
++        if (state.abandoned) return;
++        if (request != null) {
++            request.musicGeneration = state.musicStops.get();
++            state.requests.add(request);
++            final Long id = request.play.sound().serverHandle();
++            if (id != null) {
++                final ServerRequest replaced = state.handles.put(id, request);
++                if (replaced != null) cancel(state, replaced);
++            }
++        }
++        if (state.pending.incrementAndGet() > 32) { state.pending.decrementAndGet(); cancel(state, request); return; }
++        final long generation = state.generation.get();
++        final long animationGeneration = state.animationGeneration.get();
++        DECODER.execute(() -> {
++            try {
++                if (!current(state, generation, animationGeneration, request)) return;
++                final var sound = resolver.resolve();
++                if (sound == null || request != null && request.musicGeneration != state.musicStops.get()
++                        && sound.event().category().equals("music")) { cancel(state, request); return; }
++                final int size = sound.audio().pcm().length;
++                // Reserve before queuing onto the client: decoded requests count toward the cap too.
++                if (state.bytes.addAndGet(size) > MAX_ACTIVE_PCM_BYTES) { state.bytes.addAndGet(-size); cancel(state, request); return; }
++                minecraft.execute(() -> {
++                    if (!current(state, generation, animationGeneration, request) || !access.viaFabricPlusBedrock$isLoaded()) {
++                        state.bytes.addAndGet(-size);
++                        return;
++                    }
++                    final ChannelAccess channels = access.viaFabricPlusBedrock$channels();
++                    channels.createHandle(sound.selection().sample().stream() ? Library.Pool.STREAMING : Library.Pool.STATIC)
++                            .whenComplete((handle, error) -> {
++                                if (error != null || handle == null) {
++                                    state.bytes.addAndGet(-size);
++                                    cancel(state, request);
++                                    if (error != null) ViaFabricPlusBedrock.impl().logger()
++                                            .warn("Could not allocate Bedrock animation sound channel", error);
++                                    return;
++                                }
++                                if (!current(state, generation, animationGeneration, request)) {
++                                    ((IBedrockChannelAccess) channels).viaFabricPlusBedrock$release(
++                                            handle, () -> state.bytes.addAndGet(-size));
++                                    return;
++                                }
++                                handle.execute(channel -> {
++                                    if (!current(state, generation, animationGeneration, request)) {
++                                        ((IBedrockChannelAccess) channels).viaFabricPlusBedrock$release(
++                                                handle, () -> state.bytes.addAndGet(-size));
++                                        return;
++                                    }
++                                    start(state, handle, channel, sound, position, access, request);
++                                });
++                            });
++                });
++            } catch (Exception error) {
++                cancel(state, request);
++                ViaFabricPlusBedrock.impl().logger().warn("Could not load Bedrock animation sound {}", event, error);
++            } finally {
++                state.pending.decrementAndGet();
++            }
++        });
++    }
++
++    public static void accept(final SoundPlaybackMessage message) {
++        if (message instanceof SoundPlaybackMessage.Play play) {
++            final var position = play.sound().positionEighths();
++            play(play.sound().name(), new Vec3(position.x() / 8D, position.y() / 8D, position.z() / 8D),
++                    () -> BedrockServerSounds.resolve(play), new ServerRequest(play));
++        } else if (message instanceof SoundPlaybackMessage.Update update) {
++            STATES.values().forEach(state -> {
++                final ServerRequest request = state.handles.get(update.handle());
++                if (request == null) return;
++                if (update.event() instanceof SoundUpdate.Stop) { cancel(state, request); return; }
++                synchronized (request) {
++                    if (request.cancelled) return;
++                    if (request.handle == null) {
++                        if (request.commands.size() >= 256) cancel(state, request);
++                        else request.commands.addLast(update.event());
++                    } else request.handle.execute(channel -> {
++                        if (!request.cancelled) apply(state, request, channel, update.event());
++                    });
++                }
++            });
++        } else if (message instanceof SoundPlaybackMessage.Stop stop) {
++            STATES.values().forEach(state -> {
++                if (stop.music()) state.musicStops.incrementAndGet();
++                state.requests.forEach(request -> {
++                    if (stop.all() || request.play.sound().name().equals(stop.name())
++                            || stop.music() && (request.play.category() == SoundSource.MUSIC.ordinal()
++                            || request.sound != null && request.sound.event().category().equals("music"))) cancel(state, request);
++                });
++            });
++        }
++    }
++
++    public static void stopServer() {
++        BedrockSoundCaptions.clear();
++        STATES.values().forEach(state -> state.requests.forEach(request -> cancel(state, request)));
++        BedrockServerResources.clear();
++    }
++
++    private static boolean current(final State state, final long generation, final long animationGeneration, final ServerRequest request) {
++        return state.generation.get() == generation && (request == null
++                ? state.animationGeneration.get() == animationGeneration : !request.cancelled);
++    }
++
++    private static void cancel(final State state, final ServerRequest request) {
++        if (request == null) return;
++        request.cancelled = true;
++        state.requests.remove(request);
++        if (request.play.sound().serverHandle() != null) state.handles.remove(request.play.sound().serverHandle(), request);
++        if (request.handle != null) request.handle.execute(Channel::stop);
++    }
++
++    private static void apply(final State state, final ServerRequest request, final Channel channel, final SoundUpdate.Event event) {
++        try {
++            if (event instanceof SoundUpdate.Volume volume) request.envelope.set(volume.volume());
++            else if (event instanceof SoundUpdate.Fade fade) request.envelope.fade(fade.duration(), fade.targetVolume(), System.nanoTime());
++            else if (event instanceof SoundUpdate.Pitch pitch) {
++                if (!Float.isFinite(pitch.pitch()) || pitch.pitch() <= 0) return;
++                channel.setPitch(pitch.pitch() * request.sound.selection().sample().pitch());
++            } else if (event instanceof SoundUpdate.Pause) {
++                request.paused = true;
++                channel.pause();
++            } else if (event instanceof SoundUpdate.Resume) {
++                request.paused = false;
++                if (!state.paused || state.pauseExceptions.contains(request.voice.category)) channel.unpause();
++            } else if (event instanceof SoundUpdate.Seek seek) {
++                if (!Float.isFinite(seek.seconds()) || seek.seconds() < 0) return;
++                final int loops = request.stream.remainingLoops(AL10.alGetSourcei(request.voice.source, AL11.AL_SAMPLE_OFFSET));
++                final var audio = request.sound.audio();
++                channel.stop();
++                ((MixinBedrockChannel) channel).viaFabricPlusBedrock$removeProcessedBuffers();
++                request.stream.close();
++                request.stream = new BedrockPcmStream(audio.pcm(), request.stream.getFormat(), loops, seek.seconds());
++                channel.attachBufferStream(request.stream);
++                channel.play();
++                if (request.paused || state.paused && !state.pauseExceptions.contains(request.voice.category)) channel.pause();
++            }
++            volume(channel, request.voice, (IBedrockSoundEngine) ((MixinBedrockSoundManager) Minecraft.getInstance().getSoundManager()).viaFabricPlusBedrock$engine());
++        } catch (RuntimeException invalid) {
++            ViaFabricPlusBedrock.impl().logger().warn("Could not apply server sound control", invalid);
++        }
++    }
++
++    private static final class ServerRequest {
++        private final SoundPlaybackMessage.Play play;
++        private final BedrockSoundEnvelope envelope;
++        private final ArrayDeque<SoundUpdate.Event> commands = new ArrayDeque<>();
++        private volatile boolean cancelled, paused;
++        private long musicGeneration;
++        private volatile ChannelAccess.ChannelHandle handle;
++        private volatile BedrockBuiltinAssets.Contents.ResolvedSound sound;
++        private Voice voice;
++        private BedrockPcmStream stream;
++
++        private ServerRequest(final SoundPlaybackMessage.Play play) {
++            this.play = play;
++            this.envelope = new BedrockSoundEnvelope(play.sound().volume());
++        }
++    }
++
++    @FunctionalInterface
++    private interface Resolver {
++        BedrockBuiltinAssets.Contents.ResolvedSound resolve() throws IOException;
++    }
++
++    private static void start(
++            final State state, final ChannelAccess.ChannelHandle handle, final Channel channel,
++            final BedrockBuiltinAssets.Contents.ResolvedSound sound, final Vec3 position,
++            final IBedrockSoundEngine engine, final ServerRequest request) {
++        final var audio = sound.audio();
++        final var selection = sound.selection();
++        final SoundSource category = sound.event().group(CATEGORIES, SoundSource.MASTER);
++        final AudioFormat format = new AudioFormat(audio.sampleRate(), 16, audio.channels(), true, false);
++        SoundBuffer buffer = null;
++        try {
++            if (request != null) {
++                request.stream = new BedrockPcmStream(audio.pcm(), format, request.play.sound().loopCount(),
++                        request.play.sound().playbackPosition() == null ? 0 : request.play.sound().playbackPosition());
++                channel.attachBufferStream(request.stream);
++            } else if (selection.sample().stream()) {
++                channel.attachBufferStream(new PcmStream(audio.pcm(), format));
++            } else {
++                final ByteBuffer pcm = ByteBuffer.allocateDirect(audio.pcm().length);
++                pcm.put(audio.pcm()).flip();
++                buffer = new SoundBuffer(pcm, format);
++                channel.attachStaticBuffer(buffer);
++            }
++            channel.setPitch(selection.pitch());
++            channel.setLooping(false);
++            channel.setRelative(!selection.positional());
++            channel.setSelfPosition(selection.positional() ? position : Vec3.ZERO);
++            final int source = ((MixinBedrockChannel) channel).viaFabricPlusBedrock$source();
++            if (selection.positional()) {
++                final var attenuation = sound.event().attenuation(BedrockSoundEvent.Rolloff.INVERSE);
++                AL10.alSourcei(source, AL10.AL_DISTANCE_MODEL,
++                        attenuation.rolloff() == BedrockSoundEvent.Rolloff.INVERSE
++                                ? AL10.AL_INVERSE_DISTANCE_CLAMPED : AL11.AL_LINEAR_DISTANCE_CLAMPED);
++                AL10.alSourcef(source, AL10.AL_REFERENCE_DISTANCE, attenuation.minimum());
++                AL10.alSourcef(source, AL10.AL_MAX_DISTANCE, attenuation.maximum());
++                AL10.alSourcef(source, AL10.AL_ROLLOFF_FACTOR, 1);
++            } else channel.disableAttenuation();
++            final Voice voice = new Voice(buffer, audio.pcm().length, category, selection.volume(), source, request);
++            state.voices.put(handle, voice);
++            channel.play();
++            if (request != null) {
++                synchronized (request) {
++                    request.voice = voice;
++                    request.sound = sound;
++                    request.handle = handle;
++                    if (request.cancelled) channel.stop();
++                    else while (!request.commands.isEmpty()) apply(state, request, channel, request.commands.removeFirst());
++                }
++            }
++            volume(channel, voice, engine);
++            if (state.paused && !state.pauseExceptions.contains(category) || request != null && request.paused) channel.pause();
++        } catch (RuntimeException error) {
++            state.voices.remove(handle);
++            cancel(state, request);
++            final SoundBuffer failedBuffer = buffer;
++            ((IBedrockChannelAccess) engine.viaFabricPlusBedrock$channels()).viaFabricPlusBedrock$release(handle, () -> {
++                if (failedBuffer != null) failedBuffer.discardAlBuffer();
++                state.bytes.addAndGet(-audio.pcm().length);
++            });
++            ViaFabricPlusBedrock.impl().logger().warn("Could not start Bedrock animation sound", error);
++        }
++    }
++
++    private static void volume(final Channel channel, final Voice voice, final IBedrockSoundEngine engine) {
++        final float raw = voice.request == null ? voice.volume
++                : voice.request.envelope.volume(System.nanoTime()) * voice.request.sound.selection().sample().volume();
++        final float gain = raw * engine.viaFabricPlusBedrock$categoryGain(1, voice.category);
++        AL10.alSourcef(voice.source, AL10.AL_MAX_GAIN,
++                AL.getCapabilities().AL_SOFT_gain_clamp_ex ? Math.max(1, gain) : 1);
++        channel.setVolume(gain);
++    }
++
++    public static void tick(final SoundEngine engine) {
++        final State state = STATES.get(engine);
++        if (state == null) return;
++        final var access = (IBedrockSoundEngine) engine;
++        state.voices.forEach((handle, voice) -> {
++            if (handle.isStopped()) {
++                if (state.voices.remove(handle, voice)) {
++                    discardAfterRelease(access.viaFabricPlusBedrock$channels(), handle, voice.buffer);
++                    state.bytes.addAndGet(-voice.bytes);
++                    cancel(state, voice.request);
++                }
++            } else handle.execute(channel -> volume(channel, voice, access));
++        });
++    }
++
++    /**
++     * Vanilla marks a handle stopped before its sound thread deletes the OpenAL source. Deleting a
++     * static buffer that a source still holds fails with AL_INVALID_OPERATION and leaks the buffer, so
++     * queue the deletion behind that release on the same single-threaded sound executor.
++     */
++    static void discardAfterRelease(final ChannelAccess channels, final ChannelAccess.ChannelHandle handle,
++                                    final SoundBuffer buffer) {
++        if (buffer != null) ((IBedrockChannelAccess) channels).viaFabricPlusBedrock$release(handle, buffer::discardAlBuffer);
++    }
++
++    /** Called after vanilla releases every channel, while its OpenAL context still exists. */
++    public static void cleared(final SoundEngine engine) {
++        final State state = STATES.remove(engine);
++        if (state == null) return;
++        state.generation.incrementAndGet();
++        state.requests.forEach(request -> cancel(state, request));
++        BedrockServerResources.clear();
++        state.voices.values().forEach(voice -> { if (voice.buffer != null) voice.buffer.discardAlBuffer(); });
++        state.voices.clear();
++    }
++
++    /** The emergency path has already destroyed the audio context; do not call OpenAL. */
++    public static void abandoned(final SoundEngine engine) {
++        final State state = STATES.computeIfAbsent(engine, _ -> new State());
++        state.abandoned = true;
++        state.generation.incrementAndGet();
++        state.requests.forEach(request -> request.cancelled = true);
++        state.requests.clear();
++        state.handles.clear();
++        BedrockServerResources.clear();
++        state.voices.clear();
++    }
++
++    public static void stop() {
++        STATES.values().forEach(state -> {
++            state.animationGeneration.incrementAndGet();
++            state.voices.forEach((handle, voice) -> { if (voice.request == null) handle.execute(Channel::stop); });
++        });
++    }
++
++    public static void pause(final SoundEngine engine, final SoundSource[] exceptions) {
++        final State state = STATES.computeIfAbsent(engine, _ -> new State());
++        state.paused = true;
++        state.pauseExceptions = Set.copyOf(Arrays.asList(exceptions));
++        state.voices.forEach((handle, voice) -> {
++            if (!state.pauseExceptions.contains(voice.category)) handle.execute(Channel::pause);
++        });
++    }
++
++    public static void resume(final SoundEngine engine) {
++        final State state = STATES.get(engine);
++        if (state != null) { state.paused = false; state.pauseExceptions = Set.of(); }
++        // Vanilla resumes all channels; restore restrictions from independent server pause commands.
++        if (state != null) state.requests.forEach(request -> {
++            if (request.paused && request.handle != null) request.handle.execute(Channel::pause);
++        });
++    }
++
++    private static final class State {
++        private final AtomicLong generation = new AtomicLong(), animationGeneration = new AtomicLong(), musicStops = new AtomicLong(), bytes = new AtomicLong();
++        private final Set<ServerRequest> requests = ConcurrentHashMap.newKeySet();
++        private final Map<Long, ServerRequest> handles = new ConcurrentHashMap<>();
++        private final AtomicInteger pending = new AtomicInteger();
++        private final Map<ChannelAccess.ChannelHandle, Voice> voices = new ConcurrentHashMap<>();
++        private volatile boolean paused, abandoned;
++        private volatile Set<SoundSource> pauseExceptions = Set.of();
++    }
++
++    private record Voice(SoundBuffer buffer, int bytes, SoundSource category, float volume, int source, ServerRequest request) {}
++
++    private static final class PcmStream implements AudioStream {
++        private final AudioFormat format;
++        private byte[] pcm;
++        private int cursor;
++
++        private PcmStream(final byte[] pcm, final AudioFormat format) { this.pcm = pcm; this.format = format; }
++        @Override public AudioFormat getFormat() { return this.format; }
++        @Override public ByteBuffer read(final int requested) {
++            if (requested < 0) throw new IllegalArgumentException("Negative PCM buffer size");
++            final int frames = requested / this.format.getFrameSize();
++            final int count = this.pcm == null ? 0
++                    : Math.min(frames * this.format.getFrameSize(), this.pcm.length - this.cursor);
++            final ByteBuffer bytes = ByteBuffer.allocateDirect(count);
++            if (count > 0) { bytes.put(this.pcm, this.cursor, count); this.cursor += count; }
++            return bytes.flip();
++        }
++        @Override public void close() { this.pcm = null; }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockChannelAccess.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockChannelAccess.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..08369d6ab0fb120f8de5a53d95954a623fbcf72d
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockChannelAccess.java
+@@ -0,0 +1,12 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.access;
++
++import net.minecraft.client.sounds.ChannelAccess;
++
++public interface IBedrockChannelAccess {
++    void viaFabricPlusBedrock$release(ChannelAccess.ChannelHandle handle, Runnable cleanup);
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockSoundEngine.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockSoundEngine.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc4c03845e0490725c6ce03da31770fd6d1ede4d
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/access/IBedrockSoundEngine.java
+@@ -0,0 +1,15 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.access;
++
++import net.minecraft.client.sounds.ChannelAccess;
++import net.minecraft.sounds.SoundSource;
++
++public interface IBedrockSoundEngine {
++    boolean viaFabricPlusBedrock$isLoaded();
++    ChannelAccess viaFabricPlusBedrock$channels();
++    float viaFabricPlusBedrock$categoryGain(float volume, SoundSource source);
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/sound/MixinBedrockChannel.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/sound/MixinBedrockChannel.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..12e7853248708fcad9dea7d7390ad5b3168ac5fb
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/sound/MixinBedrockChannel.java
+@@ -0,0 +1,17 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.sound;
++
++import com.mojang.blaze3d.audio.Channel;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.gen.Accessor;
++import org.spongepowered.asm.mixin.gen.Invoker;
++
++@Mixin(Channel.class)
++public interface MixinBedrockChannel {
++    @Accessor("source") int viaFabricPlusBedrock$source();
++    @Invoker("removeProcessedBuffers") int viaFabricPlusBedrock$removeProcessedBuffers();
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/sound/MixinBedrockSoundManager.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/sound/MixinBedrockSoundManager.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..05b8f8ae674874881ad060da0c1c3fa09f1aaf57
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/sound/MixinBedrockSoundManager.java
+@@ -0,0 +1,16 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.sound;
++
++import net.minecraft.client.sounds.SoundEngine;
++import net.minecraft.client.sounds.SoundManager;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.gen.Accessor;
++
++@Mixin(SoundManager.class)
++public interface MixinBedrockSoundManager {
++    @Accessor("soundEngine") SoundEngine viaFabricPlusBedrock$engine();
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/CaptionDuration.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/CaptionDuration.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..611087047283cc1d962fe832c2c20447c5134da5
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/CaptionDuration.java
+@@ -0,0 +1,27 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.settings.base;
++
++import com.viaversion.viafabricplus.api.settings.base.EnumSetting;
++import java.util.Locale;
++import net.minecraft.network.chat.Component;
++
++public enum CaptionDuration implements EnumSetting.EnumValue {
++    ONE_SECOND(1000), ONE_AND_A_HALF_SECONDS(1500), TWO_SECONDS(2000), TWO_AND_A_HALF_SECONDS(2500),
++    THREE_SECONDS(3000), THREE_AND_A_HALF_SECONDS(3500), FOUR_SECONDS(4000);
++
++    private final int millis;
++
++    CaptionDuration(final int millis) { this.millis = millis; }
++
++    public int millis() { return this.millis; }
++
++    @Override
++    public Component component() {
++        return Component.translatable("bedrock_settings.viafabricplus.caption_duration.seconds",
++                String.format(Locale.ROOT, "%.1f", this.millis / 1000F));
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/CaptionPosition.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/CaptionPosition.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b7eba6c43a74c4ed87f1c189f9da8a16146c31c7
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/CaptionPosition.java
+@@ -0,0 +1,19 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.settings.base;
++
++import com.viaversion.viafabricplus.api.settings.base.EnumSetting;
++import java.util.Locale;
++import net.minecraft.network.chat.Component;
++
++public enum CaptionPosition implements EnumSetting.EnumValue {
++    TOP_RIGHT, BOTTOM_RIGHT;
++
++    @Override
++    public Component component() {
++        return Component.translatable("bedrock_settings.viafabricplus.caption_position." + name().toLowerCase(Locale.ROOT));
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
+index f2def64a7cea24bd54a78714448b9d5b5ee375d7..3ee154403357ad9d083fa34a701ee357704194c9 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
+@@ -21,8 +21,13 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.settings.impl;
+ 
++import com.viaversion.viafabricplus.bedrock.settings.base.CaptionDuration;
++import com.viaversion.viafabricplus.bedrock.settings.base.CaptionPosition;
++
++
+ import com.viaversion.viafabricplus.ViaFabricPlus;
+ import com.viaversion.viafabricplus.api.settings.base.BooleanSetting;
++import com.viaversion.viafabricplus.api.settings.base.EnumSetting;
+ import com.viaversion.viafabricplus.api.settings.base.SettingGroup;
+ import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
+ import com.viaversion.viafabricplus.bedrock.settings.base.ActionSetting;
+@@ -37,6 +42,13 @@ import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ public final class BedrockSettings {
+ 
+     private final BooleanSetting replaceDefaultPort;
++    private final BooleanSetting muteEmoteChat;
++    private final BooleanSetting alwaysUseJavaHand;
++    private final BooleanSetting captions;
++    private final BooleanSetting hideOwnCaptions;
++    private final BooleanSetting hideAmbientCaptions;
++    private final EnumSetting<CaptionDuration> captionDuration;
++    private final EnumSetting<CaptionPosition> captionPosition;
+ 
+     public BedrockSettings() {
+         final SettingGroup group = ViaFabricPlus.api().settings().register("bedrock");
+@@ -45,6 +57,13 @@ public final class BedrockSettings {
+             () -> Component.translatable("bedrock_settings.viafabricplus.dressing_room.open"),
+             () -> new BedrockDressingRoomScreen().open(Minecraft.getInstance().gui.screen())));
+         this.replaceDefaultPort = group.registerBoolean("replace_default_port", true);
++        this.muteEmoteChat = group.registerBoolean("mute_emote_chat", false);
++        this.alwaysUseJavaHand = group.registerBoolean("always_use_java_hand", false);
++        this.captions = group.registerBoolean("captions", false);
++        this.hideOwnCaptions = group.registerBoolean("hide_own_captions", false);
++        this.hideAmbientCaptions = group.registerBoolean("hide_ambient_captions", false);
++        this.captionDuration = group.registerEnum("caption_duration", CaptionDuration.ONE_AND_A_HALF_SECONDS);
++        this.captionPosition = group.registerEnum("caption_position", CaptionPosition.TOP_RIGHT);
+     }
+ 
+     private static Component accountName() {
+@@ -64,8 +83,22 @@ public final class BedrockSettings {
+         }
+     }
+ 
++    public BooleanSetting captions() { return this.captions; }
++    public BooleanSetting hideOwnCaptions() { return this.hideOwnCaptions; }
++    public BooleanSetting hideAmbientCaptions() { return this.hideAmbientCaptions; }
++    public EnumSetting<CaptionDuration> captionDuration() { return this.captionDuration; }
++    public EnumSetting<CaptionPosition> captionPosition() { return this.captionPosition; }
++
+     public BooleanSetting replaceDefaultPort() {
+         return this.replaceDefaultPort;
+     }
+ 
++    public BooleanSetting alwaysUseJavaHand() {
++        return this.alwaysUseJavaHand;
++    }
++
++    public BooleanSetting muteEmoteChat() {
++        return this.muteEmoteChat;
++    }
++
+ }
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStreamTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStreamTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1aa8e733a68510c18d1fc75c1e8092f1eaa4a531
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStreamTest.java
+@@ -0,0 +1,63 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import org.junit.jupiter.api.Test;
++
++import javax.sound.sampled.AudioFormat;
++import java.nio.ByteOrder;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertNull;
++
++class BedrockPcmStreamTest {
++    private static final AudioFormat FORMAT = new AudioFormat(1000, 16, 1, true, false);
++    private static final byte[] SAMPLE = {1, 0, 2, 0, 3, 0};
++
++    @Test
++    void finiteLoopsPreserveFrameAlignmentAndOffset() {
++        final var stream = new BedrockPcmStream(SAMPLE, FORMAT, 2, 0.001F);
++        final var first = stream.read(5).order(ByteOrder.LITTLE_ENDIAN);
++        assertEquals(4, first.remaining());
++        assertEquals(2, first.getShort());
++        assertEquals(3, first.getShort());
++        stream.processed(1);
++        assertEquals(1, stream.remainingLoops(0));
++        final var remaining = stream.read(100).order(ByteOrder.LITTLE_ENDIAN);
++        assertEquals(12, remaining.remaining());
++        for (int loop = 0; loop < 2; loop++) {
++            for (int frame = 1; frame <= 3; frame++) assertEquals(frame, remaining.getShort());
++        }
++        assertNull(stream.read(100));
++    }
++
++    @Test
++    void infiniteAndLargeLoopCountsDoNotDuplicateSampleStorage() {
++        for (final int loops : new int[]{-1, Integer.MAX_VALUE}) {
++            final var stream = new BedrockPcmStream(SAMPLE, FORMAT, loops, 0);
++            final var bytes = stream.read(120).order(ByteOrder.LITTLE_ENDIAN);
++            for (int frame = 0; frame < 60; frame++) assertEquals(frame % 3 + 1, bytes.getShort());
++            stream.processed(1);
++            assertEquals(loops == -1 ? -1 : Integer.MAX_VALUE - 20, stream.remainingLoops(0));
++            stream.close();
++            assertNull(stream.read(120));
++        }
++    }
++
++    @Test
++    void remainingLoopsUsePlayedFramesInsteadOfPrefetchedFrames() {
++        final var stream = new BedrockPcmStream(SAMPLE, FORMAT, 100, 0);
++        stream.read(120);
++        stream.read(120);
++        assertEquals(100, stream.remainingLoops(0));
++        stream.processed(1);
++        assertEquals(80, stream.remainingLoops(0));
++        assertEquals(78, stream.remainingLoops(6));
++        assertThrows(IllegalArgumentException.class, () -> stream.read(-1));
++        assertThrows(IllegalArgumentException.class, () -> new BedrockPcmStream(SAMPLE, FORMAT, -2, 0));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundEnvelopeTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundEnvelopeTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c44a276c37f8baa639a981a58279e15267f4773d
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundEnvelopeTest.java
+@@ -0,0 +1,30 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++class BedrockSoundEnvelopeTest {
++    @Test
++    void replacementFadesStartAtCurrentGainAndVolumeCancelsFade() {
++        final var volume = new BedrockSoundEnvelope(1);
++        volume.fade(2, 0.2F, 0);
++        assertEquals(1, volume.volume(-1));
++        assertEquals(0.6F, volume.volume(1_000_000_000L), 0.000001F);
++        volume.fade(1, 1, 1_000_000_000L);
++        assertEquals(0.8F, volume.volume(1_500_000_000L), 0.000001F);
++        assertEquals(1, volume.volume(3_000_000_000L));
++        volume.set(0.3F);
++        assertEquals(0.3F, volume.volume(3_500_000_000L));
++        volume.fade(0, 0, 3_500_000_000L);
++        assertEquals(0, volume.volume(3_500_000_000L));
++        assertThrows(IllegalArgumentException.class, () -> volume.fade(Float.NaN, 1, 0));
++        assertThrows(IllegalArgumentException.class, () -> volume.set(Float.POSITIVE_INFINITY));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..50c39fb1b18ce0176b7e2b44b4de132be6829855
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
+@@ -0,0 +1,31 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import com.mojang.blaze3d.audio.SoundBuffer;
++import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockChannelAccess;
++import net.minecraft.client.sounds.ChannelAccess;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import static org.mockito.Mockito.*;
++
++final class BedrockSoundPlaybackTest {
++
++    @Test
++    void stoppedStaticVoicesDeleteTheirBufferOnlyAfterTheSoundThreadReleasesTheSource() {
++        final var channels = mock(ChannelAccess.class, withSettings().extraInterfaces(IBedrockChannelAccess.class));
++        final var handle = mock(ChannelAccess.ChannelHandle.class);
++        final var buffer = mock(SoundBuffer.class);
++        BedrockSoundPlayback.discardAfterRelease(channels, handle, buffer);
++        verify(buffer, never()).discardAlBuffer();
++        final var cleanup = ArgumentCaptor.forClass(Runnable.class);
++        verify((IBedrockChannelAccess) channels).viaFabricPlusBedrock$release(eq(handle), cleanup.capture());
++        cleanup.getValue().run();
++        verify(buffer).discardAlBuffer();
++    }
++
++}

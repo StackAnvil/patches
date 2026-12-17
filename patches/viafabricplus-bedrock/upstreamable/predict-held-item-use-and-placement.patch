@@ -1,0 +1,400 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 28 Oct 2026 03:36:18 +0100
+Subject: [PATCH] feat(items): predict held item use and placement
+
+Calculate placement paths and encode use predictions before applying input hooks.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BlockPlacementPath.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BlockPlacementPath.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..875fa4a4f6a93a0822639d68142ffd90c9b0f7a3
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BlockPlacementPath.java
+@@ -0,0 +1,121 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.input;
++
++import net.minecraft.core.BlockPos;
++import net.minecraft.core.Direction;
++import net.minecraft.world.phys.BlockHitResult;
++import net.minecraft.world.phys.HitResult;
++import net.minecraft.world.phys.Vec3;
++
++/** Selects each held build target from the last build position, an established line and the player's motion. */
++public final class BlockPlacementPath {
++    private BlockPos previous;
++    private BlockPos next;
++    private Direction direction;
++    private boolean succeeded;
++
++    public void attempted(final BlockPos position, final boolean success, final boolean outsideHeight, final boolean sneaking) {
++        // Sneaking freezes the line: it neither starts nor advances, but attempts still record their position.
++        if (!sneaking && this.next == null && this.succeeded && this.previous != null && this.previous.distManhattan(position) == 1) {
++            final BlockPos delta = position.subtract(this.previous);
++            this.direction = Direction.getNearest(delta, Direction.UP);
++            this.next = position.immutable();
++        }
++        if (!sneaking && success && position.equals(this.next)) {
++            this.next = position.relative(this.direction);
++        }
++        // Ordinary failure preserves the last build position; an attempt outside the build height records it.
++        if (success || outsideHeight) {
++            this.previous = position.immutable();
++        }
++        this.succeeded |= success;
++    }
++
++    public boolean active() {
++        return this.next != null;
++    }
++
++    /**
++     * Native held repeat 14376b8d0 retargets a block hit. A line builds only when the ray crosses its next cell.
++     * Before a line, motion above 0.1 blocks per tick builds on its dominant face, from the last build position
++     * or, while sneaking, from the hit block.
++     */
++    public BlockHitResult select(final Vec3 origin, final BlockHitResult hit, final Vec3 motion, final boolean sneaking) {
++        if (this.next != null) {
++            return this.lineHit(origin, hit);
++        }
++        final Direction face = this.succeeded ? motionFace(motion) : null;
++        return face == null ? hit : hit.withPosition(sneaking ? hit.getBlockPos() : this.previous).withDirection(face);
++    }
++
++    /** Native clips an air or entity aim against the next cell too; the visible hit keeps its world location. */
++    public BlockHitResult lineHit(final Vec3 origin, final HitResult hit) {
++        if (this.next == null || !intersects(this.next, origin, hit.getLocation())) {
++            return null;
++        }
++        final BlockPos support = this.next.relative(this.direction.getOpposite());
++        return hit instanceof BlockHitResult block && block.getType() == HitResult.Type.BLOCK
++            ? block.withPosition(support).withDirection(this.direction)
++            : new BlockHitResult(hit.getLocation(), this.direction, support, false);
++    }
++
++    // Native compares squared float motion with 0.01 (14f0b7770); ties fall through to the Z axis.
++    static Direction motionFace(final Vec3 motion) {
++        final float x = (float) motion.x;
++        final float y = (float) motion.y;
++        final float z = (float) motion.z;
++        if (z * z + (x * x + y * y) <= .01F) {
++            return null;
++        }
++        final float ax = Math.abs(x);
++        final float ay = Math.abs(y);
++        final float az = Math.abs(z);
++        if (ay > ax && ay > az) {
++            return y > 0F ? Direction.UP : Direction.DOWN;
++        }
++        if (ax > ay && ax > az) {
++            return x > 0F ? Direction.EAST : Direction.WEST;
++        }
++        return z > 0F ? Direction.SOUTH : Direction.NORTH;
++    }
++
++    // Native 1.26.60.5 segment/box SAT uses float midpoints, half extents and 0.0001 cross-axis tolerance.
++    static boolean intersects(final BlockPos cell, final Vec3 origin, final Vec3 end) {
++        final float ox = (float) origin.x;
++        final float oy = (float) origin.y;
++        final float oz = (float) origin.z;
++        final float dx = ((float) end.x - ox) * .5F;
++        final float dy = ((float) end.y - oy) * .5F;
++        final float dz = ((float) end.z - oz) * .5F;
++        final float minX = cell.getX();
++        final float minY = cell.getY();
++        final float minZ = cell.getZ();
++        final float maxX = minX + 1F;
++        final float maxY = minY + 1F;
++        final float maxZ = minZ + 1F;
++        final float ex = (maxX - minX) * .5F;
++        final float ey = (maxY - minY) * .5F;
++        final float ez = (maxZ - minZ) * .5F;
++        final float x = (ox + dx) - (maxX + minX) * .5F;
++        final float y = (oy + dy) - (maxY + minY) * .5F;
++        final float z = (oz + dz) - (maxZ + minZ) * .5F;
++        final float ax = Math.abs(dx);
++        final float ay = Math.abs(dy);
++        final float az = Math.abs(dz);
++        return Math.abs(x) <= ax + ex && Math.abs(y) <= ay + ey && Math.abs(z) <= az + ez
++                && Math.abs(dy * z - y * dz) <= ay * ez + ey * az + .0001F
++                && Math.abs(dz * x - dx * z) <= az * ex + ax * ez + .0001F
++                && Math.abs(dx * y - dy * x) <= ax * ey + ay * ex + .0001F;
++    }
++
++    public void clear() {
++        this.previous = null;
++        this.next = null;
++        this.direction = null;
++        this.succeeded = false;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BlockUsePayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BlockUsePayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..52df66bed9de4fb059bd63793ce6e6d588ced159
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BlockUsePayload.java
+@@ -0,0 +1,24 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.input;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.PlayerBlockUse;
++
++public record BlockUsePayload(PlayerBlockUse use) implements CustomPacketPayload {
++    public static final Type<BlockUsePayload> TYPE = new Type<>(Identifier.parse(PlayerBlockUse.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, BlockUsePayload> CODEC = CustomPacketPayload.codec(
++        (payload, buffer) -> PlayerBlockUse.TYPE.write(buffer, payload.use),
++        buffer -> new BlockUsePayload(PlayerBlockUse.TYPE.read(buffer)));
++
++    @Override
++    public Type<BlockUsePayload> type() {
++        return TYPE;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BlockUsePredictionPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BlockUsePredictionPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3ee51e7836153a382f00a0be5d54c260f988fefc
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BlockUsePredictionPayload.java
+@@ -0,0 +1,33 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.input;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.BlockUsePrediction;
++
++public record BlockUsePredictionPayload(BlockUsePrediction use, boolean withAirAdmission) implements CustomPacketPayload {
++    public static final Type<BlockUsePredictionPayload> TYPE = new Type<>(Identifier.parse(BlockUsePrediction.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, BlockUsePredictionPayload> CODEC = CustomPacketPayload.codec(
++        (payload, buffer) -> BlockUsePrediction.TYPE.write(buffer, payload.use),
++        buffer -> new BlockUsePredictionPayload(BlockUsePrediction.TYPE.read(buffer)));
++
++    public static final Type<BlockUsePredictionPayload> AIR_TYPE = new Type<>(Identifier.parse(BlockUsePrediction.AIR_CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, BlockUsePredictionPayload> AIR_CODEC = CustomPacketPayload.codec(
++        (payload, buffer) -> BlockUsePrediction.AIR_TYPE.write(buffer, payload.use),
++        buffer -> new BlockUsePredictionPayload(BlockUsePrediction.AIR_TYPE.read(buffer), true));
++
++    public BlockUsePredictionPayload(final BlockUsePrediction use) {
++        this(use, false);
++    }
++
++    @Override
++    public Type<BlockUsePredictionPayload> type() {
++        return this.withAirAdmission ? AIR_TYPE : TYPE;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/ItemUsePredictionPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/ItemUsePredictionPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b4e787754d77baa809cc7c2e7045e4f5b02af50
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/ItemUsePredictionPayload.java
+@@ -0,0 +1,24 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.input;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.ItemUsePrediction;
++
++public record ItemUsePredictionPayload(ItemUsePrediction prediction) implements CustomPacketPayload {
++    public static final Type<ItemUsePredictionPayload> TYPE = new Type<>(Identifier.parse(ItemUsePrediction.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, ItemUsePredictionPayload> CODEC = CustomPacketPayload.codec(
++        (payload, buffer) -> ItemUsePrediction.TYPE.write(buffer, payload.prediction),
++        buffer -> new ItemUsePredictionPayload(ItemUsePrediction.TYPE.read(buffer)));
++
++    @Override
++    public Type<ItemUsePredictionPayload> type() {
++        return TYPE;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/inventory/TrapdoorPlacement.java b/src/main/java/com/viaversion/viafabricplus/bedrock/inventory/TrapdoorPlacement.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a2e79375334f4401bff12aec285a922a8c0cc21
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/inventory/TrapdoorPlacement.java
+@@ -0,0 +1,55 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.inventory;
++
++import net.minecraft.core.Direction;
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.level.block.TrapDoorBlock;
++import net.minecraft.world.phys.Vec3;
++import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.block.state.properties.Half;
++
++/** Placement orientation survives changes to the hit face and selected trapdoor material. */
++public final class TrapdoorPlacement {
++    private Direction facing;
++    private Half half;
++    private BlockPos support;
++    private Vec3 initialHit;
++
++    public boolean active() {
++        return this.facing != null;
++    }
++
++    public void remember(final BlockState state, final BlockPos support, final Vec3 hit) {
++        if (!this.active() && state.getBlock() instanceof TrapDoorBlock) {
++            this.facing = state.getValue(TrapDoorBlock.FACING);
++            this.half = state.getValue(TrapDoorBlock.HALF);
++            this.support = support.immutable();
++            this.initialHit = hit;
++        }
++    }
++
++    public boolean allows(final BlockPos target, final BlockState state) {
++        return !this.active() || state.getBlock() instanceof TrapDoorBlock || target.equals(this.support);
++    }
++
++    public BlockState apply(final BlockState state) {
++        return this.active() && state.getBlock() instanceof TrapDoorBlock
++            ? state.setValue(TrapDoorBlock.FACING, this.facing).setValue(TrapDoorBlock.HALF, this.half) : state;
++    }
++
++    // Native held snapping reuses the first world hit, even outside the current target cube.
++    public Vec3 clickPosition(final BlockPos target, final Vec3 hit) {
++        return (this.active() ? this.initialHit : hit).subtract(Vec3.atLowerCornerOf(target));
++    }
++
++    public void clear() {
++        this.facing = null;
++        this.half = null;
++        this.support = null;
++        this.initialHit = null;
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/inventory/TrapdoorPlacementTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/inventory/TrapdoorPlacementTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..76b54765b08de8811b5eb627d7410e2ceb6dfbd1
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/inventory/TrapdoorPlacementTest.java
+@@ -0,0 +1,100 @@
++package com.viaversion.viafabricplus.bedrock.inventory;
++
++import net.minecraft.SharedConstants;
++import net.minecraft.core.Direction;
++import net.minecraft.core.BlockPos;
++import net.minecraft.server.Bootstrap;
++import net.minecraft.world.level.block.Blocks;
++import net.minecraft.world.level.block.TrapDoorBlock;
++import net.minecraft.world.phys.Vec3;
++import net.minecraft.world.level.block.state.properties.Half;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class TrapdoorPlacementTest {
++    @BeforeAll
++    static void initializeBlocks() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++    }
++
++    @Test
++    void preservesTheFirstFacingAndHalfAcrossMaterialsWithoutReplacingOtherProperties() {
++        final var placement = new TrapdoorPlacement();
++        placement.remember(Blocks.OAK_TRAPDOOR.defaultBlockState()
++            .setValue(TrapDoorBlock.FACING, Direction.SOUTH).setValue(TrapDoorBlock.HALF, Half.TOP), BlockPos.ZERO, Vec3.ZERO);
++        final var birch = Blocks.BIRCH_TRAPDOOR.defaultBlockState()
++            .setValue(TrapDoorBlock.FACING, Direction.WEST).setValue(TrapDoorBlock.HALF, Half.BOTTOM)
++            .setValue(TrapDoorBlock.WATERLOGGED, true).setValue(TrapDoorBlock.POWERED, true).setValue(TrapDoorBlock.OPEN, true);
++        placement.remember(birch, BlockPos.ZERO, Vec3.ZERO);
++        final var result = placement.apply(birch);
++        assertTrue(result.is(Blocks.BIRCH_TRAPDOOR));
++        assertEquals(Direction.SOUTH, result.getValue(TrapDoorBlock.FACING));
++        assertEquals(Half.TOP, result.getValue(TrapDoorBlock.HALF));
++        assertTrue(result.getValue(TrapDoorBlock.WATERLOGGED));
++        assertTrue(result.getValue(TrapDoorBlock.POWERED));
++        assertTrue(result.getValue(TrapDoorBlock.OPEN));
++    }
++
++    @Test
++    void releaseAllowsTheNextPlacementToChooseItsOwnOrientation() {
++        final var placement = new TrapdoorPlacement();
++        placement.remember(Blocks.OAK_TRAPDOOR.defaultBlockState(), BlockPos.ZERO, Vec3.ZERO);
++        placement.clear();
++        final var next = Blocks.BIRCH_TRAPDOOR.defaultBlockState()
++            .setValue(TrapDoorBlock.FACING, Direction.EAST).setValue(TrapDoorBlock.HALF, Half.TOP);
++        assertFalse(placement.active());
++        assertSame(next, placement.apply(next));
++        placement.remember(next, BlockPos.ZERO, Vec3.ZERO);
++        assertEquals(Direction.EAST, placement.apply(Blocks.OAK_TRAPDOOR.defaultBlockState()).getValue(TrapDoorBlock.FACING));
++    }
++
++    @Test
++    void ordinaryBlocksNeitherStartNorInheritTrapdoorOrientation() {
++        final var placement = new TrapdoorPlacement();
++        final var stone = Blocks.STONE.defaultBlockState();
++        placement.remember(stone, BlockPos.ZERO, Vec3.ZERO);
++        assertFalse(placement.active());
++        placement.remember(Blocks.OAK_TRAPDOOR.defaultBlockState(), BlockPos.ZERO, Vec3.ZERO);
++        assertSame(stone, placement.apply(stone));
++        placement.remember(stone, new BlockPos(5, 8, 9), new Vec3(5.5, 8.5, 9.5));
++        assertTrue(placement.active());
++        assertEquals(Vec3.ZERO, placement.clickPosition(BlockPos.ZERO, new Vec3(1, 2, 3)));
++    }
++    @Test
++    void continuationUsesTrapdoorsOrTheOriginalSupportUntilRelease() {
++        final var placement = new TrapdoorPlacement();
++        final var support = new BlockPos(2, 65, 4);
++        final var other = new BlockPos(5, 64, 8);
++        placement.remember(Blocks.OAK_TRAPDOOR.defaultBlockState(), support, Vec3.atLowerCornerOf(support));
++        assertTrue(placement.allows(support, Blocks.STONE.defaultBlockState()));
++        assertTrue(placement.allows(other, Blocks.BIRCH_TRAPDOOR.defaultBlockState()));
++        assertFalse(placement.allows(other, Blocks.STONE.defaultBlockState()));
++        assertFalse(placement.allows(other, Blocks.CHEST.defaultBlockState()));
++        placement.clear();
++        assertTrue(placement.allows(other, Blocks.CHEST.defaultBlockState()));
++    }
++
++    @Test
++    void continuationKeepsTheInitialWorldHitEvenOutsideTheNewTargetsCube() {
++        final var placement = new TrapdoorPlacement();
++        final var support = new BlockPos(2, 65, 4);
++        final var firstHit = new Vec3(2.5, 65.625, 4);
++        final var nextTarget = new BlockPos(2, 65, 3);
++        final var laterHit = new Vec3(2.25, 65.8125, 3.5);
++        assertEquals(new Vec3(0.25, 0.8125, 0.5), placement.clickPosition(nextTarget, laterHit));
++        placement.remember(Blocks.OAK_TRAPDOOR.defaultBlockState(), support, firstHit);
++        assertEquals(new Vec3(0.5, 0.625, 1), placement.clickPosition(nextTarget, laterHit));
++        placement.remember(Blocks.BIRCH_TRAPDOOR.defaultBlockState(), nextTarget, laterHit);
++        assertEquals(new Vec3(2.5, 0.625, 1), placement.clickPosition(new BlockPos(0, 65, 3), laterHit));
++        placement.clear();
++        final var released = placement.clickPosition(nextTarget, laterHit);
++        assertEquals(0.25, released.x);
++        assertEquals(0.8125, released.y);
++        assertEquals(0.5, released.z);
++    }
++
++
++}

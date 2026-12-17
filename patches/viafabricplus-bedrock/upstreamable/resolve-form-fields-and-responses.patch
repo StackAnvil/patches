@@ -1,0 +1,750 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:36 +0200
+Subject: [PATCH] feat(forms): resolve form fields and responses
+
+Keep form values and dialogue payloads independent of screen selection.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockActionFormSource.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockActionFormSource.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e37211afaa662b97e6999ab6776f60fe430926de
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockActionFormSource.java
+@@ -0,0 +1,65 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.form;
++
++import com.viaversion.viaversion.libs.gson.JsonElement;
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import java.util.Set;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.atomic.AtomicBoolean;
++import java.util.function.Function;
++import net.raphimc.viabedrock.api.resourcepack.ui.ServerFormUi;
++
++/**
++ * An action form resolved against its downloaded button images. Native forms publish {@code 'loading'} as a URL
++ * button texture until its image downloads and keep it when the download fails, so authored loading indicators
++ * stay visible for missing images.
++ */
++final class BedrockActionFormSource {
++    private final ServerFormUi resolver;
++    private final JsonObject form;
++    private final Set<String> loaded = ConcurrentHashMap.newKeySet();
++    private final AtomicBoolean changed = new AtomicBoolean();
++
++    BedrockActionFormSource(final ServerFormUi resolver, final JsonObject form, final Function<String, CompletableFuture<?>> loader) {
++        this.resolver = resolver;
++        this.form = form;
++        if (!form.has("elements") || !form.get("elements").isJsonArray()) return;
++        for (final JsonElement element : form.getAsJsonArray("elements")) {
++            final String url = url(element);
++            if (url == null) continue;
++            loader.apply(url).thenRun(() -> {
++                if (this.loaded.add(url)) this.changed.set(true);
++            });
++        }
++    }
++
++    JsonObject resolve() {
++        return this.resolver.resolve(this.form, this.loaded::contains);
++    }
++
++    BedrockFormScene scene() {
++        final JsonObject resolved = this.resolve();
++        if (resolved == null) throw new IllegalArgumentException("Unsupported native form");
++        return BedrockFormScene.parse(resolved.toString());
++    }
++
++    /** Returns true once after another image finished downloading. */
++    boolean takeChanged() {
++        return this.changed.getAndSet(false);
++    }
++
++    private static String url(final JsonElement element) {
++        if (!element.isJsonObject() || !element.getAsJsonObject().has("image")
++            || !element.getAsJsonObject().get("image").isJsonObject()) return null;
++        final JsonObject image = element.getAsJsonObject().getAsJsonObject("image");
++        if (!image.has("type") || !"url".equals(image.get("type").getAsString())
++            || !image.has("data") || !image.get("data").isJsonPrimitive()) return null;
++        final String url = image.get("data").getAsString();
++        return url.isEmpty() ? null : url;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockActionFormText.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockActionFormText.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..65cfbfdb614de7a1ee20837b9fb8bc799bc7647a
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockActionFormText.java
+@@ -0,0 +1,101 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.form;
++
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiController;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import net.minecraft.nbt.ByteArrayTag;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.nbt.ListTag;
++import net.minecraft.nbt.StringTag;
++
++/**
++ * Text values that an authored action form submits as a string array instead of a button ordinal. A native field is
++ * unset until it gains focus or text: submitting an untouched field sends {@code [null]}, while a focused or cleared
++ * field sends {@code [""]}.
++ */
++final class BedrockActionFormText implements NativeUiController.Inputs {
++    /** Null marks a field that has neither gained focus nor received text. */
++    private final String[] values;
++    private final String[] placeholders;
++    private final int[] limits;
++
++    private BedrockActionFormText(final String[] placeholders, final int[] limits) {
++        this.values = new String[limits.length];
++        this.placeholders = placeholders;
++        this.limits = limits;
++    }
++
++    /** Returns null when the scene has no submitted text values. */
++    static BedrockActionFormText parse(final String source) {
++        final var scene = JsonParser.parseString(source).getAsJsonObject();
++        if (!scene.has("text_inputs")) return null;
++        final var inputs = scene.getAsJsonArray("text_inputs");
++        if (inputs.isEmpty() || inputs.size() > 16) throw new IllegalArgumentException("Invalid action form text inputs");
++        final String[] placeholders = new String[inputs.size()];
++        final int[] limits = new int[inputs.size()];
++        for (int index = 0; index < inputs.size(); index++) {
++            final var input = inputs.get(index).getAsJsonObject();
++            final int limit = input.get("max_length").getAsBigDecimal().intValueExact();
++            if (input.get("index").getAsBigDecimal().intValueExact() != index || limit < 0 || limit > 100)
++                throw new IllegalArgumentException("Invalid action form text input");
++            limits[index] = limit;
++            placeholders[index] = input.has("placeholder") ? input.get("placeholder").getAsString() : "";
++        }
++        return new BedrockActionFormText(placeholders, limits);
++    }
++
++    @Override
++    public int maxLength(final int index) { return this.limits[this.index(index)]; }
++
++    @Override
++    public String text(final int index) {
++        final String value = this.values[this.index(index)];
++        return value == null ? "" : value;
++    }
++
++    @Override
++    public String placeholder(final int index) { return this.placeholders[this.index(index)]; }
++
++    @Override
++    public boolean setText(final int index, final String value) {
++        if (value.length() > this.maxLength(index)) throw new IllegalArgumentException("Action form text exceeds its limit");
++        // Editors call this when they gain focus, which initializes an unset field to its current text.
++        this.values[index] = value;
++        // Native search fields do not filter locally; the server answers the submitted text.
++        return false;
++    }
++
++    @Override
++    public boolean isSlider(final int index) {
++        this.index(index);
++        return false;
++    }
++
++    @Override
++    public void slide(final int index, final double fraction) { throw new IllegalArgumentException("Not a slider input"); }
++
++    @Override
++    public void adjust(final int index, final int direction) { this.index(index); }
++
++    CompoundTag response() {
++        final ListTag values = new ListTag();
++        final byte[] set = new byte[this.values.length];
++        for (int index = 0; index < this.values.length; index++) {
++            values.add(StringTag.valueOf(this.text(index)));
++            set[index] = (byte) (this.values[index] == null ? 0 : 1);
++        }
++        final CompoundTag payload = new CompoundTag();
++        payload.put("text_values", values);
++        payload.put("text_set", new ByteArrayTag(set));
++        return payload;
++    }
++
++    private int index(final int index) {
++        if (index < 0 || index >= this.values.length) throw new IllegalArgumentException("Invalid action form text input");
++        return index;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockCustomFormState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockCustomFormState.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..38f0ab25c07caba5aefd57f52b610d7aef47fd51
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockCustomFormState.java
+@@ -0,0 +1,160 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.form;
++
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiController;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiSlider;
++import com.viaversion.viaversion.libs.gson.JsonArray;
++import com.viaversion.viaversion.libs.gson.JsonElement;
++import com.viaversion.viaversion.libs.gson.JsonNull;
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import com.viaversion.viaversion.libs.gson.JsonPrimitive;
++import java.util.HashSet;
++import java.util.Set;
++import net.minecraft.nbt.CompoundTag;
++import net.raphimc.viabedrock.api.resourcepack.ui.ServerFormUi;
++
++/** Edits local input state through the same core resolver used by direct and proxy connections. */
++final class BedrockCustomFormState implements NativeUiController.Inputs {
++    private final ServerFormUi resolver;
++    private final JsonObject form;
++    private final JsonArray values;
++    private final Set<Integer> expanded = new HashSet<>();
++    private final JsonObject[] inputs;
++
++    /** Starts from the scene the same resolver produced for the form's initial values. */
++    BedrockCustomFormState(final ServerFormUi resolver, final JsonObject form,
++                           final JsonObject scene) {
++        if (scene.get("format").getAsBigDecimal().intValueExact() != 2)
++            throw new IllegalArgumentException("Unsupported custom form scene");
++        this.resolver = resolver;
++        this.form = form.deepCopy();
++        final int count = this.form.getAsJsonArray("content").size();
++        this.inputs = new JsonObject[count];
++        this.values = new JsonArray();
++        for (int i = 0; i < count; i++) this.values.add(JsonNull.INSTANCE);
++        for (final JsonElement entry : scene.getAsJsonArray("inputs")) {
++            final var input = entry.getAsJsonObject();
++            final int index = input.get("index").getAsBigDecimal().intValueExact();
++            if (index < 0 || index >= count || this.inputs[index] != null)
++                throw new IllegalArgumentException("Invalid custom form input index");
++            this.inputs[index] = input.deepCopy();
++            this.values.set(index, input.get("value").deepCopy());
++        }
++        ServerFormUi.responseValues(this.form, this.values);
++    }
++
++    BedrockFormScene scene() {
++        final var resolved = this.resolver.resolve(this.form, this.values, this.expanded);
++        if (resolved == null) throw new IllegalArgumentException("Unsupported custom form state");
++        return BedrockFormScene.parse(resolved.toString());
++    }
++
++    String type(final int index) {
++        return this.input(index).get("type").getAsString();
++    }
++
++    @Override
++    public String text(final int index) {
++        return this.values.get(index).getAsString();
++    }
++
++    @Override
++    public String placeholder(final int index) {
++        final var value = this.input(index).get("placeholder");
++        return value == null ? "" : value.getAsString();
++    }
++
++    @Override
++    public int maxLength(final int index) {
++        final var value = this.input(index).get("max_length");
++        return value == null ? 100 : value.getAsInt();
++    }
++
++    @Override
++    public boolean isSlider(final int index) {
++        return this.type(index).equals("slider") || this.type(index).equals("step_slider");
++    }
++
++    @Override
++    public boolean setText(final int index, final String value) {
++        if (!this.type(index).equals("input")) throw new IllegalArgumentException("Not a text input");
++        if (value.length() > this.maxLength(index)) throw new IllegalArgumentException("Custom form text exceeds input limit");
++        if (this.text(index).equals(value)) return false;
++        this.values.set(index, new JsonPrimitive(value));
++        return true;
++    }
++
++    void toggle(final int index) {
++        if (!this.type(index).equals("toggle")) throw new IllegalArgumentException("Not a toggle input");
++        this.values.set(index, new JsonPrimitive(!this.values.get(index).getAsBoolean()));
++    }
++
++    void expand(final int index) {
++        this.input(index);
++        if (!this.expanded.remove(index)) this.expanded.add(index);
++    }
++
++    void select(final int index, final int option) {
++        final var input = this.input(index);
++        if (!Set.of("dropdown", "step_slider").contains(this.type(index))
++                || option < 0 || option >= input.getAsJsonArray("options").size())
++            throw new IllegalArgumentException("Invalid custom form option");
++        this.values.set(index, new JsonPrimitive(option));
++        this.expanded.remove(index);
++    }
++
++    @Override
++    public void slide(final int index, final double fraction) {
++        if (!Double.isFinite(fraction)) throw new IllegalArgumentException("Non-finite slider input");
++        final var input = this.input(index);
++        final double position = Math.clamp(fraction, 0, 1);
++        if (this.type(index).equals("step_slider")) {
++            this.select(index, NativeUiSlider.stepIndex((float) position, input.getAsJsonArray("options").size()));
++        } else if (this.type(index).equals("slider")) {
++            final float min = input.get("min").getAsFloat(), max = input.get("max").getAsFloat();
++            final float step = input.get("step").getAsFloat();
++            final float units = (max - min) * (float) position / step;
++            final float rounded = (float) Math.floor((double) units + .5D);
++            this.values.set(index, new JsonPrimitive(Math.clamp(min + rounded * step, min, max)));
++        } else throw new IllegalArgumentException("Not a slider input");
++    }
++
++    @Override
++    public void adjust(final int index, final int direction) {
++        final var input = this.input(index);
++        if (Set.of("dropdown", "step_slider").contains(this.type(index)))
++            this.select(index, Math.clamp(this.values.get(index).getAsInt() + direction, 0, input.getAsJsonArray("options").size() - 1));
++        else if (this.type(index).equals("slider"))
++            this.values.set(index, new JsonPrimitive(Math.clamp(this.values.get(index).getAsFloat() + direction * input.get("step").getAsFloat(),
++                input.get("min").getAsFloat(), input.get("max").getAsFloat())));
++        else if (this.type(index).equals("toggle")) this.toggle(index);
++    }
++
++    CompoundTag response() {
++        final JsonArray validated = ServerFormUi.responseValues(this.form, this.values);
++        final CompoundTag payload = new CompoundTag();
++        for (int index = 0; index < validated.size(); index++) {
++            final var value = validated.get(index);
++            if (value.isJsonNull()) continue;
++            final String key = String.valueOf(index);
++            switch (this.type(index)) {
++                case "toggle" -> payload.putBoolean(key, value.getAsBoolean());
++                case "slider" -> payload.putFloat(key, value.getAsFloat());
++                case "dropdown", "step_slider", "input" -> payload.putString(key, value.getAsString());
++                default -> throw new IllegalArgumentException("Unsupported custom form response");
++            }
++        }
++        return payload;
++    }
++
++    private JsonObject input(final int index) {
++        if (index < 0 || index >= this.inputs.length || this.inputs[index] == null)
++            throw new IllegalArgumentException("Invalid custom form input");
++        return this.inputs[index];
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockFormScene.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockFormScene.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2367ffb9b1b4cf0394c1fe2ad7c41f213e894740
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockFormScene.java
+@@ -0,0 +1,91 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.form;
++
++import com.viaversion.viaversion.libs.gson.JsonElement;
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiRenderer;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiScene;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Set;
++import net.raphimc.viabedrock.api.resourcepack.ui.ServerFormUi;
++
++/** A bounded, core-resolved scene. Layout never interprets server response indices. */
++public record BedrockFormScene(NativeUiScene.Node root, Fallback fallback) {
++    private static final Set<String> RENDERERS = Set.of("hover_text_renderer", "live_horse_renderer", "live_player_renderer",
++        NativeUiRenderer.GRADIENT_RENDERER);
++
++    public static BedrockFormScene parse(final String json) {
++        final JsonObject scene = JsonParser.parseString(json).getAsJsonObject();
++        final Fallback fallback = fallback(scene);
++        final NativeUiScene.Node root = NativeUiScene.parse(json, RENDERERS).root();
++        validateActions(root, fallback.sourceButtonCount());
++        return new BedrockFormScene(root, fallback);
++    }
++
++    private static void validateActions(final NativeUiScene.Node node, final int count) {
++        if (node.has("action") && (node.action() < -1 || node.action() >= count))
++            throw new IllegalArgumentException("Invalid native form response index");
++        for (final var child : node.children()) validateActions(child, count);
++    }
++
++    public static Fallback fallback(final String json) {
++        return fallback(JsonParser.parseString(json).getAsJsonObject());
++    }
++
++    void validateVisibleControls() {
++        NativeUiScene.validateVisibleControls(this.root, RENDERERS);
++    }
++
++    private static Fallback fallback(final JsonObject scene) {
++        final JsonObject form = scene.getAsJsonObject("fallback");
++        if (form == null) throw new IllegalArgumentException("Missing native form fallback");
++        final List<FallbackButton> buttons = new ArrayList<>();
++        if (form.has("buttons")) {
++            final var entries = form.getAsJsonArray("buttons");
++            if (entries.size() > 1024) throw new IllegalArgumentException("Too many form buttons");
++            for (int index = 0; index < entries.size(); index++)
++                buttons.add(new FallbackButton(index, string(entries.get(index).getAsJsonObject(), "text", "")));
++        }
++        final boolean forceRenderBelow = scene.has("force_render_below") && scene.get("force_render_below").getAsBoolean();
++        final var original = new Fallback(string(form, "title", ""), string(form, "content", ""), buttons.size(), buttons, forceRenderBelow);
++        if (!scene.has("root") || !scene.get("root").isJsonObject() || !scene.has("format")) return original;
++        try {
++            // Custom forms retain their title and typed input fallback in the protocol layer.
++            if (scene.get("format").getAsInt() != 1) return original;
++            final var presentation = ServerFormUi.presentation(scene);
++            if (presentation.buttons().isEmpty() || presentation.buttons().keySet().stream()
++                    .anyMatch(index -> index < 0 || index >= original.sourceButtonCount())) return original;
++            final List<FallbackButton> projected = new ArrayList<>();
++            for (final var button : original.buttons()) {
++                final String caption = presentation.buttons().get(button.responseIndex());
++                if (caption != null) projected.add(new FallbackButton(button.responseIndex(),
++                        caption.isBlank() ? button.caption() : caption));
++            }
++            return new Fallback(presentation.title(), presentation.content(), original.sourceButtonCount(), projected, forceRenderBelow);
++        } catch (final RuntimeException unsupported) {
++            // A rejected scene can still carry an intact original form.
++            return original;
++        }
++    }
++
++    public static String string(final JsonObject properties, final String key, final String fallback) {
++        final JsonElement value = properties.get(key);
++        return value == null || !value.isJsonPrimitive() ? fallback : value.getAsString();
++    }
++
++    public record FallbackButton(int responseIndex, String caption) {}
++
++    public record Fallback(String title, String content, int sourceButtonCount, List<FallbackButton> buttons, boolean forceRenderBelow) {
++        public Fallback { buttons = List.copyOf(buttons); }
++
++        public Fallback(final String title, final String content, final int sourceButtonCount, final List<FallbackButton> buttons) {
++            this(title, content, sourceButtonCount, buttons, false);
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/NativeFormPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/NativeFormPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c59ab7c2184b5dbb163b12acf4be486b5c661907
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/NativeFormPayload.java
+@@ -0,0 +1,24 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.form;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.NativeFormMessage;
++
++public record NativeFormPayload(NativeFormMessage message) implements CustomPacketPayload {
++    public static final Type<NativeFormPayload> TYPE = new Type<>(Identifier.parse(NativeFormMessage.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, NativeFormPayload> CODEC = CustomPacketPayload.codec(
++        (payload, buffer) -> NativeFormMessage.TYPE.write(buffer, payload.message),
++        buffer -> new NativeFormPayload(NativeFormMessage.TYPE.read(buffer)));
++
++    @Override
++    public Type<NativeFormPayload> type() {
++        return TYPE;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/npc/NativeNpcDialoguePayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/npc/NativeNpcDialoguePayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dd90ee881e4521654e3be3a6a31ebca8d4efe821
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/npc/NativeNpcDialoguePayload.java
+@@ -0,0 +1,22 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.npc;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.NativeNpcDialogueMessage;
++
++public record NativeNpcDialoguePayload(NativeNpcDialogueMessage message) implements CustomPacketPayload {
++    public static final Type<NativeNpcDialoguePayload> TYPE = new Type<>(Identifier.parse(NativeNpcDialogueMessage.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, NativeNpcDialoguePayload> CODEC = CustomPacketPayload.codec(
++        (payload, buffer) -> NativeNpcDialogueMessage.TYPE.write(buffer, payload.message),
++        buffer -> new NativeNpcDialoguePayload(NativeNpcDialogueMessage.TYPE.read(buffer)));
++
++    @Override
++    public Type<NativeNpcDialoguePayload> type() { return TYPE; }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/npc/NativeNpcEditorPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/npc/NativeNpcEditorPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..01a70cc8d5570706630c71cbadb4ead7de82a3db
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/npc/NativeNpcEditorPayload.java
+@@ -0,0 +1,22 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.npc;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.NativeNpcDialogueMessage;
++
++public record NativeNpcEditorPayload(NativeNpcDialogueMessage message) implements CustomPacketPayload {
++    public static final Type<NativeNpcEditorPayload> TYPE = new Type<>(Identifier.parse(NativeNpcDialogueMessage.EDITOR_CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, NativeNpcEditorPayload> CODEC = CustomPacketPayload.codec(
++        (payload, buffer) -> NativeNpcDialogueMessage.TYPE.write(buffer, payload.message),
++        buffer -> new NativeNpcEditorPayload(NativeNpcDialogueMessage.TYPE.read(buffer)));
++
++    @Override
++    public Type<NativeNpcEditorPayload> type() { return TYPE; }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockActionFormSourceTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockActionFormSourceTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ea5bebf9dcb8ae9e1eb3ade5d4050eb6aa6fb0f
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockActionFormSourceTest.java
+@@ -0,0 +1,66 @@
++package com.viaversion.viafabricplus.bedrock.screen.form;
++
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import java.nio.charset.StandardCharsets;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.CompletableFuture;
++import net.raphimc.viabedrock.api.resourcepack.ui.ServerFormUi;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockActionFormSourceTest {
++    // Mystrick's Map Voting and vanilla server_form show a loading indicator while #texture is 'loading'.
++    private static final String UI = """
++        {"namespace":"server_form","third_party_server_screen":{"$screen_content":"server_form.main_screen_content"},
++         "main_screen_content":{"type":"grid","collection_name":"form_buttons","grid_item_template":"server_form.tile"},
++         "tile":{"type":"button","$pressed_button_name":"button.form_button_click","controls":[
++           {"image":{"type":"image","bindings":[
++             {"binding_collection_name":"form_buttons","binding_name":"#form_button_texture","binding_name_override":"#texture","binding_type":"collection"},
++             {"binding_collection_name":"form_buttons","binding_name":"#form_button_texture_file_system","binding_name_override":"#texture_file_system","binding_type":"collection"}]}},
++           {"loading":{"type":"panel","bindings":[{"binding_type":"view","resolve_sibling_scope":true,"source_control_name":"image",
++             "source_property_name":"(#texture = 'loading')","target_property_name":"#visible"}]}}]}}
++        """;
++
++    @Test
++    void aUrlButtonImageShowsTheLoadingIndicatorUntilItsDownloadSucceeds() {
++        final var ui = new ServerFormUi(List.of(Map.of("ui/server_form.json", UI.getBytes(StandardCharsets.UTF_8))));
++        final var form = JsonParser.parseString("""
++            {"type":"form","title":"Map Voting","content":"","elements":[
++              {"type":"button","text":"Serenity","image":{"type":"url","data":"https://example.invalid/serenity.jpg"}},
++              {"type":"button","text":"Defract","image":{"type":"url","data":"https://example.invalid/defract.jpg"}}]}
++            """).getAsJsonObject();
++        final Map<String, CompletableFuture<Object>> downloads = new HashMap<>();
++        final var source = new BedrockActionFormSource(ui, form, url -> downloads.computeIfAbsent(url, key -> new CompletableFuture<>()));
++
++        assertTrue(loading(source.resolve(), 0));
++        assertTrue(loading(source.resolve(), 1));
++        assertFalse(source.takeChanged());
++
++        downloads.get("https://example.invalid/serenity.jpg").complete(new Object());
++        downloads.get("https://example.invalid/defract.jpg").completeExceptionally(new Exception("HTTP 404"));
++        assertTrue(source.takeChanged());
++        assertFalse(source.takeChanged());
++        final JsonObject scene = source.resolve();
++        assertFalse(loading(scene, 0));
++        assertEquals("https://example.invalid/serenity.jpg", image(scene, 0).get("texture").getAsString());
++        // Native keeps the loading value after a failed download.
++        assertTrue(loading(scene, 1));
++        assertFalse(image(scene, 1).has("texture"));
++    }
++
++    private static JsonObject tile(final JsonObject scene, final int index) {
++        return scene.getAsJsonObject("root").getAsJsonArray("children").get(index).getAsJsonObject();
++    }
++
++    private static JsonObject image(final JsonObject scene, final int index) {
++        return tile(scene, index).getAsJsonArray("children").get(0).getAsJsonObject();
++    }
++
++    private static boolean loading(final JsonObject scene, final int index) {
++        return tile(scene, index).getAsJsonArray("children").get(1).getAsJsonObject().get("visible").getAsBoolean();
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockFormSceneTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockFormSceneTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d97db60f637ed9b71889de6e8f28b7d8331503c3
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockFormSceneTest.java
+@@ -0,0 +1,138 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.form;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiLayout;
++import java.util.Map;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockFormSceneTest {
++    @Test
++    void rejectsUnsupportedControlsAndInvalidResponseIndicesButKeepsFallback() {
++        final JsonObject unknown = node("custom", 20, 20);
++        final String unknownScene = json(unknown).toString();
++        assertThrows(IllegalArgumentException.class, () -> BedrockFormScene.parse(unknownScene));
++        assertEquals(10, BedrockFormScene.fallback(unknownScene).buttons().size());
++        final JsonObject button = node("button", 100, 20);
++        button.addProperty("action", 10);
++        assertThrows(IllegalArgumentException.class, () -> scene(button));
++        button.addProperty("action", Integer.MIN_VALUE);
++        assertThrows(IllegalArgumentException.class, () -> scene(button));
++        button.addProperty("action", -1);
++        assertEquals(-1, scene(button).root().action());
++        button.add("size", pair("100% + bogus", 20));
++        assertThrows(IllegalArgumentException.class, () -> layout(scene(button), 320, 200));
++    }
++
++    @Test
++    void theHivesGradientPanelsKeepTheAuthoredForm() {
++        // Hive UI 1.1.0 draws store and MOTD form panels with gradient_renderer.
++        final JsonObject gradient = node("custom", 200, 100);
++        gradient.addProperty("renderer", "gradient_renderer");
++        final JsonArray top = new JsonArray();
++        top.add(0); top.add(0); top.add(0); top.add(0.79);
++        gradient.add("color1", top);
++        final JsonArray bottom = new JsonArray();
++        bottom.add(0.2); bottom.add(0); bottom.add(0.21); bottom.add(0.79);
++        gradient.add("color2", bottom);
++        assertEquals("gradient_renderer", scene(gradient).root().string("renderer", ""));
++    }
++
++    @Test
++    void failedAuthoredControlsKeepResolvedFallbackCaptionsAndSparseResponses() {
++        final JsonObject root = node("panel", 200, 100);
++        final JsonObject title = node("label", 200, 20);
++        title.addProperty("text", "Menu");
++        final JsonObject choice = node("button", 200, 20);
++        choice.addProperty("action", 0);
++        final JsonObject label = node("label", 200, 20);
++        label.addProperty("text", "Resolved choice");
++        final JsonArray captions = new JsonArray();
++        captions.add(label);
++        choice.add("children", captions);
++        final JsonObject close = node("custom", 20, 20);
++        close.addProperty("renderer", "unsupported_renderer");
++        close.addProperty("action", 8);
++        close.addProperty("tts_name", "accessibility.button.tts.title");
++        final JsonObject hidden = node("button", 200, 20);
++        hidden.addProperty("action", 1);
++        hidden.addProperty("visible", false);
++        final JsonArray children = new JsonArray();
++        children.add(title); children.add(close); children.add(choice); children.add(hidden);
++        root.add("children", children);
++        final JsonObject payload = json(root);
++        payload.getAsJsonObject("fallback").addProperty("title", "selector_Menu");
++        payload.getAsJsonObject("fallback").getAsJsonArray("buttons").get(8).getAsJsonObject().addProperty("text", "Close");
++
++        assertThrows(IllegalArgumentException.class, () -> BedrockFormScene.parse(payload.toString()));
++        final var fallback = BedrockFormScene.fallback(payload.toString());
++        assertEquals("Menu", fallback.title());
++        assertEquals(10, fallback.sourceButtonCount());
++        assertEquals(List.of(new BedrockFormScene.FallbackButton(0, "Resolved choice"),
++                new BedrockFormScene.FallbackButton(8, "Close")), fallback.buttons());
++        // The source index remains valid even when it exceeds the displayed button count.
++        close.addProperty("type", "button");
++        assertEquals(fallback, BedrockFormScene.parse(payload.toString()).fallback());
++    }
++
++    @Test
++    void malformedProjectionKeepsOriginalActionsAndCustomFormsKeepTheirOwnTitle() {
++        final JsonObject root = node("label", 200, 20);
++        root.addProperty("text", "First question");
++        final JsonObject custom = json(root);
++        custom.addProperty("format", 2);
++        custom.getAsJsonObject("fallback").addProperty("title", "Questionnaire");
++        custom.getAsJsonObject("fallback").add("buttons", new JsonArray());
++        assertEquals("Questionnaire", BedrockFormScene.fallback(custom.toString()).title());
++        final JsonObject malformed = json(root);
++        malformed.getAsJsonObject("fallback").addProperty("title", "Original form");
++        final JsonArray invalid = new JsonArray();
++        invalid.add("unsupported child");
++        root.add("children", invalid);
++        final var fallback = BedrockFormScene.fallback(malformed.toString());
++        assertEquals("Original form", fallback.title());
++        assertEquals(10, fallback.buttons().size());
++        assertEquals(new BedrockFormScene.FallbackButton(9, "9"), fallback.buttons().getLast());
++    }
++
++    private static JsonObject json(final JsonObject root) {
++        final JsonObject value = new JsonObject(), fallback = new JsonObject();
++        value.addProperty("format", 1);
++        value.add("root", root);
++        final JsonArray buttons = new JsonArray();
++        for (int i = 0; i < 10; i++) {
++            final JsonObject button = new JsonObject();
++            button.addProperty("text", Integer.toString(i));
++            buttons.add(button);
++        }
++        fallback.add("buttons", buttons);
++        value.add("fallback", fallback);
++        return value;
++    }
++
++    private static BedrockFormScene scene(final JsonObject root) { return BedrockFormScene.parse(json(root).toString()); }
++    private static NativeUiLayout.Box layout(final BedrockFormScene scene, final int width, final int height) {
++        return new NativeUiLayout(_ -> new NativeUiLayout.Size(0, 0)).layout(scene.root(), width, height, Map.of());
++    }
++    private static JsonObject node(final String type, final Object width, final Object height) {
++        final JsonObject node = new JsonObject();
++        node.addProperty("type", type);
++        node.add("size", pair(width, height));
++        return node;
++    }
++    private static JsonArray pair(final Object first, final Object second) {
++        final var array = new JsonArray();
++        for (final Object value : new Object[] {first, second}) {
++            if (value instanceof Number number) array.add(number);
++            else array.add(value.toString());
++        }
++        return array;
++    }
++}

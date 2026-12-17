@@ -1,0 +1,1301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:34 +0200
+Subject: [PATCH] feat(realms): manage Realm requests and membership
+
+Separate Realm responses, permissions and player selection from screen navigation.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmData.java b/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmData.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b822f3db0a00ae61cd4e4dc99ed953430c89dab
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmData.java
+@@ -0,0 +1,130 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.realms;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++
++/** Decodes the modern saves response used by Bedrock 1.26.51. */
++public final class BedrockRealmData {
++    private BedrockRealmData() {}
++
++    public static String text(final JsonObject object, final String key) {
++        final JsonElement value = object.get(key);
++        return value != null && value.isJsonPrimitive() ? value.getAsString() : "";
++    }
++
++    public static boolean bool(final JsonObject object, final String key) {
++        final JsonElement value = object.get(key);
++        return value != null && value.isJsonPrimitive() && value.getAsBoolean();
++    }
++
++    public static long number(final JsonObject object, final String key) {
++        final JsonElement value = object.get(key);
++        return value != null && value.isJsonPrimitive() ? value.getAsLong() : 0;
++    }
++
++    public static JsonObject object(final JsonObject object, final String key) {
++        final JsonElement value = object.get(key);
++        return value != null && value.isJsonObject() ? value.getAsJsonObject() : new JsonObject();
++    }
++
++    public static JsonArray array(final JsonObject object, final String key) {
++        final JsonElement value = object.get(key);
++        return value != null && value.isJsonArray() ? value.getAsJsonArray() : new JsonArray();
++    }
++
++    public static JsonObject result(final JsonObject response) {
++        return response.has("result") && response.get("result").isJsonObject()
++                ? response.getAsJsonObject("result")
++                : response;
++    }
++
++    public static Saves saves(final JsonObject response) {
++        final JsonObject result = result(response);
++        final JsonObject saved = object(result, "savedBackups");
++        final List<Backup> backups = new ArrayList<>();
++        append(backups, array(saved, "backups"), false);
++        append(backups, array(result, "automaticBackups"), true);
++        return new Saves(
++                List.copyOf(backups), number(saved, "storageUsed"), number(saved, "storageTotal"));
++    }
++
++    private static void append(
++            final List<Backup> backups, final JsonArray source, final boolean automatic) {
++        source.asList().stream()
++                .filter(JsonElement::isJsonObject)
++                .map(JsonElement::getAsJsonObject)
++                .filter(backup -> !text(backup, "backupId").isBlank())
++                .sorted(
++                        Comparator.comparing((JsonObject backup) -> text(backup, "date"))
++                                .reversed())
++                .forEach(
++                        backup ->
++                                backups.add(
++                                        new Backup(
++                                                text(backup, "backupId"),
++                                                text(backup, "backupName"),
++                                                text(backup, "date"),
++                                                number(backup, "uncompressedSize"),
++                                                number(backup, "compressedSize"),
++                                                automatic)));
++    }
++
++    public record Backup(
++            String id,
++            String name,
++            String date,
++            long size,
++            long compressedSize,
++            boolean automatic) {}
++
++    public record Saves(List<Backup> backups, long used, long total) {
++        public boolean fits(final long size) {
++            return this.fits(size, Set.of());
++        }
++
++        public boolean fits(final long size, final Set<String> replacements) {
++            if (size < 0 || this.used < 0 || this.total < 0) return false;
++            long retained = this.used;
++            for (final Backup backup : this.backups) {
++                if (!backup.automatic()
++                        && replacements.contains(backup.id())
++                        && backup.size() > 0) {
++                    retained -= Math.min(retained, backup.size());
++                }
++            }
++            return retained <= this.total && size <= this.total - retained;
++        }
++    }
++
++    public static String size(final long bytes) {
++        return String.format(Locale.ROOT, "%.1f MB", bytes / 1048576.0);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmHttp.java b/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmHttp.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ad899e79447b967df4489f6680b9bc8f68bd37d
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmHttp.java
+@@ -0,0 +1,155 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.realms;
++
++import com.google.gson.JsonElement;
++import com.google.gson.JsonNull;
++import com.google.gson.JsonParser;
++
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++import org.jetbrains.annotations.Nullable;
++
++import java.io.IOException;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.time.Duration;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CompletionException;
++
++/** Keeps the Realms and Xbox credentials scoped to their native services. */
++final class BedrockRealmHttp {
++    enum Endpoint {
++        REALMS("https://bedrock.frontendlegacy.realms.minecraft-services.net/", 0),
++        MODERN("https://bedrock.frontend.realms.minecraft-services.net/api/v1.0/", 0),
++        ACTIVITY("https://avty.xboxlive.com/", 18),
++        COMMENTS("https://comments.xboxlive.com/", 3),
++        COMMENTS_WRITE("https://comments.xboxlive.com/", 1),
++        COMMENTS_DELETE("https://comments.xboxlive.com/", 2),
++        POSTS("https://userposts.xboxlive.com/", 2),
++        MEDIA_CREATE("https://mediahub.xboxlive.com/", 3),
++        MEDIA_PUBLISH("https://mediahub.xboxlive.com/", 2),
++        MODERATION("https://clubmoderation.xboxlive.com/", 1),
++        FEEDBACK("https://feedback.xboxlive.com/", 101);
++
++        final URI base;
++        final int contract;
++
++        Endpoint(final String base, final int contract) {
++            this.base = URI.create(base);
++            this.contract = contract;
++        }
++    }
++
++    record Request(Endpoint endpoint, String method, String path, @Nullable JsonElement body) {
++        Request {
++            final URI relative = URI.create(path);
++            if (relative.isAbsolute()
++                    || relative.getRawAuthority() != null
++                    || path.startsWith("/")
++                    || path.contains("..")
++                    || relative.getFragment() != null) {
++                throw new IllegalArgumentException("Invalid Realm request path");
++            }
++        }
++
++        URI uri() {
++            return this.endpoint.base.resolve(this.path);
++        }
++    }
++
++    @FunctionalInterface
++    interface Transport {
++        CompletableFuture<JsonElement> send(Request request);
++    }
++
++    private static final HttpClient HTTP =
++            HttpClient.newBuilder()
++                    .version(HttpClient.Version.HTTP_1_1)
++                    .connectTimeout(Duration.ofSeconds(10))
++                    .build();
++
++    private BedrockRealmHttp() {}
++
++    static Transport authenticated(final BedrockAuthManager account) {
++        return request ->
++                CompletableFuture.supplyAsync(
++                                () -> {
++                                    try {
++                                        return request.endpoint.contract == 0
++                                                ? account.getRealmsXstsToken()
++                                                        .getUpToDate()
++                                                        .getAuthorizationHeader()
++                                                : account.getXboxLiveXstsToken()
++                                                        .getUpToDate()
++                                                        .getAuthorizationHeader();
++                                    } catch (IOException e) {
++                                        throw new CompletionException(e);
++                                    }
++                                })
++                        .thenCompose(
++                                authorization -> {
++                                    final HttpRequest.Builder builder =
++                                            HttpRequest.newBuilder(request.uri())
++                                                    .timeout(Duration.ofSeconds(30))
++                                                    .header("Authorization", authorization)
++                                                    .header("Accept", "application/json");
++                                    if (request.endpoint.contract == 0) {
++                                        builder.header(
++                                                        "Client-Version",
++                                                        ProtocolConstants.BEDROCK_VERSION_NAME)
++                                                .header("User-Agent", "MCPE/UWP");
++                                    } else {
++                                        builder.header(
++                                                "x-xbl-contract-version",
++                                                String.valueOf(request.endpoint.contract));
++                                    }
++                                    final HttpRequest.BodyPublisher body;
++                                    if (request.body == null) {
++                                        body = HttpRequest.BodyPublishers.noBody();
++                                    } else {
++                                        builder.header("Content-Type", "application/json");
++                                        body =
++                                                HttpRequest.BodyPublishers.ofString(
++                                                        request.body.toString());
++                                    }
++                                    return HTTP.sendAsync(
++                                            builder.method(request.method, body).build(),
++                                            HttpResponse.BodyHandlers.ofString());
++                                })
++                        .thenApply(
++                                response -> {
++                                    if (response.statusCode() < 200
++                                            || response.statusCode() >= 300) {
++                                        throw new IllegalStateException(
++                                                "Realm request returned HTTP "
++                                                        + response.statusCode());
++                                    }
++                                    return response.body().isBlank()
++                                            ? JsonNull.INSTANCE
++                                            : JsonParser.parseString(response.body());
++                                });
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmHubService.java b/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmHubService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e87b623903da58c3e7fe8a0c3f5073466d7466f
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmHubService.java
+@@ -0,0 +1,491 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.realms;
++
++import static com.viaversion.viafabricplus.bedrock.features.realms.BedrockRealmHttp.Endpoint.*;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++
++import org.jetbrains.annotations.Nullable;
++
++import java.net.URLEncoder;
++import java.nio.charset.StandardCharsets;
++import java.util.Collection;
++import java.util.List;
++import java.util.concurrent.CompletableFuture;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++/** REST requests used by the Bedrock Realm Hub. The world list is provided by MinecraftAuth. */
++public final class BedrockRealmHubService {
++
++    private final BedrockRealmHttp.Transport transport;
++    private final long realmId;
++
++    public BedrockRealmHubService(final BedrockAuthManager account, final long realmId) {
++        this(realmId, BedrockRealmHttp.authenticated(account));
++    }
++
++    BedrockRealmHubService(final long realmId, final BedrockRealmHttp.Transport transport) {
++        this.transport = transport;
++        this.realmId = realmId;
++    }
++
++    public CompletableFuture<JsonObject> world() {
++        return request(REALMS, "GET", "worlds/" + this.realmId, null);
++    }
++
++    public CompletableFuture<JsonObject> storySettings() {
++        return request(REALMS, "GET", "worlds/" + this.realmId + "/stories/settings", null);
++    }
++
++    public CompletableFuture<JsonObject> events() {
++        return this.events("");
++    }
++
++    public CompletableFuture<JsonObject> events(final String before) {
++        return request(
++                MODERN,
++                "GET",
++                "worlds/"
++                        + this.realmId
++                        + "/stories?limit=50"
++                        + (before.isBlank() ? "" : "&before=" + encode(before)),
++                null);
++    }
++
++    public CompletableFuture<JsonObject> acknowledgeEvents(final JsonArray events) {
++        final JsonObject acknowledgements = new JsonObject();
++        for (final JsonElement value : events) {
++            if (!value.isJsonObject()) continue;
++            final JsonObject event = value.getAsJsonObject();
++            final String id = BedrockRealmData.text(event, "id");
++            final String timestamp = BedrockRealmData.text(event, "timestamp");
++            if (!id.isBlank() && !timestamp.isBlank())
++                acknowledgements.addProperty(identifier(id), timestamp);
++        }
++        if (acknowledgements.isEmpty()) return CompletableFuture.completedFuture(new JsonObject());
++        return request(
++                MODERN,
++                "POST",
++                "worlds/" + this.realmId + "/stories/acknowledge",
++                acknowledgements);
++    }
++
++    public CompletableFuture<JsonObject> unreadEvents() {
++        return request(MODERN, "GET", "worlds/" + this.realmId + "/stories?new=true", null);
++    }
++
++    public CompletableFuture<JsonObject> deleteStory(final String clubsPostId) {
++        return request(
++                MODERN,
++                "DELETE",
++                "worlds/"
++                        + this.realmId
++                        + "/stories/"
++                        + identifier(clubsPostId)
++                        + "?idType=clubsId",
++                null);
++    }
++
++    public CompletableFuture<JsonObject> activity() {
++        return request(MODERN, "GET", "worlds/" + this.realmId + "/stories/playeractivity", null);
++    }
++
++    public CompletableFuture<JsonObject> saveStorySettings(final JsonObject settings) {
++        return request(REALMS, "POST", "worlds/" + this.realmId + "/stories/settings", settings);
++    }
++
++    public CompletableFuture<JsonObject> updateStorySetting(final String key, final boolean enabled) {
++        if (!key.matches("notifications|autostories|coordinates|optInRequired|timeline|inGameChatMessages")) {
++            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid Realm story setting"));
++        }
++        final JsonObject body = new JsonObject();
++        body.addProperty(key, enabled);
++        return this.saveStorySettings(body);
++    }
++
++    public CompletableFuture<JsonObject> updateTimelineOptIn(final boolean enabled) {
++        final JsonObject body = new JsonObject();
++        body.addProperty("playerOptIn", enabled ? "OPT_IN" : "OPT_OUT");
++        return this.saveStorySettings(body);
++    }
++
++    public CompletableFuture<JsonObject> saveDescription(final String name, final String description) {
++        final JsonObject body = new JsonObject();
++        body.addProperty("name", name);
++        body.addProperty("description", description);
++        final JsonObject configuration = new JsonObject();
++        configuration.add("description", body);
++        return request(REALMS, "POST", "worlds/" + this.realmId + "/configuration", configuration);
++    }
++
++    public CompletableFuture<JsonObject> saveWorldOptions(final String name, final String description,
++                                                           final JsonObject options) {
++        final JsonObject body = new JsonObject();
++        final JsonObject text = new JsonObject();
++        text.addProperty("name", name);
++        text.addProperty("description", description);
++        body.add("description", text);
++        final JsonObject nativeOptions = new JsonObject();
++        for (final String key :
++                List.of(
++                        "slotName",
++                        "gameMode",
++                        "difficulty",
++                        "hardcore",
++                        "cheatsAllowed",
++                        "texturePacksRequired",
++                        "worldSettings")) {
++            if (options.has(key)) nativeOptions.add(key, options.get(key).deepCopy());
++        }
++        body.add("options", nativeOptions);
++        final JsonArray settings = new JsonArray();
++        final JsonObject forceMode = new JsonObject();
++        forceMode.addProperty("name", "forceGameType");
++        forceMode.addProperty("value", BedrockRealmData.bool(options, "forceGameMode"));
++        settings.add(forceMode);
++        final JsonObject hardcore = new JsonObject();
++        hardcore.addProperty("name", "isHardcore");
++        hardcore.addProperty("value", BedrockRealmData.bool(options, "hardcore"));
++        settings.add(hardcore);
++        body.add("settings", settings);
++        return request(REALMS, "POST", "worlds/" + this.realmId + "/configuration", body);
++    }
++
++    public CompletableFuture<JsonObject> backups(final int slot) {
++        return request(MODERN, "GET", this.backupPath(slot), null);
++    }
++
++    public CompletableFuture<JsonObject> restoreBackup(final int slot, final String backupId) {
++        return request(
++                MODERN, "PUT", this.backupPath(slot) + "/restore/" + identifier(backupId), null);
++    }
++
++    public CompletableFuture<JsonObject> saveBackup(
++            final int slot, final String name, final Collection<String> replace) {
++        return request(MODERN, "POST", this.backupPath(slot), backupBody(name, replace));
++    }
++
++    public CompletableFuture<JsonObject> saveAutomaticBackup(
++            final int slot,
++            final String backupId,
++            final String name,
++            final Collection<String> replace) {
++        return request(
++                MODERN,
++                "POST",
++                this.backupPath(slot) + "/" + identifier(backupId) + "/save",
++                backupBody(name, replace));
++    }
++
++    public CompletableFuture<JsonObject> renameBackup(
++            final int slot, final String backupId, final String name) {
++        final JsonObject body = new JsonObject();
++        body.addProperty("name", name);
++        return request(MODERN, "PUT", this.backupPath(slot) + "/" + identifier(backupId), body);
++    }
++
++    public CompletableFuture<JsonObject> deleteBackup(final int slot, final String backupId) {
++        return request(MODERN, "DELETE", this.backupPath(slot) + "/" + identifier(backupId), null);
++    }
++
++    public CompletableFuture<Long> currentWorldSize(final int slot) {
++        return request(MODERN, "GET", this.backupPath(slot) + "/currentSize", null)
++                .thenApply(
++                        response -> {
++                            final JsonObject result = BedrockRealmData.result(response);
++                            if (!result.has("sizeInBytes"))
++                                throw new IllegalStateException(
++                                        "The Realm did not return its world size");
++                            final long size = BedrockRealmData.number(result, "sizeInBytes");
++                            if (size < 0)
++                                throw new IllegalStateException(
++                                        "The Realm returned an invalid world size");
++                            return size;
++                        });
++    }
++
++    public CompletableFuture<JsonObject> downloadBackup(final int slot, final String backupId) {
++        return request(
++                MODERN,
++                "GET",
++                this.backupPath(slot)
++                        + "/download/"
++                        + (backupId.isBlank() ? "latest" : identifier(backupId)),
++                null);
++    }
++
++    private String backupPath(final int slot) {
++        if (slot < 1 || slot > 3) throw new IllegalArgumentException("Invalid Realm slot");
++        return "worlds/" + this.realmId + "/backups/" + slot;
++    }
++
++    private static JsonObject backupBody(final String name, final Collection<String> replace) {
++        final JsonObject body = new JsonObject();
++        body.addProperty("name", name);
++        final JsonArray replacements = new JsonArray();
++        replace.forEach(id -> replacements.add(identifier(id)));
++        body.add("backupsToReplace", replacements);
++        return body;
++    }
++
++    public CompletableFuture<JsonObject> roles() {
++        return request(REALMS, "GET", "worlds/" + this.realmId + "/roles/", null);
++    }
++
++    public CompletableFuture<JsonObject> userRoles(final String xuid) {
++        return request(REALMS, "GET", "roles/user/" + xuid(xuid), null);
++    }
++
++    public CompletableFuture<JsonObject> assignRole(
++            final String xuid, final boolean administrator) {
++        final JsonObject body = new JsonObject();
++        body.addProperty("worldId", this.realmId);
++        body.addProperty("userId", xuid(xuid));
++        body.addProperty("roleName", administrator ? "Admin" : "Player");
++        return request(REALMS, "POST", "worlds/" + this.realmId + "/roles/users/assign/", body);
++    }
++
++    public CompletableFuture<JsonObject> adminLog() {
++        return request(MODERN, "GET", "worlds/" + this.realmId + "/adminLog/", null);
++    }
++
++    public CompletableFuture<JsonObject> inviteLinks() {
++        return request(REALMS, "GET", "links/v1?worldId=" + this.realmId, null);
++    }
++
++    public CompletableFuture<JsonObject> createInviteLink(final long expirationDate) {
++        final JsonObject body = new JsonObject();
++        body.addProperty("worldId", this.realmId);
++        body.addProperty("type", "INFINITE");
++        if (expirationDate > 0) body.addProperty("expirationDate", expirationDate);
++        body.addProperty("enabled", true);
++        return request(REALMS, "POST", "links/v1", body);
++    }
++
++    public CompletableFuture<JsonObject> updateInviteLink(
++            final String id, final boolean enabled, final long expirationDate) {
++        final JsonObject body = new JsonObject();
++        body.addProperty("linkId", identifier(id));
++        body.addProperty("worldId", this.realmId);
++        body.addProperty("enabled", enabled);
++        if (expirationDate > 0) body.addProperty("expirationDate", expirationDate);
++        return request(REALMS, "POST", "links/v1/update", body);
++    }
++
++    public CompletableFuture<JsonObject> deleteInviteLink(final String id) {
++        return request(REALMS, "DELETE", "links/v1/delete/" + identifier(id), null);
++    }
++
++    public CompletableFuture<JsonObject> regions() {
++        return request(REALMS, "GET", "regions/preferredRegions", null);
++    }
++
++    public CompletableFuture<JsonObject> serverSettings() {
++        return request(REALMS, "GET", "worlds/" + this.realmId + "/configuration/tier", null);
++    }
++
++    public CompletableFuture<JsonObject> setServerLimit(final String setting, final int value) {
++        if (!setting.matches("maxPlayers|renderDistance|simDistance"))
++            throw new IllegalArgumentException("Invalid server setting");
++        return request(
++                REALMS,
++                "PUT",
++                "worlds/" + this.realmId + "/configuration/" + setting + "/" + value,
++                null);
++    }
++
++    public CompletableFuture<JsonObject> packs() {
++        return request(REALMS, "GET", "world/" + this.realmId + "/content", null);
++    }
++
++    public CompletableFuture<Boolean> subpacksEnabled() {
++        return request(REALMS, "GET", "feature/v1", null)
++                .thenApply(
++                        response ->
++                                BedrockRealmData.array(response, "result").asList().stream()
++                                        .anyMatch(
++                                                flag ->
++                                                        flag.isJsonPrimitive()
++                                                                && flag.getAsString()
++                                                                        .equals(
++                                                                                "enable_subpacks")));
++    }
++
++    public CompletableFuture<JsonObject> savePacks(
++            final JsonArray resourcePacks, final JsonArray behaviorPacks) {
++        final JsonObject body = new JsonObject();
++        body.add("resourcePacks", packSettings(resourcePacks));
++        body.add("behaviorPacks", packSettings(behaviorPacks));
++        return this.subpacksEnabled()
++                .thenCompose(
++                        enabled -> {
++                            if (enabled)
++                                return request(
++                                        REALMS, "POST", "world/" + this.realmId + "/content", body);
++                            final JsonArray ids = new JsonArray();
++                            for (final JsonArray packs : List.of(resourcePacks, behaviorPacks)) {
++                                for (final var pack : packs) {
++                                    if (pack.isJsonObject())
++                                        ids.add(
++                                                BedrockRealmData.text(
++                                                        pack.getAsJsonObject(), "packId"));
++                                }
++                            }
++                            return request(
++                                    REALMS, "POST", "world/" + this.realmId + "/content", ids);
++                        });
++    }
++
++    private static JsonArray packSettings(final JsonArray packs) {
++        final JsonArray settings = new JsonArray();
++        for (final JsonElement value : packs) {
++            if (!value.isJsonObject()) continue;
++            final JsonObject pack = value.getAsJsonObject();
++            final JsonObject nativePack = new JsonObject();
++            for (final String key :
++                    List.of("packId", "version", "position", "subpackIndex", "isMarketplacePack")) {
++                if (pack.has(key)) nativePack.add(key, pack.get(key).deepCopy());
++            }
++            settings.add(nativePack);
++        }
++        return settings;
++    }
++
++    public CompletableFuture<JsonObject> saveRegion(final JsonObject region) {
++        final JsonObject body = new JsonObject();
++        body.add("regionSelectionPreference", region.deepCopy());
++        return request(REALMS, "POST", "worlds/" + this.realmId + "/configuration", body);
++    }
++
++    public CompletableFuture<JsonObject> blockedPlayers() {
++        return request(REALMS, "GET", "worlds/" + this.realmId + "/blocklist", null);
++    }
++
++    public CompletableFuture<JsonObject> blockPlayer(final String userId, final boolean block) {
++        return request(
++                REALMS,
++                block ? "POST" : "DELETE",
++                "worlds/" + this.realmId + "/blocklist/" + xuid(userId),
++                null);
++    }
++
++    public CompletableFuture<JsonObject> uploadPacks(final int slot) {
++        if (slot < 1 || slot > 3) throw new IllegalArgumentException("Invalid Realm slot");
++        return request(REALMS, "GET", "archive/upload/packs/" + this.realmId + "/" + slot, null);
++    }
++
++    public CompletableFuture<JsonObject> uploadWorld(final int slot) {
++        if (slot < 1 || slot > 3) throw new IllegalArgumentException("Invalid Realm slot");
++        return request(REALMS, "GET", "archive/upload/world/" + this.realmId + "/" + slot, null);
++    }
++
++    public CompletableFuture<JsonObject> downloadWorld(final int slot) {
++        if (slot < 1 || slot > 3) throw new IllegalArgumentException("Invalid Realm slot");
++        return request(REALMS, "GET", "archive/download/world/" + this.realmId + "/" + slot, null);
++    }
++
++    public CompletableFuture<JsonObject> resetWorld() {
++        return request(REALMS, "PUT", "worlds/" + this.realmId + "/reset", null);
++    }
++
++    public CompletableFuture<JsonObject> subscription() {
++        return request(REALMS, "GET", "subscriptions/" + this.realmId + "/details", null);
++    }
++
++    public CompletableFuture<JsonObject> changeDefaultPermission(final String permission) {
++        if (!permission.matches("VISITOR|MEMBER|OPERATOR")) {
++            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid default Realm permission"));
++        }
++        final JsonObject body = new JsonObject();
++        body.addProperty("permission", permission);
++        return request(REALMS, "PUT", "worlds/" + this.realmId + "/defaultPermission", body);
++    }
++
++    public CompletableFuture<JsonObject> changePermission(final String xuid, final String permission) {
++        if (!xuid.matches("[0-9]+") || !permission.matches("VISITOR|MEMBER|OPERATOR")) {
++            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid Realm player or permission"));
++        }
++        final JsonObject body = new JsonObject();
++        body.addProperty("xuid", xuid);
++        body.addProperty("permission", permission);
++        return request(REALMS, "PUT", "worlds/" + this.realmId + "/userPermission", body);
++    }
++
++    public CompletableFuture<JsonObject> updateInvite(final String xuid, final boolean add) {
++        if (!xuid.matches("[0-9]+")) {
++            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid Realm player"));
++        }
++        final JsonObject invites = new JsonObject();
++        invites.addProperty(xuid, add ? "ADD" : "REMOVE");
++        final JsonObject body = new JsonObject();
++        body.add("invites", invites);
++        return request(REALMS, "PUT", "invites/" + this.realmId + "/invite/update", body);
++    }
++
++    public CompletableFuture<JsonObject> activateSlot(final int slot) {
++        if (slot < 1 || slot > 3) {
++            return CompletableFuture.failedFuture(new IllegalArgumentException("Invalid Realm slot"));
++        }
++        return request(REALMS, "PUT", "worlds/" + this.realmId + "/slot/" + slot, null);
++    }
++
++    public CompletableFuture<JsonObject> setOpen(final boolean open) {
++        return request(REALMS, "PUT", "worlds/" + this.realmId + (open ? "/open" : "/close"), null);
++    }
++
++    private static String xuid(final String value) {
++        if (!value.matches("[0-9]{1,20}"))
++            throw new IllegalArgumentException("Invalid Xbox player");
++        return value;
++    }
++
++    private static String identifier(final String value) {
++        if (!value.matches("[A-Za-z0-9_-]{1,256}"))
++            throw new IllegalArgumentException("Invalid Realm identifier");
++        return value;
++    }
++
++    private static String encode(final String value) {
++        return URLEncoder.encode(value, StandardCharsets.UTF_8);
++    }
++
++    private CompletableFuture<JsonObject> request(
++            final BedrockRealmHttp.Endpoint endpoint,
++            final String method,
++            final String path,
++            final @Nullable JsonElement body) {
++        return this.transport
++                .send(new BedrockRealmHttp.Request(endpoint, method, path, body))
++                .thenApply(
++                        json -> {
++                            if (json.isJsonObject()) return json.getAsJsonObject();
++                            final JsonObject result = new JsonObject();
++                            if (!json.isJsonNull()) result.add("result", json);
++                            return result;
++                        });
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmPermissions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmPermissions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5aff038baef7985aeec075fba51666eddd8505cc
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmPermissions.java
+@@ -0,0 +1,91 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.realms;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++
++import java.util.HashSet;
++import java.util.Set;
++
++/** Native actions are hierarchical: world:view does not grant world:restore. */
++public record BedrockRealmPermissions(boolean owner, Set<String> actions) {
++    public BedrockRealmPermissions {
++        actions = Set.copyOf(actions);
++    }
++
++    public boolean allows(final String action) {
++        if (this.owner) return true;
++        return this.actions.stream()
++                .anyMatch(granted -> action.equals(granted) || action.startsWith(granted + ":"));
++    }
++
++    public static BedrockRealmPermissions resolve(
++            final long realmId,
++            final String userId,
++            final JsonObject world,
++            final JsonArray definitions,
++            final JsonArray assignments) {
++        final boolean owner = !userId.isBlank() && userId.equals(text(world, "ownerUUID"));
++        final Set<String> roles = new HashSet<>();
++        final Set<String> actions = new HashSet<>();
++        for (final JsonElement element : array(world, "players")) {
++            if (!element.isJsonObject()) continue;
++            final JsonObject player = element.getAsJsonObject();
++            if (userId.equals(text(player, "uuid")) && !text(player, "role").isBlank()) {
++                roles.add(text(player, "role"));
++            }
++        }
++        for (final JsonElement element : assignments) {
++            if (!element.isJsonObject()) continue;
++            final JsonObject assignment = element.getAsJsonObject();
++            if (!Long.toString(realmId).equals(text(assignment, "realmId"))) continue;
++            roles.add(text(assignment, "role"));
++            for (final JsonElement action : array(assignment, "actions")) {
++                if (action.isJsonPrimitive()) actions.add(action.getAsString());
++            }
++        }
++        if (roles.isEmpty()) roles.add("Player");
++        for (final JsonElement element : definitions) {
++            if (!element.isJsonObject()) continue;
++            final JsonObject definition = element.getAsJsonObject();
++            if (roles.stream()
++                    .noneMatch(role -> role.equalsIgnoreCase(text(definition, "roleName"))))
++                continue;
++            for (final JsonElement action : array(definition, "actions")) {
++                if (action.isJsonPrimitive()) actions.add(action.getAsString());
++            }
++        }
++        return new BedrockRealmPermissions(owner, actions);
++    }
++
++    private static String text(final JsonObject object, final String key) {
++        final JsonElement value = object.get(key);
++        return value != null && value.isJsonPrimitive() ? value.getAsString() : "";
++    }
++
++    private static JsonArray array(final JsonObject object, final String key) {
++        final JsonElement value = object.get(key);
++        return value != null && value.isJsonArray() ? value.getAsJsonArray() : new JsonArray();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/RealmMembers.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/RealmMembers.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..55f2495f8fc92bf5fbbdddac70edb3e40137f721
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/RealmMembers.java
+@@ -0,0 +1,143 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen;
++
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import com.viaversion.viafabricplus.bedrock.features.realms.BedrockRealmData;
++import org.jetbrains.annotations.Nullable;
++
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.function.Function;
++
++final class RealmMembers {
++
++    enum MemberFilter {
++        ALL,
++        ONLINE,
++        IN_REALM,
++        OFFLINE,
++        ADMIN,
++        PLAYER,
++        OPERATOR,
++        MEMBER,
++        VISITOR,
++        PENDING,
++        BLOCKED
++    }
++
++    enum MemberSort {
++        RECENT,
++        ALPHABETICAL,
++        REVERSE_ALPHABETICAL,
++        OLDEST,
++        PERMISSION
++    }
++
++    private final Map<String, Boolean> online;
++    private final @Nullable JsonObject activity;
++    private final Function<String, String> name;
++
++    RealmMembers(final Map<String, Boolean> online, final @Nullable JsonObject activity, final Function<String, String> name) {
++        this.online = online;
++        this.activity = activity;
++        this.name = name;
++    }
++
++    private static List<JsonObject> players(final JsonObject response, final boolean blocked) {
++        final List<JsonObject> players = new ArrayList<>();
++        for (final JsonElement value : BedrockRealmData.array(response, blocked ? "result" : "players")) {
++            if (!blocked) {
++                players.add(value.getAsJsonObject());
++                continue;
++            }
++            final JsonObject player = value.isJsonObject() ? value.getAsJsonObject().deepCopy() : new JsonObject();
++            if (value.isJsonPrimitive()) player.addProperty("uuid", value.getAsString());
++            player.addProperty("blocked", true);
++            players.add(player);
++        }
++        return players;
++    }
++
++    static @Nullable JsonObject find(final @Nullable JsonObject world, final @Nullable JsonObject blocked, final String id) {
++        if (blocked != null) {
++            for (final JsonObject member : players(blocked, true)) {
++                if (id.equals(BedrockRealmData.text(member, "uuid"))) return member;
++            }
++        }
++        if (world != null) {
++            for (final JsonObject member : players(world, false)) {
++                if (id.equals(BedrockRealmData.text(member, "uuid"))) return member;
++            }
++        }
++        return null;
++    }
++
++    List<JsonObject> matching(final JsonObject response, final MemberFilter filter, final MemberSort sort, final String query) {
++        final List<JsonObject> players = players(response, filter == MemberFilter.BLOCKED);
++        final String search = query.toLowerCase(Locale.ROOT);
++        players.removeIf(player -> !this.matches(player, filter)
++                || !this.name.apply(BedrockRealmData.text(player, "uuid")).toLowerCase(Locale.ROOT).contains(search));
++        final Comparator<JsonObject> alphabetical = Comparator.comparing(
++                player -> this.name.apply(BedrockRealmData.text(player, "uuid")), String.CASE_INSENSITIVE_ORDER);
++        players.sort(switch (sort) {
++            case ALPHABETICAL -> alphabetical;
++            case REVERSE_ALPHABETICAL -> alphabetical.reversed();
++            case PERMISSION -> Comparator.comparing((JsonObject player) -> BedrockRealmData.text(player, "permission"))
++                    .thenComparing(alphabetical);
++            case RECENT -> Comparator.comparingLong(this::lastSeen).reversed().thenComparing(alphabetical);
++            case OLDEST -> Comparator.comparingLong(this::lastSeen).thenComparing(alphabetical.reversed());
++        });
++        return players;
++    }
++
++    private boolean matches(final JsonObject player, final MemberFilter filter) {
++        final String id = BedrockRealmData.text(player, "uuid");
++        return switch (filter) {
++            case ALL -> true;
++            case ONLINE -> this.online.getOrDefault(id, BedrockRealmData.bool(player, "online"));
++            case IN_REALM -> BedrockRealmData.bool(player, "online");
++            case OFFLINE -> !this.online.getOrDefault(id, BedrockRealmData.bool(player, "online"));
++            case BLOCKED -> BedrockRealmData.bool(player, "blocked");
++            case ADMIN -> "Admin".equalsIgnoreCase(BedrockRealmData.text(player, "role"));
++            case PLAYER -> "Player".equalsIgnoreCase(BedrockRealmData.text(player, "role"));
++            case PENDING -> !BedrockRealmData.bool(player, "accepted");
++            case OPERATOR, MEMBER, VISITOR -> filter.name().equalsIgnoreCase(BedrockRealmData.text(player, "permission"));
++        };
++    }
++
++    private long lastSeen(final JsonObject player) {
++        if (BedrockRealmData.bool(player, "online")) return Long.MAX_VALUE;
++        if (this.activity == null) return 0;
++        final JsonObject sessions = BedrockRealmData.object(BedrockRealmData.object(this.activity, "result"), "activity");
++        long time = 0;
++        for (final JsonElement session : BedrockRealmData.array(sessions, BedrockRealmData.text(player, "uuid"))) {
++            if (session.isJsonObject()) time = Math.max(time, BedrockRealmData.number(session.getAsJsonObject(), "e"));
++        }
++        return time;
++    }
++
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmDataTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmDataTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4feca8970bf8aea5520f2503fc45aea145c129de
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmDataTest.java
+@@ -0,0 +1,97 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.realms;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.Set;
++
++final class BedrockRealmDataTest {
++    @Test
++    void decodesManualAndAutomaticSavesWithoutLosingCompressedSize() {
++        final JsonObject saved = new JsonObject();
++        saved.addProperty("storageUsed", 12);
++        saved.addProperty("storageTotal", 40);
++        final JsonArray manual = new JsonArray();
++        manual.add(backup("older", "2026-01-01T00:00:00Z", 10, 3));
++        manual.add(backup("newer", "2026-01-02T00:00:00Z", 20, 9));
++        manual.add(new JsonObject());
++        saved.add("backups", manual);
++        final JsonObject result = new JsonObject();
++        result.add("savedBackups", saved);
++        final JsonArray automatic = new JsonArray();
++        automatic.add(backup("automatic", "2026-01-03T00:00:00Z", 30, 11));
++        result.add("automaticBackups", automatic);
++        final JsonObject response = new JsonObject();
++        response.add("result", result);
++        final var saves = BedrockRealmData.saves(response);
++        assertEquals(
++                List.of("newer", "older", "automatic"),
++                saves.backups().stream().map(BedrockRealmData.Backup::id).toList());
++        assertEquals(9, saves.backups().getFirst().compressedSize());
++        assertFalse(saves.backups().getFirst().automatic());
++        assertTrue(saves.backups().getLast().automatic());
++        assertEquals(12, saves.used());
++        assertTrue(saves.fits(28));
++        assertFalse(saves.fits(29));
++    }
++
++    @Test
++    void quotaChecksDoNotOverflowOrAcceptInvalidSizes() {
++        final var saves = new BedrockRealmData.Saves(List.of(), Long.MAX_VALUE - 2, Long.MAX_VALUE);
++        assertTrue(saves.fits(2));
++        assertFalse(saves.fits(3));
++        assertFalse(saves.fits(-1));
++        assertFalse(new BedrockRealmData.Saves(List.of(), 10, 9).fits(0));
++    }
++
++    @Test
++    void onlySelectedManualSavesFreeStorage() {
++        final var saves =
++                new BedrockRealmData.Saves(
++                        List.of(
++                                new BedrockRealmData.Backup("manual", "", "", 8, 3, false),
++                                new BedrockRealmData.Backup("automatic", "", "", 30, 11, true)),
++                        18,
++                        20);
++        assertFalse(saves.fits(8));
++        assertTrue(saves.fits(8, Set.of("manual")));
++        assertFalse(saves.fits(8, Set.of("automatic", "missing")));
++        assertFalse(saves.fits(11, Set.of("manual")));
++        assertFalse(saves.fits(Long.MAX_VALUE, Set.of("manual")));
++    }
++
++    private static JsonObject backup(String id, String date, long size, long compressed) {
++        final JsonObject backup = new JsonObject();
++        backup.addProperty("backupId", id);
++        backup.addProperty("date", date);
++        backup.addProperty("uncompressedSize", size);
++        backup.addProperty("compressedSize", compressed);
++        return backup;
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmPermissionsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmPermissionsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e7d28552a361b23f7b56a636b00218b505d51bb
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmPermissionsTest.java
+@@ -0,0 +1,71 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.realms;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.Set;
++
++final class BedrockRealmPermissionsTest {
++    @Test
++    void parentActionsGrantDescendantsButLeavesDoNotGrantSiblings() {
++        final var broad = new BedrockRealmPermissions(false, Set.of("world"));
++        final var narrow = new BedrockRealmPermissions(false, Set.of("world:view"));
++        assertTrue(broad.allows("world:restore"));
++        assertTrue(narrow.allows("world:view:details"));
++        assertFalse(narrow.allows("world"));
++        assertFalse(narrow.allows("world:restore"));
++        assertFalse(broad.allows("worlds:restore"));
++    }
++
++    @Test
++    void assignmentsRemainScopedToTheRequestedRealm() {
++        final JsonObject world = new JsonObject();
++        world.addProperty("ownerUUID", "10");
++        final JsonObject assignment = new JsonObject();
++        assignment.addProperty("realmId", 2);
++        assignment.addProperty("role", "Admin");
++        final JsonArray assignments = new JsonArray();
++        assignments.add(assignment);
++        final JsonObject role = new JsonObject();
++        role.addProperty("roleName", "Admin");
++        final JsonArray actions = new JsonArray();
++        actions.add("world");
++        role.add("actions", actions);
++        final JsonArray roles = new JsonArray();
++        roles.add(role);
++        assertFalse(
++                BedrockRealmPermissions.resolve(1, "20", world, roles, assignments)
++                        .allows("world:restore"));
++        assertTrue(
++                BedrockRealmPermissions.resolve(2, "20", world, roles, assignments)
++                        .allows("world:restore"));
++        assertTrue(
++                BedrockRealmPermissions.resolve(1, "10", world, roles, assignments)
++                        .allows("world:restore"));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/RealmMembersTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/RealmMembersTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..691706b13469d286167a4e0e8686168c25543c6c
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/RealmMembersTest.java
+@@ -0,0 +1,68 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import com.viaversion.viafabricplus.bedrock.screen.RealmMembers.MemberFilter;
++import com.viaversion.viafabricplus.bedrock.screen.RealmMembers.MemberSort;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class RealmMembersTest {
++
++    @Test
++    void distinguishesOnlineFriendsFromPlayersInTheRealmAndOrdersByLastVisit() {
++        final JsonObject world = JsonParser.parseString("""
++                {"players":[{"uuid":"1"},{"uuid":"2"},{"uuid":"3","online":true}]}
++                """).getAsJsonObject();
++        final JsonObject activity = JsonParser.parseString("""
++                {"result":{"activity":{"1":[{"e":20},{"e":5}],"2":[{"e":10}]}}}
++                """).getAsJsonObject();
++        final var names = Map.of("1", "Sam", "2", "Alex", "3", "Sky");
++        final var members = new RealmMembers(Map.of("1", true), activity, names::get);
++        assertEquals(List.of("3", "1", "2"), ids(members.matching(world, MemberFilter.ALL, MemberSort.RECENT, "")));
++        assertEquals(List.of("1", "3"), ids(members.matching(world, MemberFilter.ONLINE, MemberSort.ALPHABETICAL, "S")));
++        assertEquals(List.of("3"), ids(members.matching(world, MemberFilter.IN_REALM, MemberSort.RECENT, "")));
++    }
++
++    @Test
++    void blockedMembersCanBeIdsOrObjectsAndDoNotModifyTheResponse() {
++        final JsonObject blocked = JsonParser.parseString("""
++                {"result":["1",{"uuid":"2","role":"Player"}]}
++                """).getAsJsonObject();
++        final var members = new RealmMembers(Map.of(), null, id -> id);
++        assertEquals(List.of("1", "2"), ids(members.matching(blocked, MemberFilter.BLOCKED, MemberSort.ALPHABETICAL, "")));
++        assertTrue(RealmMembers.find(null, blocked, "1").get("blocked").getAsBoolean());
++        assertEquals("Player", RealmMembers.find(null, blocked, "2").get("role").getAsString());
++        assertFalse(blocked.getAsJsonArray("result").get(1).getAsJsonObject().has("blocked"));
++    }
++
++    private static List<String> ids(final List<JsonObject> members) {
++        return members.stream().map(member -> member.get("uuid").getAsString()).toList();
++    }
++
++}

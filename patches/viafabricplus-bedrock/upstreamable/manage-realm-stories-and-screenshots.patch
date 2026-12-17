@@ -1,0 +1,922 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:34 +0200
+Subject: [PATCH] feat(realms): manage Realm stories and screenshots
+
+Load comments and screenshot data independently of the Realm Hub.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmScreenshot.java b/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmScreenshot.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..80d3e04a7c1b7f4777c47fc099b83aad7d804b0e
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmScreenshot.java
+@@ -0,0 +1,212 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.realms;
++
++import static com.viaversion.viafabricplus.bedrock.features.realms.BedrockRealmData.text;
++import static com.viaversion.viafabricplus.bedrock.features.realms.BedrockRealmHttp.Endpoint.*;
++
++import com.google.gson.JsonObject;
++
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++
++import java.io.ByteArrayInputStream;
++import java.io.IOException;
++import java.net.URI;
++import java.net.http.HttpClient;
++import java.net.http.HttpRequest;
++import java.net.http.HttpResponse;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.time.Duration;
++import java.time.ZoneOffset;
++import java.time.ZonedDateTime;
++import java.time.format.DateTimeFormatter;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CompletionException;
++
++import javax.imageio.ImageIO;
++import javax.imageio.ImageReader;
++import javax.imageio.stream.ImageInputStream;
++
++/** Native MediaHub create, Azure block upload, and publish sequence. */
++final class BedrockRealmScreenshot {
++    private static final int MAX_BYTES = 20 * 1024 * 1024;
++    private static final String BLOCK = "&comp=block&blockId=QmxvY2tJZDAwMDAwMDE=";
++    private static final HttpClient HTTP =
++            HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
++
++    private BedrockRealmScreenshot() {}
++
++    static CompletableFuture<String> upload(
++            final BedrockAuthManager account,
++            final Path path,
++            final String xuid,
++            final BedrockRealmHttp.Transport transport) {
++        return CompletableFuture.supplyAsync(
++                        () -> {
++                            try {
++                                final long size = Files.size(path);
++                                if (size <= 0 || size > MAX_BYTES)
++                                    throw new IOException("Choose a screenshot smaller than 20 MB");
++                                final byte[] bytes;
++                                try (var source = Files.newInputStream(path)) {
++                                    bytes = source.readNBytes(MAX_BYTES + 1);
++                                }
++                                if (bytes.length > MAX_BYTES)
++                                    throw new IOException("Screenshot is too large");
++                                final JsonObject metadata = new JsonObject();
++                                try (ImageInputStream input =
++                                        ImageIO.createImageInputStream(
++                                                new ByteArrayInputStream(bytes))) {
++                                    final var readers = ImageIO.getImageReaders(input);
++                                    if (!readers.hasNext())
++                                        throw new IOException(
++                                                "The screenshot is not a supported image");
++                                    final ImageReader reader = readers.next();
++                                    try {
++                                        reader.setInput(input);
++                                        final int width = reader.getWidth(0);
++                                        final int height = reader.getHeight(0);
++                                        if (width <= 0
++                                                || height <= 0
++                                                || (long) width * height > 16777216)
++                                            throw new IOException(
++                                                    "Screenshot dimensions are too large");
++                                        metadata.addProperty("resolutionHeight", height);
++                                        metadata.addProperty("resolutionWidth", width);
++                                    } finally {
++                                        reader.dispose();
++                                    }
++                                }
++                                metadata.addProperty(
++                                        "titleId",
++                                        account.getXblTitleToken().getUpToDate().getTitleId());
++                                metadata.addProperty("creationType", "UserGenerated");
++                                final JsonObject body = new JsonObject();
++                                body.addProperty("expectedBlocks", 1);
++                                body.addProperty("fileSize", bytes.length);
++                                body.addProperty("thumbnailNumBlocks", 1);
++                                body.addProperty("thumbnailFileSize", bytes.length);
++                                body.add("initialMetadata", metadata);
++                                return new Image(bytes, body);
++                            } catch (IOException error) {
++                                throw new CompletionException(error);
++                            }
++                        })
++                .thenCompose(
++                        image ->
++                                transport
++                                        .send(
++                                                new BedrockRealmHttp.Request(
++                                                        MEDIA_CREATE,
++                                                        "POST",
++                                                        "screenshots/create",
++                                                        image.body()))
++                                        .thenCompose(
++                                                json -> {
++                                                    final JsonObject response =
++                                                            json.getAsJsonObject();
++                                                    final String id = text(response, "contentId");
++                                                    if (!id.matches("[A-Za-z0-9_-]{1,256}"))
++                                                        throw new IllegalStateException(
++                                                                "MediaHub returned an invalid screenshot ID");
++                                                    final String publish =
++                                                            publishPath(
++                                                                    text(response, "publishUri"));
++                                                    return CompletableFuture.allOf(
++                                                                    block(
++                                                                            text(
++                                                                                    response,
++                                                                                    "contentUploadUri"),
++                                                                            image.bytes()),
++                                                                    block(
++                                                                            text(
++                                                                                    response,
++                                                                                    "thumbnailUploadUri"),
++                                                                            image.bytes()))
++                                                            .thenCompose(
++                                                                    _ ->
++                                                                            transport.send(
++                                                                                    new BedrockRealmHttp
++                                                                                            .Request(
++                                                                                            MEDIA_PUBLISH,
++                                                                                            "POST",
++                                                                                            publish,
++                                                                                            null)))
++                                                            .thenApply(
++                                                                    _ ->
++                                                                            "screenshotsmetadata.xboxlive.com/users/xuid("
++                                                                                    + xuid
++                                                                                    + ")/scids/00000000-0000-0000-0000-000000000000/screenshots/"
++                                                                                    + id);
++                                                }));
++    }
++
++    static String publishPath(final String value) {
++        final URI uri = URI.create(value);
++        if (!"https".equals(uri.getScheme())
++                || !"mediahub.xboxlive.com".equals(uri.getHost())
++                || uri.getRawUserInfo() != null
++                || uri.getPort() != -1
++                || uri.getFragment() != null) {
++            throw new IllegalArgumentException("Invalid screenshot publish service");
++        }
++        return MEDIA_PUBLISH.base.relativize(uri).toString();
++    }
++
++    static URI blockUri(final String value) {
++        final URI uri = URI.create(value);
++        if (!"https".equals(uri.getScheme())
++                || uri.getHost() == null
++                || !uri.getHost().endsWith(".blob.core.windows.net")
++                || uri.getRawUserInfo() != null
++                || uri.getPort() != -1
++                || uri.getFragment() != null
++                || uri.getRawQuery() == null) {
++            throw new IllegalArgumentException("Invalid screenshot upload service");
++        }
++        return URI.create(value + BLOCK);
++    }
++
++    private static CompletableFuture<Void> block(final String url, final byte[] bytes) {
++        final HttpRequest request =
++                HttpRequest.newBuilder(blockUri(url))
++                        .timeout(Duration.ofSeconds(60))
++                        .header(
++                                "x-ms-date",
++                                DateTimeFormatter.RFC_1123_DATE_TIME.format(
++                                        ZonedDateTime.now(ZoneOffset.UTC)))
++                        .header("x-ms-version", "2015-12-11")
++                        .header("x-xbl-contract-version", "3")
++                        .PUT(HttpRequest.BodyPublishers.ofByteArray(bytes))
++                        .build();
++        return HTTP.sendAsync(request, HttpResponse.BodyHandlers.discarding())
++                .thenAccept(
++                        response -> {
++                            if (response.statusCode() / 100 != 2)
++                                throw new IllegalStateException(
++                                        "Screenshot upload returned HTTP " + response.statusCode());
++                        });
++    }
++
++    private record Image(byte[] bytes, JsonObject body) {}
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmStories.java b/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmStories.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..86e934902000c29c8d158989393595bb60c3e234
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmStories.java
+@@ -0,0 +1,461 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.realms;
++
++import static com.viaversion.viafabricplus.bedrock.features.realms.BedrockRealmHttp.Endpoint.*;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++
++import java.net.URLEncoder;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Path;
++import java.time.Instant;
++import java.util.Collection;
++import java.util.Comparator;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.CompletableFuture;
++import java.util.stream.Collectors;
++
++/** Realm events and player posts share Xbox club comments and relationships. */
++public final class BedrockRealmStories {
++    private static final String TITLES =
++            "1944307183;1739947436;1909043648;1810924247;1916611344;896928775;1828326430;1835298427;2047319603;1834660005;";
++    private final BedrockRealmHttp.Transport transport;
++    private BedrockAuthManager account;
++    private final String clubId;
++
++    public BedrockRealmStories(final BedrockAuthManager account, final String clubId) {
++        this(BedrockRealmHttp.authenticated(account), clubId);
++        this.account = account;
++    }
++
++    BedrockRealmStories(final BedrockRealmHttp.Transport transport, final String clubId) {
++        if (!clubId.matches("[0-9]{1,20}"))
++            throw new IllegalArgumentException("Invalid Realm club");
++        this.transport = transport;
++        this.clubId = clubId;
++    }
++
++    public CompletableFuture<JsonObject> feed(final String continuation) {
++        return this.send(
++                ACTIVITY,
++                "GET",
++                "clubs/clubId("
++                        + this.clubId
++                        + ")/Activity/Feed?titleIds="
++                        + TITLES
++                        + "&imgSrc=Known"
++                        + (continuation.isBlank() ? "" : "/&contToken=" + encode(continuation)),
++                null);
++    }
++
++    public static CompletableFuture<Map<String, Integer>> unread(
++            final BedrockAuthManager account, final Collection<String> clubIds) {
++        final JsonArray ids = new JsonArray();
++        clubIds.stream().filter(id -> id.matches("[0-9]{1,20}")).distinct().forEach(ids::add);
++        if (ids.isEmpty()) return CompletableFuture.completedFuture(Map.of());
++        final JsonObject body = new JsonObject();
++        body.add("timelineIds", ids);
++        return BedrockRealmHttp.authenticated(account)
++                .send(
++                        new BedrockRealmHttp.Request(
++                                ACTIVITY, "POST", "timelines/club/BulkUnreadCount", body))
++                .thenApply(
++                        json -> {
++                            final Map<String, Integer> counts = new LinkedHashMap<>();
++                            if (json.isJsonObject() && json.getAsJsonObject().has("UnreadCount")) {
++                                final JsonElement values =
++                                        json.getAsJsonObject().get("UnreadCount");
++                                if (values.isJsonObject())
++                                    values.getAsJsonObject()
++                                            .entrySet()
++                                            .forEach(
++                                                    entry -> {
++                                                        if (entry.getValue().isJsonPrimitive())
++                                                            counts.put(
++                                                                    entry.getKey(),
++                                                                    Math.max(
++                                                                            0,
++                                                                            entry.getValue()
++                                                                                    .getAsInt()));
++                                                    });
++                            }
++                            return Map.copyOf(counts);
++                        });
++    }
++
++    public CompletableFuture<JsonObject> comments(final String root) {
++        return this.comments(root, "");
++    }
++
++    public CompletableFuture<JsonObject> comments(final String root, final String continuation) {
++        return this.send(
++                        COMMENTS,
++                        "GET",
++                        this.root(root)
++                                + "/comments"
++                                + (continuation.isBlank()
++                                        ? ""
++                                        : "?continuationToken=" + encode(continuation)),
++                        null)
++                .thenCompose(
++                        response -> {
++                            final var profile =
++                                    this.account == null
++                                            ? null
++                                            : this.account.getXboxUserProfile().getCached();
++                            final JsonArray comments = BedrockRealmData.array(response, "comments");
++                            if (profile == null || comments.isEmpty())
++                                return CompletableFuture.completedFuture(response);
++                            final JsonArray paths = new JsonArray();
++                            for (final JsonElement item : comments) {
++                                if (item.isJsonObject())
++                                    paths.add(
++                                            this.commentPath(
++                                                    root, text(item.getAsJsonObject(), "id")));
++                            }
++                            if (paths.isEmpty()) return CompletableFuture.completedFuture(response);
++                            final JsonObject body = new JsonObject();
++                            body.add("rootPaths", paths);
++                            return this.send(COMMENTS_WRITE, "POST", "summaries/batch", body)
++                                    .thenCombine(
++                                            this.send(
++                                                    COMMENTS_WRITE,
++                                                    "POST",
++                                                    "users/xuid("
++                                                            + playerId(profile.getId())
++                                                            + ")/likes/batch",
++                                                    body),
++                                            (summaries, likes) -> {
++                                                applyCommentLikes(
++                                                        comments, paths, summaries, likes);
++                                                return response;
++                                            })
++                                    .exceptionally(_ -> response);
++                        });
++    }
++
++    public CompletableFuture<JsonObject> deleteStory(final String root) {
++        final String path = this.root(root);
++        if (!path.startsWith("userposts.xboxlive.com/"))
++            throw new IllegalArgumentException("Invalid player story root");
++        return this.send(POSTS, "DELETE", path.substring("userposts.xboxlive.com/".length()), null);
++    }
++
++    public CompletableFuture<JsonObject> deleteComment(final String root, final String commentId) {
++        return this.send(COMMENTS_DELETE, "DELETE", this.commentPath(root, commentId), null);
++    }
++
++    public CompletableFuture<JsonObject> likeComment(
++            final String root, final String commentId, final boolean liked) {
++        return this.send(
++                COMMENTS_WRITE,
++                liked ? "PUT" : "DELETE",
++                this.commentPath(root, commentId) + "/likes/me",
++                null);
++    }
++
++    private String commentPath(final String root, final String commentId) {
++        if (!commentId.matches("[A-Za-z0-9_-]{1,256}"))
++            throw new IllegalArgumentException("Invalid comment ID");
++        return this.root(root) + "/comments/" + commentId;
++    }
++
++    static void applyCommentLikes(
++            final JsonArray comments,
++            final JsonArray paths,
++            final JsonObject summaries,
++            final JsonObject likes) {
++        final Set<String> likedPaths =
++                BedrockRealmData.array(likes, "likes").asList().stream()
++                        .filter(JsonElement::isJsonObject)
++                        .map(JsonElement::getAsJsonObject)
++                        .map(like -> text(like, "parentPath"))
++                        .collect(Collectors.toSet());
++        final JsonArray counts = BedrockRealmData.array(summaries, "summaries");
++        int index = 0;
++        for (final JsonElement item : comments) {
++            if (!item.isJsonObject()) continue;
++            final JsonObject comment = item.getAsJsonObject();
++            comment.addProperty("hasLiked", likedPaths.contains(paths.get(index).getAsString()));
++            if (index < counts.size() && counts.get(index).isJsonObject()) {
++                comment.addProperty(
++                        "likeCount",
++                        BedrockRealmData.number(counts.get(index).getAsJsonObject(), "likeCount"));
++            }
++            index++;
++        }
++    }
++
++    public CompletableFuture<JsonObject> reports() {
++        return this.send(MODERATION, "GET", "clubs/" + this.clubId + "/reporteditems", null);
++    }
++
++    public CompletableFuture<JsonObject> dismissReport(final String id, final boolean deleted) {
++        if (!id.matches("[A-Za-z0-9_-]{1,256}"))
++            throw new IllegalArgumentException("Invalid report ID");
++        final JsonObject body = new JsonObject();
++        body.addProperty("reason", deleted ? "Deleted" : "Ignored");
++        final JsonArray ids = new JsonArray();
++        ids.add(id);
++        body.add("reportedItemsDeleteRequests", ids);
++        return this.send(
++                MODERATION, "POST", "clubs/" + this.clubId + "/reporteditems/batch/delete", body);
++    }
++
++    public CompletableFuture<JsonObject> report(
++            final String root,
++            final String author,
++            final String reason,
++            final boolean xbox,
++            final String commentId) {
++        this.root(root);
++        if (reason.isBlank() || reason.length() > 1000)
++            throw new IllegalArgumentException("Enter a report reason");
++        final boolean comment = !commentId.isBlank();
++        if (comment && !commentId.matches("[A-Za-z0-9_-]{1,256}"))
++            throw new IllegalArgumentException("Invalid comment ID");
++        final String content =
++                comment ? "comments.xboxlive.com/" + root + "/comments/" + commentId : root;
++        final JsonObject body = new JsonObject();
++        if (xbox) {
++            body.addProperty(
++                    "FeedbackType", comment ? "UserContentComment" : "UserContentActivityFeed");
++            body.addProperty("TextReason", reason);
++            body.addProperty("EvidenceId", content);
++            body.addProperty("FeedbackContext", "Club");
++            body.addProperty("ClubId", this.clubId);
++            return this.send(
++                    FEEDBACK, "POST", "users/xuid(" + playerId(author) + ")/feedback", body);
++        }
++        body.addProperty("contentType", comment ? "comment" : "activityFeedItem");
++        body.addProperty("textReason", reason);
++        body.addProperty("contentId", content);
++        return this.send(MODERATION, "POST", "clubs/" + this.clubId + "/reporteditems", body);
++    }
++
++    public CompletableFuture<JsonObject> markRead(final String root) {
++        return this.send(COMMENTS, "PUT", this.root(root) + "/relationships/view/me", null);
++    }
++
++    public CompletableFuture<JsonObject> like(final String root, final boolean liked) {
++        return this.send(
++                COMMENTS_WRITE, liked ? "PUT" : "DELETE", this.root(root) + "/likes/me", null);
++    }
++
++    public CompletableFuture<JsonObject> comment(
++            final String root, final String xuid, final String text) {
++        validateText(text, false);
++        final JsonObject body = new JsonObject();
++        body.addProperty("text", text);
++        body.addProperty("xuid", playerId(xuid));
++        return this.send(COMMENTS_WRITE, "POST", this.root(root) + "/comments/", body);
++    }
++
++    public CompletableFuture<JsonObject> post(final String xuid, final String text) {
++        validateText(text, false);
++        playerId(xuid);
++        final JsonObject body = new JsonObject();
++        body.addProperty("postType", "Text");
++        body.addProperty("postText", text);
++        final JsonObject timeline = new JsonObject();
++        timeline.addProperty("timeLineType", "Club");
++        timeline.addProperty("timeLineOwner", this.clubId);
++        final JsonArray timelines = new JsonArray();
++        timelines.add(timeline);
++        body.add("timelines", timelines);
++        return this.send(POSTS, "POST", "users/me/posts", body);
++    }
++
++    public CompletableFuture<JsonObject> post(
++            final String xuid, final String text, final Path screenshot) {
++        if (screenshot == null) return this.post(xuid, text);
++        validateText(text, true);
++        playerId(xuid);
++        if (this.account == null)
++            return CompletableFuture.failedFuture(
++                    new IllegalStateException("Screenshot upload requires an account"));
++        return BedrockRealmScreenshot.upload(this.account, screenshot, xuid, this.transport)
++                .thenCompose(
++                        locator -> {
++                            final JsonObject body = new JsonObject();
++                            body.addProperty("postType", "XboxLink");
++                            body.addProperty("postText", text);
++                            final JsonObject data = new JsonObject();
++                            data.addProperty("locator", locator);
++                            body.add("postTypeData", data);
++                            final JsonObject timeline = new JsonObject();
++                            timeline.addProperty("timeLineType", "Club");
++                            timeline.addProperty("timeLineOwner", this.clubId);
++                            final JsonArray timelines = new JsonArray();
++                            timelines.add(timeline);
++                            body.add("timelines", timelines);
++                            return this.send(POSTS, "POST", "users/me/posts", body);
++                        });
++    }
++
++    static void validateText(final String text, final boolean screenshot) {
++        if ((!screenshot && text.isBlank())
++                || text.length() > 350
++                || text.split("\\R", -1).length > 10)
++            throw new IllegalArgumentException("Use up to 350 characters and 10 lines");
++    }
++
++    private static String playerId(final String xuid) {
++        if (!xuid.matches("[0-9]{1,20}")) throw new IllegalArgumentException("Invalid Xbox player");
++        return xuid;
++    }
++
++    private String root(final String value) {
++        if (!value.matches(
++                "userposts\\.xboxlive\\.com/users/xuid\\([0-9]{1,20}\\)/posts/[A-Za-z0-9_-]{1,256}/timelines/Club/"
++                        + this.clubId))
++            throw new IllegalArgumentException(
++                    "Story belongs to another club or has an invalid path");
++        return value;
++    }
++
++    private CompletableFuture<JsonObject> send(
++            final BedrockRealmHttp.Endpoint endpoint,
++            final String method,
++            final String path,
++            final JsonElement body) {
++        return this.transport
++                .send(new BedrockRealmHttp.Request(endpoint, method, path, body))
++                .thenApply(json -> json.isJsonObject() ? json.getAsJsonObject() : new JsonObject());
++    }
++
++    /** Merge by the stable club post ID, including events outside the loaded club page. */
++    public static List<Story> merge(final JsonArray posts, final JsonArray events) {
++        final Map<String, JsonObject> eventPosts = new LinkedHashMap<>();
++        for (final JsonElement element : events) {
++            if (!element.isJsonObject()) continue;
++            final JsonObject event = element.getAsJsonObject();
++            if (!text(event, "clubsPostId").isBlank())
++                eventPosts.put(text(event, "clubsPostId"), event);
++        }
++        final Map<String, Story> merged = new LinkedHashMap<>();
++        for (final JsonElement element : posts) {
++            if (!element.isJsonObject()) continue;
++            final JsonObject post = element.getAsJsonObject();
++            final String root = text(post, "itemRoot");
++            final String id =
++                    root.contains("/posts/")
++                            ? root.substring(root.indexOf("/posts/") + 7).split("/")[0]
++                            : "";
++            if (id.isBlank()) continue;
++            final JsonObject event = eventPosts.get(id);
++            final JsonObject author =
++                    post.has("authorInfo") && post.get("authorInfo").isJsonObject()
++                            ? post.getAsJsonObject("authorInfo")
++                            : new JsonObject();
++            final String body =
++                    !text(post, "itemText").isBlank()
++                            ? text(post, "itemText")
++                            : text(post, "ugcCaption");
++            String image = text(post, "screenshotUri");
++            if (image.isBlank()) image = text(post, "itemImage");
++            if (image.isBlank()
++                    && post.has("postContentLocators")
++                    && post.get("postContentLocators").isJsonArray()) {
++                for (final JsonElement locator : post.getAsJsonArray("postContentLocators")) {
++                    if (locator.isJsonObject()
++                            && text(locator.getAsJsonObject(), "locatorUri")
++                                    .startsWith("https://")) {
++                        image = text(locator.getAsJsonObject(), "locatorUri");
++                        break;
++                    }
++                }
++            }
++            merged.put(
++                    id,
++                    new Story(
++                            id,
++                            root,
++                            text(post, "userXuid"),
++                            text(author, "name"),
++                            body,
++                            image,
++                            text(post, "date"),
++                            event,
++                            post.has("hasLiked") && post.get("hasLiked").getAsBoolean()));
++        }
++        for (final JsonElement element : events) {
++            if (!element.isJsonObject()) continue;
++            final JsonObject event = element.getAsJsonObject();
++            final String postId = text(event, "clubsPostId");
++            if (!postId.isBlank() && merged.containsKey(postId)) continue;
++            final String id = postId.isBlank() ? text(event, "id") : postId;
++            if (id.isBlank()) continue;
++            merged.putIfAbsent(
++                    id,
++                    new Story(
++                            id,
++                            "",
++                            "",
++                            "Realm event",
++                            "",
++                            "",
++                            text(event, "timestamp"),
++                            event,
++                            false));
++        }
++        return merged.values().stream()
++                .sorted(Comparator.comparing(Story::time).reversed())
++                .toList();
++    }
++
++    public record Story(
++            String id,
++            String root,
++            String authorId,
++            String author,
++            String body,
++            String image,
++            String timestamp,
++            JsonObject event,
++            boolean liked) {
++        Instant time() {
++            try {
++                return Instant.parse(this.timestamp);
++            } catch (RuntimeException ignored) {
++                return Instant.EPOCH;
++            }
++        }
++    }
++
++    private static String text(final JsonObject object, final String key) {
++        final JsonElement value = object.get(key);
++        return value != null && value.isJsonPrimitive() ? value.getAsString() : "";
++    }
++
++    private static String encode(final String value) {
++        return URLEncoder.encode(value, StandardCharsets.UTF_8);
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmScreenshotTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmScreenshotTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dee5e885ebcfbfc938bf47a29659e2d2e731f1f8
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmScreenshotTest.java
+@@ -0,0 +1,64 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.realms;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++import org.junit.jupiter.api.Test;
++
++import java.net.URI;
++
++final class BedrockRealmScreenshotTest {
++    @Test
++    void publishTargetsStayOnMediaHub() {
++        assertEquals(
++                "users/xuid(1)/screenshots/id/publish",
++                BedrockRealmScreenshot.publishPath(
++                        "https://mediahub.xboxlive.com/users/xuid(1)/screenshots/id/publish"));
++        for (String url :
++                new String[] {
++                    "https://mediahub.xboxlive.com.other.example/publish",
++                    "http://mediahub.xboxlive.com/publish",
++                    "https://user@mediahub.xboxlive.com/publish"
++                }) {
++            assertThrows(
++                    IllegalArgumentException.class, () -> BedrockRealmScreenshot.publishPath(url));
++        }
++    }
++
++    @Test
++    void uploadTargetsRequireSignedAzureHttpsUrls() {
++        final URI uri =
++                BedrockRealmScreenshot.blockUri(
++                        "https://media.blob.core.windows.net/container/image?sig=value");
++        assertEquals("sig=value&comp=block&blockId=QmxvY2tJZDAwMDAwMDE=", uri.getRawQuery());
++        for (String url :
++                new String[] {
++                    "https://media.blob.core.windows.net/image",
++                    "http://media.blob.core.windows.net/image?sig=value",
++                    "https://blob.core.windows.net.other.example/image?sig=value"
++                }) {
++            assertThrows(
++                    IllegalArgumentException.class, () -> BedrockRealmScreenshot.blockUri(url));
++        }
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmStoriesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmStoriesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d59e212a5056dfad298582e727b523fa5e847202
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/features/realms/BedrockRealmStoriesTest.java
+@@ -0,0 +1,154 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/florianreuth/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.realms;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.concurrent.CompletableFuture;
++
++final class BedrockRealmStoriesTest {
++    @Test
++    void mergingRepeatedPagesPreservesEventMetadataAndStableIdentity() {
++        final JsonObject post = new JsonObject();
++        post.addProperty(
++                "itemRoot", "userposts.xboxlive.com/users/xuid(1)/posts/post/timelines/Club/2");
++        post.addProperty("date", "2026-01-01T00:00:00Z");
++        final JsonArray posts = new JsonArray();
++        posts.add(post);
++        posts.add(post.deepCopy());
++        final JsonObject event = new JsonObject();
++        event.addProperty("id", "event");
++        event.addProperty("clubsPostId", "post");
++        final JsonArray events = new JsonArray();
++        events.add(event);
++        events.add(event.deepCopy());
++        final var merged = BedrockRealmStories.merge(posts, events);
++        assertEquals(1, merged.size());
++        assertEquals(event, merged.getFirst().event());
++    }
++
++    @Test
++    void interactionRootsCannotEscapeTheCurrentClub() {
++        final var service =
++                new BedrockRealmStories(
++                        _ -> CompletableFuture.completedFuture(new JsonObject()), "2");
++        assertThrows(
++                IllegalArgumentException.class,
++                () ->
++                        service.like(
++                                "userposts.xboxlive.com/users/xuid(1)/posts/post/timelines/Club/3",
++                                true));
++        assertThrows(
++                IllegalArgumentException.class,
++                () -> service.comments("https://other.example/story"));
++    }
++
++    @Test
++    void textLimitsCountTrailingLinesAndUtf16Units() {
++        assertDoesNotThrow(() -> BedrockRealmStories.validateText("", true));
++        assertThrows(
++                IllegalArgumentException.class, () -> BedrockRealmStories.validateText("", false));
++        assertDoesNotThrow(() -> BedrockRealmStories.validateText("a".repeat(350), false));
++        assertThrows(
++                IllegalArgumentException.class,
++                () -> BedrockRealmStories.validateText("a".repeat(351), false));
++        assertThrows(
++                IllegalArgumentException.class,
++                () -> BedrockRealmStories.validateText("a\n".repeat(10), false));
++        assertThrows(
++                IllegalArgumentException.class,
++                () -> BedrockRealmStories.validateText("😀".repeat(176), false));
++    }
++
++    @Test
++    void commentLikesStayAttachedToTheirFullPath() {
++        final JsonArray comments = new JsonArray();
++        final JsonObject first = new JsonObject();
++        final JsonObject second = new JsonObject();
++        comments.add(first);
++        comments.add(second);
++        final JsonArray paths = new JsonArray();
++        paths.add("story-a/comments/shared-id");
++        paths.add("story-b/comments/shared-id");
++        final JsonArray summaries = new JsonArray();
++        final JsonObject firstCount = new JsonObject();
++        firstCount.addProperty("likeCount", 2);
++        final JsonObject secondCount = new JsonObject();
++        secondCount.addProperty("likeCount", 5);
++        summaries.add(firstCount);
++        summaries.add(secondCount);
++        final JsonObject summary = new JsonObject();
++        summary.add("summaries", summaries);
++        final JsonObject liked = new JsonObject();
++        liked.addProperty("parentPath", paths.get(1).getAsString());
++        final JsonArray likedItems = new JsonArray();
++        likedItems.add(liked);
++        final JsonObject likes = new JsonObject();
++        likes.add("likes", likedItems);
++        BedrockRealmStories.applyCommentLikes(comments, paths, summary, likes);
++        assertFalse(first.get("hasLiked").getAsBoolean());
++        assertTrue(second.get("hasLiked").getAsBoolean());
++        assertEquals(2, first.get("likeCount").getAsInt());
++        assertEquals(5, second.get("likeCount").getAsInt());
++    }
++
++    @Test
++    void screenshotFeedUsesTheFullImageBeforeThePreview() {
++        final JsonObject post = new JsonObject();
++        post.addProperty(
++                "itemRoot", "userposts.xboxlive.com/users/xuid(1)/posts/post/timelines/Club/2");
++        post.addProperty("screenshotUri", "https://images.example/full");
++        post.addProperty("itemImage", "https://images.example/preview");
++        final JsonArray posts = new JsonArray();
++        posts.add(post);
++        assertEquals(
++                post.get("screenshotUri").getAsString(),
++                BedrockRealmStories.merge(posts, new JsonArray()).getFirst().image());
++        post.remove("screenshotUri");
++        assertEquals(
++                post.get("itemImage").getAsString(),
++                BedrockRealmStories.merge(posts, new JsonArray()).getFirst().image());
++    }
++
++    @Test
++    void credentialedRequestsRejectAuthorityAndTraversal() {
++        for (final String path :
++                new String[] {
++                    "https://other.example/",
++                    "//other.example/",
++                    "/users/me",
++                    "users/../me",
++                    "users/me#fragment"
++                }) {
++            assertThrows(
++                    IllegalArgumentException.class,
++                    () ->
++                            new BedrockRealmHttp.Request(
++                                    BedrockRealmHttp.Endpoint.POSTS, "GET", path, null));
++        }
++    }
++}

@@ -1,0 +1,1803 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:36 +0200
+Subject: [PATCH] feat(movement): resolve movement inputs and collisions
+
+Share movement inputs and collision rules between prediction and correction.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CollisionContact.java b/src/main/java/net/raphimc/viabedrock/api/model/CollisionContact.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc54f57a5bfecd7882243cce09837b8c51003ce2
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/CollisionContact.java
+@@ -0,0 +1,156 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++import java.util.List;
++
++/** Native separated-axis contact clipping and bounded ActorMove overlap recovery. */
++public final class CollisionContact {
++
++    private static final float CONTACT_EPSILON = 0.000001F;
++
++    private CollisionContact() {
++    }
++
++    /**
++     * Resolves Y, X, then Z using native float stores when an overlap fits the supplied per-axis allowance at the
++     * start of any pass, including one that an earlier pass leaves just inside a face. Returns null otherwise so a
++     * caller can retain its ordinary contact path and its precise face boundaries.
++     */
++    public static Position3f recover(final Box body, final Position3f requested, final List<Box> obstacles,
++                                     final Position3f allowance) {
++        boolean recovered = false;
++        Box moving = body;
++        Position3f result = Position3f.ZERO;
++        for (final int axis : new int[]{1, 0, 2}) {
++            Position3f motion = with(Position3f.ZERO, axis, component(requested, axis));
++            // Native 0x14332bb10 visits the captured collider vector backwards on every axis pass.
++            for (int i = obstacles.size() - 1; i >= 0; i--) {
++                final Box obstacle = obstacles.get(i);
++                final Overlap overlap = overlap(obstacle, moving);
++                if (overlap == null || overlap.depth > component(allowance, overlap.axis)) {
++                    motion = clip(obstacle, moving, motion);
++                } else {
++                    recovered = true;
++                    final float current = component(motion, overlap.axis);
++                    motion = with(motion, overlap.axis, overlap.amount > 0F
++                            ? Math.max(current, overlap.amount) : Math.min(current, overlap.amount));
++                }
++            }
++            result = new Position3f(result.x() + motion.x(), result.y() + motion.y(), result.z() + motion.z());
++            moving = new Box(moving.minX + motion.x(), moving.minY + motion.y(), moving.minZ + motion.z(),
++                    moving.maxX + motion.x(), moving.maxY + motion.y(), moving.maxZ + motion.z());
++        }
++        return recovered ? result : null;
++    }
++
++    private static Overlap overlap(final Box obstacle, final Box moving) {
++        int selectedAxis = -1;
++        float depth = Float.MAX_VALUE;
++        float amount = 0F;
++        for (int axis = 0; axis < 3; axis++) {
++            if (obstacle.max(axis) <= obstacle.min(axis)) {
++                return null;
++            }
++            final float lower = contactDistance(moving.max(axis) - obstacle.min(axis));
++            final float upper = contactDistance(obstacle.max(axis) - moving.min(axis));
++            if (lower <= 0F || upper <= 0F) {
++                return null;
++            }
++            final float candidate = Math.min(lower, upper);
++            // Equal axis depths prefer X, then Y, then Z. Equal opposing faces prefer the positive side.
++            if (candidate < depth) {
++                selectedAxis = axis;
++                depth = candidate;
++                amount = upper <= lower ? upper : -lower;
++            }
++        }
++        return new Overlap(selectedAxis, depth, amount);
++    }
++
++    private static float component(final Position3f vector, final int axis) {
++        return switch (axis) {
++            case 0 -> vector.x();
++            case 1 -> vector.y();
++            default -> vector.z();
++        };
++    }
++
++    private static Position3f with(final Position3f vector, final int axis, final float value) {
++        return switch (axis) {
++            case 0 -> new Position3f(value, vector.y(), vector.z());
++            case 1 -> new Position3f(vector.x(), value, vector.z());
++            default -> new Position3f(vector.x(), vector.y(), value);
++        };
++    }
++
++    public static Position3f clip(final Box obstacle, final Box moving, final Position3f requested) {
++        int separatedAxis = -1;
++        float gap = 0F;
++        float direction = 0F;
++        for (int axis = 0; axis < 3; axis++) {
++            if (obstacle.max(axis) <= obstacle.min(axis)) {
++                return requested;
++            }
++            final float lower = contactDistance(moving.max(axis) - obstacle.min(axis));
++            final float upper = contactDistance(obstacle.max(axis) - moving.min(axis));
++            if (lower <= 0F || upper <= 0F) {
++                if (separatedAxis != -1) {
++                    return requested;
++                }
++                separatedAxis = axis;
++                gap = lower <= 0F ? lower : upper;
++                direction = lower <= 0F ? -1F : 1F;
++            }
++        }
++        if (separatedAxis == -1) {
++            return requested;
++        }
++        final float speed = switch (separatedAxis) {
++            case 0 -> requested.x();
++            case 1 -> requested.y();
++            default -> requested.z();
++        };
++        if (gap - speed * direction <= 0F) {
++            return requested;
++        }
++        final float clipped = gap * direction;
++        return switch (separatedAxis) {
++            case 0 -> new Position3f(clipped, requested.y(), requested.z());
++            case 1 -> new Position3f(requested.x(), clipped, requested.z());
++            default -> new Position3f(requested.x(), requested.y(), clipped);
++        };
++    }
++
++    private static float contactDistance(final float distance) {
++        return Math.abs(distance) > CONTACT_EPSILON ? distance : 0F;
++    }
++
++    private record Overlap(int axis, float depth, float amount) { }
++
++    public record Box(float minX, float minY, float minZ, float maxX, float maxY, float maxZ) {
++
++        private float min(final int axis) {
++            return switch (axis) {
++                case 0 -> this.minX;
++                case 1 -> this.minY;
++                default -> this.minZ;
++            };
++        }
++
++        private float max(final int axis) {
++            return switch (axis) {
++                case 0 -> this.maxX;
++                case 1 -> this.maxY;
++                default -> this.maxZ;
++            };
++        }
++
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/FlightMovement.java b/src/main/java/net/raphimc/viabedrock/api/model/FlightMovement.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..46d96c0413f2802971dc2723570b67c64744310e
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/FlightMovement.java
+@@ -0,0 +1,79 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++/** Native player flight input and drag, with separate float operations. */
++public final class FlightMovement {
++
++    private FlightMovement() {
++    }
++
++    /** Flying removes the native physical jump tag without clearing vertical input requests. */
++    public static boolean isJumping(final boolean jumpRequested, final boolean flying) {
++        return jumpRequested && !flying;
++    }
++
++    public static boolean creative(final int gameType, final int levelGameType) {
++        return gameType == 1 || gameType == 5 && levelGameType == 1;
++    }
++
++    public static boolean idle(final float inputX, final float inputZ) {
++        return Math.max(Math.abs(inputX), Math.abs(inputZ)) < 0.01F;
++    }
++
++    /** The two slow requests belong to MoveInputState, separately from WantUp and WantDown. */
++    public static float verticalInput(float velocity, final float inputX, final float inputZ,
++                                     final boolean flying, final boolean wantUp, final boolean wantDown,
++                                     final boolean wantUpSlow, final boolean wantDownSlow,
++                                     final FlightMovementContext context) {
++        if (!flying) {
++            return velocity;
++        }
++        if (idle(inputX, inputZ) && creative(context.gameType(), context.levelGameType())
++                && !wantUp && !wantDown && !wantUpSlow && !wantDownSlow) {
++            velocity *= 0.375F;
++        }
++        if (wantUp && wantDown) {
++            return 0F;
++        }
++        float change = wantUp ? 0.15F : 0F;
++        if (wantUpSlow) {
++            change += 0.05F;
++        }
++        if (wantDown) {
++            change += -0.22F;
++        }
++        if (wantDownSlow) {
++            change += -0.15F;
++        }
++        return change * context.verticalSpeed() + velocity;
++    }
++
++    /** Evaluated after collision resolution; the native drag attribute can change the retained fraction. */
++    public static float verticalDrag(final float velocity, final float dragModifier) {
++        return Math.max(0F, 1F - Math.max(0F, 0.39999998F * dragModifier)) * velocity;
++    }
++
++    /** Native friction consumes the override only on idle input, after the vertical drag stage. */
++    public static Position3f finish(final Position3f motion, final float friction, final float inputX, final float inputZ,
++                                   final FlightMovementContext context) {
++        final float horizontal;
++        if (idle(inputX, inputZ)) {
++            horizontal = (friction * (creative(context.gameType(), context.levelGameType()) ? 0.375F : 0.75F)) * 0.91F;
++        } else {
++            horizontal = context.legacyFriction() ? (friction * context.frictionModifier()) * 0.91F
++                    : retainedFriction(friction, context.dragModifier()) * retainedFriction(0.91F, context.dragModifier());
++        }
++        return new Position3f(MotionFriction.apply(motion.x(), horizontal), verticalDrag(motion.y(), context.dragModifier()), MotionFriction.apply(motion.z(), horizontal));
++    }
++
++    private static float retainedFriction(final float base, final float modifier) {
++        return Math.max(0F, 1F - Math.max(0F, (1F - base) * modifier));
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/FlightMovementContext.java b/src/main/java/net/raphimc/viabedrock/api/model/FlightMovementContext.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c6102bcf44c04b0c71617da41513e255d07e0c6
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/FlightMovementContext.java
+@@ -0,0 +1,50 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++/** Flight values that the standard Java abilities packet cannot represent. */
++public record FlightMovementContext(int entityId, int gameType, int levelGameType, float verticalSpeed, boolean legacyFriction,
++                                    float frictionModifier, float dragModifier) {
++
++    public static final String CHANNEL = "viabedrock:flight_movement";
++    public static final Type<FlightMovementContext> TYPE = new Type<>(FlightMovementContext.class) {
++        @Override
++        public FlightMovementContext read(final ByteBuf buffer) {
++            if (Types.VAR_INT.readPrimitive(buffer) != 1
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++                throw new IllegalArgumentException("Unsupported flight movement context");
++            }
++            return new FlightMovementContext(Types.VAR_INT.readPrimitive(buffer), Types.VAR_INT.readPrimitive(buffer),
++                    Types.VAR_INT.readPrimitive(buffer), Types.FLOAT.readPrimitive(buffer), Types.BOOLEAN.read(buffer),
++                    Types.FLOAT.readPrimitive(buffer), Types.FLOAT.readPrimitive(buffer));
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final FlightMovementContext context) {
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_INT.writePrimitive(buffer, context.entityId());
++            Types.VAR_INT.writePrimitive(buffer, context.gameType());
++            Types.VAR_INT.writePrimitive(buffer, context.levelGameType());
++            Types.FLOAT.writePrimitive(buffer, context.verticalSpeed());
++            Types.BOOLEAN.write(buffer, context.legacyFriction());
++            Types.FLOAT.writePrimitive(buffer, context.frictionModifier());
++            Types.FLOAT.writePrimitive(buffer, context.dragModifier());
++        }
++    };
++
++    public FlightMovementContext {
++        if (!Float.isFinite(verticalSpeed) || !Float.isFinite(frictionModifier) || !Float.isFinite(dragModifier)) {
++            throw new IllegalArgumentException("Invalid flight movement attributes");
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/FluidCurrent.java b/src/main/java/net/raphimc/viabedrock/api/model/FluidCurrent.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..54566a4cbfe73f470c7f50cdcbf1456d485aee5a
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/FluidCurrent.java
+@@ -0,0 +1,57 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++/** Native 1.26.51 accumulation and motion update for observed liquid flows. */
++public final class FluidCurrent {
++
++    public static final float WATER_STRENGTH = 0.014F;
++    public static final float LAVA_STRENGTH = 0.0035F;
++
++    private float x;
++    private float y;
++    private float z;
++
++    public State snapshot() {
++        return new State(this.x, this.y, this.z);
++    }
++
++    public void restore(final State state) {
++        this.x = state.x();
++        this.y = state.y();
++        this.z = state.z();
++    }
++
++    public void reset() {
++        this.x = this.y = this.z = 0F;
++    }
++
++    public void accumulate(final float x, final float y, final float z) {
++        this.x += x;
++        this.y += y;
++        this.z += z;
++    }
++
++    public Position3f apply(final Position3f motion, final float strength) {
++        // Preserve the instruction order, including the inner Y/X sum.
++        final float squaredLength = this.z * this.z + (this.y * this.y + this.x * this.x);
++        if (squaredLength <= 0F) {
++            return motion;
++        }
++        final float length = (float) Math.sqrt(squaredLength);
++        final boolean normalize = length >= 0.0001F;
++        final float normalizedX = normalize ? this.x / length : 0F;
++        final float normalizedY = normalize ? this.y / length : 0F;
++        final float normalizedZ = normalize ? this.z / length : 0F;
++        return new Position3f(normalizedX * strength + motion.x(), normalizedY * strength + motion.y(), normalizedZ * strength + motion.z());
++    }
++
++    public record State(float x, float y, float z) {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/GlideMovement.java b/src/main/java/net/raphimc/viabedrock/api/model/GlideMovement.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3df1f47a9a6fef3c2eb66a5f047e020ac1731df
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/GlideMovement.java
+@@ -0,0 +1,64 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.api.util.BedrockTrigonometry;
++import net.raphimc.viabedrock.api.util.MoLangMath;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++/** Native glide travel before collision resolution, with confirmed rocket boosts. */
++public final class GlideMovement {
++
++    private static final float RADIANS = (float) Math.PI / 180F;
++
++    private GlideMovement() {
++    }
++
++    public static Position3f calculate(final Position3f motion, final float pitch, final float yaw,
++                                      final float previousPitch, final float previousYaw, final boolean slowFalling, final boolean glideBoost) {
++        final float viewYaw = (MoLangMath.minAngle(yaw - previousYaw) + previousYaw) * -RADIANS - (float) Math.PI;
++        final float viewPitch = (MoLangMath.minAngle(pitch - previousPitch) + previousPitch) * -RADIANS;
++        final float pitchCosine = -BedrockTrigonometry.cosine(viewPitch);
++        final float lookX = BedrockTrigonometry.sine(viewYaw) * pitchCosine;
++        final float lookY = BedrockTrigonometry.sine(viewPitch);
++        final float lookZ = BedrockTrigonometry.cosine(viewYaw) * pitchCosine;
++        final float horizontalLookSquared = lookX * lookX + lookZ * lookZ;
++        final float horizontalLook = (float) Math.sqrt(horizontalLookSquared);
++        final float horizontalSpeed = (float) Math.sqrt(motion.x() * motion.x() + motion.z() * motion.z());
++        final float radians = pitch * RADIANS;
++        final float cosine = BedrockTrigonometry.cosine(radians);
++        final float lift = Math.min(1F, (float) Math.sqrt(lookY * lookY + lookX * lookX + lookZ * lookZ) / 0.4F) * cosine * cosine;
++        float x = motion.x();
++        float y = motion.y() - (0.75F * lift - 1F) * (slowFalling ? -0.01F : -0.08F);
++        float z = motion.z();
++        if (horizontalLookSquared > 0F && y < 0F) {
++            // Native multiplies the vertical speed before lift; reversing these
++            // float operations changes the result even with confirmed rocket boosts.
++            final float descent = lift * (-0.1F * y);
++            x += lookX * descent / horizontalLook;
++            y += descent;
++            z += lookZ * descent / horizontalLook;
++        }
++        if (radians < 0F) {
++            final float ascent = BedrockTrigonometry.sine(radians) * horizontalSpeed * -0.04F;
++            x -= ascent * lookX / horizontalLook;
++            y += 3.2F * ascent;
++            z -= ascent * lookZ / horizontalLook;
++        }
++        if (horizontalLookSquared > 0F) {
++            x += (lookX / horizontalLook * horizontalSpeed - x) * 0.1F;
++            z += (lookZ / horizontalLook * horizontalSpeed - z) * 0.1F;
++        }
++        if (glideBoost) {
++            // Native sums the complete impulse before adding the entering motion.
++            x += (1.5F * lookX - x) * 0.5F + lookX * 0.1F;
++            y += (lookY * 1.5F - y) * 0.5F + lookY * 0.1F;
++            z += (lookZ * 1.5F - z) * 0.5F + lookZ * 0.1F;
++        }
++        return new Position3f(x * 0.99F, y * 0.98F, z * 0.99F);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MotionFriction.java b/src/main/java/net/raphimc/viabedrock/api/model/MotionFriction.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..801b152aa67774b8cb21bf3979d3fc3aa2b0ad11
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/MotionFriction.java
+@@ -0,0 +1,23 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++/** Native post-collision motion cutoff, before the retained friction is applied. */
++public final class MotionFriction {
++
++    private MotionFriction() {
++    }
++
++    public static boolean belowCutoff(final float velocity) {
++        return Math.abs(velocity) <= 0x1.0p-23F;
++    }
++
++    public static float apply(final float velocity, final float friction) {
++        // Select the multiplier first, retaining the native signed zero and NaN behavior.
++        return (belowCutoff(velocity) ? 0F : friction) * velocity;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MovementCollisionQuery.java b/src/main/java/net/raphimc/viabedrock/api/model/MovementCollisionQuery.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f0075e6ac4518f6a4045fb443f30519e547670a
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/MovementCollisionQuery.java
+@@ -0,0 +1,181 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/** Native 1.26.51.1 collision-cache admission, swept query, and uncovered-region traversal. */
++public final class MovementCollisionQuery {
++
++    private MovementCollisionQuery() {
++    }
++
++    public static boolean reuses(final Position3f captured, final Position3f corrected) {
++        final float x = captured.x() - corrected.x();
++        final float y = captured.y() - corrected.y();
++        final float z = captured.z() - corrected.z();
++        return z * z + (y * y + x * x) < 4F;
++    }
++
++    public static Position3f cap(final Position3f motion) {
++        final float squared = (motion.x() * motion.x() + motion.y() * motion.y()) + motion.z() * motion.z();
++        if (!(squared > 256F)) {
++            return motion;
++        }
++        final float length = (float) Math.sqrt(squared);
++        return new Position3f((motion.x() / length) * 16F, (motion.y() / length) * 16F, (motion.z() / length) * 16F);
++    }
++
++    /** Includes upward stepping, the lower inset probe, and native vertical query padding. */
++    public static CollisionContact.Box bounds(final CollisionContact.Box body, final Position3f motion, final float stepHeight) {
++        final float[] box = normalized(values(body));
++        final float[] swept = grow(box, motion.x(), motion.y(), motion.z());
++        final float[] step = union(union(box, swept), union(grow(box, 0F, stepHeight, 0F),
++                grow(box, motion.x(), stepHeight + motion.y(), motion.z())));
++        final float[] inset = box.clone();
++        for (int axis : new int[]{0, 2}) {
++            float min = box[axis] + 0.025F;
++            float max = box[axis + 3] - 0.025F;
++            if (max < min) {
++                min = (box[axis] + box[axis + 3]) * 0.5F;
++                max = min;
++            }
++            inset[axis] = min;
++            inset[axis + 3] = max;
++        }
++        final float lower = stepHeight * 1.01F;
++        inset[1] -= lower;
++        inset[4] -= lower;
++        final float[] query = union(step, grow(inset, motion.x(), 0F, motion.z()));
++        query[1] = Math.min(query[1], (-0.2F - Math.abs(motion.y())) + box[1]);
++        query[4] = Math.max(query[4], box[4] + 0.08F);
++        return box(union(query, box));
++    }
++
++    public static boolean contains(final CollisionContact.Box outer, final CollisionContact.Box inner) {
++        return outer != null && outer.minX() <= inner.minX() && outer.minY() <= inner.minY() && outer.minZ() <= inner.minZ()
++                && outer.maxX() >= inner.maxX() && outer.maxY() >= inner.maxY() && outer.maxZ() >= inner.maxZ();
++    }
++
++    /** Preserve native plane order, float advances, deduplication, and volume-based merging. */
++    public static List<CollisionContact.Box> missing(final CollisionContact.Box query, final CollisionContact.Box cached) {
++        if (contains(cached, query)) {
++            return List.of();
++        }
++        if (cached == null || cached.maxX() <= cached.minX() || cached.maxY() <= cached.minY() || cached.maxZ() <= cached.minZ()
++                || cached.maxX() <= query.minX() || query.maxX() <= cached.minX()
++                || cached.maxY() <= query.minY() || query.maxY() <= cached.minY()
++                || cached.maxZ() <= query.minZ() || query.maxZ() <= cached.minZ()) {
++            return List.of(query);
++        }
++        final float[] requested = values(query);
++        final float[] previous = values(cached);
++        final float[] size = new float[3];
++        final float[][] planes = new float[3][2];
++        for (int axis = 0; axis < 3; axis++) {
++            size[axis] = requested[axis + 3] - requested[axis];
++            planes[axis][0] = previous[axis] - requested[axis];
++            planes[axis][1] = previous[axis + 3] - requested[axis];
++        }
++        final List<float[]> pending = new ArrayList<>();
++        final List<float[]> cells = new ArrayList<>();
++        pending.add(new float[3]);
++        for (int index = 0; index < pending.size(); index++) {
++            final float[] origin = pending.get(index);
++            final float[] ends = new float[3];
++            boolean interior = true;
++            for (int axis = 0; axis < 3; axis++) {
++                final int first = before(planes[axis], origin[axis]);
++                final int last = before(planes[axis], size[axis]);
++                if (first == last) {
++                    ends[axis] = size[axis];
++                    interior &= first == 1;
++                } else {
++                    ends[axis] = planes[axis][first];
++                    final float[] candidate = origin.clone();
++                    candidate[axis] = ends[axis] + 0.00001F;
++                    if (pending.stream().noneMatch(prior -> same(candidate, prior))) {
++                        pending.add(candidate);
++                    }
++                    interior &= first != 0;
++                }
++            }
++            final float[] cell = normalized(new float[]{origin[0], origin[1], origin[2], ends[0], ends[1], ends[2]});
++            if (!interior && cell[0] < cell[3] && cell[1] < cell[4] && cell[2] < cell[5]) {
++                cells.add(cell);
++            }
++        }
++        final List<float[]> emitted = new ArrayList<>();
++        for (float[] cell : cells) {
++            boolean merged = false;
++            for (float[] prior : emitted) {
++                // Native compares a local candidate with the already translated emitted boxes.
++                final float[] combined = union(cell, prior);
++                if (Math.abs(volume(combined) - (volume(prior) + volume(cell))) <= 0.001F) {
++                    System.arraycopy(combined, 0, prior, 0, 6);
++                    merged = true;
++                    break;
++                }
++            }
++            if (!merged) {
++                final float[] translated = new float[6];
++                for (int index = 0; index < 6; index++) {
++                    translated[index] = cell[index] + requested[index % 3];
++                }
++                emitted.add(translated);
++            }
++        }
++        return emitted.stream().map(MovementCollisionQuery::box).toList();
++    }
++
++    private static int before(final float[] planes, final float value) {
++        return (planes[0] < value ? 1 : 0) + (planes[1] < value ? 1 : 0);
++    }
++
++    private static boolean same(final float[] a, final float[] b) {
++        return Math.abs(a[0] - b[0]) <= 0x1.0p-23F && Math.abs(a[1] - b[1]) <= 0x1.0p-23F
++                && Math.abs(a[2] - b[2]) <= 0x1.0p-23F;
++    }
++
++    private static float volume(final float[] box) {
++        return ((box[3] - box[0]) * (box[4] - box[1])) * (box[5] - box[2]);
++    }
++
++    private static float[] normalized(final float[] box) {
++        return new float[]{Math.min(box[0], box[3]), Math.min(box[1], box[4]), Math.min(box[2], box[5]),
++                Math.max(box[0], box[3]), Math.max(box[1], box[4]), Math.max(box[2], box[5])};
++    }
++
++    private static float[] union(final float[] a, final float[] b) {
++        return new float[]{Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.min(a[2], b[2]),
++                Math.max(a[3], b[3]), Math.max(a[4], b[4]), Math.max(a[5], b[5])};
++    }
++
++    private static float[] grow(final float[] box, final float x, final float y, final float z) {
++        final float[] result = box.clone();
++        final float[] motion = {x, y, z};
++        for (int axis = 0; axis < 3; axis++) {
++            if (motion[axis] < 0F) {
++                result[axis] += motion[axis];
++            } else if (motion[axis] > 0F) {
++                result[axis + 3] += motion[axis];
++            }
++        }
++        return result;
++    }
++
++    private static float[] values(final CollisionContact.Box box) {
++        return new float[]{box.minX(), box.minY(), box.minZ(), box.maxX(), box.maxY(), box.maxZ()};
++    }
++
++    private static CollisionContact.Box box(final float[] values) {
++        return new CollisionContact.Box(values[0], values[1], values[2], values[3], values[4], values[5]);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MovementCollisionWorld.java b/src/main/java/net/raphimc/viabedrock/api/model/MovementCollisionWorld.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ec34512360e8f92393c08d8a01631703765029a
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/MovementCollisionWorld.java
+@@ -0,0 +1,74 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import java.util.function.Consumer;
++
++/** Native 1.26.51.1 collision-world traversal and unavailable-region geometry. */
++public final class MovementCollisionWorld {
++
++    private MovementCollisionWorld() {
++    }
++
++    /** The native chunk scan advances X first and includes eight blocks of horizontal padding. */
++    public static void unloaded(final CollisionContact.Box query, final ColumnPredicate loaded, final Consumer<CollisionContact.Box> shapes) {
++        final int minX = (floor(query.minX()) - 8) >> 4;
++        final int minZ = (floor(query.minZ()) - 8) >> 4;
++        final int maxX = (floor(query.maxX()) + 8) >> 4;
++        final int maxZ = (floor(query.maxZ()) + 8) >> 4;
++        for (int z = minZ; z <= maxZ; z++) {
++            for (int x = minX; x <= maxX; x++) {
++                if (!loaded.test(x, z)) {
++                    shapes.accept(new CollisionContact.Box(x * 16, -100000F, z * 16, x * 16 + 16, 100000F, z * 16 + 16));
++                }
++            }
++        }
++    }
++
++    public static CollisionContact.Box belowWorld(final CollisionContact.Box query, final int minimumY) {
++        return query.maxY() < minimumY ? new CollisionContact.Box(query.minX(), -Float.MAX_VALUE, query.minZ(),
++                query.maxX(), (short) (minimumY - 40), query.maxZ()) : null;
++    }
++
++    /** Loaded columns advance X/Z, then visit Y from bottom to top, including the upper endpoint. */
++    public static void blocks(final CollisionContact.Box query, final int minimumY, final int maximumY,
++                              final ColumnPredicate loaded, final BlockVisitor visitor) {
++        final int minY = Math.max(floor(query.minY() - 1F), minimumY);
++        final int maxY = Math.min(floor(query.maxY() + 1F), maximumY);
++        if (minY >= maxY) {
++            return;
++        }
++        final int minX = floor(query.minX() - 1F);
++        final int minZ = floor(query.minZ() - 1F);
++        final int maxX = floor(query.maxX() + 1F);
++        final int maxZ = floor(query.maxZ() + 1F);
++        for (int x = minX; x <= maxX; x++) {
++            for (int z = minZ; z <= maxZ; z++) {
++                if (loaded.test(x, z)) {
++                    for (int y = minY; y <= maxY; y++) {
++                        visitor.accept(x, y, z);
++                    }
++                }
++            }
++        }
++    }
++
++    private static int floor(final float value) {
++        final int integer = (int) value;
++        return value < integer ? integer - 1 : integer;
++    }
++
++    @FunctionalInterface
++    public interface ColumnPredicate {
++        boolean test(int x, int z);
++    }
++
++    @FunctionalInterface
++    public interface BlockVisitor {
++        void accept(int x, int y, int z);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/VehiclePrediction.java b/src/main/java/net/raphimc/viabedrock/api/model/VehiclePrediction.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae908f81d018cbb7ca4d1ecd9d57e7f57aa663f0
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/VehiclePrediction.java
+@@ -0,0 +1,86 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++import java.util.Objects;
++
++/**
++ * Completed motion of the controlling local vehicle, paired with a player frame.
++ *
++ * @param verticalCollision whether the vehicle's last move hit a block vertically; native sends it with the rider's input
++ */
++public record VehiclePrediction(long frameId, VehiclePredictionContext context, Position3f position, Position3f motion,
++                                boolean verticalCollision) {
++
++    public static final String CHANNEL = "viabedrock:vehicle_prediction_v1";
++    public static final Type<VehiclePrediction> TYPE = new Type<>(VehiclePrediction.class) {
++        @Override
++        public VehiclePrediction read(final ByteBuf buffer) {
++            VehiclePredictionContext.readHeader(buffer);
++            final long frameId = Types.VAR_LONG.readPrimitive(buffer);
++            final VehiclePrediction frame = new VehiclePrediction(frameId, VehiclePredictionContext.readContext(buffer), readVector(buffer), readVector(buffer),
++                    buffer.readBoolean());
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Unexpected vehicle prediction fields");
++            }
++            return frame;
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final VehiclePrediction value) {
++            VehiclePredictionContext.writeHeader(buffer);
++            Types.VAR_LONG.writePrimitive(buffer, value.frameId());
++            VehiclePredictionContext.writeContext(buffer, value.context());
++            writeVector(buffer, value.position());
++            writeVector(buffer, value.motion());
++            buffer.writeBoolean(value.verticalCollision());
++        }
++    };
++
++    public VehiclePrediction(final long frameId, final VehiclePredictionContext context, final Position3f position, final Position3f motion) {
++        this(frameId, context, position, motion, false);
++    }
++
++    public VehiclePrediction {
++        Objects.requireNonNull(context, "context");
++        Objects.requireNonNull(context.vehicle(), "vehicle");
++        if (frameId < 0) {
++            throw new IllegalArgumentException("Invalid vehicle prediction frame identity");
++        }
++        requireFinite(position);
++        requireFinite(motion);
++    }
++
++    public boolean matches(final Position3f position) {
++        return close(this.position.x(), position.x()) && close(this.position.y(), position.y()) && close(this.position.z(), position.z());
++    }
++
++    private static boolean close(final float expected, final float actual) {
++        return Math.abs(expected - actual) <= Math.max(0.001F, Math.ulp(actual) * 2F);
++    }
++
++    private static void requireFinite(final Position3f vector) {
++        if (vector == null || !Float.isFinite(vector.x()) || !Float.isFinite(vector.y()) || !Float.isFinite(vector.z())) {
++            throw new IllegalArgumentException("Non-finite vehicle prediction");
++        }
++    }
++
++    private static Position3f readVector(final ByteBuf buffer) {
++        return new Position3f(buffer.readFloat(), buffer.readFloat(), buffer.readFloat());
++    }
++
++    private static void writeVector(final ByteBuf buffer, final Position3f vector) {
++        buffer.writeFloat(vector.x());
++        buffer.writeFloat(vector.y());
++        buffer.writeFloat(vector.z());
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/VehiclePredictionContext.java b/src/main/java/net/raphimc/viabedrock/api/model/VehiclePredictionContext.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a01bf393e34ef82fe7c5a0e36edd6aec18ca202
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/VehiclePredictionContext.java
+@@ -0,0 +1,90 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++import java.util.Objects;
++import java.util.UUID;
++
++/** Connection-owned mount identity for optional completed vehicle physics. */
++public record VehiclePredictionContext(long epoch, Identity vehicle) {
++
++    public static final String CHANNEL = "viabedrock:vehicle_prediction_context";
++    public static final Type<VehiclePredictionContext> TYPE = new Type<>(VehiclePredictionContext.class) {
++        @Override
++        public VehiclePredictionContext read(final ByteBuf buffer) {
++            readHeader(buffer);
++            final VehiclePredictionContext context = readContext(buffer);
++            if (buffer.isReadable()) {
++                throw new IllegalArgumentException("Unexpected vehicle context fields");
++            }
++            return context;
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final VehiclePredictionContext value) {
++            writeHeader(buffer);
++            writeContext(buffer, value);
++        }
++    };
++
++    public VehiclePredictionContext {
++        if (epoch < 0) {
++            throw new IllegalArgumentException("Invalid vehicle prediction epoch");
++        }
++    }
++
++    static void readHeader(final ByteBuf buffer) {
++        if (Types.VAR_INT.readPrimitive(buffer) != 1
++                || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) {
++            throw new IllegalArgumentException("Unsupported vehicle prediction");
++        }
++    }
++
++    static void writeHeader(final ByteBuf buffer) {
++        Types.VAR_INT.writePrimitive(buffer, 1);
++        Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++    }
++
++    static VehiclePredictionContext readContext(final ByteBuf buffer) {
++        final long epoch = Types.VAR_LONG.readPrimitive(buffer);
++        final int present = buffer.readUnsignedByte();
++        if (present > 1) {
++            throw new IllegalArgumentException("Invalid vehicle context presence");
++        }
++        return new VehiclePredictionContext(epoch, present == 0 ? null : new Identity(
++                Types.VAR_INT.readPrimitive(buffer), Types.UUID.read(buffer), Types.UUID.read(buffer),
++                buffer.readLong(), buffer.readLong()));
++    }
++
++    static void writeContext(final ByteBuf buffer, final VehiclePredictionContext context) {
++        Types.VAR_LONG.writePrimitive(buffer, context.epoch());
++        buffer.writeByte(context.vehicle() != null ? 1 : 0);
++        if (context.vehicle() != null) {
++            final Identity identity = context.vehicle();
++            Types.VAR_INT.writePrimitive(buffer, identity.javaId());
++            Types.UUID.write(buffer, identity.javaUuid());
++            Types.UUID.write(buffer, identity.lifetime());
++            buffer.writeLong(identity.runtimeId());
++            buffer.writeLong(identity.uniqueId());
++        }
++    }
++
++    public record Identity(int javaId, UUID javaUuid, UUID lifetime, long runtimeId, long uniqueId) {
++        public Identity {
++            Objects.requireNonNull(javaUuid, "javaUuid");
++            Objects.requireNonNull(lifetime, "lifetime");
++            if (javaId < 0) {
++                throw new IllegalArgumentException("Invalid vehicle Java identity");
++            }
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/WaterMovement.java b/src/main/java/net/raphimc/viabedrock/api/model/WaterMovement.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bda54dd7d6c68a8c5be67fca08ef4d6ce59113ee
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/WaterMovement.java
+@@ -0,0 +1,69 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.api.util.BedrockTrigonometry;
++import net.raphimc.viabedrock.api.util.MathUtil;
++import net.raphimc.viabedrock.api.util.MoLangMath;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++/** Native 1.26.51 water acceleration and damping, including confirmed dolphin boosts. */
++public final class WaterMovement {
++
++    public static float acceleration(final float underwaterSpeed, final float walkingSpeed, final int depthStrider,
++                                     final boolean onGround, final boolean boosted) {
++        float level = MathUtil.clamp(depthStrider, 0, 3);
++        if (boosted) {
++            // Boosted travel uses full enchantment efficiency even when airborne.
++            return underwaterSpeed * ((level / 3F) * 0.3F + 0.7F) * 2F;
++        }
++        if (level == 0F) {
++            return underwaterSpeed;
++        }
++        if (!onGround) {
++            level *= 0.5F;
++        }
++        // Native multiplies before dividing. Using a precomputed fraction changes rounding.
++        return underwaterSpeed + ((walkingSpeed - underwaterSpeed) * level) / 3F;
++    }
++
++    public static Position3f damp(final Position3f motion, final int depthStrider, final boolean onGround,
++                                  final boolean sprinting, final float waterSlowdown, final boolean boosted) {
++        float drag = sprinting ? 0.9F : waterSlowdown;
++        if (!boosted) {
++            float level = MathUtil.clamp(depthStrider, 0, 3);
++            if (!onGround) {
++                level *= 0.5F;
++            }
++            drag += (0.54600006F - drag) * (level / 3F);
++        }
++        return new Position3f(motion.x() * drag, motion.y() * 0.8F, motion.z() * drag);
++    }
++
++    /** Preserve the native wrapped pitch and float lookup used by SwimControl. */
++    public static float swimmingLookY(final float pitch, final float previousPitch) {
++        final float viewPitch = MoLangMath.minAngle(pitch - previousPitch) + previousPitch;
++        return BedrockTrigonometry.sine(viewPitch * -0.017453292F);
++    }
++
++    /** Native SwimControl runs after vertical flight input and excludes actors that are jumping. */
++    public static float swimmingVertical(final float velocity, final float lookY, final boolean swimming,
++                                         final boolean flying, final boolean breathingInAir,
++                                         final boolean breathingInLiquid, final boolean wantDownSlow) {
++        if (!swimming) {
++            return velocity;
++        }
++        if (lookY <= 0F || breathingInLiquid || flying && (!breathingInAir || wantDownSlow)) {
++            final float rate = flying ? 1.3F : lookY < -0.2F ? 0.085F : 0.06F;
++            return rate * (lookY - velocity) + velocity;
++        }
++        return 0F;
++    }
++
++    private WaterMovement() {
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CollisionContactTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CollisionContactTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca5fe8a1aae0f7299df167d9be8dccca78e803ba
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/CollisionContactTest.java
+@@ -0,0 +1,112 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertSame;
++
++class CollisionContactTest {
++
++    @Test
++    void recoversTheCapturedOverlapBeforeTheRequestedAxes() {
++        // Original 1.26.60.5 ActorMove instructions, using the observed local-player allowance.
++        final CollisionContact.Box body = new CollisionContact.Box(0.405F, 65F, 0.2F, 1.005F, 66.8F, 0.8F);
++        final List<CollisionContact.Box> obstacles = List.of(
++                new CollisionContact.Box(0F, 64F, 0F, 1F, 65F, 1F),
++                new CollisionContact.Box(1F, 65F, 0F, 2F, 67F, 1F));
++        final Position3f result = CollisionContact.recover(body, new Position3f(0F, -0.0784F, 0F), obstacles,
++                new Position3f(0.01F, 0.01F, 0.01F));
++        assertEquals(new Position3f(Float.intBitsToFloat(0xBBA3D700), 0F, 0F), result);
++    }
++
++    @Test
++    void retainsRecoveryWhenMovingAwayFromTheWall() {
++        final CollisionContact.Box body = new CollisionContact.Box(0F, 0F, 0F, 0.6F, 1.8F, 0.6F);
++        final List<CollisionContact.Box> obstacles = List.of(new CollisionContact.Box(0.595F, -1F, -1F, 1.5F, 3F, 1.5F));
++        final Position3f result = CollisionContact.recover(body, new Position3f(-0.1F, 0F, 0F), obstacles,
++                new Position3f(0.01F, 0.01F, 0.01F));
++        // The zero Y pass first recovers X; the X pass then adds the movement away.
++        assertEquals(new Position3f(Float.intBitsToFloat(0xBDD70A3D), 0F, 0F), result);
++    }
++
++    @Test
++    void snapsOntoTheFaceThatAnEarlierPassLeavesJustInside() {
++        // Original 1.26.60.5 ActorMove: a body pushed out of a stone column ends its X pass 7.6E-6 inside the face.
++        final CollisionContact.Box body = new CollisionContact.Box(Float.intBitsToFloat(0x420A0002), 121F, 10.3F,
++                Float.intBitsToFloat(0x420C6668), 122.8F, 10.9F);
++        final List<CollisionContact.Box> obstacles = List.of(
++                new CollisionContact.Box(34F, 120F, 10F, 35F, 121F, 11F),
++                new CollisionContact.Box(35F, 120F, 10F, 36F, 121F, 11F),
++                new CollisionContact.Box(35F, 121F, 10F, 36F, 122F, 11F),
++                new CollisionContact.Box(35F, 122F, 10F, 36F, 123F, 11F));
++        final Position3f result = CollisionContact.recover(body, new Position3f(-0.1F, -0.0784F, 0F), obstacles,
++                new Position3f(0.01F, 0.01F, 0.01F));
++        assertEquals(new Position3f(Float.intBitsToFloat(0xBDCCD0CD), 0F, 0F), result);
++    }
++
++    @Test
++    void keepsDeepOverlapAndSeparatedBodiesOnTheOrdinaryContactPath() {
++        final CollisionContact.Box body = new CollisionContact.Box(0F, 0F, 0F, 0.6F, 1.8F, 0.6F);
++        final Position3f allowance = new Position3f(0.01F, 0.01F, 0.01F);
++        assertNull(CollisionContact.recover(body, Position3f.ZERO,
++                List.of(new CollisionContact.Box(0.5899F, -1F, -1F, 1.5F, 3F, 1.5F)), allowance));
++        assertNull(CollisionContact.recover(body, new Position3f(0.5F, 0F, 0F),
++                List.of(new CollisionContact.Box(1F, -1F, -1F, 2F, 3F, 2F)), allowance));
++        assertNull(CollisionContact.recover(body, Position3f.ZERO,
++                List.of(new CollisionContact.Box(0.595F, -1F, -1F, 1.5F, 3F, 1.5F)), Position3f.ZERO));
++    }
++
++    @Test
++    void clipsEveryFaceAndPreservesTangentialMotion() {
++        final CollisionContact.Box body = new CollisionContact.Box(0F, 0F, 0F, 1F, 1F, 1F);
++        final CollisionContact.Box[] obstacles = {
++            new CollisionContact.Box(1.25F, 0F, 0F, 2F, 1F, 1F),
++            new CollisionContact.Box(-1F, 0F, 0F, -0.25F, 1F, 1F),
++            new CollisionContact.Box(0F, 1.25F, 0F, 1F, 2F, 1F),
++            new CollisionContact.Box(0F, -1F, 0F, 1F, -0.25F, 1F),
++            new CollisionContact.Box(0F, 0F, 1.25F, 1F, 1F, 2F),
++            new CollisionContact.Box(0F, 0F, -1F, 1F, 1F, -0.25F)
++        };
++        for (int face = 0; face < obstacles.length; face++) {
++            final float speed = face % 2 == 0 ? 0.75F : -0.75F;
++            final int axis = face / 2;
++            final Position3f requested = new Position3f(axis == 0 ? speed : 0.1F, axis == 1 ? speed : 0.2F, axis == 2 ? speed : 0.3F);
++            final Position3f expected = new Position3f(axis == 0 ? speed / 3F : requested.x(), axis == 1 ? speed / 3F : requested.y(), axis == 2 ? speed / 3F : requested.z());
++            assertEquals(expected, CollisionContact.clip(obstacles[face], body, requested));
++            final Position3f away = new Position3f(-requested.x(), -requested.y(), -requested.z());
++            assertSame(away, CollisionContact.clip(obstacles[face], body, away));
++        }
++    }
++
++    @Test
++    void snapsBothSidesOfTheNativeContactThreshold() {
++        final CollisionContact.Box wall = new CollisionContact.Box(0F, 0F, 0F, 1F, 1F, 1F);
++        final Position3f toward = new Position3f(0.014F, 0F, 0F);
++        for (final float depth : new float[]{-0.000001F, -Math.nextDown(0.000001F), 0F, Math.nextDown(0.000001F), 0.000001F}) {
++            final CollisionContact.Box body = new CollisionContact.Box(-1F, 0.1F, 0.1F, depth, 0.9F, 0.9F);
++            assertEquals(0x80000000, Float.floatToRawIntBits(CollisionContact.clip(wall, body, toward).x()));
++        }
++        final float outside = Math.nextUp(0.000001F);
++        assertEquals(outside, CollisionContact.clip(wall, new CollisionContact.Box(-1F, 0.1F, 0.1F, -outside, 0.9F, 0.9F), toward).x());
++        assertSame(toward, CollisionContact.clip(wall, new CollisionContact.Box(-1F, 0.1F, 0.1F, outside, 0.9F, 0.9F), toward));
++    }
++
++    @Test
++    void leavesCornersDegenerateObstaclesAndDeepOverlapToTheActorSolver() {
++        final CollisionContact.Box body = new CollisionContact.Box(0F, 0F, 0F, 1F, 1F, 1F);
++        final Position3f requested = new Position3f(0.5F, -0F, 0.5F);
++        assertSame(requested, CollisionContact.clip(new CollisionContact.Box(1F, 0F, 1F, 2F, 1F, 2F), body, requested));
++        assertSame(requested, CollisionContact.clip(new CollisionContact.Box(1F, 0F, 0F, 1F, 1F, 1F), body, requested));
++        assertSame(requested, CollisionContact.clip(new CollisionContact.Box(0.5F, 0.5F, 0.5F, 2F, 2F, 2F), body, requested));
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/FlightMovementTest.java b/src/test/java/net/raphimc/viabedrock/api/model/FlightMovementTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c887a2d3e492fa4d259faba5a439262bcf943b55
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/FlightMovementTest.java
+@@ -0,0 +1,112 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import com.viaversion.viaversion.api.type.Types;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class FlightMovementTest {
++
++    @Test
++    void followsNativeControlDragAndFrictionAcrossStateChanges() {
++        final float[][] steps = {
++            {1, 0, 128, 0.0F, 1.0F, 0, 1.0F, 1.0F, 1.0F},
++            {1, 0, 0, 0.0F, 1.0F, 0, 1.0F, 1.0F, 1.0F},
++            {6, 0, 0, 0.0F, 1.0F, 0, 1.0F, 1.0F, 1.0F},
++            {5, 1, 1, 1.0F, 0.25F, 1, 0.5F, 1.0F, 0.6F},
++            {1, 0, 129, 0.0F, 2.0F, 0, 1.0F, 1.0F, 1.0F},
++            {6, 0, 8, 0.0F, 1.0F, 0, 0.3F, 0.5F, 1.0F},
++            {1, 0, 4, 0.0F, 1.0F, 1, 2.0F, 2.0F, 1.0F},
++            {5, 0, 0, 0.0F, 1.0F, 0, 1.0F, 1.0F, 1.0F}
++        };
++        final int[][] expected = {
++            {0x3E4CCCCD, 0x3E2EB852, 0x3DF5C290, 0xBDAEB852},
++            {0x3D3851EC, 0x3D6E7E28, 0x3CDD2F1C, 0xBCEE7E28},
++            {0x3CDD2F1C, 0x3D22C576, 0x3C84B5DE, 0xBCA2C576},
++            {0xBD1EECBF, 0x3C31BF0E, 0xBCBEB5B2, 0xBBB1BF0E},
++            {0x00000000, 0x3B729FAC, 0x00000000, 0xBAF29FAC},
++            {0x3D4CCCCD, 0x3B259737, 0x3D23D70B, 0xBAA59737},
++            {0xBDE147AE, 0x3A620802, 0xBCB4395B, 0xB9E20802},
++            {0xBCB4395B, 0x3A1A4430, 0xBC5844D4, 0xB99A4430}
++        };
++        Position3f motion = new Position3f(0.5F, 0.05F, -0.25F);
++        for (int i = 0; i < steps.length; i++) {
++            final float[] step = steps[i];
++            final int flags = (int) step[2];
++            final FlightMovementContext context = new FlightMovementContext(1, (int) step[0], (int) step[1], step[4], step[5] != 0F, step[6], step[7]);
++            final float vertical = FlightMovement.verticalInput(motion.y(), step[3], 0F, true,
++                    (flags & 0x20080) != 0, (flags & 0x40001) != 0, (flags & 8) != 0, (flags & 4) != 0, context);
++            assertEquals(expected[i][0], Float.floatToRawIntBits(vertical));
++            motion = FlightMovement.finish(new Position3f(motion.x(), vertical, motion.z()), step[8], step[3], 0F, context);
++            assertEquals(expected[i][1], Float.floatToRawIntBits(motion.x()));
++            assertEquals(expected[i][2], Float.floatToRawIntBits(motion.y()));
++            assertEquals(expected[i][3], Float.floatToRawIntBits(motion.z()));
++        }
++    }
++
++    @Test
++    void gatesCoastingOnNativeModeInputThresholdAndRequests() {
++        final FlightMovementContext creative = new FlightMovementContext(1, 1, 0, 1F, false, 1F, 1F);
++        final FlightMovementContext spectator = new FlightMovementContext(1, 6, 1, 1F, false, 1F, 1F);
++        assertEquals(0.1875F, FlightMovement.verticalInput(0.5F, 0.009999F, 0F, true, false, false, false, false, creative));
++        assertEquals(0.5F, FlightMovement.verticalInput(0.5F, 0.01F, 0F, true, false, false, false, false, creative));
++        assertEquals(0.5F, FlightMovement.verticalInput(0.5F, 0F, 0F, true, false, false, false, false, spectator));
++        assertEquals(0.5F, FlightMovement.verticalInput(0.5F, 0F, 0F, false, true, true, true, true, creative));
++        assertEquals(0, Float.floatToRawIntBits(FlightMovement.verticalInput(-0.5F, 1F, 0F, true, true, true, true, true, spectator)));
++    }
++
++    @Test
++    void preservesNativeFrictionCutoffSignsAndIndependentAttributes() {
++        final FlightMovementContext context = new FlightMovementContext(1, 6, 0, 2F, false, 2F, 0.5F);
++        final Position3f result = FlightMovement.finish(new Position3f(-1.1920929E-7F, -0F, Math.nextUp(1.1920929E-7F)), 1F, 0F, 0F, context);
++        assertEquals(0x80000000, Float.floatToRawIntBits(result.x()));
++        assertEquals(0x80000000, Float.floatToRawIntBits(result.y()));
++        assertEquals(0x33AEB853, Float.floatToRawIntBits(result.z()));
++    }
++
++    @Test
++    void preservesIndependentFlightValuesAndInheritedModeThroughCodec() {
++        final var buffer = Unpooled.buffer();
++        try {
++            for (int mode : new int[]{-1, 0, 1, 2, 5, 6}) {
++                final FlightMovementContext context = new FlightMovementContext(1, mode, 1, -0.25F, true, 2F, 0.5F);
++                FlightMovementContext.TYPE.write(buffer, context);
++                assertEquals(context, FlightMovementContext.TYPE.read(buffer));
++                assertFalse(buffer.isReadable());
++            }
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void rejectsUnsupportedOrIncompleteFlightSnapshots() {
++        final var buffer = Unpooled.buffer();
++        try {
++            Types.VAR_INT.writePrimitive(buffer, 2);
++            assertThrows(IllegalArgumentException.class, () -> FlightMovementContext.TYPE.read(buffer));
++            buffer.clear();
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION - 1);
++            assertThrows(IllegalArgumentException.class, () -> FlightMovementContext.TYPE.read(buffer));
++            buffer.clear();
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            assertThrows(IndexOutOfBoundsException.class, () -> FlightMovementContext.TYPE.read(buffer));
++            assertThrows(IllegalArgumentException.class, () -> new FlightMovementContext(1, 1, 0, Float.NaN, false, 1F, 1F));
++            assertThrows(IllegalArgumentException.class, () -> new FlightMovementContext(1, 1, 0, 1F, false, Float.POSITIVE_INFINITY, 1F));
++            assertThrows(IllegalArgumentException.class, () -> new FlightMovementContext(1, 1, 0, 1F, false, 1F, Float.NEGATIVE_INFINITY));
++        } finally {
++            buffer.release();
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/FluidCurrentTest.java b/src/test/java/net/raphimc/viabedrock/api/model/FluidCurrentTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bbf5c90746191c49e16f6c8c2e4cc2f624ae977
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/FluidCurrentTest.java
+@@ -0,0 +1,56 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertSame;
++
++class FluidCurrentTest {
++
++    @Test
++    void matchesNativeWaterAndLavaMotionBits() {
++        final FluidCurrent current = new FluidCurrent();
++        current.accumulate(0.3F, -0.8F, 0.52F);
++        final Position3f motion = new Position3f(0.03F, -0.5F, -0.09F);
++        assertBits(current.apply(motion, FluidCurrent.WATER_STRENGTH), 0x3D0C146B, 0xBF02DDDB, 0xBDA969DE);
++        assertBits(current.apply(motion, FluidCurrent.LAVA_STRENGTH), 0x3CFE5C21, 0xBF00B777, 0xBDB497E9);
++    }
++
++    @Test
++    void usesNativeNormalizationThresholdWithoutJavaSmallCurrentBoost() {
++        final FluidCurrent current = new FluidCurrent();
++        final Position3f motion = new Position3f(0.03F, -0.5F, -0.09F);
++        current.accumulate(0.0001F, 0F, 0F);
++        assertBits(current.apply(motion, FluidCurrent.WATER_STRENGTH), 0x3D343958, 0xBF000000, 0xBDB851EC);
++        current.reset();
++        current.accumulate(0.000099F, 0F, 0F);
++        assertBits(current.apply(motion, FluidCurrent.WATER_STRENGTH), 0x3CF5C28F, 0xBF000000, 0xBDB851EC);
++    }
++
++    @Test
++    void roundsEachAccumulationAndClearsThePreviousFrame() {
++        final FluidCurrent current = new FluidCurrent();
++        final Position3f motion = new Position3f(0F, -0F, 0F);
++        current.accumulate(1F, 0F, 0F);
++        current.accumulate(0.00000002F, 0F, 0F);
++        current.accumulate(-1F, 0F, 0F);
++        assertSame(motion, current.apply(motion, FluidCurrent.WATER_STRENGTH));
++        current.accumulate(1F, 0F, 0F);
++        assertBits(current.apply(motion, FluidCurrent.LAVA_STRENGTH), 0x3B656042, 0, 0);
++        current.reset();
++        assertSame(motion, current.apply(motion, FluidCurrent.WATER_STRENGTH));
++    }
++
++    private static void assertBits(final Position3f actual, final int x, final int y, final int z) {
++        assertEquals(x, Float.floatToRawIntBits(actual.x()));
++        assertEquals(y, Float.floatToRawIntBits(actual.y()));
++        assertEquals(z, Float.floatToRawIntBits(actual.z()));
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/GlideMovementTest.java b/src/test/java/net/raphimc/viabedrock/api/model/GlideMovementTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..be74f06d7e5bcabd865b8a8be107b37b7051810f
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/GlideMovementTest.java
+@@ -0,0 +1,115 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class GlideMovementTest {
++
++    @Test
++    void matchesNativeFloatVelocityAcrossTurnsAndSlowFalling() {
++        // Numeric results from the pinned 1.26.51.1 glide kernel, without a boost.
++        // These include angle seams, ascent, descent, and multiplication-order regressions.
++        final Case[] cases = {
++            new Case(0.125F, -0.5F, -1.25F, -180F, 0F, -180F, 0F, false,
++                    0x3DE41891, 0xBEEAD2DD, 0xBFA468D5),
++            new Case(2F, 0.1F, 0.5F, -180F, 0F, -180F, 0F, false,
++                    0x3FE41893, 0x3DA09031, 0x3E773335),
++            new Case(0.125F, -0.5F, -1.25F, -180F, 0F, -180F, 0F, true,
++                    0x3DE41891, 0xBEE2EBC4, 0xBFA435BD),
++            new Case(2F, 0.1F, 0.5F, -180F, 0F, -180F, 0F, true,
++                    0x3FE41893, 0x3DC3AFBC, 0x3E773335),
++            new Case(0.125F, -0.5F, -1.25F, -90F, 0F, -90F, 0F, false,
++                    0x3DE41892, 0xBED256BB, 0xBF98BF88),
++            new Case(0.125F, -0.5F, -1.25F, -89.999F, 0F, -89.999F, 0F, false,
++                    0x3DE41894, 0xBED256BB, 0xBF845F31),
++            new Case(0.125F, -0.5F, -1.25F, -45F, 0F, -45F, 0F, false,
++                    0x3DE41895, 0xBECD1E6D, 0xBF7F1D2E),
++            new Case(0.125F, -0.5F, -1.25F, -45F, 0F, -45F, 0F, true,
++                    0x3DE41895, 0xBEB843B2, 0xBF7F9CEA),
++            new Case(0.125F, -0.5F, -1.25F, 0F, 0F, 0F, 0F, false,
++                    0x3DE41895, 0xBEEAD2DD, 0xBF716BC6),
++            new Case(0.125F, -0.5F, -1.25F, 45F, 0F, 45F, 0F, false,
++                    0x3DE41895, 0xBF0315B6, 0xBF770265),
++            new Case(0.125F, -0.5F, -1.25F, 45F, 0F, 45F, 0F, true,
++                    0x3DE41895, 0xBEF150B2, 0xBF778221),
++            new Case(0.125F, -0.5F, -1.25F, 89.999F, 0F, 89.999F, 0F, false,
++                    0x3DFD70A4, 0xBF1182A9, 0xBF9E6666),
++            new Case(0.125F, -0.5F, -1.25F, 90F, 0F, 90F, 0F, false,
++                    0x3DFD70A4, 0xBF1182A9, 0xBF9E6666),
++            new Case(0.125F, -0.5F, -1.25F, 180F, 0F, 180F, 0F, false,
++                    0x3DE41891, 0xBEEAD2DD, 0xBFA468D5),
++            new Case(2F, 0.1F, 0.5F, 180F, 720F, 180F, 0F, true,
++                    0x3FE41893, 0x3DC3AFB9, 0x3E773335),
++            new Case(1.6333389F, -3.0968435F, -0.2979446F, 14.151753F, 2026.8854F, -48.434772F, -5738.8184F, false,
++                    0x3FE210F8, 0xC0314FC9, 0xBF0E7392),
++            new Case(0.82603735F, -2.439322F, 1.9346125F, 31.666914F, 7057.995F, 54.236145F, 5645.232F, true,
++                    0x3F761708, 0xC00E2D13, 0x3FB7B771)
++        };
++        for (final Case value : cases) {
++            final Position3f motion = GlideMovement.calculate(new Position3f(value.x(), value.y(), value.z()),
++                    value.pitch(), value.yaw(), value.previousPitch(), value.previousYaw(), value.slowFalling(), false);
++            assertEquals(value.expectedX(), Float.floatToRawIntBits(motion.x()));
++            assertEquals(value.expectedY(), Float.floatToRawIntBits(motion.y()));
++            assertEquals(value.expectedZ(), Float.floatToRawIntBits(motion.z()));
++        }
++    }
++
++    @Test
++    void matchesNativeRocketImpulseBeforeDamping() {
++        final Case[] cases = {
++            new Case(0F, 0F, 0F, -180F, 0F, -180F, 0F, false,
++                    0xB39E264E, 0xBC108210, 0xBF57A6F1),
++            new Case(2F, 0.1F, 0.5F, -180F, 0F, -180F, 0F, false,
++                    0x3F641892, 0x3D20901D, 0xBF388625),
++            new Case(0F, 0F, 0F, -180F, 0F, -180F, 0F, true,
++                    0xB39E00D5, 0xBA908434, 0xBF5773D9),
++            new Case(2F, 0.1F, 0.5F, -180F, 0F, -180F, 0F, true,
++                    0x3F641892, 0x3D43AFA8, 0xBF388625),
++            new Case(0.125F, -0.5F, -1.25F, -180F, 180F, -180F, -180F, false,
++                    0x3D641893, 0xBE6AD2E2, 0x3EBD6D53),
++            new Case(0.125F, -0.5F, -1.25F, -180F, 180F, -180F, -180F, true,
++                    0x3D641893, 0xBE62EBC9, 0x3EBD0723),
++            new Case(0F, 0F, 0F, -90F, 0F, -90F, 0F, false,
++                    0xA7E7B6E5, 0x3F4B367B, 0xB39DFB7B),
++            new Case(2F, 0.1F, 0.5F, -90F, 0F, -90F, 0F, false,
++                    0x3F641893, 0x3F78DB97, 0x3E2137F0),
++            new Case(0F, 0F, 0F, -90F, -180F, -90F, 180F, true,
++                    0x00000000, 0x3F53FE5D, 0x339DFB7B),
++            new Case(2F, 0.1F, 0.5F, -90F, -180F, -90F, 180F, true,
++                    0x3F641893, 0x3F80D1BC, 0x3E937C9C),
++            new Case(0F, 0F, 0F, -89.999F, 0F, -89.999F, 0F, false,
++                    0x2CF7DAFB, 0x3F4B367B, 0x38A8FCBB),
++            new Case(2F, 0.1F, 0.5F, -89.999F, 0F, -89.999F, 0F, false,
++                    0x3F641894, 0x3F78DB97, 0x3E938729),
++            new Case(0F, 0F, 0F, -45F, 0F, -45F, 0F, false,
++                    0x335FD6C7, 0x3F10D4A9, 0x3F189CE6),
++            new Case(2F, 0.1F, 0.5F, -45F, 0F, -45F, 0F, false,
++                    0x3F641895, 0x3F34778D, 0x3F64D360),
++            new Case(0F, 0F, 0F, 0F, 0F, 0F, 0F, false,
++                    0x339E264E, 0xBC1081C3, 0x3F57A6F1),
++            new Case(2F, 0.1F, 0.5F, 0F, 0F, 0F, 0F, false,
++                    0x3F641895, 0x3D20902E, 0x3F954938),
++            new Case(2F, 0.1F, 0.5F, 0F, -180F, 0F, 180F, false,
++                    0x3F641893, 0x3D20902E, 0xBF388625)
++        };
++        for (final Case value : cases) {
++            final Position3f motion = GlideMovement.calculate(new Position3f(value.x(), value.y(), value.z()),
++                    value.pitch(), value.yaw(), value.previousPitch(), value.previousYaw(), value.slowFalling(), true);
++            assertEquals(value.expectedX(), Float.floatToRawIntBits(motion.x()));
++            assertEquals(value.expectedY(), Float.floatToRawIntBits(motion.y()));
++            assertEquals(value.expectedZ(), Float.floatToRawIntBits(motion.z()));
++        }
++    }
++
++    private record Case(float x, float y, float z, float pitch, float yaw, float previousPitch, float previousYaw,
++                        boolean slowFalling, int expectedX, int expectedY, int expectedZ) {
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/MotionFrictionTest.java b/src/test/java/net/raphimc/viabedrock/api/model/MotionFrictionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce7ef0ca8101e0be46b64312aa77842efc7406fc
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/MotionFrictionTest.java
+@@ -0,0 +1,38 @@
++package net.raphimc.viabedrock.api.model;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class MotionFrictionTest {
++
++    @Test
++    void smallKnockbackCoastsUntilTheNativeCutoff() {
++        final float friction = 0.6F * 0.91F;
++        float positive = 0.002F;
++        float negative = -0.002F;
++        for (int tick = 0; tick < 17; tick++) {
++            positive = MotionFriction.apply(positive, friction);
++            negative = MotionFriction.apply(negative, friction);
++            assertTrue(positive > 0F);
++            assertTrue(negative < 0F);
++        }
++        // Original 1.26.60 friction callback after seventeen retained steps.
++        assertEquals(865225741, Float.floatToRawIntBits(positive));
++        assertEquals(3012709389L, Integer.toUnsignedLong(Float.floatToRawIntBits(negative)));
++        assertEquals(0, Float.floatToRawIntBits(MotionFriction.apply(positive, friction)));
++        assertEquals(0x80000000, Float.floatToRawIntBits(MotionFriction.apply(negative, friction)));
++    }
++
++    @Test
++    void appliesTheInclusiveAxisCutoffBeforeFriction() {
++        final float epsilon = 0x1.0p-23F;
++        assertEquals(0, Float.floatToRawIntBits(MotionFriction.apply(epsilon, 0.91F)));
++        assertEquals(0x80000000, Float.floatToRawIntBits(MotionFriction.apply(-epsilon, 0.91F)));
++        assertTrue(MotionFriction.apply(Math.nextUp(epsilon), 0.91F) > 0F);
++        assertTrue(MotionFriction.apply(-Math.nextUp(epsilon), 0.91F) < 0F);
++        assertEquals(0F, MotionFriction.apply(Math.nextDown(epsilon), Float.NaN));
++        assertTrue(Float.isNaN(MotionFriction.apply(Float.NaN, 0.91F)));
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/MovementCollisionQueryTest.java b/src/test/java/net/raphimc/viabedrock/api/model/MovementCollisionQueryTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab29a65106a753543087b2abe37fdb3238ec4d17
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/MovementCollisionQueryTest.java
+@@ -0,0 +1,54 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import java.util.List;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class MovementCollisionQueryTest {
++
++    @Test
++    void reusesOnlyStrictlyInsideTheNativeSquaredPositionLimit() {
++        assertTrue(MovementCollisionQuery.reuses(Position3f.ZERO, Position3f.ZERO));
++        assertTrue(MovementCollisionQuery.reuses(Position3f.ZERO, new Position3f(Math.nextDown(2F), 0F, 0F)));
++        assertFalse(MovementCollisionQuery.reuses(Position3f.ZERO, new Position3f(2F, 0F, 0F)));
++        assertFalse(MovementCollisionQuery.reuses(Position3f.ZERO, new Position3f(-2F, 0F, 0F)));
++        assertTrue(MovementCollisionQuery.reuses(Position3f.ZERO, new Position3f(1F, 1F, 1F)));
++        assertFalse(MovementCollisionQuery.reuses(Position3f.ZERO, new Position3f(1.5F, 1.5F, 0F)));
++        assertFalse(MovementCollisionQuery.reuses(Position3f.ZERO, new Position3f(Float.NaN, 0F, 0F)));
++        assertFalse(MovementCollisionQuery.reuses(Position3f.ZERO, new Position3f(Float.POSITIVE_INFINITY, 0F, 0F)));
++    }
++
++    @Test
++    void capsTheWholeMotionVectorBeforeBuildingStepAndLowerInsetBounds() {
++        final Position3f motion = new Position3f(12F, 0F, 16F);
++        assertEquals(new Position3f(9.6F, 0F, 12.8F), MovementCollisionQuery.cap(motion));
++        final Position3f boundary = new Position3f(16F, 0F, 0F);
++        assertSame(boundary, MovementCollisionQuery.cap(boundary));
++        final var body = new CollisionContact.Box(0F, 0F, 0F, 0.6F, 1.8F, 0.6F);
++        final var query = MovementCollisionQuery.bounds(body, new Position3f(1F, -0.08F, 0F), 0.6F);
++        assertEquals(new CollisionContact.Box(0F, -0.606F, 0F, 1.6F, 2.4F, 0.6F), query);
++        assertTrue(MovementCollisionQuery.contains(query, body));
++    }
++
++    @Test
++    void leavesContainedQueriesAloneAndFetchesDisjointRegionsOnce() {
++        final var query = new CollisionContact.Box(-1F, -1F, -1F, 1F, 1F, 1F);
++        assertTrue(MovementCollisionQuery.missing(query, query).isEmpty());
++        assertEquals(List.of(query), MovementCollisionQuery.missing(query, null));
++        assertEquals(List.of(query), MovementCollisionQuery.missing(query,
++                new CollisionContact.Box(1F, -1F, -1F, 3F, 1F, 1F)));
++        final var half = new CollisionContact.Box(0F, 0F, 0F, 0.5F, 1F, 1F);
++        final var whole = new CollisionContact.Box(0F, 0F, 0F, 1F, 1F, 1F);
++        final var missing = MovementCollisionQuery.missing(whole, half);
++        assertEquals(1, missing.size());
++        assertEquals(new CollisionContact.Box(0.50001F, 0.00001F, 0.00001F, 1F, 1F, 1F), missing.getFirst());
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/MovementCollisionWorldTest.java b/src/test/java/net/raphimc/viabedrock/api/model/MovementCollisionWorldTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9123e0e0d9ec6bbbc568c5e39666317e07ee356f
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/MovementCollisionWorldTest.java
+@@ -0,0 +1,54 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import java.util.ArrayList;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class MovementCollisionWorldTest {
++
++    @Test
++    void visitsPaddedColumnsInNativeOrderAndSkipsUnavailableColumns() {
++        final var query = new CollisionContact.Box(-0.2F, -0.2F, -0.2F, 0.2F, 0.2F, 0.2F);
++        final List<List<Integer>> columns = new ArrayList<>();
++        final List<List<Integer>> blocks = new ArrayList<>();
++        MovementCollisionWorld.blocks(query, -1, 1, (x, z) -> {
++            columns.add(List.of(x, z));
++            return x == 0 && z == 0 || x == 1 && z == -1;
++        }, (x, y, z) -> blocks.add(List.of(x, y, z)));
++        assertEquals(List.of(-2, -2), columns.getFirst());
++        assertEquals(List.of(1, 1), columns.getLast());
++        assertEquals(16, columns.size());
++        assertEquals(List.of(List.of(0, -1, 0), List.of(0, 0, 0), List.of(0, 1, 0),
++                List.of(1, -1, -1), List.of(1, 0, -1), List.of(1, 1, -1)), blocks);
++        MovementCollisionWorld.blocks(query, 1, 1, (x, z) -> {
++            fail();
++            return true;
++        }, (x, y, z) -> fail());
++    }
++
++    @Test
++    void scansPaddedChunksBeforeCreatingUnavailableAndBelowWorldBarriers() {
++        final var query = new CollisionContact.Box(-0.2F, -60F, -0.2F, 0.2F, -58F, 0.2F);
++        final List<List<Integer>> chunks = new ArrayList<>();
++        final List<CollisionContact.Box> barriers = new ArrayList<>();
++        MovementCollisionWorld.unloaded(query, (x, z) -> {
++            chunks.add(List.of(x, z));
++            return x == -1 && z == -1;
++        }, barriers::add);
++        assertEquals(List.of(List.of(-1, -1), List.of(0, -1), List.of(-1, 0), List.of(0, 0)), chunks);
++        assertEquals(List.of(new CollisionContact.Box(0F, -100000F, -16F, 16F, 100000F, 0F),
++                new CollisionContact.Box(-16F, -100000F, 0F, 0F, 100000F, 16F),
++                new CollisionContact.Box(0F, -100000F, 0F, 16F, 100000F, 16F)), barriers);
++        assertEquals(new CollisionContact.Box(-0.2F, -Float.MAX_VALUE, -0.2F, 0.2F, -56F, 0.2F),
++                MovementCollisionWorld.belowWorld(query, -16));
++        assertNull(MovementCollisionWorld.belowWorld(query, -64));
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/VehiclePredictionTest.java b/src/test/java/net/raphimc/viabedrock/api/model/VehiclePredictionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..381cd49666acb3ee1bbe3e80bb54dcbb74d300fa
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/VehiclePredictionTest.java
+@@ -0,0 +1,118 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class VehiclePredictionTest {
++
++    private static final VehiclePredictionContext CONTEXT = new VehiclePredictionContext(4,
++            new VehiclePredictionContext.Identity(8, UUID.randomUUID(), UUID.randomUUID(), 0x100000002L, -17));
++
++    @Test
++    void bothContextStatesAndCompletedFrameRoundTripWithoutLosingNativeIdentity() {
++        final var buffer = Unpooled.buffer();
++        try {
++            for (var context : new VehiclePredictionContext[]{CONTEXT, new VehiclePredictionContext(Long.MAX_VALUE, null)}) {
++                VehiclePredictionContext.TYPE.write(buffer, context);
++                assertEquals(context, VehiclePredictionContext.TYPE.read(buffer));
++                assertFalse(buffer.isReadable());
++                buffer.clear();
++            }
++            final var frame = new VehiclePrediction(Long.MAX_VALUE, CONTEXT, new Position3f(16384F, -64F, -16384F),
++                    new Position3f(-0.125F, 0.25F, 0.375F));
++            VehiclePrediction.TYPE.write(buffer, frame);
++            assertEquals(frame, VehiclePrediction.TYPE.read(buffer));
++            assertFalse(buffer.isReadable());
++            final var grounded = new VehiclePrediction(3, CONTEXT, Position3f.ZERO, Position3f.ZERO, true);
++            VehiclePrediction.TYPE.write(buffer, grounded);
++            assertEquals(grounded, VehiclePrediction.TYPE.read(buffer));
++            assertFalse(buffer.isReadable());
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void codecRejectsWrongVersionProtocolPresenceAndTruncatedIdentities() {
++        final var buffer = Unpooled.buffer();
++        try {
++            Types.VAR_INT.writePrimitive(buffer, 2);
++            assertThrows(IllegalArgumentException.class, () -> VehiclePrediction.TYPE.read(buffer));
++            buffer.clear();
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION + 1);
++            assertThrows(IllegalArgumentException.class, () -> VehiclePrediction.TYPE.read(buffer));
++            buffer.clear();
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            Types.VAR_LONG.writePrimitive(buffer, 0);
++            buffer.writeByte(2);
++            assertThrows(IllegalArgumentException.class, () -> VehiclePredictionContext.TYPE.read(buffer));
++            buffer.clear();
++            VehiclePrediction.TYPE.write(buffer, new VehiclePrediction(2, CONTEXT, Position3f.ZERO, Position3f.ZERO));
++            final int length = buffer.readableBytes();
++            for (int end : new int[]{1, 4, 9, length - 13, length - 1}) {
++                final var truncated = buffer.slice(0, end);
++                assertThrows(IndexOutOfBoundsException.class, () -> VehiclePrediction.TYPE.read(truncated));
++            }
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void completeCodecsRejectTrailingFieldsWithoutChangingNestedContextLayout() {
++        final var buffer = Unpooled.buffer();
++        try {
++            VehiclePredictionContext.TYPE.write(buffer, CONTEXT);
++            buffer.writeByte(0);
++            assertThrows(IllegalArgumentException.class, () -> VehiclePredictionContext.TYPE.read(buffer));
++            buffer.clear();
++            VehiclePrediction.TYPE.write(buffer, new VehiclePrediction(2, CONTEXT, Position3f.ZERO, Position3f.ZERO));
++            buffer.writeByte(0);
++            assertThrows(IllegalArgumentException.class, () -> VehiclePrediction.TYPE.read(buffer));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void framesRequireLiveContextNonnegativeClocksAndFinitePositionAndMotion() {
++        assertThrows(IllegalArgumentException.class, () -> new VehiclePredictionContext(-1, CONTEXT.vehicle()));
++        assertThrows(IllegalArgumentException.class, () -> new VehiclePredictionContext.Identity(-1, UUID.randomUUID(), UUID.randomUUID(), 0, 0));
++        assertThrows(IllegalArgumentException.class, () -> new VehiclePrediction(-1, CONTEXT, Position3f.ZERO, Position3f.ZERO));
++        assertThrows(NullPointerException.class, () -> new VehiclePrediction(1, new VehiclePredictionContext(1, null), Position3f.ZERO, Position3f.ZERO));
++        for (float value : new float[]{Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY}) {
++            final var invalid = new Position3f(1, value, 2);
++            assertThrows(IllegalArgumentException.class, () -> new VehiclePrediction(1, CONTEXT, invalid, Position3f.ZERO));
++            assertThrows(IllegalArgumentException.class, () -> new VehiclePrediction(1, CONTEXT, Position3f.ZERO, invalid));
++        }
++    }
++
++    @Test
++    void floatMatchingRetainsSubthresholdMotionButRejectsUnrelatedCoordinates() {
++        final var frame = new VehiclePrediction(1, CONTEXT, new Position3f(0.0001F, 64F, -0.0001F), Position3f.ZERO);
++        assertTrue(frame.matches(new Position3f(0F, 64F, 0F)));
++        assertFalse(frame.matches(new Position3f(0.002F, 64F, 0F)));
++        assertFalse(frame.matches(new Position3f(0F, Float.NaN, 0F)));
++        final var far = new VehiclePrediction(2, CONTEXT, new Position3f(16777216F, 64F, -16777216F), Position3f.ZERO);
++        assertTrue(far.matches(new Position3f(16777218F, 64F, -16777218F)));
++        assertFalse(far.matches(new Position3f(16777224F, 64F, -16777224F)));
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/WaterMovementTest.java b/src/test/java/net/raphimc/viabedrock/api/model/WaterMovementTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0acd6883d4c48d28c4e00e25763503477d5e2876
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/WaterMovementTest.java
+@@ -0,0 +1,88 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/ViaVersionAddons/ViaBedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class WaterMovementTest {
++
++    @Test
++    void matchesNativePitchLookupAtIndexAndPreviousAngleBoundaries() {
++        final float boundary = Float.intBitsToFloat(1048018945);
++        assertEquals(3146191471L, Integer.toUnsignedLong(Float.floatToRawIntBits(WaterMovement.swimmingLookY(boundary, -90F))));
++        assertEquals(0xBE54D99D, Float.floatToRawIntBits(WaterMovement.swimmingLookY(12F, 0F)));
++        assertEquals(0x3E54D9B2, Float.floatToRawIntBits(WaterMovement.swimmingLookY(-12F, 0F)));
++        final float previousBoundary = Float.intBitsToFloat((int) 3263193103L);
++        assertEquals(1063679265, Float.floatToRawIntBits(WaterMovement.swimmingLookY(previousBoundary, -90F)));
++        assertEquals(1063678565, Float.floatToRawIntBits(WaterMovement.swimmingLookY(previousBoundary, 0F)));
++        assertEquals(1063679265, Float.floatToRawIntBits(WaterMovement.swimmingLookY(previousBoundary, 90F)));
++    }
++
++    @Test
++    void carriesNativePitchIntoFlightAndOrdinarySwimmingControl() {
++        final float look = WaterMovement.swimmingLookY(Float.intBitsToFloat(1048018945), -90F);
++        assertEquals(998480696, Float.floatToRawIntBits(WaterMovement.swimmingVertical(-0.03125F, look, true, true, false, true, false)));
++        assertEquals(0F, WaterMovement.swimmingVertical(-0.03125F, WaterMovement.swimmingLookY(-12F, 0F), true, true, true, false, false));
++        assertEquals(-0.03125F, WaterMovement.swimmingVertical(-0.03125F, look, false, true, false, true, false));
++        final float downward = WaterMovement.swimmingLookY(12F, 0F);
++        assertEquals(3196423538L, Integer.toUnsignedLong(Float.floatToRawIntBits(WaterMovement.swimmingVertical(-0.03125F, downward, true, true, false, true, false))));
++        assertEquals(0xBD3D7D30, Float.floatToRawIntBits(WaterMovement.swimmingVertical(-0.03125F, downward, true, false, false, true, false)));
++    }
++
++    @Test
++    void matchesNativeOrdinarySpeedOrderAndGroundedEfficiency() {
++        final int[] levels = {0, 1, 3, 100, 0, 1, 3, 100};
++        final int[] expected = {0x3CA3D70A, 0x3D1D036A, 0x3D999999, 0x3D999999,
++            0x3CA3D70A, 0x3D681B4E, 0x3E051EB8, 0x3E051EB8};
++        for (int i = 0; i < levels.length; i++) {
++            assertEquals(expected[i], Float.floatToRawIntBits(WaterMovement.acceleration(0.02F, 0.13F, levels[i], i >= 4, false)));
++        }
++    }
++
++    @Test
++    void matchesNativeOrdinaryDragAcrossGroundSprintAndEnchantmentChanges() {
++        final Position3f motion = new Position3f(0.125F, -0.5F, -1.25F);
++        final int[] levels = {1, 1, 3, 3, 1, 1, 3, 3};
++        final int[] expectedX = {0x3DC1F672, 0x3DD74BC6, 0x3DAC49BB, 0x3DB91688,
++            0x3DB72016, 0x3DC83127, 0x3D8BC6A9, 0x3D8BC6A9};
++        final int[] expectedZ = {0xBF72740E, 0xBF868F5C, 0xBF575C2A, 0xBF675C2A,
++            0xBF64E81C, 0xBF7A3D71, 0xBF2EB853, 0xBF2EB853};
++        for (int i = 0; i < levels.length; i++) {
++            final Position3f result = WaterMovement.damp(motion, levels[i], i >= 4, (i & 1) != 0, 0.8F, false);
++            assertEquals(expectedX[i], Float.floatToRawIntBits(result.x()));
++            assertEquals(0xBECCCCCD, Float.floatToRawIntBits(result.y()));
++            assertEquals(expectedZ[i], Float.floatToRawIntBits(result.z()));
++        }
++    }
++
++    @Test
++    void matchesNativeBoostedSpeedAcrossEnchantmentLimitsAndAttributes() {
++        final float[] speeds = {0.04F, 0.04F, 0.04F, 0.04F, 0.04F, 0.04F, 1.950672F, 20F};
++        final int[] levels = {-100, 0, 1, 2, 3, 100, 0, 1};
++        final int[] expected = {0x3D656041, 0x3D656041, 0x3D83126F, 0x3D9374BC, 0x3DA3D70A, 0x3DA3D70A, 0x402EC7BC, 0x42000000};
++        for (int i = 0; i < speeds.length; i++) {
++            assertEquals(expected[i], Float.floatToRawIntBits(WaterMovement.acceleration(speeds[i], 0F, levels[i], false, true)));
++        }
++    }
++
++    @Test
++    void matchesNativeDampingAndPreservesSignedZero() {
++        final Position3f motion = new Position3f(0.125F, -0.5F, -1.25F);
++        final Position3f standing = WaterMovement.damp(motion, 0, false, false, 0.8F, true);
++        assertEquals(0x3DCCCCCD, Float.floatToRawIntBits(standing.x()));
++        assertEquals(0xBECCCCCD, Float.floatToRawIntBits(standing.y()));
++        assertEquals(0xBF800000, Float.floatToRawIntBits(standing.z()));
++        final Position3f sprinting = WaterMovement.damp(motion, 0, false, true, 0F, true);
++        assertEquals(0x3DE66666, Float.floatToRawIntBits(sprinting.x()));
++        assertEquals(0xBECCCCCD, Float.floatToRawIntBits(sprinting.y()));
++        assertEquals(0xBF900000, Float.floatToRawIntBits(sprinting.z()));
++        assertEquals(0x80000000, Float.floatToRawIntBits(WaterMovement.damp(motion, 0, false, false, 0F, true).z()));
++    }
++
++}

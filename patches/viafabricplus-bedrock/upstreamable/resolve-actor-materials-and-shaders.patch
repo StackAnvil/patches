@@ -1,0 +1,1551 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:34 +0200
+Subject: [PATCH] feat(render): resolve actor materials and shaders
+
+Resolve material flags and shader inputs independently of entity submission.
+
+diff --git a/build.gradle.kts b/build.gradle.kts
+index b7afe8860663c9ef3b517c4ddcb9c4ea13617d4d..50d414eddbf24e11efe19833703135bdf065c8f7 100644
+--- a/build.gradle.kts
++++ b/build.gradle.kts
+@@ -47,7 +47,10 @@ if (bedrockOreUiShaper.isPresent) {
+ }
+ 
+ dependencies {
++    testImplementation("io.github.douira:glsl-transformer:3.0.0-pre3")
++    testImplementation("maven.modrinth:iris:vTN4NRGW")
+     testImplementation("org.junit.jupiter:junit-jupiter:5.12.2")
++    testImplementation("org.lwjgl:lwjgl-egl:3.4.3")
+     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+ }
+ 
+@@ -66,6 +69,11 @@ dependencies {
+     jarInJar(libs.minecraftauth) {
+         exclude(group = "com.google.code.gson", module = "gson")
+     }
++
++    // Optional integration only. Iris supplies these classes when installed.
++    compileOnly("maven.modrinth:iris:vTN4NRGW")
++    compileOnly("io.github.douira:glsl-transformer:3.0.0-pre3")
++
+     jarInJar(libs.netty.transport.nethernet) {
+         exclude(group = "io.netty")
+         exclude(group = "org.bouncycastle")
+diff --git a/settings.gradle.kts b/settings.gradle.kts
+index c4d1e0efefed97b23a82f74fc7bdf5d772c0ac4a..d1db19e04b4eef15eb41235ca86274c6bc5d32dd 100644
+--- a/settings.gradle.kts
++++ b/settings.gradle.kts
+@@ -35,6 +35,10 @@ dependencyResolutionManagement {
+                 includeGroup("dev.opencollab")
+             }
+         }
++        maven("https://api.modrinth.com/maven") {
++            content { includeModule("maven.modrinth", "iris") }
++        }
++
+         maven("https://jitpack.io") {
+             content {
+                 includeGroup("com.github.oryxel1")
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/iris/IrisProgramSourceConstructor.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/iris/IrisProgramSourceConstructor.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d76d7cafac24c2d41282be0565ab463f5270c942
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/compat/iris/IrisProgramSourceConstructor.java
+@@ -0,0 +1,24 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.compat.iris;
++
++import net.irisshaders.iris.shaderpack.programs.ProgramSet;
++import net.irisshaders.iris.shaderpack.programs.ProgramSource;
++import net.irisshaders.iris.shaderpack.properties.ProgramDirectives;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Pseudo;
++import org.spongepowered.asm.mixin.gen.Invoker;
++
++@Pseudo
++@Mixin(targets = "net.irisshaders.iris.shaderpack.programs.ProgramSource", remap = false)
++public interface IrisProgramSourceConstructor {
++    @Invoker("<init>")
++    static ProgramSource viaFabricPlusBedrock$create(final String name, final String vertex, final String geometry,
++                                       final String tessControl, final String tessEval, final String fragment,
++                                       final ProgramDirectives directives, final ProgramSet parent) {
++        throw new AssertionError();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorDepth.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorDepth.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3fe80d6568be430814bdd566bee2a85494d04fe7
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorDepth.java
+@@ -0,0 +1,64 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.mojang.renderpearl.api.pipeline.CompareOp;
++import com.mojang.renderpearl.api.pipeline.DepthStencilState;
++
++import java.util.Locale;
++import java.util.Optional;
++import java.util.Set;
++
++/** Material depth uses native near-zero depth; Java pipelines use reversed depth. */
++public record BedrockActorDepth(CompareOp comparison, boolean write) {
++    // Native materials default to depthFunc Less: the 1.26.60.5 material constructor (0x144df1f90) stores 3 at +0x18a,
++    // and the comparison name table (0x1456e14c0) maps 3 to Less. Java pipelines use reversed depth.
++    public static final BedrockActorDepth DEFAULT = new BedrockActorDepth(CompareOp.GREATER_THAN, true);
++    public static final BedrockActorDepth DISABLED = new BedrockActorDepth(null, false);
++
++    public BedrockActorDepth {
++        if (comparison == null && write) throw new IllegalArgumentException("Disabled depth testing cannot write depth");
++    }
++
++    public static Optional<BedrockActorDepth> read(final String function, final Set<String> states) {
++        final CompareOp comparison = switch (function) {
++            case "Always" -> CompareOp.ALWAYS_PASS;
++            case "Equal" -> CompareOp.EQUAL;
++            case "NotEqual" -> CompareOp.NOT_EQUAL;
++            case "Less" -> CompareOp.GREATER_THAN;
++            case "LessEqual" -> CompareOp.GREATER_THAN_OR_EQUAL;
++            case "Greater" -> CompareOp.LESS_THAN;
++            case "GreaterEqual" -> CompareOp.LESS_THAN_OR_EQUAL;
++            default -> null;
++        };
++        if (comparison == null) return Optional.empty();
++        return Optional.of(states.contains("DisableDepthTest") ? DISABLED : new BedrockActorDepth(comparison, !states.contains("DisableDepthWrite")));
++    }
++
++    public Optional<DepthStencilState> state() {
++        return this.comparison == null ? Optional.empty() : Optional.of(new DepthStencilState(this.comparison, this.write));
++    }
++
++    public String suffix() {
++        return this.comparison == null ? "disabled" : this.comparison.name().toLowerCase(Locale.ROOT) + "_" + this.write;
++    }
++
++    /** A split emission pass sees the buffer after its body has written depth. */
++    public boolean repeatable() {
++        return !this.write || this.comparison == CompareOp.ALWAYS_PASS || this.comparison == CompareOp.EQUAL
++                || this.comparison == CompareOp.GREATER_THAN_OR_EQUAL || this.comparison == CompareOp.LESS_THAN_OR_EQUAL
++                || this.comparison == CompareOp.GREATER_THAN || this.comparison == CompareOp.LESS_THAN;
++    }
++
++    /** The comparison a later pass uses to land on the depth its body wrote; a strict test would reject that depth. */
++    public static CompareOp repeated(final CompareOp comparison) {
++        return switch (comparison) {
++            case GREATER_THAN -> CompareOp.GREATER_THAN_OR_EQUAL;
++            case LESS_THAN -> CompareOp.LESS_THAN_OR_EQUAL;
++            default -> comparison;
++        };
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorMaterialDefinitions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorMaterialDefinitions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4560c9d0c1b0ec80709f7709f4827b028e4285b9
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorMaterialDefinitions.java
+@@ -0,0 +1,274 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import com.viaversion.viaversion.libs.gson.JsonElement;
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import java.util.Objects;
++import java.util.Set;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++
++/** Resolves pack material inheritance before selecting the verified native actor shader family. */
++public final class BedrockActorMaterialDefinitions {
++    private final Map<String, Definition> definitions = new HashMap<>();
++    private final Map<String, Optional<Material>> resolved = new HashMap<>();
++
++    private BedrockActorMaterialDefinitions(final List<JsonObject> documents) {
++        // Authored metadata for the target's verified ENTITY material families.
++        this.add(JsonParser.parseString("""
++            {"materials":{
++                "pattern":{"vertexShader":"shaders/pattern.vertex","fragmentShader":"shaders/pattern.fragment",
++                    "defines":["ENABLE_FOG","ENABLE_LIGHT"]},
++                "pattern_glint:pattern":{"+defines":["GLINT"]},
++                "entity":{"vertexShader":"shaders/entity.vertex","fragmentShader":"shaders/entity.fragment",
++                    "defines":["USE_OVERLAY"]},
++                "entity_nocull:entity":{"+states":["DisableCulling"]},
++                "entity_alphatest:entity_nocull":{"+defines":["ALPHA_TEST"]},
++                "entity_alphatest_one_sided:entity":{"+defines":["ALPHA_TEST"]},
++                "entity_glint:entity":{"+defines":["GLINT"]},
++                "entity_alphatest_glint:entity_alphatest":{"+defines":["GLINT"]},
++                "entity_alphatest_glint_item:entity_alphatest":{"+defines":["GLINT"]},
++                "entity_multitexture_masked:entity_alphatest":{"+defines":["MASKED_MULTITEXTURE"]},
++                "entity_emissive:entity":{"+defines":["USE_EMISSIVE"]},
++                "entity_emissive_alpha:entity_nocull":{"+defines":["ALPHA_TEST","USE_EMISSIVE"]},
++                "entity_emissive_alpha_one_sided:entity":{"+defines":["ALPHA_TEST","USE_EMISSIVE"]}
++            }}
++            """).getAsJsonObject());
++        documents.forEach(this::add);
++    }
++
++    public static BedrockActorMaterialDefinitions load(final ResourcePackStorage packs) {
++        final List<JsonObject> documents = new ArrayList<>();
++        final Map<String, JsonElement> nativeSources = new HashMap<>();
++        for (var pack : packs.getPackStackBottomToTop()) {
++            for (String path : pack.content().getFilesDeep("materials/", ".material")) {
++                try {
++                    final JsonObject document = pack.content().getJson(path);
++                    if (packs.isServerPack(pack)) {
++                        documents.add(serverDefinitions(document, nativeSources));
++                    } else {
++                        if (document.get("materials") instanceof JsonObject materials) {
++                            materials.asMap().forEach((key, value) -> nativeSources.put(key, value.deepCopy()));
++                        }
++                        documents.add(nativeDefinitions(document));
++                    }
++                } catch (RuntimeException invalid) {
++                    ViaFabricPlusBedrock.impl().logger().warn("Could not parse actor material definitions {}", path, invalid);
++                }
++            }
++        }
++        return read(documents);
++    }
++
++    static BedrockActorMaterialDefinitions read(final List<JsonObject> documents) {
++        return new BedrockActorMaterialDefinitions(documents);
++    }
++
++    /** Fixed native buffers and CPU bone poses replace the package's GPU layout and skinning variants. */
++    static JsonObject nativeDefinitions(final JsonObject document) {
++        final JsonObject compiled = document.deepCopy();
++        final JsonElement materials = compiled.get("materials");
++        if (materials == null || !materials.isJsonObject()) return compiled;
++        for (final JsonElement definition : materials.getAsJsonObject().asMap().values()) {
++            if (definition.isJsonObject()) stripNativeLayout(definition.getAsJsonObject());
++        }
++        return compiled;
++    }
++
++    /**
++     * Servers often ship a verbatim copy of the vanilla entity.material. An entry identical to the native entry under
++     * the same key is that native definition. Changed entries keep their own fields, so unverified GPU layouts and
++     * sampler changes still retain the fallback.
++     */
++    static JsonObject serverDefinitions(final JsonObject document, final Map<String, JsonElement> nativeSources) {
++        final JsonObject result = document.deepCopy();
++        if (!(result.get("materials") instanceof JsonObject materials)) return result;
++        for (final var entry : materials.entrySet()) {
++            if (entry.getValue().isJsonObject() && entry.getValue().equals(nativeSources.get(entry.getKey()))) {
++                stripNativeLayout(entry.getValue().getAsJsonObject());
++            }
++        }
++        return result;
++    }
++
++    private static void stripNativeLayout(final JsonObject definition) {
++        for (final String field : List.of("vertexFields", "+vertexFields", "-vertexFields", "variants",
++                "vrGeometryShader", "samplerStates", "+samplerStates", "-samplerStates"))
++            definition.remove(field);
++    }
++
++    /** Ordinary actors do not supply the verified held-item glint scale and frame inputs. */
++    public Optional<Material> material(final String name) {
++        return this.material(name, null);
++    }
++
++    /** Color-mask families require a native per-draw tint instead of an assumed white value. */
++    public Optional<Material> material(final String name, final BedrockActorTint tint) {
++        return this.classify(name).filter(material -> !material.pattern() && !material.glint() && (!material.colorMask() || tint != null));
++    }
++
++    /** Held-item callers provide their extraction frame and native item UV scale. */
++    public Optional<Material> heldItemMaterial(final String name) {
++        return this.classify(name).filter(material -> !material.colorMask());
++    }
++
++    private Optional<Material> classify(final String name) {
++        if (!this.definitions.containsKey(name)) return Optional.empty();
++        return this.resolved.computeIfAbsent(name, identifier -> {
++            final Effective effective = this.resolve(identifier, new HashSet<>());
++            final Set<String> shaderDefines = new HashSet<>(effective == null ? Set.of() : effective.defines);
++            shaderDefines.remove("USE_UV_ANIM");
++            // The target native legacy define map does not assign either name a shader flag.
++            shaderDefines.removeAll(Set.of("USE_MASK", "Blending"));
++            if (effective != null && effective.verifiedFields
++                && "shaders/pattern.vertex".equals(effective.vertexShader)
++                && "shaders/pattern.fragment".equals(effective.fragmentShader)
++                && shaderDefines.containsAll(Set.of("ENABLE_FOG", "ENABLE_LIGHT"))
++                && Set.of("ENABLE_FOG", "ENABLE_LIGHT", "GLINT").containsAll(shaderDefines)
++                && Set.of("DisableCulling", "DisableDepthTest", "DisableDepthWrite", "DisableAlphaWrite").containsAll(effective.states)) {
++                return BedrockActorDepth.read(effective.depthFunction, effective.states).map(depth ->
++                    new Material(false, !effective.states.contains("DisableCulling"), false, false, false,
++                        effective.defines.contains("GLINT"), depth, false,
++                        !effective.states.contains("DisableAlphaWrite"), true));
++            }
++            // Native Blending with One/One adds the fragment to the target. Other blend factors keep the fallback.
++            final boolean additive = effective != null && effective.states.contains("Blending")
++                && "One".equals(effective.blendSource) && "One".equals(effective.blendDestination);
++            final Set<String> states = new HashSet<>(effective == null ? Set.of() : effective.states);
++            if (additive) states.remove("Blending");
++            if (effective == null || !effective.verifiedFields
++                || !"shaders/entity.vertex".equals(effective.vertexShader)
++                || !"shaders/entity.fragment".equals(effective.fragmentShader)
++                || !shaderDefines.contains("USE_OVERLAY")
++                || !Set.of("USE_OVERLAY", "ALPHA_TEST", "USE_EMISSIVE", "MASKED_MULTITEXTURE", "GLINT", "USE_COLOR_MASK").containsAll(shaderDefines)
++                || !Set.of("DisableCulling", "DisableDepthTest", "DisableDepthWrite", "DisableAlphaWrite").containsAll(states)) {
++                return Optional.empty();
++            }
++            final var depth = BedrockActorDepth.read(effective.depthFunction, effective.states);
++            if (depth.isEmpty() || effective.defines.contains("USE_EMISSIVE") && !depth.get().repeatable()) return Optional.empty();
++            final boolean masked = effective.defines.contains("MASKED_MULTITEXTURE");
++            final boolean glint = effective.defines.contains("GLINT");
++            final boolean colorMask = effective.defines.contains("USE_COLOR_MASK");
++            if (colorMask && (masked || glint || effective.defines.contains("USE_EMISSIVE"))) return Optional.empty();
++            if (glint && (masked || effective.defines.contains("USE_EMISSIVE"))) return Optional.empty();
++            if (masked && (!effective.defines.contains("ALPHA_TEST") || effective.defines.contains("USE_EMISSIVE"))) {
++                return Optional.empty();
++            }
++            if (additive && (masked || glint || colorMask)) return Optional.empty();
++            return Optional.of(new Material(effective.defines.contains("ALPHA_TEST"), !effective.states.contains("DisableCulling"), effective.defines.contains("USE_EMISSIVE"), effective.defines.contains("USE_UV_ANIM"), masked, glint, depth.get(), colorMask, !effective.states.contains("DisableAlphaWrite"), false, additive));
++        });
++    }
++
++    private void add(final JsonObject document) {
++        final JsonElement materialElement = document.get("materials");
++        if (materialElement == null || !materialElement.isJsonObject()) return;
++        final JsonObject materials = materialElement.getAsJsonObject();
++        for (var entry : materials.entrySet()) {
++            if (!entry.getValue().isJsonObject()) continue;
++            final int separator = entry.getKey().indexOf(':');
++            final String name = separator < 0 ? entry.getKey() : entry.getKey().substring(0, separator);
++            final String parent = separator < 0 ? null : entry.getKey().substring(separator + 1);
++            this.definitions.put(name, new Definition(parent, entry.getValue().getAsJsonObject().deepCopy()));
++        }
++    }
++
++    private Effective resolve(final String name, final Set<String> ancestors) {
++        final Definition definition = this.definitions.get(name);
++        if (definition == null || ancestors.size() >= 128 || !ancestors.add(name)) return null;
++        final Effective parent = definition.parent == null ? new Effective(null, null, "Less", Set.of(), Set.of(), null, null, true)
++            : this.resolve(definition.parent, ancestors);
++        ancestors.remove(name);
++        if (parent == null) return null;
++        final JsonObject fields = definition.fields;
++        try {
++            boolean verified = parent.verifiedFields;
++            for (String key : fields.keySet()) {
++                if (!Set.of("vertexShader", "fragmentShader", "defines", "+defines", "-defines",
++                    "states", "+states", "-states", "msaaSupport", "depthFunc", "blendSrc", "blendDst").contains(key)) verified = false;
++            }
++            return new Effective(string(fields, "vertexShader", parent.vertexShader),
++                string(fields, "fragmentShader", parent.fragmentShader),
++                string(fields, "depthFunc", parent.depthFunction),
++                flags(fields, "defines", parent.defines), flags(fields, "states", parent.states),
++                string(fields, "blendSrc", parent.blendSource), string(fields, "blendDst", parent.blendDestination), verified);
++        } catch (RuntimeException invalid) {
++            return null;
++        }
++    }
++
++    private static String string(final JsonObject fields, final String key, final String inherited) {
++        if (!fields.has(key)) return inherited;
++        final JsonElement value = fields.get(key);
++        if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) {
++            throw new IllegalArgumentException("Invalid actor material string field");
++        }
++        return value.getAsString();
++    }
++
++    private static Set<String> flags(final JsonObject fields, final String key, final Set<String> inherited) {
++        final Set<String> result = new HashSet<>(fields.has(key) ? strings(fields.get(key)) : inherited);
++        if (fields.has("-" + key)) result.removeAll(strings(fields.get("-" + key)));
++        if (fields.has("+" + key)) result.addAll(strings(fields.get("+" + key)));
++        return Set.copyOf(result);
++    }
++
++    private static Set<String> strings(final JsonElement array) {
++        final Set<String> result = new HashSet<>();
++        for (JsonElement value : array.getAsJsonArray()) result.add(value.getAsString());
++        return result;
++    }
++
++    public record Material(boolean alphaTest, boolean cull, boolean emissive, boolean uvAnimation, boolean masked, boolean glint, BedrockActorDepth depth, boolean colorMask, boolean alphaWrite, boolean pattern, boolean additive) {
++        public static final Material CUTOUT = new Material(true, false, false, false, false, false, BedrockActorDepth.DEFAULT);
++
++        public Material(final boolean alphaTest, final boolean cull, final boolean emissive, final boolean uvAnimation,
++                        final boolean masked, final boolean glint, final BedrockActorDepth depth) {
++            this(alphaTest, cull, emissive, uvAnimation, masked, glint, depth, false, true);
++        }
++
++        public Material(final boolean alphaTest, final boolean cull, final boolean emissive, final boolean uvAnimation,
++                        final boolean masked, final boolean glint, final BedrockActorDepth depth, final boolean colorMask) {
++            this(alphaTest, cull, emissive, uvAnimation, masked, glint, depth, colorMask, true);
++        }
++
++        public Material(final boolean alphaTest, final boolean cull, final boolean emissive, final boolean uvAnimation,
++                        final boolean masked, final boolean glint, final BedrockActorDepth depth,
++                        final boolean colorMask, final boolean alphaWrite) {
++            this(alphaTest, cull, emissive, uvAnimation, masked, glint, depth, colorMask, alphaWrite, false);
++        }
++
++        public Material(final boolean alphaTest, final boolean cull, final boolean emissive, final boolean uvAnimation,
++                        final boolean masked, final boolean glint, final BedrockActorDepth depth,
++                        final boolean colorMask, final boolean alphaWrite, final boolean pattern) {
++            this(alphaTest, cull, emissive, uvAnimation, masked, glint, depth, colorMask, alphaWrite, pattern, false);
++        }
++
++        public Material {
++            Objects.requireNonNull(depth);
++            if (pattern && (alphaTest || emissive || masked || colorMask || uvAnimation))
++                throw new IllegalArgumentException("Unsupported native pattern material family");
++            if (colorMask && (emissive || masked || glint)) throw new IllegalArgumentException("Unsupported native tint material family");
++            if (emissive && !depth.repeatable()) throw new IllegalArgumentException("Unsupported split-emission depth predicate");
++            if (glint && (emissive || masked)) throw new IllegalArgumentException("Unsupported native glint material family");
++            if (masked && (!alphaTest || emissive)) throw new IllegalArgumentException("Unsupported masked material family");
++            if (additive && (pattern || masked || glint || colorMask)) throw new IllegalArgumentException("Unsupported additive material family");
++        }
++
++        public int textureCount() { return this.pattern ? 3 : this.masked || this.glint ? 2 : 1; }
++        public Material withoutEmission() { return new Material(this.alphaTest, this.cull, false, this.uvAnimation, this.masked, this.glint, this.depth, this.colorMask, this.alphaWrite, this.pattern, this.additive); }
++    }
++    private record Definition(String parent, JsonObject fields) {}
++    private record Effective(String vertexShader, String fragmentShader, String depthFunction, Set<String> defines,
++                             Set<String> states, String blendSource, String blendDestination, boolean verifiedFields) {}
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorMaterials.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorMaterials.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e46c007e5032795e187e844f6f93e847325353c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorMaterials.java
+@@ -0,0 +1,56 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
++import java.util.Map;
++import java.util.Set;
++
++public final class BedrockActorMaterials {
++    private BedrockActorMaterials() {
++    }
++
++    public static Map<String, Set<String>> partition(final Iterable<String> bones, final Map<String, String> materials) {
++        final Map<String, Set<String>> result = new LinkedHashMap<>();
++        for (String bone : bones) {
++            String material = "";
++            for (var selection : materials.entrySet()) {
++                if (matches(selection.getKey(), bone)) {
++                    material = selection.getValue();
++                }
++            }
++            result.computeIfAbsent(material, _ -> new LinkedHashSet<>()).add(bone);
++        }
++        result.replaceAll((_, selected) -> Set.copyOf(selected));
++        return result;
++    }
++
++    static boolean matches(final String pattern, final String bone) {
++        int patternIndex = 0;
++        int boneIndex = 0;
++        int star = -1;
++        int retry = 0;
++        while (boneIndex < bone.length()) {
++            if (patternIndex < pattern.length() && pattern.charAt(patternIndex) == bone.charAt(boneIndex)) {
++                patternIndex++;
++                boneIndex++;
++            } else if (patternIndex < pattern.length() && pattern.charAt(patternIndex) == '*') {
++                star = patternIndex++;
++                retry = boneIndex;
++            } else if (star != -1) {
++                patternIndex = star + 1;
++                boneIndex = ++retry;
++            } else {
++                return false;
++            }
++        }
++        while (patternIndex < pattern.length() && pattern.charAt(patternIndex) == '*') {
++            patternIndex++;
++        }
++        return patternIndex == pattern.length();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorPattern.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorPattern.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4494c3843d6f8f6f47bf3c0a2a91b1d8c7f12c3d
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorPattern.java
+@@ -0,0 +1,41 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.mojang.blaze3d.buffers.Std140Builder;
++import java.nio.ByteBuffer;
++import java.util.List;
++import net.minecraft.client.renderer.DynamicGpuDataStorage;
++
++/** Ordered native pattern inputs retained by one prepared draw. */
++public record BedrockActorPattern(List<Layer> layers) implements DynamicGpuDataStorage.DynamicGpuData {
++    public static final int MAX_LAYERS = 7;
++    public static final int UNIFORM_SIZE = 16 + MAX_LAYERS * 32;
++
++    public BedrockActorPattern {
++        layers = List.copyOf(layers);
++        if (layers.isEmpty() || layers.size() > MAX_LAYERS)
++            throw new IllegalArgumentException("Native pattern draws require one base and at most six patterns");
++    }
++
++    @Override
++    public void write(final ByteBuffer buffer) {
++        final var builder = Std140Builder.intoBuffer(buffer).putVec4(this.layers.size(), 0F, 0F, 0F);
++        for (int i = 0; i < MAX_LAYERS; i++) {
++            final var layer = i < this.layers.size() ? this.layers.get(i) : Layer.EMPTY;
++            builder.putVec4(layer.red, layer.green, layer.blue, layer.alpha);
++        }
++        for (int i = 0; i < MAX_LAYERS; i++) {
++            final var layer = i < this.layers.size() ? this.layers.get(i) : Layer.EMPTY;
++            builder.putVec4(layer.offsetU, layer.offsetV, layer.scaleU, layer.scaleV);
++        }
++    }
++
++    public record Layer(float red, float green, float blue, float alpha,
++                        float offsetU, float offsetV, float scaleU, float scaleV) {
++        private static final Layer EMPTY = new Layer(0F, 0F, 0F, 0F, 0F, 0F, 0F, 0F);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorTint.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorTint.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e3b5c50983904aa3be611ce885ff01d1aefa4e3
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorTint.java
+@@ -0,0 +1,34 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.mojang.blaze3d.buffers.Std140Builder;
++import java.nio.ByteBuffer;
++import java.util.Optional;
++import net.minecraft.client.renderer.DynamicGpuDataStorage;
++import net.raphimc.viabedrock.api.model.NativeActorMessage;
++
++/** Immutable native color-mask input for one prepared actor draw. */
++public record BedrockActorTint(float red, float green, float blue, float alpha)
++        implements DynamicGpuDataStorage.DynamicGpuData {
++    public static final int UNIFORM_SIZE = 16;
++    private static final int[] PALETTE = {
++        0xFFFFFF, 0xF9801D, 0xC74EBD, 0x3AB3DA, 0xFED83D, 0x80C71F, 0xF38BAA, 0x474F52,
++        0x9D9D97, 0x169C9C, 0x8932B8, 0x3C44AA, 0x835432, 0x5E7C16, 0xB02E26, 0x1D1D21
++    };
++
++    public static Optional<BedrockActorTint> palette(final NativeActorMessage.Colors colors) {
++        if (colors == null || colors.primary() >= PALETTE.length) return Optional.empty();
++        final int rgb = PALETTE[colors.primary()];
++        return Optional.of(new BedrockActorTint(((rgb >>> 16) & 255) / 255F,
++                ((rgb >>> 8) & 255) / 255F, (rgb & 255) / 255F, 1F));
++    }
++
++    @Override
++    public void write(final ByteBuffer buffer) {
++        Std140Builder.intoBuffer(buffer).putVec4(this.red, this.green, this.blue, this.alpha);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorUvTransform.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorUvTransform.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..695cb91d970addadb329b4d06b368f454d6fb14e
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorUvTransform.java
+@@ -0,0 +1,18 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import org.joml.Matrix4f;
++import org.joml.Matrix4fc;
++
++/** Immutable native normalized-UV scale and offset for one submitted draw. */
++public record BedrockActorUvTransform(float offsetU, float offsetV, float scaleU, float scaleV) {
++    public static final BedrockActorUvTransform IDENTITY = new BedrockActorUvTransform(0F, 0F, 1F, 1F);
++
++    public Matrix4f apply(final Matrix4fc texture) {
++        return new Matrix4f().translation(this.offsetU, this.offsetV, 0F).scale(this.scaleU, this.scaleV, 1F).mul(texture);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderAlpha.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderAlpha.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b9b0458114e13fe251d45d7d7b509f9b1bcd4a9
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderAlpha.java
+@@ -0,0 +1,52 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++/** The material of the GPU pipeline being bound, rather than the shared shader program. */
++public final class BedrockShaderAlpha {
++    public static final float OPAQUE_REFERENCE = -1F;
++    private static final ThreadLocal<State> REFERENCE = ThreadLocal.withInitial(State::new);
++
++    private BedrockShaderAlpha() {}
++
++    public static float reference(final float fallback) {
++        final float value = REFERENCE.get().reference;
++        return Float.isNaN(value) ? fallback : value;
++    }
++
++    public static void bind(final float reference, final Runnable action) {
++        bind(reference, false, action);
++    }
++
++    public static boolean masked() { return REFERENCE.get().masked; }
++    public static boolean playerFade() { return REFERENCE.get().playerFade; }
++
++    public static void bind(final float reference, final boolean masked, final Runnable action) {
++        bind(reference, masked, false, action);
++    }
++
++    public static void bind(final float reference, final boolean masked, final boolean playerFade, final Runnable action) {
++        final State current = REFERENCE.get();
++        final float previous = current.reference;
++        final boolean previousMask = current.masked;
++        final boolean previousFade = current.playerFade;
++        current.reference = reference;
++        current.masked = masked;
++        current.playerFade = playerFade;
++        try {
++            action.run();
++        } finally {
++            current.reference = previous;
++            current.masked = previousMask;
++            current.playerFade = previousFade;
++        }
++    }
++    private static final class State {
++        private float reference = Float.NaN;
++        private boolean masked;
++        private boolean playerFade;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderPattern.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderPattern.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a060b52cb476eea480e7797990eca946758d667c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderPattern.java
+@@ -0,0 +1,26 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++/** Supplies the prepared draw's pattern inputs to shared shader-pack programs. */
++public final class BedrockShaderPattern {
++    private static final ThreadLocal<BedrockActorPattern> CURRENT = new ThreadLocal<>();
++
++    private BedrockShaderPattern() {}
++
++    public static BedrockActorPattern current() { return CURRENT.get(); }
++
++    public static void bind(final BedrockActorPattern pattern, final Runnable draw) {
++        final var previous = CURRENT.get();
++        if (pattern == null) CURRENT.remove();
++        else CURRENT.set(pattern);
++        try { draw.run(); }
++        finally {
++            if (previous == null) CURRENT.remove();
++            else CURRENT.set(previous);
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderPipelines.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderPipelines.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fa8e7f886d4678dc31c5d9c48691371287e34ae3
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderPipelines.java
+@@ -0,0 +1,74 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import java.util.Optional;
++import com.mojang.renderpearl.api.pipeline.ColorTargetState;
++import com.mojang.blaze3d.vertex.VertexFormat;
++import net.minecraft.client.renderer.pipeline.RenderPipelines;
++import net.minecraft.client.renderer.pipeline.variant.EntityRenderPipelineVariant;
++import com.mojang.blaze3d.pipeline.RenderPipeline;
++import java.util.Collections;
++import java.util.IdentityHashMap;
++import java.util.Map;
++import java.util.function.Supplier;
++
++/** Shader-pack equivalents for native pipelines, independent of an installed shader mod. */
++public final class BedrockShaderPipelines {
++    private static final Map<RenderPipeline, Material> MATERIALS = Collections.synchronizedMap(new IdentityHashMap<>());
++
++    private static final ThreadLocal<RenderPipeline> COMPILING = new ThreadLocal<>();
++
++    private BedrockShaderPipelines() {
++    }
++
++    public static RenderPipeline entity(final EntityRenderPipelineVariant variant) {
++        return RenderPipelines.entity(new RenderPipelines.EntityParameters(variant, null));
++    }
++
++    public static RenderPipeline.Snippet entitySnippet(final EntityRenderPipelineVariant variant) {
++        final RenderPipeline original = entity(variant);
++        final var colors = original.getColorTargetStates().toArray(ColorTargetState[]::new);
++        return new RenderPipeline.Snippet(original.getShaders(), Optional.of(original.getShaderDefines()),
++            Optional.of(original.getBindGroupLayouts()), colors, colors.length, Optional.ofNullable(original.getDepthStencilState()),
++            Optional.of(original.getPolygonMode()), Optional.of(original.isCull()),
++            original.getVertexFormatBindings().toArray(VertexFormat[]::new), Optional.of(original.getPrimitiveTopology()), original.pushConstantSize());
++    }
++
++    public static RenderPipeline register(final RenderPipeline nativePipeline, final RenderPipeline shaderPipeline) {
++        return register(nativePipeline, shaderPipeline, Float.NaN);
++    }
++
++    public static RenderPipeline register(final RenderPipeline nativePipeline, final RenderPipeline shaderPipeline, final float alphaReference) {
++        MATERIALS.put(nativePipeline, new Material(shaderPipeline, alphaReference));
++        return nativePipeline;
++    }
++
++    /** Scope nested program lookups to their actual native pipeline, including cached Iris overrides. */
++    public static <T> T compiling(final RenderPipeline pipeline, final Supplier<T> action) {
++        final RenderPipeline previous = COMPILING.get();
++        COMPILING.set(pipeline);
++        try { return action.get(); }
++        finally {
++            if (previous == null) COMPILING.remove();
++            else COMPILING.set(previous);
++        }
++    }
++
++    public static RenderPipeline compiling() { return COMPILING.get(); }
++
++    public static RenderPipeline equivalent(final RenderPipeline pipeline) {
++        final Material material = MATERIALS.get(pipeline);
++        return material == null ? pipeline : material.pipeline();
++    }
++
++    public static float alphaReference(final RenderPipeline pipeline) {
++        final Material material = MATERIALS.get(pipeline);
++        return material == null ? Float.NaN : material.alphaReference();
++    }
++
++    private record Material(RenderPipeline pipeline, float alphaReference) {}
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderTint.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderTint.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..642bbc3b7456b34f23eab5588bf6a0d19efe189f
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderTint.java
+@@ -0,0 +1,26 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++/** Scopes immutable sampled tint to the prepared draw that binds a shared shader program. */
++public final class BedrockShaderTint {
++    private static final ThreadLocal<BedrockActorTint> CURRENT = new ThreadLocal<>();
++
++    private BedrockShaderTint() {}
++
++    public static BedrockActorTint current() { return CURRENT.get(); }
++
++    public static void bind(final BedrockActorTint tint, final Runnable draw) {
++        final BedrockActorTint previous = CURRENT.get();
++        if (tint == null) CURRENT.remove();
++        else CURRENT.set(tint);
++        try { draw.run(); }
++        finally {
++            if (previous == null) CURRENT.remove();
++            else CURRENT.set(previous);
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisAlpha.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisAlpha.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e19a59f644ca5138b428ea9d88591c4b0998b01e
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisAlpha.java
+@@ -0,0 +1,106 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.compat.iris;
++
++import io.github.douira.glsl_transformer.ast.node.TranslationUnit;
++import io.github.douira.glsl_transformer.ast.node.abstract_node.ASTNode;
++import io.github.douira.glsl_transformer.ast.transform.ASTInjectionPoint;
++import io.github.douira.glsl_transformer.ast.transform.ASTParser;
++import io.github.douira.glsl_transformer.ast.transform.JobParameters;
++import io.github.douira.glsl_transformer.ast.transform.SingleASTTransformer;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import net.irisshaders.iris.pipeline.transform.PatchShaderType;
++import net.irisshaders.iris.pipeline.transform.parameter.Parameters;
++import net.irisshaders.iris.pipeline.transform.parameter.VanillaParameters;
++
++/** Native coverage uses the original actor texture, before shader-pack color or UV changes. */
++public final class BedrockIrisAlpha {
++    public static final String ENABLED = "iris_bedrock_AlphaEnabled";
++    public static final String REFERENCE = "iris_bedrock_AlphaReference";
++    public static final String SAMPLER = "iris_bedrock_SourceTexture";
++    public static final String PLAYER_FADE = "iris_bedrock_PlayerFade";
++    private static final String DEPTH = "iris_bedrock_PlayerDepth";
++    private static final String FADE_LIBRARY = fadeLibrary();
++    private static final String UV = "iris_bedrock_SourceUv";
++
++    private BedrockIrisAlpha() {}
++
++    public static boolean supports(final Parameters parameters) {
++        // Extra stages need their own varying transport. Do not create an unlinked interface.
++        return parameters instanceof VanillaParameters vanilla && vanilla.inputs.hasTex()
++            && !vanilla.isClouds() && !vanilla.hasGeometry && !vanilla.hasTesselation;
++    }
++
++    public static String javaAlphaTest(final String expression) {
++        return "if (" + ENABLED + " == 0) {\n" + expression + "\n}\n";
++    }
++
++    public static void transform(final ASTParser parser, final TranslationUnit tree, final Parameters parameters) {
++        if (!supports(parameters)) return;
++        if (parameters.type == PatchShaderType.VERTEX) {
++            vertex(parser, tree, "iris_UV0", "iris_Position", "iris_transforms.ModelViewMat");
++        } else if (parameters.type == PatchShaderType.FRAGMENT) {
++            fragment(parser, tree);
++        }
++    }
++
++    public static String fallback(final String source, final boolean vertex) {
++        final var transformer = new SingleASTTransformer<JobParameters>();
++        transformer.setTransformation(tree -> {
++            if (vertex) vertex(transformer, tree, "UV0", "Position", "ModelViewMat");
++            else fragment(transformer, tree);
++        });
++        return transformer.transform(source);
++    }
++
++    private static void vertex(final ASTParser parser, final TranslationUnit tree, final String attribute,
++                               final String position, final String matrix) {
++        if (!tree.getRoot().identifierIndex.has(position))
++            tree.parseAndInjectNode(parser, ASTInjectionPoint.BEFORE_DECLARATIONS, "in vec3 " + position + ";");
++        if (matrix.startsWith("iris_transforms.") && !tree.getRoot().identifierIndex.has("iris_transforms")) {
++            tree.parseAndInjectNode(parser, ASTInjectionPoint.BEFORE_DECLARATIONS, """
++                layout(std140) uniform iris_DynamicTransforms {
++                    mat4 ModelViewMat; mat4 TextureMat; vec4 ColorModulator; vec3 ModelOffset;
++                } iris_transforms;
++                """);
++        } else if (matrix.equals("ModelViewMat") && !tree.getRoot().identifierIndex.has(matrix)) {
++            tree.parseAndInjectNode(parser, ASTInjectionPoint.BEFORE_DECLARATIONS, "uniform mat4 ModelViewMat;");
++        }
++        tree.parseAndInjectNodes(parser, ASTInjectionPoint.BEFORE_DECLARATIONS,
++                "out vec2 " + UV + ";", "out float " + DEPTH + ";");
++        tree.prependMainFunctionBody(parser, DEPTH + " = -(" + matrix + " * vec4(" + position + ", 1.0)).z;");
++        tree.prependMainFunctionBody(parser, UV + " = " + attribute + ";");
++    }
++
++    private static void fragment(final ASTParser parser, final TranslationUnit tree) {
++        BedrockIrisMaskedTexture.transform(parser, tree);
++        tree.parseAndInjectNodes(parser, ASTInjectionPoint.BEFORE_DECLARATIONS,
++            "in vec2 " + UV + ";",
++            "in float " + DEPTH + ";",
++            "uniform int " + PLAYER_FADE + ";",
++            "uniform int " + ENABLED + ";",
++            "uniform float " + REFERENCE + ";",
++            "uniform sampler2D " + SAMPLER + ";");
++        final var library = parser.parseTranslationUnit(tree.getRoot(), "#version 330 core\n" + FADE_LIBRARY);
++        final var declarations = new ArrayList<>(library.getChildren());
++        declarations.forEach(ASTNode::detach);
++        tree.injectNodes(ASTInjectionPoint.BEFORE_DECLARATIONS, declarations);
++        tree.prependMainFunctionBody(parser, "if (" + PLAYER_FADE
++                + " != 0 && !bedrock_player_visible(" + DEPTH + ", gl_FragCoord.xy)) discard;");
++        tree.prependMainFunctionBody(parser, "if (" + ENABLED + " != 0 && !(iris_bedrock_Compose(texture("
++            + SAMPLER + ", " + UV + "), texture(" + BedrockIrisMaskedTexture.SAMPLER + ", " + UV + ")).a > " + REFERENCE + ")) { discard; }");
++    }
++
++    private static String fadeLibrary() {
++        try (final var input = BedrockIrisAlpha.class.getResourceAsStream(
++                "/assets/viafabricplus-bedrock/shaders/include/bedrock_player_fade.glsl")) {
++            if (input == null) throw new IllegalStateException("Missing native player fade shader");
++            return new String(input.readAllBytes(), StandardCharsets.UTF_8);
++        } catch (final IOException failure) { throw new IllegalStateException(failure); }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisAlphaUniforms.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisAlphaUniforms.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..96ac1a1a7a72ed9c380cdea89866465adf77419c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisAlphaUniforms.java
+@@ -0,0 +1,76 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.compat.iris;
++
++import com.viaversion.viafabricplus.bedrock.render.BedrockShaderAlpha;
++import com.viaversion.viafabricplus.bedrock.render.BedrockShaderTint;
++import com.viaversion.viafabricplus.bedrock.render.BedrockShaderPattern;
++import org.lwjgl.opengl.GL46C;
++
++/** Locations belong to one program; values belong to each pipeline bind. */
++public final class BedrockIrisAlphaUniforms {
++    private final int enabled;
++    private final int playerFade;
++    private final int reference;
++    private final int sampler;
++    private final int opaque;
++    private final int masked;
++    private final int maskSampler;
++    private final int tintEnabled;
++    private final int tint;
++    private final int patternCount;
++    private final int patternColors;
++    private final int patternUv;
++    private final int patternSampler;
++
++    public BedrockIrisAlphaUniforms(final int program) {
++        this.enabled = GL46C.glGetUniformLocation(program, BedrockIrisAlpha.ENABLED);
++        this.playerFade = GL46C.glGetUniformLocation(program, BedrockIrisAlpha.PLAYER_FADE);
++        this.reference = GL46C.glGetUniformLocation(program, BedrockIrisAlpha.REFERENCE);
++        this.sampler = GL46C.glGetUniformLocation(program, BedrockIrisAlpha.SAMPLER);
++        this.opaque = GL46C.glGetUniformLocation(program, BedrockIrisMaskedTexture.OPAQUE);
++        this.masked = GL46C.glGetUniformLocation(program, BedrockIrisMaskedTexture.ENABLED);
++        this.maskSampler = GL46C.glGetUniformLocation(program, BedrockIrisMaskedTexture.SAMPLER);
++        this.tintEnabled = GL46C.glGetUniformLocation(program, BedrockIrisMaskedTexture.TINT_ENABLED);
++        this.tint = GL46C.glGetUniformLocation(program, BedrockIrisMaskedTexture.TINT);
++        this.patternCount = GL46C.glGetUniformLocation(program, BedrockIrisMaskedTexture.PATTERN_COUNT);
++        this.patternColors = GL46C.glGetUniformLocation(program, BedrockIrisMaskedTexture.PATTERN_COLORS + "[0]");
++        this.patternUv = GL46C.glGetUniformLocation(program, BedrockIrisMaskedTexture.PATTERN_UV + "[0]");
++        this.patternSampler = GL46C.glGetUniformLocation(program, BedrockIrisMaskedTexture.PATTERN_SAMPLER);
++    }
++
++    /** Call after Iris updates uniforms and samplers, while this program is current. */
++    public void bind() {
++        final float nativeReference = BedrockShaderAlpha.reference(Float.NaN);
++        GL46C.glUniform1i(this.enabled, Float.isNaN(nativeReference) ? 0 : 1);
++        GL46C.glUniform1i(this.playerFade, BedrockShaderAlpha.playerFade() ? 1 : 0);
++        GL46C.glUniform1f(this.reference, Float.isNaN(nativeReference) ? 0F : nativeReference);
++        GL46C.glUniform1i(this.opaque, nativeReference == BedrockShaderAlpha.OPAQUE_REFERENCE ? 1 : 0);
++        // A pack may replace gtexture. This separate sampler always reads the actor's unit zero.
++        GL46C.glUniform1i(this.sampler, 0);
++        GL46C.glUniform1i(this.masked, BedrockShaderAlpha.masked() ? 1 : 0);
++        GL46C.glUniform1i(this.maskSampler, BedrockIrisMaskedTexture.UNIT);
++        GL46C.glUniform1i(this.patternSampler, BedrockIrisMaskedTexture.PATTERN_UNIT);
++        final var pattern = BedrockShaderPattern.current();
++        GL46C.glUniform1i(this.patternCount, pattern == null ? 0 : pattern.layers().size());
++        if (pattern != null) {
++            final float[] colors = new float[pattern.layers().size() * 4];
++            final float[] uv = new float[colors.length];
++            for (int i = 0; i < pattern.layers().size(); i++) {
++                final var layer = pattern.layers().get(i);
++                colors[i * 4] = layer.red(); colors[i * 4 + 1] = layer.green();
++                colors[i * 4 + 2] = layer.blue(); colors[i * 4 + 3] = layer.alpha();
++                uv[i * 4] = layer.offsetU(); uv[i * 4 + 1] = layer.offsetV();
++                uv[i * 4 + 2] = layer.scaleU(); uv[i * 4 + 3] = layer.scaleV();
++            }
++            GL46C.glUniform4fv(this.patternColors, colors);
++            GL46C.glUniform4fv(this.patternUv, uv);
++        }
++        final var tint = BedrockShaderTint.current();
++        GL46C.glUniform1i(this.tintEnabled, tint == null ? 0 : 1);
++        if (tint != null) GL46C.glUniform4f(this.tint, tint.red(), tint.green(), tint.blue(), tint.alpha());
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisEmission.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisEmission.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..10821a72efb2fd23fe9d39e921784f7a20b0aab5
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisEmission.java
+@@ -0,0 +1,16 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.compat.iris;
++
++import net.irisshaders.iris.pipeline.programs.ExtendedShader;
++import net.irisshaders.iris.pipeline.programs.ShaderKey;
++
++/** Programs belong to the current Iris pipeline and expire with its normal shader lifetime. */
++public interface BedrockIrisEmission {
++    record Key(ShaderKey body, ShaderKey emission) {}
++
++    ExtendedShader viaFabricPlusBedrock$emissionProgram(ShaderKey body, ShaderKey emission);
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisGlint.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisGlint.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..966684a8581333716100032ad4e21e1aa0b3e43c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisGlint.java
+@@ -0,0 +1,145 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.compat.iris;
++
++import com.mojang.blaze3d.pipeline.RenderPipeline;
++import io.github.douira.glsl_transformer.ast.node.TranslationUnit;
++import io.github.douira.glsl_transformer.ast.node.abstract_node.ASTNode;
++import io.github.douira.glsl_transformer.ast.node.external_declaration.FunctionDefinition;
++import io.github.douira.glsl_transformer.ast.node.statement.CompoundStatement;
++import io.github.douira.glsl_transformer.ast.node.type.qualifier.StorageQualifier.StorageType;
++import io.github.douira.glsl_transformer.ast.transform.ASTInjectionPoint;
++import io.github.douira.glsl_transformer.ast.transform.ASTParser;
++import io.github.douira.glsl_transformer.util.Type;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.BitSet;
++import net.irisshaders.iris.pipeline.transform.PatchShaderType;
++import net.irisshaders.iris.pipeline.transform.parameter.Parameters;
++import net.irisshaders.iris.pipeline.transform.parameter.VanillaParameters;
++import net.irisshaders.iris.pipeline.transform.transformer.VaryingTransformer;
++import net.irisshaders.iris.pipeline.transform.transformer.CommonTransformer;
++import org.lwjgl.opengl.GL33C;
++
++/** Supplies native radiance through Iris's combined-glint API, retaining pack composition. */
++public final class BedrockIrisGlint {
++    public static final String SAMPLER = "BedrockGlintTexture";
++    public static final int UNIT = 4;
++    public static final String UNIFORM = "BedrockGlintInfo";
++    // Iris owns slots zero through six, including Minecraft push constants.
++    public static final int FIRST_UNIFORM_BINDING = 7;
++    public static final String LIGHTMAP = "BedrockGlintLightmap";
++    public static final int LIGHTMAP_UNIT = 2;
++    private static final String LIGHTING = "vfpb_GlintLighting";
++    private static final String UV = "iris_bedrock_GlintUv";
++    private static final String LIGHT = "iris_bedrock_GlintLight";
++    private static final String LIBRARY = library();
++
++    private BedrockIrisGlint() {}
++
++    public enum Lighting {
++        EXPLICIT(0), LIGHTMAP(1), UNLIT(2);
++
++        private final int shaderValue;
++        Lighting(final int shaderValue) { this.shaderValue = shaderValue; }
++    }
++
++    public static Lighting lighting(final RenderPipeline pipeline) {
++        final var flags = pipeline.getShaderDefines().flags();
++        return !flags.contains("GLINT_LIGHTMAP") ? Lighting.EXPLICIT
++                : flags.contains("IGNORE_LIGHTING") ? Lighting.UNLIT : Lighting.LIGHTMAP;
++    }
++
++    /** Iris ignores unknown uniform-buffer descriptions unless both sides receive an explicit binding. */
++    public static int bindUniform(final int program) {
++        final int block = GL33C.glGetUniformBlockIndex(program, UNIFORM);
++        if (block == GL33C.GL_INVALID_INDEX) return -1;
++        final var used = new BitSet();
++        used.set(0, FIRST_UNIFORM_BINDING);
++        final int blocks = GL33C.glGetProgrami(program, GL33C.GL_ACTIVE_UNIFORM_BLOCKS);
++        for (int index = 0; index < blocks; index++) {
++            if (index != block) used.set(GL33C.glGetActiveUniformBlocki(
++                    program, index, GL33C.GL_UNIFORM_BLOCK_BINDING));
++        }
++        final int binding = used.nextClearBit(FIRST_UNIFORM_BINDING);
++        if (binding >= GL33C.glGetInteger(GL33C.GL_MAX_UNIFORM_BUFFER_BINDINGS))
++            throw new IllegalStateException("No free native glint uniform-buffer binding");
++        GL33C.glUniformBlockBinding(program, block, binding);
++        return binding;
++    }
++
++    /** A source specialization is part of Iris's transform-cache identity, not thread-local compile state. */
++    public static String specialize(final String source, final Lighting lighting) {
++        if (source == null) return null;
++        return source + "\nconst int " + LIGHTING + " = " + lighting.shaderValue + ";\n";
++    }
++
++    public static void transform(final ASTParser parser, final TranslationUnit tree, final Parameters parameters) {
++        if (!(parameters instanceof VanillaParameters vanilla)
++                || !tree.getRoot().identifierIndex.has(LIGHTING)) return;
++        if (parameters.type == PatchShaderType.VERTEX || parameters.type == PatchShaderType.FRAGMENT) {
++            final var library = parser.parseTranslationUnit(tree.getRoot(), "#version 330 core\n" + LIBRARY);
++            final var declarations = new ArrayList<>(library.getChildren());
++            declarations.forEach(ASTNode::detach);
++            tree.injectNodes(ASTInjectionPoint.BEFORE_DECLARATIONS, declarations);
++        }
++        if (parameters.type == PatchShaderType.VERTEX) {
++            CommonTransformer.addIfNotExists(tree.getRoot(), parser, tree, "iris_UV2", Type.I32VEC2, StorageType.IN);
++            tree.parseAndInjectNode(parser, ASTInjectionPoint.BEFORE_DECLARATIONS, "uniform sampler2D " + LIGHTMAP + ";");
++            tree.parseAndInjectNode(parser, ASTInjectionPoint.BEFORE_DECLARATIONS, "void iris_bedrock_CaptureGlint();");
++            tree.prependMainFunctionBody(parser, "iris_bedrock_CaptureGlint();");
++            tree.parseAndInjectNode(parser, ASTInjectionPoint.END, """
++                void iris_bedrock_CaptureGlint() {
++                    iris_bedrock_GlintUv = vec4(
++                        bedrock_glint_uv(iris_UV0, BedrockGlintAnimation.x, BedrockGlintAnimation.z),
++                        bedrock_glint_uv(iris_UV0, BedrockGlintAnimation.y, BedrockGlintAnimation.w));
++                    iris_bedrock_GlintLight = vec3(1.0);
++                    if (vfpb_GlintLighting != 0) {
++                        iris_bedrock_GlintLight = iris_transforms.ColorModulator.rgb;
++                        if (vfpb_GlintLighting == 1) {
++                            iris_bedrock_GlintLight *= texture(BedrockGlintLightmap,
++                                clamp(vec2(iris_UV2) / 256.0 + 0.5 / 16.0,
++                                      vec2(0.5 / 16.0), vec2(15.5 / 16.0))).rgb;
++                        }
++                    }
++                }
++                """);
++        } else if (parameters.type == PatchShaderType.FRAGMENT) {
++            tree.parseAndInjectNodes(parser, ASTInjectionPoint.BEFORE_DECLARATIONS,
++                    "uniform sampler2D " + SAMPLER + ";", "vec3 iris_bedrock_SampleGlint();");
++            for (final var function : tree.getRoot().nodeIndex.getStream(FunctionDefinition.class).toList()) {
++                final String name = function.getFunctionPrototype().getName().getName();
++                if (name.equals("mc_sampleGlint") || name.equals("mc_hasGlint")) {
++                    function.setBody((CompoundStatement) parser.parseStatement(tree.getRoot(),
++                            name.equals("mc_hasGlint") ? "{ return true; }" : "{ return iris_bedrock_SampleGlint(); }"));
++                }
++            }
++            tree.parseAndInjectNode(parser, ASTInjectionPoint.END, """
++                vec3 iris_bedrock_SampleGlint() {
++                    vec3 first = texture(BedrockGlintTexture, fract(iris_bedrock_GlintUv.xy)).rgb;
++                    vec3 second = texture(BedrockGlintTexture, fract(iris_bedrock_GlintUv.zw)).rgb;
++                    vec3 light = BedrockGlintTileLight.rgb;
++                    if (vfpb_GlintLighting != 0) light *= iris_bedrock_GlintLight;
++                    vec3 radiance = (first + second) * BedrockGlintColor.rgb * light;
++                    return radiance * radiance;
++                }
++                """);
++        }
++        VaryingTransformer.add(parser, tree, vanilla, Type.F32VEC4, UV);
++        VaryingTransformer.add(parser, tree, vanilla, Type.F32VEC3, LIGHT);
++    }
++
++    private static String library() {
++        try (final var stream = BedrockIrisGlint.class.getResourceAsStream(
++                "/assets/viafabricplus-bedrock/shaders/include/bedrock_glint.glsl")) {
++            if (stream == null) throw new IOException("Missing native glint shader library");
++            return new String(stream.readAllBytes(), StandardCharsets.UTF_8);
++        } catch (IOException failure) {
++            throw new ExceptionInInitializerError(failure);
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisGlintPrograms.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisGlintPrograms.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d99c14d683daef2a7de7b79c7ff8f5af7ab8c7e
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisGlintPrograms.java
+@@ -0,0 +1,16 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.compat.iris;
++
++import net.irisshaders.iris.pipeline.programs.ExtendedShader;
++import net.irisshaders.iris.pipeline.programs.ShaderKey;
++
++/** Native specializations share the active Iris pipeline's normal program lifetime. */
++public interface BedrockIrisGlintPrograms {
++    record Key(ShaderKey body, BedrockIrisGlint.Lighting lighting) {}
++
++    ExtendedShader viaFabricPlusBedrock$glintProgram(ShaderKey body, BedrockIrisGlint.Lighting lighting);
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisMaskedTexture.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisMaskedTexture.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..058b0593b7e953746042ff3ea69587a9ef7073b0
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisMaskedTexture.java
+@@ -0,0 +1,170 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.compat.iris;
++
++import io.github.douira.glsl_transformer.ast.node.Identifier;
++import io.github.douira.glsl_transformer.ast.node.TranslationUnit;
++import io.github.douira.glsl_transformer.ast.node.declaration.FunctionParameter;
++import io.github.douira.glsl_transformer.ast.node.expression.Expression;
++import io.github.douira.glsl_transformer.ast.node.expression.ReferenceExpression;
++import io.github.douira.glsl_transformer.ast.node.expression.unary.FunctionCallExpression;
++import io.github.douira.glsl_transformer.ast.node.external_declaration.FunctionDefinition;
++import io.github.douira.glsl_transformer.ast.node.type.FullySpecifiedType;
++import io.github.douira.glsl_transformer.ast.node.type.specifier.BuiltinFixedTypeSpecifier;
++import io.github.douira.glsl_transformer.ast.node.type.specifier.BuiltinNumericTypeSpecifier;
++import io.github.douira.glsl_transformer.util.Type;
++import io.github.douira.glsl_transformer.ast.node.type.specifier.BuiltinFixedTypeSpecifier.BuiltinType;
++import io.github.douira.glsl_transformer.ast.node.type.specifier.FunctionPrototype;
++import io.github.douira.glsl_transformer.ast.transform.ASTInjectionPoint;
++import io.github.douira.glsl_transformer.ast.transform.ASTParser;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.LinkedHashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.TreeSet;
++
++/** Compose native images and material coverage before a shader pack applies its shading. */
++public final class BedrockIrisMaskedTexture {
++    public static final String ENABLED = "iris_bedrock_Masked";
++    public static final String TINT_ENABLED = "iris_bedrock_TintEnabled";
++    public static final String TINT = "iris_bedrock_Tint";
++    public static final String OPAQUE = "iris_bedrock_OpaqueInput";
++    public static final String SAMPLER = "BedrockMaskTexture";
++    // Iris reserves 0/1/2 for the primary image, overlay and lightmap. Reserve this separately.
++    public static final int UNIT = 3;
++    public static final String PATTERN_COUNT = "iris_bedrock_PatternCount";
++    public static final String PATTERN_COLORS = "iris_bedrock_PatternColors";
++    public static final String PATTERN_UV = "iris_bedrock_PatternUv";
++    public static final String PATTERN_SAMPLER = "BedrockPatternTexture";
++    public static final int PATTERN_UNIT = 5;
++    private static final Set<String> PRIMARY = Set.of("tex", "texture", "gtexture", "u_MainSampler", "Sampler0");
++
++    private BedrockIrisMaskedTexture() {}
++
++    public static void transform(final ASTParser parser, final TranslationUnit tree) {
++        final var root = tree.getRoot();
++        final List<FunctionPrototype> prototypes = root.nodeIndex.getStream(FunctionPrototype.class).toList();
++        // The union keeps overload selection stable when only some signatures accept samplers.
++        final Map<Signature, Set<Integer>> arguments = new HashMap<>();
++        for (final var prototype : prototypes) {
++            final var key = new Signature(prototype.getName().getName(), prototype.getParameters().size());
++            for (int index = 0; index < key.count(); index++) {
++                if (sampler(prototype.getParameters().get(index)))
++                    arguments.computeIfAbsent(key, _ -> new TreeSet<>()).add(index);
++            }
++        }
++        final Set<Sample> samples = new LinkedHashSet<>();
++        // Snapshot before adding wrappers so their own texture reads are never rewritten.
++        for (final var call : root.nodeIndex.getStream(FunctionCallExpression.class).toList()) {
++            if (call.getFunctionName() == null) continue;
++            final String name = call.getFunctionName().getName();
++            final int count = call.getParameters().size();
++            final var forwarded = arguments.get(new Signature(name, count));
++            if (forwarded != null) {
++                for (final int index : forwarded)
++                    call.getParameters().add(parser.parseExpression(root, nativeArgument(call, call.getParameters().get(index))));
++            } else if (count >= 2) {
++                final String nativeArgument = nativeArgument(call, call.getParameters().getFirst());
++                final Sample sample = Sample.of(name, count);
++                if (sample != null && !nativeArgument.equals("false")) {
++                    samples.add(sample);
++                    call.getFunctionName().setName(sample.wrapper());
++                    call.getParameters().add(parser.parseExpression(root, nativeArgument));
++                }
++            }
++        }
++        for (final var prototype : prototypes) {
++            final var forwarded = arguments.get(new Signature(prototype.getName().getName(), prototype.getParameters().size()));
++            if (forwarded == null) continue;
++            for (final int index : forwarded) {
++                final var parameter = root.indexNodes(() -> new FunctionParameter(
++                        new FullySpecifiedType(new BuiltinNumericTypeSpecifier(Type.BOOL)), new Identifier(flag(index))));
++                prototype.getParameters().add(parameter);
++            }
++        }
++        final List<String> declarations = new ArrayList<>();
++        declarations.add("uniform int " + ENABLED + ";");
++        declarations.add("uniform int " + OPAQUE + ";");
++        declarations.add("uniform int " + TINT_ENABLED + ";");
++        declarations.add("uniform vec4 " + TINT + ";");
++        declarations.add("uniform sampler2D " + SAMPLER + ";");
++        declarations.add("uniform int " + PATTERN_COUNT + ";");
++        declarations.add("uniform vec4 " + PATTERN_COLORS + "[7];");
++        declarations.add("uniform vec4 " + PATTERN_UV + "[7];");
++        declarations.add("uniform sampler2D " + PATTERN_SAMPLER + ";");
++        declarations.add("""
++                vec4 iris_bedrock_Compose(vec4 base, vec4 mask) {
++                    if (iris_bedrock_Masked == 0) return base;
++                    float keepBase = clamp(ceil((mask.r + mask.g + mask.b) * (1.0 - mask.a)), 0.0, 1.0);
++                    return mix(mask, base, keepBase);
++                }
++                """);
++        samples.forEach(sample -> declarations.add(sample.source()));
++        tree.parseAndInjectNodes(parser, ASTInjectionPoint.BEFORE_DECLARATIONS, declarations.toArray(String[]::new));
++    }
++
++    private static boolean sampler(final FunctionParameter parameter) {
++        return parameter.getType().getTypeSpecifier() instanceof BuiltinFixedTypeSpecifier builtin && builtin.type == BuiltinType.SAMPLER2D;
++    }
++
++    private static String flag(final int index) { return "iris_bedrock_arg" + index; }
++
++    private static String nativeArgument(final FunctionCallExpression call, final Expression expression) {
++        if (!(expression instanceof ReferenceExpression reference)) return "false";
++        final String name = reference.getIdentifier().getName();
++        final var definition = call.getAncestor(FunctionDefinition.class);
++        if (definition != null) {
++            final var parameters = definition.getFunctionPrototype().getParameters();
++            for (int index = 0; index < parameters.size(); index++) {
++                final var parameter = parameters.get(index);
++                if (parameter.getName() != null && parameter.getName().getName().equals(name))
++                    return sampler(parameter) ? flag(index) : "false";
++            }
++        }
++        return PRIMARY.contains(name) ? "true" : "false";
++    }
++
++    private record Signature(String name, int count) {}
++    private record Sample(String function, int count, String parameters, String arguments) {
++        private static Sample of(final String name, final int count) {
++            return switch (name) {
++                case "texture", "texture2D" -> count == 2 ? new Sample("texture", count, "", "")
++                        : count == 3 ? new Sample("texture", count, ", float bias", ", bias") : null;
++                case "textureLod", "texture2DLod" -> count == 3 ? new Sample("textureLod", count, ", float lod", ", lod") : null;
++                case "textureGrad", "texture2DGradARB" -> count == 4 ? new Sample("textureGrad", count,
++                        ", vec2 dx, vec2 dy", ", dx, dy") : null;
++                default -> null;
++            };
++        }
++        private String patternArguments() {
++            return this.function.equals("textureGrad") ? ", dx * transform.zw, dy * transform.zw" : this.arguments;
++        }
++        private String wrapper() { return "iris_bedrock_" + this.function + this.count; }
++        private String source() {
++            return "vec4 " + wrapper() + "(sampler2D image, vec2 uv" + this.parameters + ", bool actor) {\n"
++                    + "vec4 color;\n"
++                    + "if (actor && " + ENABLED + " != 0) color = iris_bedrock_Compose("
++                    + this.function + "(" + BedrockIrisAlpha.SAMPLER + ", uv" + this.arguments + "), "
++                    + this.function + "(" + SAMPLER + ", uv" + this.arguments + "));\n"
++                    + "else if (actor && (" + TINT_ENABLED + " != 0 || " + PATTERN_COUNT + " != 0)) color = " + this.function
++                    + "(" + BedrockIrisAlpha.SAMPLER + ", uv" + this.arguments + ");\n"
++                    + "else color = " + this.function + "(image, uv" + this.arguments + ");\n"
++                    + "if (actor) for (int i = 0; i < " + PATTERN_COUNT + "; i++) {\n"
++                    + "vec4 transform = " + PATTERN_UV + "[i];\n"
++                    + "vec4 layer = " + this.function + "(" + PATTERN_SAMPLER
++                    + ", uv * transform.zw + transform.xy" + patternArguments() + ") * " + PATTERN_COLORS + "[i];\n"
++                    + "color.rgb = mix(color.rgb, layer.rgb, layer.a);\n}\n"
++                    + "if (actor && " + TINT_ENABLED + " != 0) {\n"
++                    + "color.rgb = mix(color.rgb, color.rgb * " + TINT + ".rgb, color.a);\n"
++                    + "color.a *= " + TINT + ".a;\n}\n"
++                    // Coverage is independent of source alpha for native opaque materials.
++                    + "if (actor && " + OPAQUE + " != 0 && " + TINT_ENABLED + " == 0) color.a = 1.0;\n"
++                    + "return color;\n}";
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisSamplers.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisSamplers.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa7d9a66b52053108d3465764b676929f26ded6c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/compat/iris/BedrockIrisSamplers.java
+@@ -0,0 +1,19 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.compat.iris;
++
++import java.util.Map;
++
++/** Native image aliases retain their external units independently of shader-pack sampler overrides. */
++public final class BedrockIrisSamplers {
++    public static final Map<String, Integer> EXTERNAL = Map.of(
++            BedrockIrisMaskedTexture.SAMPLER, BedrockIrisMaskedTexture.UNIT,
++            BedrockIrisGlint.SAMPLER, BedrockIrisGlint.UNIT,
++            BedrockIrisMaskedTexture.PATTERN_SAMPLER, BedrockIrisMaskedTexture.PATTERN_UNIT,
++            BedrockIrisGlint.LIGHTMAP, BedrockIrisGlint.LIGHTMAP_UNIT);
++
++    private BedrockIrisSamplers() {}
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorTintTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorTintTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0724253179a42542f1f6eb35856f8ff2b90af439
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorTintTest.java
+@@ -0,0 +1,32 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import net.raphimc.viabedrock.api.model.NativeActorMessage;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockActorTintTest {
++    @Test
++    void retainsNativePaletteInputsAndWritesPreparedDrawsInRgbaOrder() {
++        final var red = BedrockActorTint.palette(new NativeActorMessage.Colors(14, 0)).orElseThrow();
++        final var white = BedrockActorTint.palette(new NativeActorMessage.Colors(0, 15)).orElseThrow();
++        assertEquals(new BedrockActorTint(1, 1, 1, 1), white);
++        assertEquals(new BedrockActorTint(176 / 255F, 46 / 255F, 38 / 255F, 1), red);
++        assertTrue(BedrockActorTint.palette(null).isEmpty());
++        assertTrue(BedrockActorTint.palette(new NativeActorMessage.Colors(255, 0)).isEmpty());
++        final var buffer = ByteBuffer.allocate(BedrockActorTint.UNIFORM_SIZE).order(ByteOrder.nativeOrder());
++        for (final var tint : new BedrockActorTint[]{red, white, new BedrockActorTint(.2F, .7F, .4F, .8F), red}) {
++            tint.write(buffer.clear());
++            assertEquals(tint.red(), buffer.getFloat(0));
++            assertEquals(tint.green(), buffer.getFloat(4));
++            assertEquals(tint.blue(), buffer.getFloat(8));
++            assertEquals(tint.alpha(), buffer.getFloat(12));
++        }
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorUvTransformTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorUvTransformTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e46a9ded152a11245236cb76da7506c5175940fc
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorUvTransformTest.java
+@@ -0,0 +1,27 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import org.joml.Matrix4f;
++import org.joml.Vector4f;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockActorUvTransformTest {
++    @Test
++    void appliesNativeScaleThenOffsetWithoutMutatingExistingTransforms() {
++        final Matrix4f existing = new Matrix4f().translation(0.1F, 0.2F, 0F);
++        final Matrix4f original = new Matrix4f(existing);
++        final var transform = new BedrockActorUvTransform(-0.25F, 0.75F, -2F, 0F);
++        final var result = transform.apply(existing).transform(new Vector4f(0.3F, 0.4F, 0F, 1F));
++        assertEquals(-1.05F, result.x, 1E-6F);
++        assertEquals(0.75F, result.y, 1E-6F);
++        assertEquals(original, existing);
++        assertEquals(new Vector4f(0.3F, 0.4F, 0F, 1F),
++            BedrockActorUvTransform.IDENTITY.apply(new Matrix4f()).transform(new Vector4f(0.3F, 0.4F, 0F, 1F)));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderAlphaTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderAlphaTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5be0afd83b6ef149f51a05ef94bbd3556af6ecbd
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderAlphaTest.java
+@@ -0,0 +1,43 @@
++package com.viaversion.viafabricplus.bedrock.render;
++
++import java.util.concurrent.CompletableFuture;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockShaderAlphaTest {
++    @Test
++    void scopesTheReferenceToEachBindingAndRestoresNestedJavaAndNativeDraws() {
++        assertEquals(0.1F, BedrockShaderAlpha.reference(0.1F));
++        BedrockShaderAlpha.bind(0.5F, true, true, () -> {
++            assertTrue(BedrockShaderAlpha.masked());
++            assertTrue(BedrockShaderAlpha.playerFade());
++            assertEquals(0.5F, BedrockShaderAlpha.reference(0.1F));
++            BedrockShaderAlpha.bind(Float.NaN, () -> {
++                assertFalse(BedrockShaderAlpha.playerFade());
++                assertFalse(BedrockShaderAlpha.masked());
++                assertEquals(0.1F, BedrockShaderAlpha.reference(0.1F));
++            });
++            assertTrue(BedrockShaderAlpha.masked());
++            assertTrue(BedrockShaderAlpha.playerFade());
++            assertEquals(0.5F, BedrockShaderAlpha.reference(0.1F));
++            BedrockShaderAlpha.bind(0F, () -> assertEquals(0F, BedrockShaderAlpha.reference(0.1F)));
++            assertEquals(0.5F, BedrockShaderAlpha.reference(0.1F));
++        });
++        assertFalse(BedrockShaderAlpha.playerFade());
++        assertFalse(BedrockShaderAlpha.masked());
++        assertEquals(0.1F, BedrockShaderAlpha.reference(0.1F));
++    }
++
++    @Test
++    void restoresTheBindingAfterFailureAndDoesNotAffectOtherThreads() {
++        final var failure = new IllegalStateException();
++        assertSame(failure, assertThrows(IllegalStateException.class, () -> BedrockShaderAlpha.bind(0.5F, () -> {
++            assertEquals(0.1F, CompletableFuture.supplyAsync(() -> BedrockShaderAlpha.reference(0.1F)).join());
++            throw failure;
++        })));
++        assertFalse(BedrockShaderAlpha.playerFade());
++        assertFalse(BedrockShaderAlpha.masked());
++        assertEquals(0.1F, BedrockShaderAlpha.reference(0.1F));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderTintTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderTintTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..71f59366b39fef5eaced7f1f7a7636cbae501c86
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockShaderTintTest.java
+@@ -0,0 +1,31 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render;
++
++import java.util.concurrent.CompletableFuture;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockShaderTintTest {
++    @Test
++    void scopesPreparedTintAcrossNestedJavaDrawsThreadsAndFailure() {
++        final var tint = new BedrockActorTint(.2F, .7F, .4F, 0F);
++        final var failure = new IllegalStateException();
++        assertNull(BedrockShaderTint.current());
++        BedrockShaderTint.bind(tint, () -> {
++            assertSame(tint, BedrockShaderTint.current());
++            assertNull(CompletableFuture.supplyAsync(BedrockShaderTint::current).join());
++            assertSame(failure, assertThrows(IllegalStateException.class,
++                () -> BedrockShaderTint.bind(null, () -> {
++                    assertNull(BedrockShaderTint.current());
++                    throw failure;
++                })));
++            assertSame(tint, BedrockShaderTint.current());
++        });
++        assertNull(BedrockShaderTint.current());
++    }
++}

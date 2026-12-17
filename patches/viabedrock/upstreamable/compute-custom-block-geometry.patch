@@ -1,0 +1,1536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:35 +0200
+Subject: [PATCH] feat(blocks): compute custom block geometry
+
+Resolve transforms, selection boxes and lighting without publishing resource packs.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockFaceLighting.java b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockFaceLighting.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c3e395d373d19e1f687b3826d43387c6117e8934
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockFaceLighting.java
+@@ -0,0 +1,181 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++/** Native terrain neighborhood selection, independent of the client renderer and world storage. */
++public final class CustomBlockFaceLighting {
++
++    private static final float CELL_BIAS = 0.01F;
++
++    private CustomBlockFaceLighting() {
++    }
++
++    /** Apply authored emission only to block light. Emission does not create skylight. */
++    public static int withBlockEmission(final int light, final int emission) {
++        return (light & 0xFF0000) | Math.max(light & 0xFF, Math.clamp(emission, 0, 15) << 4);
++    }
++
++    /**
++     * Native classic terrain uses the per-vertex sampler of callback 0x146acea60 when the material has an AO
++     * exponent and the first/third vertex diagonal squared is at most 3.515625. Other faces use {@link #faceLight}.
++     */
++    public static boolean perVertex(final CustomBlockLighting material, final float[][] positions) {
++        final float x = positions[0][0] - positions[2][0];
++        final float y = positions[0][1] - positions[2][1];
++        final float z = positions[0][2] - positions[2][2];
++        return material.ambientOcclusion() != 0F && x * x + y * y + z * z <= 3.515625F;
++    }
++
++    /**
++     * Sample each actual vertex like the native per-vertex callback. The cache cell is the floor of the
++     * centroid biased 0.01 along the normal. Its 3x3x3 neighborhood records AO, light and two masks: cells
++     * without light (opaque or unreachable) and cells skipped entirely. Each vertex then weights the cache
++     * center and the reachable neighbors within radius 1.5 on the normal's side of the vertex by
++     * 1 / (distance^2 + 0.001) and keeps the per-channel light maximum.
++     */
++    public static Vertex[] sampleVertices(final float[][] positions, final float[] normal, final Neighborhood neighborhood) {
++        final int ox = (int) Math.floor(center(positions, normal, 0));
++        final int oy = (int) Math.floor(center(positions, normal, 1));
++        final int oz = (int) Math.floor(center(positions, normal, 2));
++        final Cache cache = Cache.build(ox, oy, oz, neighborhood);
++        final Vertex[] vertices = new Vertex[4];
++        for (int i = 0; i < 4; i++) {
++            vertices[i] = cache.vertex(ox, oy, oz, positions[i], normal);
++        }
++        return vertices;
++    }
++
++    /**
++     * Light a face that fails {@link #perVertex} like the fallback branch of native callback 0x146acea60.
++     * The whole face gets one light: the per-channel maximum of the cache cell and the next cell along the
++     * normal. The callback writes AO 1 to all four vertices of such a face.
++     */
++    public static int faceLight(final float[][] positions, final float[] normal, final Neighborhood neighborhood) {
++        final float x = center(positions, normal, 0);
++        final float y = center(positions, normal, 1);
++        final float z = center(positions, normal, 2);
++        final Sample cell = neighborhood.sample((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
++        final Sample next = neighborhood.sample((int) Math.floor(normal[0] + x), (int) Math.floor(normal[1] + y), (int) Math.floor(normal[2] + z));
++        return CustomBlockLighting.maximumLight(cell.light(), next.light(), 0, 0);
++    }
++
++    /** Face centroid biased along the normal; its floor is the native cache cell. */
++    private static float center(final float[][] positions, final float[] normal, final int axis) {
++        return normal[axis] * CELL_BIAS + (positions[0][axis] + positions[1][axis] + positions[2][axis] + positions[3][axis]) * 0.25F;
++    }
++
++    /** One sampled vertex: Java-packed light and the AO value before the material exponent. */
++    public record Vertex(int light, float ambient) {
++    }
++
++    private record Cache(int lightMask, int skipMask, int[] lights, float[] ambient) {
++
++        // Neighbor offsets from cache origin - 1 and the faces/edges each one is reached through.
++        private static final int[][] OFFSETS = {
++            {0, 1, 1}, {1, 1, 0}, {1, 0, 1}, {1, 2, 1}, {1, 1, 2}, {2, 1, 1}, {0, 1, 0}, {0, 0, 1}, {0, 2, 1},
++            {0, 1, 2}, {1, 0, 0}, {1, 2, 0}, {1, 0, 2}, {1, 2, 2}, {2, 1, 0}, {2, 0, 1}, {2, 2, 1}, {2, 1, 2},
++            {0, 0, 0}, {0, 2, 0}, {0, 0, 2}, {0, 2, 2}, {2, 0, 0}, {2, 2, 0}, {2, 0, 2}, {2, 2, 2}
++        };
++        private static final int[] DEPENDENCIES = {
++            0x1, 0x1, 0x1, 0x1, 0x1, 0x1, 0x6, 0xA, 0x12, 0x22, 0xC, 0x14, 0x28, 0x30, 0x44, 0x48, 0x50, 0x60,
++            0x980, 0x1280, 0x2500, 0x4600, 0x188, 0x290, 0x520, 0x640
++        };
++        private static final float NORMAL_BIAS = 0.45F;
++        private static final float CENTER_WEIGHT = Float.intBitsToFloat(0x3FAA707E);
++        private static final float RADIUS_SQUARED = 2.25F;
++        private static final float WEIGHT_EPSILON = 0.001F;
++
++        /** Cache builder 0x146acfe0d: neighbors behind opaque cells on every path are skipped. */
++        private static Cache build(final int ox, final int oy, final int oz, final Neighborhood neighborhood) {
++            final int[] lights = new int[27];
++            final float[] ambient = new float[27];
++            final Sample center = neighborhood.sample(ox, oy, oz);
++            ambient[0] = center.ambient();
++            if (center.opaque()) {
++                return new Cache(0xFFFFFFFF, 0xFFFFFFFE, lights, ambient);
++            }
++            lights[0] = center.light();
++            int lightMask = 0;
++            int skipMask = 0;
++            for (int i = 0; i < OFFSETS.length; i++) {
++                final int bit = 1 << (i + 1);
++                if ((DEPENDENCIES[i] & ~lightMask) == 0) {
++                    skipMask |= bit;
++                    lightMask |= bit;
++                    continue;
++                }
++                final Sample sample = neighborhood.sample(ox - 1 + OFFSETS[i][0], oy - 1 + OFFSETS[i][1], oz - 1 + OFFSETS[i][2]);
++                ambient[i + 1] = sample.ambient();
++                if (sample.opaque()) {
++                    lightMask |= bit;
++                } else {
++                    lights[i + 1] = sample.light();
++                }
++            }
++            return new Cache(lightMask, skipMask, lights, ambient);
++        }
++
++        /** Vertex loop 0x146ad01a5..0x146ad0384, with its float operation order. */
++        private Vertex vertex(final int ox, final int oy, final int oz, final float[] position, final float[] normal) {
++            final float px = position[0];
++            final float py = position[1];
++            final float pz = position[2];
++            final float nx = normal[0];
++            final float ny = normal[1];
++            final float nz = normal[2];
++            final float bx = nx * NORMAL_BIAS;
++            final float by = ny * NORMAL_BIAS;
++            final float bz = nz * NORMAL_BIAS;
++            int skip = this.skipMask;
++            int light = 0;
++            float total = 0F;
++            float weights = 0F;
++            if ((skip & 1) == 0 && 0F <= ((((oz + 0.5F) - pz) + bz) * nz + (((ox + 0.5F) - px) + bx) * nx) + (((oy + 0.5F) - py) + by) * ny) {
++                if ((this.lightMask & 1) == 0) {
++                    light = this.lights[0];
++                }
++                total = this.ambient[0] * CENTER_WEIGHT + 0F;
++                weights = CENTER_WEIGHT;
++            }
++            for (int i = 0; i < OFFSETS.length; i++) {
++                final int bit = 1 << (i + 1);
++                if ((skip & bit) != 0) {
++                    continue;
++                }
++                if ((DEPENDENCIES[i] & ~skip) != 0) {
++                    final float dy = ((float) (OFFSETS[i][1] + oy - 1) + 0.5F) - py;
++                    final float dz = ((float) (OFFSETS[i][2] + oz - 1) + 0.5F) - pz;
++                    final float dx = ((float) (OFFSETS[i][0] + ox - 1) + 0.5F) - px;
++                    final float distance = dz * dz + dx * dx + dy * dy;
++                    if (distance <= RADIUS_SQUARED) {
++                        if (0F <= ((dz + bz) * nz + (dx + bx) * nx) + (dy + by) * ny) {
++                            if ((this.lightMask & bit) == 0) {
++                                light = CustomBlockLighting.maximumLight(light, this.lights[i + 1], 0, 0);
++                            }
++                            final float weight = 1F / (distance + WEIGHT_EPSILON);
++                            weights += weight;
++                            total += weight * this.ambient[i + 1];
++                        }
++                        continue;
++                    }
++                }
++                skip |= bit;
++            }
++            final float ambient = weights != 0F ? total / weights : 0F;
++            return new Vertex(light, Math.min(Math.max(ambient, 0F), 1F));
++        }
++    }
++
++    @FunctionalInterface
++    public interface Neighborhood {
++        Sample sample(int x, int y, int z);
++    }
++
++    /** Opaque cells give no light to per-vertex samples; ambient brightness is a separate native property. */
++    public record Sample(int light, float ambient, boolean opaque) {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockLighting.java b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockLighting.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b06fb7cb8bc79a1a9e0a20ac6956ff0033bb24f
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockLighting.java
+@@ -0,0 +1,65 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.libs.gson.JsonObject;
++
++/** Material lighting retained on each authored face, independently of texture and culling identity. */
++public record CustomBlockLighting(float ambientOcclusion, boolean faceDimming) {
++
++    public static final String KEY = "viabedrock_lighting";
++
++    public CustomBlockLighting {
++        if (!Float.isFinite(ambientOcclusion) || ambientOcclusion < 0F || ambientOcclusion > 10F) {
++            throw new IllegalArgumentException("Invalid material ambient occlusion exponent");
++        }
++    }
++
++    public JsonObject json() {
++        final JsonObject json = new JsonObject();
++        json.addProperty("ambient_occlusion", this.ambientOcclusion);
++        json.addProperty("face_dimming", this.faceDimming);
++        return json;
++    }
++
++    public static CustomBlockLighting fromJson(final JsonObject json) {
++        if (!json.has("ambient_occlusion") || !json.has("face_dimming")
++                || !json.get("ambient_occlusion").isJsonPrimitive() || !json.getAsJsonPrimitive("ambient_occlusion").isNumber()
++                || !json.get("face_dimming").isJsonPrimitive() || !json.getAsJsonPrimitive("face_dimming").isBoolean()) {
++            throw new IllegalArgumentException("Invalid material lighting fields");
++        }
++        return new CustomBlockLighting(json.get("ambient_occlusion").getAsFloat(), json.get("face_dimming").getAsBoolean());
++    }
++
++    /** Combine native corner samples in Java's packed smooth-light representation without averaging or zero replacement. */
++    public static int maximumLight(final int first, final int second, final int third, final int fourth) {
++        final int block = Math.max(Math.max(first & 0xFF, second & 0xFF), Math.max(third & 0xFF, fourth & 0xFF));
++        final int sky = Math.max(Math.max((first >>> 16) & 0xFF, (second >>> 16) & 0xFF), Math.max((third >>> 16) & 0xFF, (fourth >>> 16) & 0xFF));
++        return block | (sky << 16);
++    }
++
++    /**
++     * Native emitter 0x1468c33f3 multiplies the dimming factor by powf(AO, exponent) and clamps the product.
++     * Dimming stays outside the exponent; a disabled material uses factor 1.
++     */
++    public float shade(final float ambient, final float directional) {
++        final float factor = (this.faceDimming ? directional : 1F) * (float) Math.pow(ambient, this.ambientOcclusion);
++        return Math.clamp(factor, 0F, 1F);
++    }
++
++    /**
++     * Native dimming stage weights each normal component by the coefficient for its sign and returns the
++     * length of the weighted vector. Axis-aligned normals give the cardinal coefficient unchanged.
++     */
++    public static float directional(final float nx, final float ny, final float nz, final float west, final float east,
++                                    final float down, final float up, final float north, final float south) {
++        final float x = nx * (nx < 0F ? west : east);
++        final float y = ny * (ny < 0F ? down : up);
++        final float z = nz * (nz < 0F ? north : south);
++        return (float) Math.sqrt(x * x + y * y + z * z);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockOffset.java b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockOffset.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3b4c9196c894f3fa023a532eb80a08c4a864190
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockOffset.java
+@@ -0,0 +1,97 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.NumberTag;
++
++/** Native position-seeded block offsets. Ranges are stored in block units. */
++public record CustomBlockOffset(Axis x, Axis y, Axis z) {
++
++    public static final Axis ZERO = new Axis(0, 0, 0);
++    public static final CustomBlockOffset NONE = new CustomBlockOffset(ZERO, ZERO, ZERO);
++
++    public CustomBlockOffset {
++        if (x == null || y == null || z == null) {
++            throw new IllegalArgumentException("Missing custom block offset axis");
++        }
++    }
++
++    public static CustomBlockOffset fromComponent(final CompoundTag component) {
++        return component == null ? NONE : new CustomBlockOffset(axis(component, "x"), axis(component, "y"), axis(component, "z"));
++    }
++
++    private static Axis axis(final CompoundTag component, final String name) {
++        final CompoundTag axis = component.getCompoundTag(name);
++        if (axis == null) {
++            return ZERO;
++        }
++        final CompoundTag range = axis.getCompoundTag("range");
++        final float min = range != null && range.get("min") instanceof NumberTag value ? value.asFloat() * 0.0625F : 0;
++        final float max = range != null && range.get("max") instanceof NumberTag value ? value.asFloat() * 0.0625F : 0;
++        long steps = axis.get("steps") instanceof NumberTag value ? value.asLong() : 0;
++        if (steps < 0 && steps >= Integer.MIN_VALUE) {
++            steps = Integer.toUnsignedLong((int) steps);
++        }
++        return new Axis(min, max, steps);
++    }
++
++    /** The native seed uses signed X/Z coordinates; height does not enter it. */
++    public Offset at(final int blockX, final int blockY, final int blockZ) {
++        final long raw = (long) blockZ * 0x6EBFFF5L ^ (long) blockX * 0x2FC20FL;
++        final long seed = (long) (int) (raw * (raw * 0x285B825L + 11) >>> 16) ^ 0x6A09E667F3BCC909L;
++        long a = mix(seed);
++        long b = mix(seed + 0x9E3779B97F4A7C15L);
++        if ((a | b) == 0) {
++            a = 0x9E3779B97F4A7C15L;
++            b = 0x6A09E667F3BCC909L;
++        }
++        final float offsetX = this.x.sample(unit(a, b));
++        long difference = b ^ a;
++        a = Long.rotateLeft(a, 49) ^ difference ^ difference << 21;
++        b = Long.rotateLeft(difference, 28);
++        final float offsetY = this.y.sample(unit(a, b));
++        difference = b ^ a;
++        a = Long.rotateLeft(a, 49) ^ difference ^ difference << 21;
++        b = Long.rotateLeft(difference, 28);
++        return new Offset(offsetX, offsetY, this.z.sample(unit(a, b)));
++    }
++
++    private static long mix(long value) {
++        value = (value ^ value >>> 30) * 0xBF58476D1CE4E5B9L;
++        value = (value ^ value >>> 27) * 0x94D049BB133111EBL;
++        return value ^ value >>> 31;
++    }
++
++    private static float unit(final long a, final long b) {
++        return (Long.rotateLeft(a + b, 17) + a >>> 40) * 0x1.0P-24F;
++    }
++
++    public record Axis(float min, float max, long steps) {
++        public Axis {
++            if (!Float.isFinite(min) || !Float.isFinite(max) || steps < 0 || steps > 0xFFFFFFFFL) {
++                throw new IllegalArgumentException("Invalid custom block offset range");
++            }
++        }
++
++        private float sample(final float unit) {
++            if (this.min >= this.max) {
++                return this.min;
++            }
++            if (this.steps == 1) {
++                return (this.min + this.max) * 0.5F;
++            }
++            if (this.steps == 0) {
++                return this.min + (this.max - this.min) * unit;
++            }
++            return this.min + (float) Math.floor(unit * (float) this.steps) * ((this.max - this.min) / (float) (this.steps - 1));
++        }
++    }
++
++    public record Offset(float x, float y, float z) {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockVisual.java b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockVisual.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..56ef5b7bdc787b1547da678c3c66a33a5ece5827
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/CustomBlockVisual.java
+@@ -0,0 +1,28 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import java.util.List;
++import java.util.Map;
++import java.util.Objects;
++
++/** Immutable render and shape information for one reserved Java block state. */
++public record CustomBlockVisual(String bedrockState, int javaState, String terrainTexture, String modelJson, String renderMethod,
++                                List<Box> collisionBoxes, List<Box> selectionBoxes, boolean occluding, int lightEmission, int lightDampening, Map<String, String> textures, Map<String, String> textureRenderMethods, CustomBlockOffset randomOffset) {
++
++    public CustomBlockVisual {
++        Objects.requireNonNull(randomOffset, "randomOffset");
++        collisionBoxes = List.copyOf(collisionBoxes);
++        selectionBoxes = List.copyOf(selectionBoxes);
++        textures = Map.copyOf(textures);
++        textureRenderMethods = Map.copyOf(textureRenderMethods);
++    }
++
++    /** Block-local bounds in Java block units, after the Bedrock component transformation. */
++    public record Box(double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockGeometry.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockGeometry.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4acaaa8caf649aab94e8c367d1472486094b1483
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockGeometry.java
+@@ -0,0 +1,79 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Objects;
++
++/** Native physical bounds and offsets, independent of a Java block carrier or resource pack. */
++public record NativeBlockGeometry(List<CustomBlockVisual.Box> collisionBoxes, CustomBlockOffset randomOffset) {
++
++    public static final int MAX_BOXES = 512;
++    public static final NativeBlockGeometry EMPTY = new NativeBlockGeometry(List.of(), CustomBlockOffset.NONE);
++    private static final CustomBlockVisual.Box ZERO = new CustomBlockVisual.Box(0, 0, 0, 0, 0, 0);
++
++    public NativeBlockGeometry {
++        Objects.requireNonNull(randomOffset, "randomOffset");
++        if (collisionBoxes == null || collisionBoxes.size() > MAX_BOXES) {
++            throw new IllegalArgumentException("Too many native block boxes");
++        }
++        final List<CustomBlockVisual.Box> normalized = new ArrayList<>(collisionBoxes.size());
++        for (final CustomBlockVisual.Box box : collisionBoxes) {
++            if (box == null || !Float.isFinite((float) box.minX()) || !Float.isFinite((float) box.minY())
++                    || !Float.isFinite((float) box.minZ()) || !Float.isFinite((float) box.maxX())
++                    || !Float.isFinite((float) box.maxY()) || !Float.isFinite((float) box.maxZ())
++                    || box.minX() > box.maxX() || box.minY() > box.maxY() || box.minZ() > box.maxZ()) {
++                throw new IllegalArgumentException("Invalid native block box");
++            }
++            normalized.add(new CustomBlockVisual.Box((float) box.minX(), (float) box.minY(), (float) box.minZ(),
++                    (float) box.maxX(), (float) box.maxY(), (float) box.maxZ()));
++        }
++        collisionBoxes = List.copyOf(normalized);
++    }
++
++    /** Native primary bounds retain collapsed planes; disabled collision returns the untranslated zero box. */
++    public CustomBlockVisual.Box primaryBoundsAt(final int x, final int y, final int z) {
++        return primaryBoundsAt(this.collisionBoxes, this.randomOffset, x, y, z);
++    }
++
++    public List<CustomBlockVisual.Box> cameraBoxesAt(final int x, final int y, final int z) {
++        return cameraBoxesAt(this.collisionBoxes, this.randomOffset, x, y, z);
++    }
++
++    public static List<CustomBlockVisual.Box> cameraBoxesAt(final List<CustomBlockVisual.Box> boxes, final CustomBlockOffset randomOffset,
++                                                           final int x, final int y, final int z) {
++        final CustomBlockVisual.Box box = primaryBoundsAt(boxes, randomOffset, x, y, z);
++        return box.minX() < box.maxX() && box.minY() < box.maxY() && box.minZ() < box.maxZ() ? List.of(box) : List.of();
++    }
++
++    private static CustomBlockVisual.Box primaryBoundsAt(final List<CustomBlockVisual.Box> boxes, final CustomBlockOffset randomOffset,
++                                                         final int x, final int y, final int z) {
++        if (boxes.isEmpty()) {
++            return ZERO;
++        }
++        float minX = Float.MAX_VALUE;
++        float minY = Float.MAX_VALUE;
++        float minZ = Float.MAX_VALUE;
++        float maxX = -Float.MAX_VALUE;
++        float maxY = -Float.MAX_VALUE;
++        float maxZ = -Float.MAX_VALUE;
++        for (final CustomBlockVisual.Box box : boxes) {
++            minX = Math.min(minX, (float) box.minX());
++            minY = Math.min(minY, (float) box.minY());
++            minZ = Math.min(minZ, (float) box.minZ());
++            maxX = Math.max(maxX, (float) box.maxX());
++            maxY = Math.max(maxY, (float) box.maxY());
++            maxZ = Math.max(maxZ, (float) box.maxZ());
++        }
++        final CustomBlockOffset.Offset offset = randomOffset.at(x, y, z);
++        final float dx = x + offset.x();
++        final float dy = y + offset.y();
++        final float dz = z + offset.z();
++        return new CustomBlockVisual.Box(minX + dx, minY + dy, minZ + dz, maxX + dx, maxY + dy, maxZ + dz);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockPrimaryGeometry.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockPrimaryGeometry.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e50e1d0dec2e742271dd94f196ec3a468bca10ee
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockPrimaryGeometry.java
+@@ -0,0 +1,297 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import java.util.List;
++
++/** Primary bounds from the pinned native class providers, independent of Java block shapes. */
++public final class NativeBlockPrimaryGeometry {
++
++    private static final NativeBlockGeometry FULL = geometry(0.0F, 0.0F, 0.0F, 1.0F, 1.0F, 1.0F);
++    private static final NativeBlockGeometry CAMPFIRE = geometry(0.0F, 0.0F, 0.0F, 1.0F, 0.4375F, 1.0F);
++    private static final NativeBlockGeometry GOLEM_STATUE = geometry(0.1875F, 0.0F, 0.1875F, 0.8125F, 0.875F, 0.8125F);
++    private static final NativeBlockGeometry TURTLE_EGG = geometry(0.19999998807907104F, 0.0F, 0.19999998807907104F, 0.800000011920929F, 0.45000001788139343F, 0.800000011920929F);
++    private static final NativeBlockGeometry QUARTER = geometry(0.0F, 0.0F, 0.0F, 1.0F, 0.25F, 1.0F);
++    private static final NativeBlockGeometry BED = geometry(0.0F, 0.0F, 0.0F, 1.0F, 0.5625F, 1.0F);
++    private static final NativeBlockGeometry HEAVY_CORE = geometry(0.25F, 0.0F, 0.25F, 0.75F, 0.5F, 0.75F);
++    private static final NativeBlockGeometry CHEST = geometry(0.02500000037252903F, 0.0F, 0.02500000037252903F, 0.9750000238418579F, 0.9500000476837158F, 0.9750000238418579F);
++    private static final NativeBlockGeometry SNIFFER_EGG = geometry(0.0625F, 0.0F, 0.125F, 0.9375F, 1.0F, 0.875F);
++    private static final NativeBlockGeometry LECTERN = geometry(0.0F, 0.0F, 0.0F, 1.0F, 0.8999999761581421F, 1.0F);
++    private static final NativeBlockGeometry ENCHANTING_TABLE = geometry(0.0F, 0.0F, 0.0F, 1.0F, 0.75F, 1.0F);
++    private static final NativeBlockGeometry DECORATED_POT = geometry(0.0625F, 0.0F, 0.0625F, 0.9375F, 1.0F, 0.9375F);
++    private static final NativeBlockGeometry REDSTONE_DEVICE = geometry(0.0F, 0.0F, 0.0F, 1.0F, 0.125F, 1.0F);
++    private static final NativeBlockGeometry END_PORTAL_FRAME = geometry(0.0F, 0.0F, 0.0F, 1.0F, 0.8125F, 1.0F);
++    private static final NativeBlockGeometry SCULK = geometry(0.0F, 0.0F, 0.0F, 1.0F, 0.5F, 1.0F);
++    private static final NativeBlockGeometry DAYLIGHT_DETECTOR = geometry(0.0F, 0.0F, 0.0F, 1.0F, 0.375F, 1.0F);
++    private static final NativeBlockGeometry DRIED_GHAST = geometry(0.1875F, 0.0F, 0.1875F, 0.8125F, 0.625F, 0.8125F);
++    private static final NativeBlockGeometry FLOWER_POT = geometry(0.3125F, 0.0F, 0.3125F, 0.6875F, 0.375F, 0.6875F);
++
++    private NativeBlockPrimaryGeometry() {
++    }
++
++    /** Null preserves unresolved native providers. Call only for a registered native state. */
++    public static NativeBlockGeometry forState(final BlockState state) {
++        // Windows 1.26.60.5: exact-zero primary methods override collision and offset components.
++        // Constant providers use their finalized collision component before the Legacy fallback.
++        return switch (state.namespacedIdentifier()) {
++            case "minecraft:acacia_pressure_plate", "minecraft:acacia_sapling", "minecraft:acacia_standing_sign", "minecraft:acacia_wall_sign",
++                    "minecraft:activator_rail", "minecraft:air", "minecraft:allium", "minecraft:azure_bluet", "minecraft:bamboo_pressure_plate",
++                    "minecraft:bamboo_sapling", "minecraft:bamboo_standing_sign", "minecraft:bamboo_wall_sign", "minecraft:beetroot",
++                    "minecraft:birch_pressure_plate", "minecraft:birch_sapling", "minecraft:birch_standing_sign", "minecraft:birch_wall_sign",
++                    "minecraft:blue_orchid", "minecraft:brain_coral", "minecraft:brain_coral_fan", "minecraft:brain_coral_wall_fan",
++                    "minecraft:brown_mushroom", "minecraft:bubble_column", "minecraft:bubble_coral", "minecraft:bubble_coral_fan",
++                    "minecraft:bubble_coral_wall_fan", "minecraft:bush", "minecraft:cactus_flower", "minecraft:carrots", "minecraft:cave_vines",
++                    "minecraft:cave_vines_body_with_berries", "minecraft:cave_vines_head_with_berries", "minecraft:chalkboard",
++                    "minecraft:cherry_pressure_plate", "minecraft:cherry_sapling", "minecraft:cherry_standing_sign",
++                    "minecraft:cherry_wall_sign", "minecraft:closed_eyeblossom", "minecraft:colored_torch_blue",
++                    "minecraft:colored_torch_green", "minecraft:colored_torch_purple", "minecraft:colored_torch_red", "minecraft:copper_torch",
++                    "minecraft:cornflower", "minecraft:crimson_fungus", "minecraft:crimson_pressure_plate", "minecraft:crimson_roots",
++                    "minecraft:crimson_standing_sign", "minecraft:crimson_wall_sign", "minecraft:dandelion",
++                    "minecraft:dark_oak_pressure_plate", "minecraft:dark_oak_sapling", "minecraft:darkoak_standing_sign",
++                    "minecraft:darkoak_wall_sign", "minecraft:dead_brain_coral", "minecraft:dead_brain_coral_fan",
++                    "minecraft:dead_brain_coral_wall_fan", "minecraft:dead_bubble_coral", "minecraft:dead_bubble_coral_fan",
++                    "minecraft:dead_bubble_coral_wall_fan", "minecraft:dead_fire_coral", "minecraft:dead_fire_coral_fan",
++                    "minecraft:dead_fire_coral_wall_fan", "minecraft:dead_horn_coral", "minecraft:dead_horn_coral_fan",
++                    "minecraft:dead_horn_coral_wall_fan", "minecraft:dead_tube_coral", "minecraft:dead_tube_coral_fan",
++                    "minecraft:dead_tube_coral_wall_fan", "minecraft:deadbush", "minecraft:detector_rail", "minecraft:fern", "minecraft:fire",
++                    "minecraft:fire_coral", "minecraft:fire_coral_fan", "minecraft:fire_coral_wall_fan", "minecraft:firefly_bush",
++                    "minecraft:flowing_lava", "minecraft:flowing_water", "minecraft:frame", "minecraft:frog_spawn", "minecraft:glow_frame",
++                    "minecraft:glow_lichen", "minecraft:golden_dandelion", "minecraft:golden_rail", "minecraft:hanging_roots",
++                    "minecraft:heavy_weighted_pressure_plate", "minecraft:horn_coral", "minecraft:horn_coral_fan",
++                    "minecraft:horn_coral_wall_fan", "minecraft:jungle_pressure_plate", "minecraft:jungle_sapling",
++                    "minecraft:jungle_standing_sign", "minecraft:jungle_wall_sign", "minecraft:kelp", "minecraft:large_fern", "minecraft:lava",
++                    "minecraft:leaf_litter", "minecraft:lever", "minecraft:light_block_0", "minecraft:light_block_1",
++                    "minecraft:light_block_10", "minecraft:light_block_11", "minecraft:light_block_12", "minecraft:light_block_13",
++                    "minecraft:light_block_14", "minecraft:light_block_15", "minecraft:light_block_2", "minecraft:light_block_3",
++                    "minecraft:light_block_4", "minecraft:light_block_5", "minecraft:light_block_6", "minecraft:light_block_7",
++                    "minecraft:light_block_8", "minecraft:light_block_9", "minecraft:light_weighted_pressure_plate", "minecraft:lilac",
++                    "minecraft:lily_of_the_valley", "minecraft:mangrove_pressure_plate", "minecraft:mangrove_propagule",
++                    "minecraft:mangrove_standing_sign", "minecraft:mangrove_wall_sign", "minecraft:melon_stem", "minecraft:nether_sprouts",
++                    "minecraft:nether_wart", "minecraft:oak_sapling", "minecraft:open_eyeblossom", "minecraft:orange_tulip",
++                    "minecraft:oxeye_daisy", "minecraft:pale_hanging_moss", "minecraft:pale_oak_pressure_plate", "minecraft:pale_oak_sapling",
++                    "minecraft:pale_oak_standing_sign", "minecraft:pale_oak_wall_sign", "minecraft:peony", "minecraft:pink_petals",
++                    "minecraft:pink_tulip", "minecraft:pitcher_plant", "minecraft:polished_blackstone_pressure_plate",
++                    "minecraft:poplar_pressure_plate", "minecraft:poplar_sapling", "minecraft:poplar_standing_sign",
++                    "minecraft:poplar_wall_sign", "minecraft:poppy", "minecraft:portal", "minecraft:potatoes", "minecraft:pumpkin_stem",
++                    "minecraft:rail", "minecraft:red_mushroom", "minecraft:red_tulip", "minecraft:redstone_torch", "minecraft:redstone_wire",
++                    "minecraft:reeds", "minecraft:resin_clump", "minecraft:rose_bush", "minecraft:sculk_vein", "minecraft:sea_pickle",
++                    "minecraft:seagrass", "minecraft:short_dry_grass", "minecraft:short_grass", "minecraft:small_dripleaf_block",
++                    "minecraft:soul_fire", "minecraft:soul_torch", "minecraft:spore_blossom", "minecraft:spruce_pressure_plate",
++                    "minecraft:spruce_sapling", "minecraft:spruce_standing_sign", "minecraft:spruce_wall_sign", "minecraft:standing_banner",
++                    "minecraft:standing_sign", "minecraft:stone_pressure_plate", "minecraft:structure_void", "minecraft:sunflower",
++                    "minecraft:sweet_berry_bush", "minecraft:tall_dry_grass", "minecraft:tall_grass", "minecraft:torch",
++                    "minecraft:torchflower", "minecraft:torchflower_crop", "minecraft:trip_wire", "minecraft:tripwire_hook",
++                    "minecraft:tube_coral", "minecraft:tube_coral_fan", "minecraft:tube_coral_wall_fan", "minecraft:twisting_vines",
++                    "minecraft:underwater_torch", "minecraft:unlit_redstone_torch", "minecraft:vine", "minecraft:wall_banner",
++                    "minecraft:wall_sign", "minecraft:warped_fungus", "minecraft:warped_pressure_plate", "minecraft:warped_roots",
++                    "minecraft:warped_standing_sign", "minecraft:warped_wall_sign", "minecraft:water", "minecraft:web",
++                    "minecraft:weeping_vines", "minecraft:wheat", "minecraft:white_tulip", "minecraft:wildflowers", "minecraft:wither_rose",
++                    "minecraft:wooden_pressure_plate" -> NativeBlockGeometry.EMPTY;
++            case "minecraft:acacia_leaves", "minecraft:acacia_log", "minecraft:acacia_planks", "minecraft:acacia_stairs",
++                    "minecraft:acacia_wood", "minecraft:allow", "minecraft:amethyst_block", "minecraft:ancient_debris", "minecraft:andesite",
++                    "minecraft:andesite_stairs", "minecraft:azalea_leaves", "minecraft:azalea_leaves_flowered", "minecraft:bamboo_block",
++                    "minecraft:bamboo_mosaic", "minecraft:bamboo_mosaic_stairs", "minecraft:bamboo_planks", "minecraft:bamboo_stairs",
++                    "minecraft:barrel", "minecraft:barrier", "minecraft:basalt", "minecraft:beacon", "minecraft:bedrock", "minecraft:bee_nest",
++                    "minecraft:beehive", "minecraft:birch_leaves", "minecraft:birch_log", "minecraft:birch_planks", "minecraft:birch_stairs",
++                    "minecraft:birch_wood", "minecraft:black_concrete", "minecraft:black_concrete_powder", "minecraft:black_glazed_terracotta",
++                    "minecraft:black_stained_glass", "minecraft:black_terracotta", "minecraft:black_wool", "minecraft:blackstone",
++                    "minecraft:blackstone_stairs", "minecraft:blast_furnace", "minecraft:blue_concrete", "minecraft:blue_concrete_powder",
++                    "minecraft:blue_glazed_terracotta", "minecraft:blue_ice", "minecraft:blue_stained_glass", "minecraft:blue_terracotta",
++                    "minecraft:blue_wool", "minecraft:bone_block", "minecraft:bookshelf", "minecraft:brain_coral_block",
++                    "minecraft:brick_block", "minecraft:brick_stairs", "minecraft:brown_concrete", "minecraft:brown_concrete_powder",
++                    "minecraft:brown_glazed_terracotta", "minecraft:brown_mushroom_block", "minecraft:brown_stained_glass",
++                    "minecraft:brown_terracotta", "minecraft:brown_wool", "minecraft:bubble_coral_block", "minecraft:budding_amethyst",
++                    "minecraft:calcite", "minecraft:camera", "minecraft:cartography_table", "minecraft:carved_pumpkin", "minecraft:cauldron",
++                    "minecraft:chain_command_block", "minecraft:chemical_heat", "minecraft:cherry_leaves", "minecraft:cherry_log",
++                    "minecraft:cherry_planks", "minecraft:cherry_stairs", "minecraft:cherry_wood", "minecraft:chiseled_bookshelf",
++                    "minecraft:chiseled_cinnabar", "minecraft:chiseled_copper", "minecraft:chiseled_deepslate",
++                    "minecraft:chiseled_nether_bricks", "minecraft:chiseled_polished_blackstone", "minecraft:chiseled_quartz_block",
++                    "minecraft:chiseled_red_sandstone", "minecraft:chiseled_resin_bricks", "minecraft:chiseled_sandstone",
++                    "minecraft:chiseled_stone_bricks", "minecraft:chiseled_sulfur", "minecraft:chiseled_tuff", "minecraft:chiseled_tuff_bricks",
++                    "minecraft:chorus_flower", "minecraft:cinnabar", "minecraft:cinnabar_brick_stairs", "minecraft:cinnabar_bricks",
++                    "minecraft:cinnabar_stairs", "minecraft:clay", "minecraft:client_request_placeholder_block", "minecraft:coal_block",
++                    "minecraft:coal_ore", "minecraft:coarse_dirt", "minecraft:cobbled_deepslate", "minecraft:cobbled_deepslate_stairs",
++                    "minecraft:cobblestone", "minecraft:command_block", "minecraft:composter", "minecraft:compound_creator",
++                    "minecraft:copper_block", "minecraft:copper_bulb", "minecraft:copper_grate", "minecraft:copper_ore",
++                    "minecraft:cracked_deepslate_bricks", "minecraft:cracked_deepslate_tiles", "minecraft:cracked_nether_bricks",
++                    "minecraft:cracked_polished_blackstone_bricks", "minecraft:cracked_stone_bricks", "minecraft:crafter",
++                    "minecraft:crafting_table", "minecraft:creaking_heart", "minecraft:crimson_hyphae", "minecraft:crimson_nylium",
++                    "minecraft:crimson_planks", "minecraft:crimson_stairs", "minecraft:crimson_stem", "minecraft:crying_obsidian",
++                    "minecraft:cut_copper", "minecraft:cut_copper_stairs", "minecraft:cut_red_sandstone", "minecraft:cut_sandstone",
++                    "minecraft:cyan_concrete", "minecraft:cyan_concrete_powder", "minecraft:cyan_glazed_terracotta",
++                    "minecraft:cyan_stained_glass", "minecraft:cyan_terracotta", "minecraft:cyan_wool", "minecraft:dark_oak_leaves",
++                    "minecraft:dark_oak_log", "minecraft:dark_oak_planks", "minecraft:dark_oak_stairs", "minecraft:dark_oak_wood",
++                    "minecraft:dark_prismarine", "minecraft:dark_prismarine_stairs", "minecraft:dead_brain_coral_block",
++                    "minecraft:dead_bubble_coral_block", "minecraft:dead_fire_coral_block", "minecraft:dead_horn_coral_block",
++                    "minecraft:dead_tube_coral_block", "minecraft:deepslate", "minecraft:deepslate_brick_stairs", "minecraft:deepslate_bricks",
++                    "minecraft:deepslate_coal_ore", "minecraft:deepslate_copper_ore", "minecraft:deepslate_diamond_ore",
++                    "minecraft:deepslate_emerald_ore", "minecraft:deepslate_gold_ore", "minecraft:deepslate_iron_ore",
++                    "minecraft:deepslate_lapis_ore", "minecraft:deepslate_redstone_ore", "minecraft:deepslate_tile_stairs",
++                    "minecraft:deepslate_tiles", "minecraft:deny", "minecraft:deprecated_purpur_block_1", "minecraft:deprecated_purpur_block_2",
++                    "minecraft:diamond_block", "minecraft:diamond_ore", "minecraft:diorite", "minecraft:diorite_stairs", "minecraft:dirt",
++                    "minecraft:dirt_with_roots", "minecraft:disc_press", "minecraft:dispenser", "minecraft:dragon_egg",
++                    "minecraft:dried_kelp_block", "minecraft:dripstone_block", "minecraft:dropper", "minecraft:element_0",
++                    "minecraft:element_1", "minecraft:element_10", "minecraft:element_100", "minecraft:element_101", "minecraft:element_102",
++                    "minecraft:element_103", "minecraft:element_104", "minecraft:element_105", "minecraft:element_106", "minecraft:element_107",
++                    "minecraft:element_108", "minecraft:element_109", "minecraft:element_11", "minecraft:element_110", "minecraft:element_111",
++                    "minecraft:element_112", "minecraft:element_113", "minecraft:element_114", "minecraft:element_115", "minecraft:element_116",
++                    "minecraft:element_117", "minecraft:element_118", "minecraft:element_12", "minecraft:element_13", "minecraft:element_14",
++                    "minecraft:element_15", "minecraft:element_16", "minecraft:element_17", "minecraft:element_18", "minecraft:element_19",
++                    "minecraft:element_2", "minecraft:element_20", "minecraft:element_21", "minecraft:element_22", "minecraft:element_23",
++                    "minecraft:element_24", "minecraft:element_25", "minecraft:element_26", "minecraft:element_27", "minecraft:element_28",
++                    "minecraft:element_29", "minecraft:element_3", "minecraft:element_30", "minecraft:element_31", "minecraft:element_32",
++                    "minecraft:element_33", "minecraft:element_34", "minecraft:element_35", "minecraft:element_36", "minecraft:element_37",
++                    "minecraft:element_38", "minecraft:element_39", "minecraft:element_4", "minecraft:element_40", "minecraft:element_41",
++                    "minecraft:element_42", "minecraft:element_43", "minecraft:element_44", "minecraft:element_45", "minecraft:element_46",
++                    "minecraft:element_47", "minecraft:element_48", "minecraft:element_49", "minecraft:element_5", "minecraft:element_50",
++                    "minecraft:element_51", "minecraft:element_52", "minecraft:element_53", "minecraft:element_54", "minecraft:element_55",
++                    "minecraft:element_56", "minecraft:element_57", "minecraft:element_58", "minecraft:element_59", "minecraft:element_6",
++                    "minecraft:element_60", "minecraft:element_61", "minecraft:element_62", "minecraft:element_63", "minecraft:element_64",
++                    "minecraft:element_65", "minecraft:element_66", "minecraft:element_67", "minecraft:element_68", "minecraft:element_69",
++                    "minecraft:element_7", "minecraft:element_70", "minecraft:element_71", "minecraft:element_72", "minecraft:element_73",
++                    "minecraft:element_74", "minecraft:element_75", "minecraft:element_76", "minecraft:element_77", "minecraft:element_78",
++                    "minecraft:element_79", "minecraft:element_8", "minecraft:element_80", "minecraft:element_81", "minecraft:element_82",
++                    "minecraft:element_83", "minecraft:element_84", "minecraft:element_85", "minecraft:element_86", "minecraft:element_87",
++                    "minecraft:element_88", "minecraft:element_89", "minecraft:element_9", "minecraft:element_90", "minecraft:element_91",
++                    "minecraft:element_92", "minecraft:element_93", "minecraft:element_94", "minecraft:element_95", "minecraft:element_96",
++                    "minecraft:element_97", "minecraft:element_98", "minecraft:element_99", "minecraft:element_constructor",
++                    "minecraft:emerald_block", "minecraft:emerald_ore", "minecraft:end_brick_stairs", "minecraft:end_bricks",
++                    "minecraft:end_gateway", "minecraft:end_stone", "minecraft:exposed_chiseled_copper", "minecraft:exposed_copper",
++                    "minecraft:exposed_copper_bulb", "minecraft:exposed_copper_grate", "minecraft:exposed_cut_copper",
++                    "minecraft:exposed_cut_copper_stairs", "minecraft:fire_coral_block", "minecraft:fletching_table", "minecraft:frosted_ice",
++                    "minecraft:furnace", "minecraft:gilded_blackstone", "minecraft:glass", "minecraft:glowingobsidian", "minecraft:glowstone",
++                    "minecraft:gold_block", "minecraft:gold_ore", "minecraft:granite", "minecraft:granite_stairs", "minecraft:grass_block",
++                    "minecraft:gravel", "minecraft:gray_concrete", "minecraft:gray_concrete_powder", "minecraft:gray_glazed_terracotta",
++                    "minecraft:gray_stained_glass", "minecraft:gray_terracotta", "minecraft:gray_wool", "minecraft:green_concrete",
++                    "minecraft:green_concrete_powder", "minecraft:green_glazed_terracotta", "minecraft:green_stained_glass",
++                    "minecraft:green_terracotta", "minecraft:green_wool", "minecraft:hard_black_stained_glass",
++                    "minecraft:hard_blue_stained_glass", "minecraft:hard_brown_stained_glass", "minecraft:hard_cyan_stained_glass",
++                    "minecraft:hard_glass", "minecraft:hard_gray_stained_glass", "minecraft:hard_green_stained_glass",
++                    "minecraft:hard_light_blue_stained_glass", "minecraft:hard_light_gray_stained_glass", "minecraft:hard_lime_stained_glass",
++                    "minecraft:hard_magenta_stained_glass", "minecraft:hard_orange_stained_glass", "minecraft:hard_pink_stained_glass",
++                    "minecraft:hard_purple_stained_glass", "minecraft:hard_red_stained_glass", "minecraft:hard_white_stained_glass",
++                    "minecraft:hard_yellow_stained_glass", "minecraft:hardened_clay", "minecraft:hay_block", "minecraft:honeycomb_block",
++                    "minecraft:hopper", "minecraft:horn_coral_block", "minecraft:ice", "minecraft:infested_chiseled_stone_bricks",
++                    "minecraft:infested_cobblestone", "minecraft:infested_cracked_stone_bricks", "minecraft:infested_deepslate",
++                    "minecraft:infested_mossy_stone_bricks", "minecraft:infested_stone", "minecraft:infested_stone_bricks",
++                    "minecraft:info_update", "minecraft:info_update2", "minecraft:invisible_bedrock", "minecraft:iron_block",
++                    "minecraft:iron_ore", "minecraft:jigsaw", "minecraft:jukebox", "minecraft:jungle_leaves", "minecraft:jungle_log",
++                    "minecraft:jungle_planks", "minecraft:jungle_stairs", "minecraft:jungle_wood", "minecraft:lab_table",
++                    "minecraft:lapis_block", "minecraft:lapis_ore", "minecraft:light_blue_concrete", "minecraft:light_blue_concrete_powder",
++                    "minecraft:light_blue_glazed_terracotta", "minecraft:light_blue_stained_glass", "minecraft:light_blue_terracotta",
++                    "minecraft:light_blue_wool", "minecraft:light_gray_concrete", "minecraft:light_gray_concrete_powder",
++                    "minecraft:light_gray_stained_glass", "minecraft:light_gray_terracotta", "minecraft:light_gray_wool",
++                    "minecraft:lime_concrete", "minecraft:lime_concrete_powder", "minecraft:lime_glazed_terracotta",
++                    "minecraft:lime_stained_glass", "minecraft:lime_terracotta", "minecraft:lime_wool", "minecraft:lit_blast_furnace",
++                    "minecraft:lit_deepslate_redstone_ore", "minecraft:lit_furnace", "minecraft:lit_pumpkin", "minecraft:lit_redstone_lamp",
++                    "minecraft:lit_redstone_ore", "minecraft:lit_smoker", "minecraft:lodestone", "minecraft:loom", "minecraft:magenta_concrete",
++                    "minecraft:magenta_concrete_powder", "minecraft:magenta_glazed_terracotta", "minecraft:magenta_stained_glass",
++                    "minecraft:magenta_terracotta", "minecraft:magenta_wool", "minecraft:magma", "minecraft:mangrove_leaves",
++                    "minecraft:mangrove_log", "minecraft:mangrove_planks", "minecraft:mangrove_roots", "minecraft:mangrove_stairs",
++                    "minecraft:mangrove_wood", "minecraft:material_reducer", "minecraft:melon_block", "minecraft:moss_block",
++                    "minecraft:mossy_cobblestone", "minecraft:mossy_cobblestone_stairs", "minecraft:mossy_stone_brick_stairs",
++                    "minecraft:mossy_stone_bricks", "minecraft:mud_brick_stairs", "minecraft:mud_bricks", "minecraft:muddy_mangrove_roots",
++                    "minecraft:mushroom_stem", "minecraft:mycelium", "minecraft:nether_brick", "minecraft:nether_brick_stairs",
++                    "minecraft:nether_gold_ore", "minecraft:nether_wart_block", "minecraft:netherite_block", "minecraft:netherrack",
++                    "minecraft:netherreactor", "minecraft:normal_stone_stairs", "minecraft:noteblock", "minecraft:oak_leaves",
++                    "minecraft:oak_log", "minecraft:oak_planks", "minecraft:oak_stairs", "minecraft:oak_wood", "minecraft:observer",
++                    "minecraft:obsidian", "minecraft:ochre_froglight", "minecraft:orange_concrete", "minecraft:orange_concrete_powder",
++                    "minecraft:orange_glazed_terracotta", "minecraft:orange_poplar_leaves", "minecraft:orange_stained_glass",
++                    "minecraft:orange_terracotta", "minecraft:orange_wool", "minecraft:oxidized_chiseled_copper", "minecraft:oxidized_copper",
++                    "minecraft:oxidized_copper_bulb", "minecraft:oxidized_copper_grate", "minecraft:oxidized_cut_copper",
++                    "minecraft:oxidized_cut_copper_stairs", "minecraft:packed_ice", "minecraft:packed_mud", "minecraft:pale_moss_block",
++                    "minecraft:pale_oak_leaves", "minecraft:pale_oak_log", "minecraft:pale_oak_planks", "minecraft:pale_oak_stairs",
++                    "minecraft:pale_oak_wood", "minecraft:pearlescent_froglight", "minecraft:pink_concrete", "minecraft:pink_concrete_powder",
++                    "minecraft:pink_glazed_terracotta", "minecraft:pink_stained_glass", "minecraft:pink_terracotta", "minecraft:pink_wool",
++                    "minecraft:piston", "minecraft:podzol", "minecraft:polished_andesite", "minecraft:polished_andesite_stairs",
++                    "minecraft:polished_basalt", "minecraft:polished_blackstone", "minecraft:polished_blackstone_brick_stairs",
++                    "minecraft:polished_blackstone_bricks", "minecraft:polished_blackstone_stairs", "minecraft:polished_cinnabar",
++                    "minecraft:polished_cinnabar_stairs", "minecraft:polished_deepslate", "minecraft:polished_deepslate_stairs",
++                    "minecraft:polished_diorite", "minecraft:polished_diorite_stairs", "minecraft:polished_granite",
++                    "minecraft:polished_granite_stairs", "minecraft:polished_sulfur", "minecraft:polished_sulfur_stairs",
++                    "minecraft:polished_tuff", "minecraft:polished_tuff_stairs", "minecraft:poplar_log", "minecraft:poplar_planks",
++                    "minecraft:poplar_stairs", "minecraft:poplar_wood", "minecraft:potent_sulfur", "minecraft:prismarine",
++                    "minecraft:prismarine_bricks", "minecraft:prismarine_bricks_stairs", "minecraft:prismarine_stairs", "minecraft:pumpkin",
++                    "minecraft:purple_concrete", "minecraft:purple_concrete_powder", "minecraft:purple_glazed_terracotta",
++                    "minecraft:purple_stained_glass", "minecraft:purple_terracotta", "minecraft:purple_wool", "minecraft:purpur_block",
++                    "minecraft:purpur_pillar", "minecraft:purpur_stairs", "minecraft:quartz_block", "minecraft:quartz_bricks",
++                    "minecraft:quartz_ore", "minecraft:quartz_pillar", "minecraft:quartz_stairs", "minecraft:raw_copper_block",
++                    "minecraft:raw_gold_block", "minecraft:raw_iron_block", "minecraft:red_concrete", "minecraft:red_concrete_powder",
++                    "minecraft:red_glazed_terracotta", "minecraft:red_mushroom_block", "minecraft:red_nether_brick",
++                    "minecraft:red_nether_brick_stairs", "minecraft:red_poplar_leaves", "minecraft:red_sand", "minecraft:red_sandstone",
++                    "minecraft:red_sandstone_stairs", "minecraft:red_stained_glass", "minecraft:red_terracotta", "minecraft:red_wool",
++                    "minecraft:redstone_block", "minecraft:redstone_lamp", "minecraft:redstone_ore", "minecraft:reinforced_deepslate",
++                    "minecraft:repeating_command_block", "minecraft:reserved6", "minecraft:resin_block", "minecraft:resin_brick_stairs",
++                    "minecraft:resin_bricks", "minecraft:respawn_anchor", "minecraft:sand", "minecraft:sandstone", "minecraft:sandstone_stairs",
++                    "minecraft:sculk", "minecraft:sculk_catalyst", "minecraft:sea_lantern", "minecraft:shroomlight",
++                    "minecraft:silver_glazed_terracotta", "minecraft:slime", "minecraft:smithing_table", "minecraft:smoker",
++                    "minecraft:smooth_basalt", "minecraft:smooth_quartz", "minecraft:smooth_quartz_stairs", "minecraft:smooth_red_sandstone",
++                    "minecraft:smooth_red_sandstone_stairs", "minecraft:smooth_sandstone", "minecraft:smooth_sandstone_stairs",
++                    "minecraft:smooth_stone", "minecraft:snow", "minecraft:soul_soil", "minecraft:sponge", "minecraft:spruce_leaves",
++                    "minecraft:spruce_log", "minecraft:spruce_planks", "minecraft:spruce_stairs", "minecraft:spruce_wood",
++                    "minecraft:sticky_piston", "minecraft:stone", "minecraft:stone_brick_stairs", "minecraft:stone_bricks",
++                    "minecraft:stone_stairs", "minecraft:stonecutter", "minecraft:stripped_acacia_log", "minecraft:stripped_acacia_wood",
++                    "minecraft:stripped_bamboo_block", "minecraft:stripped_birch_log", "minecraft:stripped_birch_wood",
++                    "minecraft:stripped_cherry_log", "minecraft:stripped_cherry_wood", "minecraft:stripped_crimson_hyphae",
++                    "minecraft:stripped_crimson_stem", "minecraft:stripped_dark_oak_log", "minecraft:stripped_dark_oak_wood",
++                    "minecraft:stripped_jungle_log", "minecraft:stripped_jungle_wood", "minecraft:stripped_mangrove_log",
++                    "minecraft:stripped_mangrove_wood", "minecraft:stripped_oak_log", "minecraft:stripped_oak_wood",
++                    "minecraft:stripped_pale_oak_log", "minecraft:stripped_pale_oak_wood", "minecraft:stripped_poplar_log",
++                    "minecraft:stripped_poplar_wood", "minecraft:stripped_spruce_log", "minecraft:stripped_spruce_wood",
++                    "minecraft:stripped_warped_hyphae", "minecraft:stripped_warped_stem", "minecraft:structure_block", "minecraft:sulfur",
++                    "minecraft:sulfur_brick_stairs", "minecraft:sulfur_bricks", "minecraft:sulfur_stairs", "minecraft:suspicious_gravel",
++                    "minecraft:suspicious_sand", "minecraft:target", "minecraft:tinted_glass", "minecraft:tnt", "minecraft:tube_coral_block",
++                    "minecraft:tuff", "minecraft:tuff_brick_stairs", "minecraft:tuff_bricks", "minecraft:tuff_stairs",
++                    "minecraft:underwater_tnt", "minecraft:unknown", "minecraft:vault", "minecraft:verdant_froglight",
++                    "minecraft:warped_hyphae", "minecraft:warped_nylium", "minecraft:warped_planks", "minecraft:warped_stairs",
++                    "minecraft:warped_stem", "minecraft:warped_wart_block", "minecraft:waxed_chiseled_copper", "minecraft:waxed_copper",
++                    "minecraft:waxed_copper_bulb", "minecraft:waxed_copper_grate", "minecraft:waxed_cut_copper",
++                    "minecraft:waxed_cut_copper_stairs", "minecraft:waxed_exposed_chiseled_copper", "minecraft:waxed_exposed_copper",
++                    "minecraft:waxed_exposed_copper_bulb", "minecraft:waxed_exposed_copper_grate", "minecraft:waxed_exposed_cut_copper",
++                    "minecraft:waxed_exposed_cut_copper_stairs", "minecraft:waxed_oxidized_chiseled_copper", "minecraft:waxed_oxidized_copper",
++                    "minecraft:waxed_oxidized_copper_bulb", "minecraft:waxed_oxidized_copper_grate", "minecraft:waxed_oxidized_cut_copper",
++                    "minecraft:waxed_oxidized_cut_copper_stairs", "minecraft:waxed_weathered_chiseled_copper",
++                    "minecraft:waxed_weathered_copper", "minecraft:waxed_weathered_copper_bulb", "minecraft:waxed_weathered_copper_grate",
++                    "minecraft:waxed_weathered_cut_copper", "minecraft:waxed_weathered_cut_copper_stairs",
++                    "minecraft:weathered_chiseled_copper", "minecraft:weathered_copper", "minecraft:weathered_copper_bulb",
++                    "minecraft:weathered_copper_grate", "minecraft:weathered_cut_copper", "minecraft:weathered_cut_copper_stairs",
++                    "minecraft:wet_sponge", "minecraft:white_concrete", "minecraft:white_concrete_powder", "minecraft:white_glazed_terracotta",
++                    "minecraft:white_stained_glass", "minecraft:white_terracotta", "minecraft:white_wool", "minecraft:yellow_concrete",
++                    "minecraft:yellow_concrete_powder", "minecraft:yellow_glazed_terracotta", "minecraft:yellow_poplar_leaves",
++                    "minecraft:yellow_stained_glass", "minecraft:yellow_terracotta", "minecraft:yellow_wool" -> FULL;
++            case "minecraft:campfire", "minecraft:soul_campfire" -> CAMPFIRE;
++            case "minecraft:copper_golem_statue", "minecraft:exposed_copper_golem_statue", "minecraft:oxidized_copper_golem_statue",
++                    "minecraft:waxed_copper_golem_statue", "minecraft:waxed_exposed_copper_golem_statue",
++                    "minecraft:waxed_oxidized_copper_golem_statue", "minecraft:waxed_weathered_copper_golem_statue",
++                    "minecraft:weathered_copper_golem_statue" -> GOLEM_STATUE;
++            case "minecraft:turtle_egg" -> TURTLE_EGG;
++            case "minecraft:end_portal", "minecraft:straw_bed" -> QUARTER;
++            case "minecraft:bed", "minecraft:stonecutter_block" -> BED;
++            case "minecraft:conduit", "minecraft:heavy_core" -> HEAVY_CORE;
++            case "minecraft:chest", "minecraft:copper_chest", "minecraft:ender_chest", "minecraft:exposed_copper_chest",
++                    "minecraft:oxidized_copper_chest", "minecraft:trapped_chest", "minecraft:waxed_copper_chest",
++                    "minecraft:waxed_exposed_copper_chest", "minecraft:waxed_oxidized_copper_chest", "minecraft:waxed_weathered_copper_chest",
++                    "minecraft:weathered_copper_chest" -> CHEST;
++            case "minecraft:sniffer_egg" -> SNIFFER_EGG;
++            case "minecraft:lectern" -> LECTERN;
++            case "minecraft:enchanting_table" -> ENCHANTING_TABLE;
++            case "minecraft:decorated_pot" -> DECORATED_POT;
++            case "minecraft:powered_comparator", "minecraft:powered_repeater", "minecraft:unpowered_comparator", "minecraft:unpowered_repeater" -> REDSTONE_DEVICE;
++            case "minecraft:end_portal_frame" -> END_PORTAL_FRAME;
++            case "minecraft:calibrated_sculk_sensor", "minecraft:sculk_sensor", "minecraft:sculk_shrieker" -> SCULK;
++            case "minecraft:daylight_detector", "minecraft:daylight_detector_inverted" -> DAYLIGHT_DETECTOR;
++            case "minecraft:dried_ghast" -> DRIED_GHAST;
++            case "minecraft:flower_pot" -> FLOWER_POT;
++            default -> NativeSlabGeometry.forState(state);
++        };
++    }
++
++    private static NativeBlockGeometry geometry(final float minX, final float minY, final float minZ,
++                                                final float maxX, final float maxY, final float maxZ) {
++        return new NativeBlockGeometry(List.of(new CustomBlockVisual.Box(minX, minY, minZ, maxX, maxY, maxZ)), CustomBlockOffset.NONE);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeSlabGeometry.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeSlabGeometry.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..07c8599425f67219fb03045c372318c723f39ee8
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeSlabGeometry.java
+@@ -0,0 +1,82 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import java.util.List;
++
++/** Primary bounds for native hardcoded slabs and derived classes, independent of Java block shapes. */
++public final class NativeSlabGeometry {
++
++    private static final NativeBlockGeometry LOWER = geometry(0, 0.5F);
++    private static final NativeBlockGeometry UPPER = geometry(0.5F, 1);
++    private static final NativeBlockGeometry DOUBLE = geometry(0, 1);
++
++    private NativeSlabGeometry() {
++    }
++
++    /** Null retains the existing provider for unregistered classes or unresolved property values. */
++    public static NativeBlockGeometry forState(final BlockState state) {
++        // Exact Windows 1.26.60.5 registrations, including inherited copper slab providers.
++        return switch (state.namespacedIdentifier()) {
++            case "minecraft:acacia_slab", "minecraft:andesite_slab", "minecraft:bamboo_mosaic_slab", "minecraft:bamboo_slab",
++                    "minecraft:birch_slab", "minecraft:blackstone_slab", "minecraft:brick_slab", "minecraft:cherry_slab",
++                    "minecraft:cinnabar_brick_slab", "minecraft:cinnabar_slab", "minecraft:cobbled_deepslate_slab",
++                    "minecraft:cobblestone_slab", "minecraft:crimson_slab", "minecraft:cut_copper_slab", "minecraft:cut_red_sandstone_slab",
++                    "minecraft:cut_sandstone_slab", "minecraft:dark_oak_slab", "minecraft:dark_prismarine_slab",
++                    "minecraft:deepslate_brick_slab", "minecraft:deepslate_tile_slab", "minecraft:diorite_slab",
++                    "minecraft:end_stone_brick_slab", "minecraft:exposed_cut_copper_slab", "minecraft:granite_slab", "minecraft:jungle_slab",
++                    "minecraft:mangrove_slab", "minecraft:mossy_cobblestone_slab", "minecraft:mossy_stone_brick_slab",
++                    "minecraft:mud_brick_slab", "minecraft:nether_brick_slab", "minecraft:normal_stone_slab", "minecraft:oak_slab",
++                    "minecraft:oxidized_cut_copper_slab", "minecraft:pale_oak_slab", "minecraft:petrified_oak_slab",
++                    "minecraft:polished_andesite_slab", "minecraft:polished_blackstone_brick_slab", "minecraft:polished_blackstone_slab",
++                    "minecraft:polished_cinnabar_slab", "minecraft:polished_deepslate_slab", "minecraft:polished_diorite_slab",
++                    "minecraft:polished_granite_slab", "minecraft:polished_sulfur_slab", "minecraft:polished_tuff_slab",
++                    "minecraft:poplar_slab", "minecraft:prismarine_brick_slab", "minecraft:prismarine_slab", "minecraft:purpur_slab",
++                    "minecraft:quartz_slab", "minecraft:red_nether_brick_slab", "minecraft:red_sandstone_slab", "minecraft:resin_brick_slab",
++                    "minecraft:sandstone_slab", "minecraft:smooth_quartz_slab", "minecraft:smooth_red_sandstone_slab",
++                    "minecraft:smooth_sandstone_slab", "minecraft:smooth_stone_slab", "minecraft:spruce_slab", "minecraft:stone_brick_slab",
++                    "minecraft:sulfur_brick_slab", "minecraft:sulfur_slab", "minecraft:tuff_brick_slab", "minecraft:tuff_slab",
++                    "minecraft:warped_slab", "minecraft:waxed_cut_copper_slab", "minecraft:waxed_exposed_cut_copper_slab",
++                    "minecraft:waxed_oxidized_cut_copper_slab", "minecraft:waxed_weathered_cut_copper_slab",
++                    "minecraft:weathered_cut_copper_slab" -> switch (state.properties().getOrDefault("minecraft:vertical_half", "")) {
++                    case "bottom" -> LOWER;
++                    case "top" -> UPPER;
++                    default -> null;
++                };
++            case "minecraft:acacia_double_slab", "minecraft:andesite_double_slab", "minecraft:bamboo_double_slab",
++                    "minecraft:bamboo_mosaic_double_slab", "minecraft:birch_double_slab", "minecraft:blackstone_double_slab",
++                    "minecraft:brick_double_slab", "minecraft:cherry_double_slab", "minecraft:cinnabar_brick_double_slab",
++                    "minecraft:cinnabar_double_slab", "minecraft:cobbled_deepslate_double_slab", "minecraft:cobblestone_double_slab",
++                    "minecraft:crimson_double_slab", "minecraft:cut_red_sandstone_double_slab", "minecraft:cut_sandstone_double_slab",
++                    "minecraft:dark_oak_double_slab", "minecraft:dark_prismarine_double_slab", "minecraft:deepslate_brick_double_slab",
++                    "minecraft:deepslate_tile_double_slab", "minecraft:diorite_double_slab", "minecraft:double_cut_copper_slab",
++                    "minecraft:end_stone_brick_double_slab", "minecraft:exposed_double_cut_copper_slab", "minecraft:granite_double_slab",
++                    "minecraft:jungle_double_slab", "minecraft:mangrove_double_slab", "minecraft:mossy_cobblestone_double_slab",
++                    "minecraft:mossy_stone_brick_double_slab", "minecraft:mud_brick_double_slab", "minecraft:nether_brick_double_slab",
++                    "minecraft:normal_stone_double_slab", "minecraft:oak_double_slab", "minecraft:oxidized_double_cut_copper_slab",
++                    "minecraft:pale_oak_double_slab", "minecraft:petrified_oak_double_slab", "minecraft:polished_andesite_double_slab",
++                    "minecraft:polished_blackstone_brick_double_slab", "minecraft:polished_blackstone_double_slab",
++                    "minecraft:polished_cinnabar_double_slab", "minecraft:polished_deepslate_double_slab",
++                    "minecraft:polished_diorite_double_slab", "minecraft:polished_granite_double_slab", "minecraft:polished_sulfur_double_slab",
++                    "minecraft:polished_tuff_double_slab", "minecraft:poplar_double_slab", "minecraft:prismarine_brick_double_slab",
++                    "minecraft:prismarine_double_slab", "minecraft:purpur_double_slab", "minecraft:quartz_double_slab",
++                    "minecraft:red_nether_brick_double_slab", "minecraft:red_sandstone_double_slab", "minecraft:resin_brick_double_slab",
++                    "minecraft:sandstone_double_slab", "minecraft:smooth_quartz_double_slab", "minecraft:smooth_red_sandstone_double_slab",
++                    "minecraft:smooth_sandstone_double_slab", "minecraft:smooth_stone_double_slab", "minecraft:spruce_double_slab",
++                    "minecraft:stone_brick_double_slab", "minecraft:sulfur_brick_double_slab", "minecraft:sulfur_double_slab",
++                    "minecraft:tuff_brick_double_slab", "minecraft:tuff_double_slab", "minecraft:warped_double_slab",
++                    "minecraft:waxed_double_cut_copper_slab", "minecraft:waxed_exposed_double_cut_copper_slab",
++                    "minecraft:waxed_oxidized_double_cut_copper_slab", "minecraft:waxed_weathered_double_cut_copper_slab",
++                    "minecraft:weathered_double_cut_copper_slab" -> DOUBLE;
++            default -> null;
++        };
++    }
++
++    private static NativeBlockGeometry geometry(final float minY, final float maxY) {
++        return new NativeBlockGeometry(List.of(new CustomBlockVisual.Box(0, minY, 0, 1, maxY, 1)), CustomBlockOffset.NONE);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockCollision.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockCollision.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb349154ae364723382b393c1488443f83af1c82
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockCollision.java
+@@ -0,0 +1,82 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.rewriter.resourcepack;
++
++import com.viaversion.nbt.tag.ByteTag;
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.FloatTag;
++import com.viaversion.nbt.tag.ListTag;
++import com.viaversion.nbt.tag.StringTag;
++import com.viaversion.nbt.tag.Tag;
++import net.raphimc.viabedrock.api.model.CustomBlockVisual;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Set;
++
++/** Physical collision components admitted by the protocol-2225 base block factory. */
++public final class NativeBlockCollision {
++
++    // These exact, case-sensitive names select other native factories in Windows 1.26.60.5.
++    private static final Set<String> ARCHETYPES = Set.of("double_sapling_block", "shelf_block", "bush_block", "wall_foliage_block",
++            "hanging_sign_block", "farm_block", "slab_block", "leaves_block", "door_block", "log_block", "button_block",
++            "carpet_block", "stripped_log_block", "mushroom_block", "crop_block", "dirt_block", "path_block", "fence_block",
++            "fence_gate_block", "flower_bed_block", "planks_block", "pressure_plate_block", "pumpkin_block", "sapling_block",
++            "sign_block", "stair_block", "trapdoor_block", "wall_sign_block");
++
++    private NativeBlockCollision() {
++    }
++
++    public static boolean usesBaseFactory(final CompoundTag properties) {
++        if (properties.get("vanilla_block_data") instanceof CompoundTag vanilla
++                && vanilla.get("block_archetype") instanceof CompoundTag archetype
++                && archetype.get("type") instanceof StringTag type) {
++            return !ARCHETYPES.contains(type.getValue());
++        }
++        return true;
++    }
++
++    public static List<CustomBlockVisual.Box> decode(final CompoundTag components) {
++        return decode(component(components, "minecraft:collision_box"),
++                new NativeBlockTransform(component(components, "minecraft:transformation")));
++    }
++
++    static List<CustomBlockVisual.Box> decode(final CompoundTag component, final NativeBlockTransform transform) {
++        if (component == null) {
++            return List.of(new CustomBlockVisual.Box(0, 0, 0, 1, 1, 1));
++        }
++        if (!(component.get("enabled") instanceof ByteTag enabled) || enabled.asByte() == 0) {
++            return List.of();
++        }
++        final List<double[]> bounds = new ArrayList<>();
++        if (component.get("boxes") instanceof ListTag<?> supplied) {
++            for (final Tag tag : supplied) {
++                if (tag instanceof CompoundTag box) {
++                    bounds.add(new double[]{coordinate(box, "minX", 16F), coordinate(box, "minY", 24F), coordinate(box, "minZ", 16F),
++                            coordinate(box, "maxX", 16F), coordinate(box, "maxY", 24F), coordinate(box, "maxZ", 16F)});
++                }
++            }
++        }
++        if (bounds.isEmpty()) {
++            bounds.add(new double[]{0, 0, 0, 16, 16, 16});
++        }
++        final List<CustomBlockVisual.Box> result = new ArrayList<>();
++        for (final double[] box : bounds) {
++            result.add(transform.box(box));
++        }
++        return List.copyOf(result);
++    }
++
++    private static CompoundTag component(final CompoundTag components, final String key) {
++        return components.get(key) instanceof CompoundTag tag ? tag : null;
++    }
++
++    private static float coordinate(final CompoundTag box, final String key, final float maximum) {
++        final float value = box.get(key) instanceof FloatTag number ? number.asFloat() : 0F;
++        return value > maximum ? maximum : value > 0F ? value : 0F;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockSelection.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockSelection.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3f5ae8add24cabcdbd53b200f2c79b80a124cec9
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockSelection.java
+@@ -0,0 +1,54 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.rewriter.resourcepack;
++
++import com.viaversion.nbt.tag.ByteTag;
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.FloatTag;
++import com.viaversion.nbt.tag.ListTag;
++import net.raphimc.viabedrock.api.model.CustomBlockVisual;
++
++/**
++ * Native selection components use a reflected, clamped origin/size box rather than collision endpoints.
++ */
++final class NativeBlockSelection {
++
++    private NativeBlockSelection() {
++    }
++
++    static CustomBlockVisual.Box decode(final CompoundTag component) {
++        if (!(component.get("enabled") instanceof ByteTag enabled) || enabled.asByte() == 0) {
++            return null;
++        }
++        if (!(component.get("origin") instanceof ListTag<?> origin) || !(component.get("size") instanceof ListTag<?> size)) {
++            // The wire description supplies both lists. Do not turn malformed descriptions into full blocks.
++            return null;
++        }
++        final float[] minimum = new float[3];
++        final float[] maximum = new float[3];
++        for (int axis = 0; axis < 3; axis++) {
++            final float offset = coordinate(origin, axis) + (axis == 1 ? 0F : 8F);
++            final float first = clamp(offset * 0.0625F);
++            final float second = clamp((coordinate(size, axis) + offset) * 0.0625F);
++            final float low = Math.min(first, second);
++            final float high = Math.max(first, second);
++            final float half = (high - low) * 0.5F;
++            final float center = low + half;
++            minimum[axis] = (axis == 0 ? 1F - center : center) - half;
++            maximum[axis] = (axis == 0 ? 1F - center : center) + half;
++        }
++        return new CustomBlockVisual.Box(minimum[0], minimum[1], minimum[2], maximum[0], maximum[1], maximum[2]);
++    }
++
++    private static float coordinate(final ListTag<?> list, final int index) {
++        return index < list.size() && list.get(index) instanceof FloatTag number ? number.asFloat() : 0F;
++    }
++
++    private static float clamp(final float value) {
++        return value > 1F ? 1F : value > 0F ? value : 0F;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockTransform.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockTransform.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..09e03da396997becaf97d68dec81a4bfd110d877
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/resourcepack/NativeBlockTransform.java
+@@ -0,0 +1,189 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.rewriter.resourcepack;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.FloatTag;
++import com.viaversion.nbt.tag.IntTag;
++import net.raphimc.viabedrock.api.model.CustomBlockVisual;
++
++/**
++ * Physical block transforms selected by the protocol-2225 component decoder.
++ * Keep matrix products and paired AABB sums in native float order. Model vertices use their separate coordinate transform.
++ */
++final class NativeBlockTransform {
++
++    private final float[] matrix;
++
++    NativeBlockTransform(final CompoundTag tag) {
++        this.matrix = tag == null ? null : physicalMatrix(tag);
++    }
++
++    CustomBlockVisual.Box box(final double[] pixels) {
++        final float[] minimum = new float[3];
++        final float[] maximum = new float[3];
++        for (int axis = 0; axis < 3; axis++) {
++            minimum[axis] = Math.min((float) pixels[axis], (float) pixels[axis + 3]) / 16F;
++            maximum[axis] = Math.max((float) pixels[axis], (float) pixels[axis + 3]) / 16F;
++        }
++        return this.project(minimum, maximum);
++    }
++
++    CustomBlockVisual.Box box(final CustomBlockVisual.Box normalized) {
++        return this.project(new float[]{(float) normalized.minX(), (float) normalized.minY(), (float) normalized.minZ()},
++                new float[]{(float) normalized.maxX(), (float) normalized.maxY(), (float) normalized.maxZ()});
++    }
++
++    private CustomBlockVisual.Box project(final float[] minimum, final float[] maximum) {
++        if (this.matrix == null) {
++            return bounds(minimum, maximum);
++        }
++        final float[] center = new float[3];
++        final float[] half = new float[3];
++        for (int axis = 0; axis < 3; axis++) {
++            half[axis] = (maximum[axis] - minimum[axis]) * 0.5F;
++            center[axis] = minimum[axis] + half[axis];
++        }
++        for (int axis = 0; axis < 3; axis++) {
++            final float transformed = (this.matrix[axis + 4] * center[1] + this.matrix[axis] * center[0])
++                + (this.matrix[axis + 12] + this.matrix[axis + 8] * center[2]);
++            final float extent = (Math.abs(this.matrix[axis + 4]) * half[1] + Math.abs(this.matrix[axis]) * half[0])
++                + (Math.abs(this.matrix[axis + 12]) * 0F + Math.abs(this.matrix[axis + 8]) * half[2]);
++            minimum[axis] = Math.min(transformed - extent, transformed + extent);
++            maximum[axis] = Math.max(transformed - extent, transformed + extent);
++        }
++        return bounds(minimum, maximum);
++    }
++
++    private static CustomBlockVisual.Box bounds(final float[] min, final float[] max) {
++        return new CustomBlockVisual.Box(min[0], min[1], min[2], max[0], max[1], max[2]);
++    }
++
++    private static float number(final CompoundTag tag, final String key) {
++        return tag.get(key) instanceof FloatTag value ? value.asFloat() : 0F;
++    }
++
++    private static int turns(final CompoundTag tag, final String key) {
++        return tag.get(key) instanceof IntTag value ? Math.max(value.asInt(), 0) % 4 : 0;
++    }
++
++    static float[] matrix(final CompoundTag tag) {
++        float[] rotation = identity();
++        final float[][] axes = {
++            {1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1},
++            {0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1},
++            {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}
++        };
++        final int[] turns = {turns(tag, "RX"), turns(tag, "RY"), turns(tag, "RZ")};
++        for (int axis = 2; axis >= 0; axis--) {
++            for (int turn = 0; turn < turns[axis]; turn++) {
++                rotation = multiply(rotation, axes[axis]);
++            }
++        }
++        // Native quarter-turn matrices pass through quaternion extraction before scale and pivot application.
++        rotation = quaternionMatrix(rotation);
++        final float[] translation = {number(tag, "TX"), number(tag, "TY"), number(tag, "TZ")};
++        final float[] rotationPivot = {number(tag, "RXP"), number(tag, "RYP"), number(tag, "RZP")};
++        final float[] scalePivot = {number(tag, "SXP"), number(tag, "SYP"), number(tag, "SZP")};
++        final float[] scale = {number(tag, "SX"), number(tag, "SY"), number(tag, "SZ")};
++        float[] result = identity();
++        for (int axis = 0; axis < 3; axis++) {
++            result[axis + 12] = translation[axis] + rotationPivot[axis];
++        }
++        result = multiply(result, rotation);
++        for (int row = 0; row < 4; row++) {
++            final float shifted = (-rotationPivot[0] * result[row] - rotationPivot[1] * result[row + 4])
++                - rotationPivot[2] * result[row + 8] + result[row + 12];
++            final float unscaled = ((result[row] * scalePivot[0] + result[row + 4] * scalePivot[1])
++                + result[row + 8] * scalePivot[2]) + shifted;
++            result[row] *= scale[0];
++            result[row + 4] *= scale[1];
++            result[row + 8] *= scale[2];
++            result[row + 12] = (-scalePivot[0] * result[row] - scalePivot[1] * result[row + 4])
++                - scalePivot[2] * result[row + 8] + unscaled;
++        }
++        return result;
++    }
++
++    private static float[] physicalMatrix(final CompoundTag tag) {
++        final float[] before = identity();
++        final float[] after = identity();
++        for (int axis = 0; axis < 3; axis++) {
++            before[axis + 12] = 0.5F;
++            after[axis + 12] = -0.5F;
++        }
++        return multiply(multiply(before, matrix(tag)), after);
++    }
++
++    private static float[] quaternionMatrix(final float[] m) {
++        final float[] choices = {m[0] + m[5] + m[10], (m[0] - m[5]) - m[10], (m[5] - m[0]) - m[10], (m[10] - m[0]) - m[5]};
++        int biggest = 0;
++        for (int i = 1; i < choices.length; i++) {
++            if (choices[i] > choices[biggest]) {
++                biggest = i;
++            }
++        }
++        final float value = (float) Math.sqrt(choices[biggest] + 1F) * 0.5F;
++        final float multiplier = 0.25F / value;
++        final float x;
++        final float y;
++        final float z;
++        final float w;
++        switch (biggest) {
++            case 0 -> {
++                w = value;
++                x = (m[6] - m[9]) * multiplier;
++                y = (m[8] - m[2]) * multiplier;
++                z = (m[1] - m[4]) * multiplier;
++            }
++            case 1 -> {
++                x = value;
++                w = (m[6] - m[9]) * multiplier;
++                y = (m[4] + m[1]) * multiplier;
++                z = (m[8] + m[2]) * multiplier;
++            }
++            case 2 -> {
++                y = value;
++                w = (m[8] - m[2]) * multiplier;
++                x = (m[4] + m[1]) * multiplier;
++                z = (m[9] + m[6]) * multiplier;
++            }
++            default -> {
++                z = value;
++                w = (m[1] - m[4]) * multiplier;
++                x = (m[8] + m[2]) * multiplier;
++                y = (m[9] + m[6]) * multiplier;
++            }
++        }
++        final float xx = x * (x + x);
++        final float yy = y * (y + y);
++        final float zz = z * (z + z);
++        final float xy = x * (y + y);
++        final float xz = x * (z + z);
++        final float yz = y * (z + z);
++        final float wx = w * (x + x);
++        final float wy = w * (y + y);
++        final float wz = w * (z + z);
++        return new float[]{1F - yy - zz, xy + wz, xz - wy, 0, xy - wz, 1F - xx - zz, yz + wx, 0,
++            xz + wy, yz - wx, 1F - xx - yy, 0, 0, 0, 0, 1};
++    }
++
++    private static float[] identity() {
++        return new float[]{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
++    }
++
++    private static float[] multiply(final float[] left, final float[] right) {
++        final float[] result = new float[16];
++        for (int column = 0; column < 4; column++) {
++            for (int row = 0; row < 4; row++) {
++                result[column * 4 + row] = ((left[row] * right[column * 4] + left[row + 4] * right[column * 4 + 1])
++                    + left[row + 8] * right[column * 4 + 2]) + left[row + 12] * right[column * 4 + 3];
++            }
++        }
++        return result;
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CustomBlockLightingTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CustomBlockLightingTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0c1e19507ed10aefe0c8884b5adc657b9f77ddb
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/CustomBlockLightingTest.java
+@@ -0,0 +1,166 @@
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.Assumptions;
++
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class CustomBlockLightingTest {
++
++    @Test
++    void exponentAppliesToAmbientOcclusionBeforeDirectionalDimming() {
++        // Original Bedrock 1.26.60.5 emitter 0x1468c33f3 results.
++        assertEquals(0.6000000238418579F, new CustomBlockLighting(0F, true).shade(0.5F, 0.6F));
++        assertEquals(0.30000001192092896F, new CustomBlockLighting(1F, true).shade(0.5F, 0.6F));
++        assertEquals(0.15000000596046448F, new CustomBlockLighting(2F, true).shade(0.5F, 0.6F));
++        for (float exponent : new float[]{0F, 1F, 2F}) {
++            assertEquals(0.5F, new CustomBlockLighting(exponent, true).shade(1F, 0.5F));
++        }
++        assertEquals(0.25F, new CustomBlockLighting(2F, false).shade(0.5F, 0.8F));
++        assertEquals(1F, new CustomBlockLighting(0F, false).shade(0.2F, 0.5F));
++        assertEquals(0F, new CustomBlockLighting(10F, true).shade(0F, 0.8F));
++    }
++
++    @Test
++    void directionalDimmingUsesTheWeightedContinuousNormal() {
++        // Native dimension-0 coefficients and dimming-stage results for axis and 30-degree tilted normals.
++        final float[][] normals = {
++            {0F, -1F, 0F}, {0F, 1F, 0F}, {0F, 0F, -1F}, {-1F, 0F, 0F},
++            {0F, 0.5F, -0.8660254F}, {0.5F, 0.8660254F, 0F}, {0.5F, -0.8660254F, 0F}, {0.8660254F, 0F, 0.5F}
++        };
++        final float[] expected = {
++            0.5F, 1F, 0.800000011920929F, 0.6000000238418579F,
++            0.8544003963470459F, 0.9165151715278625F, 0.5267826914787292F, 0.6557438373565674F
++        };
++        for (int i = 0; i < normals.length; i++) {
++            assertEquals(expected[i], CustomBlockLighting.directional(normals[i][0], normals[i][1], normals[i][2],
++                    0.6F, 0.6F, 0.5F, 1F, 0.8F, 0.8F), 1E-7F);
++        }
++    }
++
++    @Test
++    void insetVerticesUseTheCapturedNativeNeighborhood() {
++        // Bedrock 1.26.60.5 live capture: north inset quad at z=0.25 with stone at -X and -Y, glowstone at +X-Y.
++        final float[][] positions = {{0.75F, 0.75F, 0.25F}, {0.75F, 0.25F, 0.25F}, {0.25F, 0.25F, 0.25F}, {0.25F, 0.75F, 0.25F}};
++        final float[] normal = {0F, 0F, -1F};
++        assertTrue(CustomBlockFaceLighting.perVertex(new CustomBlockLighting(1F, true), positions));
++        assertFalse(CustomBlockFaceLighting.perVertex(new CustomBlockLighting(0F, true), positions));
++        final var uniform = CustomBlockFaceLighting.sampleVertices(positions, normal,
++                (x, y, z) -> new CustomBlockFaceLighting.Sample(15 << 20, 1F, false));
++        for (final var vertex : uniform) {
++            assertEquals(1F, vertex.ambient());
++            assertEquals(15 << 20, vertex.light());
++        }
++        // Block light of the captured cells, indexed [x + 1][y + 1][z + 1].
++        final int[][][] block = {
++            {{12, 11, 12}, {11, 0, 11}, {10, 11, 10}},
++            {{13, 0, 13}, {12, 13, 12}, {11, 12, 11}},
++            {{14, 15, 14}, {13, 14, 13}, {12, 13, 12}}
++        };
++        final var occluded = CustomBlockFaceLighting.sampleVertices(positions, normal, (x, y, z) -> {
++            final boolean opaque = x == -1 && y == 0 && z == 0 || x == 0 && y == -1 && z == 0 || x == 1 && y == -1 && z == 0;
++            final int sky = opaque ? 0 : x == -1 && y == -1 && z == 0 ? 14 : 15;
++            return new CustomBlockFaceLighting.Sample(block[x + 1][y + 1][z + 1] << 4 | sky << 20, opaque ? 0.2F : 1F, opaque);
++        });
++        final float[] expected = {0.8888822793960571F, 0.7967658638954163F, 0.7549734115600586F, 0.8560160994529724F};
++        for (int i = 0; i < 4; i++) {
++            assertEquals(expected[i], occluded[i].ambient(), 0F);
++            assertEquals(14 << 4 | 15 << 20, occluded[i].light());
++        }
++    }
++
++    @Test
++    void cornerLightKeepsIndependentChannelMaximaAndDarkSamples() {
++        assertEquals(0x00F000F0, CustomBlockLighting.maximumLight(0x000000F0, 0x00F00000, 0x00300040, 0));
++        assertEquals(0x00900070, CustomBlockLighting.maximumLight(0, 0x00900000, 0, 0x00000070));
++        assertEquals(0, CustomBlockLighting.maximumLight(0, 0, 0, 0));
++        // Smooth channels can retain fractional levels after interpolation.
++        assertEquals(0x00BD00E7, CustomBlockLighting.maximumLight(0x002400E7, 0x00BD0008, 0, 0x008400C9));
++    }
++
++    @Test
++    void emissionPreservesSkylight() {
++        assertEquals(0x003000F0, CustomBlockFaceLighting.withBlockEmission(0x00300020, 15));
++        assertEquals(0x00F00080, CustomBlockFaceLighting.withBlockEmission(0x00F00080, 7));
++    }
++
++    @Test
++    void fallbackFacesTakeOneLightFromTheFaceCellAndTheNextCellAlongTheNormal() {
++        // Native callback 0x146acea60 fallback: max per channel of floor(centroid + 0.01 * normal) and the cell
++        // one normal further. Every other cell is bright to show that the face ignores its corners' neighbors.
++        // Column x = z = 0 from y = -2 to 2: block 7 sky 2, block 1 sky 5, block 6 sky 1, block 3 sky 12, block 9 sky 4.
++        final int[] column = {0x00200070, 0x00500010, 0x00100060, 0x00C00030, 0x00400090};
++        final CustomBlockFaceLighting.Neighborhood neighborhood = (x, y, z) -> new CustomBlockFaceLighting.Sample(
++                x == 0 && z == 0 && y >= -2 && y <= 2 ? column[y + 2] : 0x00F000F0, 1F, false);
++        final float[] up = {0F, 1F, 0F};
++        // An outer top face larger than the per-vertex diagonal limit samples the two cells above the block.
++        final float[][] large = {{-0.5F, 1F, -0.5F}, {1.5F, 1F, -0.5F}, {1.5F, 1F, 1.5F}, {-0.5F, 1F, 1.5F}};
++        assertFalse(CustomBlockFaceLighting.perVertex(new CustomBlockLighting(1F, true), large));
++        assertEquals(0x00C00090, CustomBlockFaceLighting.faceLight(large, up, neighborhood));
++        // An inset face without an AO exponent samples its own cell and the one above it.
++        final float[][] inset = {{0F, 0.5F, 0F}, {1F, 0.5F, 0F}, {1F, 0.5F, 1F}, {0F, 0.5F, 1F}};
++        assertFalse(CustomBlockFaceLighting.perVertex(new CustomBlockLighting(0F, true), inset));
++        assertEquals(0x00C00060, CustomBlockFaceLighting.faceLight(inset, up, neighborhood));
++        // A bottom face biases below the block and steps further down.
++        final float[][] bottom = {{0F, 0F, 0F}, {0F, 0F, 1F}, {1F, 0F, 1F}, {1F, 0F, 0F}};
++        assertEquals(0x00500070, CustomBlockFaceLighting.faceLight(bottom, new float[]{0F, -1F, 0F}, neighborhood));
++    }
++
++    @Test
++    void nativeCornerNeighborhoodsMatchMaximumLight() throws Exception {
++        final String fixture = System.getProperty("stackanvil.test.nativeCornerLight");
++        Assumptions.assumeTrue(fixture != null);
++        final var cases = JsonParser.parseString(Files.readString(Path.of(fixture))).getAsJsonObject().getAsJsonArray("cases");
++        assertFalse(cases.isEmpty());
++        for (var value : cases) {
++            for (var corner : value.getAsJsonObject().getAsJsonArray("corners")) {
++                final var sample = corner.getAsJsonObject();
++                final var inputs = sample.getAsJsonArray("inputs");
++                assertEquals(javaLight(sample.get("light").getAsInt()), CustomBlockLighting.maximumLight(
++                        javaLight(inputs.get(0).getAsInt()), javaLight(inputs.get(1).getAsInt()),
++                        javaLight(inputs.get(2).getAsInt()), javaLight(inputs.get(3).getAsInt())));
++            }
++        }
++    }
++
++    private static int javaLight(final int nativeLight) {
++        return (((nativeLight >>> 8) & 0xFF) << 4) | ((nativeLight & 0xFF) << 20);
++    }
++
++    @Test
++    void nativeWorldReadsPreservePhysicalLightChannels() throws Exception {
++        final String fixture = System.getProperty("stackanvil.test.nativeWorldLight");
++        Assumptions.assumeTrue(fixture != null);
++        final var cases = JsonParser.parseString(Files.readString(Path.of(fixture))).getAsJsonObject().getAsJsonArray("cases");
++        assertFalse(cases.isEmpty());
++        for (final var value : cases) {
++            final var sample = value.getAsJsonObject();
++            assertEquals(sample.get("javaLight").getAsInt(), javaLight(sample.get("nativeLight").getAsInt()));
++        }
++    }
++
++    @Test
++    void nativeCornerSamplesMatchMaterialCalculation() throws Exception {
++        final String fixture = System.getProperty("stackanvil.test.nativeAo");
++        Assumptions.assumeTrue(fixture != null);
++        final var cases = JsonParser.parseString(Files.readString(Path.of(fixture))).getAsJsonObject().getAsJsonArray("cases");
++        for (var value : cases) {
++            final var sample = value.getAsJsonObject();
++            final var lighting = new CustomBlockLighting(sample.get("exponent").getAsFloat(), true);
++            final float actual = lighting.shade(sample.get("ao").getAsFloat(), sample.get("dimming").getAsFloat());
++            final var colors = sample.getAsJsonArray("colors");
++            for (int corner = 0; corner < 4; corner++) {
++                for (int channel = 0; channel < 3; channel++) {
++                    assertEquals(colors.get(corner * 4 + channel).getAsFloat(), actual, 2E-7F);
++                }
++                assertEquals(1F, colors.get(corner * 4 + 3).getAsFloat());
++            }
++            assertEquals(lighting, CustomBlockLighting.fromJson(lighting.json()));
++        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockGeometryTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockGeometryTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8e45975e5bab2800a8a89bef4cbf2a5849c8957
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockGeometryTest.java
+@@ -0,0 +1,31 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import org.junit.jupiter.api.Test;
++import java.util.List;
++import static org.junit.jupiter.api.Assertions.*;
++
++class NativeBlockGeometryTest {
++
++    @Test
++    void envelopesPlanesBeforeWorldFloatRoundingAndRetainsTheCollapsedPrimary() {
++        final var geometry = new NativeBlockGeometry(List.of(new CustomBlockVisual.Box(0, 0, 0, 0, 1, 1),
++                new CustomBlockVisual.Box(1, 0, 0, 1, 1, 1)), CustomBlockOffset.NONE);
++        assertEquals(new CustomBlockVisual.Box(0, 64, 0, 1, 65, 1), geometry.primaryBoundsAt(0, 64, 0));
++        assertEquals(new CustomBlockVisual.Box(16777216, 64, 16777216, 16777216, 65, 16777216),
++                geometry.primaryBoundsAt(16777216, 64, 16777216));
++        assertTrue(geometry.cameraBoxesAt(16777216, 64, 16777216).isEmpty());
++    }
++
++    @Test
++    void disabledCollisionDoesNotTranslateTheZeroBoundsOrApplyOffsets() {
++        final var offset = new CustomBlockOffset(new CustomBlockOffset.Axis(1, 1, 0), CustomBlockOffset.ZERO, CustomBlockOffset.ZERO);
++        assertEquals(new CustomBlockVisual.Box(0, 0, 0, 0, 0, 0),
++                new NativeBlockGeometry(List.of(), offset).primaryBoundsAt(-17, -64, 93));
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockPrimaryGeometryTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockPrimaryGeometryTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..db26803d6616183046fec98f99feb50596d72b89
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockPrimaryGeometryTest.java
+@@ -0,0 +1,46 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class NativeBlockPrimaryGeometryTest {
++
++    @Test
++    void preservesRoundedChestAndEggBoundsThroughWorldTranslation() {
++        final var chest = NativeBlockPrimaryGeometry.forState(new BlockState("chest", Map.of()));
++        assertNotNull(chest);
++        assertEquals(new CustomBlockVisual.Box(-16.975000381469727, -64, 93.0250015258789,
++                -16.024999618530273, -63.04999923706055, 93.9749984741211), chest.primaryBoundsAt(-17, -64, 93));
++        final var egg = NativeBlockPrimaryGeometry.forState(new BlockState("turtle_egg", Map.of()));
++        assertNotNull(egg);
++        assertEquals(new CustomBlockVisual.Box(-16.799999237060547, -64, 93.19999694824219,
++                -16.200000762939453, -63.54999923706055, 93.80000305175781), egg.primaryBoundsAt(-17, -64, 93));
++    }
++
++    @Test
++    void usesTheLecternCollisionComponentAndEmptyFlowerPrimaryProvider() {
++        final var lectern = NativeBlockPrimaryGeometry.forState(new BlockState("lectern", Map.of()));
++        assertNotNull(lectern);
++        assertEquals(new CustomBlockVisual.Box(0, 0, 0, 1, 0.9F, 1), lectern.primaryBoundsAt(0, 0, 0));
++        final var flower = NativeBlockPrimaryGeometry.forState(new BlockState("poppy", Map.of()));
++        assertNotNull(flower);
++        assertTrue(flower.collisionBoxes().isEmpty());
++        assertEquals(new CustomBlockVisual.Box(0, 0, 0, 0, 0, 0), flower.primaryBoundsAt(-17, -64, 93));
++    }
++
++    @Test
++    void keepsUnresolvedProvidersAndCustomNamespacesWithTheirExistingFallback() {
++        assertNull(NativeBlockPrimaryGeometry.forState(new BlockState("oak_fence", Map.of())));
++        assertNull(NativeBlockPrimaryGeometry.forState(new BlockState("probe", "stone", Map.of())));
++        assertNull(NativeBlockPrimaryGeometry.forState(new BlockState("future_block", Map.of())));
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeSlabGeometryTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeSlabGeometryTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ea74aacc466e676854672e5e1a1ef2c4d6c1b52
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeSlabGeometryTest.java
+@@ -0,0 +1,48 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class NativeSlabGeometryTest {
++
++    @Test
++    void retainsHalfBoundsUntilWorldFloatRoundingCollapsesTheCameraVolume() {
++        final var upper = NativeSlabGeometry.forState(new BlockState("oak_slab", Map.of("minecraft:vertical_half", "top")));
++        assertNotNull(upper);
++        assertEquals(new CustomBlockVisual.Box(-17, -63.5, 93, -16, -63, 94), upper.primaryBoundsAt(-17, -64, 93));
++        assertTrue(upper.cameraBoxesAt(16777216, 64, 16777216).isEmpty());
++        final var doubled = NativeSlabGeometry.forState(new BlockState("oak_double_slab", Map.of("minecraft:vertical_half", "top")));
++        assertNotNull(doubled);
++        assertEquals(new CustomBlockVisual.Box(-17, -64, 93, -16, -63, 94), doubled.primaryBoundsAt(-17, -64, 93));
++    }
++
++    @Test
++    void retainsInheritedCopperSlabBoundsAcrossWaxingOxidationAndHalfChanges() {
++        final var lower = NativeSlabGeometry.forState(new BlockState("cut_copper_slab", Map.of("minecraft:vertical_half", "bottom")));
++        final var upper = NativeSlabGeometry.forState(new BlockState("waxed_oxidized_cut_copper_slab", Map.of("minecraft:vertical_half", "top")));
++        final var doubled = NativeSlabGeometry.forState(new BlockState("waxed_weathered_double_cut_copper_slab", Map.of("minecraft:vertical_half", "bottom")));
++        assertNotNull(lower);
++        assertNotNull(upper);
++        assertNotNull(doubled);
++        assertEquals(new CustomBlockVisual.Box(-17, -64, 93, -16, -63.5, 94), lower.primaryBoundsAt(-17, -64, 93));
++        assertEquals(new CustomBlockVisual.Box(-17, -63.5, 93, -16, -63, 94), upper.primaryBoundsAt(-17, -64, 93));
++        assertEquals(new CustomBlockVisual.Box(-17, -64, 93, -16, -63, 94), doubled.primaryBoundsAt(-17, -64, 93));
++    }
++
++    @Test
++    void leavesOtherClassesAndInvalidHalfValuesToTheirExistingProvider() {
++        assertNull(NativeSlabGeometry.forState(new BlockState("probe", "oak_slab", Map.of("minecraft:vertical_half", "top"))));
++        assertNull(NativeSlabGeometry.forState(new BlockState("future_slab", Map.of("minecraft:vertical_half", "top"))));
++        assertNull(NativeSlabGeometry.forState(new BlockState("oak_slab", Map.of("minecraft:vertical_half", "Top"))));
++        assertNull(NativeSlabGeometry.forState(new BlockState("oak_slab", Map.of())));
++    }
++
++}

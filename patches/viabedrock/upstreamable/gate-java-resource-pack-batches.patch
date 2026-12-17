@@ -1,0 +1,375 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:35 +0200
+Subject: [PATCH] feat(packs): gate Java resource pack batches
+
+Hold world updates until the client accepts the resource pack batch.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/JavaResourcePackBatch.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/JavaResourcePackBatch.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..73ff5dc3c17fcf7a740c94fc8cf710bd02d9c78c
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/JavaResourcePackBatch.java
+@@ -0,0 +1,76 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++import net.raphimc.viabedrock.api.resourcepack.http.ConvertedResourcePackCache;
++
++import java.util.UUID;
++
++/**
++ * The converted packs that Java applies when the join starts. Java's pack manager reloads once for all packs whose
++ * downloads finished before it starts, so the base waits for the block supplement, which needs START_GAME, and for the
++ * native payload that is still being prepared.
++ */
++public final class JavaResourcePackBatch implements StorableObject {
++
++    private final ResourcePackStorage storage;
++    private final Push base;
++    private boolean payloadPending;
++    private Push payload;
++    private boolean supplementKnown;
++    private Push supplement;
++    private boolean published;
++
++    public JavaResourcePackBatch(final ResourcePackStorage storage, final Push base) {
++        this.storage = storage;
++        this.base = base;
++    }
++
++    public ResourcePackStorage storage() {
++        return this.storage;
++    }
++
++    public Push base() {
++        return this.base;
++    }
++
++    public void expectNativePayload() {
++        this.payloadPending = !this.published;
++    }
++
++    /** Adds the prepared payload, or null after a failed preparation. Returns false once the batch was published. */
++    public boolean addNativePayload(final Push payload) {
++        if (this.published) {
++            return false;
++        }
++        this.payloadPending = false;
++        this.payload = payload;
++        return true;
++    }
++
++    /** Sets the block supplement once START_GAME defined the blocks, or null when no block needs one. */
++    public void setSupplement(final Push supplement) {
++        this.supplementKnown = true;
++        this.supplement = supplement;
++    }
++
++    /** Returns the base, supplement and payload to push together, or null while one of them is still pending. */
++    public Packs takeReady() {
++        if (this.published || !this.supplementKnown || this.payloadPending) {
++            return null;
++        }
++        this.published = true;
++        return new Packs(this.base, this.supplement, this.payload);
++    }
++
++    public record Push(ConvertedResourcePackCache.Pack pack, UUID token) {
++    }
++
++    public record Packs(Push base, Push supplement, Push nativePayload) {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/JavaResourcePackGate.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/JavaResourcePackGate.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f91d259fa1a8709a0e95b035dfe34a5b95ea442d
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/JavaResourcePackGate.java
+@@ -0,0 +1,58 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++
++import java.util.UUID;
++
++/** Keeps Java in configuration until it reported the result for the converted base and its block supplement. */
++public final class JavaResourcePackGate implements StorableObject {
++
++    private final Completion completion;
++    private UUID base;
++    private UUID supplement;
++    private Boolean baseLoaded;
++    private Boolean supplementLoaded;
++    private boolean completed;
++
++    public JavaResourcePackGate(final Completion completion) {
++        this.completion = completion;
++    }
++
++    /** A null supplement means the join has no custom block models to wait for. */
++    public void expect(final UUID base, final UUID supplement) {
++        this.base = base;
++        this.supplement = supplement;
++    }
++
++    /** Records Java's final result for one expected pack. Returns false for any other pack or a repeated report. */
++    public boolean complete(final UUID id, final boolean loaded) {
++        if (this.completed || this.base == null) {
++            return false;
++        }
++        if (id.equals(this.base) && this.baseLoaded == null) {
++            this.baseLoaded = loaded;
++        } else if (id.equals(this.supplement) && this.supplementLoaded == null) {
++            this.supplementLoaded = loaded;
++        } else {
++            return false;
++        }
++        if (this.baseLoaded != null && (this.supplement == null || this.supplementLoaded != null)) {
++            this.completed = true;
++            this.completion.complete(this.baseLoaded, this.baseLoaded && (this.supplement == null || this.supplementLoaded));
++        }
++        return true;
++    }
++
++    @FunctionalInterface
++    public interface Completion {
++
++        void complete(boolean baseLoaded, boolean blocksLoaded);
++
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldPacketBuffer.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldPacketBuffer.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..86ab0a336c328394e8d3e544f47a167b920440ae
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/WorldPacketBuffer.java
+@@ -0,0 +1,153 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++
++import java.util.ArrayDeque;
++import java.util.Collection;
++import java.util.Collections;
++import java.util.EnumSet;
++import java.util.HashSet;
++import java.util.IdentityHashMap;
++import java.util.Objects;
++import java.util.Queue;
++import java.util.Set;
++import java.util.function.BiConsumer;
++
++/** Buffers ordered world packets while Java loads resources or initializes its play listener. */
++public final class WorldPacketBuffer implements StorableObject {
++
++    private static final int MAX_BYTES = 64 * 1024 * 1024;
++    private static final int MAX_PACKETS = 10000;
++    private static final int TELEPORT_FLAG = 2;
++    private static final int FORCE_MOVE_FLAG = 4;
++    private static final Set<ClientboundBedrockPackets> MOVE_BARRIERS = EnumSet.of(ClientboundBedrockPackets.ADD_PLAYER,
++            ClientboundBedrockPackets.ADD_ENTITY, ClientboundBedrockPackets.ADD_ITEM_ENTITY, ClientboundBedrockPackets.ADD_PAINTING,
++            ClientboundBedrockPackets.REMOVE_ENTITY, ClientboundBedrockPackets.SET_ENTITY_LINK, ClientboundBedrockPackets.CHANGE_DIMENSION);
++    private final Queue<Packet> packets = new ArrayDeque<>();
++    private int bytes;
++    private boolean holdsAll;
++
++    /** Holds every clientbound packet, including pre-play packets, until {@link #release(UserConnection)}. */
++    public static WorldPacketBuffer holdingAll() {
++        final WorldPacketBuffer buffer = new WorldPacketBuffer();
++        buffer.holdsAll = true;
++        return buffer;
++    }
++
++    public boolean holdsAll() {
++        return this.holdsAll;
++    }
++
++    /**
++     * Stops holding pre-play packets and replays the held packets in their original order.
++     * Packets that this buffer still holds as world packets return to its queue in the same order.
++     */
++    public void release(final UserConnection user) {
++        this.release((type, payload) -> replay(user, type, payload));
++    }
++
++    void release(final BiConsumer<ClientboundBedrockPackets, byte[]> receiver) {
++        this.holdsAll = false;
++        // Replayed world packets can return to this queue, so replay a detached snapshot.
++        final WorldPacketBuffer held = new WorldPacketBuffer();
++        this.drain(held::queue);
++        held.drain(receiver);
++    }
++
++    public void awaitClient(final UserConnection user) {
++        user.put(this);
++        // Java handles this ping on the login packet thread, after Fabric registers its play channels.
++        user.get(PacketSyncStorage.class).syncWithClient(() -> {
++            if (!user.getChannel().isActive() || user.get(WorldPacketBuffer.class) != this) {
++                return;
++            }
++            user.remove(WorldPacketBuffer.class);
++            this.drain(user);
++        });
++    }
++
++    public void queue(final ClientboundBedrockPackets type, final byte[] payload) {
++        if (this.packets.size() == MAX_PACKETS || payload.length > MAX_BYTES - this.bytes) {
++            throw new IllegalStateException("World packets exceeded the Java initialization buffer");
++        }
++        this.packets.add(new Packet(Objects.requireNonNull(type), payload.clone()));
++        this.bytes += payload.length;
++    }
++
++    public void drain(final UserConnection user) {
++        this.drain((type, payload) -> replay(user, type, payload));
++    }
++
++    public void drain(final BiConsumer<ClientboundBedrockPackets, byte[]> receiver) {
++        final Set<Packet> superseded = supersededMoves(this.packets);
++        Packet packet;
++        while ((packet = this.packets.poll()) != null) {
++            this.bytes -= packet.payload.length;
++            if (!superseded.contains(packet)) {
++                receiver.accept(packet.type, packet.payload);
++            }
++        }
++    }
++
++    /**
++     * Finds held absolute moves that a later absolute move of the same actor replaces before Java can show either.
++     * A long Java reload holds hundreds of these, and translating each one delays the first terrain.
++     * Teleports and forced moves stay, because they change how the later position is applied.
++     * Spawning, removing or linking any actor ends the search, so no move crosses those packets.
++     */
++    private static Set<Packet> supersededMoves(final Collection<Packet> packets) {
++        final Set<Packet> superseded = Collections.newSetFromMap(new IdentityHashMap<>());
++        final Set<Long> movedLater = new HashSet<>();
++        final Packet[] ordered = packets.toArray(Packet[]::new);
++        for (int i = ordered.length - 1; i >= 0; i--) {
++            final Packet packet = ordered[i];
++            if (MOVE_BARRIERS.contains(packet.type)) {
++                movedLater.clear();
++            } else if (packet.type == ClientboundBedrockPackets.MOVE_ENTITY_ABSOLUTE) {
++                final ByteBuf input = Unpooled.wrappedBuffer(packet.payload);
++                final long runtimeId;
++                final short flags;
++                try {
++                    runtimeId = BedrockTypes.UNSIGNED_VAR_LONG.readPrimitive(input);
++                    flags = input.readUnsignedByte();
++                } catch (final RuntimeException malformed) {
++                    // Let the translator report the malformed packet in its original place.
++                    continue;
++                }
++                if (!movedLater.add(runtimeId) && (flags & (TELEPORT_FLAG | FORCE_MOVE_FLAG)) == 0) {
++                    superseded.add(packet);
++                }
++            }
++        }
++        return superseded;
++    }
++
++    private static void replay(final UserConnection user, final ClientboundBedrockPackets type, final byte[] payload) {
++        final ByteBuf input = Unpooled.wrappedBuffer(payload);
++        try {
++            PacketFactory.replayClientbound(PacketWrapper.create(type, input, user));
++        } finally {
++            input.release();
++        }
++    }
++
++    public int packetCount() {
++        return this.packets.size();
++    }
++
++    private record Packet(ClientboundBedrockPackets type, byte[] payload) {
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/JavaResourcePackGateTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/JavaResourcePackGateTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1228db238ed85bf6a38fc8e2b9825b9660660b53
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/JavaResourcePackGateTest.java
+@@ -0,0 +1,57 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class JavaResourcePackGateTest {
++
++    @Test
++    void waitsForTheBaseAndTheSupplementFromTheSameReload() {
++        final List<String> completed = new ArrayList<>();
++        final JavaResourcePackGate gate = new JavaResourcePackGate((base, blocks) -> completed.add(base + "/" + blocks));
++        final UUID base = UUID.randomUUID();
++        final UUID supplement = UUID.randomUUID();
++        assertFalse(gate.complete(base, true));
++        gate.expect(base, supplement);
++        assertFalse(gate.complete(UUID.randomUUID(), true));
++        assertTrue(gate.complete(base, true));
++        assertFalse(gate.complete(base, true));
++        assertEquals(List.of(), completed);
++        assertTrue(gate.complete(supplement, false));
++        assertFalse(gate.complete(supplement, true));
++        assertEquals(List.of("true/false"), completed);
++    }
++
++    @Test
++    void aFailedBaseAlsoDisablesTheBlocks() {
++        final List<String> completed = new ArrayList<>();
++        final JavaResourcePackGate gate = new JavaResourcePackGate((base, blocks) -> completed.add(base + "/" + blocks));
++        final UUID base = UUID.randomUUID();
++        final UUID supplement = UUID.randomUUID();
++        gate.expect(base, supplement);
++        gate.complete(supplement, true);
++        gate.complete(base, false);
++        assertEquals(List.of("false/false"), completed);
++    }
++
++    @Test
++    void aJoinWithoutCustomBlocksWaitsOnlyForTheBase() {
++        final List<String> completed = new ArrayList<>();
++        final JavaResourcePackGate gate = new JavaResourcePackGate((base, blocks) -> completed.add(base + "/" + blocks));
++        final UUID base = UUID.randomUUID();
++        gate.expect(base, null);
++        assertTrue(gate.complete(base, true));
++        assertEquals(List.of("true/true"), completed);
++    }
++
++}

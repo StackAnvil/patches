@@ -1,0 +1,2737 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:36 +0200
+Subject: [PATCH] feat(ui): shape Ore UI text and glyphs
+
+Resolve font runs, glyph positions and distance fields before submitting text.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/screen/GuiGraphicsExtractorAccess.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/screen/GuiGraphicsExtractorAccess.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f353d5592c5834ecc84c05f81eb775588aea77c9
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/screen/GuiGraphicsExtractorAccess.java
+@@ -0,0 +1,17 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.screen;
++
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.client.renderer.state.gui.GuiRenderState;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.gen.Accessor;
++
++@Mixin(GuiGraphicsExtractor.class)
++public interface GuiGraphicsExtractorAccess {
++    @Accessor("guiRenderState")
++    GuiRenderState bedrockGuiState();
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiAnimation.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..402d5c899d225df67fca59c0a2ca7ea47ebe3097
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiAnimation.java
+@@ -0,0 +1,102 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import java.io.ByteArrayInputStream;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++import javax.imageio.ImageIO;
++import javax.imageio.stream.MemoryCacheImageInputStream;
++import org.w3c.dom.Node;
++
++/** Bounded original GIF frames retain their palette, transparency, disposal and delivery durations. */
++public final class OreUiAnimation {
++    private static final long MAX_DECODED_BYTES = 16 * 1024 * 1024;
++    private final int width, height;
++    private final List<Frame> frames;
++    private final long duration;
++
++    private OreUiAnimation(final int width, final int height, final List<Frame> frames, final long duration) {
++        this.width = width; this.height = height; this.frames = List.copyOf(frames); this.duration = duration;
++    }
++
++    public static OreUiAnimation decode(final byte[] bytes) throws IOException {
++        if (bytes.length < 13 || bytes.length > 16 * 1024 * 1024) throw new IOException("Invalid OreUI animation size");
++        final var readers = ImageIO.getImageReadersByFormatName("gif");
++        if (!readers.hasNext()) throw new IOException("GIF decoder is unavailable");
++        final var reader = readers.next();
++        try (var input = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
++            reader.setInput(input, false, false);
++            final Node screen = child(reader.getStreamMetadata().getAsTree("javax_imageio_gif_stream_1.0"), "LogicalScreenDescriptor");
++            final int width = integer(screen, "logicalScreenWidth"), height = integer(screen, "logicalScreenHeight");
++            final int count = reader.getNumImages(true);
++            if (width <= 0 || height <= 0 || width > 2048 || height > 2048 || count < 1 || count > 256
++                    || (long) width * height * 4 * count > MAX_DECODED_BYTES) throw new IOException("OreUI animation exceeds decoded limits");
++            int[] canvas = new int[width * height];
++            final List<Frame> frames = new ArrayList<>();
++            long duration = 0;
++            for (int index = 0; index < count; index++) {
++                final Node metadata = reader.getImageMetadata(index).getAsTree("javax_imageio_gif_image_1.0");
++                final Node image = child(metadata, "ImageDescriptor"), control = child(metadata, "GraphicControlExtension");
++                final int left = integer(image, "imageLeftPosition"), top = integer(image, "imageTopPosition");
++                final int frameWidth = integer(image, "imageWidth"), frameHeight = integer(image, "imageHeight");
++                final int delay = integer(control, "delayTime") * 10;
++                if (left < 0 || top < 0 || frameWidth <= 0 || frameHeight <= 0 || left + frameWidth > width
++                        || top + frameHeight > height || delay <= 0) throw new IOException("Unsupported OreUI animation frame");
++                final String disposal = attribute(control, "disposalMethod");
++                final int[] previous = disposal.equals("restoreToPrevious") ? canvas.clone() : null;
++                final var decoded = reader.read(index);
++                if (decoded.getWidth() != frameWidth || decoded.getHeight() != frameHeight) throw new IOException("Invalid OreUI GIF frame dimensions");
++                for (int y = 0; y < frameHeight; y++) for (int x = 0; x < frameWidth; x++) {
++                    final int argb = decoded.getRGB(x, y);
++                    if ((argb >>> 24) != 0) canvas[(top + y) * width + left + x] = argb;
++                }
++                frames.add(new Frame(canvas.clone(), delay)); duration += delay;
++                switch (disposal) {
++                    case "restoreToBackgroundColor" -> {
++                        // Acquired OreUI GIFs use a transparent background; opaque backgrounds are unsupported.
++                        if (!attribute(control, "transparentColorFlag").equals("TRUE")) throw new IOException("Opaque GIF background disposal is unsupported");
++                        for (int y = top; y < top + frameHeight; y++) Arrays.fill(canvas, y * width + left, y * width + left + frameWidth, 0);
++                    }
++                    case "restoreToPrevious" -> canvas = previous;
++                    case "none", "doNotDispose" -> { }
++                    default -> throw new IOException("Unsupported OreUI GIF disposal");
++                }
++            }
++            return new OreUiAnimation(width, height, frames, duration);
++        } catch (final RuntimeException failure) { throw new IOException("Invalid OreUI animation", failure); }
++        finally { reader.dispose(); }
++    }
++
++    public int width() { return this.width; }
++    public int height() { return this.height; }
++    public List<Frame> frames() { return this.frames; }
++    public long durationMillis() { return this.duration; }
++    public Frame frame(final long elapsedMillis) {
++        long time = Math.floorMod(elapsedMillis, this.duration);
++        for (final var frame : this.frames) { if (time < frame.durationMillis) return frame; time -= frame.durationMillis; }
++        throw new AssertionError("Animation duration does not cover its frames");
++    }
++    public static final class Frame {
++        private final int[] argb;
++        private final int durationMillis;
++        private Frame(final int[] argb, final int durationMillis) { this.argb = argb; this.durationMillis = durationMillis; }
++        public int[] argb() { return this.argb.clone(); }
++        public int durationMillis() { return this.durationMillis; }
++    }
++    private static Node child(final Node parent, final String name) throws IOException {
++        for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) if (node.getNodeName().equals(name)) return node;
++        throw new IOException("Missing GIF metadata: " + name);
++    }
++    private static String attribute(final Node node, final String name) throws IOException {
++        final Node attribute = node.getAttributes().getNamedItem(name);
++        if (attribute == null) throw new IOException("Missing GIF attribute: " + name);
++        return attribute.getNodeValue();
++    }
++    private static int integer(final Node node, final String name) throws IOException { return Integer.parseInt(attribute(node, name)); }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiAssets.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiAssets.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ad8b048f926f35cb020ae6fa62f3a448b075015
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiAssets.java
+@@ -0,0 +1,169 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.io.ByteArrayInputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.HexFormat;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.zip.ZipInputStream;
++import org.tukaani.xz.XZInputStream;
++
++/** The versioned OreUI stylesheet and font faces remain separate from classic JSON UI assets. */
++public final class OreUiAssets {
++    private static final int MAX_BYTES = 64 * 1024 * 1024;
++    /** A ZIP with stored entries inside one xz stream; its manifest digest covers the xz bytes. */
++    private static final String ROOT = "/assets/viafabricplus-bedrock/builtin_oreui.zip.xz";
++    /** A 64 MiB LZMA2 dictionary plus decoder state, in KiB. */
++    private static final int XZ_MEMORY_LIMIT_KIB = 65 * 1024;
++    private static OreUiAssets bundled;
++    private final Map<String, byte[]> files;
++    private final List<Face> faces;
++    private final String stylesheet;
++    private final List<String> images;
++
++    private OreUiAssets(final Map<String, byte[]> files, final List<Face> faces, final String stylesheet, final List<String> images) {
++        this.files = Map.copyOf(files); this.faces = List.copyOf(faces); this.stylesheet = stylesheet; this.images = List.copyOf(images);
++    }
++
++    public static synchronized OreUiAssets bundled() throws IOException {
++        if (bundled == null) {
++            final byte[] archive = resource(ROOT, MAX_BYTES);
++            final JsonObject manifest;
++            try { manifest = json(resource(ROOT + ".manifest.json", 8192)); }
++            catch (final RuntimeException failure) { throw new IOException("Invalid OreUI bundle identity", failure); }
++            bundled = read(archive, manifest);
++        }
++        return bundled;
++    }
++
++    static OreUiAssets read(final byte[] archive, final JsonObject manifest) throws IOException {
++        try {
++            if (archive.length > MAX_BYTES || manifest.get("format").getAsInt() != 1
++                    || !manifest.get("version").getAsString().equals("1.26.60.5")
++                    || manifest.get("size").getAsInt() != archive.length
++                    || !manifest.get("sha256").getAsString().equals(hash(archive))) throw new IOException("OreUI bundle identity mismatch");
++            final Map<String, byte[]> files = new LinkedHashMap<>();
++            long total = 0;
++            try (var xz = new XZInputStream(new ByteArrayInputStream(archive), XZ_MEMORY_LIMIT_KIB); var zip = new ZipInputStream(xz)) {
++                for (var entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
++                    final String name = entry.getName();
++                    if (entry.isDirectory() || files.size() >= 256 || name.indexOf('\\') >= 0 || name.indexOf('\0') >= 0
++                            || name.contains("..") || !name.matches("(?:oreui\\.json|NOTICE\\.txt|hbui/gameplay-[0-9a-f]+\\.css|hbui/fonts/[^/]+\\.(?:otf|ttf)|hbui/assets/animation-[0-9a-f]+\\.gif|texts/[a-z]{2}_[A-Z]{2}\\.lang)"))
++                        throw new IOException("Invalid OreUI bundle path");
++                    final byte[] bytes = zip.readNBytes(16 * 1024 * 1024 + 1);
++                    total += bytes.length;
++                    if (bytes.length == 0 || bytes.length > 16 * 1024 * 1024 || total > MAX_BYTES || files.putIfAbsent(name, bytes) != null)
++                        throw new IOException("Invalid OreUI bundle contents");
++                }
++                // The ZIP reader stops at the central directory. Read the rest so the xz check runs.
++                xz.transferTo(OutputStream.nullOutputStream());
++            }
++            final var descriptor = json(required(files, "oreui.json"));
++            final String stylesheet = descriptor.get("stylesheet").getAsString();
++            if (descriptor.get("format").getAsInt() != 1 || !descriptor.get("version").getAsString().equals("1.26.60.5")
++                    || !stylesheet.matches("hbui/gameplay-[0-9a-f]+\\.css")) throw new IOException("Invalid OreUI descriptor");
++            required(files, stylesheet); required(files, "NOTICE.txt");
++            final var definitions = descriptor.getAsJsonArray("fonts");
++            if (definitions.isEmpty() || definitions.size() > 32) throw new IOException("Invalid OreUI font registry");
++            final List<Face> faces = new ArrayList<>();
++            final Set<String> keys = new HashSet<>();
++            for (final var entry : definitions) {
++                final var definition = entry.getAsJsonObject();
++                final var face = new Face(definition.get("family").getAsString(), definition.get("file").getAsString(),
++                        definition.get("weight").getAsInt(), definition.get("style").getAsString(), definition.get("sdf").getAsString().equals("off"));
++                if (face.family.isEmpty() || face.family.length() > 128 || !face.file.matches("hbui/fonts/[^/]+\\.(?:otf|ttf)")
++                        || face.weight != 400 && face.weight != 700 || !Set.of("normal", "italic").contains(face.style)
++                        || !Set.of("default", "off").contains(definition.get("sdf").getAsString())
++                        || !keys.add(face.family + "\0" + face.weight + "\0" + face.style)) throw new IOException("Invalid OreUI face registration");
++                required(files, face.file); faces.add(face);
++            }
++            final List<String> images = new ArrayList<>();
++            if (descriptor.has("images")) for (final var image : descriptor.getAsJsonArray("images")) {
++                final String path = image.getAsString();
++                if (!path.matches("hbui/assets/animation-[0-9a-f]+\\.gif") || images.contains(path))
++                    throw new IOException("Invalid OreUI image registration");
++                final byte[] bytes = required(files, path);
++                if (bytes.length < 13 || !(new String(bytes, 0, 6, StandardCharsets.US_ASCII).equals("GIF89a")
++                        || new String(bytes, 0, 6, StandardCharsets.US_ASCII).equals("GIF87a")))
++                    throw new IOException("Invalid OreUI GIF image");
++                final int width = (bytes[6] & 255) | (bytes[7] & 255) << 8, height = (bytes[8] & 255) | (bytes[9] & 255) << 8;
++                if (width == 0 || height == 0 || width > 2048 || height > 2048) throw new IOException("Invalid OreUI image dimensions");
++                images.add(path);
++            }
++            if (!images.equals(files.keySet().stream().filter(path -> path.startsWith("hbui/assets/")).sorted().toList()))
++                throw new IOException("OreUI images do not match the descriptor");
++            return new OreUiAssets(files, faces, stylesheet, images);
++        } catch (final RuntimeException failure) { throw new IOException("Invalid OreUI bundle", failure); }
++    }
++
++    public List<Face> faces() { return this.faces; }
++
++    /** Target gameplay's regular face order. The caller supplies its primary family and native-case locale. */
++    public List<Face> regularFaces(final String primaryFamily, final String locale) {
++        final List<String> families = new ArrayList<>();
++        families.add(primaryFamily);
++        if (locale.startsWith("ja"))
++            families.addAll(List.of("Noto Sans JP", "Noto Sans TC", "Noto Sans SC", "Noto Sans KR", "Noto Sans"));
++        else if (locale.equals("zh_TW"))
++            families.addAll(List.of("Noto Sans TC", "Noto Sans SC", "Noto Sans JP", "Noto Sans KR", "Noto Sans"));
++        else if (locale.equals("zh_CN"))
++            families.addAll(List.of("Noto Sans SC", "Noto Sans TC", "Noto Sans JP", "Noto Sans KR", "Noto Sans"));
++        else if (locale.startsWith("ko"))
++            families.addAll(List.of("Noto Sans KR", "Noto Sans TC", "Noto Sans SC", "Noto Sans JP", "Noto Sans"));
++        else if (locale.startsWith("ar_"))
++            families.addAll(List.of("Noto Sans AR", "Noto Sans", "Noto Sans KR", "Noto Sans TC", "Noto Sans SC", "Noto Sans JP"));
++        else
++            families.addAll(List.of("Noto Sans", "Noto Sans SC", "Noto Sans TC", "Noto Sans JP", "Noto Sans KR", "Noto Sans AR"));
++        families.addAll(List.of("Noto Sans Mongolian", "Noto Sans Syriac", "Noto Sans TamilSupplement"));
++        // Preserve unavailable slots and aliases for the ordinary assignment and line-construction contracts.
++        return families.stream().map(name -> this.faces.stream().filter(face -> face.family.equals(name)
++                && face.weight == 400 && face.style.equals("normal")).findFirst().orElse(null)).toList();
++    }
++
++    public List<String> images() { return this.images; }
++    public byte[] image(final String name) throws IOException {
++        if (!this.images.contains(name)) throw new IOException("OreUI image does not belong to this bundle");
++        return required(this.files, name).clone();
++    }
++    public String stylesheet() { return new String(this.files.get(this.stylesheet), StandardCharsets.UTF_8); }
++    byte[] font(final Face face) throws IOException {
++        if (!this.faces.contains(face)) throw new IOException("OreUI face does not belong to this bundle");
++        return required(this.files, face.file);
++    }
++
++    private static byte[] required(final Map<String, byte[]> files, final String name) throws IOException {
++        final byte[] bytes = files.get(name);
++        if (bytes == null) throw new IOException("Missing OreUI bundle file: " + name);
++        return bytes;
++    }
++    private static JsonObject json(final byte[] bytes) { return JsonParser.parseString(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject(); }
++    private static String hash(final byte[] bytes) {
++        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)); }
++        catch (final NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
++    }
++    private static byte[] resource(final String name, final int limit) throws IOException {
++        try (InputStream input = OreUiAssets.class.getResourceAsStream(name)) {
++            if (input == null) throw new IOException("Missing bundled OreUI assets");
++            final byte[] bytes = input.readNBytes(limit + 1);
++            if (bytes.length == 0 || bytes.length > limit) throw new IOException("Invalid bundled OreUI asset size");
++            return bytes;
++        }
++    }
++    public record Face(String family, String file, int weight, String style, boolean sdfOff) { }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiBox.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiBox.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cdcc5889d6eb6ddeb7110c6164cab7913a55b07a
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiBox.java
+@@ -0,0 +1,42 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++/** Physical OreUI bounds before transforms. Snapping applies to a resolved box, before cached text offsets. */
++public record OreUiBox(float x, float y, float width, float height) {
++    public OreUiBox {
++        if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(width) || !Float.isFinite(height))
++            throw new IllegalArgumentException("Invalid OreUI box");
++    }
++
++    /** The caller resolves the node's native rendering option. Insets stay fractional until the content box is complete. */
++    public OreUiBox content(final Insets border, final Insets padding, final boolean snap) {
++        final var content = new OreUiBox((border.left + this.x) + padding.left,
++                (border.top + this.y) + padding.top,
++                this.width - (((border.left + border.right) + padding.left) + padding.right),
++                this.height - (((border.top + border.bottom) + padding.top) + padding.bottom));
++        return snap ? content.snapped() : content;
++    }
++
++    public OreUiBox snapped() {
++        final float fractionX = this.x - truncate(this.x), fractionY = this.y - truncate(this.y);
++        return new OreUiBox(round(this.x), round(this.y),
++                round(fractionX + this.width) - round(fractionX),
++                round(fractionY + this.height) - round(fractionY));
++    }
++
++    // Native rectangle snapping adds a signed half in float precision before cvttss2si.
++    // This differs from CRT roundf and from rounding each absolute edge independently.
++    private static float round(final float value) { return truncate(value + Math.copySign(.5F, value)); }
++
++    private static int truncate(final float value) {
++        return value >= 0x1p31F || value < -0x1p31F ? Integer.MIN_VALUE : (int) value;
++    }
++
++    public record Insets(float left, float right, float top, float bottom) {
++        public static final Insets NONE = new Insets(0, 0, 0, 0);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiCharacters.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiCharacters.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..71cca754ab5c0c8a98798b59337ee9503b6eef9c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiCharacters.java
+@@ -0,0 +1,71 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Objects;
++
++/** Native newline and whitespace preprocessing retains offsets into the original UTF-16 source. */
++public record OreUiCharacters(List<Scalar> characters, int sourceLength, float trailingAdvance) {
++    public OreUiCharacters { characters = List.copyOf(characters); }
++
++    /** The native caller supplies this policy separately from the CSS white-space property. */
++    public enum LineEndings { NORMALIZE, REMOVE, IGNORE_CR }
++    public record Scalar(int value, int sourceOffset) { }
++
++    public static OreUiCharacters prepare(final String source, final LineEndings endings,
++                                         final OreUiLines.WhiteSpace whitespace, final float fontPixels, final float letterSpacing) {
++        Objects.requireNonNull(source); Objects.requireNonNull(endings); Objects.requireNonNull(whitespace);
++        if (source.length() > 32768 || !Float.isFinite(fontPixels) || fontPixels <= 0 || fontPixels > 1024
++                || !Float.isFinite(letterSpacing)) throw new IllegalArgumentException("Invalid OreUI text bounds");
++        final List<Scalar> decoded = new ArrayList<>();
++        boolean carriageReturn = false;
++        int count = 0;
++        for (int offset = 0; offset < source.length();) {
++            final char first = source.charAt(offset);
++            if (Character.isSurrogate(first) && (!Character.isHighSurrogate(first) || offset + 1 == source.length()
++                    || !Character.isLowSurrogate(source.charAt(offset + 1))))
++                throw new IllegalArgumentException("Invalid OreUI Unicode text");
++            if (++count > 16384) throw new IllegalArgumentException("OreUI text exceeds character limits");
++            final int value = source.codePointAt(offset), start = offset;
++            offset += Character.charCount(value);
++            if (value == '\r') {
++                if (endings == LineEndings.NORMALIZE) decoded.add(new Scalar('\n', start));
++                carriageReturn = true;
++            } else {
++                if (value != '\n' || endings != LineEndings.REMOVE
++                        && (endings != LineEndings.NORMALIZE || !carriageReturn)) decoded.add(new Scalar(value, start));
++                carriageReturn = false;
++            }
++        }
++        if (whitespace == OreUiLines.WhiteSpace.PRE || whitespace == OreUiLines.WhiteSpace.PRE_WRAP)
++            return new OreUiCharacters(decoded, source.length(), 0F);
++        float trailingAdvance = 0F;
++        if (!decoded.isEmpty() && horizontalSpace(decoded.getLast().value)) trailingAdvance = fontPixels * .25F + letterSpacing;
++        if (!Float.isFinite(trailingAdvance)) throw new IllegalArgumentException("Invalid OreUI trailing advance");
++        final List<Scalar> collapsed = new ArrayList<>();
++        for (final var scalar : decoded) {
++            if (horizontalSpace(scalar.value) || scalar.value == '\r' || scalar.value == '\n') {
++                if (!collapsed.isEmpty() && collapsed.getLast().value != ' ') collapsed.add(new Scalar(' ', scalar.sourceOffset));
++            } else collapsed.add(scalar);
++        }
++        if (!collapsed.isEmpty() && collapsed.getLast().value == ' ') collapsed.removeLast();
++        return new OreUiCharacters(collapsed, source.length(), trailingAdvance);
++    }
++
++    public int[] scalars() { return this.characters.stream().mapToInt(Scalar::value).toArray(); }
++    public String text() { return new String(this.scalars(), 0, this.characters.size()); }
++
++    /** The end of a processed range can still include removed characters at the end of its source. */
++    public int sourceOffset(final int scalarIndex) {
++        return scalarIndex == this.characters.size() ? this.sourceLength : this.characters.get(scalarIndex).sourceOffset;
++    }
++
++    private static boolean horizontalSpace(final int scalar) {
++        return scalar == 0 || scalar == '\t' || scalar == 0xb || scalar == 0xc || scalar == ' ';
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiDistanceField.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiDistanceField.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0bcafe920affd3921fed8dd3fc03e5699cd33019
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiDistanceField.java
+@@ -0,0 +1,157 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++/** Native CPU distance transform for the 52-pixel OreUI glyph cache. */
++public final class OreUiDistanceField {
++    private OreUiDistanceField() { }
++    private static final float INV_255 = Float.intBitsToFloat(0x3b808080);
++    private static final float SQRT_2 = Float.intBitsToFloat(0x3fb504f3);
++    private static final float EPSILON = 0.001F;
++
++    public record Field(int width, int height, int stride, byte[] pixels) {}
++
++    public static Field generate(byte[] source, int width, int height, int pitch) {
++        if (width <= 0 || height <= 0 || width > 2048 || height > 2048 || pitch != width
++                || source.length != pitch * height) {
++            throw new IllegalArgumentException("Invalid OreUI distance-field source");
++        }
++        int sw = width + 2, sh = height + 2;
++        byte[] padded = new byte[sw * sh];
++        for (int y = 0; y < height; y++) {
++            System.arraycopy(source, y * pitch, padded, (y + 1) * sw + 1, width);
++        }
++        int w = width + 10, h = height + 10;
++        float[] alpha = new float[w * h], squared = new float[w * h];
++        float[] dx = new float[w * h], dy = new float[w * h];
++        boolean[] seed = new boolean[w * h];
++        int[] nx = {-1, 1, -1, 0, 1, -1, 0, 1};
++        int[] ny = {0, 0, -1, -1, -1, 1, 1, 1};
++        for (int y = 0; y < sh; y++) {
++            for (int x = 0; x < sw; x++) {
++                int a = Byte.toUnsignedInt(padded[y * sw + x]);
++                int i = (y + 4) * w + x + 4;
++                alpha[i] = a == 255 ? 1F : a * INV_255;
++                for (int n = 0; n < 8; n++) {
++                    int xx = x + nx[n], yy = y + ny[n];
++                    int b = xx < 0 || xx >= sw || yy < 0 || yy >= sh ? 0
++                            : Byte.toUnsignedInt(padded[yy * sw + xx]);
++                    if ((a >= 128) != (b >= 128) || (a < 128 && b < 128 && a != 0 && b != 0)) {
++                        seed[i] = true;
++                        break;
++                    }
++                }
++            }
++        }
++        for (int i = 0; i < alpha.length; i++) {
++            squared[i] = 2_000_000F;
++            dx[i] = dy[i] = 1000F;
++            if (!seed[i]) continue;
++            float gx = ((((alpha[i - w + 1] - alpha[i - w - 1]) + alpha[i + 1] * SQRT_2)
++                    - alpha[i - 1] * SQRT_2) + alpha[i + w + 1]) - alpha[i + w - 1];
++            float gy = ((((alpha[i + w - 1] - alpha[i - w - 1]) + alpha[i + w] * SQRT_2)
++                    - alpha[i - w] * SQRT_2) + alpha[i + w + 1]) - alpha[i - w + 1];
++            if (Math.abs(gx) > EPSILON || Math.abs(gy) > EPSILON) {
++                float inverse = 1F / sqrt(gy * gy + gx * gx);
++                gx *= inverse;
++                gy *= inverse;
++            }
++            float distance = edgeDistance(gx, gy, alpha[i]);
++            dx[i] = distance * gx;
++            dy[i] = distance * gy;
++            squared[i] = distance * distance;
++        }
++        for (int y = 1; y < h - 1; y++) {
++            for (int x = 1; x < w - 1; x++) {
++                int i = y * w + x;
++                if (seed[i]) continue;
++                int s = i - w - 1;
++                float t = (dy[s] + dx[s]) - 1F;
++                update(i, s, squared[s] - (t + t), -1F, -1F, squared, dx, dy);
++                s = i - w;
++                update(i, s, (squared[s] - (dy[s] + dy[s])) + 1F, 0F, -1F, squared, dx, dy);
++                s = i - w + 1;
++                t = (dx[s] - dy[s]) + 1F;
++                update(i, s, t + t + squared[s], 1F, -1F, squared, dx, dy);
++                left(i, squared, dx, dy);
++            }
++            for (int x = w - 2; x >= 1; x--) {
++                int i = y * w + x;
++                if (!seed[i]) right(i, squared, dx, dy);
++            }
++        }
++        // Preserve the original pointer traversal, including its wrapped border cells.
++        int start = (h - 2) * w - 1;
++        for (int row = 0; row < h - 2; row++, start -= w) {
++            int i = start;
++            for (int x = 0; x < w - 2; x++, i++) {
++                if (!seed[i]) left(i, squared, dx, dy);
++            }
++            i--;
++            for (int x = 0; x < w - 2; x++, i--) {
++                if (seed[i]) continue;
++                right(i, squared, dx, dy);
++                int s = i + w - 1;
++                float t = (dx[s] - dy[s]) - 1F;
++                update(i, s, squared[s] - (t + t), -1F, 1F, squared, dx, dy);
++                s = i + w;
++                update(i, s, dy[s] + dy[s] + squared[s] + 1F, 0F, 1F, squared, dx, dy);
++                s = i + w + 1;
++                t = dy[s] + dx[s] + 1F;
++                update(i, s, t + t + squared[s], 1F, 1F, squared, dx, dy);
++            }
++        }
++        int outWidth = w - 2, outHeight = h - 2, stride = (outWidth + 3) & ~3;
++        byte[] pixels = new byte[stride * outHeight];
++        for (int y = 0; y < outHeight; y++) {
++            for (int x = 0; x < outWidth; x++) {
++                int i = (y + 1) * w + x + 1;
++                float distance = sqrt(squared[i]);
++                if (alpha[i] > 0.5F) distance = -distance;
++                int value = distance <= -4F ? 255 : distance > 4F ? 0
++                        : (int) (((4F - distance) * 128F) / 4F);
++                pixels[y * stride + x] = (byte) value;
++            }
++        }
++        return new Field(outWidth, outHeight, stride, pixels);
++    }
++
++    private static void left(int i, float[] squared, float[] dx, float[] dy) {
++        int s = i - 1;
++        update(i, s, (squared[s] - (dx[s] + dx[s])) + 1F, -1F, 0F, squared, dx, dy);
++    }
++
++    private static void right(int i, float[] squared, float[] dx, float[] dy) {
++        int s = i + 1;
++        update(i, s, dx[s] + dx[s] + squared[s] + 1F, 1F, 0F, squared, dx, dy);
++    }
++
++    private static void update(int i, int s, float candidate, float x, float y,
++                               float[] squared, float[] dx, float[] dy) {
++        if (candidate < squared[i]) {
++            squared[i] = candidate;
++            dx[i] = dx[s] + x;
++            dy[i] = dy[s] + y;
++        }
++    }
++
++    private static float edgeDistance(float gx, float gy, float alpha) {
++        if (Math.abs(gx) <= EPSILON || Math.abs(gy) <= EPSILON) return 0.5F - alpha;
++        float max = Math.max(Math.abs(gx), Math.abs(gy)), min = Math.min(Math.abs(gx), Math.abs(gy));
++        if (min * 0.5F <= max * alpha) {
++            if (max - min * 0.5F <= max * alpha) {
++                return sqrt((max + max) * min * (1F - alpha)) - (min + max) * 0.5F;
++            }
++            return (0.5F - alpha) * max;
++        }
++        return (max + min) * 0.5F - sqrt((max + max) * min * alpha);
++    }
++
++    private static float sqrt(float value) {
++        return (float) Math.sqrt(value);
++    }
++
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiFont.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiFont.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a92f73bd3c48d363f7c15c35a8702d981d1ac501
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiFont.java
+@@ -0,0 +1,337 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import java.io.IOException;
++import java.lang.foreign.Arena;
++import java.lang.foreign.FunctionDescriptor;
++import java.lang.foreign.Linker;
++import java.lang.foreign.MemoryLayout;
++import java.lang.foreign.MemorySegment;
++import java.lang.invoke.MethodHandles;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.util.ArrayList;
++import java.util.List;
++import org.lwjgl.system.MemoryStack;
++import org.lwjgl.util.freetype.FT_Face;
++import org.lwjgl.util.freetype.FT_Vector;
++import org.lwjgl.util.freetype.FreeType;
++import static com.viaversion.viafabricplus.bedrock.render.oreui.OreUiShaper.I;
++import static com.viaversion.viafabricplus.bedrock.render.oreui.OreUiShaper.NULL;
++import static com.viaversion.viafabricplus.bedrock.render.oreui.OreUiShaper.P;
++import static java.lang.foreign.ValueLayout.ADDRESS;
++import static java.lang.foreign.ValueLayout.JAVA_INT;
++
++/** A shaped glyph face and its FreeType resources share one engine lifetime and serialization lock. */
++public final class OreUiFont implements AutoCloseable {
++    private static final int MAX_FONT_BYTES = 16 * 1024 * 1024;
++    private static final int MAX_GLYPHS = 16384;
++    // Ordinary GPOS measurement retains kerning but disables these substitutions and positions.
++    private static final String[] ADVANCE_FEATURES = {"kern", "abvm", "blwm", "ccmp", "locl", "mark", "mkmk",
++            "rlig", "calt", "curs", "dist", "liga", "rclt"};
++    private final OreUiShaper engine;
++    private final Arena data = Arena.ofShared();
++    private final Arena callbacks = Arena.ofShared();
++    private long library;
++    private FT_Face face;
++    private final VerticalMetrics verticalMetrics;
++    private MemorySegment font = NULL, functions = NULL;
++    private Throwable failure;
++    private boolean closed;
++    private boolean kern;
++    private boolean gpos;
++
++    OreUiFont(final OreUiShaper engine, final byte[] bytes, final int pixels) throws IOException {
++        this.engine = engine;
++        try {
++            if (bytes.length < 12 || bytes.length > MAX_FONT_BYTES || pixels < 1 || pixels > 2048)
++                throw new IOException("Invalid OreUI font bounds");
++            final var source = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
++            if (source.getInt(0) != 0x4f54544f && source.getInt(0) != 0x00010000) throw new IOException("Unsupported OreUI font format");
++            final MemorySegment memory = this.data.allocate(bytes.length);
++            memory.copyFrom(MemorySegment.ofArray(bytes));
++            try (var stack = MemoryStack.stackPush()) {
++                final var pointer = stack.mallocPointer(1);
++                if (FreeType.FT_Init_FreeType(pointer) != 0) throw new IOException("Cannot initialize OreUI font reader");
++                this.library = pointer.get(0);
++                if (FreeType.FT_New_Memory_Face(this.library, memory.asByteBuffer(), 0, pointer) != 0)
++                    throw new IOException("Invalid OreUI font face");
++                this.face = FT_Face.create(pointer.get(0));
++                if (FreeType.FT_Set_Pixel_Sizes(this.face, 0, pixels) != 0) throw new IOException("Invalid OreUI font size");
++            }
++            final int units = this.face.units_per_EM();
++            if (units == 0) throw new IOException("Invalid OreUI font units");
++            this.verticalMetrics = new VerticalMetrics(-(int) this.face.ascender() / (float) units,
++                    -(int) this.face.descender() / (float) units,
++                    ((int) this.face.height() - this.face.ascender() + this.face.descender()) / (float) units);
++            final var blob = this.engine.pointer("hb_blob_create", new MemoryLayout[]{P,I,I,P,P}, memory, bytes.length, 1, NULL, NULL);
++            final MemorySegment hbFace;
++            try { hbFace = this.engine.pointer("hb_face_create", new MemoryLayout[]{P,I}, blob, 0); }
++            finally { this.engine.run("hb_blob_destroy", new MemoryLayout[]{P}, blob); }
++            try {
++                this.font = this.engine.pointer("hb_font_create", new MemoryLayout[]{P}, hbFace);
++                if (this.font.address() == 0) throw new IOException("Cannot create OreUI shaping font");
++                final var gpos = this.engine.pointer("hb_face_reference_table", new MemoryLayout[]{P,I}, hbFace, 0x47504f53);
++                try {
++                    this.gpos = this.engine.integer("hb_blob_get_length", new MemoryLayout[]{P}, gpos) != 0;
++                    this.kern = this.gpos || (this.face.face_flags() & FreeType.FT_FACE_FLAG_KERNING) != 0;
++                }
++                finally { this.engine.run("hb_blob_destroy", new MemoryLayout[]{P}, gpos); }
++            } finally { this.engine.run("hb_face_destroy", new MemoryLayout[]{P}, hbFace); }
++            final var metrics = this.face.size().metrics();
++            this.engine.run("hb_font_set_scale", new MemoryLayout[]{P,I,I}, this.font,
++                    (int) ((metrics.x_scale() * this.face.units_per_EM() + 0x8000) >> 16),
++                    (int) ((metrics.y_scale() * this.face.units_per_EM() + 0x8000) >> 16));
++            this.functions = this.engine.pointer("hb_font_funcs_create", new MemoryLayout[0]);
++            this.register("nominal", "nominal_glyph", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, ADDRESS, ADDRESS));
++            this.register("advance", "glyph_h_advance", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, ADDRESS));
++            this.register("extents", "glyph_extents", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, ADDRESS, ADDRESS));
++            this.register("contour", "glyph_contour_point", FunctionDescriptor.of(JAVA_INT, ADDRESS, ADDRESS, JAVA_INT, JAVA_INT, ADDRESS, ADDRESS, ADDRESS));
++            this.engine.run("hb_font_funcs_make_immutable", new MemoryLayout[]{P}, this.functions);
++            this.engine.run("hb_font_set_funcs", new MemoryLayout[]{P,P,P,P}, this.font, this.functions, NULL, NULL);
++        } catch (final IOException | RuntimeException | Error failure) {
++            try { this.close(); } catch (final RuntimeException | Error cleanup) { failure.addSuppressed(cleanup); }
++            throw failure;
++        } catch (final ReflectiveOperationException failure) {
++            this.close();
++            throw new IOException("Cannot initialize OreUI font callbacks", failure);
++        }
++    }
++
++    private void register(final String method, final String suffix, final FunctionDescriptor descriptor) throws ReflectiveOperationException {
++        final var handle = MethodHandles.lookup().findVirtual(OreUiFont.class, method, descriptor.toMethodType()).bindTo(this);
++        final var stub = Linker.nativeLinker().upcallStub(handle, descriptor, this.callbacks);
++        this.engine.run("hb_font_funcs_set_" + suffix + "_func", new MemoryLayout[]{P,P,P,P}, this.functions, stub, NULL, NULL);
++    }
++
++    private int nominal(final MemorySegment font, final MemorySegment data, final int codepoint, final MemorySegment output, final MemorySegment user) {
++        try {
++            final int glyph = FreeType.FT_Get_Char_Index(this.face, codepoint);
++            output.reinterpret(4).set(JAVA_INT, 0, glyph);
++            return glyph == 0 ? 0 : 1;
++        } catch (final Throwable failure) { this.failure = failure; return 0; }
++    }
++
++    private int advance(final MemorySegment font, final MemorySegment data, final int glyph, final MemorySegment user) {
++        try (var stack = MemoryStack.stackPush()) {
++            final var value = stack.mallocCLong(1);
++            if (FreeType.FT_Get_Advance(this.face, glyph, 2, value) != 0) throw new IllegalStateException("Invalid OreUI glyph advance");
++            return (int) ((value.get(0) + 0x200) >> 10);
++        } catch (final Throwable failure) { this.failure = failure; return 0; }
++    }
++
++    private int extents(final MemorySegment font, final MemorySegment data, final int glyph, final MemorySegment output, final MemorySegment user) {
++        try {
++            if (FreeType.FT_Load_Glyph(this.face, glyph, 2) != 0) throw new IllegalStateException("Invalid OreUI glyph extents");
++            final var metrics = this.face.glyph().metrics();
++            final var value = output.reinterpret(16);
++            value.set(JAVA_INT, 0, (int) metrics.horiBearingX()); value.set(JAVA_INT, 4, (int) metrics.horiBearingY());
++            value.set(JAVA_INT, 8, (int) metrics.width()); value.set(JAVA_INT, 12, (int) -metrics.height());
++            return 1;
++        } catch (final Throwable failure) { this.failure = failure; return 0; }
++    }
++
++    private int contour(final MemorySegment font, final MemorySegment data, final int glyph, final int index,
++                        final MemorySegment x, final MemorySegment y, final MemorySegment user) {
++        try {
++            if (FreeType.FT_Load_Glyph(this.face, glyph, 2) != 0) throw new IllegalStateException("Invalid OreUI glyph contour");
++            final var slot = this.face.glyph();
++            if (slot.format() != FreeType.FT_GLYPH_FORMAT_OUTLINE || index < 0 || index >= slot.outline().n_points()) return 0;
++            final var point = slot.outline().points().get(index);
++            x.reinterpret(4).set(JAVA_INT, 0, (int) point.x()); y.reinterpret(4).set(JAVA_INT, 0, (int) point.y());
++            return 1;
++        } catch (final Throwable failure) { this.failure = failure; return 0; }
++    }
++
++    /** Clusters index Unicode codepoints in the supplied text, not UTF-16 code units. */
++    public Run shape(final String text, final String language) throws IOException {
++        return this.shape(text, language, false);
++    }
++
++    /** Nominal coverage remains separate from shaping substitutions and ordinary measurement. */
++    public int[] glyphs(final int[] scalars) throws IOException {
++        synchronized (this.engine) {
++            this.requireOpen();
++            if (scalars.length > MAX_GLYPHS) throw new IOException("OreUI text exceeds shaping limits");
++            final int[] glyphs = new int[scalars.length];
++            for (int index = 0; index < scalars.length; index++) {
++                final int scalar = scalars[index];
++                if (!Character.isValidCodePoint(scalar) || scalar >= 0xd800 && scalar <= 0xdfff)
++                    throw new IOException("Invalid OreUI Unicode scalar");
++                glyphs[index] = FreeType.FT_Get_Char_Index(this.face, scalar);
++            }
++            return glyphs;
++        }
++    }
++
++    /** Per-Unicode-scalar advances for the ordinary Cohtml measurement path, separate from a shaped draw run. */
++    public float[] ordinaryAdvances(final String text, final String language) throws IOException {
++        synchronized (this.engine) {
++            this.requireOpen();
++            final int[] codepoints = codepoints(text, language);
++            final float[] advances = new float[codepoints.length];
++            if (this.gpos && codepoints.length >= 2) {
++                final var run = this.shape(text, language, true);
++                int previous = -1;
++                for (final var glyph : run.glyphs()) {
++                    final int cluster = glyph.cluster();
++                    if (cluster < 0 || cluster >= advances.length) throw new IOException("Invalid OreUI measurement cluster");
++                    final float advance = glyph.advanceX() / 64F;
++                    advances[cluster] = cluster == previous ? advance + advances[cluster] : advance;
++                    previous = cluster;
++                }
++            } else {
++                final int[] glyphs = this.glyphs(codepoints);
++                for (int index = 0; index < codepoints.length; index++) {
++                    if (FreeType.FT_Load_Glyph(this.face, glyphs[index], 10) != 0)
++                        throw new IOException("Invalid OreUI measurement glyph");
++                    advances[index] = this.face.glyph().advance().x() / 64F;
++                }
++                if (this.kern && !this.gpos && glyphs.length >= 2) {
++                    final int space = FreeType.FT_Get_Char_Index(this.face, ' ');
++                    try (var stack = MemoryStack.stackPush()) {
++                        final var vector = FT_Vector.calloc(stack);
++                        for (int index = 0; index < glyphs.length - 1; index++) {
++                            if (glyphs[index] == space || glyphs[index + 1] == space) continue;
++                            if (FreeType.FT_Get_Kerning(this.face, glyphs[index], glyphs[index + 1], 0, vector) != 0)
++                                throw new IOException("Invalid OreUI measurement kerning");
++                            advances[index] += vector.x() / 64F;
++                        }
++                    }
++                }
++            }
++            return advances;
++        }
++    }
++
++    private static int[] codepoints(final String text, final String language) throws IOException {
++        if (text.length() > MAX_GLYPHS * 2 || language.length() > 128) throw new IOException("OreUI text exceeds shaping limits");
++        final int[] codepoints = text.codePoints().toArray();
++        if (codepoints.length > MAX_GLYPHS) throw new IOException("OreUI text exceeds shaping limits");
++        return codepoints;
++    }
++
++    private Run shape(final String text, final String language, final boolean ordinary) throws IOException {
++        synchronized (this.engine) {
++            this.requireOpen();
++            final int[] codepoints = codepoints(text, language);
++            final var buffer = this.engine.pointer("hb_buffer_create", new MemoryLayout[0]);
++            try (var arena = Arena.ofConfined()) {
++                this.engine.run("hb_buffer_add_utf32", new MemoryLayout[]{P,P,I,I,I}, buffer,
++                        arena.allocateFrom(JAVA_INT, codepoints), codepoints.length, 0, -1);
++                final var locale = this.engine.pointer("hb_language_from_string", new MemoryLayout[]{P,I}, arena.allocateFrom(language), -1);
++                this.engine.run("hb_buffer_set_language", new MemoryLayout[]{P,P}, buffer, locale);
++                this.engine.run("hb_buffer_guess_segment_properties", new MemoryLayout[]{P}, buffer);
++                final int featureCount = ordinary ? ADVANCE_FEATURES.length : 1;
++                final var features = arena.allocate(16L * featureCount, 4);
++                for (int index = 0; index < featureCount; index++) {
++                    int tag = 0;
++                    for (int character = 0; character < 4; character++) tag = (tag << 8) | ADVANCE_FEATURES[index].charAt(character);
++                    final long offset = index * 16L;
++                    features.set(JAVA_INT, offset, tag);
++                    features.set(JAVA_INT, offset + 4, index == 0 && this.kern ? 1 : 0);
++                    features.set(JAVA_INT, offset + 8, 0); features.set(JAVA_INT, offset + 12, -1);
++                }
++                this.engine.run("hb_shape", new MemoryLayout[]{P,P,P,I}, this.font, buffer, features, featureCount);
++                this.check();
++                final var count = arena.allocate(JAVA_INT);
++                final var infos = this.engine.pointer("hb_buffer_get_glyph_infos", new MemoryLayout[]{P,P}, buffer, count);
++                final int length = count.get(JAVA_INT, 0);
++                final var positions = this.engine.pointer("hb_buffer_get_glyph_positions", new MemoryLayout[]{P,P}, buffer, count);
++                if (length < 0 || length > MAX_GLYPHS || length != count.get(JAVA_INT, 0)) throw new IOException("Invalid OreUI shaping output");
++                final var glyphInfo = infos.reinterpret(length * 20L);
++                final var glyphPositions = positions.reinterpret(length * 20L);
++                final List<Glyph> glyphs = new ArrayList<>(length);
++                long advanceX = 0, advanceY = 0;
++                for (int index = 0; index < length; index++) {
++                    final long offset = index * 20L;
++                    final var glyph = new Glyph(glyphInfo.get(JAVA_INT, offset), glyphInfo.get(JAVA_INT, offset + 8),
++                            glyphPositions.get(JAVA_INT, offset), glyphPositions.get(JAVA_INT, offset + 4),
++                            glyphPositions.get(JAVA_INT, offset + 8), glyphPositions.get(JAVA_INT, offset + 12));
++                    glyphs.add(glyph); advanceX += glyph.advanceX; advanceY += glyph.advanceY;
++                }
++                return new Run(this.engine.integer("hb_buffer_get_direction", new MemoryLayout[]{P}, buffer),
++                        this.engine.integer("hb_buffer_get_script", new MemoryLayout[]{P}, buffer), List.copyOf(glyphs), advanceX, advanceY);
++            } finally { this.engine.run("hb_buffer_destroy", new MemoryLayout[]{P}, buffer); }
++        }
++    }
++
++    public Raster raster(final int glyph) throws IOException {
++        synchronized (this.engine) {
++            this.requireOpen();
++            if (glyph < 0 || glyph >= this.face.num_glyphs() || FreeType.FT_Load_Glyph(this.face, glyph, 10) != 0)
++                throw new IOException("Invalid OreUI raster glyph");
++            final var slot = this.face.glyph();
++            final int advance = (int) slot.advance().x();
++            if (FreeType.FT_Render_Glyph(slot, FreeType.FT_RENDER_MODE_NORMAL) != 0) throw new IOException("Cannot render OreUI glyph");
++            final var bitmap = slot.bitmap();
++            final int width = bitmap.width(), height = bitmap.rows(), pitch = bitmap.pitch();
++            if (width == 0 || height == 0) return new Raster(0, 0, 0, slot.bitmap_left(), slot.bitmap_top(), advance, new byte[0]);
++            if (width < 0 || height < 0 || width > 2048 || height > 2048 || pitch < width || pitch > 8192
++                    || bitmap.pixel_mode() != FreeType.FT_PIXEL_MODE_GRAY) throw new IOException("Unsupported OreUI glyph bitmap");
++            final byte[] pixels = new byte[width * height];
++            final var source = bitmap.buffer(pitch * height);
++            for (int y = 0; y < height; y++) source.get(y * pitch, pixels, y * width, width);
++            return new Raster(width, height, width, slot.bitmap_left(), slot.bitmap_top(), advance, pixels);
++        }
++    }
++
++    private void requireOpen() {
++        this.engine.requireOpen();
++        if (this.closed) throw new IllegalStateException("OreUI font is closed");
++    }
++
++    private void check() throws IOException {
++        if (this.failure != null) throw new IOException("OreUI font callback failed", this.failure);
++    }
++
++    @Override
++    public void close() {
++        synchronized (this.engine) {
++            if (this.closed) return;
++            this.closed = true;
++            try {
++                if (this.font.address() != 0) this.engine.run("hb_font_destroy", new MemoryLayout[]{P}, this.font);
++            } finally {
++                try { if (this.functions.address() != 0) this.engine.run("hb_font_funcs_destroy", new MemoryLayout[]{P}, this.functions); }
++                finally {
++                    this.callbacks.close();
++                    if (this.face != null) FreeType.FT_Done_Face(this.face);
++                    if (this.library != 0) FreeType.FT_Done_FreeType(this.library);
++                    this.data.close();
++                    this.engine.retired(this);
++                }
++            }
++        }
++    }
++
++    public VerticalMetrics verticalMetrics() { return this.verticalMetrics; }
++
++    /** Normalized native face metrics, independent of the glyph cache generation height. */
++    public record VerticalMetrics(float ascenderY, float descenderY, float lineGap) {
++        /** The caller resolves CSS units and font fitting. A null height retains normal font spacing. */
++        public LineMetrics line(final float pixels, final Float lineHeight) throws IOException {
++            if (!Float.isFinite(pixels) || pixels <= 0 || lineHeight != null && (!Float.isFinite(lineHeight) || lineHeight < 0))
++                throw new IOException("Invalid OreUI line size");
++            final float ascent = this.ascenderY * pixels, descent = this.descenderY * pixels, gap = this.lineGap * pixels;
++            final float span = (float) Math.ceil((descent - ascent) + gap);
++            final float leading = lineHeight == null ? 0F : (float) Math.ceil(lineHeight) - span;
++            final float baseline = round((leading + gap) * .5F - ascent);
++            final float advance = round(leading + span);
++            if (!Float.isFinite(baseline) || !Float.isFinite(advance)) throw new IOException("Invalid OreUI line metrics");
++            return new LineMetrics(baseline, advance);
++        }
++
++        private static float round(final float value) {
++            return (float) Math.copySign(Math.floor(Math.abs((double) value) + .5), value);
++        }
++    }
++    public record LineMetrics(float baselineOffset, float advance) { }
++    public record Glyph(int index, int cluster, int advanceX, int advanceY, int offsetX, int offsetY) { }
++    public record Run(int direction, int script, List<Glyph> glyphs, long advanceX, long advanceY) { }
++    public record Raster(int width, int height, int stride, int left, int top, int advance, byte[] pixels) { }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiFonts.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiFonts.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7eb9c4bdb0210bd107eba9adb16d3ed9685579d0
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiFonts.java
+@@ -0,0 +1,89 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.List;
++
++/** Ordered font assignment for the ordinary native path, before line construction and draw shaping. */
++public record OreUiFonts(List<Glyph> glyphs) {
++    public OreUiFonts { glyphs = List.copyOf(glyphs); }
++    public record Glyph(int scalar, int index, int font, float advance) { }
++
++    public interface Font {
++        int[] glyphs(int[] scalars) throws IOException;
++        float[] advances(int[] scalars) throws IOException;
++    }
++
++    /** Null entries retain the positions of unavailable native font families. */
++    public static OreUiFonts assign(final OreUiCharacters text, final List<? extends Font> supplied) throws IOException {
++        final List<? extends Font> fonts = new ArrayList<>(supplied);
++        final int[] scalars = text.scalars();
++        if (scalars.length > 16384 || fonts.size() > 32) throw new IOException("OreUI font assignment exceeds limits");
++        final int[] glyphs = new int[scalars.length], selected = new int[scalars.length];
++        final float[] advances = new float[scalars.length];
++        for (int index = 0; index < fonts.size(); index++) {
++            final var font = fonts.get(index);
++            if (font == null) continue;
++            for (int start = 0; start < scalars.length;) {
++                while (start < scalars.length && glyphs[start] != 0) start++;
++                int end = start;
++                while (end < scalars.length && glyphs[end] == 0) end++;
++                if (start == end) break;
++                final int[] span = Arrays.copyOfRange(scalars, start, end);
++                final int[] mapped = font.glyphs(span);
++                requireGlyphs(mapped, span.length);
++                // Measure the whole unresolved span before the next font fills any remaining holes.
++                final float[] measured = font.advances(span);
++                requireAdvances(measured, span.length);
++                System.arraycopy(mapped, 0, glyphs, start, span.length);
++                System.arraycopy(measured, 0, advances, start, span.length);
++                Arrays.fill(selected, start, end, index);
++                start = end;
++            }
++        }
++        for (int index = 0; index < scalars.length; index++) {
++            if (!whitespace(scalars[index])) continue;
++            if (index > 0 && index + 1 < scalars.length && selected[index - 1] == selected[index + 1]
++                    && selected[index] != selected[index + 1]) {
++                final int candidate = selected[index + 1];
++                final var font = fonts.get(candidate);
++                if (font != null) {
++                    final int[] scalar = {scalars[index]};
++                    final int[] mapped = font.glyphs(scalar);
++                    requireGlyphs(mapped, 1);
++                    if (mapped[0] != 0) {
++                        final float[] measured = font.advances(scalar);
++                        requireAdvances(measured, 1);
++                        selected[index] = candidate;
++                        advances[index] = measured[0];
++                    }
++                }
++            }
++            glyphs[index] = -1;
++        }
++        final List<Glyph> result = new ArrayList<>(scalars.length);
++        for (int index = 0; index < scalars.length; index++)
++            result.add(new Glyph(scalars[index], glyphs[index], selected[index], advances[index]));
++        return new OreUiFonts(result);
++    }
++
++    private static boolean whitespace(final int scalar) {
++        return scalar == 0 || scalar == '\t' || scalar == '\n' || scalar == 0xb || scalar == 0xc || scalar == ' ';
++    }
++
++    private static void requireGlyphs(final int[] values, final int count) throws IOException {
++        if (values == null || values.length != count) throw new IOException("Invalid OreUI glyph coverage");
++        for (final int value : values) if (value < 0) throw new IOException("Invalid OreUI glyph index");
++    }
++
++    private static void requireAdvances(final float[] values, final int count) throws IOException {
++        if (values == null || values.length != count) throw new IOException("Invalid OreUI font advances");
++        for (final float value : values) if (!Float.isFinite(value)) throw new IOException("Invalid OreUI font advance");
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiGlyphs.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiGlyphs.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..de2fa50d82c498b59033788195ad373f1680de9c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiGlyphs.java
+@@ -0,0 +1,205 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import com.mojang.blaze3d.platform.NativeImage;
++import com.mojang.blaze3d.systems.RenderSystem;
++import com.mojang.blaze3d.vertex.VertexConsumer;
++import net.minecraft.client.gui.GuiPipeline;
++import com.mojang.renderpearl.api.textures.GpuSampler;
++import com.viaversion.viafabricplus.bedrock.injection.mixin.features.screen.GuiGraphicsExtractorAccess;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.client.gui.navigation.ScreenRectangle;
++import net.minecraft.client.gui.render.TextureSetup;
++import net.minecraft.client.renderer.state.gui.GuiElementRenderState;
++import com.viaversion.viafabricplus.bedrock.render.BedrockDynamicTexture;
++import net.minecraft.resources.Identifier;
++import org.joml.Matrix3x2f;
++import org.joml.Matrix3x2fc;
++
++/** Append-only atlas slots remain valid while GUI extraction queues later glyphs in the same frame. */
++public final class OreUiGlyphs implements AutoCloseable {
++    private static final int MAX_BYTES = 16 * 1024 * 1024;
++    private final Map<Key, Entry> entries = new HashMap<>();
++    private final List<Page> pages = new ArrayList<>();
++    private int allocatedBytes;
++    private boolean closed;
++
++    /** Resolves the native baseline within a line box before applying glyph bearings and cache scale. */
++    public OreUiFont.LineMetrics drawLine(final GuiGraphicsExtractor graphics, final OreUiText.Prepared text,
++                                         final float x, final float top, final float displayPixels, final Float lineHeight,
++                                         final Tint tint, final GpuSampler sampler, final boolean linearTint) throws IOException {
++        if (!Float.isFinite(top)) throw new IOException("Invalid OreUI line origin");
++        final var metrics = text.lineMetrics(displayPixels, lineHeight);
++        this.drawRun(graphics, text, x, top + metrics.baselineOffset(), displayPixels, tint, sampler, linearTint);
++        return metrics;
++    }
++
++    /** Draws one shaped line at an already resolved baseline; wrapping and fallback belong to layout. */
++    public void drawRun(final GuiGraphicsExtractor graphics, final OreUiText.Prepared text,
++                        final float x, final float baseline, final float displayPixels, final Tint tint,
++                        final GpuSampler sampler, final boolean linearTint) throws IOException {
++        if (this.closed) throw new IllegalStateException("OreUI glyph atlas is closed");
++        if (!Float.isFinite(displayPixels) || displayPixels <= 0 || text.pixels() <= 0 || text.shapingPixels() <= 0)
++            throw new IOException("Invalid OreUI text scale");
++        final float imageScale = displayPixels / text.pixels();
++        final float shapeScale = displayPixels / text.shapingPixels();
++        long penX = 0, penY = 0;
++        for (final var glyph : text.run().glyphs()) {
++            final var image = text.images().get(glyph.index());
++            if (image == null) throw new IOException("Prepared OreUI run has no image for this glyph");
++            final var raster = image.raster();
++            if (raster.width() != 0 && raster.height() != 0) {
++                final var field = image.distance();
++                final int width = field == null ? raster.width() : field.width();
++                final int height = field == null ? raster.height() : field.height();
++                final int paddingX = (width - raster.width()) / 2, paddingY = (height - raster.height()) / 2;
++                // Keep the native operation order: add the shaped origin, then the scaled cache bearing.
++                final float left = (penX + glyph.offsetX()) / 64F * shapeScale + x + (raster.left() - paddingX) * imageScale;
++                final float top = (baseline - (penY + glyph.offsetY()) / 64F * shapeScale) - (raster.top() + paddingY) * imageScale;
++                this.draw(graphics, text, glyph.index(), new Quad(left, top, left + width * imageScale,
++                        top + height * imageScale, imageScale, tint), sampler, linearTint);
++            }
++            penX += glyph.advanceX(); penY += glyph.advanceY();
++        }
++    }
++
++    /** Placement, coverage and sampling come from the caller's resolved native text run. */
++    public void draw(final GuiGraphicsExtractor graphics, final OreUiText.Prepared text, final int glyph,
++                     final Quad quad, final GpuSampler sampler, final boolean linearTint) throws IOException {
++        if (this.closed) throw new IllegalStateException("OreUI glyph atlas is closed");
++        RenderSystem.assertOnRenderThread();
++        quad.validate();
++        final var image = text.images().get(glyph);
++        if (image == null) throw new IOException("Prepared OreUI run has no image for this glyph");
++        if (image.raster().width() == 0 || image.raster().height() == 0) return;
++        final var pose = new Matrix3x2f(graphics.pose());
++        final var scissor = graphics.scissorStack.peek();
++        final int left = (int) Math.floor(quad.left), top = (int) Math.floor(quad.top);
++        var bounds = new ScreenRectangle(left, top, (int) Math.ceil(quad.right) - left, (int) Math.ceil(quad.bottom) - top).transformMaxBounds(pose);
++        if (scissor != null) bounds = bounds.intersection(scissor);
++        if (bounds == null || bounds.width() == 0 || bounds.height() == 0) return;
++        final var key = new Key(text.source(), text.face().file(), text.pixels(), text.sdf(), glyph);
++        var entry = this.entries.get(key);
++        if (entry == null) {
++            entry = this.upload(image);
++            this.entries.put(key, entry);
++        }
++        final var setup = TextureSetup.singleTexture(entry.page.texture.textureView(), sampler);
++        ((GuiGraphicsExtractorAccess) (Object) graphics).bedrockGuiState().addGlyphToCurrentLayer(new Draw(
++                OreUiPipeline.get(text.sdf(), linearTint), setup, pose, scissor, bounds, entry, quad));
++    }
++
++    private Entry upload(final OreUiText.Image image) throws IOException {
++        final var raster = image.raster();
++        final var field = image.distance();
++        final int width = field == null ? raster.width() : field.width();
++        final int height = field == null ? raster.height() : field.height();
++        final int stride = field == null ? raster.stride() : field.stride();
++        final byte[] source = field == null ? raster.pixels() : field.pixels();
++        Page page = null;
++        for (final var candidate : this.pages) if (candidate.admit(width, height)) { page = candidate; break; }
++        if (page == null) {
++            int side = 512;
++            while (side < width + 2 || side < height + 2) side *= 2;
++            if (side > 2048 || this.allocatedBytes + side * side * 4 > MAX_BYTES) throw new IOException("OreUI glyph atlas exceeds the texture budget");
++            page = new Page(side);
++            this.pages.add(page); this.allocatedBytes += side * side * 4;
++            if (!page.admit(width, height)) throw new IOException("OreUI glyph does not fit its atlas page");
++        }
++        final int x = page.x, y = page.y;
++        try (var upload = new NativeImage(width, height, true)) {
++            final var pixels = upload.getPixelBytes();
++            final var retained = page.texture.getPixels().getPixelBytes();
++            for (int row = 0; row < height; row++) {
++                for (int column = 0; column < width; column++) {
++                    final int value = Byte.toUnsignedInt(source[row * stride + column]);
++                    final int offset = (row * width + column) * 4;
++                    pixels.put(offset, (byte) value); pixels.put(offset + 1, (byte) 0); pixels.put(offset + 2, (byte) 0); pixels.put(offset + 3, (byte) 255);
++                    final int target = ((y + row) * page.side + x + column) * 4;
++                    retained.put(target, (byte) value); retained.put(target + 1, (byte) 0); retained.put(target + 2, (byte) 0); retained.put(target + 3, (byte) 255);
++                }
++            }
++            upload.writeToGpuTexture(RenderSystem.getDevice().createCommandEncoder(), page.texture.getTexture(), 0, 0, x, y);
++        }
++        page.x += width + 2; page.rowHeight = Math.max(page.rowHeight, height + 2);
++        return new Entry(page, x, y, width, height);
++    }
++
++    @Override
++    public void close() {
++        if (this.closed) return;
++        this.closed = true;
++        final var retiring = List.copyOf(this.pages);
++        this.entries.clear(); this.pages.clear(); this.allocatedBytes = 0;
++        final Runnable dispose = () -> {
++            RuntimeException failure = null;
++            for (final var page : retiring) {
++                try { Minecraft.getInstance().getTextureManager().release(page.id); }
++                catch (final RuntimeException cleanup) {
++                    if (failure == null) failure = cleanup;
++                    else failure.addSuppressed(cleanup);
++                }
++            }
++            if (failure != null) throw failure;
++        };
++        if (RenderSystem.isOnRenderThread()) dispose.run();
++        else Minecraft.getInstance().execute(dispose);
++    }
++
++    private static final class Page {
++        private final Identifier id = Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "oreui/atlas/" + UUID.randomUUID());
++        private final int side;
++        private final BedrockDynamicTexture texture;
++        private int x = 1, y = 1, rowHeight;
++        private Page(final int side) {
++            this.side = side;
++            this.texture = new BedrockDynamicTexture(this.id::toString, new NativeImage(side, side, true));
++            try { Minecraft.getInstance().getTextureManager().registerProvider(this.id, this.texture); }
++            catch (final RuntimeException | Error failure) { this.texture.close(); throw failure; }
++        }
++        private boolean admit(final int width, final int height) {
++            if (width + 2 > this.side || height + 2 > this.side) return false;
++            if (this.x + width + 1 <= this.side) return this.y + height + 1 <= this.side;
++            if (this.y + this.rowHeight + height + 1 > this.side) return false;
++            this.x = 1; this.y += this.rowHeight; this.rowHeight = 0;
++            return true;
++        }
++    }
++
++    private record Key(OreUiAssets source, String file, int pixels, boolean sdf, int glyph) { }
++    private record Entry(Page page, int x, int y, int width, int height) { }
++    public record Tint(float red, float green, float blue, float alpha) { }
++    public record Quad(float left, float top, float right, float bottom, float coverage, Tint tint) {
++        private void validate() throws IOException {
++            if (!Float.isFinite(this.left) || !Float.isFinite(this.top) || !Float.isFinite(this.right) || !Float.isFinite(this.bottom)
++                    || this.right <= this.left || this.bottom <= this.top || !Float.isFinite(this.coverage) || this.coverage <= 0 || this.tint == null)
++                throw new IOException("Invalid OreUI glyph geometry");
++            for (final float channel : new float[]{this.tint.red, this.tint.green, this.tint.blue, this.tint.alpha})
++                if (!Float.isFinite(channel) || channel < 0 || channel > 1) throw new IOException("Invalid OreUI glyph tint");
++        }
++    }
++    private record Draw(GuiPipeline pipeline, TextureSetup textureSetup, Matrix3x2fc pose, ScreenRectangle scissorArea,
++                        ScreenRectangle bounds, Entry entry, Quad quad) implements GuiElementRenderState {
++        @Override public void buildVertices(final VertexConsumer vertices) {
++            this.vertex(vertices, this.quad.left, this.quad.top, this.entry.x, this.entry.y);
++            this.vertex(vertices, this.quad.left, this.quad.bottom, this.entry.x, this.entry.y + this.entry.height);
++            this.vertex(vertices, this.quad.right, this.quad.bottom, this.entry.x + this.entry.width, this.entry.y + this.entry.height);
++            this.vertex(vertices, this.quad.right, this.quad.top, this.entry.x + this.entry.width, this.entry.y);
++        }
++        private void vertex(final VertexConsumer target, final float x, final float y, final int u, final int v) {
++            target.addVertexWith2DPose(this.pose, x, y).setUv(this.quad.tint.blue, this.quad.tint.alpha)
++                    .setUv1(u, v).setUv3(this.quad.tint.red, this.quad.tint.green).setLineWidth(this.quad.coverage);
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiLines.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiLines.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c6a9563c46f86c26e65b63e71581aa564dc8bb43
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiLines.java
+@@ -0,0 +1,235 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/** Ordinary line construction after text preprocessing and font selection. */
++public record OreUiLines(List<Line> lines, float width, float height) {
++    public OreUiLines { lines = List.copyOf(lines); }
++
++    /** Ranges index supplied Unicode scalars, including consumed spaces and explicit line endings. */
++    public record Fragment(int start, int end, int font, float x, float baseline, float width, float height) { }
++    /** A mixed-font line retains each fragment's own baseline. The summary uses its first fragment. */
++    public record Line(int start, int end, float x, float baseline, float width, float height, boolean hardBreak,
++                       List<Fragment> fragments) {
++        public Line { fragments = List.copyOf(fragments); }
++        public Line(final int start, final int end, final float x, final float baseline, final float width,
++                    final float height, final boolean hardBreak) {
++            this(start, end, x, baseline, width, height, hardBreak, start == end && !hardBreak ? List.of()
++                    : List.of(new Fragment(start, end, 1, x, baseline, width, height)));
++        }
++    }
++    /** Equal identities share one native face. Zero represents an unavailable face. */
++    public record Font(int identity, OreUiFont.LineMetrics metrics) { }
++    public enum WhiteSpace { NORMAL, NO_WRAP, PRE, PRE_WRAP }
++    public enum OverflowWrap { NORMAL, BREAK_WORD, ANYWHERE }
++    public enum Alignment { LEFT, RIGHT, CENTER }
++
++    public static OreUiLines layout(final int[] scalars, final float[] advances, final OreUiFont.LineMetrics metrics,
++                                    final float availableWidth, final float indent, final float letterSpacing,
++                                    final WhiteSpace whitespace, final OverflowWrap wrap,
++                                    final Alignment alignment, final boolean fillAvailable) {
++        return layout(scalars, advances, new int[scalars.length], List.of(new Font(1, metrics)), availableWidth,
++                indent, letterSpacing, whitespace, wrap, alignment, fillAvailable);
++    }
++
++    public static OreUiLines layout(final int[] scalars, final float[] advances, final int[] fontMap, final List<Font> supplied,
++                                    final float availableWidth, final float indent, final float letterSpacing,
++                                    final WhiteSpace whitespace, final OverflowWrap wrap,
++                                    final Alignment alignment, final boolean fillAvailable) {
++        return layout(scalars, advances, fontMap, supplied, availableWidth, indent, letterSpacing, whitespace, wrap,
++                alignment, fillAvailable, 0F);
++    }
++
++    /** The preprocessing reserve adjusts row bounds before alignment without changing fragment advances. */
++    public static OreUiLines layout(final int[] scalars, final float[] advances, final int[] fontMap, final List<Font> supplied,
++                                    final float availableWidth, final float indent, final float letterSpacing,
++                                    final WhiteSpace whitespace, final OverflowWrap wrap,
++                                    final Alignment alignment, final boolean fillAvailable, final float trailingAdvance) {
++        final List<Font> fonts = List.copyOf(supplied);
++        if (scalars.length > 16384 || advances.length != scalars.length || fontMap.length != scalars.length
++                || fonts.isEmpty() || fonts.size() > 32 || !Float.isFinite(availableWidth)
++                || availableWidth < 0 || !Float.isFinite(indent) || !Float.isFinite(letterSpacing) || !Float.isFinite(trailingAdvance))
++            throw new IllegalArgumentException("Invalid OreUI line bounds");
++        for (final var font : fonts) {
++            if (!Float.isFinite(font.metrics.baselineOffset()) || !Float.isFinite(font.metrics.advance()) || font.metrics.advance() < 0)
++                throw new IllegalArgumentException("Invalid OreUI line metrics");
++        }
++        final float[] tracked = new float[advances.length + 1];
++        for (int index = 0; index < advances.length; index++) {
++            if (!Float.isFinite(advances[index]) || fontMap[index] < 0 || fontMap[index] >= fonts.size())
++                throw new IllegalArgumentException("Invalid OreUI character advance or font");
++            tracked[index] = advances[index] + (index < advances.length - 1 ? letterSpacing : 0F);
++            if (!Float.isFinite(tracked[index])) throw new IllegalArgumentException("Invalid OreUI tracked advance");
++        }
++        final var state = new Builder(scalars, fontMap, fonts, availableWidth, indent, whitespace);
++        for (; state.index <= scalars.length; state.index++) {
++            final int scalar = state.index == scalars.length ? '\n' : scalars[state.index];
++            final boolean space = space(scalar), hardBreak = scalar == '\n';
++            final boolean word = !space && !hardBreak && scalar != '\r';
++            final boolean fontChange = (word || space) && state.fontAt(state.index).identity != state.font;
++            if (word && state.wordStart < 0) state.wordStart = state.index;
++            final float wordWidth = state.wordWidth(tracked);
++            final boolean breakWord = wrap == OverflowWrap.BREAK_WORD && wordWidth > availableWidth;
++            if (space || hardBreak || breakWord || wrap == OverflowWrap.ANYWHERE || fontChange) {
++                if (state.wordStart >= 0) {
++                    final float combined = state.currentWidth + state.pendingSpace + wordWidth;
++                    if (state.remaining < state.x + combined && (whitespace == WhiteSpace.NORMAL || whitespace == WhiteSpace.PRE_WRAP)) {
++                        state.flushLine(false);
++                        state.start = state.wordStart;
++                        state.end = state.index;
++                        state.currentWidth = wordWidth;
++                        state.refreshFont();
++                    } else {
++                        state.currentWidth = combined;
++                        state.end = state.index;
++                        state.pendingSpace = 0;
++                    }
++                    if (breakWord && state.end - state.start > 1) {
++                        state.end--;
++                        state.currentWidth -= tracked[state.index - 1];
++                        state.flushLine(false);
++                        state.index--;
++                        final int previous = scalars[state.index];
++                        if (!space(previous) && previous != '\r' && previous != '\n') state.wordStart = state.index;
++                        continue;
++                    }
++                }
++                if (word) state.wordStart = state.index;
++                else {
++                    state.wordStart = -1;
++                    if (space) state.pendingSpace += tracked[state.index];
++                }
++                if (fontChange) state.flushFragment(false);
++                if (hardBreak) state.flushLine(true);
++            }
++        }
++        if (Math.abs(trailingAdvance) > .001F) {
++            for (int index = 0; index < state.lines.size(); index++) {
++                final var line = state.lines.get(index);
++                final float available = index == 0 ? availableWidth - indent : availableWidth;
++                final float limit = available <= line.width ? line.width : available;
++                final float reserved = line.width + trailingAdvance;
++                final float adjusted = reserved <= limit ? reserved : limit;
++                state.lines.set(index, new Line(line.start, line.end, line.x, line.baseline, adjusted, line.height,
++                        line.hardBreak, line.fragments));
++            }
++        }
++        float width = 0F;
++        boolean softWrap = false;
++        for (int index = 0; index < state.lines.size(); index++) {
++            final var line = state.lines.get(index);
++            if (index == 0 || line.width() > width) width = line.width();
++            if (index < state.lines.size() - 1 && !line.hardBreak()) softWrap = true;
++        }
++        final float overflow = Math.max(0F, width - availableWidth);
++        final float alignmentWidth = width < availableWidth && fillAvailable && softWrap ? availableWidth : width;
++        final List<Line> aligned = new ArrayList<>(state.lines.size());
++        for (final var line : state.lines) {
++            float offset = 0F;
++            if (!line.fragments.isEmpty() && alignment != Alignment.LEFT && Math.abs(line.width - alignmentWidth) > .001F) {
++                offset = Math.max(0F, (alignmentWidth - overflow) - line.width);
++                if (alignment == Alignment.CENTER) offset *= .5F;
++            }
++            if (offset == 0F) { aligned.add(line); continue; }
++            final List<Fragment> fragments = new ArrayList<>(line.fragments.size());
++            for (final var fragment : line.fragments) fragments.add(new Fragment(fragment.start, fragment.end, fragment.font,
++                    offset + fragment.x, fragment.baseline, fragment.width, fragment.height));
++            aligned.add(new Line(line.start, line.end, offset + line.x, line.baseline, line.width, line.height, line.hardBreak, fragments));
++        }
++        return new OreUiLines(aligned, width, state.height);
++    }
++
++    private static boolean space(final int scalar) {
++        return scalar == 0 || scalar == '\t' || scalar == 0xb || scalar == 0xc || scalar == ' ';
++    }
++
++    private static final class Builder {
++        private final List<Line> lines = new ArrayList<>();
++        private final List<Fragment> fragments = new ArrayList<>();
++        private final int[] scalars, fontMap;
++        private final List<Font> fonts;
++        private final float width, indent;
++        private final WhiteSpace whitespace;
++        private int wordStart = -1, index, start, end, font;
++        private int measuredStart = -1, measuredEnd;
++        private float measuredWidth;
++        private float remaining, currentWidth, pendingSpace, height, x, baseline, fragmentHeight, rowWidth, rowHeight;
++
++        private Builder(final int[] scalars, final int[] fontMap, final List<Font> fonts,
++                        final float width, final float indent, final WhiteSpace whitespace) {
++            this.scalars = scalars; this.fontMap = fontMap; this.fonts = fonts;
++            this.width = width; this.indent = indent; this.whitespace = whitespace;
++            this.remaining = width - indent;
++            if (!this.refreshFont() && scalars.length == 0) {
++                final var fallback = fonts.stream().filter(value -> value.identity != 0).findFirst()
++                        .orElseThrow(() -> new IllegalArgumentException("No OreUI font for an empty line"));
++                this.font = fallback.identity;
++                this.baseline = fallback.metrics.baselineOffset();
++                this.fragmentHeight = fallback.metrics.advance();
++                // The original empty-input path retains this seed before forcing the final fragment.
++                this.fragments.add(new Fragment(0, 0, this.font, 0F, this.baseline, 0F, this.fragmentHeight));
++            }
++        }
++
++        private Font fontAt(final int index) { return this.fonts.get(index < this.fontMap.length ? this.fontMap[index] : 0); }
++
++        private boolean refreshFont() {
++            final var selected = this.fontAt(this.start);
++            if (selected.identity == this.font) return false;
++            this.font = selected.identity;
++            this.baseline = this.height + selected.metrics.baselineOffset();
++            this.fragmentHeight = selected.metrics.advance();
++            return true;
++        }
++
++        private float wordWidth(final float[] advances) {
++            if (this.wordStart < 0) return advances[this.index];
++            if (this.measuredStart != this.wordStart || this.measuredEnd > this.index) {
++                this.measuredStart = this.measuredEnd = this.wordStart;
++                this.measuredWidth = 0F;
++            }
++            while (this.measuredEnd < this.index) this.measuredWidth += advances[this.measuredEnd++];
++            return this.measuredWidth;
++        }
++
++        private void flushFragment(final boolean force) {
++            final int requested = this.wordStart < 0 ? this.index : this.wordStart;
++            final boolean advanced = this.end < requested;
++            if (advanced) this.end = requested;
++            if (this.start == this.end && !force) return;
++            if (advanced && (this.whitespace == WhiteSpace.PRE || this.whitespace == WhiteSpace.PRE_WRAP)) {
++                this.currentWidth += Math.min(Math.max(0F, this.remaining - this.currentWidth), Math.max(0F, this.pendingSpace));
++            }
++            if (force && this.index != this.scalars.length) this.end++;
++            this.fragments.add(new Fragment(this.start, this.end, this.font, this.x, this.baseline, this.currentWidth, this.fragmentHeight));
++            this.rowHeight = Math.max(this.rowHeight, this.fragmentHeight);
++            this.rowWidth = this.currentWidth + this.rowWidth;
++            this.start = this.end;
++            this.x = this.currentWidth + this.x;
++            this.currentWidth = 0F;
++            this.refreshFont();
++        }
++
++        private void flushLine(final boolean hardBreak) {
++            this.flushFragment(hardBreak);
++            if (this.indent == 0F && this.fragments.isEmpty()) return;
++            if (this.fragments.isEmpty()) this.lines.add(new Line(0, 0, 0F, 0F, this.rowWidth, this.rowHeight, hardBreak, List.of()));
++            else {
++                final var first = this.fragments.getFirst(); final var last = this.fragments.getLast();
++                this.lines.add(new Line(first.start, last.end, first.x, first.baseline, this.rowWidth, this.rowHeight, hardBreak, this.fragments));
++            }
++            this.height = this.rowHeight + this.height;
++            this.fragments.clear(); this.rowWidth = this.rowHeight = 0F;
++            this.x = 0F;
++            this.baseline = this.height + this.fontAt(this.start).metrics.baselineOffset();
++            this.pendingSpace = 0F;
++            this.remaining = this.width;
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiPipeline.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiPipeline.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4113eedf503aa141682bac3e334b8fcf9a411a5e
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiPipeline.java
+@@ -0,0 +1,56 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import net.minecraft.client.gui.GuiPipeline;
++import com.mojang.blaze3d.vertex.DefaultVertexFormat;
++import com.mojang.renderpearl.api.GpuFormat;
++import com.mojang.renderpearl.api.pipeline.BlendFunction;
++import com.mojang.renderpearl.api.pipeline.ColorTargetState;
++import com.mojang.blaze3d.pipeline.RenderPipeline;
++import com.mojang.blaze3d.vertex.VertexFormat;
++import java.util.Optional;
++import net.minecraft.resources.Identifier;
++
++/** Dedicated GUI vertex payload: float tint and coverage, pixel atlas coordinates, and native text programs. */
++public final class OreUiPipeline {
++    private static final GuiPipeline[][] PIPELINES = {{create(false, false), create(false, true)},
++            {create(true, false), create(true, true)}};
++    private OreUiPipeline() { }
++
++    public static GuiPipeline get(final boolean sdf, final boolean linearTint) {
++        return PIPELINES[sdf ? 1 : 0][linearTint ? 1 : 0];
++    }
++
++    private static GuiPipeline create(final boolean sdf, final boolean linearTint) {
++        return GuiPipeline.of(() -> build(sdf, linearTint));
++    }
++
++    private static RenderPipeline build(final boolean sdf, final boolean linearTint) {
++        final var original = GuiPipeline.TEXTURED.pipeline();
++        final var format = VertexFormat.builder(0)
++                .addAttribute(DefaultVertexFormat.POSITION_SEMANTIC_NAME, GpuFormat.RGB32_FLOAT)
++                .addAttribute(DefaultVertexFormat.UV0_SEMANTIC_NAME, GpuFormat.RG32_FLOAT)
++                .addAttribute(DefaultVertexFormat.UV1_SEMANTIC_NAME, GpuFormat.RG16_SINT)
++                .addAttribute(DefaultVertexFormat.UV3_SEMANTIC_NAME, GpuFormat.RG32_FLOAT)
++                .addAttribute(DefaultVertexFormat.LINE_WIDTH_SEMANTIC_NAME, GpuFormat.R32_FLOAT).build();
++        final var colors = original.getColorTargetStates().stream().map(color -> new ColorTargetState(
++                Optional.of(BlendFunction.TRANSLUCENT_PREMULTIPLIED_ALPHA), color.writeMask())).toArray(ColorTargetState[]::new);
++        final var snippet = new RenderPipeline.Snippet(original.getShaders(), Optional.of(original.getShaderDefines()),
++                Optional.of(original.getBindGroupLayouts()), colors, colors.length, Optional.ofNullable(original.getDepthStencilState()),
++                Optional.of(original.getPolygonMode()), Optional.of(original.isCull()),
++                original.getVertexFormatBindings().toArray(VertexFormat[]::new), Optional.of(original.getPrimitiveTopology()), original.pushConstantSize());
++        final var builder = RenderPipeline.builder(snippet)
++                .withLocation(Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "pipeline/oreui_font/"
++                        + (sdf ? "sdf" : "bitmap") + (linearTint ? "/linear" : "/encoded")))
++                .withVertexShader(Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "core/bedrock_oreui_font"))
++                .withFragmentShader(Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "core/bedrock_oreui_font"))
++                .withVertexBinding(0, format);
++        if (sdf) builder.withShaderDefine("OREUI_SDF");
++        if (linearTint) builder.withShaderDefine("OREUI_LINEAR_TINT");
++        return builder.build();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiShaper.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiShaper.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..19688889b997de0b4517d9ec56273c41ac21e592
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiShaper.java
+@@ -0,0 +1,180 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import com.google.gson.JsonParser;
++import java.io.IOException;
++import java.io.InputStream;
++import java.lang.foreign.Arena;
++import java.lang.foreign.FunctionDescriptor;
++import java.lang.foreign.Linker;
++import java.lang.foreign.MemoryLayout;
++import java.lang.foreign.MemorySegment;
++import java.lang.foreign.SymbolLookup;
++import java.lang.invoke.MethodHandle;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.security.MessageDigest;
++import java.security.NoSuchAlgorithmException;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.HexFormat;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Set;
++import static java.lang.foreign.ValueLayout.ADDRESS;
++import static java.lang.foreign.ValueLayout.JAVA_INT;
++
++/** Owns a compatible shaping engine without changing LWJGL's process-global HarfBuzz selection. */
++public final class OreUiShaper implements AutoCloseable {
++    static final int MAX_FONTS = 32;
++    static final MemoryLayout P = ADDRESS, I = JAVA_INT;
++    static final MemorySegment NULL = MemorySegment.NULL;
++    private static final int MAX_LIBRARY_BYTES = 16 * 1024 * 1024;
++    private static final String RESOURCE = "/assets/viafabricplus-bedrock/oreui-shaper/";
++    private final Arena arena = Arena.ofShared();
++    private final SymbolLookup symbols;
++    private final Map<String, MethodHandle> calls = new HashMap<>();
++    private final Set<OreUiFont> fonts = new HashSet<>();
++    private final Path temporary;
++    private boolean closed;
++
++    /** The path entry point is also used by native-boundary integration tests. */
++    OreUiShaper(final Path library) throws IOException { this(library, null); }
++
++    private OreUiShaper(final Path library, final Path temporary) throws IOException {
++        this.temporary = temporary;
++        try {
++            this.symbols = SymbolLookup.libraryLookup(library.toAbsolutePath(), this.arena);
++            final String version = this.pointer("hb_version_string", new MemoryLayout[0]).reinterpret(64).getString(0);
++            if (!version.equals("14.3.0")) throw new IOException("Incompatible OreUI shaping engine: " + version);
++        } catch (final IOException | RuntimeException | Error failure) {
++            this.arena.close();
++            throw failure;
++        }
++    }
++
++    public static OreUiShaper bundled() throws IOException {
++        final String platform = platform();
++        final String root = RESOURCE + platform + "/";
++        final String library = platform.startsWith("windows-") ? "stackanvil_oreui_harfbuzz.dll"
++                : platform.startsWith("macos-") ? "libstackanvil_oreui_harfbuzz.dylib" : "libstackanvil_oreui_harfbuzz.so";
++        final byte[] bytes;
++        try {
++            final var manifest = JsonParser.parseString(new String(resource(root + "manifest.json", 8192), StandardCharsets.UTF_8)).getAsJsonObject();
++            if (manifest.get("format").getAsInt() != 1 || !manifest.get("engine").getAsString().equals("HarfBuzz")
++                    || !manifest.get("version").getAsString().equals("14.3.0")
++                    || !manifest.get("target").getAsString().equals("Bedrock 1.26.60.5 OreUI")
++                    || !(manifest.get("platform").getAsString() + "-" + manifest.get("architecture").getAsString()).equals(platform)
++                    || !manifest.get("library").getAsString().equals(library)) throw new IOException("Invalid OreUI engine identity");
++            bytes = resource(root + library, MAX_LIBRARY_BYTES);
++            if (!digest(bytes).equals(manifest.get("sha256").getAsString())) throw new IOException("OreUI engine checksum mismatch");
++        } catch (final RuntimeException invalid) { throw new IOException("Invalid OreUI engine manifest", invalid); }
++        final Path directory = Files.createTempDirectory("viafabricplus-oreui-");
++        final Path extracted = directory.resolve(library);
++        try {
++            Files.write(extracted, bytes);
++            return new OreUiShaper(extracted, directory);
++        } catch (final IOException | RuntimeException | Error failure) {
++            try { Files.deleteIfExists(extracted); Files.deleteIfExists(directory); }
++            catch (final IOException cleanup) { failure.addSuppressed(cleanup); }
++            throw failure;
++        }
++    }
++
++    static String platform() throws IOException {
++        final String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
++        final String system = os.startsWith("windows") ? "windows" : os.startsWith("mac") ? "macos" : os.startsWith("linux") ? "linux" : "";
++        final String architecture = switch (System.getProperty("os.arch", "").toLowerCase(Locale.ROOT)) {
++            case "amd64", "x86_64" -> "x64";
++            case "aarch64", "arm64" -> "arm64";
++            default -> "";
++        };
++        if (system.isEmpty() || architecture.isEmpty()) throw new IOException("Unsupported OreUI engine platform");
++        return system + "-" + architecture;
++    }
++
++    private static byte[] resource(final String path, final int limit) throws IOException {
++        try (InputStream input = OreUiShaper.class.getResourceAsStream(path)) {
++            if (input == null) throw new IOException("Missing bundled OreUI resource: " + path);
++            final byte[] bytes = input.readNBytes(limit + 1);
++            if (bytes.length == 0 || bytes.length > limit) throw new IOException("Invalid bundled OreUI resource size");
++            return bytes;
++        }
++    }
++
++    private static String digest(final byte[] bytes) {
++        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)); }
++        catch (final NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
++    }
++
++    public synchronized OreUiFont font(final byte[] bytes, final int pixels) throws IOException {
++        this.requireOpen();
++        if (this.fonts.size() >= MAX_FONTS) throw new IOException("Too many active OreUI font faces");
++        final var font = new OreUiFont(this, bytes, pixels);
++        this.fonts.add(font);
++        return font;
++    }
++
++    void retired(final OreUiFont font) { this.fonts.remove(font); }
++
++    void requireOpen() {
++        if (this.closed) throw new IllegalStateException("OreUI shaping engine is closed");
++    }
++
++    private Object call(final String name, final MemoryLayout result, final MemoryLayout[] arguments, final Object[] values) {
++        this.requireOpen();
++        final var handle = this.calls.computeIfAbsent(name, key -> Linker.nativeLinker().downcallHandle(this.symbols.findOrThrow(key),
++                result == null ? FunctionDescriptor.ofVoid(arguments) : FunctionDescriptor.of(result, arguments)));
++        try { return handle.invokeWithArguments(values); }
++        catch (final RuntimeException | Error failure) { throw failure; }
++        catch (final Throwable failure) { throw new IllegalStateException("OreUI native call failed: " + name, failure); }
++    }
++
++    MemorySegment pointer(final String name, final MemoryLayout[] arguments, final Object... values) {
++        return (MemorySegment) this.call(name, P, arguments, values);
++    }
++
++    int integer(final String name, final MemoryLayout[] arguments, final Object... values) {
++        return (int) this.call(name, I, arguments, values);
++    }
++
++    void run(final String name, final MemoryLayout[] arguments, final Object... values) {
++        this.call(name, null, arguments, values);
++    }
++
++    @Override
++    public synchronized void close() throws IOException {
++        if (this.closed) return;
++        Throwable failure = null;
++        for (final var font : Set.copyOf(this.fonts)) {
++            try { font.close(); }
++            catch (final RuntimeException | Error error) {
++                if (failure == null) failure = error; else failure.addSuppressed(error);
++            }
++        }
++        this.closed = true;
++        this.calls.clear();
++        try {
++            this.arena.close();
++        } catch (final RuntimeException | Error error) {
++            if (failure == null) failure = error; else failure.addSuppressed(error);
++        }
++        try {
++            if (this.temporary != null) {
++                try (var entries = Files.list(this.temporary)) {
++                    for (final Path entry : entries.toList()) Files.deleteIfExists(entry);
++                } finally { Files.deleteIfExists(this.temporary); }
++            }
++        } catch (final IOException | RuntimeException | Error error) {
++            if (failure == null) failure = error; else failure.addSuppressed(error);
++        }
++        if (failure instanceof IOException error) throw error;
++        if (failure instanceof RuntimeException error) throw error;
++        if (failure instanceof Error error) throw error;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiText.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiText.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..654ac41a69907755f8c5f898648ac9957fe3af1b
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiText.java
+@@ -0,0 +1,144 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.LinkedHashMap;
++import java.util.Map;
++
++/** Prepares shaped glyph IDs and cache images together, before the screen submits their geometry. */
++public final class OreUiText implements AutoCloseable {
++    private static final int MAX_IMAGE_BYTES = 16 * 1024 * 1024;
++    private final OreUiAssets assets;
++    private final OreUiShaper engine;
++    private final LinkedHashMap<FontKey, OreUiFont> fonts = new LinkedHashMap<>(32, .75F, true);
++    private final LinkedHashMap<ImageKey, Image> images = new LinkedHashMap<>(512, .75F, true);
++    private int imageBytes;
++    private boolean closed;
++
++    OreUiText(final OreUiAssets assets, final OreUiShaper engine) { this.assets = assets; this.engine = engine; }
++
++    public static OreUiText bundled() throws IOException {
++        final var assets = OreUiAssets.bundled();
++        return new OreUiText(assets, OreUiShaper.bundled());
++    }
++
++    public OreUiAssets assets() { return this.assets; }
++
++    /** Shaping keeps its own integer rounding, independently of the retained cache generation height. */
++    /** Uses the target Windows host's ordinary outline-font defaults, without per-run render overrides. */
++    public Prepared prepareDefault(final OreUiAssets.Face face, final int displayPixels,
++                                   final String text, final String language) throws IOException {
++        final boolean sdf = face != null && !face.sdfOff() && displayPixels >= 10;
++        return this.prepare(face, sdf ? 52 : displayPixels, displayPixels, sdf, text, language);
++    }
++
++    /** The ordinary layout path measures per-scalar advances before line construction and letter spacing. */
++    public synchronized float[] ordinaryAdvances(final OreUiAssets.Face face, final int pixels,
++                                                final String text, final String language) throws IOException {
++        if (this.closed || pixels < 1 || pixels > 1024 || !this.assets.faces().contains(face))
++            throw new IOException("Invalid OreUI measurement font");
++        return this.font(face, pixels).ordinaryAdvances(text, language);
++    }
++
++    /** Resolve each face's display line metrics without preparing draw glyphs or cache images. */
++    public synchronized OreUiFont.LineMetrics lineMetrics(final OreUiAssets.Face face, final int pixels,
++                                                         final Float lineHeight) throws IOException {
++        if (this.closed || pixels < 1 || pixels > 1024 || !this.assets.faces().contains(face))
++            throw new IOException("Invalid OreUI metrics font");
++        return this.font(face, pixels).verticalMetrics().line(pixels, lineHeight);
++    }
++
++    /** The caller resolves the native face list and chooses the ordinary, non-bidi layout path. */
++    public synchronized OreUiFonts ordinaryFonts(final List<OreUiAssets.Face> faces, final int pixels,
++                                                 final OreUiCharacters text, final String language) throws IOException {
++        if (this.closed || pixels < 1 || pixels > 1024 || faces.size() > 32 || language.length() > 128)
++            throw new IOException("Invalid OreUI font assignment");
++        final List<OreUiFonts.Font> fonts = new ArrayList<>(faces.size());
++        for (final var face : faces) {
++            if (face == null) { fonts.add(null); continue; }
++            this.assets.font(face);
++            fonts.add(new OreUiFonts.Font() {
++                @Override public int[] glyphs(final int[] scalars) throws IOException {
++                    return OreUiText.this.font(face, pixels).glyphs(scalars);
++                }
++                @Override public float[] advances(final int[] scalars) throws IOException {
++                    return OreUiText.this.font(face, pixels).ordinaryAdvances(new String(scalars, 0, scalars.length), language);
++                }
++            });
++        }
++        return OreUiFonts.assign(text, fonts);
++    }
++
++    public synchronized Prepared prepare(final OreUiAssets.Face face, final int pixels, final int shapingPixels, final boolean sdf,
++                                         final String text, final String language) throws IOException {
++        if (this.closed) throw new IllegalStateException("OreUI text resources are closed");
++        if (pixels < 1 || pixels > 2048 || shapingPixels < 1 || shapingPixels > 2048
++                || sdf && (face.sdfOff() || pixels != 52)) throw new IOException("Invalid OreUI cache mode");
++        // An alias must belong to the selected immutable source bundle even on a cache hit.
++        this.assets.font(face);
++        final OreUiFont.Run run = this.font(face, shapingPixels).shape(text, language);
++        final var key = new FontKey(face.file(), pixels);
++        final var font = this.font(face, pixels);
++        final Map<Integer, Image> selected = new LinkedHashMap<>();
++        long selectedBytes = 0;
++        for (final var glyph : run.glyphs()) {
++            if (selected.containsKey(glyph.index())) continue;
++            final var imageKey = new ImageKey(key, glyph.index(), sdf);
++            var image = this.images.get(imageKey);
++            if (image == null) {
++                final var raster = font.raster(glyph.index());
++                final var distance = sdf && raster.width() > 0 && raster.height() > 0
++                        ? OreUiDistanceField.generate(raster.pixels(), raster.width(), raster.height(), raster.stride()) : null;
++                image = new Image(raster, distance);
++                final int bytes = image.bytes();
++                if (bytes > MAX_IMAGE_BYTES) throw new IOException("OreUI glyph exceeds the image budget");
++                while (!this.images.isEmpty() && (this.images.size() >= 512 || this.imageBytes + bytes > MAX_IMAGE_BYTES)) {
++                    this.imageBytes -= this.images.remove(this.images.firstEntry().getKey()).bytes();
++                }
++                this.images.put(imageKey, image); this.imageBytes += bytes;
++            }
++            selectedBytes += image.bytes();
++            if (selectedBytes > MAX_IMAGE_BYTES) throw new IOException("OreUI text exceeds the image budget");
++            selected.put(glyph.index(), image);
++        }
++        return new Prepared(this.assets, face, pixels, shapingPixels, sdf, run, Map.copyOf(selected), font.verticalMetrics());
++    }
++
++    private OreUiFont font(final OreUiAssets.Face face, final int pixels) throws IOException {
++        final var key = new FontKey(face.file(), pixels);
++        var font = this.fonts.get(key);
++        if (font == null) {
++            final byte[] bytes = this.assets.font(face);
++            if (this.fonts.size() == OreUiShaper.MAX_FONTS) this.fonts.remove(this.fonts.firstEntry().getKey()).close();
++            font = this.engine.font(bytes, pixels);
++            this.fonts.put(key, font);
++        }
++        return font;
++    }
++
++    @Override
++    public synchronized void close() throws IOException {
++        if (this.closed) return;
++        this.closed = true;
++        try { this.engine.close(); }
++        finally { this.fonts.clear(); this.images.clear(); this.imageBytes = 0; }
++    }
++
++    private record FontKey(String file, int pixels) { }
++    private record ImageKey(FontKey font, int glyph, boolean sdf) { }
++    public record Prepared(OreUiAssets source, OreUiAssets.Face face, int pixels, int shapingPixels, boolean sdf,
++                           OreUiFont.Run run, Map<Integer, Image> images, OreUiFont.VerticalMetrics verticalMetrics) {
++        public OreUiFont.LineMetrics lineMetrics(final float pixels, final Float lineHeight) throws IOException {
++            return this.verticalMetrics.line(pixels, lineHeight);
++        }
++    }
++    public record Image(OreUiFont.Raster raster, OreUiDistanceField.Field distance) {
++        int bytes() { return this.raster.pixels().length + (this.distance == null ? 0 : this.distance.pixels().length); }
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiAnimationTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiAnimationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..09d097d12de088e6ac86cd8c3e3b45390f37d9cb
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiAnimationTest.java
+@@ -0,0 +1,76 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import java.awt.image.BufferedImage;
++import java.awt.image.IndexColorModel;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.util.Arrays;
++import javax.imageio.IIOImage;
++import javax.imageio.ImageIO;
++import javax.imageio.ImageTypeSpecifier;
++import javax.imageio.metadata.IIOMetadataNode;
++import javax.imageio.stream.MemoryCacheImageOutputStream;
++import org.junit.jupiter.api.Assumptions;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++class OreUiAnimationTest {
++    static byte[] animation() throws IOException {
++        final var bytes = new ByteArrayOutputStream();
++        final var writer = ImageIO.getImageWritersByFormatName("gif").next();
++        try (var output = new MemoryCacheImageOutputStream(bytes)) {
++            writer.setOutput(output); writer.prepareWriteSequence(null);
++            final var colors = new IndexColorModel(2, 4, new byte[]{0, -1, 0, 0}, new byte[]{0, 0, 0, -1}, new byte[]{0, 0, -1, 0}, 0);
++            final String[] disposal = {"doNotDispose", "restoreToPrevious", "restoreToBackgroundColor", "doNotDispose"};
++            final int[][] pixels = {{1, 0}, {0, 2}, {3, 0}, {0, 2}};
++            for (int i = 0; i < pixels.length; i++) {
++                final var image = new BufferedImage(2, 1, BufferedImage.TYPE_BYTE_INDEXED, colors);
++                image.getRaster().setSamples(0, 0, 2, 1, 0, pixels[i]);
++                final var metadata = writer.getDefaultImageMetadata(ImageTypeSpecifier.createFromRenderedImage(image), null);
++                final var tree = (IIOMetadataNode) metadata.getAsTree("javax_imageio_gif_image_1.0");
++                final var control = (IIOMetadataNode) tree.getElementsByTagName("GraphicControlExtension").item(0);
++                control.setAttribute("disposalMethod", disposal[i]); control.setAttribute("delayTime", Integer.toString((i + 1) * 10));
++                control.setAttribute("transparentColorFlag", "TRUE"); control.setAttribute("transparentColorIndex", "0");
++                metadata.setFromTree("javax_imageio_gif_image_1.0", tree);
++                writer.writeToSequence(new IIOImage(image, null, metadata), null);
++            }
++            writer.endWriteSequence(); output.flush();
++        } finally { writer.dispose(); }
++        return bytes.toByteArray();
++    }
++
++    @Test void restoresTransparentBackgroundAndPreviousFramesAtOriginalDeliveryBoundaries() throws Exception {
++        final var animation = OreUiAnimation.decode(animation());
++        assertArrayEquals(new int[]{0xffff0000, 0}, animation.frame(0).argb());
++        assertSame(animation.frame(0), animation.frame(99));
++        assertArrayEquals(new int[]{0xffff0000, 0xff0000ff}, animation.frame(100).argb());
++        assertArrayEquals(new int[]{0xff00ff00, 0}, animation.frame(300).argb());
++        assertArrayEquals(new int[]{0, 0xff0000ff}, animation.frame(600).argb());
++        assertSame(animation.frame(0), animation.frame(1000));
++        final int[] external = animation.frame(0).argb(); external[0] = 0;
++        assertEquals(0xffff0000, animation.frame(0).argb()[0]);
++    }
++
++    @Test void rejectsAnOversizedCanvasBeforeAllocatingDecodedFrames() throws Exception {
++        final byte[] bytes = animation();
++        bytes[6] = 0; bytes[7] = 8; bytes[8] = 0; bytes[9] = 8;
++        assertThrows(IOException.class, () -> OreUiAnimation.decode(bytes));
++        assertThrows(IOException.class, () -> OreUiAnimation.decode(Arrays.copyOf(bytes, 13)));
++    }
++
++    @Test void decodesTheAcquiredNativeSpinnerWithoutReplacingItsFramesOrDurations() throws Exception {
++        final var assets = OreUiAssets.bundled();
++        final String path = "hbui/assets/animation-074ed0ba8c16bb30e36c.gif";
++        Assumptions.assumeTrue(assets.images().contains(path), "Regenerated native OreUI images are required");
++        final var animation = OreUiAnimation.decode(assets.image(path));
++        assertEquals(28, animation.width()); assertEquals(28, animation.height());
++        assertEquals(10, animation.frames().size()); assertEquals(1000, animation.durationMillis());
++        for (final var frame : animation.frames()) assertEquals(100, frame.durationMillis());
++        assertFalse(Arrays.equals(animation.frame(0).argb(), animation.frame(100).argb()));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiAssetsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiAssetsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..39a2ce0ab8312961cbd9ba50425856b5050f5aa8
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiAssetsTest.java
+@@ -0,0 +1,62 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.util.HexFormat;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipOutputStream;
++import org.junit.jupiter.api.Test;
++import org.tukaani.xz.LZMA2Options;
++import org.tukaani.xz.XZOutputStream;
++import static org.junit.jupiter.api.Assertions.*;
++
++class OreUiAssetsTest {
++    private static final String IMAGE = "hbui/assets/animation-ab.gif";
++    private static Map<String, byte[]> files() throws Exception {
++        final Map<String, byte[]> files = new LinkedHashMap<>();
++        files.put("oreui.json", ("{\"format\":1,\"version\":\"1.26.60.5\",\"stylesheet\":\"hbui/gameplay-ab.css\","
++                + "\"fonts\":[{\"family\":\"Fixture\",\"file\":\"hbui/fonts/minimal.ttf\",\"weight\":400,\"style\":\"normal\",\"sdf\":\"default\"}],"
++                + "\"images\":[\"" + IMAGE + "\"]}").getBytes(StandardCharsets.UTF_8));
++        files.put("NOTICE.txt", new byte[]{1}); files.put("hbui/gameplay-ab.css", new byte[]{1});
++        files.put("hbui/fonts/minimal.ttf", new byte[]{1}); files.put(IMAGE, OreUiAnimationTest.animation());
++        return files;
++    }
++    private static OreUiAssets read(final Map<String, byte[]> files) throws Exception {
++        final var output = new ByteArrayOutputStream();
++        try (var zip = new ZipOutputStream(new XZOutputStream(output, new LZMA2Options()))) {
++            for (final var file : files.entrySet()) { zip.putNextEntry(new ZipEntry(file.getKey())); zip.write(file.getValue()); zip.closeEntry(); }
++        }
++        final byte[] bytes = output.toByteArray();
++        final var manifest = new JsonObject(); manifest.addProperty("format", 1); manifest.addProperty("version", "1.26.60.5");
++        manifest.addProperty("size", bytes.length); manifest.addProperty("sha256", HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)));
++        return OreUiAssets.read(bytes, manifest);
++    }
++    @Test void exposesOnlyRegisteredImagesWithoutAllowingCallersToMutateTheBundle() throws Exception {
++        final var files = files(); final var assets = read(files);
++        final byte[] copy = assets.image(IMAGE); copy[0] = 0;
++        assertArrayEquals(files.get(IMAGE), assets.image(IMAGE));
++        assertThrows(IOException.class, () -> assets.image("hbui/fonts/minimal.ttf"));
++        assertThrows(UnsupportedOperationException.class, () -> assets.images().clear());
++    }
++    @Test void refusesUnregisteredMissingAndMalformedImagesDespiteAValidOuterChecksum() throws Exception {
++        final var files = files(); final byte[] image = files.remove(IMAGE);
++        assertThrows(IOException.class, () -> read(files));
++        files.put(IMAGE, image);
++        final var descriptor = JsonParser.parseString(new String(files.get("oreui.json"), StandardCharsets.UTF_8)).getAsJsonObject();
++        descriptor.remove("images"); files.put("oreui.json", descriptor.toString().getBytes(StandardCharsets.UTF_8));
++        assertThrows(IOException.class, () -> read(files));
++        files.put("oreui.json", files().get("oreui.json")); files.put(IMAGE, new byte[]{1, 2, 3});
++        assertThrows(IOException.class, () -> read(files));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiBoxTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiBoxTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f96d7cbf88108e8670f8ea7d9caf946b002dc56a
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiBoxTest.java
+@@ -0,0 +1,39 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++class OreUiBoxTest {
++    @Test
++    void appliesBordersAndPaddingBeforeSnappingThePaintedContent() {
++        final var bounds = new OreUiBox(.4F, .4F, 10.4F, 20.4F);
++        final var insets = new OreUiBox.Insets(.4F, .4F, .4F, .4F);
++        assertEquals(new OreUiBox(1F, 1F, 9F, 19F), bounds.content(insets, insets, true));
++        final var raw = bounds.content(insets, insets, false);
++        assertEquals(1.2F, raw.x()); assertEquals(1.2F, raw.y());
++        assertEquals(8.799999F, raw.width()); assertEquals(18.8F, raw.height());
++    }
++
++    @Test
++    void retainsTheSignedFractionWhenRoundingDimensions() {
++        // Original 1.26.60.5 content-box controls. Rounding absolute edges gives a different width.
++        assertEquals(new OreUiBox(-2F, -1F, 2F, 2F), new OreUiBox(-1.5F, -.5F, 1F, 1F).snapped());
++    }
++
++    @Test
++    void snapsTheContentOriginBeforeAddingTheCachedTextBaseline() throws Exception {
++        final var bounds = new OreUiBox(480F, 498.4F, 320F, 48F);
++        final var border = new OreUiBox.Insets(2F, 2F, 2F, 2F);
++        final var padding = new OreUiBox.Insets(20F, 20F, 8F, 8F);
++        final var content = bounds.content(border, padding, true);
++        final var metrics = new OreUiFont.VerticalMetrics(-.99F, .25F, 0F).line(20F, 24F);
++        assertEquals(new OreUiBox(502F, 508F, 276F, 28F), content);
++        assertEquals(527F, content.y() + metrics.baselineOffset());
++        assertEquals(527.4F, bounds.content(border, padding, false).y() + metrics.baselineOffset());
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiCharactersTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiCharactersTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..199dcb535c88ae6b717339a22c2e7833f72938e3
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiCharactersTest.java
+@@ -0,0 +1,60 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonParser;
++import java.nio.charset.StandardCharsets;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++class OreUiCharactersTest {
++    @Test
++    void preservesNativeSourceOffsetsAcrossNewlinesSupplementaryCharactersAndCollapsedWhitespace() throws Exception {
++        try (var stream = OreUiCharactersTest.class.getResourceAsStream("/oreui/native-characters-2225.json")) {
++            final var fixture = JsonParser.parseString(new String(stream.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
++            for (final var entry : fixture.getAsJsonArray("cases")) {
++                final var sample = entry.getAsJsonObject();
++                final String source = sample.get("source").getAsString();
++                final var result = OreUiCharacters.prepare(source, OreUiCharacters.LineEndings.values()[sample.get("mode").getAsInt()],
++                        OreUiLines.WhiteSpace.values()[sample.get("whitespace").getAsInt()], 20F, .4F);
++                assertArrayEquals(integers(sample.getAsJsonArray("scalars")), result.scalars(), sample.toString());
++                assertArrayEquals(integers(sample.getAsJsonArray("utf16Offsets")),
++                        result.characters().stream().mapToInt(OreUiCharacters.Scalar::sourceOffset).toArray(), sample.toString());
++                assertEquals(sample.get("trailingAdvance").getAsFloat(), result.trailingAdvance(), sample.toString());
++                assertEquals(source.length(), result.sourceOffset(result.characters().size()), sample.toString());
++            }
++        }
++    }
++
++    @Test
++    void wrapsTheCollapsedTextAndMapsItsSecondLineBackToTheOriginalSource() {
++        final var source = OreUiCharacters.prepare(" \ud83d\ude00\t\r\nB ", OreUiCharacters.LineEndings.NORMALIZE,
++                OreUiLines.WhiteSpace.NORMAL, 20F, .4F);
++        assertEquals("\ud83d\ude00 B", source.text());
++        final var layout = OreUiLines.layout(source.scalars(), new float[]{10F, 4F, 10F},
++                new OreUiFont.LineMetrics(20F, 24F), 15F, 0F, 0F, OreUiLines.WhiteSpace.NORMAL,
++                OreUiLines.OverflowWrap.NORMAL, OreUiLines.Alignment.LEFT, false);
++        assertEquals(2, layout.lines().size());
++        final var second = layout.lines().get(1);
++        assertEquals("B ", " \ud83d\ude00\t\r\nB ".substring(source.sourceOffset(second.start()), source.sourceOffset(second.end())));
++        assertEquals(48F, layout.height());
++    }
++
++    @Test
++    void rejectsUnpairedSurrogatesInsteadOfReplacingTheSourceCharacter() {
++        for (final String source : new String[]{"A\ud800", "\udc00B", "\ud800B"}) {
++            assertThrows(IllegalArgumentException.class, () -> OreUiCharacters.prepare(source,
++                    OreUiCharacters.LineEndings.NORMALIZE, OreUiLines.WhiteSpace.NORMAL, 20F, 0F));
++        }
++    }
++
++    private static int[] integers(final JsonArray values) {
++        final int[] result = new int[values.size()];
++        for (int index = 0; index < result.length; index++) result[index] = values.get(index).getAsInt();
++        return result;
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiFontTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiFontTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbb66fe2b5915441a41339e05805d33072131c1c
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiFontTest.java
+@@ -0,0 +1,228 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import java.io.IOException;
++import java.io.ByteArrayOutputStream;
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.util.Arrays;
++import java.util.HexFormat;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipOutputStream;
++import com.google.gson.JsonParser;
++import org.junit.jupiter.api.Test;
++import org.tukaani.xz.LZMA2Options;
++import org.tukaani.xz.XZOutputStream;
++import static org.junit.jupiter.api.Assertions.*;
++import static org.junit.jupiter.api.Assumptions.assumeTrue;
++
++class OreUiFontTest {
++    private static byte[] resource(final String name) throws IOException {
++        try (var input = OreUiFontTest.class.getResourceAsStream("/oreui/" + name)) {
++            assertNotNull(input);
++            return input.readAllBytes();
++        }
++    }
++
++    private static OreUiShaper engine() throws IOException {
++        assumeTrue(OreUiShaper.class.getResource("/assets/viafabricplus-bedrock/oreui-shaper/" + OreUiShaper.platform() + "/manifest.json") != null,
++                "Bundled native OreUI engine is required");
++        return OreUiShaper.bundled();
++    }
++
++    private static OreUiAssets assets() throws Exception { return assets("minimal.ttf"); }
++
++    private static OreUiAssets assets(final String fixture) throws Exception { return assets(fixture, null); }
++
++    private static OreUiAssets assets(final String fixture, final String fallback) throws Exception {
++        final var files = new LinkedHashMap<String, byte[]>();
++        files.put("oreui.json", ("{\"format\":1,\"version\":\"1.26.70.3\",\"stylesheet\":\"hbui/gameplay-0000.css\",\"fonts\":["
++                + "{\"family\":\"Fixture\",\"file\":\"hbui/fonts/minimal.ttf\",\"weight\":400,\"style\":\"normal\",\"sdf\":\"default\"},"
++                + "{\"family\":\"Fixture\",\"file\":\"hbui/fonts/minimal.ttf\",\"weight\":700,\"style\":\"normal\",\"sdf\":\"off\"}"
++                + (fallback == null ? "" : ",{\"family\":\"Fallback\",\"file\":\"hbui/fonts/fallback.ttf\",\"weight\":400,\"style\":\"normal\",\"sdf\":\"default\"}") + "]}"
++                ).getBytes(StandardCharsets.UTF_8));
++        files.put("hbui/gameplay-0000.css", "fixture".getBytes(StandardCharsets.UTF_8));
++        files.put("NOTICE.txt", "Authored test font".getBytes(StandardCharsets.UTF_8));
++        files.put("hbui/fonts/minimal.ttf", resource(fixture));
++        if (fallback != null) files.put("hbui/fonts/fallback.ttf", resource(fallback));
++        final var output = new ByteArrayOutputStream();
++        try (var zip = new ZipOutputStream(new XZOutputStream(output, new LZMA2Options()))) {
++            for (final var entry : files.entrySet()) {
++                zip.putNextEntry(new ZipEntry(entry.getKey())); zip.write(entry.getValue()); zip.closeEntry();
++            }
++        }
++        final byte[] bytes = output.toByteArray();
++        final String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
++        return OreUiAssets.read(bytes, JsonParser.parseString("{\"format\":1,\"version\":\"1.26.70.3\",\"size\":" + bytes.length
++                + ",\"sha256\":\"" + hash + "\"}").getAsJsonObject());
++    }
++
++    @Test
++    void measuresDisjointFontCoverageWithoutReplacingThePrimaryCharacters() throws Exception {
++        final var assets = assets("minimal.ttf", "fallback-coverage.ttf");
++        final var characters = OreUiCharacters.prepare("aBa", OreUiCharacters.LineEndings.NORMALIZE,
++                OreUiLines.WhiteSpace.NORMAL, 13F, 0F);
++        try (var text = new OreUiText(assets, engine())) {
++            final var result = text.ordinaryFonts(List.of(assets.faces().getFirst(), assets.faces().get(2)), 13, characters, "en");
++            assertEquals(List.of(new OreUiFonts.Glyph('a', 1, 0, 499F / 64F),
++                    new OreUiFonts.Glyph('B', 1, 1, 749F / 64F), new OreUiFonts.Glyph('a', 1, 0, 499F / 64F)), result.glyphs());
++            final float[] advances = new float[result.glyphs().size()];
++            final int[] fontMap = new int[advances.length];
++            for (int index = 0; index < advances.length; index++) {
++                advances[index] = result.glyphs().get(index).advance();
++                fontMap[index] = result.glyphs().get(index).font();
++            }
++            final var layout = OreUiLines.layout(characters.scalars(), advances, fontMap,
++                    List.of(new OreUiLines.Font(1, text.lineMetrics(assets.faces().getFirst(), 13, null)),
++                            new OreUiLines.Font(2, text.lineMetrics(assets.faces().get(2), 13, null))),
++                    18F, 0F, 0F, OreUiLines.WhiteSpace.NORMAL, OreUiLines.OverflowWrap.NORMAL, OreUiLines.Alignment.LEFT, false);
++            assertEquals(List.of(1, 2, 1), layout.lines().stream().map(line -> line.fragments().getFirst().font()).toList());
++            assertEquals(749F / 64F, layout.width());
++            assertEquals(42F, layout.height());
++        }
++    }
++
++    @Test
++    void keepsPrimaryGlyphsWhileSelectingNativeLocaleFallbackFaces() throws Exception {
++        assumeTrue(OreUiAssets.class.getResource("/assets/viafabricplus-bedrock/builtin_oreui.zip.xz") != null,
++                "Acquired native OreUI assets are required");
++        final var assets = OreUiAssets.bundled();
++        try (var stream = OreUiFontTest.class.getResourceAsStream("/oreui/native-locale-fonts-2225.json");
++             var text = new OreUiText(assets, engine())) {
++            final var fixture = JsonParser.parseString(new String(stream.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
++            for (final var entry : fixture.getAsJsonArray("cases")) {
++                final var sample = entry.getAsJsonObject();
++                final var faces = assets.regularFaces(sample.get("primaryFamily").getAsString(), sample.get("locale").getAsString());
++                final var families = sample.getAsJsonArray("families");
++                assertEquals(families.size(), faces.size(), sample.toString());
++                for (int index = 0; index < faces.size(); index++) {
++                    final String family = families.get(index).getAsString();
++                    if (family.equals("Unavailable")) assertNull(faces.get(index), sample.toString());
++                    else assertEquals(family, faces.get(index).family(), sample.toString());
++                }
++                final var characters = OreUiCharacters.prepare(sample.get("text").getAsString(),
++                        OreUiCharacters.LineEndings.NORMALIZE, OreUiLines.WhiteSpace.NORMAL, 16F, 0F);
++                final var assigned = text.ordinaryFonts(faces, 16, characters, "en");
++                assertArrayEquals(sample.getAsJsonArray("glyphs").asList().stream().mapToInt(value -> value.getAsInt()).toArray(),
++                        assigned.glyphs().stream().mapToInt(OreUiFonts.Glyph::index).toArray(), sample.toString());
++                assertArrayEquals(sample.getAsJsonArray("fonts").asList().stream().mapToInt(value -> value.getAsInt()).toArray(),
++                        assigned.glyphs().stream().mapToInt(OreUiFonts.Glyph::font).toArray(), sample.toString());
++            }
++        }
++    }
++
++    @Test
++    void measuresOrdinaryCharactersWithoutChangingLigaturesInDrawRuns() throws Exception {
++        final var assets = assets("ordinary-advances.ttf");
++        try (var text = new OreUiText(assets, engine())) {
++            final var face = assets.faces().getFirst();
++            assertEquals(1, text.prepareDefault(face, 13, "aa", "en").run().glyphs().size());
++            assertArrayEquals(new float[]{499F / 64F, 499F / 64F}, text.ordinaryAdvances(face, 13, "aa", "en"));
++            assertArrayEquals(new float[]{499F / 64F, 0F, 499F / 64F}, text.ordinaryAdvances(face, 13, "a\u0301a", "en"));
++            assertArrayEquals(new float[0], text.ordinaryAdvances(face, 13, "", "en"));
++            assertEquals(1, text.prepareDefault(face, 13, "aa", "en").run().glyphs().size());
++        }
++    }
++
++    @Test
++    void measuresNominalGlyphsAndExcludesSpacesFromLegacyKerning() throws Exception {
++        for (final String fixture : List.of("nominal-advances.ttf", "kerning-advances.ttf")) {
++            final var assets = assets(fixture);
++            try (var text = new OreUiText(assets, engine())) {
++                final var face = assets.faces().getFirst();
++                final float a = 499F / 64F;
++                assertArrayEquals(new float[]{fixture.startsWith("kerning") ? a - 1F : a, a},
++                        text.ordinaryAdvances(face, 13, "aa", "en"));
++                assertArrayEquals(new float[]{a, 250F / 64F, a}, text.ordinaryAdvances(face, 13, "a a", "en"));
++                assertArrayEquals(new float[]{a, a, a}, text.ordinaryAdvances(face, 13, "a\uD83D\uDE00a", "en"));
++                assertArrayEquals(new float[]{a}, text.ordinaryAdvances(face, 13, "a", "en"));
++            }
++        }
++    }
++
++    @Test
++    void selectsDefaultImagesAtTheNativeSizeBoundaryAndHonorsFaceOptOut() throws Exception {
++        final var assets = assets();
++        try (var text = new OreUiText(assets, engine())) {
++            final var face = assets.faces().getFirst();
++            final var small = text.prepareDefault(face, 9, "a", "en");
++            assertFalse(small.sdf()); assertEquals(9, small.pixels());
++            assertNull(small.images().get(1).distance());
++            final var boundary = text.prepareDefault(face, 10, "a", "en");
++            assertTrue(boundary.sdf()); assertEquals(52, boundary.pixels());
++            assertEquals(10, boundary.shapingPixels());
++            assertNotNull(boundary.images().get(1).distance());
++            final var larger = text.prepareDefault(face, 32, "a", "en");
++            assertSame(boundary.images().get(1), larger.images().get(1));
++            final var optedOut = text.prepareDefault(assets.faces().get(1), 32, "a", "en");
++            assertFalse(optedOut.sdf()); assertEquals(32, optedOut.pixels());
++            assertNull(optedOut.images().get(1).distance());
++        }
++    }
++
++    @Test
++    void preparesDescriptorSelectedGlyphIdsAndNativeCacheImages() throws Exception {
++        // Original 1.26.60.5 parser, shaper and rasterizer execute on this authored font.
++        final var assets = assets();
++        try (var text = new OreUiText(assets, engine())) {
++            final var prepared = text.prepare(assets.faces().getFirst(), 52, 52, true, "a\u0301", "en-US");
++            assertEquals(new OreUiFont.LineMetrics(48F, 65F), prepared.lineMetrics(52F, 65F));
++            final var run = prepared.run();
++            assertEquals(List.of(new OreUiFont.Glyph(1, 0, 1997, 0, 0, 0),
++                    new OreUiFont.Glyph(2, 0, 0, 0, -2001, -4)), run.glyphs());
++            assertEquals(1997, run.advanceX());
++            final var image = prepared.images().get(run.glyphs().getFirst().index());
++            final var raster = image.raster();
++            assertEquals(26, raster.width()); assertEquals(37, raster.height());
++            assertEquals(1997, raster.advance());
++            final byte[] expected = new byte[26 * 37];
++            Arrays.fill(expected, 0, 26, (byte) 103);
++            Arrays.fill(expected, 26, expected.length, (byte) 255);
++            assertArrayEquals(expected, raster.pixels());
++            final var field = image.distance();
++            assertEquals(34, field.width()); assertEquals(45, field.height()); assertEquals(36, field.stride());
++            assertArrayEquals(resource("minimal-a.sdf"), field.pixels());
++            final var small = text.prepare(assets.faces().getFirst(), 52, 13, true, "a\u0301", "en-US");
++            assertEquals(new OreUiFont.LineMetrics(12F, 17F), small.lineMetrics(13F, 16.25F));
++            assertEquals(List.of(new OreUiFont.Glyph(1, 0, 499, 0, 0, 0),
++                    new OreUiFont.Glyph(2, 0, 0, 0, -500, -1)), small.run().glyphs());
++            assertSame(image, small.images().get(1), "Changing shaping size must reuse the independent glyph image");
++            final var plain = text.prepare(assets.faces().getLast(), 52, 52, false, "a", "en-US");
++            assertNull(plain.images().get(1).distance());
++            assertArrayEquals(expected, plain.images().get(1).raster().pixels());
++            assertThrows(IOException.class, () -> text.prepare(assets.faces().getLast(), 52, 52, true, "a", "en-US"));
++        }
++    }
++
++    @Test
++    void retiringAnEngineClosesItsFontsAndPreservesAnotherEngine() throws Exception {
++        final byte[] bytes = resource("minimal.ttf");
++        try (var first = engine(); var second = engine(); var independent = second.font(bytes, 52)) {
++            final var retained = first.font(bytes, 52);
++            first.close();
++            assertThrows(IllegalStateException.class, () -> retained.shape("a", "en-US"));
++            assertThrows(IllegalStateException.class, () -> retained.raster(1));
++            assertThrows(IllegalStateException.class, () -> first.font(bytes, 52));
++            assertEquals(1997, independent.shape("a", "en-US").advanceX());
++            retained.close();
++        }
++    }
++
++    @Test
++    void failedFontConstructionRetainsNeitherSlotsNorInvalidatesAnExistingFace() throws Exception {
++        try (var engine = engine(); var live = engine.font(resource("minimal.ttf"), 52)) {
++            final byte[] invalid = new byte[12]; invalid[1] = 1;
++            for (int index = 0; index < 40; index++) assertThrows(IOException.class, () -> engine.font(invalid, 52));
++            try (var next = engine.font(resource("minimal.ttf"), 52)) {
++                assertEquals(1997, live.shape("a", "en-US").advanceX());
++                assertEquals(live.shape("a\u0301", "en-US"), next.shape("a\u0301", "en-US"));
++            }
++        }
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiFontsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiFontsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e09978602689dd3d7cd6e8c0a33c486dc3c753f
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiFontsTest.java
+@@ -0,0 +1,59 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++class OreUiFontsTest {
++    @Test
++    void preservesNativeFallbackOwnershipMeasurementContextAndWhitespaceAdvances() throws Exception {
++        try (var stream = OreUiFontsTest.class.getResourceAsStream("/oreui/native-font-assignment-2225.json")) {
++            final var fixture = JsonParser.parseString(new String(stream.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
++            for (final var entry : fixture.getAsJsonArray("cases")) {
++                final var sample = entry.getAsJsonObject();
++                final List<OreUiFonts.Font> fonts = new ArrayList<>();
++                final var definitions = sample.getAsJsonArray("definitions");
++                for (int index = 0; index < definitions.size(); index++) fonts.add(definitions.get(index).isJsonNull() ? null
++                        : new FixtureFont(index, definitions.get(index).getAsJsonObject(), sample.get("contextual").getAsBoolean()));
++                final var text = OreUiCharacters.prepare(sample.get("text").getAsString(), OreUiCharacters.LineEndings.NORMALIZE,
++                        OreUiLines.WhiteSpace.PRE, 20F, 0F);
++                final var result = OreUiFonts.assign(text, fonts);
++                assertEquals(sample.getAsJsonArray("scalars").size(), result.glyphs().size(), sample.toString());
++                for (int index = 0; index < result.glyphs().size(); index++) {
++                    assertEquals(new OreUiFonts.Glyph(sample.getAsJsonArray("scalars").get(index).getAsInt(),
++                            sample.getAsJsonArray("glyphs").get(index).getAsInt(), sample.getAsJsonArray("fonts").get(index).getAsInt(),
++                            sample.getAsJsonArray("advances").get(index).getAsFloat()), result.glyphs().get(index), sample.toString());
++                }
++            }
++        }
++    }
++
++    private record FixtureFont(int index, JsonObject coverage, boolean contextual) implements OreUiFonts.Font {
++        @Override public int[] glyphs(final int[] scalars) {
++            final int[] result = new int[scalars.length];
++            for (int i = 0; i < scalars.length; i++) {
++                final String character = new String(Character.toChars(scalars[i]));
++                result[i] = this.coverage.has(character) ? this.coverage.get(character).getAsInt() : 0;
++            }
++            return result;
++        }
++        @Override public float[] advances(final int[] scalars) {
++            final int[] glyphs = this.glyphs(scalars);
++            final float[] result = new float[scalars.length];
++            for (int i = 0; i < glyphs.length; i++) {
++                result[i] = (this.index + 1) * 10 + glyphs[i] / 8F;
++                if (this.contextual && i + 1 < glyphs.length) result[i] += (glyphs[i + 1] + 3) / 16F;
++            }
++            return result;
++        }
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiGlyphsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiGlyphsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..07951172b00f61a04679433b95587c53baad60d3
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiGlyphsTest.java
+@@ -0,0 +1,235 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import com.mojang.renderpearl.api.GpuFormat;
++import java.nio.ByteBuffer;
++import com.mojang.blaze3d.platform.NativeImage;
++import com.mojang.blaze3d.systems.RenderSystem;
++import com.mojang.blaze3d.vertex.BufferBuilder;
++import com.mojang.blaze3d.vertex.ByteBufferBuilder;
++import com.mojang.blaze3d.vertex.DefaultVertexFormat;
++import com.mojang.blaze3d.vertex.VertexConsumer;
++import com.mojang.renderpearl.api.commands.CommandEncoder;
++import com.mojang.renderpearl.api.device.GpuDevice;
++import com.mojang.renderpearl.api.textures.GpuSampler;
++import com.mojang.renderpearl.api.textures.GpuTexture;
++import com.mojang.renderpearl.api.textures.GpuTextureView;
++import com.viaversion.viafabricplus.bedrock.injection.mixin.features.screen.GuiGraphicsExtractorAccess;
++import java.nio.ByteOrder;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.client.gui.navigation.ScreenRectangle;
++import net.minecraft.client.renderer.state.gui.GuiElementRenderState;
++import net.minecraft.client.renderer.state.gui.GuiRenderState;
++import com.viaversion.viafabricplus.bedrock.render.BedrockDynamicTexture;
++import net.minecraft.client.renderer.texture.TextureManager;
++import org.joml.Matrix3x2fStack;
++import org.joml.Matrix3x2fc;
++import org.junit.jupiter.api.Test;
++import org.mockito.Answers;
++import org.mockito.ArgumentCaptor;
++import org.mockito.MockedConstruction;
++import org.mockito.MockedStatic;
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.ArgumentMatchers.*;
++import static org.mockito.Mockito.*;
++
++class OreUiGlyphsTest {
++    private static final OreUiGlyphs.Quad QUAD = new OreUiGlyphs.Quad(.25F, .5F, 2.25F, 2.5F, .5F,
++            new OreUiGlyphs.Tint(.15F, .3F, .45F, .6F));
++
++    @Test
++    void placesShapedMarksWithIndependentCacheBearingsAndRunScale() throws Exception {
++        try (var fixture = new Fixture(); var atlas = new OreUiGlyphs()) {
++            // Original 1.26.60.5 shaping of the authored font at 13 pixels.
++            final var run = new OreUiFont.Run(4, 0, List.of(new OreUiFont.Glyph(1, 0, 499, 0, 0, 0),
++                    new OreUiFont.Glyph(2, 0, 0, 0, -500, -1)), 499, 0);
++            final var base = new OreUiText.Image(new OreUiFont.Raster(26, 37, 26, 0, 37, 1997, new byte[26 * 37]),
++                    new OreUiDistanceField.Field(34, 45, 36, new byte[36 * 45]));
++            final var mark = new OreUiText.Image(new OreUiFont.Raster(6, 5, 6, 0, 41, 0, new byte[6 * 5]),
++                    new OreUiDistanceField.Field(14, 13, 16, new byte[16 * 13]));
++            final var text = new OreUiText.Prepared(mock(OreUiAssets.class),
++                    new OreUiAssets.Face("Fixture", "fixture.ttf", 400, "normal", false), 52, 13, true, run, Map.of(1, base, 2, mark), new OreUiFont.VerticalMetrics(-.8F, .2F, 0F));
++            atlas.drawRun(fixture.graphics, text, 100.25F, 200.5F, 13, QUAD.tint(), fixture.sampler, false);
++            final var draws = ArgumentCaptor.forClass(GuiElementRenderState.class);
++            verify(fixture.state, times(2)).addGlyphToCurrentLayer(draws.capture());
++            final float[][] expectedX = {{99.25F, 99.25F, 107.75F, 107.75F},
++                    {99.234375F, 99.234375F, 102.734375F, 102.734375F}};
++            final float[][] expectedY = {{190.25F, 201.5F, 201.5F, 190.25F},
++                    {189.265625F, 192.515625F, 192.515625F, 189.265625F}};
++            for (int index = 0; index < 2; index++) {
++                final var draw = draws.getAllValues().get(index);
++                final var format = draw.pipeline().pipeline().getVertexFormatBindings().getFirst();
++                try (var buffer = new ByteBufferBuilder(256)) {
++                    final var vertices = new BufferBuilder(buffer, draw.pipeline().pipeline().getPrimitiveTopology(), format);
++                    draw.buildVertices(vertices);
++                    try (var mesh = vertices.buildOrThrow()) {
++                        assertEquals(4, mesh.drawState().vertexCount());
++                        final var bytes = mesh.vertexBuffer().order(ByteOrder.nativeOrder());
++                        for (int corner = 0; corner < 4; corner++) {
++                            final int offset = corner * format.getVertexSize();
++                            final int position = offset + format.getElement(DefaultVertexFormat.POSITION_SEMANTIC_NAME).offset();
++                            assertEquals(expectedX[index][corner], bytes.getFloat(position));
++                            assertEquals(expectedY[index][corner], bytes.getFloat(position + 4));
++                            final int tintRG = offset + format.getElement(DefaultVertexFormat.UV3_SEMANTIC_NAME).offset();
++                            final int tintBA = offset + format.getElement(DefaultVertexFormat.UV0_SEMANTIC_NAME).offset();
++                            assertEquals(.15F, bytes.getFloat(tintRG)); assertEquals(.3F, bytes.getFloat(tintRG + 4));
++                            assertEquals(.45F, bytes.getFloat(tintBA)); assertEquals(.6F, bytes.getFloat(tintBA + 4));
++                            assertEquals(.25F, bytes.getFloat(offset + format.getElement(DefaultVertexFormat.LINE_WIDTH_SEMANTIC_NAME).offset()));
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    @Test
++    void resolvesTheLineBaselineBeforeAddingGlyphBearingsWithoutRoundingTheOrigin() throws Exception {
++        try (var fixture = new Fixture(); var atlas = new OreUiGlyphs()) {
++            final var prepared = new OreUiText.Prepared(mock(OreUiAssets.class),
++                    new OreUiAssets.Face("Fixture", "fixture.ttf", 400, "normal", false), 16, 16, false,
++                    new OreUiFont.Run(4, 0, List.of(new OreUiFont.Glyph(1, 0, 64, 0, 0, 0)), 64, 0),
++                    Map.of(1, new OreUiText.Image(new OreUiFont.Raster(2, 3, 2, 1, 8, 64, new byte[6]), null)),
++                    new OreUiFont.VerticalMetrics(-.8F, .1F, 0F));
++            assertEquals(new OreUiFont.LineMetrics(15F, 20F), atlas.drawLine(fixture.graphics, prepared,
++                    10.25F, 20.4F, 16F, 20F, QUAD.tint(), fixture.sampler, false));
++            final var draws = ArgumentCaptor.forClass(GuiElementRenderState.class);
++            verify(fixture.state).addGlyphToCurrentLayer(draws.capture());
++            final var vertices = mock(VertexConsumer.class, Answers.RETURNS_SELF);
++            draws.getValue().buildVertices(vertices);
++            // Original Cohtml fragment submission followed by the native glyph-bearing arithmetic.
++            verify(vertices).addVertexWith2DPose(any(Matrix3x2fc.class), eq(11.25F), eq(27.400002F));
++            verify(vertices).addVertexWith2DPose(any(Matrix3x2fc.class), eq(13.25F), eq(30.400002F));
++        }
++    }
++
++    @Test
++    void queuesStableGlyphSlotsWithoutUploadingClippedTextOrAliasingSourceBundles() throws Exception {
++        try (var fixture = new Fixture(); var atlas = new OreUiGlyphs()) {
++            final var first = prepared(mock(OreUiAssets.class));
++            when(fixture.scissor.peek()).thenReturn(new ScreenRectangle(100, 100, 2, 2));
++            atlas.draw(fixture.graphics, first, 1, QUAD, fixture.sampler, false);
++            assertTrue(fixture.textures.constructed().isEmpty());
++            verifyNoInteractions(fixture.state);
++
++            when(fixture.scissor.peek()).thenReturn(null);
++            fixture.pose.translate(10, 20);
++            atlas.draw(fixture.graphics, first, 1, QUAD, fixture.sampler, false);
++            atlas.draw(fixture.graphics, first, 1, QUAD, fixture.sampler, false);
++            atlas.draw(fixture.graphics, prepared(mock(OreUiAssets.class)), 1, QUAD, fixture.sampler, false);
++            assertEquals(1, fixture.textures.constructed().size());
++            assertEquals(List.of(List.of(1, 1), List.of(5, 1)), fixture.destinations);
++            final byte[] expected = {64, 0, 0, -1, -128, 0, 0, -1, -64, 0, 0, -1, -1, 0, 0, -1};
++            for (final var upload : fixture.uploads) assertArrayEquals(expected, upload);
++            final var retained = fixture.textures.constructed().getFirst().getPixels().getPixelBytes();
++            assertEquals(64, Byte.toUnsignedInt(retained.get((512 + 1) * 4)));
++            assertEquals(64, Byte.toUnsignedInt(retained.get((512 + 5) * 4)));
++
++            final var draws = ArgumentCaptor.forClass(GuiElementRenderState.class);
++            verify(fixture.state, times(3)).addGlyphToCurrentLayer(draws.capture());
++            fixture.pose.translate(100, 100);
++            assertEquals(new ScreenRectangle(10, 20, 3, 3), draws.getAllValues().getFirst().bounds());
++            final var vertices = mock(VertexConsumer.class, Answers.RETURNS_SELF);
++            draws.getAllValues().getFirst().buildVertices(vertices);
++            final var u = ArgumentCaptor.forClass(Integer.class);
++            final var v = ArgumentCaptor.forClass(Integer.class);
++            verify(vertices, times(4)).setUv1(u.capture(), v.capture());
++            assertEquals(List.of(1, 1, 3, 3), u.getAllValues());
++            assertEquals(List.of(1, 3, 3, 1), v.getAllValues());
++            verify(vertices, times(4)).setUv(.45F, .6F);
++            verify(vertices, times(4)).setUv3(.15F, .3F);
++            verify(vertices, times(4)).setLineWidth(.5F);
++
++            fixture.system.when(RenderSystem::isOnRenderThread).thenReturn(false);
++            atlas.close(); atlas.close();
++            verify(fixture.manager, never()).release(any());
++            final var disposal = ArgumentCaptor.forClass(Runnable.class);
++            verify(fixture.game).execute(disposal.capture());
++            assertThrows(IllegalStateException.class, () -> atlas.draw(fixture.graphics, first, 1, QUAD, fixture.sampler, false));
++            disposal.getValue().run();
++            verify(fixture.manager).release(any());
++        }
++    }
++
++    @Test
++    void releasesRemainingPagesAfterOneTextureRetirementFails() throws Exception {
++        try (var fixture = new Fixture(); var atlas = new OreUiGlyphs()) {
++            final var image = new OreUiText.Image(new OreUiFont.Raster(510, 510, 510, 0, 0, 1, new byte[510 * 510]), null);
++            final var text = prepared(mock(OreUiAssets.class));
++            final var large = new OreUiText.Prepared(text.source(), text.face(), 52, 52, false, text.run(), Map.of(1, image, 2, image), text.verticalMetrics());
++            atlas.draw(fixture.graphics, large, 1, QUAD, fixture.sampler, false);
++            atlas.draw(fixture.graphics, large, 2, QUAD, fixture.sampler, false);
++            assertEquals(2, fixture.textures.constructed().size());
++            doThrow(new IllegalStateException("Retirement failed")).doNothing().when(fixture.manager).release(any());
++            final var failure = assertThrows(IllegalStateException.class, atlas::close);
++            assertEquals("Retirement failed", failure.getMessage());
++            verify(fixture.manager, times(2)).release(any());
++            atlas.close();
++        }
++    }
++
++    private static OreUiText.Prepared prepared(final OreUiAssets source) {
++        return new OreUiText.Prepared(source, new OreUiAssets.Face("Fixture", "fixture.ttf", 400, "normal", false), 52, 52, false,
++                new OreUiFont.Run(4, 0, List.of(new OreUiFont.Glyph(1, 0, 64, 0, 0, 0)), 64, 0),
++                Map.of(1, new OreUiText.Image(new OreUiFont.Raster(2, 2, 2, 0, 0, 64, new byte[]{64, -128, -64, -1}), null)), new OreUiFont.VerticalMetrics(-.8F, .2F, 0F));
++    }
++
++    private static final class Fixture implements AutoCloseable {
++        private final Minecraft game = mock(Minecraft.class);
++        private final TextureManager manager = mock(TextureManager.class);
++        private final GuiRenderState state = mock(GuiRenderState.class);
++        private final GpuSampler sampler = mock(GpuSampler.class);
++        private final GuiGraphicsExtractor graphics = mock(GuiGraphicsExtractor.class, withSettings().extraInterfaces(GuiGraphicsExtractorAccess.class));
++        private final GuiGraphicsExtractor.ScissorStack scissor = mock(GuiGraphicsExtractor.ScissorStack.class);
++        private final Matrix3x2fStack pose = new Matrix3x2fStack(16);
++        private final List<byte[]> uploads = new ArrayList<>();
++        private final List<List<Integer>> destinations = new ArrayList<>();
++        private final List<NativeImage> retained = new ArrayList<>();
++        private final MockedStatic<RenderSystem> system = mockStatic(RenderSystem.class);
++        private final MockedStatic<Minecraft> singleton = mockStatic(Minecraft.class);
++        private final MockedConstruction<BedrockDynamicTexture> textures;
++
++        private Fixture() throws ReflectiveOperationException {
++            this.singleton.when(Minecraft::getInstance).thenReturn(this.game);
++            when(this.game.getTextureManager()).thenReturn(this.manager);
++            this.system.when(RenderSystem::isOnRenderThread).thenReturn(true);
++            final var device = mock(GpuDevice.class);
++            final var encoder = mock(CommandEncoder.class);
++            this.system.when(RenderSystem::getDevice).thenReturn(device);
++            when(device.createCommandEncoder()).thenReturn(encoder);
++            doAnswer(call -> {
++                final ByteBuffer image = call.getArgument(1);
++                final var bytes = new byte[image.remaining()];
++                image.duplicate().get(0, bytes);
++                this.uploads.add(bytes);
++                this.destinations.add(List.of(call.getArgument(4), call.getArgument(5)));
++                return null;
++            }).when(encoder).writeToTexture(any(GpuTexture.class), any(ByteBuffer.class), eq(0), eq(0), anyInt(), anyInt(), anyInt(), anyInt());
++            this.textures = mockConstruction(BedrockDynamicTexture.class, (texture, context) -> {
++                final NativeImage pixels = (NativeImage) context.arguments().get(1);
++                this.retained.add(pixels);
++                when(texture.getPixels()).thenReturn(pixels);
++                final var gpu = mock(GpuTexture.class);
++                when(gpu.getFormat()).thenReturn(GpuFormat.RGBA8_UNORM);
++                when(texture.getTexture()).thenReturn(gpu);
++                when(texture.textureView()).thenReturn(mock(GpuTextureView.class));
++            });
++            when(this.graphics.pose()).thenReturn(this.pose);
++            when(((GuiGraphicsExtractorAccess) this.graphics).bedrockGuiState()).thenReturn(this.state);
++            final var field = GuiGraphicsExtractor.class.getField("scissorStack");
++            field.setAccessible(true); field.set(this.graphics, this.scissor);
++        }
++
++        @Override public void close() {
++            this.textures.close(); this.singleton.close(); this.system.close();
++            for (final var image : this.retained) image.close();
++        }
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiLinesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiLinesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8cd73f895f459a760e101a3d655332ff75681075
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/oreui/OreUiLinesTest.java
+@@ -0,0 +1,41 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.oreui;
++
++import com.google.gson.JsonParser;
++import java.nio.charset.StandardCharsets;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++class OreUiLinesTest {
++    @Test
++    void preservesNativeRangesWidthsAndAlignmentAcrossLineBoundaries() throws Exception {
++        try (var stream = OreUiLinesTest.class.getResourceAsStream("/oreui/native-lines-2225.json")) {
++            final var fixture = JsonParser.parseString(new String(stream.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
++            for (final var entry : fixture.getAsJsonArray("cases")) {
++                final var sample = entry.getAsJsonObject();
++                final var source = sample.getAsJsonArray("advances");
++                final float[] advances = new float[source.size()];
++                for (int index = 0; index < advances.length; index++) advances[index] = source.get(index).getAsFloat();
++                final var result = OreUiLines.layout(sample.get("text").getAsString().codePoints().toArray(), advances,
++                        new OreUiFont.LineMetrics(20F, 24F), sample.get("width").getAsFloat(), sample.get("indent").getAsFloat(),
++                        sample.get("letterSpacing").getAsFloat(), OreUiLines.WhiteSpace.values()[sample.get("whitespace").getAsInt()],
++                        OreUiLines.OverflowWrap.values()[sample.get("wordbreak").getAsInt()],
++                        OreUiLines.Alignment.values()[sample.get("alignment").getAsInt()], sample.get("fill").getAsBoolean());
++                final var lines = sample.getAsJsonArray("lines");
++                assertEquals(lines.size(), result.lines().size(), sample.toString());
++                for (int index = 0; index < lines.size(); index++) {
++                    final var line = lines.get(index).getAsJsonObject();
++                    assertEquals(new OreUiLines.Line(line.get("start").getAsInt(), line.get("end").getAsInt(),
++                            line.get("x").getAsFloat(), line.get("baseline").getAsFloat(), line.get("width").getAsFloat(),
++                            line.get("height").getAsFloat(), line.get("hardBreak").getAsBoolean()), result.lines().get(index), sample.toString());
++                }
++                assertEquals(sample.getAsJsonArray("extent").get(0).getAsFloat(), result.width(), sample.toString());
++                assertEquals(sample.getAsJsonArray("extent").get(1).getAsFloat(), result.height(), sample.toString());
++            }
++        }
++    }
++}

@@ -1,0 +1,1303 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:34 +0200
+Subject: [PATCH] feat(skins): read classic skin models and options
+
+Normalize legacy geometry and resolve classic skin choices before updating the Dressing Room.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockClassicModel.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockClassicModel.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..972681fbb579cff6169ea8e41129c4ee32de95f2
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockClassicModel.java
+@@ -0,0 +1,146 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++
++import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
++
++import java.io.IOException;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.Map;
++import java.util.regex.Pattern;
++
++/** Selected custom geometry from a Classic Skin pack, normalized for persistence and transport. */
++public record BedrockClassicModel(String geometry, String identifier) {
++    static final Pattern IDENTIFIER = Pattern.compile("geometry\\.[a-zA-Z0-9_.'-]{1,128}");
++    /** A selected model; detailed 4D Classic Skins exceed 1.6 MiB of compact JSON. */
++    static final int MAX_MODEL_CHARS = 4 * 1024 * 1024;
++    /** A pack geometry file, which can hold several such models. */
++    static final int MAX_DOCUMENT_CHARS = 16 * 1024 * 1024;
++
++    public static BedrockClassicModel read(final String data, final String identifier)
++            throws IOException {
++        return read(data, identifier, name -> null);
++    }
++
++    @FunctionalInterface
++    public interface ModelSource {
++        JsonObject find(String identifier) throws IOException;
++    }
++
++    public static BedrockClassicModel read(
++            final String data, final String identifier, final ModelSource source)
++            throws IOException {
++        if (data.length() > MAX_DOCUMENT_CHARS || !IDENTIFIER.matcher(identifier).matches())
++            throw new IOException("The classic skin geometry is too large or has an invalid name");
++        try {
++            final JsonObject document = JsonParser.parseString(data).getAsJsonObject();
++            JsonObject selected = null;
++            if (document.has("minecraft:geometry")) {
++                for (final var element : document.getAsJsonArray("minecraft:geometry")) {
++                    final JsonObject model = element.getAsJsonObject();
++                    if (identifier.equals(
++                            model.getAsJsonObject("description").get("identifier").getAsString())) {
++                        if (selected != null)
++                            throw new IOException("The skin geometry name is ambiguous");
++                        selected = model.deepCopy();
++                    }
++                }
++                if (selected == null)
++                    selected = BedrockLegacyGeometry.read(new JsonObject(), identifier, source);
++            } else {
++                selected = BedrockLegacyGeometry.read(document, identifier, source);
++            }
++            if (selected == null)
++                throw new IOException("The pack is missing the selected skin geometry");
++            final JsonObject description = selected.getAsJsonObject("description");
++            for (final String dimension : new String[] {"texture_width", "texture_height"}) {
++                // Like the legacy format, a model without a texture size uses the 64x64 skin layout.
++                if (!description.has(dimension)) description.addProperty(dimension, 64);
++                final int size = description.get(dimension).getAsInt();
++                if (size < 1 || size > 1024)
++                    throw new IOException("The skin geometry texture size is invalid");
++            }
++            validateNumbers(selected, 0);
++            final JsonArray bones = selected.getAsJsonArray("bones");
++            if (bones == null || bones.size() > 256)
++                throw new IOException("The skin geometry has too many bones");
++            final Map<String, String> parents = new HashMap<>();
++            int cubes = 0;
++            for (final var element : bones) {
++                final JsonObject bone = element.getAsJsonObject();
++                final String name = bone.get("name").getAsString();
++                if (name.isBlank()
++                        || parents.putIfAbsent(
++                                        name,
++                                        bone.has("parent") ? bone.get("parent").getAsString() : "")
++                                != null)
++                    throw new IOException("The skin geometry has a duplicate or empty bone name");
++                if (bone.has("cubes") && (cubes += bone.getAsJsonArray("cubes").size()) > 2048)
++                    throw new IOException("The skin geometry has too many cubes");
++            }
++            for (final String name : parents.keySet()) {
++                final var visited = new HashSet<String>();
++                String ancestor = name;
++                while (!ancestor.isEmpty()) {
++                    if (!visited.add(ancestor) || !parents.containsKey(ancestor))
++                        throw new IOException("The skin geometry has an invalid bone hierarchy");
++                    ancestor = parents.get(ancestor);
++                }
++            }
++            final JsonArray models = new JsonArray();
++            models.add(selected);
++            final JsonObject normalized = new JsonObject();
++            normalized.addProperty("format_version", "1.12.0");
++            normalized.add("minecraft:geometry", models);
++            final String geometry = normalized.toString();
++            if (geometry.length() > MAX_MODEL_CHARS)
++                throw new IOException("The assembled skin geometry is too large");
++            if (BedrockGeometryModel.fromJson(geometry).size() != 1)
++                throw new IOException("The skin geometry could not be decoded");
++            return new BedrockClassicModel(geometry, identifier);
++        } catch (RuntimeException e) {
++            throw new IOException("The classic skin geometry is invalid", e);
++        }
++    }
++
++    private static void validateNumbers(final JsonElement element, final int depth)
++            throws IOException {
++        validateNumbers(element, depth, false);
++    }
++
++    /**
++     * Bounds coordinates and sizes. Poly mesh indices only need to be vertex numbers: detailed
++     * meshes exceed 32768 vertices, and the mesh builder checks each index against its list.
++     */
++    private static void validateNumbers(final JsonElement element, final int depth, final boolean indices)
++            throws IOException {
++        if (depth > 32) throw new IOException("The skin geometry is nested too deeply");
++        if (element.isJsonObject()) {
++            for (final var entry : element.getAsJsonObject().entrySet())
++                validateNumbers(entry.getValue(), depth + 1, "polys".equals(entry.getKey()));
++        } else if (element.isJsonArray()) {
++            for (final var item : element.getAsJsonArray()) validateNumbers(item, depth + 1, indices);
++        } else if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isNumber()) {
++            final double value = element.getAsDouble();
++            if (indices ? value < 0 || value > Integer.MAX_VALUE || value != Math.rint(value)
++                    : !Double.isFinite(value) || Math.abs(value) > 32768)
++                throw new IOException("The skin geometry contains an invalid coordinate");
++        }
++    }
++
++    public String resourcePatch() {
++        final JsonObject bindings = new JsonObject(), patch = new JsonObject();
++        bindings.addProperty("default", this.identifier);
++        patch.add("geometry", bindings);
++        return patch.toString();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockClassicOptions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockClassicOptions.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..615d81716a06445daa68b01e8979fecb99beb28d
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockClassicOptions.java
+@@ -0,0 +1,150 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++
++import java.io.IOException;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.Set;
++import java.util.regex.Pattern;
++
++/** Classic skin animation aliases and render flags carried in SkinResourcePatch. */
++public record BedrockClassicOptions(
++        Map<String, String> animations, Map<String, Boolean> rendering) {
++    private static final Set<String> FLAGS =
++            Set.of("enable_attachables", "held_item_ignores_lighting", "hide_armor");
++    private static final Pattern ALIAS = Pattern.compile("[a-zA-Z0-9_:.\\-]{1,128}");
++    private static final Pattern REFERENCE =
++            Pattern.compile("(?:animation|controller\\.animation)\\.[a-zA-Z0-9_:.\\-]{1,240}");
++
++    public static final BedrockClassicOptions EMPTY = new BedrockClassicOptions(Map.of(), Map.of());
++
++    public BedrockClassicOptions {
++        if (animations.size() > 128 || rendering.size() > 3)
++            throw new IllegalArgumentException("Too many classic skin options");
++        for (final var entry : animations.entrySet()) {
++            if (!ALIAS.matcher(entry.getKey()).matches()
++                    || (!entry.getValue().isEmpty()
++                            && !REFERENCE.matcher(entry.getValue()).matches()))
++                throw new IllegalArgumentException("Invalid classic skin animation alias");
++        }
++        if (!FLAGS.containsAll(rendering.keySet()))
++            throw new IllegalArgumentException("Invalid classic skin render flag");
++        animations = Map.copyOf(animations);
++        rendering = Map.copyOf(rendering);
++    }
++
++    public static BedrockClassicOptions read(final JsonObject definition) throws IOException {
++        try {
++            final Map<String, String> animations = new LinkedHashMap<>();
++            if (definition.has("animations")) {
++                for (final var entry : definition.getAsJsonObject("animations").entrySet()) {
++                    if (!entry.getValue().isJsonPrimitive()
++                            || !entry.getValue().getAsJsonPrimitive().isString())
++                        throw new IOException("The skin animation alias must name an animation");
++                    animations.put(entry.getKey(), entry.getValue().getAsString());
++                }
++            }
++            final Map<String, Boolean> rendering = new LinkedHashMap<>();
++            for (final String flag : FLAGS) {
++                if (!definition.has(flag)) continue;
++                if (!definition.get(flag).isJsonPrimitive()
++                        || !definition.get(flag).getAsJsonPrimitive().isBoolean())
++                    throw new IOException("The skin render flag must be a boolean");
++                rendering.put(flag, definition.get(flag).getAsBoolean());
++            }
++            return new BedrockClassicOptions(animations, rendering);
++        } catch (RuntimeException e) {
++            throw new IOException("The classic skin options are invalid", e);
++        }
++    }
++
++    /** Resolved geometry flags override explicit skin aliases in the target's conversion order. */
++    static BedrockClassicOptions read(final JsonObject definition, final BedrockClassicModel model)
++            throws IOException {
++        final BedrockClassicOptions options = read(definition);
++        if (model == null) return options;
++        final JsonObject selected;
++        try {
++            selected =
++                    JsonParser.parseString(model.geometry())
++                            .getAsJsonObject()
++                            .getAsJsonArray("minecraft:geometry")
++                            .get(0)
++                            .getAsJsonObject();
++        } catch (RuntimeException e) {
++            throw new IOException("The resolved skin geometry is invalid", e);
++        }
++        final Map<String, String> animations = new LinkedHashMap<>(options.animations());
++        if (geometryFlag(selected, "animationArmsDown"))
++            animations.put("move.arms", "animation.player.move.arms.stationary");
++        if (geometryFlag(selected, "animationArmsOutFront")) {
++            animations.put("move.arms", "animation.player.move.arms.zombie");
++            animations.put("riding.arms", "animation.player.riding.arms.zombie");
++            animations.put("holding", "animation.player.holding.zombie");
++        }
++        if (geometryFlag(selected, "animationInvertedCrouch"))
++            animations.put("sneaking", "animation.player.move.sneaking.inverted");
++        if (geometryFlag(selected, "animationStatueOfLibertyArms"))
++            animations.put("move.arms", "animation.player.move.arms.statue_of_liberty");
++        if (geometryFlag(selected, "animationSingleArmAnimation"))
++            animations.put("move.arms", "animation.player.move.arms.single");
++        if (geometryFlag(selected, "animationNoHeadBob"))
++            animations.put("bob", "animation.player.bob.stationary");
++        if (geometryFlag(selected, "animationSingleLegAnimation")) {
++            animations.put("move.legs", "animation.player.move.legs.single");
++            animations.put("swimming.legs", "animation.player.swim.legs.single");
++        }
++        if (geometryFlag(selected, "animationStationaryLegs")) {
++            animations.put("move.legs", "animation.player.move.legs.stationary");
++            animations.put("swimming.legs", "animation.player.swim.legs.stationary");
++        }
++        if (geometryFlag(selected, "animationUpsideDown")) {
++            animations.put("humanoid_base_pose", "animation.player.base_pose.upside_down");
++            animations.put("look_at_target", "animation.player.look_at_target.inverted");
++            animations.put("look_at_target_ui", "animation.player.look_at_target.inverted");
++            animations.put("move.legs", "animation.player.move.legs.inverted");
++        }
++        try {
++            return new BedrockClassicOptions(animations, options.rendering());
++        } catch (IllegalArgumentException e) {
++            throw new IOException("The assembled classic skin options are invalid", e);
++        }
++    }
++
++    private static boolean geometryFlag(final JsonObject model, final String name)
++            throws IOException {
++        if (!model.has(name)) return false;
++        if (!model.get(name).isJsonPrimitive() || !model.get(name).getAsJsonPrimitive().isBoolean())
++            throw new IOException("The skin geometry animation flag must be a boolean");
++        return model.get(name).getAsBoolean();
++    }
++
++    public JsonObject write() {
++        final JsonObject json = new JsonObject();
++        if (!this.animations.isEmpty()) {
++            final JsonObject aliases = new JsonObject();
++            this.animations.entrySet().stream()
++                    .sorted(Map.Entry.comparingByKey())
++                    .forEach(entry -> aliases.addProperty(entry.getKey(), entry.getValue()));
++            json.add("animations", aliases);
++        }
++        this.rendering.entrySet().stream()
++                .sorted(Map.Entry.comparingByKey())
++                .forEach(entry -> json.addProperty(entry.getKey(), entry.getValue()));
++        return json;
++    }
++
++    public String resourcePatch(final String geometryPatch) {
++        final JsonObject patch =
++                JsonParser.parseString(geometryPatch).getAsJsonObject();
++        this.write().entrySet().forEach(entry -> patch.add(entry.getKey(), entry.getValue()));
++        return patch.toString();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockLegacyGeometry.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockLegacyGeometry.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fa366fa28ea93ddc33a9ce63d84effe9dc89a67
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockLegacyGeometry.java
+@@ -0,0 +1,294 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import com.google.common.base.Ascii;
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonPrimitive;
++
++import java.io.IOException;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.Set;
++
++/** Resolves legacy geometry inheritance before its model reaches the renderer or wire format. */
++final class BedrockLegacyGeometry {
++    private BedrockLegacyGeometry() {}
++
++    static JsonObject read(
++            final JsonObject document,
++            final String identifier,
++            final BedrockClassicModel.ModelSource source)
++            throws IOException {
++        final Map<String, Definition> definitions = legacyDefinitions(document);
++        if (!definitions.containsKey(identifier) && source.find(identifier) == null) return null;
++        final JsonObject selected = resolveLegacy(definitions, identifier, new HashSet<>(), source);
++        final JsonObject description = new JsonObject();
++        description.addProperty("identifier", identifier);
++        description.add("texture_width", selected.remove("texturewidth"));
++        description.add("texture_height", selected.remove("textureheight"));
++        for (final String field :
++                new String[] {
++                    "visible_bounds_width", "visible_bounds_height", "visible_bounds_offset"
++                }) {
++            if (selected.has(field)) description.add(field, selected.remove(field));
++        }
++        selected.add("description", description);
++        normalizeLegacyBones(selected.getAsJsonArray("bones"));
++        return selected;
++    }
++
++    private static Map<String, Definition> legacyDefinitions(final JsonObject document)
++            throws IOException {
++        final Map<String, Definition> definitions = new LinkedHashMap<>();
++        for (final var entry : document.entrySet()) {
++            if (!entry.getKey().startsWith("geometry.")) continue;
++            final String[] names = entry.getKey().split(":", -1);
++            if (names.length > 2
++                    || names.length == 2
++                            && !BedrockClassicModel.IDENTIFIER.matcher(names[1]).matches())
++                throw new IOException("The classic skin geometry has an invalid parent name");
++            if (!BedrockClassicModel.IDENTIFIER.matcher(names[0]).matches()
++                    || definitions.putIfAbsent(
++                                    names[0],
++                                    new Definition(
++                                            entry.getValue().getAsJsonObject(),
++                                            names.length == 2 ? names[1] : ""))
++                            != null) throw new IOException("The skin geometry name is ambiguous");
++        }
++        if (definitions.values().stream().anyMatch(model -> !model.parent().isEmpty())
++                && document.has("format_version")) {
++            final String[] version = document.get("format_version").getAsString().split("\\.");
++            if (Integer.parseInt(version[0]) > 1
++                    || Integer.parseInt(version[0]) == 1
++                            && version.length > 1
++                            && Integer.parseInt(version[1]) >= 12)
++                throw new IOException("Geometry inheritance requires a format version before 1.12");
++        }
++        return definitions;
++    }
++
++    private static JsonObject resolveLegacy(
++            final Map<String, Definition> definitions,
++            final String name,
++            final Set<String> ancestors,
++            final BedrockClassicModel.ModelSource source)
++            throws IOException {
++        Definition definition = definitions.get(name);
++        if (definition == null) {
++            final JsonObject document = source.find(name);
++            if (document != null) {
++                if (document.has("minecraft:geometry")) {
++                    for (final var element : document.getAsJsonArray("minecraft:geometry")) {
++                        final JsonObject model = element.getAsJsonObject();
++                        final JsonObject description = model.getAsJsonObject("description");
++                        if (!name.equals(description.get("identifier").getAsString())) continue;
++                        if (definition != null)
++                            throw new IOException("The skin geometry name is ambiguous");
++                        final JsonObject legacy = model.deepCopy();
++                        legacy.remove("description");
++                        for (final String dimension : new String[] {"width", "height"}) {
++                            if (description.has("texture_" + dimension))
++                                legacy.add(
++                                        "texture" + dimension,
++                                        description.get("texture_" + dimension).deepCopy());
++                        }
++                        for (final var field : description.entrySet()) {
++                            if (field.getKey().startsWith("visible_bounds_"))
++                                legacy.add(field.getKey(), field.getValue().deepCopy());
++                        }
++                        definition = new Definition(legacy, "");
++                    }
++                } else {
++                    final var library = legacyDefinitions(document);
++                    library.forEach(definitions::putIfAbsent);
++                    definition = definitions.get(name);
++                }
++                if (definition != null) definitions.put(name, definition);
++            }
++        }
++        if (definition == null) throw new IOException("The pack is missing a skin geometry parent");
++        if (ancestors.size() >= 32 || !ancestors.add(name))
++            throw new IOException("The skin geometry has an invalid inheritance chain");
++        final JsonObject parent =
++                definition.parent().isEmpty()
++                        ? null
++                        : resolveLegacy(definitions, definition.parent(), ancestors, source);
++        final JsonObject selected = definition.model().deepCopy();
++        for (final String dimension : new String[] {"texturewidth", "textureheight"}) {
++            if (!selected.has(dimension))
++                selected.addProperty(
++                        dimension, parent == null ? 64 : parent.get(dimension).getAsInt());
++        }
++        final Map<String, JsonObject> bones = new LinkedHashMap<>();
++        if (parent != null) {
++            for (final var element : parent.getAsJsonArray("bones")) {
++                final JsonObject bone = element.getAsJsonObject();
++                bones.put(bone.get("name").getAsString(), bone.deepCopy());
++            }
++        }
++        final Set<String> localNames = new HashSet<>();
++        if (selected.has("bones")) {
++            for (final var element : selected.getAsJsonArray("bones")) {
++                final JsonObject bone = element.getAsJsonObject();
++                final String boneName = Ascii.toLowerCase(bone.get("name").getAsString());
++                bone.addProperty("name", boneName);
++                if (bone.has("parent") && !bone.get("parent").isJsonNull())
++                    bone.addProperty("parent", Ascii.toLowerCase(bone.get("parent").getAsString()));
++                if (boneName.isBlank() || !localNames.add(boneName))
++                    throw new IOException("The skin geometry has a duplicate or empty bone name");
++                applyCubeDefaults(bone);
++                if (bone.has("poly_mesh"))
++                    normalizeMesh(
++                            bone.getAsJsonObject("poly_mesh"),
++                            selected.get("texturewidth").getAsInt(),
++                            selected.get("textureheight").getAsInt());
++                final JsonObject inherited = bones.put(boneName, bone);
++                if (inherited != null && inherited.has("cubes")
++                        && !(bone.has("reset") && bone.get("reset").getAsBoolean())) {
++                    final JsonArray cubes = inherited.getAsJsonArray("cubes").deepCopy();
++                    if (bone.has("inflate") && bone.get("inflate").getAsFloat() != 0) {
++                        for (final var cube : cubes)
++                            cube.getAsJsonObject().add("inflate", bone.get("inflate").deepCopy());
++                    }
++                    if (bone.has("cubes")) cubes.addAll(bone.getAsJsonArray("cubes"));
++                    if (cubes.size() > 2048)
++                        throw new IOException("The skin geometry has too many cubes");
++                    bone.add("cubes", cubes);
++                }
++                if (inherited != null && inherited.has("poly_mesh")) {
++                    if (bone.has("poly_mesh"))
++                        bone.add(
++                                "poly_mesh",
++                                mergeMeshes(
++                                        inherited.getAsJsonObject("poly_mesh"),
++                                        bone.getAsJsonObject("poly_mesh")));
++                    else bone.add("poly_mesh", inherited.get("poly_mesh").deepCopy());
++                }
++            }
++        }
++        if (bones.size() > 256) throw new IOException("The skin geometry has too many bones");
++        final JsonArray merged = new JsonArray();
++        bones.values().forEach(merged::add);
++        selected.add("bones", merged);
++        ancestors.remove(name);
++        return selected;
++    }
++
++    private static void normalizeLegacyBones(final JsonArray bones) {
++        for (final var element : bones) {
++            final JsonObject bone = element.getAsJsonObject();
++            if (bone.has("neverRender") && bone.get("neverRender").getAsBoolean()) {
++                bone.add("cubes", new JsonArray());
++                bone.remove("poly_mesh");
++            }
++        }
++    }
++
++    private static void applyCubeDefaults(final JsonObject bone) {
++        if (!bone.has("cubes")) return;
++        for (final var cubeElement : bone.getAsJsonArray("cubes")) {
++            final JsonObject cube = cubeElement.getAsJsonObject();
++            for (final String field : new String[] {"mirror", "inflate"}) {
++                if (!cube.has(field) && bone.has(field))
++                    cube.add(field, bone.get(field).deepCopy());
++            }
++        }
++    }
++
++    private static void normalizeMesh(final JsonObject mesh, final int width, final int height)
++            throws IOException {
++        for (final String field : new String[] {"positions", "normals", "uvs"}) {
++            if (!mesh.has(field)
++                    || !mesh.get(field).isJsonArray()
++                    || mesh.getAsJsonArray(field).size() > 65536)
++                throw new IOException("The skin polygon mesh has invalid vertices");
++        }
++        if (!mesh.has("normalized_uvs") || !mesh.get("normalized_uvs").getAsBoolean()) {
++            for (final var element : mesh.getAsJsonArray("uvs")) {
++                final JsonArray uv = element.getAsJsonArray();
++                if (uv.size() != 2) throw new IOException("The skin polygon mesh has invalid UVs");
++                uv.set(0, new JsonPrimitive(uv.get(0).getAsDouble() / width));
++                uv.set(1, new JsonPrimitive(uv.get(1).getAsDouble() / height));
++            }
++            mesh.addProperty("normalized_uvs", true);
++        }
++        if (mesh.get("polys").isJsonPrimitive()) {
++            final int vertices =
++                    switch (mesh.get("polys").getAsString()) {
++                        case "tri_list" -> 3;
++                        case "quad_list" -> 4;
++                        default ->
++                                throw new IOException(
++                                        "The skin polygon mesh has an invalid polygon format");
++                    };
++            final int count = mesh.getAsJsonArray("positions").size();
++            if (count % vertices != 0)
++                throw new IOException("The skin polygon mesh has an incomplete polygon");
++            final JsonArray polygons = new JsonArray();
++            for (int index = 0; index < count; index += vertices) {
++                final JsonArray polygon = new JsonArray();
++                for (int vertex = index; vertex < index + vertices; vertex++) {
++                    final JsonArray indices = new JsonArray();
++                    indices.add(vertex);
++                    indices.add(vertex);
++                    indices.add(vertex);
++                    polygon.add(indices);
++                }
++                polygons.add(polygon);
++            }
++            mesh.add("polys", polygons);
++        }
++        for (final var polygon : mesh.getAsJsonArray("polys")) {
++            final JsonArray vertices = polygon.getAsJsonArray();
++            if (vertices.size() != 3 && vertices.size() != 4)
++                throw new IOException("The skin polygon mesh has an invalid polygon");
++            for (final var vertex : vertices) {
++                final JsonArray indices = vertex.getAsJsonArray();
++                if (indices.size() != 3)
++                    throw new IOException("The skin polygon mesh has invalid indices");
++                final String[] fields = {"positions", "normals", "uvs"};
++                for (int component = 0; component < 3; component++) {
++                    final int index = indices.get(component).getAsInt();
++                    if (index < 0 || index >= mesh.getAsJsonArray(fields[component]).size())
++                        throw new IOException("The skin polygon mesh has an invalid vertex index");
++                }
++            }
++        }
++    }
++
++    private static JsonObject mergeMeshes(final JsonObject inherited, final JsonObject child)
++            throws IOException {
++        final JsonObject target = inherited.deepCopy();
++        final int positions = target.getAsJsonArray("positions").size();
++        final int normals = target.getAsJsonArray("normals").size();
++        final int uvs = target.getAsJsonArray("uvs").size();
++        for (final String field : new String[] {"positions", "normals", "uvs"}) {
++            target.getAsJsonArray(field).addAll(child.getAsJsonArray(field).deepCopy());
++            if (target.getAsJsonArray(field).size() > 65536)
++                throw new IOException("The assembled skin polygon mesh has too many vertices");
++        }
++        for (final var element : child.getAsJsonArray("polys")) {
++            final JsonArray polygon = new JsonArray();
++            for (final var vertex : element.getAsJsonArray()) {
++                final JsonArray indices = vertex.getAsJsonArray();
++                if (indices.size() != 3)
++                    throw new IOException("The inherited polygon mesh has invalid indices");
++                final JsonArray shifted = new JsonArray();
++                shifted.add(indices.get(0).getAsInt() + positions);
++                shifted.add(indices.get(1).getAsInt() + normals);
++                shifted.add(indices.get(2).getAsInt() + uvs);
++                polygon.add(shifted);
++            }
++            target.getAsJsonArray("polys").add(polygon);
++        }
++        return target;
++    }
++
++    private record Definition(JsonObject model, String parent) {}
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockLegacySkin.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockLegacySkin.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9e00fd00fc585ec038271b4629460b6dff4681b
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockLegacySkin.java
+@@ -0,0 +1,61 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import java.awt.image.BufferedImage;
++
++/** Expands the mirrored limbs of a legacy skin into independent modern UV regions. */
++final class BedrockLegacySkin {
++    private BedrockLegacySkin() {}
++
++    static BufferedImage convert(final BufferedImage source) {
++        if (source.getWidth() != 64 || source.getHeight() != 32) return source;
++        final BufferedImage result = new BufferedImage(64, 64, BufferedImage.TYPE_INT_ARGB);
++        result.setRGB(0, 0, 64, 32, source.getRGB(0, 0, 64, 32, null, 0, 64), 0, 64);
++        mirrorLimb(source, result, 0, 16);
++        mirrorLimb(source, result, 40, 32);
++        // Legacy images often filled their unused hat region with an opaque background.
++        boolean opaqueHat = true;
++        for (int y = 0; y < 32 && opaqueHat; y++)
++            for (int x = 32; x < 64; x++)
++                if ((source.getRGB(x, y) >>> 24) < 128) {
++                    opaqueHat = false;
++                    break;
++                }
++        if (opaqueHat)
++            for (int y = 0; y < 16; y++)
++                for (int x = 32; x < 64; x++) result.setRGB(x, y, result.getRGB(x, y) & 0xFFFFFF);
++        return result;
++    }
++
++    private static void mirrorLimb(
++            final BufferedImage source,
++            final BufferedImage target,
++            final int sourceX,
++            final int targetX) {
++        // Top and bottom retain their positions. Mirroring swaps the two side faces.
++        copyFace(source, target, sourceX + 4, 16, targetX + 4, 48, 4);
++        copyFace(source, target, sourceX + 8, 16, targetX + 8, 48, 4);
++        copyFace(source, target, sourceX, 20, targetX + 8, 52, 12);
++        copyFace(source, target, sourceX + 4, 20, targetX + 4, 52, 12);
++        copyFace(source, target, sourceX + 8, 20, targetX, 52, 12);
++        copyFace(source, target, sourceX + 12, 20, targetX + 12, 52, 12);
++    }
++
++    private static void copyFace(
++            final BufferedImage source,
++            final BufferedImage target,
++            final int sourceX,
++            final int sourceY,
++            final int targetX,
++            final int targetY,
++            final int height) {
++        for (int y = 0; y < height; y++)
++            for (int x = 0; x < 4; x++)
++                target.setRGB(
++                        targetX + x, targetY + y, source.getRGB(sourceX + 3 - x, sourceY + y));
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockVanillaSkins.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockVanillaSkins.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a70542dbe471371cd77397c21c29ea06008e8a76
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockVanillaSkins.java
+@@ -0,0 +1,42 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++
++import java.awt.image.BufferedImage;
++import java.io.IOException;
++import java.io.UncheckedIOException;
++
++/** Native classic skin assets, independent of the local protocol's mapping lifecycle. */
++public final class BedrockVanillaSkins {
++    private BedrockVanillaSkins() {}
++
++    public static BufferedImage image(final boolean slim) {
++        return Assets.CONTENT.getImage(slim ? "alex.png" : "steve.png").getImage();
++    }
++
++    /** Returns a fresh definition so model normalization cannot alter later players. */
++    public static JsonObject geometry() {
++        return Assets.CONTENT.getSortedJson("geometry.json");
++    }
++
++    private static final class Assets {
++        private static final ZipContent CONTENT = read();
++
++        private static ZipContent read() {
++            try (final var input = BedrockProtocol.class.getResourceAsStream(
++                    "/assets/viabedrock/skin_packs/vanilla.mcpack")) {
++                if (input == null) throw new IOException("The bundled native skin pack is missing");
++                return new ZipContent(input.readAllBytes());
++            } catch (final IOException failure) {
++                throw new UncheckedIOException("Could not read the bundled native skin pack", failure);
++            }
++        }
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockClassicModelTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockClassicModelTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..021cd5fd4b9aee78b3acea61627e63b1cf6e1fe2
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockClassicModelTest.java
+@@ -0,0 +1,360 @@
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++
++import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++
++final class BedrockClassicModelTest {
++    @Test
++    void foldsLegacyBoneNamesBeforeInheritanceAndParentResolution() throws IOException {
++        final var model = BedrockClassicModel.read("""
++                {"geometry.base":{"bones":[{"name":"rightArm","pivot":[-5,22,0],
++                  "cubes":[{"origin":[0,0,0],"size":[1,1,1],"uv":[0,0]}]}]},
++                 "geometry.child:geometry.base":{"bones":[
++                  {"name":"RIGHTARM","pivot":[-6,23,0],
++                   "cubes":[{"origin":[1,0,0],"size":[1,1,1],"uv":[0,0]}]},
++                  {"name":"rightItem","parent":"RightArm","pivot":[-6,13,0]},
++                  {"name":"accessory","parent":"RIGHTITEM"}]}}
++                """, "geometry.child");
++        final var decoded = BedrockGeometryModel.fromJson(model.geometry()).getFirst();
++        assertEquals(3, decoded.getParents().size());
++        final var arm = decoded.getParents().stream().filter(bone -> bone.getName().equals("rightarm")).findFirst().orElseThrow();
++        assertEquals(2, arm.getCubes().size());
++        assertEquals(23, arm.getPivot().getY());
++        for (final var bone : decoded.getParents()) {
++            if (!bone.getParent().isEmpty())
++                assertTrue(decoded.getParents().stream().anyMatch(parent -> parent.getName().equals(bone.getParent())));
++        }
++        assertEquals(model, BedrockClassicModel.read(model.geometry(), model.identifier()));
++    }
++
++    @Test
++    void keepsNonAsciiLegacyNamesDistinctAndRejectsFoldedAmbiguity() throws IOException {
++        final var model = BedrockClassicModel.read("""
++                {"geometry.sample":{"bones":[{"name":"İArm"},{"name":"iarm"},
++                  {"name":"item","parent":"İARM"}]}}
++                """, "geometry.sample");
++        final var bones = BedrockGeometryModel.fromJson(model.geometry()).getFirst().getParents();
++        assertEquals(3, bones.size());
++        final var item = bones.stream().filter(bone -> !bone.getParent().isEmpty()).findFirst().orElseThrow();
++        assertTrue(bones.stream().anyMatch(bone -> bone.getName().equals(item.getParent())));
++        for (final String data : new String[] {
++                "{\"geometry.sample\":{\"bones\":[{\"name\":\"arm\"},{\"name\":\"ARM\"}]}}",
++                "{\"geometry.sample\":{\"bones\":[{\"name\":\"arm\",\"parent\":\"ARM\"}]}}"}) {
++            assertThrows(IOException.class, () -> BedrockClassicModel.read(data, "geometry.sample"));
++        }
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_NATIVE_VEX_GEOMETRY", matches = ".+")
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_LEGACY_GEOMETRY", matches = ".+")
++    void resolvesTheLicensedLegacyVexParent() throws IOException {
++        final String data = Files.readString(Path.of(System.getenv("STACKANVIL_NATIVE_VEX_GEOMETRY")));
++        final JsonObject library = JsonParser.parseString(Files.readString(Path.of(System.getenv("STACKANVIL_LEGACY_GEOMETRY")))).getAsJsonObject();
++        final var model = BedrockClassicModel.read(data, "geometry.vex", name -> library);
++        final var bones = BedrockGeometryModel.fromJson(model.geometry()).getFirst().getParents();
++        final var item = bones.stream().filter(bone -> bone.getName().equals("rightitem")).findFirst().orElseThrow();
++        final var parent = bones.stream().filter(bone -> bone.getName().equals(item.getParent())).findFirst().orElseThrow();
++        assertFalse(parent.getCubes().isEmpty());
++        assertTrue(item.getCubes().isEmpty());
++        assertEquals(model, BedrockClassicModel.read(model.geometry(), model.identifier()));
++    }
++
++    @Test
++    void resolvesLibraryParentsWhileKeepingPackOverrides() throws IOException {
++        final JsonObject library =
++                JsonParser.parseString(
++                                """
++                                {"geometry.base":{"texturewidth":128,"textureheight":32,"bones":[{"name":"body"}]},
++                                 "geometry.middle:geometry.base":{"bones":[{"name":"hat","parent":"body"}]}}
++                                """)
++                        .getAsJsonObject();
++        final var model =
++                BedrockClassicModel.read(
++                        """
++                        {"geometry.base":{"texturewidth":64,"textureheight":128,"bones":[{"name":"body"}]},
++                         "geometry.child:geometry.middle":{"bones":[{"name":"antenna","parent":"hat"}]}}
++                        """,
++                        "geometry.child",
++                        name -> library);
++        final var decoded = BedrockGeometryModel.fromJson(model.geometry()).getFirst();
++        assertEquals(64, decoded.getTextureSize().getX());
++        assertEquals(128, decoded.getTextureSize().getY());
++        assertEquals(3, decoded.getParents().size());
++        assertEquals(model, BedrockClassicModel.read(model.geometry(), model.identifier()));
++    }
++
++    @Test
++    void resolvesModernLibraryParentsAndDirectLibraryModels() throws IOException {
++        final JsonObject library =
++                JsonParser.parseString(
++                                """
++                                {"format_version":"1.12.0","minecraft:geometry":[
++                                  {"description":{"identifier":"geometry.base","texture_width":128,"texture_height":32},
++                                   "bones":[{"name":"body","cubes":[{"origin":[0,0,0],"size":[1,1,1],"uv":[0,0]}]}]}]}
++                                """)
++                        .getAsJsonObject();
++        final var source = (BedrockClassicModel.ModelSource) name -> library;
++        final var direct = BedrockClassicModel.read("{}", "geometry.base", source);
++        final var absent =
++                BedrockClassicModel.read(
++                        "{\"format_version\":\"1.12.0\",\"minecraft:geometry\":[]}",
++                        "geometry.base",
++                        source);
++        assertEquals(direct, absent);
++        final var child =
++                BedrockClassicModel.read(
++                        """
++                        {"geometry.child:geometry.base":{"bones":[{"name":"hat","parent":"body"}]}}
++                        """,
++                        "geometry.child",
++                        source);
++        assertEquals(
++                128,
++                BedrockGeometryModel.fromJson(child.geometry()).getFirst().getTextureSize().getX());
++        assertEquals(
++                1,
++                BedrockGeometryModel.fromJson(direct.geometry())
++                        .getFirst()
++                        .getParents()
++                        .getFirst()
++                        .getCubes()
++                        .size());
++        assertEquals(
++                2, BedrockGeometryModel.fromJson(child.geometry()).getFirst().getParents().size());
++    }
++
++    @Test
++    void rejectsCyclesAcrossPackAndLibrary() {
++        final JsonObject library =
++                JsonParser.parseString(
++                                """
++                                {"geometry.parent:geometry.child":{"bones":[]}}
++                                """)
++                        .getAsJsonObject();
++        assertThrows(
++                IOException.class,
++                () ->
++                        BedrockClassicModel.read(
++                                """
++                                {"geometry.child:geometry.parent":{"bones":[]}}
++                                """,
++                                "geometry.child",
++                                name -> library));
++    }
++
++    @Test
++    void inheritsBonesAndDimensionsThroughSeveralModels() throws IOException {
++        final var model =
++                BedrockClassicModel.read(
++                        """
++                        {"format_version":"1.8.0",
++                          "geometry.base":{"texturewidth":128,"textureheight":32,"bones":[
++                            {"name":"body","pivot":[0,12,0],"cubes":[{"origin":[0,0,0],"size":[2,2,2],"uv":[0,0]}]},
++                            {"name":"head","parent":"body","pivot":[0,24,0]}]},
++                          "geometry.middle:geometry.base":{"textureheight":64,"bones":[{"name":"accessory","parent":"head"}]},
++                          "geometry.child:geometry.middle":{"visible_bounds_height":3,"bones":[
++                            {"name":"body","pivot":[0,10,0],"cubes":[{"origin":[2,0,0],"size":[1,1,1],"uv":[8,0]}]}]}}
++                        """,
++                        "geometry.child");
++        final var decoded = BedrockGeometryModel.fromJson(model.geometry()).getFirst();
++        assertEquals(128, decoded.getTextureSize().getX());
++        assertEquals(64, decoded.getTextureSize().getY());
++        assertEquals(3, decoded.getParents().size());
++        final var body =
++                decoded.getParents().stream()
++                        .filter(b -> b.getName().equals("body"))
++                        .findFirst()
++                        .orElseThrow();
++        assertEquals(2, body.getCubes().size());
++        assertEquals(10, body.getPivot().getY());
++        final var accessory =
++                decoded.getParents().stream()
++                        .filter(b -> b.getName().equals("accessory"))
++                        .findFirst()
++                        .orElseThrow();
++        assertEquals("head", accessory.getParent());
++        assertEquals(
++                3,
++                selected(model)
++                        .getAsJsonObject("description")
++                        .get("visible_bounds_height")
++                        .getAsInt());
++        assertEquals(model, BedrockClassicModel.read(model.geometry(), model.identifier()));
++    }
++
++    @Test
++    void appliesChildInflationToInheritedCubesBeforeAppendingLocalCubes() throws IOException {
++        final var model =
++                BedrockClassicModel.read(
++                        """
++                        {"geometry.base":{"bones":[{"name":"body","mirror":true,"inflate":0.5,"neverRender":true,
++                          "cubes":[{"origin":[0,0,0],"size":[2,2,2],"uv":[0,0]}]}]},
++                         "geometry.child:geometry.base":{"bones":[{"name":"body","mirror":false,"inflate":1,
++                          "cubes":[{"origin":[2,0,0],"size":[1,1,1],"uv":[8,0],"inflate":0.25}]}]}}
++                        """,
++                        "geometry.child");
++        final var decoded = BedrockGeometryModel.fromJson(model.geometry()).getFirst();
++        assertEquals(64, decoded.getTextureSize().getX());
++        assertEquals(64, decoded.getTextureSize().getY());
++        final var cubes = decoded.getParents().getFirst().getCubes();
++        assertEquals(2, cubes.size());
++        assertTrue(cubes.get(0).isMirror());
++        assertFalse(cubes.get(1).isMirror());
++        assertEquals(1, cubes.get(0).getInflate());
++        assertEquals(0.25, cubes.get(1).getInflate());
++        assertEquals(
++                0,
++                BedrockGeometryModel.fromJson(
++                                BedrockClassicModel.read(
++                                                """
++                                                {"geometry.hidden":{"bones":[{"name":"body","neverRender":true,
++                                                  "cubes":[{"origin":[0,0,0],"size":[2,2,2],"uv":[0,0]}]}]}}
++                                                """,
++                                                "geometry.hidden")
++                                        .geometry())
++                        .getFirst()
++                        .getParents()
++                        .getFirst()
++                        .getCubes()
++                        .size());
++    }
++
++    @Test
++    void resetsInheritedCubesAndRetainsParentInflationWhenChildInflationIsZero() throws IOException {
++        final String document = """
++                {"geometry.base":{"bones":[{"name":"body","inflate":0.5,
++                  "cubes":[{"origin":[0,0,0],"size":[2,2,2],"uv":[0,0]}]}]},
++                 "geometry.child:geometry.base":{"bones":[{"name":"body","reset":true,
++                  "cubes":[{"origin":[2,0,0],"size":[1,1,1],"uv":[8,0],"inflate":0.25}]}]}}
++                """;
++        final var reset = BedrockGeometryModel.fromJson(
++                BedrockClassicModel.read(document, "geometry.child").geometry()).getFirst();
++        assertEquals(1, reset.getParents().getFirst().getCubes().size());
++        assertEquals(0.25, reset.getParents().getFirst().getCubes().get(0).getInflate());
++        final var retained = BedrockGeometryModel.fromJson(BedrockClassicModel.read(
++                document.replace("\"reset\":true", "\"inflate\":0"), "geometry.child").geometry()).getFirst();
++        assertEquals(2, retained.getParents().getFirst().getCubes().size());
++        assertEquals(0.5, retained.getParents().getFirst().getCubes().get(0).getInflate());
++        assertEquals(0.25, retained.getParents().getFirst().getCubes().get(1).getInflate());
++    }
++
++    @Test
++    void mergesPolygonBuffersWithIndependentIndicesAndUvUnits() throws IOException {
++        final var model =
++                BedrockClassicModel.read(
++                        """
++                        {"geometry.base":{"texturewidth":128,"textureheight":64,"bones":[{"name":"body","poly_mesh":{
++                          "positions":[[0,0,0],[1,0,0],[0,1,0]],"normals":[[0,0,1]],
++                          "uvs":[[0,0],[128,0],[0,64]],"polys":[[[0,0,0],[1,0,1],[2,0,2]]]}}]},
++                         "geometry.child:geometry.base":{"bones":[{"name":"body","poly_mesh":{
++                          "normalized_uvs":true,"positions":[[0,0,1],[1,0,1],[0,1,1]],
++                          "normals":[[0,1,0],[0,1,0],[0,1,0]],"uvs":[[0,0],[1,0],[0,1]],"polys":"tri_list"}}]}}
++                        """,
++                        "geometry.child");
++        final var mesh =
++                selected(model)
++                        .getAsJsonArray("bones")
++                        .get(0)
++                        .getAsJsonObject()
++                        .getAsJsonObject("poly_mesh");
++        assertEquals(6, mesh.getAsJsonArray("positions").size());
++        assertEquals(4, mesh.getAsJsonArray("normals").size());
++        assertEquals(6, mesh.getAsJsonArray("uvs").size());
++        final JsonArray child = mesh.getAsJsonArray("polys").get(1).getAsJsonArray();
++        assertEquals(4, child.get(1).getAsJsonArray().get(0).getAsInt());
++        assertEquals(2, child.get(1).getAsJsonArray().get(1).getAsInt());
++        assertEquals(4, child.get(1).getAsJsonArray().get(2).getAsInt());
++        assertEquals(1, mesh.getAsJsonArray("uvs").get(1).getAsJsonArray().get(0).getAsDouble());
++    }
++
++    @Test
++    void rejectsMissingCyclicAndAmbiguousParentsAndModernInheritance() {
++        for (final String geometry :
++                new String[] {
++                    "{\"geometry.child:geometry.missing\":{}}",
++                    "{\"geometry.child:geometry.parent\":{},\"geometry.parent:geometry.child\":{}}",
++                    "{\"geometry.child\":{},\"geometry.child:geometry.parent\":{},\"geometry.parent\":{}}",
++                    "{\"format_version\":\"1.12.0\",\"geometry.child:geometry.parent\":{},\"geometry.parent\":{}}"
++                })
++            assertThrows(
++                    IOException.class, () -> BedrockClassicModel.read(geometry, "geometry.child"));
++        final JsonObject deep = new JsonObject();
++        for (int depth = 0; depth < 33; depth++)
++            deep.add(
++                    "geometry.level" + depth + (depth < 32 ? ":geometry.level" + (depth + 1) : ""),
++                    new JsonObject());
++        assertThrows(
++                IOException.class,
++                () -> BedrockClassicModel.read(deep.toString(), "geometry.level0"));
++    }
++
++    @Test
++    void validatesHierarchyAfterMergingRatherThanWithinEachFragment() throws IOException {
++        final var model =
++                BedrockClassicModel.read(
++                        """
++                        {"geometry.base":{"bones":[{"name":"body"}]},
++                         "geometry.child:geometry.base":{"bones":[{"name":"head","parent":"body"}]}}
++                        """,
++                        "geometry.child");
++        assertEquals(
++                2, BedrockGeometryModel.fromJson(model.geometry()).getFirst().getParents().size());
++        assertThrows(
++                IOException.class,
++                () ->
++                        BedrockClassicModel.read(
++                                """
++                                {"geometry.base":{"bones":[{"name":"body","parent":"head"}]},
++                                 "geometry.child:geometry.base":{"bones":[{"name":"head","parent":"body"}]}}
++                                """,
++                                "geometry.child"));
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_LEGACY_GEOMETRY", matches = ".+")
++    void decodesThePublishedMojangLegacyModelLibrary() throws IOException {
++        final String data = Files.readString(Path.of(System.getenv("STACKANVIL_LEGACY_GEOMETRY")));
++        final var document = JsonParser.parseString(data).getAsJsonObject();
++        int inherited = 0;
++        for (final String key : document.keySet()) {
++            if (!key.contains(":")) continue;
++            final var model = BedrockClassicModel.read(data, key.substring(0, key.indexOf(':')));
++            assertEquals(1, BedrockGeometryModel.fromJson(model.geometry()).size());
++            assertEquals(model, BedrockClassicModel.read(model.geometry(), model.identifier()));
++            inherited++;
++        }
++        assertTrue(inherited >= 7);
++    }
++
++    @Test
++    void aModelWithoutATextureSizeUsesTheSkinLayout() throws IOException {
++        // Lifeboat sends player skins whose 1.21.0 geometry omits the texture size.
++        final var model = BedrockClassicModel.read("""
++                {"format_version":"1.21.0","minecraft:geometry":[{"description":{"identifier":"geometry.humanoid.custom"},
++                  "bones":[{"name":"root"},{"name":"leftSleeve","parent":"root",
++                   "cubes":[{"origin":[4,12,-2],"size":[4,12,4],"uv":[48,48],"inflate":0.25}]}]}]}
++                """, "geometry.humanoid.custom");
++        final JsonObject description = selected(model).getAsJsonObject("description");
++        assertEquals(64, description.get("texture_width").getAsInt());
++        assertEquals(64, description.get("texture_height").getAsInt());
++    }
++
++    private static JsonObject selected(final BedrockClassicModel model) {
++        return JsonParser.parseString(model.geometry())
++                .getAsJsonObject()
++                .getAsJsonArray("minecraft:geometry")
++                .get(0)
++                .getAsJsonObject();
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockClassicOptionsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockClassicOptionsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4490d0af7ae42e3b3ea448fc40efab6a80b03fcc
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockClassicOptionsTest.java
+@@ -0,0 +1,175 @@
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.HashMap;
++import java.util.Map;
++
++final class BedrockClassicOptionsTest {
++    @Test
++    void distinguishesMissingFlagsFromExplicitFalse() throws IOException {
++        final var absent = BedrockClassicOptions.read(new JsonObject());
++        final var explicit =
++                BedrockClassicOptions.read(
++                        JsonParser.parseString("{\"hide_armor\":false}").getAsJsonObject());
++        assertEquals(BedrockClassicOptions.EMPTY, absent);
++        assertEquals(Map.of("hide_armor", false), explicit.rendering());
++        assertNotEquals(absent, explicit);
++        assertEquals(explicit, BedrockClassicOptions.read(explicit.write()));
++    }
++
++    @Test
++    void mergesResolvedGeometryFlagsAfterSkinAliases() throws IOException {
++        final JsonObject skin =
++                JsonParser.parseString(
++                                """
++                                {"animations":{"move.arms":"animation.example.arms","bob":""},"hide_armor":false}
++                                """)
++                        .getAsJsonObject();
++        final JsonObject models =
++                JsonParser.parseString(
++                                """
++                                {"geometry.selected:geometry.parent":{"animationArmsOutFront":true,
++                                  "animationSingleArmAnimation":true,"animationNoHeadBob":false},
++                                 "geometry.other":{"animationNoHeadBob":true}}
++                                """)
++                        .getAsJsonObject();
++        models.getAsJsonObject("geometry.selected:geometry.parent")
++                .add("bones", new JsonArray());
++        models.add("geometry.parent", JsonParser.parseString("{\"bones\":[]}").getAsJsonObject());
++        final var model = BedrockClassicModel.read(models.toString(), "geometry.selected");
++        final var merged = BedrockClassicOptions.read(skin, model);
++        assertEquals("animation.player.move.arms.single", merged.animations().get("move.arms"));
++        assertEquals("animation.player.riding.arms.zombie", merged.animations().get("riding.arms"));
++        assertEquals("animation.player.holding.zombie", merged.animations().get("holding"));
++        assertEquals("", merged.animations().get("bob"));
++        assertEquals(Map.of("hide_armor", false), merged.rendering());
++        assertEquals(BedrockClassicOptions.read(skin), BedrockClassicOptions.read(skin, null));
++        assertEquals(
++                merged,
++                BedrockClassicOptions.read(
++                        skin, BedrockClassicModel.read(model.geometry(), model.identifier())));
++        final var malformed = JsonParser.parseString(model.geometry()).getAsJsonObject();
++        malformed
++                .getAsJsonArray("minecraft:geometry")
++                .get(0)
++                .getAsJsonObject()
++                .addProperty("animationArmsDown", "true");
++        assertThrows(
++                IOException.class,
++                () ->
++                        BedrockClassicOptions.read(
++                                skin,
++                                BedrockClassicModel.read(
++                                        malformed.toString(), model.identifier())));
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "STACKANVIL_CLASSIC_GEOMETRY_ALIASES", matches = ".+")
++    void matchesIndependentNativeLegacyFlagExecution() throws Exception {
++        final var fixture =
++                JsonParser.parseString(
++                                Files.readString(
++                                        Path.of(
++                                                System.getenv(
++                                                        "STACKANVIL_CLASSIC_GEOMETRY_ALIASES"))))
++                        .getAsJsonObject();
++        for (final var value : fixture.getAsJsonArray("rows")) {
++            final var row = value.getAsJsonObject();
++            final var options =
++                    BedrockClassicOptions.read(
++                            new JsonObject(), model(row.getAsJsonObject("flags")));
++            final var expected = new HashMap<String, String>();
++            row.getAsJsonObject("animations")
++                    .entrySet()
++                    .forEach(entry -> expected.put(entry.getKey(), entry.getValue().getAsString()));
++            assertEquals(expected, options.animations());
++        }
++        for (final var value : fixture.getAsJsonArray("merges")) {
++            final var row = value.getAsJsonObject();
++            final var skin = new JsonObject();
++            skin.add("animations", row.get("skin_animations"));
++            final var expected = new HashMap<String, String>();
++            row.getAsJsonObject("animations")
++                    .entrySet()
++                    .forEach(entry -> expected.put(entry.getKey(), entry.getValue().getAsString()));
++            assertEquals(
++                    expected,
++                    BedrockClassicOptions.read(skin, model(row.getAsJsonObject("flags")))
++                            .animations());
++        }
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(
++            named = "STACKANVIL_CLASSIC_NATIVE_GEOMETRY_FLAGS",
++            matches = ".+")
++    void matchesIndependentNativeModernGeometryFlagsAndAliasPrecedence() throws Exception {
++        final var fixture =
++                JsonParser.parseString(
++                                Files.readString(
++                                        Path.of(
++                                                System.getenv(
++                                                        "STACKANVIL_CLASSIC_NATIVE_GEOMETRY_FLAGS"))))
++                        .getAsJsonObject();
++        for (final var value : fixture.getAsJsonArray("rows")) {
++            final var row = value.getAsJsonObject();
++            final var skin = new JsonObject();
++            skin.add("animations", row.get("skin_animations"));
++            final var expected = new HashMap<String, String>();
++            row.getAsJsonObject("animations")
++                    .entrySet()
++                    .forEach(entry -> expected.put(entry.getKey(), entry.getValue().getAsString()));
++            assertEquals(
++                    expected,
++                    BedrockClassicOptions.read(skin, model(row.getAsJsonObject("flags")))
++                            .animations());
++        }
++    }
++
++    private static BedrockClassicModel model(final JsonObject flags) throws IOException {
++        final var document =
++                JsonParser.parseString(
++                                """
++                                {"format_version":"1.12.0","minecraft:geometry":[{
++                                  "description":{"identifier":"geometry.probe","texture_width":64,"texture_height":64},
++                                  "bones":[]}]}
++                                """)
++                        .getAsJsonObject();
++        final var selected = document.getAsJsonArray("minecraft:geometry").get(0).getAsJsonObject();
++        flags.entrySet().forEach(entry -> selected.add(entry.getKey(), entry.getValue()));
++        return BedrockClassicModel.read(document.toString(), "geometry.probe");
++    }
++
++    @Test
++    void rejectsMalformedAliasesAndFlags() {
++        for (final String data :
++                new String[] {
++                    "{\"animations\":[]}", "{\"animations\":{\"move.arms\":true}}",
++                            "{\"animations\":{\"move.arms\":{}}}",
++                    "{\"animations\":{\"move.arms\":\"textures/not-an-animation\"}}",
++                            "{\"hide_armor\":\"false\"}", "{\"enable_attachables\":null}"
++                }) {
++            assertThrows(
++                    IOException.class,
++                    () ->
++                            BedrockClassicOptions.read(
++                                    JsonParser.parseString(data).getAsJsonObject()));
++        }
++        final JsonObject aliases = new JsonObject(), definition = new JsonObject();
++        for (int index = 0; index < 129; index++)
++            aliases.addProperty("move" + index, "animation.player.move.arms");
++        definition.add("animations", aliases);
++        assertThrows(IOException.class, () -> BedrockClassicOptions.read(definition));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockVanillaSkinsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockVanillaSkinsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbc1fc6fd01b2f14bccdc25ff8bcb5f6b04703ce
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockVanillaSkinsTest.java
+@@ -0,0 +1,20 @@
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockVanillaSkinsTest {
++    @Test
++    void keepsPlayerEditsSeparateFromTheCachedNativePack() {
++        final var image = BedrockVanillaSkins.image(false);
++        final int original = image.getRGB(8, 8);
++        image.setRGB(8, 8, ~original);
++        assertEquals(original, BedrockVanillaSkins.image(false).getRGB(8, 8));
++        final var geometry = BedrockVanillaSkins.geometry();
++        final var expected = geometry.deepCopy();
++        geometry.entrySet().clear();
++        assertFalse(expected.isEmpty());
++        assertEquals(expected, BedrockVanillaSkins.geometry());
++    }
++}

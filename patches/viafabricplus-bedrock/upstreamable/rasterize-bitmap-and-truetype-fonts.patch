@@ -1,0 +1,2146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 18 Oct 2026 16:55:36 +0200
+Subject: [PATCH] feat(ui): rasterize bitmap and TrueType fonts
+
+Build glyph textures and font metrics separately from screen layout.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapFont.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapFont.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b96e0f1c133a686b26e219bde0eec556cfd319a
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapFont.java
+@@ -0,0 +1,379 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.font;
++
++import com.mojang.blaze3d.font.GlyphInfo;
++import com.mojang.blaze3d.font.GlyphProvider;
++import com.mojang.blaze3d.font.UnbakedGlyph;
++import com.mojang.blaze3d.platform.NativeImage;
++import com.mojang.blaze3d.systems.RenderSystem;
++import com.mojang.serialization.Codec;
++import com.mojang.serialization.codecs.RecordCodecBuilder;
++import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
++import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
++import it.unimi.dsi.fastutil.ints.IntSet;
++import it.unimi.dsi.fastutil.ints.IntSets;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.util.ArrayList;
++import java.util.EnumSet;
++import java.util.List;
++import java.util.Set;
++import java.util.concurrent.atomic.AtomicLong;
++import java.util.function.IntBinaryOperator;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.font.FontOption;
++import net.minecraft.client.gui.font.GlyphRenderTypes;
++import net.minecraft.client.gui.font.glyphs.BakedGlyph;
++import net.minecraft.client.gui.font.glyphs.BakedSheetGlyph;
++import com.viaversion.viafabricplus.bedrock.render.BedrockDynamicTexture;
++import net.minecraft.client.renderer.texture.TextureManager;
++import net.minecraft.resources.Identifier;
++import net.minecraft.server.packs.PackType;
++import net.minecraft.server.packs.metadata.MetadataSectionType;
++import net.minecraft.server.packs.resources.ResourceManager;
++import net.minecraft.server.packs.resources.ResourceMetadata;
++
++/** Retains native bitmap metrics and sampling on a provider-owned atlas. */
++public final class BedrockBitmapFont implements GlyphProvider {
++    private static final AtomicLong NEXT_TEXTURE = new AtomicLong();
++    private static final int SMOOTH_TABLE_BYTES = 4 + 256 * 4;
++    static final float SMOOTH_CELL_UNITS = 32F / 3;
++    /** Label units from the unsnapped label origin to a smooth cell's top. */
++    static final float SMOOTH_CELL_TOP = -.38F;
++    private final NativeImage image;
++    private final BedrockBitmapGlyph.Sampling sampling;
++    private final Identifier textureId;
++    private final Int2ObjectMap<UnbakedGlyph> glyphs = new Int2ObjectOpenHashMap<>();
++    private final IntSet supportedGlyphs = IntSets.unmodifiable(this.glyphs.keySet());
++    private BedrockDynamicTexture texture;
++    private TextureManager textureManager;
++    private GlyphRenderTypes renderTypes;
++    private boolean closed;
++
++    private BedrockBitmapFont(final NativeImage image, final BedrockBitmapGlyph.Sampling sampling) {
++        this.sampling = sampling;
++        this.image = image;
++        this.textureId = Identifier.fromNamespaceAndPath("viabedrock", "font/native_bitmap/" + NEXT_TEXTURE.getAndIncrement());
++    }
++
++    public static boolean ownsUnicode(final Identifier file) {
++        return file.getNamespace().equals("viabedrock") && file.getPath().matches("font/glyph_[0-9a-f]{2}\\.png");
++    }
++
++    public static GlyphProvider loadUnicode(final ResourceManager resources, final Identifier file, final int[][] grid,
++                                     final int height, final int ascent) throws IOException {
++        final NativeImage image;
++        try (var input = resources.open(file.withPrefix("textures/"))) {
++            image = NativeImage.read(input);
++        }
++        try {
++            if (grid.length == 0 || grid[0].length == 0 || image.getWidth() % grid[0].length != 0
++                    || image.getHeight() % grid.length != 0) throw new IOException("Invalid native Unicode atlas grid");
++            final int cellWidth = image.getWidth() / grid[0].length;
++            final int cellHeight = image.getHeight() / grid.length;
++            if (cellWidth == 0 || cellHeight == 0) throw new IOException("Empty native Unicode atlas cells");
++            final BedrockBitmapFont font = new BedrockBitmapFont(image, BedrockBitmapGlyph.Sampling.UNICODE);
++            for (int row = 0; row < grid.length; row++) {
++                if (grid[row].length != grid[0].length) throw new IOException("Unequal native Unicode atlas rows");
++                for (int column = 0; column < grid[row].length; column++) {
++                    final int codepoint = grid[row][column];
++                    if (codepoint == 0) continue;
++                    final int x = column * cellWidth;
++                    final int y = row * cellHeight;
++                    final Metrics metrics = measure(codepoint, cellWidth, cellHeight, height,
++                            (px, py) -> image.getLuminanceOrAlpha(x + px, y + py) & 255);
++                    final Cell cell = new Cell(x, y, cellWidth, cellHeight, image.getWidth(), image.getHeight(),
++                            (float) height / cellHeight, metrics.bearing(), 7 - ascent, .01F);
++                    font.glyphs.put(codepoint, new Glyph(GlyphInfo.simple(metrics.advance()), cell, font));
++                }
++            }
++            return font;
++        } catch (final IOException | RuntimeException error) {
++            image.close();
++            throw error;
++        }
++    }
++
++    /** Coverage pages that ViaBedrock rasterized from the native OldSmoothFont MSDF atlases. */
++    public static boolean ownsSmooth(final Identifier file) {
++        return file.getNamespace().equals("viabedrock") && file.getPath().matches("server_ui/[0-9a-f]{32}/[0-9a-f]{2}\\.png");
++    }
++
++    /**
++     * Draws a smooth-font page with the native advance table that sits beside it in the same pack. Paired BDS 1.26.60.5
++     * title captures at 8 pixels per label unit fit a native cell at 32/3 units, with each glyph advancing by its table
++     * value times that size: eight H glyphs step 46.43 pixels and eight i glyphs 16.29 pixels. Native draws MSDF labels
++     * from their unsnapped origin, one unit below the label top; with that origin the ink of H, i, A, B and AgB
++     * titles matches native rows within 0.1 unit at {@link #SMOOTH_CELL_TOP}. Native samples
++     * the distance field, so the coverage page uses linear sampling.
++     */
++    public static GlyphProvider loadSmooth(final ResourceManager resources, final Identifier file, final int[][] grid)
++            throws IOException {
++        final var resource = resources.getResourceOrThrow(file.withPrefix("textures/"));
++        final var advances = resource.source().getResource(PackType.CLIENT_RESOURCES,
++                file.withPrefix("textures/").withPath(path -> path.replaceFirst("\\.png$", ".fontdata")));
++        if (advances == null) throw new IOException("Native smooth font page has no advance table");
++        final byte[] table;
++        try (var input = advances.get()) {
++            table = input.readNBytes(SMOOTH_TABLE_BYTES + 1);
++        }
++        if (table.length != SMOOTH_TABLE_BYTES) throw new IOException("Invalid native smooth advance table");
++        final NativeImage image;
++        try (var input = resource.open()) {
++            image = NativeImage.read(input);
++        }
++        try {
++            if (grid.length != 16 || image.getWidth() != image.getHeight() || image.getWidth() % 16 != 0)
++                throw new IOException("Invalid native smooth font page");
++            final int cellSize = image.getWidth() / 16;
++            final float scale = SMOOTH_CELL_UNITS / cellSize;
++            final ByteBuffer floats = ByteBuffer.wrap(table).order(ByteOrder.LITTLE_ENDIAN);
++            final BedrockBitmapFont font = new BedrockBitmapFont(image, BedrockBitmapGlyph.Sampling.COVERAGE);
++            for (int row = 0; row < 16; row++) {
++                if (grid[row].length != 16) throw new IOException("Invalid native smooth font row");
++                for (int column = 0; column < 16; column++) {
++                    final int codepoint = grid[row][column];
++                    final float advance = floats.getFloat(4 + (row * 16 + column) * 4);
++                    if (codepoint == 0 || !Float.isFinite(advance) || advance < 0 || advance > 4) continue;
++                    final Cell cell = new Cell(column * cellSize, row * cellSize, cellSize, cellSize, image.getWidth(),
++                            image.getHeight(), scale, 0, SMOOTH_CELL_TOP, .01F);
++                    font.glyphs.put(codepoint, new Glyph(GlyphInfo.simple(advance * SMOOTH_CELL_UNITS), cell, font));
++                }
++            }
++            return font;
++        } catch (final IOException | RuntimeException error) {
++            image.close();
++            throw error;
++        }
++    }
++
++    public static boolean ownsBitmap(final Identifier file) {
++        return file.getNamespace().equals("viabedrock")
++                && file.getPath().matches("font/bedrock_bitmap/(default8|ascii_sga)_[0-9]+\\.png");
++    }
++
++    /** Resolve the descriptor and retained page from the converted texture's own pack. */
++    public static GlyphProvider loadBitmap(final GlyphProvider source, final ResourceManager resources,
++                                           final Identifier file, final int[][] grid) throws IOException {
++        NativeImage image = null;
++        try {
++            final var resource = resources.getResourceOrThrow(file.withPrefix("textures/"));
++            final var pack = resource.source();
++            final var metadata = pack.getResource(PackType.CLIENT_RESOURCES, file.withPrefix("textures/").withSuffix(".mcmeta"));
++            if (metadata == null) return source;
++            final NativeLayout layout;
++            try (var input = metadata.get()) {
++                final var section = ResourceMetadata.fromJsonStream(input).getSection(NativeLayout.TYPE);
++                if (section.isEmpty()) return source;
++                layout = section.get();
++            }
++            final var pixels = pack.getResource(PackType.CLIENT_RESOURCES, layout.texture().withPrefix("textures/"));
++            if (pixels == null) throw new IOException("Native font atlas is absent from its descriptor's pack");
++            try (var input = pixels.get()) {
++                image = NativeImage.read(input);
++            }
++            if (image.getWidth() < 128 || image.getWidth() > 4096 || image.getWidth() % 128 != 0
++                    || image.getHeight() > 4096 || grid.length == 0) throw new IOException("Invalid native bitmap atlas");
++            final int cellWidth = image.getWidth() / 16;
++            final int cellHeight = layout.height() * (image.getWidth() / 128);
++            if ((long) cellHeight * grid.length > image.getHeight()) throw new IOException("Native bitmap cells exceed their atlas");
++            final BedrockBitmapFont font = new BedrockBitmapFont(image, BedrockBitmapGlyph.Sampling.POINT);
++            for (int row = 0; row < grid.length; row++) {
++                if (grid[row].length != 16) throw new IOException("Invalid native bitmap atlas row");
++                for (int column = 0; column < 16; column++) {
++                    final int codepoint = grid[row][column];
++                    if (codepoint == 0) continue;
++                    final UnbakedGlyph original = source.getGlyph(codepoint);
++                    if (original == null) continue;
++                    final Cell cell = Cell.bitmap(column, row, cellWidth, cellHeight,
++                            image.getWidth(), image.getHeight(), layout.yOffset());
++                    font.glyphs.put(codepoint, new Glyph(original.info(), cell, font));
++                }
++            }
++            source.close();
++            return font;
++        } catch (final IOException | RuntimeException error) {
++            if (image != null) image.close();
++            source.close();
++            throw error;
++        }
++    }
++
++    static Metrics measure(final int codepoint, final int width, final int height, final int renderHeight,
++                           final IntBinaryOperator alpha) {
++        int left = width;
++        int right = 0;
++        for (int x = 0; x < width; x++) {
++            for (int y = 0; y < height; y++) {
++                if (alpha.applyAsInt(x, y) != 0) {
++                    left = Math.min(left, x);
++                    right = x + 1;
++                    break;
++                }
++            }
++        }
++        if (left == width && codepoint != 0x3000) return new Metrics(4, 0);
++        if (codepoint >= 0xAC00 && codepoint < 0xD7B0) return new Metrics(8, 0);
++        if (fullWidth(codepoint)) return new Metrics(9, 0);
++        final float scale = (float) renderHeight / height;
++        return new Metrics((right - left) * scale + 1, (1 - left) * scale);
++    }
++
++    private static boolean fullWidth(final int codepoint) {
++        return codepoint >= 0x1100 && codepoint <= 0x11FF
++                || codepoint >= 0x3000 && codepoint <= 0x30FF
++                || codepoint >= 0x3130 && codepoint <= 0x318F
++                || codepoint >= 0x3200 && codepoint <= 0x9FFF
++                || codepoint >= 0xA960 && codepoint <= 0xA97F
++                || codepoint >= 0xD7B0 && codepoint <= 0xD7FF
++                || codepoint >= 0xF900 && codepoint <= 0xFAFF
++                || codepoint >= 0xFF01 && codepoint <= 0xFF5E;
++    }
++
++    @Override
++    public UnbakedGlyph getGlyph(final int codepoint) { return this.glyphs.get(codepoint); }
++
++    /**
++     * Joins each run of adjacent native pages that share a filter into one provider. Native fonts arrive as one bitmap
++     * provider per page, up to 256 Unicode pages per font, and Java's FontSet asks every provider in order for every
++     * codepoint until one has it. With the native pages ahead of Java's Unicode fallback that is millions of misses per
++     * font set, which held the render thread for over a second during each resource reload of a server join. Java's font
++     * preparation runs the same search on reload workers first. The joined provider returns the first page's glyph for
++     * each codepoint, the same glyph the ordered search selects, and the pages keep their own textures and stay owned by
++     * the font manager.
++     */
++    public static List<GlyphProvider.Conditional> joinPages(final List<GlyphProvider.Conditional> providers) {
++        List<GlyphProvider.Conditional> joined = null;
++        for (int start = 0; start < providers.size(); ) {
++            final GlyphProvider.Conditional first = providers.get(start);
++            int end = start;
++            while (end < providers.size() && providers.get(end).provider() instanceof BedrockBitmapFont
++                    && sameFilter(first.filter(), providers.get(end).filter())) end++;
++            if (end - start > 1) {
++                if (joined == null) joined = new ArrayList<>(providers.subList(0, start));
++                joined.add(new GlyphProvider.Conditional(new Pages(providers.subList(start, end)), first.filter()));
++                start = end;
++            } else {
++                if (joined != null) joined.add(first);
++                start++;
++            }
++        }
++        return joined == null ? providers : joined;
++    }
++
++    /** Filters have no equality, so compare their result for every option combination. */
++    private static boolean sameFilter(final FontOption.Filter first, final FontOption.Filter second) {
++        if (first == second) return true;
++        final FontOption[] options = FontOption.values();
++        for (int mask = 0; mask < 1 << options.length; mask++) {
++            final Set<FontOption> enabled = EnumSet.noneOf(FontOption.class);
++            for (int i = 0; i < options.length; i++) if ((mask & 1 << i) != 0) enabled.add(options[i]);
++            if (first.apply(enabled) != second.apply(enabled)) return false;
++        }
++        return true;
++    }
++
++    /** One lookup for several pages. The font manager closes the pages themselves. */
++    private static final class Pages implements GlyphProvider {
++        private final Int2ObjectMap<UnbakedGlyph> glyphs = new Int2ObjectOpenHashMap<>();
++        private final IntSet supported = IntSets.unmodifiable(this.glyphs.keySet());
++
++        private Pages(final List<GlyphProvider.Conditional> pages) {
++            for (final GlyphProvider.Conditional page : pages) {
++                final GlyphProvider provider = page.provider();
++                provider.getSupportedGlyphs().forEach(codepoint -> {
++                    if (!this.glyphs.containsKey(codepoint)) {
++                        final UnbakedGlyph glyph = provider.getGlyph(codepoint);
++                        if (glyph != null) this.glyphs.put(codepoint, glyph);
++                    }
++                });
++            }
++        }
++
++        @Override
++        public UnbakedGlyph getGlyph(final int codepoint) { return this.glyphs.get(codepoint); }
++
++        @Override
++        public IntSet getSupportedGlyphs() { return this.supported; }
++    }
++
++    @Override
++    public IntSet getSupportedGlyphs() { return this.supportedGlyphs; }
++
++    private synchronized BakedGlyph bake(final GlyphInfo info, final Cell cell) {
++        if (this.closed) throw new IllegalStateException("Native bitmap font is closed");
++        RenderSystem.assertOnRenderThread();
++        if (this.texture == null) {
++            final TextureManager manager = Minecraft.getInstance().getTextureManager();
++            final BedrockDynamicTexture texture = new BedrockDynamicTexture(this.textureId::toString, this.image);
++            boolean registered = false;
++            try {
++                manager.registerProvider(this.textureId, texture);
++                registered = true;
++                this.renderTypes = GlyphRenderTypes.createForColorTexture(this.textureId);
++            } catch (final RuntimeException error) {
++                if (registered) manager.release(this.textureId);
++                else texture.close();
++                this.closed = true;
++                throw error;
++            }
++            this.textureManager = manager;
++            this.texture = texture;
++        }
++        return new BedrockBitmapGlyph(new BakedSheetGlyph(info, this.renderTypes, this.texture.textureView(),
++                cell.u0(), cell.u1(), cell.v0(), cell.v1(), cell.left(), cell.right(), cell.top(), cell.bottom()), cell, this.sampling);
++    }
++
++    @Override
++    public synchronized void close() {
++        if (this.closed) return;
++        this.closed = true;
++        if (this.texture == null) {
++            this.image.close();
++        } else if (RenderSystem.isOnRenderThread()) {
++            this.textureManager.release(this.textureId);
++        } else {
++            Minecraft.getInstance().execute(() -> this.textureManager.release(this.textureId));
++        }
++    }
++
++    record Metrics(float advance, float bearing) { }
++
++    /** Source coordinates stay in their original page, including empty space around the glyph. */
++    record Cell(int x, int y, int width, int height, int atlasWidth, int atlasHeight,
++                float scale, float left, float top, float inset) {
++        static Cell bitmap(final int column, final int row, final int width, final int height,
++                           final int atlasWidth, final int atlasHeight, final float top) {
++            // The native glyph writer expresses its edge inset on the 128-unit bitmap atlas.
++            return new Cell(column * width, row * height, width, height, atlasWidth, atlasHeight,
++                    8F / width, 0, top, .001F * width / 8);
++        }
++
++        // Native normalizes each extent before adding it to the origin. Preserve that float rounding.
++        float u0() { return (float) this.x / this.atlasWidth; }
++        float u1() { return u0() + (this.width - this.inset) / this.atlasWidth; }
++        float v0() { return (float) this.y / this.atlasHeight; }
++        float v1() { return v0() + (this.height - this.inset) / this.atlasHeight; }
++        float right() { return this.left + this.width * this.scale; }
++        float bottom() { return this.top + this.height * this.scale; }
++    }
++
++    private record NativeLayout(Identifier texture, int height, int yOffset) {
++        private static final Codec<NativeLayout> CODEC = RecordCodecBuilder.create(instance -> instance.group(
++                Identifier.CODEC.fieldOf("texture").forGetter(NativeLayout::texture),
++                Codec.intRange(1, 128).fieldOf("height").forGetter(NativeLayout::height),
++                Codec.intRange(-128, 128).fieldOf("y_offset").forGetter(NativeLayout::yOffset)
++        ).apply(instance, NativeLayout::new));
++        private static final MetadataSectionType<NativeLayout> TYPE = new MetadataSectionType<>("viabedrock:font_atlas", CODEC);
++    }
++
++    private record Glyph(GlyphInfo info, Cell cell, BedrockBitmapFont font) implements UnbakedGlyph {
++        @Override
++        public BakedGlyph bake(final Stitcher stitcher) { return this.font.bake(this.info, this.cell); }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapGlyph.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapGlyph.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c565126f363588279bc77a105d47f4f4b1b73fea
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapGlyph.java
+@@ -0,0 +1,135 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.font;
++
++import com.mojang.blaze3d.font.GlyphInfo;
++import com.mojang.blaze3d.vertex.VertexConsumer;
++import net.minecraft.client.gui.GuiPipeline;
++import com.mojang.renderpearl.api.textures.GpuTextureView;
++import com.viaversion.viafabricplus.bedrock.render.font.BedrockBitmapFont.Cell;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiViewport;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.Font;
++import net.minecraft.client.gui.font.TextRenderable;
++import net.minecraft.client.gui.font.glyphs.BakedGlyph;
++import net.minecraft.client.gui.font.glyphs.BakedSheetGlyph;
++import net.minecraft.client.renderer.rendertype.RenderType;
++import net.minecraft.network.chat.Style;
++import org.joml.Matrix4fc;
++
++/** Carries native cell geometry through GUI text and preserves Java's world-text path. */
++final class BedrockBitmapGlyph implements BakedGlyph {
++    /** Point-sampled bitmap pages, native-smoothed Unicode pages, and linearly sampled smooth-font coverage pages. */
++    enum Sampling { POINT, UNICODE, COVERAGE }
++
++    private final BakedSheetGlyph glyph;
++    private final Cell cell;
++    private final Sampling sampling;
++
++    BedrockBitmapGlyph(final BakedSheetGlyph glyph, final Cell cell, final Sampling sampling) {
++        this.sampling = sampling;
++        this.glyph = glyph;
++        this.cell = cell;
++    }
++
++    @Override
++    public GlyphInfo info() { return this.glyph.info(); }
++
++    @Override
++    public TextRenderable.Styled createGlyph(final float x, final float y, final int color, final int shadowColor,
++                                             final Style style, final float boldOffset, final float shadowOffset) {
++        final var source = this.glyph.createGlyph(x, y, color, shadowColor, style, boldOffset, shadowOffset);
++        final var gui = style.isItalic()
++                ? this.glyph.createGlyph(x, y, color, shadowColor, style.withItalic(false), boldOffset, shadowOffset) : source;
++        final GuiPipeline pipeline = switch (this.sampling) {
++            case POINT -> BedrockBitmapPipeline.GUI;
++            // Native smooths Unicode pages only at UI scale 1.
++            case UNICODE -> NativeUiViewport.current().scale() == 1 ? BedrockBitmapPipeline.GUI_SMOOTH : BedrockBitmapPipeline.GUI;
++            case COVERAGE -> BedrockBitmapPipeline.GUI_COVERAGE;
++        };
++        return new Instance(source, gui, this.cell, style.isItalic(), pipeline);
++    }
++
++    private record Instance(TextRenderable.Styled source, TextRenderable.Styled gui, Cell cell, boolean italic,
++                            GuiPipeline pipeline) implements TextRenderable.Styled {
++        @Override
++        public void render(final Matrix4fc pose, final VertexConsumer vertices, final int light, final boolean inverseDepth) {
++            if (inverseDepth) {
++                this.gui.render(pose, new CellVertices(vertices, this.cell, Minecraft.getInstance().getWindow().getGuiScale(), this.italic), light, true);
++            } else {
++                this.source.render(pose, vertices, light, false);
++            }
++        }
++
++        @Override public RenderType renderType(final Font.DisplayMode mode) { return this.source.renderType(mode); }
++        @Override public GpuTextureView textureView() { return this.source.textureView(); }
++        @Override public GuiPipeline guiPipeline() { return this.pipeline; }
++        @Override public Style style() { return this.source.style(); }
++        @Override public float left() { return this.italic ? Math.min(this.source.left(), this.gui.left() - 1) : this.source.left(); }
++        @Override public float top() { return this.source.top(); }
++        @Override public float right() { return this.italic ? Math.max(this.source.right(), this.gui.right() + 1) : this.source.right(); }
++        @Override public float bottom() { return this.source.bottom(); }
++        @Override public float activeLeft() { return this.italic ? Math.min(this.source.activeLeft(), this.gui.activeLeft() - 1) : this.source.activeLeft(); }
++        @Override public float activeTop() { return this.source.activeTop(); }
++        @Override public float activeRight() { return this.italic ? Math.max(this.source.activeRight(), this.gui.activeRight() + 1) : this.source.activeRight(); }
++        @Override public float activeBottom() { return this.source.activeBottom(); }
++    }
++
++    /** D3D11 sets up interpolation on positions snapped to the nearest even n.8 raster coordinate. */
++    static float rasterSnap(final float value, final int guiScale) {
++        final float rasterScale = 256 * guiScale;
++        return (float) Math.rint(value * rasterScale) / rasterScale;
++    }
++
++    /**
++     * Carries native vertex precision and top-edge coverage into Java's offscreen GUI target.
++     * One native 8-bit raster step selects the top half-pixel edge; the shader cancels its UV displacement.
++     */
++    private static final class CellVertices implements VertexConsumer {
++        private final VertexConsumer target;
++        private final Cell cell;
++        private final int guiScale;
++        private final boolean italic;
++        private int vertex;
++
++        private CellVertices(final VertexConsumer target, final Cell cell, final int guiScale, final boolean italic) {
++            this.target = target;
++            this.cell = cell;
++            this.guiScale = guiScale;
++            this.italic = italic;
++        }
++        @Override public VertexConsumer addVertex(final float x, final float y, final float z) {
++            this.target.addVertex(rasterSnap(x, this.guiScale),
++                rasterSnap(y, this.guiScale) - 1F / (256 * this.guiScale), z);
++            return this;
++        }
++        @Override public VertexConsumer addVertex(final Matrix4fc pose, final float x, final float y, final float z) {
++            final int corner = this.vertex++ & 3;
++            final float shear = this.italic ? (corner == 0 || corner == 3 ? 1 : -1) : 0;
++            return VertexConsumer.super.addVertex(pose, half(x + shear), half(y), half(z));
++        }
++        private static float half(final float value) {
++            return Float.float16ToFloat(Float.floatToFloat16(value));
++        }
++        @Override public VertexConsumer setColor(final int r, final int g, final int b, final int a) {
++            this.target.setColor(r, g, b, a);
++            return this;
++        }
++        @Override public VertexConsumer setColor(final int color) { this.target.setColor(color); return this; }
++        @Override public VertexConsumer setUv(final float u, final float v) {
++            this.target.setUv(u, v).setUv1(this.cell.x(), this.cell.y()).setUv3(this.cell.width(), this.cell.height());
++            return this;
++        }
++        @Override public VertexConsumer setUv1(final int u, final int v) { this.target.setUv1(u, v); return this; }
++        @Override public VertexConsumer setUv2(final int u, final int v) { this.target.setUv2(u, v); return this; }
++        @Override public VertexConsumer setUv3(final float u, final float v) { this.target.setUv3(u, v); return this; }
++        @Override public VertexConsumer setNormal(final float x, final float y, final float z) {
++            this.target.setNormal(x, y, z);
++            return this;
++        }
++        @Override public VertexConsumer setLineWidth(final float width) { this.target.setLineWidth(width); return this; }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapPipeline.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapPipeline.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c4ee5db4917ecff89958a7d9aea8f2f82eee4a4
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapPipeline.java
+@@ -0,0 +1,52 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.font;
++
++import net.minecraft.client.gui.GuiPipeline;
++import com.mojang.blaze3d.vertex.DefaultVertexFormat;
++import com.mojang.renderpearl.api.GpuFormat;
++import com.mojang.renderpearl.api.pipeline.ColorTargetState;
++import com.mojang.blaze3d.pipeline.RenderPipeline;
++import com.mojang.blaze3d.vertex.VertexFormat;
++import com.viaversion.viafabricplus.bedrock.render.BedrockShaderPipelines;
++import java.util.Locale;
++import java.util.Optional;
++import net.minecraft.resources.Identifier;
++
++/** Native point-sampled bitmap, smoothed Unicode, and linearly sampled smooth-font coverage GUI programs. */
++public final class BedrockBitmapPipeline {
++    static final GuiPipeline GUI = GuiPipeline.of(() -> create(null));
++    static final GuiPipeline GUI_SMOOTH = GuiPipeline.of(() -> create("BITMAP_SMOOTH"));
++    static final GuiPipeline GUI_COVERAGE = GuiPipeline.of(() -> create("BITMAP_COVERAGE"));
++
++    private BedrockBitmapPipeline() { }
++
++    /** Both smoothed programs sample their atlas with linear filtering. */
++    public static boolean isSmoothed(final GuiPipeline pipeline) { return pipeline == GUI_SMOOTH || pipeline == GUI_COVERAGE; }
++
++    private static RenderPipeline create(final String define) {
++        final RenderPipeline original = GuiPipeline.TEXT.pipeline();
++        final var format = VertexFormat.builder(0);
++        for (final var element : original.getVertexFormatBindings().getFirst().getElements()) {
++            format.addAttribute(element.name(), element.format());
++        }
++        format.addAttribute(DefaultVertexFormat.UV1_SEMANTIC_NAME, GpuFormat.RG16_SINT);
++        format.addAttribute(DefaultVertexFormat.UV3_SEMANTIC_NAME, GpuFormat.RG32_FLOAT);
++        final ColorTargetState[] colors = original.getColorTargetStates().toArray(ColorTargetState[]::new);
++        final var snippet = new RenderPipeline.Snippet(original.getShaders(), Optional.of(original.getShaderDefines()),
++                Optional.of(original.getBindGroupLayouts()), colors, colors.length, Optional.ofNullable(original.getDepthStencilState()),
++                Optional.of(original.getPolygonMode()), Optional.of(original.isCull()),
++                original.getVertexFormatBindings().toArray(VertexFormat[]::new), Optional.of(original.getPrimitiveTopology()),
++                original.pushConstantSize());
++        final var builder = RenderPipeline.builder(snippet)
++                .withLocation(Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "pipeline/bitmap_font/" + (define == null ? "bitmap" : define.substring("BITMAP_".length()).toLowerCase(Locale.ROOT))))
++                .withVertexShader(Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "core/bedrock_bitmap_font"))
++                .withFragmentShader(Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "core/bedrock_bitmap_font"))
++                .withVertexBinding(0, format.build());
++        if (define != null) builder.withShaderDefine(define);
++        return BedrockShaderPipelines.register(builder.build(), original);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeFont.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeFont.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..101469c63d5be4c9eaed3aed5f1faab58eb7a9ae
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeFont.java
+@@ -0,0 +1,216 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.font;
++
++import net.minecraft.client.gui.GuiPipeline;
++import com.mojang.blaze3d.font.GlyphBitmap;
++import com.mojang.blaze3d.font.GlyphInfo;
++import com.mojang.blaze3d.font.GlyphProvider;
++import com.mojang.blaze3d.font.UnbakedGlyph;
++import com.mojang.blaze3d.platform.NativeImage;
++import com.mojang.blaze3d.systems.RenderSystem;
++import com.mojang.blaze3d.vertex.VertexConsumer;
++import com.mojang.renderpearl.api.pipeline.ColorTargetState;
++import com.mojang.blaze3d.pipeline.RenderPipeline;
++import com.mojang.renderpearl.api.textures.GpuTexture;
++import com.mojang.renderpearl.api.textures.GpuTextureView;
++import com.mojang.blaze3d.vertex.VertexFormat;
++import com.mojang.serialization.Codec;
++import com.viaversion.viafabricplus.bedrock.render.BedrockShaderPipelines;
++import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
++import it.unimi.dsi.fastutil.ints.IntSet;
++import it.unimi.dsi.fastutil.ints.IntSets;
++import java.io.IOException;
++import java.util.Optional;
++import net.minecraft.client.gui.Font;
++import net.minecraft.client.gui.font.TextRenderable;
++import net.minecraft.client.gui.font.glyphs.BakedGlyph;
++import net.minecraft.client.renderer.rendertype.RenderType;
++import net.minecraft.network.chat.Style;
++import net.minecraft.resources.Identifier;
++import net.minecraft.server.packs.PackType;
++import net.minecraft.server.packs.metadata.MetadataSectionType;
++import net.minecraft.server.packs.resources.ResourceManager;
++import net.minecraft.server.packs.resources.ResourceMetadata;
++import org.joml.Matrix4fc;
++
++/** Owns native CPU font resources; Java's stitcher owns the uploaded glyph textures. */
++public final class BedrockTrueTypeFont implements GlyphProvider {
++    private static final MetadataSectionType<Integer> LAYOUT = new MetadataSectionType<>("viabedrock:truetype",
++            Codec.intRange(1, 255).fieldOf("render_height").codec());
++    private final BedrockTrueTypeRaster raster;
++    private final IntSet supported;
++    private boolean closed;
++
++    BedrockTrueTypeFont(final BedrockTrueTypeRaster raster, final String skip) {
++        this.raster = raster;
++        final var supported = new IntOpenHashSet(raster.supported());
++        skip.codePoints().forEach(supported::remove);
++        this.supported = IntSets.unmodifiable(supported);
++    }
++
++    public static boolean owns(final Identifier location) {
++        return location.getNamespace().equals("viabedrock") && location.getPath().matches("server_ui/[0-9a-f]{32}\\.ttf");
++    }
++
++    /** The descriptor and bytes must come from the same selected pack. Older exports use vanilla loading. */
++    public static GlyphProvider load(final ResourceManager resources, final Identifier location, final String skip) throws IOException {
++        final var file = location.withPrefix("font/");
++        final var resource = resources.getResourceOrThrow(file);
++        final var metadata = resource.source().getResource(PackType.CLIENT_RESOURCES, file.withSuffix(".mcmeta"));
++        if (metadata == null) return null;
++        final Optional<Integer> height;
++        try (var input = metadata.get()) { height = ResourceMetadata.fromJsonStream(input).getSection(LAYOUT); }
++        if (height.isEmpty()) return null;
++        final byte[] bytes;
++        try (var input = resource.open()) { bytes = input.readNBytes(BedrockTrueTypeRaster.MAX_FONT_BYTES + 1); }
++        final var raster = new BedrockTrueTypeRaster(bytes, height.get());
++        try {
++            raster.preparePage();
++            return new BedrockTrueTypeFont(raster, skip);
++        }
++        catch (final RuntimeException | Error failure) { raster.close(); throw failure; }
++    }
++
++    @Override public IntSet getSupportedGlyphs() { return this.supported; }
++
++    @Override
++    public synchronized UnbakedGlyph getGlyph(final int codepoint) {
++        if (this.closed || !this.supported.contains(codepoint)) return null;
++        return new Glyph(this, codepoint, GlyphInfo.simple(this.raster.advance(codepoint)));
++    }
++
++    private synchronized BakedGlyph bake(final UnbakedGlyph.Stitcher stitcher, final int codepoint, final GlyphInfo info) {
++        if (this.closed) throw new IllegalStateException("Native TrueType font is closed");
++        final BedrockTrueTypeRaster.Glyph glyph;
++        try { glyph = this.raster.raster(codepoint); }
++        catch (final IOException malformed) { return stitcher.getMissing(); }
++        final BakedGlyph baked = stitcher.stitch(info, new Bitmap(glyph));
++        return new BakedGlyph() {
++            @Override public GlyphInfo info() { return baked.info(); }
++            @Override public TextRenderable.Styled createGlyph(final float x, final float y, final int color, final int shadowColor,
++                                                               final Style style, final float bold, final float shadow) {
++                final var source = baked.createGlyph(x, y, color, shadowColor, style, bold, shadow);
++                final var gui = style.isItalic()
++                        ? baked.createGlyph(x, y, color, shadowColor, style.withItalic(false), bold, shadow) : source;
++                return new Instance(source, gui, style.isItalic(), glyph.sampling());
++            }
++        };
++    }
++
++    @Override
++    public synchronized void close() {
++        if (this.closed) return;
++        this.closed = true;
++        this.raster.close();
++    }
++
++    public static boolean usesNativeSampling(final TextRenderable renderable) { return renderable instanceof Instance; }
++
++    public static boolean usesNativeSampling(final GlyphBitmap bitmap) { return bitmap instanceof Bitmap; }
++
++    private record Bitmap(BedrockTrueTypeRaster.Glyph glyph) implements GlyphBitmap {
++        @Override public int getPixelWidth() { return this.glyph.width(); }
++        @Override public int getPixelHeight() { return this.glyph.height(); }
++        @Override public float getOversample() { return this.glyph.oversample(); }
++        @Override public float getBearingLeft() { return this.glyph.left(); }
++        @Override public float getBearingTop() { return 7 - this.glyph.top(); }
++        @Override public boolean isColored() { return false; }
++        @Override public void upload(final int x, final int y, final GpuTexture texture) {
++            // FontTexture reserves a one-pixel gutter; native cache padding is zero.
++            final int width = Math.min(this.glyph.width() + 1, texture.getWidth(0) - x);
++            final int height = Math.min(this.glyph.height() + 1, texture.getHeight(0) - y);
++            try (var image = new NativeImage(NativeImage.Format.LUMINANCE, width, height, true)) {
++                final var pixels = image.getPixelBytes();
++                for (int row = 0; row < this.glyph.height(); row++) {
++                    pixels.position(row * width).put(this.glyph.pixels(), row * this.glyph.width(), this.glyph.width());
++                }
++                image.writeToGpuTexture(RenderSystem.getDevice().createCommandEncoder(), texture, 0, 0, x, y);
++            }
++        }
++    }
++
++    /** Native stores cache-space vertices as half floats before the 1.5 display transform. */
++    private static final class CacheVertices implements VertexConsumer {
++        private final VertexConsumer target;
++        private final boolean italic;
++        private final BedrockTrueTypeRaster.Sampling sampling;
++        private final int width, height;
++        private int vertex;
++
++        private CacheVertices(final VertexConsumer target, final boolean italic, final BedrockTrueTypeRaster.Sampling sampling,
++                              final GpuTextureView texture) {
++            this.target = target;
++            this.italic = italic;
++            this.sampling = sampling;
++            this.width = texture.getWidth(0);
++            this.height = texture.getHeight(0);
++        }
++        @Override public VertexConsumer addVertex(final float x, final float y, final float z) {
++            this.target.addVertex(x, y, z);
++            return this;
++        }
++        @Override public VertexConsumer addVertex(final Matrix4fc pose, final float x, final float y, final float z) {
++            // Java submits top-left, bottom-left, bottom-right, top-right for each glyph quad.
++            final int corner = this.vertex++ & 3;
++            final float shear = this.italic ? (corner == 0 || corner == 3 ? 1 : -1) : 0;
++            this.target.addVertex(pose, cacheCoordinate(x, shear), cacheCoordinate(y, 0), z);
++            return this;
++        }
++        private static float cacheCoordinate(final float value, final float shear) {
++            return Float.float16ToFloat(Float.floatToFloat16(value / 1.5F + shear)) * 1.5F;
++        }
++        @Override public VertexConsumer setColor(final int r, final int g, final int b, final int a) { this.target.setColor(r, g, b, a); return this; }
++        @Override public VertexConsumer setColor(final int color) { this.target.setColor(color); return this; }
++        @Override public VertexConsumer setUv(final float u, final float v) {
++            final int corner = (this.vertex - 1) & 3;
++            this.target.setUv(u + this.sampling.correction(true, corner == 2 || corner == 3) / this.width,
++                    v + this.sampling.correction(false, corner == 1 || corner == 2) / this.height);
++            return this;
++        }
++        @Override public VertexConsumer setUv1(final int u, final int v) { this.target.setUv1(u, v); return this; }
++        @Override public VertexConsumer setUv2(final int u, final int v) { this.target.setUv2(u, v); return this; }
++        @Override public VertexConsumer setUv3(final float u, final float v) { this.target.setUv3(u, v); return this; }
++        @Override public VertexConsumer setNormal(final float x, final float y, final float z) { this.target.setNormal(x, y, z); return this; }
++        @Override public VertexConsumer setLineWidth(final float width) { this.target.setLineWidth(width); return this; }
++    }
++
++    private record Glyph(BedrockTrueTypeFont font, int codepoint, GlyphInfo info) implements UnbakedGlyph {
++        @Override public BakedGlyph bake(final Stitcher stitcher) { return this.font.bake(stitcher, this.codepoint, this.info); }
++    }
++
++    private record Instance(TextRenderable.Styled source, TextRenderable.Styled gui, boolean italic,
++                            BedrockTrueTypeRaster.Sampling sampling) implements TextRenderable.Styled {
++        @Override public void render(final Matrix4fc pose, final VertexConsumer vertices, final int light, final boolean inverseDepth) {
++            if (inverseDepth) this.gui.render(pose, new CacheVertices(vertices, this.italic, this.sampling, this.textureView()), light, true);
++            else this.source.render(pose, vertices, light, false);
++        }
++        @Override public RenderType renderType(final Font.DisplayMode mode) { return this.source.renderType(mode); }
++        @Override public GpuTextureView textureView() { return this.source.textureView(); }
++        @Override public GuiPipeline guiPipeline() { return Pipeline.GUI; }
++        @Override public Style style() { return this.source.style(); }
++        // Bounds cover both native GUI shear and the retained Java world-text geometry.
++        @Override public float left() { return this.italic ? Math.min(this.source.left(), this.gui.left() - 1.5F) : this.source.left(); }
++        @Override public float top() { return this.source.top(); }
++        @Override public float right() { return this.italic ? Math.max(this.source.right(), this.gui.right() + 1.5F) : this.source.right(); }
++        @Override public float bottom() { return this.source.bottom(); }
++    }
++
++    private static final class Pipeline {
++        static final GuiPipeline GUI = GuiPipeline.of(Pipeline::create);
++        private static RenderPipeline create() {
++            final var original = GuiPipeline.TEXT.pipeline();
++            final var colors = original.getColorTargetStates().toArray(ColorTargetState[]::new);
++            final var snippet = new RenderPipeline.Snippet(original.getShaders(), Optional.of(original.getShaderDefines()),
++                    Optional.of(original.getBindGroupLayouts()), colors, colors.length, Optional.ofNullable(original.getDepthStencilState()),
++                    Optional.of(original.getPolygonMode()), Optional.of(original.isCull()),
++                    original.getVertexFormatBindings().toArray(VertexFormat[]::new), Optional.of(original.getPrimitiveTopology()), original.pushConstantSize());
++            return BedrockShaderPipelines.register(RenderPipeline.builder(snippet)
++                    .withLocation(Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "pipeline/truetype_font"))
++                    .withFragmentShader(Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "core/bedrock_truetype_font")).build(), original, 0);
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeRaster.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeRaster.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ae87343c9e22a11c6ba0ea03be2f2155111186f
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeRaster.java
+@@ -0,0 +1,397 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.font;
++
++import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
++import it.unimi.dsi.fastutil.ints.IntSet;
++import it.unimi.dsi.fastutil.ints.IntSets;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.util.ArrayList;
++import java.util.HashMap;
++import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
++import org.lwjgl.util.freetype.FT_Matrix;
++import java.util.Map;
++import org.lwjgl.stb.STBTTBitmap;
++import org.lwjgl.stb.STBTTVertex;
++import org.lwjgl.stb.STBTruetype;
++import org.lwjgl.system.MemoryStack;
++import org.lwjgl.system.MemoryUtil;
++import org.lwjgl.util.freetype.FT_CharMap;
++import org.lwjgl.util.freetype.FT_Face;
++import org.lwjgl.util.freetype.FT_Outline;
++import org.lwjgl.util.freetype.FreeType;
++
++/** FreeType owns file parsing; STB receives only checked outline vertices, never font bytes. */
++public final class BedrockTrueTypeRaster implements AutoCloseable {
++    public static final int MAX_FONT_BYTES = 16 * 1024 * 1024;
++    private static final int MAX_SIDE = 2048;
++    private final Tables tables;
++    private final int height;
++    private final float scale;
++    private final Int2IntOpenHashMap glyphs = new Int2IntOpenHashMap();
++    private final Map<Integer, Sampling[]> pages = new HashMap<>();
++    /** Glyphs rasterized when the font loads; each is handed out once, to the first bake of its codepoint. */
++    private final Map<Integer, Glyph> prepared = new HashMap<>();
++    private ByteBuffer data;
++    private long library;
++    private FT_Face face;
++    private boolean closed;
++
++    public BedrockTrueTypeRaster(final byte[] bytes, final int height) throws IOException {
++        if (height < 1 || height > 255) throw new IOException("Invalid native font render height");
++        if (bytes.length < 12 || bytes.length > MAX_FONT_BYTES) throw new IOException("Native font exceeds file bounds");
++        this.height = height;
++        try (var stack = MemoryStack.stackPush()) {
++            this.data = MemoryUtil.memAlloc(bytes.length).put(bytes).flip();
++            this.tables = new Tables(this.data.asReadOnlyBuffer());
++            this.scale = (float) height / (this.tables.ascent - this.tables.descent);
++            final var pointer = stack.mallocPointer(1);
++            if (FreeType.FT_Init_FreeType(pointer) != 0) throw new IOException("Cannot initialize native font reader");
++            this.library = pointer.get(0);
++            if (FreeType.FT_New_Memory_Face(this.library, this.data, 0, pointer) != 0) throw new IOException("Invalid native TrueType font");
++            this.face = FT_Face.create(pointer.get(0));
++            if (this.face.num_glyphs() != this.tables.offsets.length - 1) throw new IOException("Inconsistent native font glyph count");
++            FT_CharMap selected = null;
++            for (int index = 0; index < this.face.num_charmaps(); index++) {
++                final var map = FT_CharMap.create(this.face.charmaps().get(index));
++                if (map.platform_id() == 0 || map.platform_id() == 3 && (map.encoding_id() == 1 || map.encoding_id() == 10)) selected = map;
++            }
++            if (selected == null || FreeType.FT_Set_Charmap(this.face, selected) != 0) throw new IOException("Native font has no Unicode map");
++            final var glyph = stack.mallocInt(1);
++            long code = FreeType.FT_Get_First_Char(this.face, glyph);
++            while (glyph.get(0) != 0) {
++                if (code < 0 || code > 0x10FFFF || glyph.get(0) >= this.tables.offsets.length - 1) throw new IOException("Invalid native font character mapping");
++                this.glyphs.put((int) code, glyph.get(0));
++                final long next = FreeType.FT_Get_Next_Char(this.face, code, glyph);
++                if (glyph.get(0) != 0 && next <= code) throw new IOException("Unordered native font character mapping");
++                code = next;
++            }
++        } catch (final IOException | RuntimeException | Error failure) {
++            this.close();
++            throw failure;
++        }
++    }
++
++    public IntSet supported() { return IntSets.unmodifiable(this.glyphs.keySet()); }
++
++    public synchronized float advance(final int codepoint) {
++        this.requireOpen();
++        return this.tables.advance(this.glyphs.get(codepoint)) * this.scale * (8F / this.height) * 1.5F;
++    }
++
++    /**
++     * Rasterizes the font's first 256-codepoint page ahead of use. Native packs a whole page into its glyph cache at
++     * once; doing the same while resources load keeps the first FreeType and STB calls, and the Latin glyphs a server
++     * form or label draws first, off the client thread. A glyph that fails here fails again when it is baked.
++     */
++    public synchronized void preparePage() {
++        this.requireOpen();
++        for (int codepoint = 0; codepoint < 256; codepoint++) {
++            if (!this.glyphs.containsKey(codepoint)) continue;
++            try { this.prepared.put(codepoint, this.rasterize(codepoint)); }
++            catch (final IOException malformed) { /* bake reports it */ }
++        }
++    }
++
++    public synchronized Glyph raster(final int codepoint) throws IOException {
++        this.requireOpen();
++        final Glyph ready = this.prepared.remove(codepoint);
++        return ready != null ? ready : this.rasterize(codepoint);
++    }
++
++    private Glyph rasterize(final int codepoint) throws IOException {
++        final int glyph = this.glyphs.get(codepoint);
++        if (glyph == 0) throw new IOException("Native font does not contain this character");
++        final Box box = this.tables.box(glyph);
++        final float rasterScale = this.scale * 2;
++        final int x0 = (int) Math.floor(box.left * rasterScale);
++        final int y0 = (int) Math.floor(-box.top * rasterScale);
++        final int x1 = (int) Math.ceil(box.right * rasterScale);
++        final int y1 = (int) Math.ceil(-box.bottom * rasterScale);
++        final int width = x1 - x0 + 1;
++        final int rows = y1 - y0 + 1;
++        if (width < 1 || rows < 1 || width > MAX_SIDE || rows > MAX_SIDE) throw new IOException("Native font glyph exceeds raster bounds");
++        final Sampling sampling = this.sampling(codepoint);
++        final ByteBuffer pixels = MemoryUtil.memCalloc(width * rows);
++        try (var bitmap = STBTTBitmap.malloc(); var vertices = this.vertices(glyph, new IntOpenHashSet())) {
++            for (final var vertex : vertices) {
++                if (!box.contains(vertex.x(), vertex.y()) || vertex.type() == 3 && !box.contains(vertex.cx(), vertex.cy())) throw new IOException("Native font outline exceeds declared bounds");
++            }
++            if (vertices.hasRemaining() && width > 1 && rows > 1) {
++                bitmap.set(width - 1, rows - 1, width, pixels);
++                STBTruetype.stbtt_Rasterize(bitmap, .35F, vertices, rasterScale, rasterScale, 0, 0, x0, y0, true);
++            }
++            // Native cache uses a 2-by-2 box prefilter with a zero sample before each row/column.
++            for (int y = 0; y < rows; y++) {
++                int previous = 0;
++                for (int x = 0; x < width; x++) {
++                    final int at = y * width + x;
++                    final int value = pixels.get(at) & 255;
++                    pixels.put(at, (byte) ((previous + value) >> 1));
++                    previous = value;
++                }
++            }
++            for (int x = 0; x < width; x++) {
++                int previous = 0;
++                for (int y = 0; y < rows; y++) {
++                    final int at = y * width + x;
++                    final int value = pixels.get(at) & 255;
++                    pixels.put(at, (byte) ((previous + value) >> 1));
++                    previous = value;
++                }
++            }
++            final byte[] image = new byte[width * rows];
++            pixels.get(image);
++            final float normalization = 8F / this.height;
++            final float baseline = (8 + (int) (this.tables.descent * this.scale) * normalization) * 1.5F;
++            return new Glyph(width, rows, (x0 * .5F - .25F) * normalization * 1.5F,
++                    baseline + (y0 * .5F - .25F) * normalization * 1.5F,
++                    this.advance(codepoint), this.height / 6F, image, sampling);
++        } finally {
++            MemoryUtil.memFree(pixels);
++        }
++    }
++
++    /** Native packs each 256-codepoint page in codepoint order, including one missing-glyph cell. */
++    private Sampling sampling(final int codepoint) throws IOException {
++        final int page = codepoint >>> 8;
++        final Sampling[] cached = this.pages.get(page);
++        if (cached != null) return cached[codepoint & 255];
++        final int[][] sizes = new int[256][2];
++        boolean missing = false;
++        final float rasterScale = this.scale * 2;
++        for (int index = 0; index < 256; index++) {
++            final int glyph = this.glyphs.get((page << 8) + index);
++            if (glyph == 0 && missing) continue;
++            missing |= glyph == 0;
++            final Box box = this.tables.box(glyph);
++            sizes[index][0] = (int) Math.ceil(box.right * rasterScale) - (int) Math.floor(box.left * rasterScale) + 2;
++            sizes[index][1] = (int) Math.ceil(-box.bottom * rasterScale) - (int) Math.floor(-box.top * rasterScale) + 2;
++        }
++        // These are the target client's candidates, including its non-power-of-two final page.
++        for (final int side : new int[]{256, 512, 1024, 2048, 4086}) {
++            final Sampling[] cells = new Sampling[256];
++            int x = 0, y = 0, bottom = 0;
++            boolean complete = true;
++            for (int index = 0; index < 256; index++) {
++                final int width = sizes[index][0], height = sizes[index][1];
++                if (width > side || height > side) { complete = false; break; }
++                if (x + width >= side) { x = 0; y = bottom; }
++                if (y + height >= side) { complete = false; break; }
++                cells[index] = new Sampling(side, x + 1, y + 1, width - 1, height - 1);
++                x += width;
++                bottom = Math.max(bottom, y + height);
++            }
++            if (complete) {
++                this.pages.put(page, cells);
++                return cells[codepoint & 255];
++            }
++        }
++        throw new IOException("Native font page exceeds atlas bounds");
++    }
++
++    private STBTTVertex.Buffer vertices(final int glyph, final IntSet parents) throws IOException {
++        if (parents.size() >= 16 || !parents.add(glyph)) throw new IOException("Cyclic or excessive native glyph composition");
++        try {
++            final int flags = FreeType.FT_LOAD_NO_SCALE | FreeType.FT_LOAD_NO_HINTING | FreeType.FT_LOAD_NO_BITMAP
++                    | FreeType.FT_LOAD_IGNORE_TRANSFORM | FreeType.FT_LOAD_NO_RECURSE;
++            if (FreeType.FT_Load_Glyph(this.face, glyph, flags) != 0) throw new IOException("Cannot read native font glyph");
++            final var slot = this.face.glyph();
++            if (slot.format() == FreeType.FT_GLYPH_FORMAT_OUTLINE) return outlineVertices(slot.outline());
++            if (slot.format() != FreeType.FT_GLYPH_FORMAT_COMPOSITE) throw new IOException("Unsupported native glyph format");
++            final var components = new ArrayList<Component>();
++            try (var stack = MemoryStack.stackPush()) {
++                final var index = stack.mallocInt(1);
++                final var options = stack.mallocInt(1);
++                final var x = stack.mallocInt(1);
++                final var y = stack.mallocInt(1);
++                final var matrix = FT_Matrix.malloc(stack);
++                for (int child = 0; ; child++) {
++                    if (FreeType.FT_Get_SubGlyph_Info(slot, child, index, options, x, y, matrix) != 0) break;
++                    if (child >= 1024 || (options.get(0) & 2) == 0 || index.get(0) < 0 || index.get(0) >= this.tables.offsets.length - 1) throw new IOException("Unsupported native glyph component");
++                    components.add(new Component(index.get(0), x.get(0), y.get(0), matrix.xx() / 65536F,
++                            matrix.yx() / 65536F, matrix.xy() / 65536F, matrix.yy() / 65536F));
++                }
++            }
++            final var vertices = new ArrayList<Vertex>();
++            for (final var component : components) {
++                try (var child = this.vertices(component.glyph, parents)) {
++                    if (vertices.size() + child.remaining() > 24576) throw new IOException("Native glyph composition exceeds vertex bounds");
++                    // Native STB multiplies by these axis lengths in addition to the component matrix.
++                    final float m = (float) Math.sqrt(component.a * component.a + component.b * component.b);
++                    final float n = (float) Math.sqrt(component.c * component.c + component.d * component.d);
++                    for (final var vertex : child) {
++                        vertices.add(new Vertex(vertex.type(),
++                                (short) (m * (component.a * vertex.x() + component.c * vertex.y() + component.x)),
++                                (short) (n * (component.b * vertex.x() + component.d * vertex.y() + component.y)),
++                                (short) (m * (component.a * vertex.cx() + component.c * vertex.cy() + component.x)),
++                                (short) (n * (component.b * vertex.cx() + component.d * vertex.cy() + component.y))));
++                    }
++                }
++            }
++            final var result = STBTTVertex.calloc(Math.max(1, vertices.size()));
++            for (final var vertex : vertices) vertex(result, vertex.type, vertex.x, vertex.y, vertex.cx, vertex.cy);
++            return result.flip();
++        } finally { parents.remove(glyph); }
++    }
++
++    private record Component(int glyph, int x, int y, float a, float b, float c, float d) { }
++    private record Vertex(int type, int x, int y, int cx, int cy) { }
++
++    // Match native STB's integer midpoints and contour closure after FreeType reads the points.
++    private static STBTTVertex.Buffer outlineVertices(final FT_Outline outline) throws IOException {
++        final int count = outline.n_points();
++        final int contours = outline.n_contours();
++        if (count < 0 || count > 8192 || contours < 0 || contours > 2048 || FreeType.FT_Outline_Check(outline) != 0) throw new IOException("Invalid or oversized native font outline");
++        final var vertices = STBTTVertex.calloc(Math.max(1, count + contours * 2));
++        try {
++            for (int point = 0; point < count; point++) {
++                final var value = outline.points().get(point);
++                if (value.x() < Short.MIN_VALUE || value.x() > Short.MAX_VALUE || value.y() < Short.MIN_VALUE || value.y() > Short.MAX_VALUE
++                        || (outline.tags().get(point) & 3) > 1) throw new IOException("Native font outline exceeds declared bounds");
++            }
++            int begin = 0;
++            for (int contour = 0; contour < contours; contour++) {
++                final int end = Short.toUnsignedInt(outline.contours().get(contour));
++                int point = begin;
++                int sx = (int) outline.points().get(point).x();
++                int sy = (int) outline.points().get(point).y();
++                final boolean startOff = (outline.tags().get(point) & 1) == 0;
++                final int scx = sx, scy = sy;
++                if (startOff) {
++                    if (point == end) throw new IOException("Native font contour has no curve endpoint");
++                    final var next = outline.points().get(point + 1);
++                    if ((outline.tags().get(point + 1) & 1) == 0) {
++                        sx = (sx + (int) next.x()) >> 1;
++                        sy = (sy + (int) next.y()) >> 1;
++                    } else { sx = (int) next.x(); sy = (int) next.y(); point++; }
++                }
++                vertex(vertices, 1, sx, sy, 0, 0);
++                boolean off = false;
++                int cx = 0, cy = 0;
++                for (point++; point <= end; point++) {
++                    final int x = (int) outline.points().get(point).x();
++                    final int y = (int) outline.points().get(point).y();
++                    if ((outline.tags().get(point) & 1) == 0) {
++                        if (off) vertex(vertices, 3, (cx + x) >> 1, (cy + y) >> 1, cx, cy);
++                        cx = x; cy = y; off = true;
++                    } else {
++                        vertex(vertices, off ? 3 : 2, x, y, off ? cx : 0, off ? cy : 0);
++                        off = false;
++                    }
++                }
++                if (startOff) {
++                    if (off) vertex(vertices, 3, (cx + scx) >> 1, (cy + scy) >> 1, cx, cy);
++                    vertex(vertices, 3, sx, sy, scx, scy);
++                } else vertex(vertices, off ? 3 : 2, sx, sy, off ? cx : 0, off ? cy : 0);
++                begin = end + 1;
++            }
++            return vertices.flip();
++        } catch (final IOException | RuntimeException | Error failure) {
++            vertices.free();
++            throw failure;
++        }
++    }
++
++    private static void vertex(final STBTTVertex.Buffer vertices, final int type, final int x, final int y, final int cx, final int cy) {
++        final long at = vertices.get().address();
++        MemoryUtil.memPutShort(at + STBTTVertex.X, (short) x);
++        MemoryUtil.memPutShort(at + STBTTVertex.Y, (short) y);
++        MemoryUtil.memPutShort(at + STBTTVertex.CX, (short) cx);
++        MemoryUtil.memPutShort(at + STBTTVertex.CY, (short) cy);
++        MemoryUtil.memPutByte(at + STBTTVertex.TYPE, (byte) type);
++    }
++
++    private void requireOpen() {
++        if (this.closed) throw new IllegalStateException("Native TrueType font is closed");
++    }
++
++    @Override
++    public synchronized void close() {
++        if (this.closed) return;
++        this.closed = true;
++        if (this.face != null) FreeType.FT_Done_Face(this.face);
++        if (this.library != 0) FreeType.FT_Done_FreeType(this.library);
++        if (this.data != null) MemoryUtil.memFree(this.data);
++        this.pages.clear();
++        this.prepared.clear();
++    }
++
++    public record Glyph(int width, int height, float left, float top, float advance, float oversample, byte[] pixels, Sampling sampling) { }
++    public record Sampling(int side, int x, int y, int width, int height) {
++        /** Retain native UNORM16 rounding in texel space when Java relocates the bitmap. */
++        float correction(final boolean horizontal, final boolean end) {
++            final int texel = horizontal ? this.x + (end ? this.width : 0) : this.y + (end ? this.height : 0);
++            final float uv = texel * (1F / this.side);
++            final int packed = Math.min(65535, (int) (uv * 65536F));
++            return (packed / 65535F) * this.side - texel;
++        }
++    }
++    private record Box(int left, int bottom, int right, int top) {
++        boolean contains(final int x, final int y) { return x >= this.left && x <= this.right && y >= this.bottom && y <= this.top; }
++    }
++
++    private static final class Tables {
++        final int ascent, descent, horizontalMetrics;
++        final int[] offsets;
++        final ByteBuffer glyf, hmtx;
++
++        Tables(final ByteBuffer bytes) throws IOException {
++            try {
++                final var data = bytes.order(ByteOrder.BIG_ENDIAN);
++                final int count = Short.toUnsignedInt(data.getShort(4));
++                if (data.getInt(0) != 0x10000 || count < 1 || count > 256 || 12L + count * 16L > bytes.capacity()) throw new IOException("Invalid native TrueType directory");
++                final Map<Integer, ByteBuffer> tables = new HashMap<>();
++                for (int index = 0; index < count; index++) {
++                    final int at = 12 + index * 16;
++                    final long start = Integer.toUnsignedLong(data.getInt(at + 8));
++                    final long length = Integer.toUnsignedLong(data.getInt(at + 12));
++                    if (start + length > bytes.capacity() || tables.put(data.getInt(at), data.slice((int) start, (int) length).order(ByteOrder.BIG_ENDIAN)) != null) throw new IOException("Invalid native font table span");
++                }
++                final var head = table(tables, 0x68656164, 54);
++                final var hhea = table(tables, 0x68686561, 36);
++                final var maxp = table(tables, 0x6D617870, 6);
++                final int glyphs = Short.toUnsignedInt(maxp.getShort(4));
++                this.ascent = hhea.getShort(4);
++                this.descent = hhea.getShort(6);
++                this.horizontalMetrics = Short.toUnsignedInt(hhea.getShort(34));
++                if (glyphs == 0 || this.ascent <= this.descent || this.horizontalMetrics < 1 || this.horizontalMetrics > glyphs) throw new IOException("Invalid native font metrics");
++                this.hmtx = table(tables, 0x686D7478, this.horizontalMetrics * 4 + (glyphs - this.horizontalMetrics) * 2);
++                this.glyf = table(tables, 0x676C7966, 0);
++                final int format = head.getShort(50);
++                if (format != 0 && format != 1) throw new IOException("Invalid native glyph offset format");
++                final var loca = table(tables, 0x6C6F6361, (glyphs + 1) * (format == 0 ? 2 : 4));
++                this.offsets = new int[glyphs + 1];
++                long previous = 0;
++                for (int glyph = 0; glyph <= glyphs; glyph++) {
++                    final long value = format == 0 ? Short.toUnsignedInt(loca.getShort(glyph * 2)) * 2L : Integer.toUnsignedLong(loca.getInt(glyph * 4));
++                    if (value < previous || value > this.glyf.capacity()) throw new IOException("Invalid native glyph span");
++                    this.offsets[glyph] = (int) value;
++                    previous = value;
++                }
++            } catch (final IndexOutOfBoundsException malformed) { throw new IOException("Truncated native font tables", malformed); }
++        }
++
++        private static ByteBuffer table(final Map<Integer, ByteBuffer> tables, final int tag, final int minimum) throws IOException {
++            final var table = tables.get(tag);
++            if (table == null || table.capacity() < minimum) throw new IOException("Missing or truncated native font table");
++            return table;
++        }
++
++        int advance(final int glyph) { return Short.toUnsignedInt(this.hmtx.getShort(Math.min(glyph, this.horizontalMetrics - 1) * 4)); }
++
++        Box box(final int glyph) throws IOException {
++            final int at = this.offsets[glyph];
++            if (at == this.offsets[glyph + 1]) return new Box(0, 0, 0, 0);
++            if (this.offsets[glyph + 1] - at < 10) throw new IOException("Truncated native glyph header");
++            final var box = new Box(this.glyf.getShort(at + 2), this.glyf.getShort(at + 4), this.glyf.getShort(at + 6), this.glyf.getShort(at + 8));
++            if (box.left > box.right || box.bottom > box.top) throw new IOException("Invalid native glyph bounds");
++            return box;
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiViewport.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiViewport.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5567c1e7985fb940de53f379095bd9dc6dd8e5e6
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiViewport.java
+@@ -0,0 +1,47 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.screen.ui;
++
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import net.minecraft.client.Minecraft;
++
++/** Desktop GuiData units, independent of Java's HUD scale. */
++public record NativeUiViewport(int width, int height, int scale, float renderScale,
++                               double inputScaleX, double inputScaleY) {
++    /** Explicit drawing-only viewports have uniform input units without host-window rounding. */
++    public NativeUiViewport(final int width, final int height, final int scale, final float renderScale) {
++        this(width, height, scale, renderScale, 1D / renderScale, 1D / renderScale);
++    }
++
++    public static NativeUiViewport desktop(final int width, final int height, final int offset, final int javaScale) {
++        if (width < 1 || height < 1 || javaScale < 1)
++            throw new IllegalArgumentException("Invalid native UI viewport");
++        return desktop(width, height, offset, javaScale, Math.ceilDiv(width, javaScale), Math.ceilDiv(height, javaScale));
++    }
++
++    private static NativeUiViewport desktop(final int width, final int height, final int offset, final int javaScale,
++                                            final int inputWidth, final int inputHeight) {
++        if (width < 1 || height < 1 || javaScale < 1 || inputWidth < 1 || inputHeight < 1)
++            throw new IllegalArgumentException("Invalid native UI viewport");
++        // Target AppPlatform desktop type 0: minimum viewport 376 x 250, scale table 1..8.
++        final int maximum = Math.clamp(Math.min(width / 376, height / 250), 1, 8);
++        final int minimum = (maximum + 1) / 2;
++        final int scale = maximum + Math.clamp(offset, minimum - maximum, 0);
++        return new NativeUiViewport(Math.ceilDiv(width, scale), Math.ceilDiv(height, scale), scale,
++            (float) scale / javaScale, (double) width / inputWidth / scale, (double) height / inputHeight / scale);
++    }
++
++    public static NativeUiViewport current() {
++        final var window = Minecraft.getInstance().getWindow();
++        return desktop(window.getWidth(), window.getHeight(),
++            ViaFabricPlusBedrock.impl().settings().nativeUiScale().value().offset(), window.getGuiScale(),
++            window.getGuiScaledWidth(), window.getGuiScaledHeight());
++    }
++
++    public double pointerX(final double javaCoordinate) { return javaCoordinate * this.inputScaleX; }
++    public double pointerY(final double javaCoordinate) { return javaCoordinate * this.inputScaleY; }
++    public int pixel(final float nativeCoordinate) { return Math.round(nativeCoordinate * this.renderScale); }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/NativeUiScale.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/NativeUiScale.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3f8333dbb35f297228f29243bc7400a3cc331d5
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/NativeUiScale.java
+@@ -0,0 +1,27 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.settings.base;
++
++import com.viaversion.viafabricplus.api.settings.base.EnumSetting;
++import net.minecraft.network.chat.Component;
++
++/** Desktop GuiData offsets; each viewport clamps the preference to its supported range. */
++public enum NativeUiScale implements EnumSetting.EnumValue {
++    DEFAULT(0), SMALLER(-1), SMALLER_TWO(-2), SMALLER_THREE(-3), SMALLEST(-4);
++
++    private final int offset;
++
++    NativeUiScale(final int offset) { this.offset = offset; }
++
++    public int offset() { return this.offset; }
++
++    @Override
++    public Component component() {
++        return this == DEFAULT
++                ? Component.translatable("bedrock_settings.viafabricplus.native_ui_scale.default")
++                : Component.literal(Integer.toString(this.offset));
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
+index e8a3e2cb54a5bf088c5f05935720fdf4c3ab6abb..2c9687f75b4ea7641a62f1475ae07356c3c599d0 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
+@@ -21,6 +21,9 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.settings.impl;
+ 
++import com.viaversion.viafabricplus.bedrock.settings.base.NativeUiScale;
++
++
+ import com.viaversion.viafabricplus.bedrock.settings.base.CaptionDuration;
+ import com.viaversion.viafabricplus.bedrock.settings.base.CaptionPosition;
+ import com.viaversion.viafabricplus.bedrock.settings.base.ParticleViewDistanceSetting;
+@@ -47,6 +50,7 @@ public final class BedrockSettings {
+     private final BooleanSetting alwaysUseJavaHand;
+     private final BooleanSetting nativeLighting;
+     private final BooleanSetting allowCameraShake;
++    private final EnumSetting<NativeUiScale> nativeUiScale;
+     private final ParticleViewDistanceSetting particleViewDistance;
+     private final BooleanSetting captions;
+     private final BooleanSetting hideOwnCaptions;
+@@ -65,6 +69,7 @@ public final class BedrockSettings {
+         this.alwaysUseJavaHand = group.registerBoolean("always_use_java_hand", false);
+         this.nativeLighting = group.registerBoolean("native_lighting", true);
+         this.allowCameraShake = group.registerBoolean("allow_camera_shake", true);
++        this.nativeUiScale = group.registerEnum("native_ui_scale", NativeUiScale.DEFAULT);
+         this.particleViewDistance = new ParticleViewDistanceSetting();
+         group.register("particle_view_distance", this.particleViewDistance);
+         this.captions = group.registerBoolean("captions", false);
+@@ -93,6 +98,8 @@ public final class BedrockSettings {
+ 
+     public BooleanSetting allowCameraShake() { return this.allowCameraShake; }
+ 
++    public EnumSetting<NativeUiScale> nativeUiScale() { return this.nativeUiScale; }
++
+     public ParticleViewDistanceSetting particleViewDistance() { return this.particleViewDistance; }
+ 
+     public BooleanSetting captions() { return this.captions; }
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapFontTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapFontTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff1c4da24c0902518af5d659dae037f0e7710ea4
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapFontTest.java
+@@ -0,0 +1,319 @@
++package com.viaversion.viafabricplus.bedrock.render.font;
++
++import com.mojang.blaze3d.font.UnbakedGlyph;
++import com.mojang.blaze3d.font.GlyphInfo;
++import com.mojang.blaze3d.font.GlyphProvider;
++import com.mojang.blaze3d.platform.NativeImage;
++import com.mojang.blaze3d.systems.RenderSystem;
++import java.io.ByteArrayInputStream;
++import java.io.InputStream;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.function.IntBinaryOperator;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.font.FontOption;
++import net.minecraft.client.gui.font.GlyphRenderTypes;
++import com.viaversion.viafabricplus.bedrock.render.BedrockDynamicTexture;
++import net.minecraft.client.renderer.texture.TextureManager;
++import net.minecraft.server.packs.PackResources;
++import net.minecraft.server.packs.PackType;
++import net.minecraft.server.packs.resources.Resource;
++import net.minecraft.server.packs.resources.ResourceManager;
++import net.minecraft.server.packs.resources.IoSupplier;
++import net.minecraft.resources.Identifier;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.ArgumentMatchers.*;
++import static org.mockito.Mockito.*;
++
++final class BedrockBitmapFontTest {
++    @Test
++    void retainsFractionalAdvanceAndAlignsNarrowGlyphsWithoutChangingTheirPixels() {
++        assertEquals(new BedrockBitmapFont.Metrics(4, 0), glyph(0x41, 16, 8, 1, 7));
++        assertEquals(new BedrockBitmapFont.Metrics(4.5F, 0), glyph(0x436, 16, 8, 1, 8));
++        assertEquals(new BedrockBitmapFont.Metrics(4.5F, .5F), glyph(0x5DD, 16, 8, 0, 7));
++        assertEquals(new BedrockBitmapFont.Metrics(4, -.5F), glyph(0x41, 16, 8, 2, 8));
++        assertEquals(new BedrockBitmapFont.Metrics(4, -.25F), glyph(0x41, 32, 8, 2, 14));
++        assertEquals(new BedrockBitmapFont.Metrics(4.5F, -.25F), glyph(0x436, 32, 8, 2, 16));
++    }
++
++    @Test
++    void keepsNativeWideRangesAndHangulAdvanceIndependentOfPaintedWidth() {
++        final int[][] ranges = {{0x1100, 0x11FF}, {0x3000, 0x30FF}, {0x3130, 0x318F}, {0x3200, 0x9FFF},
++                {0xA960, 0xA97F}, {0xD7B0, 0xD7FF}, {0xF900, 0xFAFF}, {0xFF01, 0xFF5E}};
++        for (final int[] range : ranges) {
++            for (int codepoint = range[0]; codepoint <= range[1]; codepoint++) {
++                assertEquals(new BedrockBitmapFont.Metrics(9, 0), glyph(codepoint, 16, 8, 2, 6));
++            }
++        }
++        for (int codepoint = 0xAC00; codepoint < 0xD7B0; codepoint++) {
++            assertEquals(new BedrockBitmapFont.Metrics(8, 0), glyph(codepoint, 16, 8, 1, 7));
++        }
++        for (final int codepoint : new int[] {0x10FF, 0x1200, 0x2FFF, 0x3100, 0x312F, 0x3190,
++                0x31FF, 0xA000, 0xA95F, 0xA980, 0xD800, 0xF8FF, 0xFB00, 0xFF00, 0xFF5F}) {
++            assertEquals(new BedrockBitmapFont.Metrics(3, -.5F), glyph(codepoint, 16, 8, 2, 6));
++        }
++    }
++
++    @Test
++    void retainsEmptyGlyphAndPrivateUseMetrics() {
++        final IntBinaryOperator empty = (x, y) -> 0;
++        assertEquals(new BedrockBitmapFont.Metrics(4, 0), BedrockBitmapFont.measure(0x4E00, 16, 16, 8, empty));
++        assertEquals(new BedrockBitmapFont.Metrics(9, 0), BedrockBitmapFont.measure(0x3000, 16, 16, 8, empty));
++        assertEquals(new BedrockBitmapFont.Metrics(15, -8), glyph(0xE000, 32, 32, 9, 23));
++        assertEquals(new BedrockBitmapFont.Metrics(10, 1), glyph(0xE100, 16, 16, 0, 9));
++    }
++
++    @Test
++    void admitsOnlyTheConvertedUnicodeResourceNamespace() {
++        assertTrue(BedrockBitmapFont.ownsUnicode(Identifier.fromNamespaceAndPath("viabedrock", "font/glyph_00.png")));
++        assertFalse(BedrockBitmapFont.ownsUnicode(Identifier.fromNamespaceAndPath("server", "font/glyph_00.png")));
++        assertFalse(BedrockBitmapFont.ownsUnicode(Identifier.fromNamespaceAndPath("viabedrock", "font/bedrock_bitmap/default8_0.png")));
++    }
++
++    @Test
++    void retainsNativeFloatOperationOrderAtGlyphCellEdges() {
++        // Original 1.26.60.5 glyph writer at 0x141590f60, with bitmap height 12 and offset -3.
++        final var bitmap = BedrockBitmapFont.Cell.bitmap(1, 4, 8, 12, 128, 128, -3);
++        assertEquals(.0625F, bitmap.u0());
++        assertEquals(.375F, bitmap.v0());
++        assertEquals(.12499219179153442F, bitmap.u1());
++        assertEquals(.4687421917915344F, bitmap.v1());
++        final var unicode = new BedrockBitmapFont.Cell(16, 64, 16, 16, 256, 256, .5F, 0, 0, .01F);
++        assertEquals(.0625F, unicode.u0());
++        assertEquals(.25F, unicode.v0());
++        assertEquals(.12496093660593033F, unicode.u1());
++        assertEquals(.31246092915534973F, unicode.v1());
++    }
++
++    @Test
++    void retainsPageCoordinatesAndFullCellBoundsAtDifferentResolutions() {
++        for (final int resolution : new int[] {256, 512, 1024}) {
++            final int size = resolution / 16;
++            final var cell = new BedrockBitmapFont.Cell(size * 15, size * 7, size, size,
++                    resolution, resolution, 8F / size, -.5F, -4, .01F);
++            assertEquals(15F / 16, cell.u0());
++            assertEquals(7F / 16, cell.v0());
++            assertEquals(7.5F, cell.right());
++            assertEquals(4, cell.bottom());
++        }
++    }
++
++    @Test
++    void releasesUnusedAtlasOnceAndClosesInvalidAtlasWithoutUploading() throws Exception {
++        final var resources = mock(ResourceManager.class);
++        final var pixels = mock(NativeImage.class);
++        when(resources.open(any())).thenAnswer(_ -> new ByteArrayInputStream(new byte[0]));
++        when(pixels.getWidth()).thenReturn(32);
++        when(pixels.getHeight()).thenReturn(32);
++        try (final var decoder = mockStatic(NativeImage.class)) {
++            decoder.when(() -> NativeImage.read(any(InputStream.class))).thenReturn(pixels);
++            final var font = BedrockBitmapFont.loadUnicode(resources,
++                    Identifier.fromNamespaceAndPath("viabedrock", "font/glyph_00.png"), new int[][] {{65, 66}, {0, 67}}, 8, 7);
++            final var glyph = font.getGlyph(65);
++            assertNotNull(glyph);
++            assertEquals(3, font.getSupportedGlyphs().size());
++            font.close();
++            font.close();
++            verify(pixels).close();
++            assertThrows(IllegalStateException.class, () -> glyph.bake(null));
++
++            assertThrows(IOException.class, () -> BedrockBitmapFont.loadUnicode(resources,
++                    Identifier.fromNamespaceAndPath("viabedrock", "font/glyph_00.png"), new int[][] {{65, 66, 67}}, 8, 7));
++            verify(pixels, times(2)).close();
++        }
++    }
++
++    @Test
++    void joinedAdjacentPagesSelectTheSameGlyphsAsTheOrderedProviderSearch() throws Exception {
++        final var resources = mock(ResourceManager.class);
++        final var pixels = mock(NativeImage.class);
++        when(resources.open(any())).thenAnswer(_ -> new ByteArrayInputStream(new byte[0]));
++        when(pixels.getWidth()).thenReturn(32);
++        when(pixels.getHeight()).thenReturn(32);
++        try (final var decoder = mockStatic(NativeImage.class)) {
++            decoder.when(() -> NativeImage.read(any(InputStream.class))).thenReturn(pixels);
++            final Identifier file = Identifier.fromNamespaceAndPath("viabedrock", "font/glyph_00.png");
++            final var first = BedrockBitmapFont.loadUnicode(resources, file, new int[][] {{65, 66}, {0, 0}}, 8, 7);
++            final var second = BedrockBitmapFont.loadUnicode(resources, file, new int[][] {{66, 67}, {0, 0}}, 8, 7);
++            final var filtered = BedrockBitmapFont.loadUnicode(resources, file, new int[][] {{68, 0}, {0, 0}}, 8, 7);
++            final var vanilla = mock(GlyphProvider.class);
++            final var uniform = new FontOption.Filter(Map.of(FontOption.UNIFORM, true));
++            final List<GlyphProvider.Conditional> providers = List.of(
++                    new GlyphProvider.Conditional(vanilla, FontOption.Filter.ALWAYS_PASS),
++                    new GlyphProvider.Conditional(first, FontOption.Filter.ALWAYS_PASS),
++                    new GlyphProvider.Conditional(second, new FontOption.Filter(Map.of())),
++                    new GlyphProvider.Conditional(filtered, uniform),
++                    new GlyphProvider.Conditional(vanilla, FontOption.Filter.ALWAYS_PASS));
++
++            final var joined = BedrockBitmapFont.joinPages(providers);
++            assertEquals(4, joined.size());
++            assertSame(providers.get(0), joined.get(0));
++            assertSame(providers.get(3), joined.get(2));
++            assertSame(providers.get(4), joined.get(3));
++            final GlyphProvider pages = joined.get(1).provider();
++            assertSame(first.getGlyph(65), pages.getGlyph(65));
++            assertSame(first.getGlyph(66), pages.getGlyph(66));
++            assertSame(second.getGlyph(67), pages.getGlyph(67));
++            assertNull(pages.getGlyph(68));
++            assertEquals(Set.of(65, 66, 67), Set.copyOf(pages.getSupportedGlyphs()));
++
++            final List<GlyphProvider.Conditional> single = List.of(providers.get(0), providers.get(1), providers.get(3));
++            assertSame(single, BedrockBitmapFont.joinPages(single));
++        }
++    }
++
++    @Test
++    void sharesOneTextureAcrossGlyphsAndRetiresItWithTheProvider() throws Exception {
++        final var resources = mock(ResourceManager.class);
++        final var pixels = mock(NativeImage.class);
++        final var game = mock(Minecraft.class);
++        final var manager = mock(TextureManager.class);
++        when(resources.open(any())).thenAnswer(_ -> new ByteArrayInputStream(new byte[0]));
++        when(pixels.getWidth()).thenReturn(32);
++        when(pixels.getHeight()).thenReturn(32);
++        when(game.getTextureManager()).thenReturn(manager);
++        try (final var decoder = mockStatic(NativeImage.class);
++             final var singleton = mockStatic(Minecraft.class);
++             final var renderSystem = mockStatic(RenderSystem.class);
++             final var renderTypes = mockStatic(GlyphRenderTypes.class);
++             final var textures = mockConstruction(BedrockDynamicTexture.class)) {
++            decoder.when(() -> NativeImage.read(any(InputStream.class))).thenReturn(pixels);
++            singleton.when(Minecraft::getInstance).thenReturn(game);
++            renderSystem.when(RenderSystem::isOnRenderThread).thenReturn(true);
++            renderTypes.when(() -> GlyphRenderTypes.createForColorTexture(any())).thenReturn(mock(GlyphRenderTypes.class));
++            final var font = BedrockBitmapFont.loadUnicode(resources,
++                    Identifier.fromNamespaceAndPath("viabedrock", "font/glyph_00.png"), new int[][] {{65, 66}, {0, 67}}, 8, 7);
++            final var stitcher = mock(UnbakedGlyph.Stitcher.class);
++            assertNotNull(font.getGlyph(65).bake(stitcher));
++            assertNotNull(font.getGlyph(67).bake(stitcher));
++            verifyNoInteractions(stitcher);
++            assertEquals(1, textures.constructed().size());
++            verify(manager).registerProvider(any(), same(textures.constructed().getFirst()));
++            renderSystem.when(RenderSystem::isOnRenderThread).thenReturn(false);
++            font.close();
++            font.close();
++            final var disposal = ArgumentCaptor.forClass(Runnable.class);
++            verify(game).execute(disposal.capture());
++            verify(manager, never()).release(any());
++            disposal.getValue().run();
++            verify(manager).release(any());
++            verify(pixels, never()).close();
++            assertThrows(IllegalStateException.class, () -> font.getGlyph(65).bake(stitcher));
++        }
++    }
++
++    @Test
++    void loadsBitmapPixelsFromTheDescriptorsPackAndRetainsSourceAdvances() throws Exception {
++        final var file = Identifier.fromNamespaceAndPath("viabedrock", "font/bedrock_bitmap/default8_0.png");
++        final var nativeFile = Identifier.fromNamespaceAndPath("viabedrock", "textures/font/bedrock_bitmap/default8_0_native.png");
++        final var resources = mock(ResourceManager.class);
++        final var resource = mock(Resource.class);
++        final var pack = mock(PackResources.class);
++        final var source = mock(GlyphProvider.class);
++        final var original = mock(UnbakedGlyph.class);
++        final var pixels = mock(NativeImage.class);
++        when(resources.getResourceOrThrow(file.withPrefix("textures/"))).thenReturn(resource);
++        when(resource.source()).thenReturn(pack);
++        when(pack.getResource(PackType.CLIENT_RESOURCES, file.withPrefix("textures/").withSuffix(".mcmeta")))
++                .thenAnswer(_ -> (IoSupplier<InputStream>) () -> new ByteArrayInputStream(
++                        ("{\"viabedrock:font_atlas\":{\"texture\":\"viabedrock:font/bedrock_bitmap/default8_0_native.png\",\"height\":12,\"y_offset\":-8}}")
++                                .getBytes(StandardCharsets.UTF_8)));
++        when(pack.getResource(PackType.CLIENT_RESOURCES, nativeFile))
++                .thenAnswer(_ -> (IoSupplier<InputStream>) () -> new ByteArrayInputStream(new byte[0]));
++        when(pixels.getWidth()).thenReturn(128);
++        when(pixels.getHeight()).thenReturn(128);
++        when(source.getGlyph(65)).thenReturn(original);
++        when(original.info()).thenReturn(GlyphInfo.simple(5.5F));
++        final int[][] grid = new int[10][16];
++        grid[3][1] = 65;
++        try (final var decoder = mockStatic(NativeImage.class)) {
++            decoder.when(() -> NativeImage.read(any(InputStream.class))).thenReturn(pixels);
++            final var font = BedrockBitmapFont.loadBitmap(source, resources, file, grid);
++            assertEquals(5.5F, font.getGlyph(65).info().getAdvance());
++            verify(source).close();
++            verify(pack).getResource(PackType.CLIENT_RESOURCES, nativeFile);
++            verify(resources, never()).open(any());
++            font.close();
++            font.close();
++            verify(pixels).close();
++            when(pack.getResource(PackType.CLIENT_RESOURCES, nativeFile)).thenReturn(null);
++            assertThrows(IOException.class, () -> BedrockBitmapFont.loadBitmap(source, resources, file, grid));
++            verify(source, times(2)).close();
++            verify(resources, never()).getResourceOrThrow(nativeFile);
++        }
++        final var cell = BedrockBitmapFont.Cell.bitmap(1, 3, 8, 12, 128, 128, -8);
++        assertEquals(8F / 128, cell.u0());
++        assertEquals(.12499219179153442F, cell.u1());
++        assertEquals(36F / 128, cell.v0());
++        assertEquals((48 - .001F) / 128, cell.v1());
++        assertEquals(4, cell.bottom());
++        final var higherResolution = BedrockBitmapFont.Cell.bitmap(1, 3, 16, 24, 256, 256, -8);
++        assertEquals(cell.u0(), higherResolution.u0());
++        assertEquals(cell.u1(), higherResolution.u1());
++        assertEquals(cell.v0(), higherResolution.v0());
++        assertEquals(cell.v1(), higherResolution.v1());
++        assertEquals(cell.bottom(), higherResolution.bottom());
++    }
++
++    @Test
++    void drawsSmoothPagesWithTheNativeAdvanceTableFromTheSamePack() throws Exception {
++        final var file = Identifier.fromNamespaceAndPath("viabedrock", "server_ui/0123456789abcdef0123456789abcdef/00.png");
++        assertTrue(BedrockBitmapFont.ownsSmooth(file));
++        assertFalse(BedrockBitmapFont.ownsSmooth(Identifier.fromNamespaceAndPath("viabedrock", "server_ui/0123/00.png")));
++        final var table = Identifier.fromNamespaceAndPath("viabedrock", "textures/server_ui/0123456789abcdef0123456789abcdef/00.fontdata");
++        final var resources = mock(ResourceManager.class);
++        final var resource = mock(Resource.class);
++        final var pack = mock(PackResources.class);
++        final var pixels = mock(NativeImage.class);
++        // Native smooth_00.fontdata gives H 0.5440528 and i 0.18942732; 1.26.60.5 titles step H by 46.43 px at 8 px per unit.
++        final var advances = ByteBuffer.allocate(4 + 1024).order(ByteOrder.LITTLE_ENDIAN);
++        advances.putFloat(4 + 'H' * 4, .5440528F).putFloat(4 + 'i' * 4, .18942732F);
++        when(resources.getResourceOrThrow(file.withPrefix("textures/"))).thenReturn(resource);
++        when(resource.source()).thenReturn(pack);
++        when(resource.open()).thenReturn(new ByteArrayInputStream(new byte[0]));
++        when(pack.getResource(PackType.CLIENT_RESOURCES, table))
++                .thenAnswer(_ -> (IoSupplier<InputStream>) () -> new ByteArrayInputStream(advances.array()));
++        when(pixels.getWidth()).thenReturn(512);
++        when(pixels.getHeight()).thenReturn(512);
++        final int[][] grid = new int[16][16];
++        grid[4][8] = 'H';
++        grid[6][9] = 'i';
++        try (final var decoder = mockStatic(NativeImage.class)) {
++            decoder.when(() -> NativeImage.read(any(InputStream.class))).thenReturn(pixels);
++            final var font = BedrockBitmapFont.loadSmooth(resources, file, grid);
++            assertEquals(46.43F / 8, font.getGlyph('H').info().getAdvance(), .02F);
++            assertEquals(16.29F / 8, font.getGlyph('i').info().getAdvance(), .02F);
++            assertNull(font.getGlyph('A'));
++            font.close();
++            when(pack.getResource(PackType.CLIENT_RESOURCES, table)).thenReturn(null);
++            assertThrows(IOException.class, () -> BedrockBitmapFont.loadSmooth(resources, file, grid));
++        }
++    }
++
++    @Test
++    void keepsJavaBitmapProviderWhenItsWinningPackHasNoNativeDescriptor() throws Exception {
++        final var file = Identifier.fromNamespaceAndPath("viabedrock", "font/bedrock_bitmap/default8_0.png");
++        final var resources = mock(ResourceManager.class);
++        final var resource = mock(Resource.class);
++        final var pack = mock(PackResources.class);
++        final var source = mock(GlyphProvider.class);
++        when(resources.getResourceOrThrow(file.withPrefix("textures/"))).thenReturn(resource);
++        when(resource.source()).thenReturn(pack);
++        assertSame(source, BedrockBitmapFont.loadBitmap(source, resources, file, new int[16][16]));
++        verifyNoInteractions(source);
++        verify(resources, never()).open(any());
++    }
++
++    private static BedrockBitmapFont.Metrics glyph(final int codepoint, final int cell, final int renderHeight,
++                                                   final int left, final int right) {
++        return BedrockBitmapFont.measure(codepoint, cell, cell, renderHeight,
++                (x, y) -> x >= left && x < right && y == cell - 2 ? 1 : 0);
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapGlyphTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapGlyphTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..59b774b2eaa41f90eac56b14aec8826578f95ed9
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockBitmapGlyphTest.java
+@@ -0,0 +1,109 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.font;
++
++import com.mojang.blaze3d.font.GlyphInfo;
++import com.mojang.blaze3d.platform.Window;
++import com.mojang.blaze3d.vertex.VertexConsumer;
++import com.mojang.renderpearl.api.textures.GpuTextureView;
++import com.viaversion.viafabricplus.bedrock.MinecraftFixture;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiViewport;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.font.GlyphRenderTypes;
++import net.minecraft.client.gui.font.TextRenderable;
++import net.minecraft.client.gui.font.glyphs.BakedSheetGlyph;
++import net.minecraft.network.chat.Style;
++import org.joml.Matrix4f;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.ArgumentMatchers.*;
++import static org.mockito.Mockito.*;
++
++final class BedrockBitmapGlyphTest {
++    @Test
++    void packsGuiLocalVerticesBeforeThePoseAndPreservesWorldTextAndLight() {
++        final var cell = new BedrockBitmapFont.Cell(16, 64, 16, 16, 256, 256, .5F, 0, 0, .01F);
++        final var source = new BakedSheetGlyph(GlyphInfo.simple(4), mock(GlyphRenderTypes.class), mock(GpuTextureView.class),
++                cell.u0(), cell.u1(), cell.v0(), cell.v1(), cell.left(), cell.right(), cell.top(), cell.bottom());
++        final var bitmap = new BedrockBitmapGlyph(source, cell, BedrockBitmapGlyph.Sampling.POINT);
++        final var unicode = new BedrockBitmapGlyph(source, cell, BedrockBitmapGlyph.Sampling.UNICODE);
++        final TextRenderable.Styled glyph;
++        try (final var viewport = mockStatic(NativeUiViewport.class)) {
++            viewport.when(NativeUiViewport::current).thenReturn(new NativeUiViewport(1280, 720, 1, 1));
++            glyph = unicode.createGlyph(109.01F, 0, -1, 0, Style.EMPTY, 0, 0);
++            assertTrue(BedrockBitmapPipeline.isSmoothed(glyph.guiPipeline()));
++            assertFalse(BedrockBitmapPipeline.isSmoothed(bitmap.createGlyph(0, 0, -1, 0, Style.EMPTY, 0, 0).guiPipeline()));
++            viewport.when(NativeUiViewport::current).thenReturn(new NativeUiViewport(640, 360, 2, 2));
++            assertFalse(BedrockBitmapPipeline.isSmoothed(unicode.createGlyph(0, 0, -1, 0, Style.EMPTY, 0, 0).guiPipeline()));
++            // Smooth-font coverage pages keep linear sampling at every UI scale.
++            assertTrue(BedrockBitmapPipeline.isSmoothed(new BedrockBitmapGlyph(source, cell, BedrockBitmapGlyph.Sampling.COVERAGE)
++                    .createGlyph(0, 0, -1, 0, Style.EMPTY, 0, 0).guiPipeline()));
++        }
++        final var vertices = mock(VertexConsumer.class, RETURNS_SELF);
++        final var pose = new Matrix4f().translate(20, 30, 0).scale(2);
++        final var client = mock(Minecraft.class);
++        final var window = mock(Window.class);
++        when(client.getWindow()).thenReturn(window);
++        when(window.getGuiScale()).thenReturn(2);
++        try (final var minecraft = MinecraftFixture.use(client)) {
++            glyph.render(pose, vertices, 0x00A00050, true);
++        }
++        verify(vertices).addVertex(238F, 30F - 1F / 512, 0F);
++        verify(vertices).addVertex(238F, 46F - 1F / 512, 0F);
++        verify(vertices, times(2)).addVertex(eq(254F), anyFloat(), eq(0F));
++        verify(vertices, times(4)).setUv1(16, 64);
++        verify(vertices, times(4)).setUv3(16, 16);
++        verify(vertices).setUv(cell.u0(), cell.v0());
++        verify(vertices).setUv(cell.u1(), cell.v1());
++        verify(vertices, times(4)).setUv2(80, 160);
++        assertEquals(109.01F, glyph.activeLeft());
++        assertEquals(113.01F, glyph.activeRight());
++        assertTrue(BedrockBitmapPipeline.isSmoothed(glyph.guiPipeline()));
++
++        final var world = mock(VertexConsumer.class, RETURNS_SELF);
++        glyph.render(pose, world, 0x00A00050, false);
++        verify(world, times(2)).addVertex(same(pose), eq(109.01F), anyFloat(), anyFloat());
++        verify(world, never()).setUv1(anyInt(), anyInt());
++        verify(world).setUv(cell.u0(), cell.v0());
++        verify(world, times(4)).setLight(0x00A00050);
++    }
++    @Test
++    void usesFixedItalicEdgesForTallBitmapCellsAndPreservesWorldVertices() {
++        final var cell = BedrockBitmapFont.Cell.bitmap(1, 4, 8, 12, 128, 128, -3);
++        final var sheet = new BakedSheetGlyph(GlyphInfo.simple(4), mock(GlyphRenderTypes.class), mock(GpuTextureView.class),
++                cell.u0(), cell.u1(), cell.v0(), cell.v1(), cell.left(), cell.right(), cell.top(), cell.bottom());
++        final var style = Style.EMPTY.withItalic(true);
++        final var glyph = new BedrockBitmapGlyph(sheet, cell, BedrockBitmapGlyph.Sampling.POINT).createGlyph(0, 0, -1, 0, style, 0, 0);
++        final var pose = new Matrix4f();
++        final var client = mock(Minecraft.class);
++        final var window = mock(Window.class);
++        when(client.getWindow()).thenReturn(window);
++        when(window.getGuiScale()).thenReturn(1);
++        final var gui = mock(VertexConsumer.class, RETURNS_SELF);
++        try (final var minecraft = MinecraftFixture.use(client)) {
++            glyph.render(pose, gui, 0, true);
++        }
++        final var guiX = ArgumentCaptor.forClass(Float.class);
++        verify(gui, times(4)).addVertex(guiX.capture(), anyFloat(), anyFloat());
++        // Original 1.26.60.5 bitmap writer and quad expansion for height 12 and offset -3.
++        assertEquals(List.of(1F, -1F, 7F, 9F), guiX.getAllValues());
++        assertTrue(glyph.left() <= -1);
++        assertTrue(glyph.right() >= 9);
++        assertTrue(glyph.activeLeft() <= -1);
++        assertTrue(glyph.activeRight() >= 5);
++
++        final var world = mock(VertexConsumer.class, RETURNS_SELF);
++        glyph.render(pose, world, 0, false);
++        final var worldX = ArgumentCaptor.forClass(Float.class);
++        verify(world, times(4)).addVertex(same(pose), worldX.capture(), anyFloat(), anyFloat());
++        assertEquals(List.of(1.75F, -1.25F, 6.75F, 9.75F), worldX.getAllValues());
++        assertNotEquals(guiX.getAllValues(), worldX.getAllValues());
++    }
++
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeFontTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeFontTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cbfa0e5ae48b78c6c6f5168a1a91aaddc57616b
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/font/BedrockTrueTypeFontTest.java
+@@ -0,0 +1,359 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2026 ViaVersion and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package com.viaversion.viafabricplus.bedrock.render.font;
++
++import com.mojang.renderpearl.api.GpuFormat;
++import com.mojang.blaze3d.font.GlyphBitmap;
++import com.mojang.blaze3d.font.GlyphInfo;
++import com.mojang.blaze3d.font.UnbakedGlyph;
++import com.mojang.blaze3d.vertex.VertexConsumer;
++import com.mojang.blaze3d.systems.RenderSystem;
++import com.mojang.renderpearl.api.commands.CommandEncoder;
++import com.mojang.renderpearl.api.device.GpuDevice;
++import com.mojang.renderpearl.api.textures.GpuTexture;
++import com.mojang.renderpearl.api.textures.GpuTextureView;
++import java.io.ByteArrayInputStream;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++import java.util.HexFormat;
++import java.util.Arrays;
++import java.nio.charset.StandardCharsets;
++import net.minecraft.client.gui.font.glyphs.BakedGlyph;
++import net.minecraft.client.gui.font.glyphs.BakedSheetGlyph;
++import net.minecraft.network.chat.Style;
++import org.joml.Matrix4f;
++import org.mockito.Answers;
++import java.util.List;
++import java.util.ArrayList;
++import net.minecraft.resources.Identifier;
++import net.minecraft.server.packs.PackResources;
++import net.minecraft.server.packs.PackType;
++import net.minecraft.server.packs.resources.Resource;
++import net.minecraft.server.packs.resources.ResourceManager;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.ArgumentMatchers.*;
++import static org.mockito.Mockito.*;
++
++class BedrockTrueTypeFontTest {
++    // Original Bedrock 1.26.60.5 raster controls for this authored, six-glyph test font.
++    private static final String RECTANGLE = "193333333333230a59b2b2b2b2b27c237fffffffffffb2337fffffffffffb233"
++            + "7fffffffffffb2337fffffffffffb2337fffffffffffb2333f7f7f7f7f7f5919";
++    private static final String TRANSLATED = "19597f7f7f7f7f3f33b2ffffffffff7f33b2ffffffffff7f33b2ffffffffff7f"
++            + "33b2ffffffffff7f33b2ffffffffff7f237cb2b2b2b2b2590a23333333333319";
++
++    private static byte[] fixture() throws IOException {
++        try (var stream = BedrockTrueTypeFontTest.class.getResourceAsStream("/font/native-outline-fixture.ttf")) {
++            assertNotNull(stream);
++            return stream.readAllBytes();
++        }
++    }
++
++    private static GpuTextureView texture() {
++        final var texture = mock(GpuTextureView.class);
++        when(texture.getWidth(0)).thenReturn(256);
++        when(texture.getHeight(0)).thenReturn(256);
++        return texture;
++    }
++
++    @Test
++    void matchesNativeRasterForRectanglesCurvesAndUnshiftedCompositeCoordinates() throws Exception {
++        try (var raster = new BedrockTrueTypeRaster(fixture(), 32)) {
++            final var plain = raster.raster(65);
++            final var translated = raster.raster(67);
++            assertArrayEquals(HexFormat.of().parseHex(RECTANGLE), plain.pixels());
++            assertArrayEquals(HexFormat.of().parseHex(TRANSLATED), translated.pixels());
++            assertEquals(8, plain.width());
++            assertEquals(8, translated.height());
++            assertEquals(3, plain.advance());
++            assertEquals(-.09375F, plain.left());
++            assertEquals(.09375F, translated.left());
++            final var scaled = raster.raster(68);
++            assertArrayEquals(HexFormat.of().parseHex("0000000000253b16000064a13c00007fcc4c00007fcc4c00003f66260000"), scaled.pixels());
++            assertEquals(5, scaled.width());
++            assertEquals(6, scaled.height());
++        }
++        try (var raster = new BedrockTrueTypeRaster(fixture(), 8)) {
++            final var curve = raster.raster(66);
++            assertArrayEquals(HexFormat.of().parseHex("0000000000000000000004222608002e8c9b3f022a6a753702"), curve.pixels());
++            assertEquals(5, curve.width());
++            assertEquals(5, curve.height());
++        }
++    }
++
++    @Test
++    void clearsReservedGlyphGuttersAndKeepsUploadsInsideTheAtlas() throws Exception {
++        try (var font = new BedrockTrueTypeFont(new BedrockTrueTypeRaster(fixture(), 32), "");
++             var system = mockStatic(RenderSystem.class)) {
++            final var texture = mock(GpuTexture.class);
++            when(texture.getFormat()).thenReturn(GpuFormat.R8_UNORM);
++            when(texture.getWidth(0)).thenReturn(20);
++            when(texture.getHeight(0)).thenReturn(20);
++            final var device = mock(GpuDevice.class);
++            final var encoder = mock(CommandEncoder.class);
++            system.when(RenderSystem::getDevice).thenReturn(device);
++            when(device.createCommandEncoder()).thenReturn(encoder);
++            final var uploads = new ArrayList<byte[]>();
++            final var dimensions = new ArrayList<List<Integer>>();
++            doAnswer(call -> {
++                final ByteBuffer image = call.getArgument(1);
++                final byte[] pixels = new byte[image.remaining()];
++                image.duplicate().get(pixels);
++                uploads.add(pixels);
++                dimensions.add(List.of(call.getArgument(6), call.getArgument(7)));
++                return null;
++            }).when(encoder).writeToTexture(same(texture), any(ByteBuffer.class), eq(0), eq(0), anyInt(), anyInt(), anyInt(), anyInt());
++            final var stitcher = mock(UnbakedGlyph.Stitcher.class);
++            when(stitcher.stitch(any(), any())).thenAnswer(call -> {
++                final GlyphBitmap bitmap = call.getArgument(1);
++                bitmap.upload(5, 7, texture);
++                bitmap.upload(12, 12, texture);
++                return mock(BakedGlyph.class);
++            });
++            font.getGlyph(65).bake(stitcher);
++            assertEquals(List.of(List.of(9, 9), List.of(8, 8)), dimensions);
++            assertArrayEquals(HexFormat.of().parseHex("193333333333230a00"
++                    + "59b2b2b2b2b27c2300" + "7fffffffffffb23300" + "7fffffffffffb23300"
++                    + "7fffffffffffb23300" + "7fffffffffffb23300" + "7fffffffffffb23300"
++                    + "3f7f7f7f7f7f591900" + "000000000000000000"), uploads.getFirst());
++            assertArrayEquals(HexFormat.of().parseHex(RECTANGLE), uploads.getLast());
++        }
++    }
++
++    @Test
++    void preservesNativeAtlasSamplingWhenJavaRelocatesGlyphs() throws Exception {
++        try (var font = new BedrockTrueTypeFont(new BedrockTrueTypeRaster(fixture(), 32), "")) {
++            final var stitcher = mock(UnbakedGlyph.Stitcher.class);
++            final var texture = texture();
++            when(stitcher.stitch(any(), any())).thenAnswer(call -> {
++                final GlyphInfo info = call.getArgument(0);
++                final GlyphBitmap bitmap = call.getArgument(1);
++                return new BakedSheetGlyph(info, null, texture, 1 / 256F, 9 / 256F, 17 / 256F, 25 / 256F,
++                        bitmap.getLeft(), bitmap.getRight(), bitmap.getTop(), bitmap.getBottom());
++            });
++            final var glyph = font.getGlyph(65).bake(stitcher).createGlyph(0, 0, -1, 0, Style.EMPTY, 0, 0);
++            final var gui = mock(VertexConsumer.class, Answers.RETURNS_SELF);
++            glyph.render(new Matrix4f(), gui, 0, true);
++            final var u = ArgumentCaptor.forClass(Float.class);
++            final var v = ArgumentCaptor.forClass(Float.class);
++            verify(gui, times(4)).setUv(u.capture(), v.capture());
++            // Original 1.26.60.5 shelf places A at [5,1..13,9] on a 256 page.
++            // Retain its captured fixed-point sample phase at Java's [1,17..9,25].
++            assertEquals(List.of(.003906548F, .003906548F, .035157025F, .035157025F), u.getAllValues());
++            assertEquals(List.of(.06640631F, .09765679F, .09765679F, .06640631F), v.getAllValues());
++            final var world = mock(VertexConsumer.class, Answers.RETURNS_SELF);
++            glyph.render(new Matrix4f(), world, 0, false);
++            final var worldU = ArgumentCaptor.forClass(Float.class);
++            verify(world, times(4)).setUv(worldU.capture(), anyFloat());
++            assertEquals(List.of(1 / 256F, 1 / 256F, 9 / 256F, 9 / 256F), worldU.getAllValues());
++        }
++    }
++
++    @Test
++    void submitsCachePrecisionBeforeTheDisplayTransformAndPreservesWorldVertices() throws Exception {
++        try (var font = new BedrockTrueTypeFont(new BedrockTrueTypeRaster(fixture(), 32), "")) {
++            final var stitcher = mock(UnbakedGlyph.Stitcher.class);
++            when(stitcher.stitch(any(), any())).thenAnswer(call -> {
++                final GlyphInfo info = call.getArgument(0);
++                final GlyphBitmap bitmap = call.getArgument(1);
++                return new BakedSheetGlyph(info, null, texture(), 0, 1, 0, 1,
++                        bitmap.getLeft(), bitmap.getRight(), bitmap.getTop(), bitmap.getBottom());
++            });
++            final var glyph = font.getGlyph(65).bake(stitcher).createGlyph(28.325806F, 0, -1, 0, Style.EMPTY, 0, 0);
++            final var pose = new Matrix4f().scaling(2);
++            final var nativeVertices = mock(VertexConsumer.class, Answers.RETURNS_SELF);
++            glyph.render(pose, nativeVertices, 0, true);
++            final var nativeX = ArgumentCaptor.forClass(Float.class);
++            verify(nativeVertices, times(4)).addVertex(same(pose), nativeX.capture(), anyFloat(), anyFloat());
++            assertEquals(List.of(28.2421875F, 28.2421875F, 29.7421875F, 29.7421875F), nativeX.getAllValues());
++            final var worldVertices = mock(VertexConsumer.class, Answers.RETURNS_SELF);
++            glyph.render(pose, worldVertices, 0, false);
++            final var worldX = ArgumentCaptor.forClass(Float.class);
++            verify(worldVertices, times(4)).addVertex(same(pose), worldX.capture(), anyFloat(), anyFloat());
++            assertEquals(28.232056F, worldX.getAllValues().getFirst());
++            assertNotEquals(nativeX.getAllValues(), worldX.getAllValues());
++        }
++    }
++
++    @Test
++    void usesFixedNativeItalicEdgesInGuiAndPreservesWorldGeometry() throws Exception {
++        try (var font = new BedrockTrueTypeFont(new BedrockTrueTypeRaster(fixture(), 32), "")) {
++            final var stitcher = mock(UnbakedGlyph.Stitcher.class);
++            final BakedSheetGlyph[] sheet = new BakedSheetGlyph[1];
++            when(stitcher.stitch(any(), any())).thenAnswer(call -> {
++                final GlyphInfo info = call.getArgument(0);
++                final GlyphBitmap bitmap = call.getArgument(1);
++                sheet[0] = new BakedSheetGlyph(info, null, texture(), 0, 1, 0, 1,
++                        bitmap.getLeft(), bitmap.getRight(), bitmap.getTop(), bitmap.getBottom());
++                return sheet[0];
++            });
++            final var style = Style.EMPTY.withItalic(true);
++            final var glyph = font.getGlyph(65).bake(stitcher).createGlyph(0, 0, -1, 0, style, 0, 0);
++            final var pose = new Matrix4f();
++            final var gui = mock(VertexConsumer.class, Answers.RETURNS_SELF);
++            glyph.render(pose, gui, 0, true);
++            final var guiX = ArgumentCaptor.forClass(Float.class);
++            verify(gui, times(4)).addVertex(same(pose), guiX.capture(), anyFloat(), anyFloat());
++            // Native 1.26.60.5 quad expansion: top +1, bottom -1 before the 1.5 display transform.
++            assertEquals(List.of(1.40625F, -1.59375F, -.09375F, 2.90625F), guiX.getAllValues());
++            assertTrue(glyph.left() <= -1.59375F);
++            assertTrue(glyph.right() >= 2.90625F);
++            assertEquals(style, glyph.style());
++            final var fractional = font.getGlyph(65).bake(stitcher).createGlyph(.114990324F, 0, -1, 0, style, 0, 0);
++            final var fractionalVertices = mock(VertexConsumer.class, Answers.RETURNS_SELF);
++            fractional.render(pose, fractionalVertices, 0, true);
++            final var fractionalX = ArgumentCaptor.forClass(Float.class);
++            verify(fractionalVertices, times(4)).addVertex(same(pose), fractionalX.capture(), anyFloat(), anyFloat());
++            // Applying display-space shear before normalization rounds onto the other half-float.
++            assertEquals(1.5205078125F, fractionalX.getAllValues().getFirst());
++
++            final var world = mock(VertexConsumer.class, Answers.RETURNS_SELF);
++            final var originalWorld = mock(VertexConsumer.class, Answers.RETURNS_SELF);
++            glyph.render(pose, world, 0, false);
++            sheet[0].createGlyph(0, 0, -1, 0, style, 0, 0).render(pose, originalWorld, 0, false);
++            final var worldX = ArgumentCaptor.forClass(Float.class);
++            final var originalX = ArgumentCaptor.forClass(Float.class);
++            verify(world, times(4)).addVertex(same(pose), worldX.capture(), anyFloat(), anyFloat());
++            verify(originalWorld, times(4)).addVertex(same(pose), originalX.capture(), anyFloat(), anyFloat());
++            assertEquals(originalX.getAllValues(), worldX.getAllValues());
++            assertNotEquals(guiX.getAllValues(), worldX.getAllValues());
++        }
++    }
++
++    @Test
++    void ownsItsFontBytesAndRejectsUseAfterCloseAcrossReloads() throws Exception {
++        final byte[] bytes = fixture();
++        final var raster = new BedrockTrueTypeRaster(bytes, 32);
++        Arrays.fill(bytes, (byte) 0);
++        assertArrayEquals(HexFormat.of().parseHex(RECTANGLE), raster.raster(65).pixels());
++        raster.close();
++        raster.close();
++        assertThrows(IllegalStateException.class, () -> raster.raster(65));
++        try (var replacement = new BedrockTrueTypeRaster(fixture(), 32)) {
++            assertArrayEquals(HexFormat.of().parseHex(RECTANGLE), replacement.raster(65).pixels());
++        }
++    }
++
++    @Test
++    void rejectsUnsignedTableSpansAndBoundsGlyphWorkBeforeRasterization() throws Exception {
++        final byte[] truncated = fixture();
++        ByteBuffer.wrap(truncated).order(ByteOrder.BIG_ENDIAN).putInt(20, -1);
++        assertThrows(IOException.class, () -> new BedrockTrueTypeRaster(truncated, 32));
++        final byte[] oversized = fixture();
++        final var data = ByteBuffer.wrap(oversized).order(ByteOrder.BIG_ENDIAN);
++        final int glyphs = table(data, 0x676C7966);
++        data.putShort(glyphs + 6, Short.MAX_VALUE);
++        try (var raster = new BedrockTrueTypeRaster(oversized, 255)) {
++            assertThrows(IOException.class, () -> raster.raster(65));
++        }
++        final byte[] inconsistent = fixture();
++        final var bounds = ByteBuffer.wrap(inconsistent).order(ByteOrder.BIG_ENDIAN);
++        bounds.putShort(table(bounds, 0x676C7966) + 6, (short) 2);
++        try (var raster = new BedrockTrueTypeRaster(inconsistent, 32)) {
++            assertThrows(IOException.class, () -> raster.raster(65));
++        }
++    }
++
++    @Test
++    void preparedLatinPageRastersMatchOnDemandRastersAndMalformedGlyphsStillFail() throws Exception {
++        try (var prepared = new BedrockTrueTypeRaster(fixture(), 32); var demand = new BedrockTrueTypeRaster(fixture(), 32)) {
++            prepared.preparePage();
++            for (final int codepoint : new int[]{65, 66, 67, 68}) {
++                final var expected = demand.raster(codepoint);
++                assertGlyph(expected, prepared.raster(codepoint));
++                // A second bake of the same codepoint, after a font set rebuild, rasterizes again.
++                assertGlyph(expected, prepared.raster(codepoint));
++            }
++        }
++        final byte[] bytes = fixture();
++        final var data = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
++        final int composite = table(data, 0x676C7966) + data.getInt(table(data, 0x6C6F6361) + 4 * 4);
++        data.putShort(composite + 12, (short) 4);
++        try (var raster = new BedrockTrueTypeRaster(bytes, 32)) {
++            raster.preparePage();
++            assertThrows(IOException.class, () -> raster.raster(67));
++            assertArrayEquals(HexFormat.of().parseHex(RECTANGLE), raster.raster(65).pixels());
++        }
++    }
++
++    /** Records compare arrays by identity, so compare the pixels separately from the other fields. */
++    private static void assertGlyph(final BedrockTrueTypeRaster.Glyph expected, final BedrockTrueTypeRaster.Glyph actual) {
++        assertArrayEquals(expected.pixels(), actual.pixels());
++        assertEquals(expected, new BedrockTrueTypeRaster.Glyph(actual.width(), actual.height(), actual.left(), actual.top(),
++                actual.advance(), actual.oversample(), expected.pixels(), actual.sampling()));
++    }
++
++    @Test
++    void rejectsCyclicComponentsAndUsesTheStitchersMissingGlyphForMalformedOutlines() throws Exception {
++        final byte[] bytes = fixture();
++        final var data = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN);
++        final int composite = table(data, 0x676C7966) + data.getInt(table(data, 0x6C6F6361) + 4 * 4);
++        data.putShort(composite + 12, (short) 4);
++        try (var raster = new BedrockTrueTypeRaster(bytes, 32)) {
++            assertThrows(IOException.class, () -> raster.raster(67));
++        }
++        try (var font = new BedrockTrueTypeFont(new BedrockTrueTypeRaster(bytes, 32), "")) {
++            final var stitcher = mock(UnbakedGlyph.Stitcher.class);
++            final var missing = mock(BakedGlyph.class);
++            when(stitcher.getMissing()).thenReturn(missing);
++            assertSame(missing, font.getGlyph(67).bake(stitcher));
++            verify(stitcher).getMissing();
++            verifyNoMoreInteractions(stitcher);
++        }
++    }
++
++    @Test
++    void bakesNativeMetricsAndRetiresPreviouslyReturnedGlyphs() throws Exception {
++        final var font = new BedrockTrueTypeFont(new BedrockTrueTypeRaster(fixture(), 32), "B");
++        try {
++            assertNull(font.getGlyph(66));
++            final var glyph = font.getGlyph(65);
++            assertNotNull(glyph);
++            assertEquals(3, glyph.info().getAdvance());
++            final var stitcher = mock(UnbakedGlyph.Stitcher.class);
++            when(stitcher.stitch(any(), any())).thenReturn(mock(BakedGlyph.class));
++            assertNotNull(glyph.bake(stitcher));
++            final var bitmap = ArgumentCaptor.forClass(GlyphBitmap.class);
++            verify(stitcher).stitch(any(GlyphInfo.class), bitmap.capture());
++            assertEquals(8, bitmap.getValue().getPixelWidth());
++            assertEquals(32F / 6, bitmap.getValue().getOversample());
++            assertEquals(-.09375F, bitmap.getValue().getBearingLeft());
++            font.close();
++            assertNull(font.getGlyph(65));
++            assertThrows(IllegalStateException.class, () -> glyph.bake(stitcher));
++        } finally { font.close(); }
++    }
++
++    @Test
++    void usesTheSelectedFontsOwnDescriptorAndKeepsOlderExportsOnVanillaLoading() throws Exception {
++        final var id = Identifier.parse("viabedrock:server_ui/0123456789abcdef0123456789abcdef.ttf");
++        final var file = id.withPrefix("font/");
++        final var pack = mock(PackResources.class);
++        final var resources = mock(ResourceManager.class);
++        final byte[] bytes = fixture();
++        when(resources.getResourceOrThrow(file)).thenReturn(new Resource(pack, () -> new ByteArrayInputStream(bytes)));
++        assertNull(BedrockTrueTypeFont.load(resources, id, ""));
++        when(pack.getResource(PackType.CLIENT_RESOURCES, file.withSuffix(".mcmeta"))).thenReturn(() ->
++                new ByteArrayInputStream("{\"viabedrock:truetype\":{\"render_height\":32}}".getBytes(StandardCharsets.UTF_8)));
++        try (var font = BedrockTrueTypeFont.load(resources, id, "A")) {
++            assertInstanceOf(BedrockTrueTypeFont.class, font);
++            assertNull(font.getGlyph(65));
++            assertNotNull(font.getGlyph(66));
++        }
++        verify(resources, times(2)).getResourceOrThrow(file);
++        verifyNoMoreInteractions(resources);
++    }
++
++    private static int table(final ByteBuffer data, final int tag) {
++        for (int record = 12; record < 12 + data.getShort(4) * 16; record += 16) {
++            if (data.getInt(record) == tag) return data.getInt(record + 8);
++        }
++        throw new AssertionError("Missing test-font table");
++    }
++}
