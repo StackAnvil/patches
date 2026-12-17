@@ -68,8 +68,6 @@ function PairedClips() {
   const pair = useRef<HTMLDivElement>(null);
   const [playing, setPlaying] = useState(false);
   const [slow, setSlow] = useState(false);
-  const [position, setPosition] = useState(0);
-  const [duration, setDuration] = useState(0);
   const [failed, setFailed] = useState(false);
 
   const started = useRef(false);
@@ -100,11 +98,6 @@ function PairedClips() {
     return Array.from(pair.current?.querySelectorAll("video") ?? []);
   }
 
-  function syncDuration() {
-    const length = Math.min(...clips().map((clip) => clip.duration));
-    if (Number.isFinite(length)) setDuration(length);
-  }
-
   function pause(reset = false) {
     for (const clip of clips()) {
       clip.pause();
@@ -123,7 +116,6 @@ function PairedClips() {
     if (videos.some((clip) => clip.ended)) {
       for (const clip of videos) clip.currentTime = 0;
     }
-    syncDuration();
     setPlaying(true);
     setFailed(false);
     try {
@@ -177,29 +169,9 @@ function PairedClips() {
         </div>
       </header>
       <p>
-        Play both 20-second clips together. Scrub to 5 seconds for the inventory or 12 seconds for
-        the third-person view.
+        Watch the same slot changes, inventory opening and third-person view in both 20-second
+        clips.
       </p>
-      <label data-feel-seek>
-        <span>Both clips</span>
-        <input
-          type="range"
-          min={0}
-          max={duration}
-          step={0.05}
-          disabled={!duration}
-          value={position}
-          aria-label="Seek both clips"
-          onChange={({ currentTarget }) => {
-            const time = currentTarget.valueAsNumber;
-            for (const clip of clips()) clip.currentTime = time;
-            setPosition(time);
-          }}
-        />
-        <span>
-          {Math.floor(position)}s / {Math.round(duration)}s
-        </span>
-      </label>
       {failed && <p role="alert">Playback failed. Open either screenshot for a closer look.</p>}
       <div ref={pair} data-feel-pair>
         {presets.map(({ label, path, hand }) => (
@@ -215,13 +187,8 @@ function PairedClips() {
               muted
               playsInline
               preload="metadata"
-              onLoadedMetadata={syncDuration}
               ref={(video) => {
                 if (video) video.muted = true;
-                if (video?.readyState) syncDuration();
-              }}
-              onTimeUpdate={({ currentTarget }) => {
-                if (currentTarget === clips()[0]) setPosition(currentTarget.currentTime);
               }}
               onEnded={() => {
                 pause();

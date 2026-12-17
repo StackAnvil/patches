@@ -194,11 +194,8 @@ test("the CubeCraft comparison autoplays and pauses both presets together", asyn
   }
   await comparison.getByRole("button", { name: "Pause both" }).click();
   for (const clip of await clips.all()) await expect(clip).toHaveJSProperty("paused", true);
-  const seek = comparison.getByRole("slider", { name: "Seek both clips" });
-  await expect(seek).toBeEnabled();
-  await seek.press("Home");
-  await seek.press("ArrowRight");
-  for (const clip of await clips.all()) await expect(clip).toHaveJSProperty("currentTime", 0.05);
+  await expect(comparison.locator("#feel-motion").getByRole("slider")).toHaveCount(0);
+  for (const clip of await clips.all()) await expect(clip).toHaveCSS("border-radius", "0px");
   await comparison.getByRole("button", { name: "Rewind both" }).click();
   for (const clip of await clips.all()) await expect(clip).toHaveJSProperty("currentTime", 0);
   await comparison.getByRole("link", { name: "Compare inventories" }).click();
@@ -235,7 +232,7 @@ test("CubeCraft waits for manual playback with reduced motion", async ({ page })
   await page.goto("/#feel-motion");
   const pair = page.locator("#feel-motion");
   await pair.locator("video").first().scrollIntoViewIfNeeded();
-  await expect(pair.getByRole("slider")).toBeEnabled();
+  await expect(pair.getByRole("button", { name: "Play both" })).toBeVisible();
   for (const clip of await pair.locator("video").all())
     await expect(clip).toHaveJSProperty("paused", true);
   await pair.getByRole("button", { name: "Play both" }).click();
