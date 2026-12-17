@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 20:50:34 +0100
+Subject: [PATCH] feat(hud): negotiate native HUD scenes independently
+
+Let frontends opt into individual HUD inputs without losing Java titles, chat or sidebar output for the remaining scenes. Keep the aggregate channel for existing clients. Only allow authored roots to hide the Java sidebar when the client can present both scenes.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
+index 58d1673871cf7caf75d9390c90a2f88cfd92d93d..93491b13b87546e859d6f67b3672860c7cec3fc4 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
+@@ -28,6 +28,7 @@ import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ import java.nio.charset.StandardCharsets;
+ import java.util.ArrayList;
+ import java.util.List;
++import java.util.Locale;
+ 
+ /**
+  * The inputs of one native HUD scene for a frontend that confirmed the backend's UI program. The frontend resolves them
+@@ -246,7 +247,12 @@ public record NativeHudInputs(int context, Kind kind, String inputs, boolean res
+     }
+ 
+     public enum Kind {
+-        ROOT, SCOREBOARD, CHAT, TITLE, ACTIONBAR, TOAST, MATCHMAKING
++        ROOT, SCOREBOARD, CHAT, TITLE, ACTIONBAR, TOAST, MATCHMAKING;
++
++        /** Selective frontends register only the scenes they can replace. */
++        public String channel() {
++            return CHANNEL + "/" + this.name().toLowerCase(Locale.ROOT);
++        }
+     }
+ 
+ }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
+index 2fc15eea21217db2b3a1b30c0479b4124605ebbc..4d0d7fed2f9e92759fd2a510da586c6ad6e9ad71 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
+@@ -334,14 +334,14 @@ public final class ChatPackets {
+         wrapper.write(Types.TAG, TextUtil.stringToNbt(text));
+         wrapper.write(Types.BOOLEAN, overlay);
+         final ResourcePackStorage resources = wrapper.user().get(ResourcePackStorage.class);
+-        final int context = ResourcePackStorage.nativeUiContext(wrapper.user(), NativeHudInputs.CHANNEL);
++        final int context = ResourcePackStorage.nativeUiContext(wrapper.user(), HudPackets.hudChannel(wrapper.user(), NativeHudInputs.Kind.CHAT));
+         if (overlay || context == 0) {
+             return;
+         }
+         final var presentation = wrapper.user().get(NativeHudChatState.class).update(text, resources.getJsonUiProgram(), context);
+         if (presentation.notification() != null) {
+             final PacketWrapper notification = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, wrapper.user());
+-            notification.write(Types.STRING, NativeHudInputs.CHANNEL);
++            notification.write(Types.STRING, HudPackets.hudChannel(wrapper.user(), NativeHudInputs.Kind.CHAT));
+             notification.write(NativeHudInputs.TYPE, presentation.notification());
+             notification.send(BedrockProtocol.class);
+         }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
+index 3152b7c4c4088dff3ceac903234b659ef084d660..0cab4ba8326ae05004ae1aae3454144eab5f35c4 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
+@@ -84,6 +84,13 @@ public final class HudPackets {
+         }
+     }
+ 
++    // Older clients register one channel for all scenes. A split registration must never
++    // cause a different scene to suppress its Java packet.
++    static String hudChannel(final UserConnection user, final NativeHudInputs.Kind kind) {
++        final ChannelStorage channels = user.get(ChannelStorage.class);
++        return channels != null && channels.hasChannel(NativeHudInputs.CHANNEL) ? NativeHudInputs.CHANNEL : kind.channel();
++    }
++
+     static void sendNativeRoot(final UserConnection user) {
+         updateBossBarPresentation(user);
+         sendNativeRoot(user, false);
+@@ -104,7 +111,9 @@ public final class HudPackets {
+     /** An accepted HUD can ignore the native sidebar control; Mineville presents its rows in its own panels instead. */
+     static boolean hidesSidebar(final UserConnection user) {
+         final ResourcePackStorage resources = user.get(ResourcePackStorage.class);
+-        return resources != null && resources.getJsonUiProgram().ignores("hud.root_panel/sidebar");
++        return resources != null && ResourcePackStorage.nativeUiContext(user, hudChannel(user, NativeHudInputs.Kind.SCOREBOARD)) != 0
++                && ResourcePackStorage.nativeUiContext(user, hudChannel(user, NativeHudInputs.Kind.ROOT)) != 0
++                && resources.getJsonUiProgram().ignores("hud.root_panel/sidebar");
+     }
+ 
+     /** HUD decorations read the sidebar too, so a sidebar change refreshes the decoration root with the scoreboard. */
+@@ -114,7 +123,7 @@ public final class HudPackets {
+     }
+ 
+     static void sendNativeScoreboard(final UserConnection user) {
+-        final int context = ResourcePackStorage.nativeUiContext(user, NativeHudInputs.CHANNEL);
++        final int context = ResourcePackStorage.nativeUiContext(user, hudChannel(user, NativeHudInputs.Kind.SCOREBOARD));
+         if (user.getProtocolInfo().getClientState() != State.PLAY || context == 0) {
+             return;
+         }
+@@ -124,7 +133,7 @@ public final class HudPackets {
+         final var scene = sidebar == null || rows.size() > ServerFormUi.MAX_BUTTONS ? null : new ScoreboardUi(tracker.sidebarTitle(), rows)
+                 .resolve(user.get(ResourcePackStorage.class).getJsonUiProgram());
+         final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, user);
+-        packet.write(Types.STRING, NativeHudInputs.CHANNEL);
++        packet.write(Types.STRING, hudChannel(user, NativeHudInputs.Kind.SCOREBOARD));
+         packet.write(NativeHudInputs.TYPE, scene == null ? NativeHudInputs.clear(context, NativeHudInputs.Kind.SCOREBOARD)
+                 : new NativeHudInputs(context, NativeHudInputs.Kind.SCOREBOARD, NativeHudInputs.scoreboard(tracker.sidebarTitle(), rows).toString(),
+                 true, NativeHudMessage.ANIMATION_LIFETIME));
+@@ -132,19 +141,21 @@ public final class HudPackets {
+     }
+ 
+     private static void sendNativeRoot(final UserConnection user, final boolean onlyChanged) {
+-        final int context = ResourcePackStorage.nativeUiContext(user, NativeHudInputs.CHANNEL);
++        final int context = ResourcePackStorage.nativeUiContext(user, hudChannel(user, NativeHudInputs.Kind.ROOT));
+         if (user.getProtocolInfo().getClientState() != State.PLAY || context == 0) {
+             return;
+         }
+         final NativeHudBossBars bossBars = user.get(NativeHudBossBars.class);
+         final var bars = bossBars == null ? List.<NativeHudBossBars.Bar>of() : bossBars.bars();
+-        final NativeHudTitleState titles = user.get(NativeHudTitleState.class);
++        final NativeHudTitleState titles = ResourcePackStorage.nativeUiContext(user, hudChannel(user, NativeHudInputs.Kind.TITLE)) != 0
++                ? user.get(NativeHudTitleState.class) : null;
+         final List<String> names = bars.stream().map(NativeHudBossBars.Bar::name).toList();
+         final List<Float> progress = bars.stream().map(NativeHudBossBars.Bar::progress).toList();
+         final String title = titles == null ? "" : titles.title();
+         final String subtitle = titles == null ? "" : titles.subtitle();
+         // The frontend resolves from the retained state this resolution starts from.
+-        final HudRootUi.Sidebar sidebar = hudSidebar(user);
++        final HudRootUi.Sidebar sidebar = ResourcePackStorage.nativeUiContext(user, hudChannel(user, NativeHudInputs.Kind.SCOREBOARD)) != 0
++                ? hudSidebar(user) : null;
+         final var inputs = NativeHudInputs.root(names, progress, title, subtitle, titles == null ? null : titles.rootBindings(), sidebar);
+         final var root = new HudRootUi(names, progress, title, subtitle, titles == null ? null : titles.rootBindings(), sidebar)
+                 .resolve(user.get(ResourcePackStorage.class).getJsonUiProgram());
+@@ -153,7 +164,7 @@ public final class HudPackets {
+             return;
+         }
+         final var packet = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, user);
+-        packet.write(Types.STRING, NativeHudInputs.CHANNEL);
++        packet.write(Types.STRING, hudChannel(user, NativeHudInputs.Kind.ROOT));
+         packet.write(NativeHudInputs.TYPE, root == null ? NativeHudInputs.clear(context, NativeHudInputs.Kind.ROOT)
+                 : new NativeHudInputs(context, NativeHudInputs.Kind.ROOT, inputs.toString(), true, NativeHudMessage.ANIMATION_LIFETIME));
+         packet.send(BedrockProtocol.class);
+@@ -194,7 +205,7 @@ public final class HudPackets {
+             return;
+         }
+         final JsonUiProgram program = resources.getJsonUiProgram();
+-        final boolean nativeHudAvailable = ResourcePackStorage.nativeUiContext(user, NativeHudInputs.CHANNEL) != 0;
++        final boolean nativeHudAvailable = ResourcePackStorage.nativeUiContext(user, hudChannel(user, NativeHudInputs.Kind.ROOT)) != 0;
+         final EntityTracker entityTracker = user.get(EntityTracker.class);
+         for (final NativeHudBossBars.Change change : user.get(NativeHudBossBars.class)
+                 .present(nativeHudAvailable, names -> HudRootUi.bossBarVisibility(program, names))) {
+@@ -308,14 +319,14 @@ public final class HudPackets {
+         if (step == null) {
+             return;
+         }
+-        final int context = ResourcePackStorage.nativeUiContext(user, NativeHudInputs.CHANNEL);
++        final int context = ResourcePackStorage.nativeUiContext(user, hudChannel(user, NativeHudInputs.Kind.TOAST));
+         final var resources = user.get(ResourcePackStorage.class);
+         if (context == 0 || new HudToastUi(step.toast().title(), step.toast().content(), step.phase())
+                 .resolve(resources.getJsonUiProgram()) == null) {
+             return;
+         }
+         final PacketWrapper payload = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, user);
+-        payload.write(Types.STRING, NativeHudInputs.CHANNEL);
++        payload.write(Types.STRING, hudChannel(user, NativeHudInputs.Kind.TOAST));
+         payload.write(NativeHudInputs.TYPE, new NativeHudInputs(context, NativeHudInputs.Kind.TOAST,
+                 NativeHudInputs.toast(step.toast().title(), step.toast().content(), step.phase()).toString(), true, step.ticks()));
+         payload.send(BedrockProtocol.class);
+@@ -335,7 +346,7 @@ public final class HudPackets {
+             final String title = wrapper.read(BedrockTypes.STRING); // title
+             final String content = wrapper.read(BedrockTypes.STRING); // content
+             // Java has no packet for a custom toast, so only a native UI frontend can present one.
+-            if (ResourcePackStorage.nativeUiContext(wrapper.user(), NativeHudInputs.CHANNEL) == 0) {
++            if (ResourcePackStorage.nativeUiContext(wrapper.user(), hudChannel(wrapper.user(), NativeHudInputs.Kind.TOAST)) == 0) {
+                 return;
+             }
+             presentToast(wrapper.user(), wrapper.user().get(NativeToastQueue.class).add(new NativeToastQueue.Toast(title, content)));
+@@ -477,7 +488,7 @@ public final class HudPackets {
+ 
+                 final boolean actionbar = type == SetTitlePacket_TitleType.Actionbar || type == SetTitlePacket_TitleType.ActionbarTextObject;
+                 final var resources = wrapper.user().get(ResourcePackStorage.class);
+-                final int context = ResourcePackStorage.nativeUiContext(wrapper.user(), NativeHudInputs.CHANNEL);
++                final int context = ResourcePackStorage.nativeUiContext(wrapper.user(), hudChannel(wrapper.user(), actionbar ? NativeHudInputs.Kind.ACTIONBAR : NativeHudInputs.Kind.TITLE));
+                 if (context != 0) {
+                     if (actionbar && text.isEmpty()) {
+                         wrapper.cancel();
+@@ -491,7 +502,7 @@ public final class HudPackets {
+                     }
+                     if (hud != null) {
+                         final PacketWrapper payload = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, wrapper.user());
+-                        payload.write(Types.STRING, NativeHudInputs.CHANNEL);
++                        payload.write(Types.STRING, hudChannel(wrapper.user(), hud.kind()));
+                         payload.write(NativeHudInputs.TYPE, hud);
+                         payload.send(BedrockProtocol.class);
+                         if (!hud.inputs().isEmpty()) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java
+index 05dee21d86c492437c2c65c28b9b67c8f337f21b..75dbd734c8d5eeb7ca940d0d22445d68d85b8005 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java
+@@ -55,7 +55,7 @@ public final class MatchmakingPackets {
+             final String destination = wrapper.read(BedrockTypes.STRING); // destination name
+             final Options options = wrapper.read(Types.BOOLEAN) // optional options
+                     ? new Options(wrapper.read(BedrockTypes.STRING), wrapper.read(Types.BOOLEAN)) : null;
+-            if (ResourcePackStorage.nativeUiContext(wrapper.user(), NativeHudInputs.CHANNEL) == 0) {
++            if (ResourcePackStorage.nativeUiContext(wrapper.user(), HudPackets.hudChannel(wrapper.user(), NativeHudInputs.Kind.MATCHMAKING)) == 0) {
+                 return;
+             }
+             final TextDefinitions texts = wrapper.user().get(ResourcePackStorage.class).getTexts();
+@@ -128,7 +128,7 @@ public final class MatchmakingPackets {
+     }
+ 
+     private static void presentPopup(final UserConnection user, final HudToastUi.Phase phase, final boolean restart) {
+-        final int context = ResourcePackStorage.nativeUiContext(user, NativeHudInputs.CHANNEL);
++        final int context = ResourcePackStorage.nativeUiContext(user, HudPackets.hudChannel(user, NativeHudInputs.Kind.MATCHMAKING));
+         if (context == 0) {
+             return;
+         }
+@@ -140,7 +140,7 @@ public final class MatchmakingPackets {
+             return;
+         }
+         final PacketWrapper payload = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, user);
+-        payload.write(Types.STRING, NativeHudInputs.CHANNEL);
++        payload.write(Types.STRING, HudPackets.hudChannel(user, NativeHudInputs.Kind.MATCHMAKING));
+         payload.write(NativeHudInputs.TYPE, inputs);
+         payload.send(BedrockProtocol.class);
+     }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/NativeHudPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/NativeHudPacketTest.java
+index 11d6d4b9fc4dce055cb2e6c8ef9ee7209f694571..edbc08cf9dc1773d98dde026c1247f4f6f1b8006 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/NativeHudPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/NativeHudPacketTest.java
+@@ -163,10 +163,24 @@ final class NativeHudPacketTest {
+             } finally {
+                 buffer.release();
+             }
++            channels.removeChannels(List.of(NativeHudInputs.CHANNEL));
++            channels.addChannels(List.of(NativeHudInputs.Kind.ACTIONBAR.channel()));
++            final var title = translate(protocol, user, SetTitlePacket_TitleType.Title, "Java title");
++            assertFalse(title.isCancelled());
++            assertEquals(ClientboundPackets26_4.SET_TITLE_TEXT, title.getPacketType());
+             translate(protocol, user, SetTitlePacket_TitleType.Clear, "");
+             assertEquals(1, sent.size());
+             assertTrue(translate(protocol, user, SetTitlePacket_TitleType.Actionbar, "").isCancelled());
+             assertEquals(1, sent.size());
++            assertTrue(translate(protocol, user, SetTitlePacket_TitleType.Actionbar, "Native").isCancelled());
++            final var split = Unpooled.wrappedBuffer(sent.get(1));
++            try {
++                assertEquals(ClientboundPackets26_4.CUSTOM_PAYLOAD.getId(), Types.VAR_INT.readPrimitive(split));
++                assertEquals(NativeHudInputs.Kind.ACTIONBAR.channel(), Types.STRING.read(split));
++                assertEquals(NativeHudInputs.Kind.ACTIONBAR, NativeHudInputs.TYPE.read(split).kind());
++            } finally {
++                split.release();
++            }
+         }
+     }
+ 
