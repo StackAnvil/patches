@@ -244,10 +244,10 @@ index 0dc7bc4c37a79abe77a6a09ee4d4ef9bf28069e2..8a30b73e4ec91a99cf79dc2c2f8f9a13
          }
 diff --git a/src/test/java/net/raphimc/viaproxy/proxy/client2proxy/OfflineHttpIdentityLoginTest.java b/src/test/java/net/raphimc/viaproxy/proxy/client2proxy/OfflineHttpIdentityLoginTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7a8233d52b0351b4b4fc4f22f2a0f26ada685489
+index 0000000000000000000000000000000000000000..38d8269110bb60d1adbb7d41a46e496f334c3555
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viaproxy/proxy/client2proxy/OfflineHttpIdentityLoginTest.java
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,158 @@
 +/*
 + * This file is part of ViaProxy - https://github.com/RaphiMC/ViaProxy
 + * Copyright (C) 2026 RK_01/RaphiMC and contributors
@@ -274,36 +274,20 @@ index 0000000000000000000000000000000000000000..7a8233d52b0351b4b4fc4f22f2a0f26a
 +import net.raphimc.viaproxy.util.address.NetherNetXboxJsonRpcAddress;
 +import org.junit.jupiter.api.AfterEach;
 +import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Nested;
 +import org.junit.jupiter.api.Test;
 +
 +import java.lang.reflect.Field;
-+import java.net.SocketAddress;
 +import java.net.InetSocketAddress;
++import java.net.SocketAddress;
++import java.util.ArrayList;
 +import java.util.List;
 +import java.util.concurrent.ScheduledFuture;
-+import java.util.concurrent.atomic.AtomicInteger;
-+import java.util.concurrent.atomic.AtomicReference;
 +import java.util.function.Consumer;
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +
 +final class OfflineHttpIdentityLoginTest {
-+    private Object oldConfig;
-+
-+    @BeforeEach
-+    void installDefaultConfig() throws Exception {
-+        final Field field = ViaProxy.class.getDeclaredField("CONFIG");
-+        field.setAccessible(true);
-+        this.oldConfig = field.get(null);
-+        field.set(null, new ViaProxyConfig());
-+    }
-+
-+    @AfterEach
-+    void restoreConfig() throws Exception {
-+        final Field field = ViaProxy.class.getDeclaredField("CONFIG");
-+        field.setAccessible(true);
-+        field.set(null, this.oldConfig);
-+    }
 +
 +    @Test
 +    void onlyOfflineBedrockHttpLoginAndTransferRequireAnEarlyIdentity() {
@@ -320,75 +304,82 @@ index 0000000000000000000000000000000000000000..7a8233d52b0351b4b4fc4f22f2a0f26a
 +        assertFalse(Client2ProxyHandler.requiresHttpIdentityLogin(http, BedrockProtocolVersion.BEDROCK_LATEST, IntendedState.STATUS, false));
 +    }
 +
-+    @Test
-+    void consumesOneHelloAndCancelsItsDeadlineBeforeTheBackendCallback() throws Exception {
-+        final Handler handler = new Handler();
-+        final EmbeddedChannel channel = new EmbeddedChannel(handler);
-+        try {
-+            this.defer(handler, channel);
-+            assertTrue(channel.config().isAutoRead());
-+            final ScheduledFuture<?> deadline = (ScheduledFuture<?>) field("identityLoginTimeout").get(handler);
-+            final AtomicReference<C2SLoginHelloPacket> seen = new AtomicReference<>();
-+            field("pendingIdentityLogin").set(handler, (Consumer<C2SLoginHelloPacket>) seen::set);
++    @Nested
++    class DeferredLogin {
++
++        private final Handler handler = new Handler();
++        private final List<C2SLoginHelloPacket> received = new ArrayList<>();
++        private Field config;
++        private ViaProxyConfig oldConfig;
++        private EmbeddedChannel channel;
++        private Field pending;
++        private Field timeout;
++        private ScheduledFuture<?> deadline;
++
++        @BeforeEach
++        void defer() throws Exception {
++            this.config = ViaProxy.class.getDeclaredField("CONFIG");
++            this.config.setAccessible(true);
++            this.oldConfig = ViaProxy.getConfig();
++            this.config.set(null, new ViaProxyConfig());
++            this.channel = new EmbeddedChannel(this.handler);
++            ChannelUtil.disableAutoRead(this.channel);
++            final var method = Client2ProxyHandler.class.getDeclaredMethod("connect", SocketAddress.class, ProtocolVersion.class, ProtocolVersion.class,
++                    IntendedState.class, HostAndPort.class, UserOptions.class, String[].class);
++            method.setAccessible(true);
++            method.invoke(this.handler, new InetSocketAddress("127.0.0.1", 19132), BedrockProtocolVersion.BEDROCK_LATEST,
++                    ProtocolVersion.v26_4, IntendedState.LOGIN, HostAndPort.fromParts("127.0.0.1", 25565), new UserOptions(null), new String[]{"127.0.0.1"});
++            this.pending = field("pendingIdentityLogin");
++            this.timeout = field("identityLoginTimeout");
++            this.deadline = (ScheduledFuture<?>) this.timeout.get(this.handler);
++            assertNotNull(this.pending.get(this.handler));
++            this.pending.set(this.handler, (Consumer<C2SLoginHelloPacket>) hello -> {
++                assertTrue(this.deadline.isCancelled());
++                this.received.add(hello);
++            });
++        }
++
++        @AfterEach
++        void release() throws Exception {
++            try {
++                if (this.channel != null) {
++                    this.channel.finishAndReleaseAll();
++                }
++            } finally {
++                this.config.set(null, this.oldConfig);
++            }
++        }
++
++        @Test
++        void consumesOneHelloAndCancelsItsDeadlineBeforeTheBackendCallback() throws Exception {
++            assertTrue(this.channel.config().isAutoRead());
 +            final C2SLoginHelloPacket hello = new C2SLoginHelloPacket();
-+            channel.writeInbound(hello);
-+            assertSame(hello, seen.get());
-+            assertNull(field("pendingIdentityLogin").get(handler));
-+            assertNull(field("identityLoginTimeout").get(handler));
-+            assertTrue(deadline.isCancelled());
-+            assertFalse(channel.config().isAutoRead());
-+            assertNull(handler.failure);
-+        } finally {
-+            channel.finishAndReleaseAll();
++            this.channel.writeInbound(hello);
++            assertEquals(1, this.received.size());
++            assertSame(hello, this.received.get(0));
++            assertNull(this.pending.get(this.handler));
++            assertNull(this.timeout.get(this.handler));
++            assertFalse(this.channel.config().isAutoRead());
++            assertNull(this.handler.failure);
 +        }
-+    }
 +
-+    @Test
-+    void disconnectDropsTheDeferredCallbackAndDeadline() throws Exception {
-+        final Handler handler = new Handler();
-+        final EmbeddedChannel channel = new EmbeddedChannel(handler);
-+        try {
-+            this.defer(handler, channel);
-+            final ScheduledFuture<?> deadline = (ScheduledFuture<?>) field("identityLoginTimeout").get(handler);
-+            final AtomicInteger calls = new AtomicInteger();
-+            field("pendingIdentityLogin").set(handler, (Consumer<C2SLoginHelloPacket>) hello -> calls.incrementAndGet());
-+            channel.close();
-+            assertNull(field("pendingIdentityLogin").get(handler));
-+            assertNull(field("identityLoginTimeout").get(handler));
-+            assertTrue(deadline.isCancelled());
-+            assertEquals(0, calls.get());
-+        } finally {
-+            channel.finishAndReleaseAll();
++        @Test
++        void disconnectDropsTheDeferredCallbackAndDeadline() throws Exception {
++            this.channel.close();
++            assertNull(this.pending.get(this.handler));
++            assertNull(this.timeout.get(this.handler));
++            assertTrue(this.deadline.isCancelled());
++            assertTrue(this.received.isEmpty());
 +        }
-+    }
 +
-+    @Test
-+    void anUnexpectedPacketCannotRemainQueuedOrOpenABackend() throws Exception {
-+        final Handler handler = new Handler();
-+        final EmbeddedChannel channel = new EmbeddedChannel(handler);
-+        try {
-+            this.defer(handler, channel);
-+            final ScheduledFuture<?> deadline = (ScheduledFuture<?>) field("identityLoginTimeout").get(handler);
-+            final AtomicInteger calls = new AtomicInteger();
-+            field("pendingIdentityLogin").set(handler, (Consumer<C2SLoginHelloPacket>) hello -> calls.incrementAndGet());
-+            channel.writeInbound(new C2SStatusRequestPacket());
-+            assertInstanceOf(IllegalStateException.class, handler.failure);
-+            assertNull(field("pendingIdentityLogin").get(handler));
-+            assertTrue(deadline.isCancelled());
-+            assertEquals(0, calls.get());
-+        } finally {
-+            channel.finishAndReleaseAll();
++        @Test
++        void anUnexpectedPacketCannotRemainQueuedOrOpenABackend() throws Exception {
++            this.channel.writeInbound(new C2SStatusRequestPacket());
++            assertInstanceOf(IllegalStateException.class, this.handler.failure);
++            assertNull(this.pending.get(this.handler));
++            assertTrue(this.deadline.isCancelled());
++            assertTrue(this.received.isEmpty());
 +        }
-+    }
-+
-+    private void defer(final Handler handler, final EmbeddedChannel channel) throws Exception {
-+        ChannelUtil.disableAutoRead(channel);
-+        final var method = Client2ProxyHandler.class.getDeclaredMethod("connect", SocketAddress.class, ProtocolVersion.class, ProtocolVersion.class,
-+                IntendedState.class, HostAndPort.class, UserOptions.class, String[].class);
-+        method.setAccessible(true);
-+        method.invoke(handler, new InetSocketAddress("127.0.0.1", 19132), BedrockProtocolVersion.BEDROCK_LATEST,
-+                ProtocolVersion.v26_4, IntendedState.LOGIN, HostAndPort.fromParts("127.0.0.1", 25565), new UserOptions(null), new String[]{"127.0.0.1"});
-+        assertNotNull(field("pendingIdentityLogin").get(handler));
 +    }
 +
 +    private static Field field(final String name) throws Exception {
