@@ -4,6 +4,7 @@ import release from "virtual:stackanvil-release";
 import { useState } from "react";
 import { NextSteps, SetupStage } from "../components/downloads";
 import { Faq } from "../components/faq";
+import { FeelComparison } from "../components/feel-comparison";
 import { FeatureHotbar } from "../components/hotbar";
 import { PatchStack } from "../components/patch-stack";
 import { patchCount } from "../components/patch-stacks";
@@ -170,6 +171,8 @@ function Home() {
           <FeatureHotbar />
         </div>
       </section>
+
+      <FeelComparison />
 
       <section className="faq-section shell-width" aria-labelledby="questions">
         <div className="section-heading">

@@ -171,3 +171,23 @@ test("the feature hotbar shows one feature at a time while all stay in the page"
   await expect(page.getByRole("tabpanel")).toHaveCount(1);
   await expect(page.getByRole("tabpanel")).toHaveAccessibleName("Skins");
 });
+
+test("the CubeCraft comparison plays and pauses both presets together", async ({ page }) => {
+  await page.goto("/#cubecraft");
+  const comparison = page.getByRole("region", { name: /Bedrock Feel vs\. Java Feel/u });
+  const clips = comparison.locator("video");
+  await expect(clips).toHaveCount(2);
+  await expect(comparison.getByRole("link", { name: /screenshot/u })).toHaveCount(2);
+  await comparison.getByRole("button", { name: "Play both" }).click();
+  for (const clip of await clips.all()) {
+    await expect
+      .poll(() => clip.evaluate((video: HTMLVideoElement) => video.currentTime))
+      .toBeGreaterThan(0);
+  }
+  await comparison.getByRole("button", { name: "Pause both" }).click();
+  for (const clip of await clips.all()) await expect(clip).toHaveJSProperty("paused", true);
+  await comparison.getByRole("button", { name: "Show inventories" }).click();
+  for (const clip of await clips.all())
+    await expect(clip).toHaveAttribute("poster", /-inventory\.webp$/u);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
