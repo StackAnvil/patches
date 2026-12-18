@@ -160,6 +160,21 @@ bun run test:integration
 
 Use `--modpack-only` to skip the plain Java cases. To update the pinned modpack, run `bun run integration:modpack:update`. You can select a specific 26.4 release with `bun run integration:modpack:update --version VERSION`. Commit both the `.mrpack` and its JSON lock file. Run the join suite after an update.
 
+To test Java 26.4 without the add-on, use `--stock java`, `--stock bedrock`, or `--stock enhanced`. See [presentation modes](bedrock-coverage.md#current-status) for the differences. With `--plain-only`, the test starts an unmodified Java client. With `--modpack-only`, it starts Fabulously Optimized without StackAnvil mods. Add `--shaders` to test Iris with the pinned shader pack.
+
+```bash
+bun run lab leases
+bun run test:integration --reuse-build --route java-bedrock --stock enhanced --plain-only --presentation-probe
+```
+
+The presentation probe saves private screenshots of the same platform at noon and midnight, in the Nether and in the End. Compare the same surfaces because the camera angle and field of view can differ. The enhanced test checks that a 35-degree zoom crops the world and that a red fade covers and releases the view.
+
+The probe also measures white concrete in a sealed room at block light levels 1, 5, 10 and 12. It uses level 15 to remove the texture tint. The enhanced test allows three RGB levels of error per channel against the Bedrock 1.26.60.5 Fancy samples in [BedrockTerrainLightGpuTest](../patches/viafabricplus-bedrock/upstreamable/0014-reproduce-the-native-bedrock-classic-lightmap.patch). Use brightness 0.5 for the Java control. The shader pack controls its own lighting, so the Iris run skips the numeric comparison. For a separate gradient check, the probe removes and replaces the torch at midnight. It checks that the wall darkens and returns to within four red channel levels of its starting value on enhanced Java without an external shader pack.
+
+For the add-on control, omit `--stock enhanced`. For the native control, use `--route bedrock-bedrock --presentation-probe` with a server that matches the installed BedrockOnLinux release. Record the client version with each comparison. Run this probe separately from the other probes.
+
+Each run reads the default account from the main Prism installation. If a stale account causes repeated prompts, select the current Microsoft account as the default in Prism. Close Prism before you start another test. BedrockOnLinux uses a separate sign-in.
+
 Use `--entity-probe`, `--gameplay-probe`, or `--resource-pack-probe` with `--route java-bedrock` to run the Bedrock probes. Select individual gameplay cases with `--gameplay-cases case-one,case-two`. See [the Bedrock probe guide](bedrock-test-packs.md) for case IDs, assertions, and known limits.
 
 The suite creates managed Prism instances named `StackAnvil Integration 26.4` and `Fabulously Optimized StackAnvil Integration 26.4`. It leaves your other instances alone. Server data and logs stay under `.stackanvil/integration/`. Native screenshots and HTTPS flows stay under `.stackanvil/captures/`. The test removes its temporary Bedrock server entry and stops only processes it started. The full join suite needs signed-in game clients. GitHub hosted CI runs the tooling tests and build, but does not run account-based game joins.

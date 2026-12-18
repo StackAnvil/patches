@@ -72,3 +72,18 @@ test("rejects skipped Bedrock draws and unresolved world textures even with the 
   expect(graphicsFailures(`${active}${skipped}other:sky`, "test.zip")).toHaveLength(0);
   expect(graphicsFailures(`${active}java.lang.IllegalArgumentException: unknown world sampler unit 3`, "test.zip")).toHaveLength(1);
 });
+
+test("reports optimization fallbacks even when the game stays connected", () => {
+  expect(graphicsFailures("The resource pack replaces terrain shaders, which are not supported")).toHaveLength(1);
+  expect(graphicsFailures("The resource pack modifies shader include files, which are not fully supported")).toHaveLength(1);
+  expect(graphicsFailures("Resource pack server/a is not compatible with font atlas resizing. Temporarily disabling font atlas resizing.")).toHaveLength(1);
+  expect(graphicsFailures("Re-enabling font atlas resizing because no incompatible resource packs are loaded.")).toEqual([]);
+});
+
+test("stock comparisons reject an add-on or a missing optimization mod", () => {
+  const optimized = "\t- fabricloader 0.19\n\t- sodium 0.9.4\n\t- immediatelyfast 1.18.0";
+  expect(graphicsFailures(optimized, undefined, "optimized")).toEqual([]);
+  expect(graphicsFailures(optimized, undefined, "plain")).toHaveLength(1);
+  expect(graphicsFailures(optimized + "\n\t- viafabricplus-bedrock 1", undefined, "optimized")).toHaveLength(1);
+  expect(graphicsFailures("\t- sodium 0.9.4", undefined, "optimized")).toHaveLength(1);
+});

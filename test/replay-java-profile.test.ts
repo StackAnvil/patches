@@ -355,3 +355,30 @@ test("refuses dependency cleanup after replacement of the owned directory", asyn
   expect(await readFile(join(target, "assets/entry"), "utf8")).toBe("replacement");
   expect(await readFile(join(saved, "assets/entry"), "utf8")).toBe("original");
 });
+
+test("fresh Prism runs use the current default Microsoft profile and exclude account backups", async () => {
+  const { source, target, root } = await fixture();
+  const account = join(source, "accounts.json");
+  const backup = "accounts.json.bak-before-refresh";
+  await writeFile(join(source, backup), "obsolete");
+  const main = { type: "MSA", active: true, profile: { name: "Player" } };
+  const save = async (revision: number) => {
+    const current = { ...main, revision };
+    const data = { formatVersion: 3, accounts: [{ type: "MSA", active: false }, current] };
+    await writeFile(account, JSON.stringify(data));
+    return { formatVersion: 3, accounts: [current] };
+  };
+  const first = await save(1);
+  await prepareReplayPrismData(source, target);
+  const copy = join(target, "accounts.json");
+  expect(JSON.parse(await readFile(copy, "utf8"))).toEqual(first);
+  expect((await lstat(copy)).mode & 0o777).toBe(0o600);
+  await expect(lstat(join(target, backup))).rejects.toThrow();
+  await writeFile(copy, "test changes");
+  expect(JSON.parse(await readFile(account, "utf8")).accounts).toHaveLength(2);
+  const second = await save(2);
+  const next = join(root, "next");
+  await mkdir(next);
+  await prepareReplayPrismData(source, next);
+  expect(JSON.parse(await readFile(join(next, "accounts.json"), "utf8"))).toEqual(second);
+});

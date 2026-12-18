@@ -54,6 +54,19 @@ describe("integration argument validation before build or service startup", () =
 });
 
 describe("integration probes report conflicts before building", () => {
+  for (const args of [
+    ["--route", "java-java", "--stock", "bedrock"],
+    ["--route", "java-bedrock", "--stock", "native"],
+    ["--route", "java-bedrock", "--presentation-probe", "--resource-pack-probe"],
+  ]) {
+    test(`rejects ${args.join(" ")} before creating a private instance`, async () => {
+      const result = await runIntegrationCli(args, { STACKANVIL_USE_DESKTOP: "1" });
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toMatch(/Use --stock|Run the lighting scene separately/u);
+      expect(result.output).not.toContain("Private logs:");
+    });
+  }
+
   for (const probe of ["--entity-probe", "--resource-pack-probe"]) {
     test(`rejects ${probe} with --modpack-only --shaders`, async () => {
       const { exitCode, output } = await runIntegrationCli(

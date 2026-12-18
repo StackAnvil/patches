@@ -1,3 +1,4 @@
+import { copyPrismAccounts, prismAccountBackup } from "../prism-accounts.ts";
 import { flatpakWaylandArguments } from "../lab/wayland.ts";
 import { tcpPortEffect as tcpPort, udpPortEffect as udpPort } from "./ports.ts";
 import {
@@ -17,7 +18,7 @@ import {
 import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { Clock, DateTime, Effect, Record, Schema } from "effect";
@@ -27,7 +28,7 @@ import { activeDisplay, displayEnv, ensureDisplay, stopDisplay } from "../lab/di
 import { root } from "../model.ts";
 import { viaProxyTarget } from "../replay/targets.ts";
 import { artifact, javaTarget } from "../client-artifacts.ts";
-import { installPrism, prismProcess } from "../prism.ts";
+import { installPrism, installStockPrism, prismProcess } from "../prism.ts";
 import { installEntityProbe, waitForProbe } from "./entity-probe.ts";
 import { isAuthoredInventoryCase, installInventoryUiProbe } from "./inventory-ui-probe.ts";
 import {
@@ -55,10 +56,19 @@ import { complexGameplayCaseIds } from "./ranged-observation.ts";
 import { integrationHelp, integrationOptions } from "./options.ts";
 import { installModpack } from "./modpack.ts";
 import { copyBedrockServerInstallation } from "./server-installation.ts";
-import { pinnedBedrockRelease, unsupportedServerRelease } from "../bedrock-release.ts";
+import {
+  bedrockRelease,
+  pinnedBedrockRelease,
+  unsupportedServerRelease,
+} from "../bedrock-release.ts";
 import {
   configureShaders,
+  compareUniformLight,
+  sampleTorchWall,
+  displayVariantMatches,
+  burstVisible,
   graphicsFailures,
+  zoomMatches,
   installGraphicsProfile,
   readGraphicsLock,
   integrationPrismNames,
@@ -263,6 +273,7 @@ const bedrockServerEffect = Effect.fn("Integration.bedrockServer")(function* (
   entityProbe: boolean = false,
   resourceProbe?: { variant: "a" | "b"; run: string },
   inventoryUiProbe: boolean = false,
+  presentationProbe = false,
 ) {
   if (!existsSync(join(source, "bedrock_server")))
     return yield* labError(
@@ -291,6 +302,7 @@ const bedrockServerEffect = Effect.fn("Integration.bedrockServer")(function* (
   })) {
     changed = setServerProperty(changed, key, value);
   }
+  if (presentationProbe) changed = setServerProperty(changed, "level-seed", "261704");
   if (entityProbe) {
     changed = setServerProperty(changed, "content-log-console-output-enabled", "true");
     changed = setServerProperty(changed, "content-log-level", "info");
@@ -359,6 +371,7 @@ const viaProxyEffect = Effect.fn("Integration.viaProxy")(function* (
   version: string,
   name: string = "viaproxy",
   homeName: string = name,
+  stock?: string,
 ) {
   const release = yield* labIO("viaProxy", async () => pinnedBedrockRelease());
   const unsupported = unsupportedServerRelease(version, release);
@@ -376,6 +389,10 @@ const viaProxyEffect = Effect.fn("Integration.viaProxy")(function* (
   const log = join(dir, `${name}.log`);
   const home = join(dir, homeName);
   yield* labIO("viaProxy", async () => mkdir(home, { recursive: true, mode: 0o700 }));
+  if (stock)
+    yield* labIO("viaProxy", async () =>
+      writeFile(join(home, "viabedrock.yml"), `presentation: "${stock}"\n`, { mode: 0o600 }),
+    );
   const child = yield* startIntegrationProcess(
     Bun.which("java") ?? "java",
     [
@@ -398,21 +415,28 @@ const viaProxyEffect = Effect.fn("Integration.viaProxy")(function* (
     log,
   );
   yield* waitForLogEffect(log, /Binding proxy server/u, child);
-  return { child, log, port };
+  return { child, log, port, stock };
 });
 const preparePrismEffect = Effect.fn("Integration.preparePrism")(function* (
   profile: GraphicsProfile,
+  stockRoot?: string,
 ) {
-  const name = integrationPrismNames[profile];
-  const instance = yield* labIO("preparePrism", async () => installPrism(name));
+  const name = stockRoot
+    ? `Stock-${profile}-${yield* Clock.currentTimeMillis}`
+    : integrationPrismNames[profile];
+  const instance = yield* labIO("preparePrism", async () =>
+    stockRoot ? installStockPrism(stockRoot, name, profile !== "plain") : installPrism(name),
+  );
   if (profile === "shaders") {
     yield* labIO("preparePrism", async () => installGraphicsProfile(instance));
     print("Testing Fabulously Optimized with the pinned Bedrock shader profile.");
   } else if (profile === "optimized") {
     const version = yield* labIO("preparePrism", async () => installModpack(instance));
     yield* labIO("preparePrism", async () => configureShaders(instance));
-    print(`Testing Fabulously Optimized ${version} with StackAnvil.`);
-  } else {
+    print(
+      `Testing Fabulously Optimized ${version} ${stockRoot ? "without the add-on" : "with StackAnvil"}.`,
+    );
+  } else if (!stockRoot) {
     const mods = join(instance, "minecraft", "mods");
     for (const file of yield* labIO("preparePrism", async () => readdir(mods))) {
       if (/^(?:iris|sodium)-.*\.jar$/iu.test(file))
@@ -424,17 +448,33 @@ const preparePrismEffect = Effect.fn("Integration.preparePrism")(function* (
 const isolatedPrismRootEffect = Effect.fn("Integration.isolatedPrismRoot")(function* (
   dir: string,
   name: string,
+  stock: boolean,
 ) {
-  const isolated = join(dir, `prism-${name}-${(yield* Clock.currentTimeMillis).toString(36)}`);
-  yield* labIO("isolatedPrismRoot", async () => mkdir(isolated, { recursive: true, mode: 0o700 }));
-  yield* labIO("isolatedPrismRoot", async () => mkdir(join(isolated, "logs"), { mode: 0o700 }));
+  const isolated = yield* labIO("isolatedPrismRoot", () => mkdtemp(join(dir, `prism-${name}-`)));
+  // Prism can rewrite the account file and leave a backup. Keep both out of saved test artifacts.
+  yield* (yield* IntegrationResources).retainDependency(async () => {
+    await mkdir(join(isolated, "logs"), { mode: 0o700 });
+    return async () => {
+      for (const entry of await readdir(isolated, { withFileTypes: true })) {
+        if (entry.isFile() && (entry.name === "accounts.json" || prismAccountBackup(entry.name)))
+          await rm(join(isolated, entry.name), { force: true });
+      }
+    };
+  });
   for (const entry of yield* labIO("isolatedPrismRoot", async () =>
     readdir(prismData, { withFileTypes: true }),
   )) {
-    if (entry.name === "logs") continue;
+    if (
+      prismAccountBackup(entry.name) ||
+      entry.name === "logs" ||
+      (stock && entry.name === "instances")
+    )
+      continue;
     const source = join(prismData, entry.name);
     const destination = join(isolated, entry.name);
-    if (entry.isDirectory())
+    if (entry.name === "accounts.json" && entry.isFile())
+      yield* labIO("isolatedPrismRoot", () => copyPrismAccounts(source, destination));
+    else if (entry.isDirectory())
       yield* labIO("isolatedPrismRoot", async () => symlink(source, destination, "dir"));
     else if (entry.isFile()) {
       yield* labIO("isolatedPrismRoot", async () =>
@@ -471,6 +511,9 @@ const javaJoinEffect = Effect.fn("Integration.javaJoin")(function* (
     log: string;
     child: ChildProcess;
     proxyLog?: string;
+    stock?: string | undefined;
+    presentationServer?: ChildProcess;
+    presentationProbe?: boolean;
   },
   entityProbe?: {
     child: ChildProcess;
@@ -485,10 +528,14 @@ const javaJoinEffect = Effect.fn("Integration.javaJoin")(function* (
   probeFailures?: string[],
   negativeControls: boolean = false,
 ) {
-  const { instance, name } = yield* preparePrismEffect(profile);
   const prismRoot = yield* isolatedPrismRootEffect(
     dir,
     profile === "shaders" ? "shaders" : profile === "optimized" ? "modpack" : "plain",
+    Boolean(target.stock),
+  );
+  const { instance, name } = yield* preparePrismEffect(
+    profile,
+    target.stock ? prismRoot : undefined,
   );
   if (gameplayCases.length > 0)
     yield* labIO("javaJoin", async () => installProbeGuiScale(instance));
@@ -583,12 +630,145 @@ const javaJoinEffect = Effect.fn("Integration.javaJoin")(function* (
               }
             : undefined,
       });
+      if (target.presentationProbe && target.presentationServer)
+        yield* presentationScene(
+          target.presentationServer,
+          target.log,
+          dir,
+          "java",
+          profile,
+          clientLog,
+        );
+      if (target.presentationProbe && target.presentationServer && profile !== "shaders") {
+        const wall = yield* labIO("torch updates", () => sampleTorchWall(dir, profile));
+        print(
+          `Torch wall red before, without and after replacement: ${wall.initial}, ${wall.unlit}, ${wall.relit}.`,
+        );
+        if (
+          target.stock === "enhanced" &&
+          (wall.initial - wall.unlit < 20 || Math.abs(wall.initial - wall.relit) > 4)
+        )
+          return yield* labError(
+            "torch updates",
+            new Error("The torch did not darken and restore the wall."),
+          );
+        const light = yield* labIO("uniform light", () => compareUniformLight(dir, profile));
+        for (const sample of light.samples)
+          print(`Uniform light ${sample.level} RGB ${sample.rgb.join(", ")}`);
+        print(`Maximum channel difference from Bedrock 1.26.60.5 is ${light.maximum}.`);
+        if (target.stock === "enhanced" && light.maximum > 3)
+          return yield* labError(
+            "uniform light",
+            new Error(
+              "Enhanced uniform light differs from native by more than three channel levels.",
+            ),
+          );
+      }
+      const stockBedrock = target.stock === "enhanced" || target.stock === "bedrock";
+      if (target.stock && target.presentationServer) {
+        const screenshot = (phase: string) =>
+          captureEffect([
+            "ui",
+            "screenshot",
+            `stock-${profile}-${phase}`,
+            "--client",
+            "java",
+            "--output-dir",
+            dir,
+          ]);
+        if (resource && stockBedrock) {
+          const input = target.presentationServer.stdin;
+          input?.write("playsound stackanvil.probe @a\nmusic play stackanvil.probe 0.5 0 loop\n");
+          yield* Effect.sleep(2300);
+          input?.write("music stop 0\n");
+          yield* Effect.sleep(500);
+          input?.write(
+            "time set noon\ngamemode creative @a\nexecute at @p run fill ~-2 219 ~-2 ~2 219 ~4 stone\nexecute as @a at @s run tp @s ~ 220 ~ 0 0\n",
+          );
+          yield* Effect.sleep(1600);
+          input?.write("execute at @p run summon stackanvil:display ~ 221 ~3\n");
+          yield* Effect.sleep(2000);
+          yield* screenshot("pink");
+          yield* captureEffect(["ui", "button-hold", "right", "120", "--client", "java"]);
+          yield* Effect.sleep(1500);
+          yield* screenshot("cyan");
+          yield* captureEffect(["ui", "button-hold", "left", "120", "--client", "java"]);
+          yield* Effect.sleep(1500);
+          yield* screenshot("attacked");
+          if (!(yield* labIO("display variant", () => displayVariantMatches(dir, profile))))
+            return yield* labError(
+              "display variant",
+              new Error("The display did not switch from pink to cyan on use and back on attack."),
+            );
+          print("PASS custom actor: use and attack changed the visible display texture.");
+          for (let i = 0; i < 3; i++) {
+            input?.write("execute at @p run particle stackanvil:burst ~-1 221.7 ~2\n");
+            yield* Effect.sleep(100);
+          }
+          yield* screenshot("burst");
+          if (!(yield* labIO("custom particle", () => burstVisible(dir, profile))))
+            return yield* labError("custom particle", new Error("Missing green particle burst."));
+          print("PASS custom particle: Java rendered the authored green burst.");
+        }
+        yield* screenshot("world");
+        if (target.stock === "enhanced") {
+          if (target.presentationProbe) {
+            target.presentationServer.stdin?.write("camera @a fov_set 35 0.3 linear\n");
+            yield* Effect.sleep(1000);
+            yield* screenshot("zoom");
+          }
+          const red = Effect.gen(function* () {
+            const sample = yield* captureEffect([
+              "ui",
+              "pixel",
+              "0.28",
+              "0.36",
+              "--client",
+              "java",
+            ]);
+            const [r, g, b] = sample.trim().split(/\s+/u).map(Number);
+            return (r ?? 0) > 220 && (g ?? 255) < 35 && (b ?? 255) < 35;
+          });
+          target.presentationServer.stdin?.write("camera @a fade time 0.1 3 0.1 color 255 0 0\n");
+          yield* Effect.sleep(1400);
+          yield* screenshot("hold");
+          const visible = yield* red;
+          if (target.presentationProbe)
+            target.presentationServer.stdin?.write("camera @a fov_clear 0.3 linear\n");
+          yield* Effect.sleep(2700);
+          yield* screenshot("after");
+          if (
+            target.presentationProbe &&
+            !(yield* labIO("camera zoom", () =>
+              zoomMatches(
+                join(dir, `stock-${profile}-world.png`),
+                join(dir, `stock-${profile}-zoom.png`),
+              ),
+            ))
+          )
+            return yield* labError("javaJoin", new Error("Enhanced zoom did not crop the world."));
+          if (!visible || (yield* red))
+            return yield* labError(
+              "javaJoin",
+              new Error("Enhanced camera fade failed to cover and release the world."),
+            );
+        }
+      }
       const clientOutput = yield* textFileEffect(clientLog);
       const shaderPack =
         profile === "shaders"
           ? (yield* labIO("javaJoin", async () => readGraphicsLock())).shader.filename
           : undefined;
-      const renderingFailures = graphicsFailures(clientOutput, shaderPack);
+      if (target.stock && !/Reloading ResourceManager:.*server\//u.test(clientOutput))
+        return yield* labError(
+          "javaJoin",
+          new Error("Stock Java did not load the converted server pack."),
+        );
+      const renderingFailures = graphicsFailures(
+        clientOutput,
+        shaderPack,
+        target.stock ? profile : undefined,
+      );
       if (renderingFailures.length > 0)
         return yield* labError("javaJoin", new Error(renderingFailures.join(" ")));
       print(
@@ -596,6 +776,11 @@ const javaJoinEffect = Effect.fn("Integration.javaJoin")(function* (
       );
       if (resource) {
         const resourceLog = yield* textFileEffect(clientLog);
+        if (
+          stockBedrock &&
+          /(?:unknown sound|unable to play|failed to load sound).*viabedrock:/iu.test(resourceLog)
+        )
+          return yield* labError("javaJoin", new Error("Java rejected a converted sound."));
         if (!/Reloading ResourceManager:.*server\//u.test(resourceLog)) {
           return yield* labError(
             "javaJoin",
@@ -604,13 +789,13 @@ const javaJoinEffect = Effect.fn("Integration.javaJoin")(function* (
         }
         if (
           !(yield* labIO("javaJoin", async () =>
-            convertedTextureMatches(join(dir, "viaproxy"), resource.variant),
+            convertedTextureMatches(join(dir, "viaproxy"), resource.variant, stockBedrock),
           ))
         ) {
           return yield* labError(
             "javaJoin",
             new Error(
-              `Resource probe ${resource.label} did not preserve the ${resource.variant} texture in its converted pack.`,
+              `Resource probe ${resource.label} did not preserve the ${resource.variant} texture or required audio in its converted pack.`,
             ),
           );
         }
@@ -726,6 +911,131 @@ const captureEffect = Effect.fn("Integration.capture")(function* (
   if (args[0] === "ui") return yield* labIO("capture", async () => captureUi.command(args));
   return yield* commandEffect(process.execPath, [captureCli, ...args], env);
 });
+const presentationScene = Effect.fn("Integration.presentationScene")(function* (
+  server: ChildProcess,
+  log: string,
+  dir: string,
+  client: "java" | "bedrock",
+  profile: string,
+  clientLog?: string,
+) {
+  // The same exposed platform, wall, torch and camera make light levels comparable across clients.
+  server.stdin?.write("gamerule dodaylightcycle false\nweather clear\ntime set noon\n");
+  for (const dimension of ["overworld", "nether", "the_end"]) {
+    const y = dimension === "nether" ? 108 : 240;
+    const prefix = `execute in ${dimension} run `;
+    const start = (yield* textFileEffect(log)).length;
+    server.stdin?.write(`${prefix}tickingarea add circle 0 ${y} 0 2 ${profile}_${dimension}\n`);
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if ((yield* textFileEffect(log)).slice(start).includes("Added ticking area centered")) break;
+      yield* Effect.sleep(250);
+    }
+    yield* Effect.sleep(1900);
+    const commands = [
+      `fill -12 ${y} -6 12 ${y + 12} 18 air`,
+      `fill -10 ${y} -4 10 ${y} 16 smooth_stone`,
+      `fill -8 ${y + 1} 10 8 ${y + 5} 10 white_concrete`,
+      `fill -7 ${y + 1} 5 -5 ${y + 3} 7 oak_planks`,
+      `fill 5 ${y + 1} 5 7 ${y + 3} 7 brick_block`,
+      `fill -3 ${y + 1} 7 -2 ${y + 2} 8 grass_block`,
+      `setblock 3 ${y + 1} 5 torch`,
+      `tp @a 0.5 ${y + 1} 0.5 0 8`,
+    ];
+    if (dimension === "overworld")
+      server.stdin?.write(
+        "gamemode survival @a\nreplaceitem entity @a slot.hotbar 0 diamond_sword\n",
+      );
+    const before = clientLog ? (yield* textFileEffect(clientLog)).length : 0;
+    for (const command of commands) server.stdin?.write(`${prefix}${command}\n`);
+    // Iris can spend several seconds rebuilding its pipelines before it draws the new dimension.
+    if (clientLog) {
+      const marker = `StackAnvil-${profile}-${dimension}`;
+      server.stdin?.write(`tellraw @a {"rawtext":[{"text":"${marker}"}]}\n`);
+      const deadline = (yield* Clock.currentTimeMillis) + 45_000;
+      while (!(yield* textFileEffect(clientLog)).slice(before).includes(marker)) {
+        if ((yield* Clock.currentTimeMillis) >= deadline)
+          return yield* labError(
+            "presentationScene",
+            new Error(`Java did not reach ${dimension}.`),
+          );
+        yield* Effect.sleep(250);
+      }
+    } else if (dimension !== "overworld") {
+      // Bedrock 1.26.60.5 can still show the End loading bar eight seconds after teleport.
+      yield* Effect.sleep(12_000);
+    }
+    for (const phase of dimension === "overworld" ? ["noon", "midnight"] : [dimension]) {
+      if (dimension === "overworld") server.stdin?.write(`time set ${phase}\n`);
+      yield* Effect.sleep(4200);
+      const output = (yield* textFileEffect(log)).slice(start);
+      if (
+        !output.includes("441 blocks filled") ||
+        !output.includes("85 blocks filled") ||
+        /Syntax error|Cannot place block outside/u.test(output)
+      )
+        return yield* labError(
+          "presentationScene",
+          new Error(`The ${dimension} lighting scene did not load. Read ${log}.`),
+        );
+      yield* captureEffect([
+        "ui",
+        "screenshot",
+        `lighting-${profile}-${phase.replace("_", "-")}`,
+        "--client",
+        client,
+        "--output-dir",
+        dir,
+      ]);
+    }
+    if (dimension === "overworld") {
+      for (const [phase, block] of [
+        ["unlit", "air"],
+        ["relit", "torch"],
+      ] as const) {
+        server.stdin?.write(`${prefix}setblock 3 ${y + 1} 5 ${block}\n`);
+        yield* Effect.sleep(2400);
+        yield* captureEffect([
+          "ui",
+          "screenshot",
+          `lighting-${profile}-${phase}`,
+          "--client",
+          client,
+          "--output-dir",
+          dir,
+        ]);
+      }
+      // BedrockTerrainLightGpuTest uses uniform block light without sky light at noon.
+      server.stdin?.write("time set noon\n");
+      server.stdin?.write(`${prefix}fill -6 210 -6 6 217 6 white_concrete hollow\n`);
+      server.stdin?.write(`${prefix}tp @a 0.5 211 0.5 0 90\n`);
+      yield* Effect.sleep(1600);
+      for (const level of [1, 5, 10, 12, 15]) {
+        const offset = (yield* textFileEffect(log)).length;
+        server.stdin?.write(`${prefix}fill -5 211 -5 5 211 5 light_block_${level}\n`);
+        yield* Effect.sleep(2200);
+        if (!(yield* textFileEffect(log)).slice(offset).includes("121 blocks filled"))
+          return yield* labError(
+            "presentationScene",
+            new Error(`Could not set uniform light ${level}.`),
+          );
+        yield* captureEffect([
+          "ui",
+          "screenshot",
+          `uniform-${profile}-${level}`,
+          "--client",
+          client,
+          "--output-dir",
+          dir,
+        ]);
+      }
+      // A cross-dimension teleport can preserve the previous pitch. Leave the room facing the wall.
+      server.stdin?.write(`${prefix}tp @a 0.5 ${y + 1} 0.5 0 8\ntime set midnight\n`);
+      yield* Effect.sleep(1000);
+    }
+    server.stdin?.write(`${prefix}tickingarea remove ${profile}_${dimension}\n`);
+  }
+});
+
 const bedrockJoinEffect = Effect.fn("Integration.bedrockJoin")(function* (
   dir: string,
   target: {
@@ -735,10 +1045,26 @@ const bedrockJoinEffect = Effect.fn("Integration.bedrockJoin")(function* (
     child: ChildProcess;
   },
   gameplayCases: readonly GameplayCaseId[] = [],
+  presentationProbe = false,
 ) {
   // The native client cannot join another release line, and Bedrock reports that only as a
   // generic error after the join times out.
-  const release = yield* labIO("bedrockJoin", async () => pinnedBedrockRelease());
+  const bolHome = yield* optionalEnv("BOL_HOME");
+  const release = yield* labIO("bedrockJoin", async () => {
+    // A native reference can use an older installed build with its matching server.
+    // The proxy route always targets the pinned protocol.
+    if (!presentationProbe) return pinnedBedrockRelease();
+    const home = bolHome ?? join(homedir(), ".local", "share", "bedrock-on-linux");
+    const settings = await readFile(join(home, "settings.json"), "utf8");
+    const { mc_version: version } = parseJson(
+      Schema.Struct({ mc_version: Schema.String }),
+      settings,
+    );
+    const line = bedrockRelease(version);
+    if (!line) throw new Error("Cannot determine the native comparison release.");
+    print(`Native presentation control uses installed Bedrock ${version}.`);
+    return line;
+  });
   const unsupported = unsupportedServerRelease(target.version, release);
   if (unsupported) return yield* labError("bedrockJoin", new Error(unsupported));
   const serverLogStart = (yield* textFileEffect(target.log)).length;
@@ -798,6 +1124,8 @@ const bedrockJoinEffect = Effect.fn("Integration.bedrockJoin")(function* (
         dwellMs: 20_000,
       });
       yield* labIO("bedrockJoin", () => ui(["screenshot", "native-joined"]));
+      if (presentationProbe)
+        yield* presentationScene(target.child, target.log, dir, "bedrock", "native");
       print(`PASS bedrock-bedrock: ${player} joined and remained connected for 20s.`);
       if (gameplayCases.length > 0) {
         // Native reference captures: the same server-side cases, with the driver's Java client input and screenshots
@@ -912,6 +1240,25 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
       new Error("Use --route java-java, java-bedrock, bedrock-bedrock, or java-geyser."),
     );
   }
+  const stock = options.stock;
+  const presentationProbe = options["presentation-probe"] ?? false;
+  if (
+    presentationProbe &&
+    requestedRoute !== "java-bedrock" &&
+    requestedRoute !== "bedrock-bedrock"
+  )
+    return yield* labError(
+      "main",
+      new Error("--presentation-probe requires --route java-bedrock or bedrock-bedrock."),
+    );
+  if (
+    stock !== undefined &&
+    (!isOneOf(["java", "bedrock", "enhanced"], stock) || requestedRoute !== "java-bedrock")
+  )
+    return yield* labError(
+      "main",
+      new Error("Use --stock java, bedrock or enhanced with --route java-bedrock."),
+    );
   const routes: JoinRoute[] =
     requestedRoute !== undefined
       ? [requestedRoute]
@@ -919,6 +1266,18 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
   if (shaders && !routes.some((candidate) => candidate.startsWith("java-")))
     return yield* labError("main", new Error("--shaders requires a Java client route."));
   const geyserRoute = routes.includes("java-geyser");
+  if (
+    presentationProbe &&
+    (resourceProbe ||
+      entityProbe ||
+      gameplayInput ||
+      options["gameplay-probe"] ||
+      options["gameplay-complex"])
+  )
+    return yield* labError(
+      "main",
+      new Error("Run the lighting scene separately from other probes."),
+    );
   const requestedInput = gameplayInput?.split(",") ?? [];
   const requestedCases = requestedInput.filter((id) => isOneOf(allGameplayCaseIds, id));
   const gameplayCases: GameplayCaseId[] = [
@@ -1046,7 +1405,15 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
     ? yield* viaProxyEffect(dir, geyser.bedrockPort, geyserBedrockVersion, "viaproxy-geyser")
     : undefined;
   const nativeBedrock = routes.includes("bedrock-bedrock")
-    ? yield* bedrockServerEffect(dir, bdsSource, "bedrock-native-server", gameplayCases.length > 0)
+    ? yield* bedrockServerEffect(
+        dir,
+        bdsSource,
+        "bedrock-native-server",
+        gameplayCases.length > 0,
+        undefined,
+        false,
+        presentationProbe,
+      )
     : undefined;
   const proxyBedrock = routes.includes("java-bedrock")
     ? yield* bedrockServerEffect(
@@ -1056,10 +1423,18 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
         entityProbe || gameplayCases.length > 0,
         resourceProbe ? { variant: "a", run: resourceRun } : undefined,
         gameplayCases.some((value) => isAuthoredInventoryCase(value)),
+        presentationProbe,
       )
     : undefined;
   const proxy = proxyBedrock
-    ? yield* viaProxyEffect(dir, proxyBedrock.port, proxyBedrock.version)
+    ? yield* viaProxyEffect(
+        dir,
+        proxyBedrock.port,
+        proxyBedrock.version,
+        "viaproxy",
+        "viaproxy",
+        stock,
+      )
     : undefined;
   for (const route of routes) {
     if (route === "java-java" && java) {
@@ -1095,7 +1470,13 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
             route,
             "plain",
             dir,
-            { ...proxy, log: proxyBedrock.log, proxyLog: proxy.log },
+            {
+              ...proxy,
+              log: proxyBedrock.log,
+              proxyLog: proxy.log,
+              presentationServer: proxyBedrock.child,
+              presentationProbe,
+            },
             entityProbe || gameplayCases.length > 0 || resourceProbe ? proxyBedrock : undefined,
             entityProbe,
             gameplayCases,
@@ -1107,7 +1488,13 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
               route,
               "shaders",
               dir,
-              { ...proxy, log: proxyBedrock.log, proxyLog: proxy.log },
+              {
+                ...proxy,
+                log: proxyBedrock.log,
+                proxyLog: proxy.log,
+                presentationServer: proxyBedrock.child,
+                presentationProbe,
+              },
               proxyBedrock,
               false,
               gameplayCases,
@@ -1140,7 +1527,11 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
           route,
           "plain",
           dir,
-          { ...proxy, log: proxyBedrock.log, proxyLog: proxy.log },
+          {
+            ...proxy,
+            log: proxyBedrock.log,
+            proxyLog: proxy.log,
+          },
           proxyBedrock,
           false,
           [],
@@ -1186,6 +1577,7 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
           changedServer.version,
           "viaproxy-resource-changed",
           "viaproxy",
+          stock,
         );
         const changedStart = (yield* textFileEffect(changedProxy.log)).length;
         const changedClientLog = yield* javaJoinEffect(
@@ -1220,11 +1612,13 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
       if (!plainOnly && !shaderGameplay)
         yield* javaJoinEffect(route, shaders ? "shaders" : "optimized", dir, {
           ...modpackProxy,
+          presentationServer: modpackBedrock.child,
+          presentationProbe,
           log: modpackBedrock.log,
           proxyLog: modpackProxy.log,
         });
     } else if (route === "bedrock-bedrock" && nativeBedrock) {
-      yield* bedrockJoinEffect(dir, nativeBedrock, gameplayCases);
+      yield* bedrockJoinEffect(dir, nativeBedrock, gameplayCases, presentationProbe);
     }
   }
   if (probeFailures.length > 0) return yield* labError("main", new Error(probeFailures.join("\n")));

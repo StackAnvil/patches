@@ -1,3 +1,4 @@
+import { pixels } from "./graphics.ts";
 import { cp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Record, Schema } from "effect";
@@ -14,7 +15,7 @@ const BlockstateSchema = Schema.Struct({
   variants: Schema.Record(Schema.String, Schema.Struct({ model: Schema.String })),
 });
 const ModelSchema = Schema.Struct({
-  textures: Schema.optionalKey(Schema.Struct({ all: Schema.optionalKey(Schema.String) })),
+  textures: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
 });
 
 export async function installResourceProbe(
@@ -33,7 +34,13 @@ export async function installResourceProbe(
   if (variant === "b") manifest.header.version[2] = patchVersion + 1;
 
   const pack = join(serverHome, "resource_packs", "stackanvil-resource-probe");
+  for (const folder of ["entity", "models", "render_controllers", "particles"])
+    await cp(join(packSource, folder), join(pack, folder), { recursive: true });
+  await mkdir(join(pack, "textures", "entity"), { recursive: true });
+  await cp(join(source, "variants", "probe-a.png"), join(pack, "textures", "entity", "pink.png"));
+  await cp(join(source, "variants", "probe-b.png"), join(pack, "textures", "entity", "cyan.png"));
   await mkdir(join(pack, "textures", "items"), { recursive: true });
+  await cp(join(packSource, "sounds"), join(pack, "sounds"), { recursive: true });
   await mkdir(join(pack, "textures", "blocks"), { recursive: true });
   await writeFile(join(pack, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   await cp(
@@ -81,15 +88,19 @@ export function convertedPackCount(log: string): number {
 export async function convertedTextureMatches(
   proxyHome: string,
   variant: "a" | "b",
+  checkAudio = false,
 ): Promise<boolean> {
   const directory = join(proxyHome, "viabedrock", "server_packs", "converted");
   const expected = await readFile(join(source, "variants", `probe-${variant}.png`));
+  let item = false;
+  let block = false;
   for (const file of await readdir(directory)) {
     if (!file.endsWith(".zip")) continue;
     const zip = join(directory, file);
     const itemTexture = await zipEntry(zip, texturePath);
-    if (!itemTexture?.equals(expected)) continue;
+    if (itemTexture?.equals(expected) && (!checkAudio || (await hasProbeSound(zip)))) item = true;
 
+    // StartGame can supply block models in a separate pack above the base icons.
     const blockstateData = await zipEntry(zip, blockstatePath);
     if (!blockstateData) continue;
     const blockstate = parseJson(BlockstateSchema, blockstateData.toString());
@@ -101,12 +112,43 @@ export async function convertedTextureMatches(
     const modelData = await zipEntry(zip, modelPath);
     if (!modelData) continue;
     const model = parseJson(ModelSchema, modelData.toString());
-    if (model.textures?.all !== modelName) continue;
+    const textures = model.textures;
+    if (!textures) continue;
+    const texture = textures["all"] ?? textures["north"];
+    if (!texture || !/^viabedrock:block\/custom\/[a-z0-9_/]+$/u.test(texture)) continue;
+    if (
+      !textures["all"] &&
+      !["up", "down", "north", "south", "west", "east"].every((face) => textures[face] === texture)
+    )
+      continue;
     const blockTexture = await zipEntry(
       zip,
-      `assets/viabedrock/textures/${modelName.slice("viabedrock:".length)}.png`,
+      `assets/viabedrock/textures/${texture.slice("viabedrock:".length)}.png`,
     );
-    if (blockTexture?.equals(expected)) return true;
+    // The block converter re-encodes PNGs. Compare decoded pixels, including alpha.
+    if (blockTexture && (await pixels(blockTexture)).equals(await pixels(expected))) block = true;
+  }
+  return item && block;
+}
+
+const SoundEvents = Schema.Record(
+  Schema.String,
+  Schema.Struct({ sounds: Schema.Array(Schema.Struct({ name: Schema.String })) }),
+);
+
+async function hasProbeSound(zip: string): Promise<boolean> {
+  const data = await zipEntry(zip, "assets/viabedrock/sounds.json");
+  if (!data) return false;
+  const expected = await readFile(join(packSource, "sounds", "probe.ogg"));
+  for (const event of Record.values(parseJson(SoundEvents, data.toString()))) {
+    for (const { name } of event.sounds) {
+      if (!/^viabedrock:sample\/[0-9a-f-]+$/u.test(name)) continue;
+      const sample = await zipEntry(
+        zip,
+        `assets/viabedrock/sounds/${name.slice("viabedrock:".length)}.ogg`,
+      );
+      if (sample?.equals(expected)) return true;
+    }
   }
   return false;
 }

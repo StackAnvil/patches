@@ -1,3 +1,4 @@
+import { copyPrismAccounts, prismAccountBackup } from "../prism-accounts.ts";
 import { constants } from "node:fs";
 import {
   chmod,
@@ -281,6 +282,7 @@ export async function prepareReplayPrismData(
     .toSorted((a, b) => a.name.localeCompare(b.name))
     .filter(
       (entry) =>
+        !prismAccountBackup(entry.name) &&
         entry.name !== "logs" &&
         entry.name !== "instances" &&
         entry.name !== "stackanvil-desktop" &&
@@ -325,6 +327,10 @@ export async function prepareReplayPrismData(
     for (const entry of entries) {
       const from = join(source, entry.name);
       const to = join(target, entry.name);
+      if (entry.name === "accounts.json" && entry.isFile()) {
+        await copyPrismAccounts(from, to);
+        continue;
+      }
       await cp(from, to, {
         recursive: true,
         force: false,

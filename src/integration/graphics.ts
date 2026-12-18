@@ -138,8 +138,167 @@ export async function installGraphicsProfile(instance: string): Promise<void> {
   );
 }
 
-export function graphicsFailures(clientLog: string, shaderFilename?: string): string[] {
+export async function pixels(data: Buffer, thumbnail = false): Promise<Buffer> {
+  const process = Bun.spawn(
+    [
+      "ffmpeg",
+      "-v",
+      "error",
+      "-i",
+      "pipe:0",
+      "-frames:v",
+      "1",
+      ...(thumbnail ? ["-vf", "scale=160:90:flags=area"] : []),
+      "-f",
+      "rawvideo",
+      "-pix_fmt",
+      "rgba",
+      "pipe:1",
+    ],
+    { stdin: data, stdout: "pipe", stderr: "ignore" },
+  );
+  const bytes = Buffer.from(await new Response(process.stdout).arrayBuffer());
+  if ((await process.exited) !== 0 || bytes.length === 0)
+    throw new Error("Cannot decode probe image.");
+  return bytes;
+}
+
+// The top half of the probe cube changes from pink to cyan. Skip the crosshair and sky.
+export async function displayVariantMatches(dir: string, profile: string) {
+  async function tint(phase: string) {
+    const frame = await pixels(await readFile(join(dir, `stock-${profile}-${phase}.png`)), true);
+    let sum = 0;
+    for (let y = 38; y < 43; y++)
+      for (let x = 70; x < 77; x++) {
+        const offset = (y * 160 + x) * 4;
+        sum += frame.readUInt8(offset) - frame.readUInt8(offset + 1);
+      }
+    return sum / 35;
+  }
+  return (await tint("pink")) > 75 && (await tint("cyan")) < -75 && (await tint("attacked")) > 75;
+}
+
+// The emitter is one block to the right of the actor against the sky.
+export async function burstVisible(dir: string, profile: string) {
+  async function green(phase: string) {
+    const frame = await pixels(await readFile(join(dir, `stock-${profile}-${phase}.png`)), true);
+    let count = 0;
+    for (let y = 30; y < 55; y++)
+      for (let x = 99; x < 128; x++) {
+        const offset = (y * 160 + x) * 4;
+        if (
+          frame.readUInt8(offset + 1) >
+          Math.max(frame.readUInt8(offset), frame.readUInt8(offset + 2)) + 40
+        )
+          count++;
+      }
+    return count;
+  }
+  return (await green("burst")) - (await green("attacked")) >= 3;
+}
+
+// Average the same white concrete above and to the right of the torch in each frame.
+// Red has the strongest response to warm light. Avoid the flame and the crosshair.
+export async function sampleTorchWall(dir: string, profile: string) {
+  async function red(phase: string) {
+    const frame = await pixels(await readFile(join(dir, `lighting-${profile}-${phase}.png`)), true);
+    let sum = 0;
+    for (let y = 35; y < 39; y++)
+      for (let x = 55; x < 60; x++) sum += frame.readUInt8((y * 160 + x) * 4);
+    return Math.round(sum / 20);
+  }
+  return { initial: await red("midnight"), unlit: await red("unlit"), relit: await red("relit") };
+}
+
+// BedrockTerrainLightGpuTest records 1.26.60.5 Fancy white concrete at gamma 0.5.
+// Use the same patch of floor at full light to remove the concrete texture and face tint.
+const nativeLight = [
+  [1, 33, 31, 29],
+  [5, 101, 81, 60],
+  [10, 194, 179, 148],
+  [12, 234, 229, 219],
+] as const;
+
+export async function compareUniformLight(dir: string, profile: string) {
+  async function floor(level: number) {
+    const frame = await pixels(await readFile(join(dir, `uniform-${profile}-${level}.png`)), true);
+    // Keep away from the crosshair, hands, tutorial and chat.
+    function mean(channel: number) {
+      let sum = 0;
+      for (let y = 27; y < 43; y++)
+        for (let x = 51; x < 70; x++) sum += frame.readUInt8((y * 160 + x) * 4 + channel);
+      return sum / (16 * 19);
+    }
+    return [mean(0), mean(1), mean(2)] as const;
+  }
+  const full = await floor(15);
+  if (full.some((value) => value < 100))
+    throw new Error("The full-light reference floor is obscured.");
+  let maximum = 0;
+  const samples = [];
+  for (const [level, ...expected] of nativeLight) {
+    const frame = await floor(level);
+    // The classic lightmap caps white at floor((0.96 + 0.03) * 255).
+    const rgb = [];
+    for (const channel of [0, 1, 2] as const) {
+      const value = Math.round((frame[channel] * 252) / full[channel]);
+      maximum = Math.max(maximum, Math.abs(expected[channel] - value));
+      rgb.push(value);
+    }
+    samples.push({ level, rgb });
+  }
+  return { samples, maximum };
+}
+
+// A 35-degree crop of the default 70-degree view samples about 45% of each axis.
+// Compare the world above the chat and hands. Dynamic lighting can shift all colors.
+export async function zoomMatches(world: string, zoom: string): Promise<boolean> {
+  const before = await pixels(await readFile(world), true);
+  const after = await pixels(await readFile(zoom), true);
+  let unchanged = 0;
+  let cropped = 0;
+  for (let y = 16; y < 54; y++) {
+    for (let x = 12; x < 148; x++) {
+      const index = (y * 160 + x) * 4;
+      const source =
+        (Math.floor(45 + (y + 0.5 - 45) * 0.45) * 160 + Math.floor(80 + (x + 0.5 - 80) * 0.45)) * 4;
+      for (let c = 0; c < 3; c++) {
+        const value = after.readUInt8(index + c);
+        unchanged += Math.abs(value - before.readUInt8(index + c));
+        cropped += Math.abs(value - before.readUInt8(source + c));
+      }
+    }
+  }
+  return cropped < unchanged;
+}
+
+export function graphicsFailures(
+  clientLog: string,
+  shaderFilename?: string,
+  stockProfile?: GraphicsProfile,
+): string[] {
   const failures: string[] = [];
+  if (stockProfile) {
+    const mods = new Set(Array.from(clientLog.matchAll(/^\s*- ([\w-]+) /gmu), (match) => match[1]));
+    if (mods.has("viafabricplus") || mods.has("viafabricplus-bedrock"))
+      failures.push("A stock run loaded ViaFabricPlus.");
+    if (stockProfile === "plain" && mods.has("fabricloader"))
+      failures.push("Plain stock Java loaded Fabric.");
+    if (stockProfile !== "plain" && (!mods.has("sodium") || !mods.has("immediatelyfast")))
+      failures.push("The optimized stock run needs both Sodium and ImmediatelyFast.");
+  }
+  if (
+    /The resource pack (?:replaces terrain shaders|modifies shader include files)/u.test(clientLog)
+  )
+    failures.push("Sodium reported an incompatible shader override.");
+  if (/Temporarily disabling (?:font atlas resizing|map atlas generation)\./u.test(clientLog))
+    failures.push("ImmediatelyFast disabled an atlas optimization because of a resource pack.");
+  if (
+    /Failed to load resource packs|Failed to reload resource packs|Failed to apply server resource pack/u.test(
+      clientLog,
+    )
+  )
+    failures.push("Java failed to apply the resource pack.");
   if (
     /Skipping \w+ draw: no Iris shader mapping for pipeline viafabricplus-bedrock:/u.test(clientLog)
   ) {

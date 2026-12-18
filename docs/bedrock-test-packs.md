@@ -175,13 +175,23 @@ The [complex gameplay matrix](bedrock-complex-gameplay.md) retains the remaining
 
 ## Resource pack conversion
 
-The [resource probe](../test-packs/resource-probe/resource_pack/manifest.json) replaces the diamond texture and defines a textured custom block. Run the cache and rendering test with:
+The [resource probe](../test-packs/resource-probe/resource_pack/manifest.json) replaces the diamond texture and defines a textured custom block. Run the cache and rendering test.
 
 ```bash
 bun run test:bedrock:resources
 ```
 
-The runner joins with texture A twice. It then restarts ViaProxy against texture B while keeping the same cache directory. It checks that A converts once, the repeat reuses the conversion, and B converts again. It also gives the player a diamond and compares Java inventory screenshots before and after the item appears. The two textures have distinct colors, so each run checks the texture shown by Java.
+The runner joins with texture A twice. It then restarts ViaProxy against texture B while keeping the same cache directory. It checks that A converts once, the repeat reuses the conversion, and B converts again. Each run compares the converted item texture with the source image.
+
+To test a custom actor on unmodified Java, run the probe with a stock Bedrock mode.
+
+```bash
+bun run test:bedrock:resources --plain-only --stock bedrock
+```
+
+On the first join, the server summons a pink cube. The runner right-clicks the cube and checks that it turns cyan. It then attacks the cube and checks that it turns pink again.
+
+The runner also checks for a green particle burst beside the cube. It checks the converted sound and sends playback commands with the client muted. Use `--stock enhanced` to include the lightmap shader and camera fade.
 
 The runner places the custom block in a loaded Bedrock chunk. It checks the converted Java block model and texture. It also rejects a fallback block-state mapping for that block.
 

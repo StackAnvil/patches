@@ -10,6 +10,8 @@ export function integrationOptions(args: readonly string[]) {
       "reuse-build": { type: "boolean" },
       "plain-only": { type: "boolean" },
       "modpack-only": { type: "boolean" },
+      "presentation-probe": { type: "boolean" },
+      stock: { type: "string" },
       shaders: { type: "boolean" },
       route: { type: "string" },
       "entity-probe": { type: "boolean" },
@@ -27,9 +29,11 @@ export const integrationHelp = `Usage: bun run test:integration [options]
 
   --help, -h              Show help without building or starting services
   --reuse-build           Use the current verified build artifacts
-  --route <route>         java-java, java-bedrock, or bedrock-bedrock
+  --route <route>         java-java, java-bedrock, java-geyser or bedrock-bedrock
   --plain-only            Test the plain Java client
   --modpack-only          Test the optimized Java client
+  --stock <presentation>  Test java-bedrock without the add-on (java, bedrock, enhanced)
+  --presentation-probe    Capture matching daylight and torchlight scenes on a Bedrock server
   --shaders               Test the pinned shader profile
   --entity-probe          Run the Bedrock entity probe
   --resource-pack-probe   Run the Bedrock resource-pack probe

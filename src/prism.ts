@@ -28,13 +28,23 @@ export const prismInstance =
 
 async function prepareFiles(): Promise<{ directory: string; version: string }> {
   const { baseJar, addonJar, companionJar, version, loader } = await clientArtifacts();
-  const lwjgl = "3.4.3";
   await rm(bundleRoot, { recursive: true, force: true });
   const modsDir = join(bundleRoot, "minecraft", "mods");
   await mkdir(modsDir, { recursive: true });
   await copyFile(baseJar, join(modsDir, basename(baseJar)), constants.COPYFILE_FICLONE);
   await copyFile(addonJar, join(modsDir, basename(addonJar)), constants.COPYFILE_FICLONE);
   await copyFile(companionJar, join(modsDir, basename(companionJar)), constants.COPYFILE_FICLONE);
+  await writePrismMetadata(bundleRoot, `StackAnvil ${version}`, version, loader);
+  return { directory: bundleRoot, version };
+}
+
+async function writePrismMetadata(
+  directory: string,
+  name: string,
+  version: string,
+  loader: string,
+) {
+  const lwjgl = "3.4.3";
   const pack = {
     components: [
       {
@@ -70,12 +80,38 @@ async function prepareFiles(): Promise<{ directory: string; version: string }> {
     ],
     formatVersion: 1,
   };
-  await writeFile(join(bundleRoot, "mmc-pack.json"), `${JSON.stringify(pack, null, 2)}\n`);
+  if (!loader)
+    pack.components = pack.components.filter(
+      (component) => !component.uid.startsWith("net.fabricmc."),
+    );
+  await writeFile(join(directory, "mmc-pack.json"), `${JSON.stringify(pack, null, 2)}\n`);
   await writeFile(
-    join(bundleRoot, "instance.cfg"),
-    `[General]\nConfigVersion=1.3\nInstanceType=OneSix\nAutomaticJava=true\nOverrideJavaLocation=false\nname=StackAnvil ${version}\niconKey=default\n`,
+    join(directory, "instance.cfg"),
+    `[General]\nConfigVersion=1.3\nInstanceType=OneSix\nAutomaticJava=true\nOverrideJavaLocation=false\nname=${name}\niconKey=default\n`,
   );
-  return { directory: bundleRoot, version };
+}
+
+/** Install only Minecraft, with Fabric requested solely for a separate optimization modpack. */
+export async function installStockPrism(prismRoot: string, name: string, fabric: boolean) {
+  const directory = join(prismRoot, "instances", name);
+  await mkdir(join(prismRoot, "instances"), { recursive: true, mode: 0o700 });
+  await mkdir(directory, { mode: 0o700 });
+  await mkdir(join(directory, "minecraft"), { mode: 0o700 });
+  await writePrismMetadata(
+    directory,
+    name,
+    javaTarget.minecraft,
+    fabric ? javaTarget.fabricLoader : "",
+  );
+  await writeFile(
+    join(directory, "minecraft", "options.txt"),
+    withTestClientOptions("", [
+      ["tutorialStep", "none"],
+      ["gamma", "0.5"],
+    ]),
+  );
+  await writeFile(join(directory, ".stackanvil-managed"), JSON.stringify({ files: [] }));
+  return directory;
 }
 
 export async function bundlePrism(): Promise<string> {
