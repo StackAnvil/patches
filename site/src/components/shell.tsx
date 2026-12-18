@@ -27,6 +27,9 @@ const navigation = [
 function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
   return (
     <>
+      <Link to="/features/" onClick={onNavigate}>
+        Features
+      </Link>
       <Link to="/$slug/" params={{ slug: navigation[0].slug }} onClick={onNavigate}>
         {navigation[0].label}
       </Link>

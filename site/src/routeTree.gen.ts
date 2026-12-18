@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from "./routes/__root";
 import { Route as IndexRouteImport } from "./routes/index";
 import { Route as SlugRouteImport } from "./routes/$slug";
 import { Route as R404RouteImport } from "./routes/404";
+import { Route as FeaturesRouteImport } from "./routes/features";
 import { Route as ReleasesRouteImport } from "./routes/releases";
 import { Route as SearchIndexDotjsonRouteImport } from "./routes/search-index[.]json";
 
@@ -30,6 +31,11 @@ const R404Route = R404RouteImport.update({
   path: "/404",
   getParentRoute: () => rootRouteImport,
 } as any);
+const FeaturesRoute = FeaturesRouteImport.update({
+  id: "/features",
+  path: "/features",
+  getParentRoute: () => rootRouteImport,
+} as any);
 const ReleasesRoute = ReleasesRouteImport.update({
   id: "/releases",
   path: "/releases",
@@ -45,6 +51,7 @@ export interface FileRoutesByFullPath {
   "/": typeof IndexRoute;
   "/$slug": typeof SlugRoute;
   "/404": typeof R404Route;
+  "/features": typeof FeaturesRoute;
   "/releases": typeof ReleasesRoute;
   "/search-index.json": typeof SearchIndexDotjsonRoute;
 }
@@ -52,6 +59,7 @@ export interface FileRoutesByTo {
   "/": typeof IndexRoute;
   "/$slug": typeof SlugRoute;
   "/404": typeof R404Route;
+  "/features": typeof FeaturesRoute;
   "/releases": typeof ReleasesRoute;
   "/search-index.json": typeof SearchIndexDotjsonRoute;
 }
@@ -60,21 +68,32 @@ export interface FileRoutesById {
   "/": typeof IndexRoute;
   "/$slug": typeof SlugRoute;
   "/404": typeof R404Route;
+  "/features": typeof FeaturesRoute;
   "/releases": typeof ReleasesRoute;
   "/search-index.json": typeof SearchIndexDotjsonRoute;
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath;
-  fullPaths: "/" | "/$slug" | "/404" | "/releases" | "/search-index.json";
+  fullPaths:
+    "/" | "/$slug" | "/404" | "/features" | "/releases" | "/search-index.json";
   fileRoutesByTo: FileRoutesByTo;
-  to: "/" | "/$slug" | "/404" | "/releases" | "/search-index.json";
-  id: "__root__" | "/" | "/$slug" | "/404" | "/releases" | "/search-index.json";
+  to:
+    "/" | "/$slug" | "/404" | "/features" | "/releases" | "/search-index.json";
+  id:
+    | "__root__"
+    | "/"
+    | "/$slug"
+    | "/404"
+    | "/features"
+    | "/releases"
+    | "/search-index.json";
   fileRoutesById: FileRoutesById;
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute;
   SlugRoute: typeof SlugRoute;
   R404Route: typeof R404Route;
+  FeaturesRoute: typeof FeaturesRoute;
   ReleasesRoute: typeof ReleasesRoute;
   SearchIndexDotjsonRoute: typeof SearchIndexDotjsonRoute;
 }
@@ -102,6 +121,13 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof R404RouteImport;
       parentRoute: typeof rootRouteImport;
     };
+    "/features": {
+      id: "/features";
+      path: "/features";
+      fullPath: "/features";
+      preLoaderRoute: typeof FeaturesRouteImport;
+      parentRoute: typeof rootRouteImport;
+    };
     "/releases": {
       id: "/releases";
       path: "/releases";
@@ -123,6 +149,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   SlugRoute: SlugRoute,
   R404Route: R404Route,
+  FeaturesRoute: FeaturesRoute,
   ReleasesRoute: ReleasesRoute,
   SearchIndexDotjsonRoute: SearchIndexDotjsonRoute,
 };

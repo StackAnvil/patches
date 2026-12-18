@@ -131,6 +131,7 @@ export function SetupStage({
   hydrated,
   heading,
   headingId,
+  showScene = true,
 }: {
   setup: Setup;
   onChange: (setup: Setup) => void;
@@ -138,6 +139,7 @@ export function SetupStage({
   hydrated: boolean;
   heading: string;
   headingId: string;
+  showScene?: boolean;
 }) {
   const guide = setupGuides[setup];
   return (
@@ -151,7 +153,7 @@ export function SetupStage({
           disabled={!hydrated}
         />
       </div>
-      <ForgeScene setup={setup} minecraft={release?.minecraft} />
+      {showScene && <ForgeScene setup={setup} minecraft={release?.minecraft} />}
       <div className="stage-bottom">
         <div className="stage-copy" key={setup}>
           <h3>{guide.title}</h3>

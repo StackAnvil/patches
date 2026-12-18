@@ -1,3 +1,4 @@
+import { PatchStack } from "../components/patch-stack";
 import { use } from "react";
 import {
   DocsBody,
@@ -51,6 +52,7 @@ export function DocumentContent({ slug, title, description }: PageMetadata & { s
       <DocsBody>
         <Content components={mdxComponents} />
       </DocsBody>
+      {slug === "projects" && <PatchStack />}
       <EditOnGitHub
         className="self-start"
         href={`${site.github}/edit/main/site/content/docs/${slug}.mdx`}

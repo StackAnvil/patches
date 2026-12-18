@@ -23,7 +23,7 @@ export function requireDocument(slug: string) {
   return page;
 }
 
-const play = ["getting-started", "releases"];
+const play = ["getting-started", "features", "releases"];
 const develop = ["build-from-source", "projects", "libraries", "patch-workflow", "contributing"];
 
 export const pageTree: Root = {

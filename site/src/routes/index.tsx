@@ -1,13 +1,10 @@
 import { createFileRoute, Link, useHydrated } from "@tanstack/react-router";
-import { BookOpen, ArrowDownToLine, GitPullRequestArrow } from "lucide-react";
+import { BookOpen, ArrowDownToLine } from "lucide-react";
 import release from "virtual:stackanvil-release";
 import { useState } from "react";
 import { NextSteps, SetupStage } from "../components/downloads";
 import { Faq } from "../components/faq";
 import { FeelComparison } from "../components/feel-comparison";
-import { FeatureHotbar } from "../components/hotbar";
-import { PatchStack } from "../components/patch-stack";
-import { patchCount } from "../components/patch-stacks";
 import { jsonLdScript, pageHead } from "../lib/metadata";
 import type { Setup } from "../lib/releases";
 import { defaultSetup, setupGuides } from "../lib/setups";
@@ -45,12 +42,6 @@ export const Route = createFileRoute("/")({
   },
   component: Home,
 });
-
-const releaseDate = release?.publishedAt
-  ? new Intl.DateTimeFormat("en", { dateStyle: "long", timeZone: "UTC" }).format(
-      new Date(release.publishedAt),
-    )
-  : undefined;
 
 const questions = [
   {
@@ -101,8 +92,8 @@ function Home() {
             </Link>
             <h1 id="stackanvil">Play Bedrock servers from Java Edition</h1>
             <p className="lead">
-              Join Bedrock servers, Realms, and friends’ worlds with your Java client. StackAnvil
-              handles the connection on your computer.
+              Join CubeCraft with your Java client. Keep your familiar controls or switch to Bedrock
+              menus, lighting and animations.
             </p>
             <div className="actions hero-actions">
               <a className="button forge large" href="#choose-how-to-connect">
@@ -118,7 +109,20 @@ function Home() {
               </Link>
             </div>
           </div>
+          <FeelComparison />
         </div>
+      </section>
+      <section className="shell-width" data-mix-strip="" id="feel-settings">
+        <div>
+          <h2>Java aim. Bedrock inventory.</h2>
+          <p>
+            Keep your mouse sensitivity and hand position. Switch just the inventory in the Fabric
+            add-on.
+          </p>
+        </div>
+        <Link to="/features/" search={{ mix: "inventory" }} className="button ghost">
+          Explore all 27 settings →
+        </Link>
       </section>
       <div className="shell-width">
         <SetupStage
@@ -127,6 +131,7 @@ function Home() {
           release={release}
           hydrated={hydrated}
           heading="Choose your setup"
+          showScene={false}
           headingId="choose-how-to-connect"
         />
       </div>
@@ -148,32 +153,6 @@ function Home() {
         <NextSteps setup={setup} release={release} />
       </section>
 
-      <section className="works-section" aria-labelledby="what-works">
-        <div className="shell-width works-layout">
-          <div className="works-intro">
-            <div className="section-heading">
-              <h2 id="what-works">What you can do</h2>
-              <p>
-                StackAnvil targets Bedrock {bedrockVersion}. Pick a slot to see what it translates.
-              </p>
-            </div>
-            <aside className="experimental-note" aria-label="Experimental builds">
-              <p>
-                <strong>Still experimental.</strong> Some Bedrock behavior still fails or looks
-                different, and no area matches the Bedrock game exactly yet.
-              </p>
-              <p className="note-links">
-                <a href={site.coverage}>Known gaps</a>
-                <a href={site.issues}>Report a problem</a>
-              </p>
-            </aside>
-          </div>
-          <FeatureHotbar />
-        </div>
-      </section>
-
-      <FeelComparison />
-
       <section className="faq-section shell-width" aria-labelledby="questions">
         <div className="section-heading">
           <h2 id="questions">Questions before you start</h2>
@@ -184,65 +163,18 @@ function Home() {
         <Faq items={questions} />
       </section>
 
-      <section className="upstream-section shell-width" aria-labelledby="what-is-stackanvil">
-        <div className="upstream-copy">
-          <h2 id="what-is-stackanvil">Explore the patch stack</h2>
-          <p>
-            StackAnvil carries {patchCount} changes to the projects it builds on, one patch each. We
-            propose shared fixes upstream and keep StackAnvil policy changes local. Tap or point at
-            a block to read its patch.
-          </p>
-          <ul className="patch-legend" aria-label="Legend">
-            <li data-kind="feat">Feature</li>
-            <li data-kind="fix">Fix</li>
-            <li data-kind="other">Build or other</li>
-            <li data-state="deferred">Covered by another upstream PR</li>
-            <li data-state="downstream">StackAnvil only</li>
-          </ul>
-          <nav id="build-or-contribute" className="dev-links" aria-label="Developer guides">
-            <Link to="/$slug/" params={{ slug: "patch-workflow" }}>
-              <GitPullRequestArrow size={17} aria-hidden="true" />
-              Patch workflow
-            </Link>
-            <Link to="/$slug/" params={{ slug: "build-from-source" }}>
-              Build from source
-            </Link>
-            <Link to="/$slug/" params={{ slug: "libraries" }}>
-              Maven and Javadocs
-            </Link>
-            <Link to="/$slug/" params={{ slug: "contributing" }}>
-              Contribute
-            </Link>
-          </nav>
-        </div>
-        <PatchStack />
-      </section>
-
-      <section className="finale" aria-labelledby="latest-build">
-        <div className="finale-sparks" aria-hidden="true">
-          {Array.from({ length: 16 }, (_, index) => (
-            <span key={index} style={{ "--n": index }} />
-          ))}
-        </div>
-        <div className="shell-width finale-inner">
-          <h2 id="latest-build">Ready to connect?</h2>
-          <p>
-            {release
-              ? `${release.tag} is ready${releaseDate ? `, released ${releaseDate}` : ""}.`
-              : "The latest release is on GitHub."}{" "}
-            If you get stuck, the Discord can help.
-          </p>
-          <div className="actions">
-            <Link className="button forge large" to="/releases/" search={{ setup }}>
-              <ArrowDownToLine size={20} aria-hidden="true" />
-              Get {setupGuides[setup].name}
-            </Link>
-            <a className="button ghost large" href={site.discord}>
-              Join the Discord
-            </a>
-          </div>
-        </div>
-      </section>
+      <nav
+        className="shell-width"
+        data-project-links=""
+        id="build-or-contribute"
+        aria-label="Project"
+      >
+        <Link id="what-is-stackanvil" to="/$slug/" params={{ slug: "projects" }}>
+          Explore the patch stack
+        </Link>
+        <a href={site.coverage}>Known gaps</a>
+        <a href={site.issues}>Report a problem</a>
+      </nav>
     </main>
   );
 }

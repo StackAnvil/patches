@@ -145,7 +145,7 @@ test.describe("guide navigation on a phone", () => {
 });
 
 test("patch stacks explain their blocks without hover", async ({ page, hasTouch }) => {
-  await page.goto("/");
+  await page.goto("/projects/");
   const stack = page.locator(".patch-stack").first();
   const readout = stack.locator(".patch-readout");
   await expect(readout).toHaveText(/^\d+ features? · /u);
@@ -159,7 +159,7 @@ test("patch stacks explain their blocks without hover", async ({ page, hasTouch 
 test("the feature hotbar shows one feature at a time while all stay in the page", async ({
   page,
 }) => {
-  await page.goto("/");
+  await page.goto("/features/");
   const panels = page.getByRole("tabpanel", { includeHidden: true });
   await expect(panels).toHaveCount(9);
   const skins = page.getByRole("tab", { name: "Skins", exact: true });
@@ -172,21 +172,21 @@ test("the feature hotbar shows one feature at a time while all stay in the page"
   await expect(page.getByRole("tabpanel")).toHaveAccessibleName("Skins");
 });
 
-test("the CubeCraft comparison autoplays and pauses both presets together", async ({ page }) => {
+test("the CubeCraft comparison plays and pauses both presets together", async ({ page }) => {
   await page.goto("/#cubecraft");
   const comparison = page.getByRole("region", { name: /Bedrock Feel vs\. Java Feel/u });
   const clips = comparison.locator("video");
-  await expect(clips).toHaveCount(2);
+
   const slider = comparison.getByRole("slider", { name: "Compare CubeCraft lobby screenshots" });
   await slider.press("End");
   await expect(slider).toHaveAttribute("aria-valuetext", "100% Bedrock Feel, 0% Java Feel");
   await slider.press("Home");
   await expect(slider).toHaveAttribute("aria-valuetext", "0% Bedrock Feel, 100% Java Feel");
+  await comparison.getByRole("button", { name: "Motion" }).click();
+  await expect(clips).toHaveCount(2);
   await comparison.getByRole("button", { name: "Half speed" }).click();
-  await clips.first().scrollIntoViewIfNeeded();
   await expect(comparison.getByRole("button", { name: "Pause both" })).toBeVisible();
   for (const clip of await clips.all()) {
-    await expect(clip).toHaveJSProperty("muted", true);
     await expect(clip).toHaveJSProperty("playbackRate", 0.5);
     await expect
       .poll(() => clip.evaluate((video: HTMLVideoElement) => video.currentTime))
@@ -194,26 +194,32 @@ test("the CubeCraft comparison autoplays and pauses both presets together", asyn
   }
   await comparison.getByRole("button", { name: "Pause both" }).click();
   for (const clip of await clips.all()) await expect(clip).toHaveJSProperty("paused", true);
-  await expect(comparison.locator("#feel-motion").getByRole("slider")).toHaveCount(0);
-  for (const clip of await clips.all()) await expect(clip).toHaveCSS("border-radius", "0px");
   await comparison.getByRole("button", { name: "Rewind both" }).click();
   for (const clip of await clips.all()) await expect(clip).toHaveJSProperty("currentTime", 0);
-  await comparison.getByRole("link", { name: "Compare inventories" }).click();
-  const details = comparison.locator("[data-feel-scene] img");
-  await expect(details).toHaveCount(10);
-  for (const image of await details.all()) {
-    await image.scrollIntoViewIfNeeded();
-    await expect
-      .poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth))
-      .toBeGreaterThan(0);
-  }
-  await expect(comparison.getByRole("link", { name: /screenshot/u })).toHaveCount(12);
-  await expect(comparison.getByRole("table")).toContainText("Reconnect to apply");
+  await comparison.getByRole("button", { name: "Inventory" }).click();
+  const inventories = comparison.locator("img");
+  await expect(inventories).toHaveCount(2);
+  for (const image of await inventories.all())
+    await expect(image).toHaveJSProperty("naturalWidth", 860);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
+test("plan a mix of Java controls and Bedrock inventory screens", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("link", { name: /Explore all 27/u }).click();
+  await expect(page.getByText("Enable Inventory screens")).toBeVisible();
+  await expect(page.getByText("Bedrock Feel preset capture")).toBeVisible();
+  await page.getByRole("button", { name: "Java preset" }).click();
+  await expect(page.getByText("Java Feel preset capture")).toBeVisible();
+  await page.getByRole("checkbox", { name: "Inventory screens" }).check();
+  await expect(page.getByText("Enable Inventory screens")).toBeVisible();
+  await page.getByRole("button", { name: "Controls", exact: true }).click();
+  await expect(page.getByRole("checkbox", { name: "Always use Java hand" })).toBeChecked();
+  await expect(page.getByRole("checkbox", { name: "Mouse sensitivity" })).not.toBeChecked();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
 test("CubeCraft custom mixes explain what to change and when to reconnect", async ({ page }) => {
-  await page.goto("/#feel-examples");
+  await page.goto("/features/#feel-examples");
   const examples = page.locator("#feel-examples");
   await expect(examples).toContainText("Bedrock scoreboard sidebar");
   await examples.getByRole("button", { name: "Players and mobs" }).click();
@@ -229,8 +235,9 @@ test("CubeCraft custom mixes explain what to change and when to reconnect", asyn
 
 test("CubeCraft waits for manual playback with reduced motion", async ({ page }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.goto("/#feel-motion");
-  const pair = page.locator("#feel-motion");
+  await page.goto("/#cubecraft");
+  await page.getByRole("button", { name: "Motion", exact: true }).click();
+  const pair = page.locator("#cubecraft");
   await pair.locator("video").first().scrollIntoViewIfNeeded();
   await expect(pair.getByRole("button", { name: "Play both" })).toBeVisible();
   for (const clip of await pair.locator("video").all())
