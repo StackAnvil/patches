@@ -34,6 +34,10 @@ Last-block placement and block activation do not create an air deadline.
 
 ## Placement selection
 
+For a forward bridge, stand on a solid edge with a block in your main hand. Aim down beyond the edge, hold Use and move forward. Jump after the second block establishes the line. A missed ray can select the exposed side of the supporting block. An existing block or entity hit keeps its normal first interaction.
+
+The survival control starts at (0.5, 221, 0.5) on stone ending at Z=0, facing south with dirt. Native Bedrock 1.26.60.5 places at (0, 220, 1) with pitches of 45°, 55° and 70° and leaves it empty at 44° and 75°. At 65°, press Use at 0 ms, forward at 60 ms and jump at 940 ms. Release jump at 2190 ms, forward at 2300 ms and Use at 2350 ms. Server block checks confirmed ten consecutive dirt blocks on native Bedrock and the Java add-on through ViaProxy with Bedrock 1.26.70.3. At 60° the clients differed on how far they continued, so the timing is approximate.
+
 Adjacent build attempts establish a retained direction and next cell.
 For a block hit, test the visible ray segment against that cell before dispatching use.
 If it intersects, use the retained support and face while keeping the original world hit location.
