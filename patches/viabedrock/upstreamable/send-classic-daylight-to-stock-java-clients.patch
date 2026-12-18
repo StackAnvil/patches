@@ -1,0 +1,379 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:08:26 +0100
+Subject: [PATCH] feat(lighting): send classic daylight to stock Java clients
+
+Select presentation when preparing the session so a reload cannot split pack conversion and registry generation across profiles. Keep native negotiation as the default. Bedrock and enhanced opt into the classic visual tracks without altering gameplay light, clocks or chunk data.
+
+Sample the clear-sky angle, sunrise tint and brightness from the Windows Bedrock 1.26.60.5 classic light-image calculations used by BedrockLightmapMath and bedrock_lightmap.fsh. Encode the peak and normalized color separately for Java 26.4. Java retains its weather and vision modifiers. Ambient colors approximate the zero-light result at minimum brightness.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/ViaBedrockConfig.java b/src/main/java/net/raphimc/viabedrock/ViaBedrockConfig.java
+index 7a13964934c5014702b0b2ab2330ede160734d47..142564bf6b0540080347154c80388d761e1d7e1e 100644
+--- a/src/main/java/net/raphimc/viabedrock/ViaBedrockConfig.java
++++ b/src/main/java/net/raphimc/viabedrock/ViaBedrockConfig.java
+@@ -28,6 +28,7 @@ import java.util.logging.Logger;
+ 
+ public class ViaBedrockConfig extends Config implements net.raphimc.viabedrock.platform.ViaBedrockConfig {
+ 
++    private Presentation presentation = Presentation.NATIVE;
+     private BlobCacheMode blobCacheMode;
+     private boolean translateResourcePacks;
+     private String resourcePackHost;
+@@ -48,6 +49,7 @@ public class ViaBedrockConfig extends Config implements net.raphimc.viabedrock.p
+     }
+ 
+     private void loadFields() {
++        this.presentation = Presentation.byName(this.getString("presentation", "native"));
+         this.blobCacheMode = BlobCacheMode.byName(this.getString("blob-cache", "disk"));
+         this.translateResourcePacks = this.getBoolean("translate-resource-packs", true);
+         this.resourcePackHost = this.getString("resource-pack-host", "127.0.0.1");
+@@ -72,6 +74,11 @@ public class ViaBedrockConfig extends Config implements net.raphimc.viabedrock.p
+         return Collections.emptyList();
+     }
+ 
++    @Override
++    public Presentation getPresentation() {
++        return this.presentation;
++    }
++
+     @Override
+     public BlobCacheMode getBlobCacheMode() {
+         return this.blobCacheMode;
+diff --git a/src/main/java/net/raphimc/viabedrock/platform/ViaBedrockConfig.java b/src/main/java/net/raphimc/viabedrock/platform/ViaBedrockConfig.java
+index 61938a2f91f47a7aeb94c272d3e9d76121e506ac..05677e0de67d01fce955b3f3b04cfab45202ba0f 100644
+--- a/src/main/java/net/raphimc/viabedrock/platform/ViaBedrockConfig.java
++++ b/src/main/java/net/raphimc/viabedrock/platform/ViaBedrockConfig.java
+@@ -26,6 +26,27 @@ import java.util.function.Supplier;
+ 
+ public interface ViaBedrockConfig extends Config {
+ 
++    default Presentation getPresentation() {
++        return Presentation.NATIVE;
++    }
++
++    enum Presentation {
++        JAVA, BEDROCK, ENHANCED, NATIVE;
++
++        public boolean usesStockBedrock() {
++            return this == BEDROCK || this == ENHANCED;
++        }
++
++        public static Presentation byName(final String name) {
++            for (Presentation value : values()) {
++                if (value.name().equalsIgnoreCase(name)) {
++                    return value;
++                }
++            }
++            return NATIVE;
++        }
++    }
++
+     /**
+      * @return The blob cache mode to use.
+      */
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/data/ClassicLighting.java b/src/main/java/net/raphimc/viabedrock/protocol/data/ClassicLighting.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0054cee2509509aa1ac9f096db300a925519144e
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/data/ClassicLighting.java
+@@ -0,0 +1,81 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.data;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.ListTag;
++import net.raphimc.viabedrock.protocol.data.enums.Dimension;
++import net.raphimc.viabedrock.protocol.data.generated.java.RegistryKeys;
++
++final class ClassicLighting {
++
++    private ClassicLighting() {
++    }
++
++    static void apply(final CompoundTag registries) {
++        final CompoundTag dimensions = registries.getCompoundTag(RegistryKeys.DIMENSION_TYPE);
++        // Zero-light colors after the two classic lifts at minimum brightness.
++        ambient(dimensions, Dimension.OVERWORLD, 0x0F0F0F);
++        ambient(dimensions, Dimension.NETHER, 0x4C4036);
++        ambient(dimensions, Dimension.END, 0x3D4C44);
++
++        final CompoundTag tracks = registries.getCompoundTag(RegistryKeys.TIMELINE).getCompoundTag("minecraft:day").getCompoundTag("tracks");
++        final ListTag<CompoundTag> factors = new ListTag<>(CompoundTag.class);
++        final ListTag<CompoundTag> colors = new ListTag<>(CompoundTag.class);
++        // Java interpolates between samples and wraps from the last keyframe to the first.
++        for (int tick = 0; tick < 24000; tick += 100) {
++            double phase = (tick + 1) / 24000D - 0.25D;
++            if (phase < 0) {
++                phase++;
++            }
++            final double angle = (2 * phase + (1 - Math.cos(phase * Math.PI)) / 2) / 3;
++            final double cosine = Math.cos(angle * 2 * Math.PI);
++            final double daylight = Math.clamp(2 * cosine + 0.2, 0, 1);
++            final double strength = 0.2 + 0.8 * daylight;
++            final double progress = Math.clamp(cosine / 0.8 + 0.5, 0, 1);
++            final double alpha = Math.abs(cosine) > 0.4 ? 0 : 0.01 + 0.99 * Math.sin(progress * Math.PI);
++            final double tint = 0.3 * alpha * alpha;
++            final double base = (1 - tint) * (strength * 0.95 + 0.05);
++            final double warmth = strength * 0.65 + 0.35;
++            final double red = (base + tint * (progress * 0.3 + 0.7)) * warmth;
++            final double green = (base + tint * (progress * progress * 0.7 + 0.2)) * warmth;
++            final double blue = base + tint * 0.2;
++            // Keep the peak in the scalar track so dark colors retain eight bits of chromatic precision.
++            final double peak = Math.max(red, Math.max(green, blue));
++            final CompoundTag factor = new CompoundTag();
++            factor.putInt("ticks", tick);
++            factor.putFloat("value", (float) peak);
++            factors.add(factor);
++            final CompoundTag color = new CompoundTag();
++            color.putInt("ticks", tick);
++            color.putInt("value", channel(red / peak) << 16 | channel(green / peak) << 8 | channel(blue / peak));
++            colors.add(color);
++        }
++        tracks.getCompoundTag("minecraft:visual/sky_light_factor").put("keyframes", factors);
++        tracks.getCompoundTag("minecraft:visual/sky_light_color").put("keyframes", colors);
++    }
++
++    private static int channel(final double value) {
++        return (int) Math.round(value * 255);
++    }
++
++    private static void ambient(final CompoundTag dimensions, final Dimension dimension, final int rgb) {
++        dimensions.getCompoundTag(dimension.getKey()).getCompoundTag("attributes").putInt("minecraft:visual/ambient_light_color", rgb);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/data/JavaRegistries.java b/src/main/java/net/raphimc/viabedrock/protocol/data/JavaRegistries.java
+index a948f481b6e7af717381558e8c1ef7d35c3ad284..c34d76a2907299a34eb235d2240f81f81ad22e15 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/data/JavaRegistries.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/data/JavaRegistries.java
+@@ -47,6 +47,9 @@ public final class JavaRegistries {
+ 
+         registries.put(RegistryKeys.WORLDGEN_BIOME, buildJavaBiomeRegistry(gameSession.getBedrockBiomeDefinitions(), resourcePackStorage));
+         modifyDimensionRegistry(gameSession, registries.getCompoundTag(RegistryKeys.DIMENSION_TYPE));
++        if (resourcePackStorage.getPresentation().usesStockBedrock()) {
++            ClassicLighting.apply(registries);
++        }
+         registries.remove(RegistryKeys.DIALOG); // Not needed
+         registries.remove(RegistryKeys.TEST_INSTANCE); // Not needed
+         registries.remove(RegistryKeys.CHAT_TYPE); // Not needed
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index e094a9b0f10e3ea82f00a4114bf1b1e6eb9ec842..4d0ab88fd670b76c237904ab5a53878e6bfe4012 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -219,7 +219,7 @@ public final class JoinPackets {
+                 if (resourcePackStorage == null) {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Skipping resource pack negotiation");
+                     wrapper.user().remove(ResourcePackLoadStateTracker.class);
+-                    resourcePackStorage = new ResourcePackStorage(Collections.emptyList());
++                    resourcePackStorage = ResourcePackStorage.empty(ViaBedrock.getConfig().getPresentation());
+                     wrapper.user().put(resourcePackStorage);
+                 }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
+index 72a6070f871ebb5a7fddd83422c1c64c4097c7f0..7a8e795cf700920091f68db0e31fa825230c8338 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
+@@ -27,6 +27,7 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundConfigu
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import net.raphimc.viabedrock.api.resourcepack.BaseGameVersion;
+ import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
+ import net.raphimc.viabedrock.api.resourcepack.NativeResourcePayloadPack;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.api.resourcepack.http.ConvertedResourcePackCache;
+@@ -314,11 +315,12 @@ public final class ResourcePackPackets {
+     }
+ 
+     private static void finishStack(final UserConnection user, final ResourcePackLoadStateTracker loadStateTracker, final ResourcePack.Key[] keys, final String[] subpackNames, final BaseGameVersion baseGameVersion) {
++        final Presentation presentation = ViaBedrock.getConfig().getPresentation();
+         final Function<Supplier<ResourcePackStorage>, CompletableFuture<ResourcePackStorage>> preparation = ViaBedrock.getResourcePackServer() != null
+                 ? ViaBedrock.getResourcePackServer()::prepareStorage : loadStateTracker::prepareStack;
+         ResourcePackPreparation.prepare(preparation, user.getChannel().eventLoop(),
+                 () -> user.getChannel().isActive() && user.get(ResourcePackLoadStateTracker.class) == loadStateTracker,
+-                () -> prepareStack(loadStateTracker, keys, subpackNames, baseGameVersion), (storage, error) -> {
++                () -> prepareStack(loadStateTracker, keys, subpackNames, baseGameVersion, presentation), (storage, error) -> {
+                     if (error != null) {
+                         BedrockProtocol.kickForIllegalState(user, "Failed to prepare the server resource packs.", error);
+                         return;
+@@ -359,7 +361,7 @@ public final class ResourcePackPackets {
+                 }, error -> BedrockProtocol.kickForIllegalState(user, "Failed to publish the server resource packs.", error));
+     }
+ 
+-    private static ResourcePackStorage prepareStack(final ResourcePackLoadStateTracker loadStateTracker, final ResourcePack.Key[] keys, final String[] subpackNames, final BaseGameVersion baseGameVersion) {
++    private static ResourcePackStorage prepareStack(final ResourcePackLoadStateTracker loadStateTracker, final ResourcePack.Key[] keys, final String[] subpackNames, final BaseGameVersion baseGameVersion, final Presentation presentation) {
+         loadStateTracker.saveRemoteResourcePacks();
+         loadStateTracker.loadUnrequestedResourcePacks(keys);
+         final List<ResourcePack> resourcePacks = new ArrayList<>();
+@@ -388,7 +390,7 @@ public final class ResourcePackPackets {
+                 ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Missing resource pack: " + key);
+             }
+         }
+-        return new ResourcePackStorage(resourcePacks, loadStateTracker.loadBuiltinResourcePacks(baseGameVersion), baseGameVersion);
++        return new ResourcePackStorage(resourcePacks, loadStateTracker.loadBuiltinResourcePacks(baseGameVersion), baseGameVersion, presentation);
+     }
+ 
+     /**
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java
+index 551ba460c50905dc58167c96e9c17ae96c62f61a..3e71f25bdfd1a5e401b7512935a3fbf1300a7aa6 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java
+@@ -33,6 +33,7 @@ import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
+ import java.io.IOException;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePackStack;
+ import net.raphimc.viabedrock.api.resourcepack.definition.*;
++import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ 
+ import java.util.*;
+@@ -75,6 +76,15 @@ public class ResourcePackStorage implements StorableObject {
+     private final RenderControllerDefinitions renderControllers;
+ 
+     private final BaseGameVersion baseGameVersion;
++    private final Presentation presentation;
++
++    public static ResourcePackStorage empty(final Presentation presentation) {
++        return new ResourcePackStorage(List.of(), List.of(), BaseGameVersion.CURRENT, presentation);
++    }
++
++    public Presentation getPresentation() {
++        return this.presentation;
++    }
+ 
+     public ResourcePackStorage(final List<ResourcePack> resourcePacksTopToBottom) {
+         this(resourcePacksTopToBottom, List.of());
+@@ -86,11 +96,17 @@ public class ResourcePackStorage implements StorableObject {
+ 
+     public ResourcePackStorage(final List<ResourcePack> resourcePacksTopToBottom, final List<ResourcePack> builtinImagesBottomToTop,
+                                final BaseGameVersion baseGameVersion) {
+-        this(resourcePacksTopToBottom, builtinImagesBottomToTop, baseGameVersion, null);
++        this(resourcePacksTopToBottom, builtinImagesBottomToTop, baseGameVersion, Presentation.NATIVE);
++    }
++
++    public ResourcePackStorage(final List<ResourcePack> resourcePacksTopToBottom, final List<ResourcePack> builtinImagesBottomToTop,
++                               final BaseGameVersion baseGameVersion, final Presentation presentation) {
++        this(resourcePacksTopToBottom, builtinImagesBottomToTop, baseGameVersion, null, presentation);
+     }
+ 
+     private ResourcePackStorage(final List<ResourcePack> resourcePacksTopToBottom, final List<ResourcePack> builtinImagesBottomToTop,
+-                                final BaseGameVersion baseGameVersion, final Set<ResourcePack> sourceServers) {
++                                final BaseGameVersion baseGameVersion, final Set<ResourcePack> sourceServers, final Presentation presentation) {
++        this.presentation = Objects.requireNonNull(presentation);
+         this.baseGameVersion = Objects.requireNonNull(baseGameVersion);
+         final List<ResourcePack> selectedBuiltins = builtinImagesBottomToTop.stream().filter(baseGameVersion::includes).toList();
+         for (ResourcePack builtinImages : selectedBuiltins) {
+@@ -161,7 +177,7 @@ public class ResourcePackStorage implements StorableObject {
+                     servers.add(pack);
+                 }
+             }
+-            final ResourcePackStorage storage = new ResourcePackStorage(topToBottom, List.of(), baseGameVersion, servers);
++            final ResourcePackStorage storage = new ResourcePackStorage(topToBottom, List.of(), baseGameVersion, servers, Presentation.NATIVE);
+             storage.setLoadedOnJavaClient();
+             return storage;
+         } catch (final RuntimeException invalid) {
+diff --git a/src/main/resources/assets/viabedrock/viabedrock.yml b/src/main/resources/assets/viabedrock/viabedrock.yml
+index 5fd37b615a233482bd3cb5cd28743372cbb13679..ee22c0a46834b86db79d1fa36dfb1de33fe30595 100644
+--- a/src/main/resources/assets/viabedrock/viabedrock.yml
++++ b/src/main/resources/assets/viabedrock/viabedrock.yml
+@@ -1,3 +1,7 @@
++# Reconnect after changing presentation. "native" keeps add-on negotiation and existing Java fallbacks.
++# "java" keeps Java lighting. "bedrock" and "enhanced" use classic lighting on stock Java.
++presentation: "native"
++
+ # Controls blob caching (Reduces network usage and loading time), Valid options: "disabled", "memory", "disk"
+ blob-cache: "disk"
+ # If enabled, starts the resource pack HTTP server and enables resource pack translation
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/data/ClassicLightingTest.java b/src/test/java/net/raphimc/viabedrock/protocol/data/ClassicLightingTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2f2a657efa17d7a26c406a4df4a06f7770285d15
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/data/ClassicLightingTest.java
+@@ -0,0 +1,61 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.data;
++
++import com.viaversion.nbt.io.NBTIO;
++import com.viaversion.nbt.limiter.TagLimiter;
++import com.viaversion.nbt.tag.CompoundTag;
++import net.raphimc.viabedrock.protocol.data.generated.java.RegistryKeys;
++import org.junit.jupiter.api.Test;
++
++import java.io.DataInputStream;
++import java.io.IOException;
++import java.util.zip.GZIPInputStream;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class ClassicLightingTest {
++
++    @Test
++    void clearNightRetainsBlueLightAndDaylightLeavesGameRulesAndClockMarkersIntact() throws IOException {
++        final CompoundTag registries;
++        try (var stream = getClass().getResourceAsStream("/assets/viabedrock/data/java/registries.nbt")) {
++            registries = NBTIO.readTag(new DataInputStream(new GZIPInputStream(stream)), TagLimiter.noop(), true, CompoundTag.class);
++        }
++        final CompoundTag day = registries.getCompoundTag(RegistryKeys.TIMELINE).getCompoundTag("minecraft:day");
++        final CompoundTag tracks = day.getCompoundTag("tracks");
++        final CompoundTag gameplay = tracks.getCompoundTag("minecraft:gameplay/sky_light_level").copy();
++        final CompoundTag markers = day.getCompoundTag("time_markers").copy();
++        ClassicLighting.apply(registries);
++        assertEquals(gameplay, tracks.getCompoundTag("minecraft:gameplay/sky_light_level"));
++        assertEquals(markers, day.getCompoundTag("time_markers"));
++        assertEquals(1F, frame(tracks, "sky_light_factor", 6000).getFloat("value"));
++        assertEquals(0xFFFFFF, frame(tracks, "sky_light_color", 6000).getInt("value"));
++        assertEquals(0.24F, frame(tracks, "sky_light_factor", 18000).getFloat("value"), 0.0001F);
++        assertEquals(0x7A7AFF, frame(tracks, "sky_light_color", 18000).getInt("value"));
++        final int dusk = frame(tracks, "sky_light_color", 12000).getInt("value");
++        assertEquals(0.649F, frame(tracks, "sky_light_factor", 12000).getFloat("value"), 0.001F);
++        assertTrue((dusk >> 16) > ((dusk >> 8) & 255));
++    }
++
++    private static CompoundTag frame(final CompoundTag tracks, final String name, final int tick) {
++        return tracks.getCompoundTag("minecraft:visual/" + name).getListTag("keyframes", CompoundTag.class)
++                .stream().filter(frame -> frame.getInt("ticks") == tick).findFirst().orElseThrow();
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/EmptyResourcePackStackTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/EmptyResourcePackStackTest.java
+index 03822e55228890bb4e08bda16afe930b20718aae..c98d51fb076c0c1bf9297fd719685836ca7faa22 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/EmptyResourcePackStackTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/EmptyResourcePackStackTest.java
+@@ -78,6 +78,7 @@ class EmptyResourcePackStackTest {
+         final UserConnection user = mock(UserConnection.class);
+         final ProtocolInfo info = mock(ProtocolInfo.class);
+         final ViaBedrockConfig config = mock(ViaBedrockConfig.class);
++        when(config.getPresentation()).thenReturn(ViaBedrockConfig.Presentation.NATIVE);
+         final ResourcePackHttpServer server = mock(ResourcePackHttpServer.class);
+         final BedrockProtocol protocol = mock(BedrockProtocol.class);
+         final EmbeddedChannel channel = new EmbeddedChannel();

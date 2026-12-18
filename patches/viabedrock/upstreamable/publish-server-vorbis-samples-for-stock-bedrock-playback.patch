@@ -1,0 +1,482 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:53:44 +0100
+Subject: [PATCH] feat(sound): publish server Vorbis samples for stock Bedrock
+ playback
+
+Use the pack order and FSB, OGG, WAV search used by the 1.26.60.5
+add-on resource library. Retain the sample pitch, volume, weight and
+stream fields from BedrockSoundEvent. Java accepts Vorbis, so do not
+substitute a lower layer when a higher layer selects another format.
+
+Generate opaque resource identifiers for arbitrary server names. Use
+them consistently for play, stop and mapped level sounds only after
+the Java pack loads. Preserve the native sound channel, protocol 2259
+eighth-block coordinates and mapped fallback for unavailable events.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/SoundDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/SoundDefinitions.java
+index 0db043c71e0324a0bc4fb4202c3afd913a1c7f86..6ede8d24cb1117de350b9962594e8fdbcf07335b 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/SoundDefinitions.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/SoundDefinitions.java
+@@ -28,6 +28,7 @@ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ 
+ import java.util.Collections;
+ import java.util.HashMap;
++import java.util.List;
+ import java.util.Map;
+ import java.util.logging.Level;
+ 
+@@ -39,29 +40,27 @@ public class SoundDefinitions {
+     private final Map<String, EventSounds> entitySounds = new HashMap<>();
+     private final Map<String, EventSounds> blockSounds = new HashMap<>();
+ 
++    private final StockSounds stock;
++
+     public SoundDefinitions(final ResourcePackStorage resourcePackStorage) {
++        final Map<String, JsonObject> authored = new HashMap<>();
+         for (ResourcePack pack : resourcePackStorage.getPackStackBottomToTop()) {
+-            if (pack.content().contains("sounds/sound_definitions.json")) {
+-                try {
+-                    JsonObject soundDefinitions = pack.content().getJson("sounds/sound_definitions.json");
+-                    soundDefinitions = soundDefinitions.has("sound_definitions") ? soundDefinitions.getAsJsonObject("sound_definitions") : soundDefinitions;
+-                    for (Map.Entry<String, JsonElement> entry : soundDefinitions.entrySet()) {
+-                        final JsonObject entryData = entry.getValue().getAsJsonObject();
+-                        final String category = entryData.has("category") ? entryData.get("category").getAsString() : null;
+-                        final SoundDefinition soundDefinition = new SoundDefinition(entry.getKey(), category);
+-                        this.soundDefinitions.put(entry.getKey(), soundDefinition);
+-                    }
+-                } catch (final Throwable e) {
+-                    ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse sound_definitions.json in pack " + pack.key(), e);
++            for (final String path : List.of("sounds/sound_definitions.json", "__brarchive/sounds/sound_definitions.json")) {
++                if (!pack.content().contains(path)) {
++                    continue;
+                 }
+-            }
+-            if (pack.content().contains("__brarchive/sounds/sound_definitions.json")) {
+                 try {
+-                    JsonObject soundDefinitions = pack.content().getJson("__brarchive/sounds/sound_definitions.json");
++                    JsonObject soundDefinitions = pack.content().getJson(path);
+                     soundDefinitions = soundDefinitions.has("sound_definitions") ? soundDefinitions.getAsJsonObject("sound_definitions") : soundDefinitions;
+                     for (Map.Entry<String, JsonElement> entry : soundDefinitions.entrySet()) {
+-                        final JsonObject entryData = entry.getValue().getAsJsonObject();
+-                        final String category = entryData.has("category") ? entryData.get("category").getAsString() : null;
++                        if (entry.getKey().equals("format_version")) {
++                            continue;
++                        }
++                        final JsonObject entryData = entry.getValue().isJsonObject() ? entry.getValue().getAsJsonObject() : new JsonObject();
++                        if (resourcePackStorage.isServerPack(pack)) {
++                            authored.put(entry.getKey(), entryData);
++                        }
++                        final String category = entryData.has("category") && entryData.get("category").isJsonPrimitive() ? entryData.get("category").getAsString() : null;
+                         final SoundDefinition soundDefinition = new SoundDefinition(entry.getKey(), category);
+                         this.soundDefinitions.put(entry.getKey(), soundDefinition);
+                     }
+@@ -117,6 +116,11 @@ public class SoundDefinitions {
+                 }
+             }
+         }
++        this.stock = new StockSounds(resourcePackStorage, authored);
++    }
++
++    public StockSounds stock() {
++        return this.stock;
+     }
+ 
+     private void parseEvents(final JsonObject sounds, final boolean namespace, final Map<String, EventSounds> soundMap) {
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/StockSounds.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/StockSounds.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..637ea6feae19326a8e3f824bd89942abf7c81ec3
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/StockSounds.java
+@@ -0,0 +1,141 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.definition;
++
++import com.viaversion.viaversion.libs.gson.JsonArray;
++import com.viaversion.viaversion.libs.gson.JsonElement;
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.api.resourcepack.content.Content;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++
++import java.nio.charset.StandardCharsets;
++import java.util.Arrays;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++
++/** Java can decode Vorbis directly. Never expose pack-controlled paths as Java identifiers. */
++public final class StockSounds {
++
++    private final Map<String, String> events = new HashMap<>();
++    private final Map<String, byte[]> files = new HashMap<>();
++    private final JsonObject definitions = new JsonObject();
++
++    StockSounds(final ResourcePackStorage storage, final Map<String, JsonObject> authored) {
++        final List<ResourcePack> packs = storage.getPackStackTopToBottom().stream().filter(storage::isServerPack).toList();
++        if (packs.isEmpty() || !storage.getPresentation().usesStockBedrock()) {
++            return;
++        }
++        for (final var entry : authored.entrySet()) {
++            final JsonElement declared = entry.getValue().get("sounds");
++            final List<JsonElement> choices;
++            if (declared != null && declared.isJsonArray() && declared.getAsJsonArray().size() <= 4096) {
++                choices = declared.getAsJsonArray().asList();
++            } else if (declared != null && declared.isJsonObject() && declared.getAsJsonObject().size() <= 4096) {
++                choices = declared.getAsJsonObject().entrySet().stream().sorted((a, b) -> Arrays.compareUnsigned(
++                        a.getKey().getBytes(StandardCharsets.UTF_8), b.getKey().getBytes(StandardCharsets.UTF_8))).map(Map.Entry::getValue).toList();
++            } else {
++                continue;
++            }
++            final JsonArray samples = new JsonArray();
++            int totalWeight = 0;
++            for (final JsonElement sample : choices) {
++                final JsonObject options = sample.isJsonObject() ? sample.getAsJsonObject() : new JsonObject();
++                final JsonElement name = sample.isJsonObject() ? options.get("name") : sample;
++                if (name == null || !name.isJsonPrimitive() || !name.getAsJsonPrimitive().isString()) {
++                    continue;
++                }
++                final float volume = number(options, "volume");
++                final float pitch = number(options, "pitch");
++                final int weight = (int) number(options, "weight");
++                if (!(volume > 0) || !(pitch > 0) || weight <= 0 || weight > Integer.MAX_VALUE - totalWeight) {
++                    continue;
++                }
++                final String path = name.getAsString();
++                final String file = this.resolve(packs, path);
++                if (file == null) {
++                    continue;
++                }
++                final JsonObject javaSample = new JsonObject();
++                javaSample.addProperty("name", "viabedrock:" + file);
++                totalWeight += weight;
++                javaSample.addProperty("volume", volume);
++                javaSample.addProperty("pitch", pitch);
++                javaSample.addProperty("weight", weight);
++                final JsonElement stream = options.get("stream");
++                if (stream != null && stream.isJsonPrimitive() && stream.getAsJsonPrimitive().isBoolean()) {
++                    javaSample.addProperty("stream", stream.getAsBoolean());
++                }
++                samples.add(javaSample);
++            }
++            if (!samples.isEmpty()) {
++                final String key = "event/" + id(entry.getKey());
++                final JsonObject event = new JsonObject();
++                event.add("sounds", samples);
++                this.definitions.add(key, event);
++                this.events.put(entry.getKey(), "viabedrock:" + key);
++            }
++        }
++    }
++
++    private static float number(final JsonObject options, final String key) {
++        final JsonElement value = options.get(key);
++        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) {
++            return 1F;
++        }
++        final float result = value.getAsFloat();
++        return Float.isFinite(result) ? result : 1F;
++    }
++
++    private static String id(final String name) {
++        return UUID.nameUUIDFromBytes(name.getBytes(StandardCharsets.UTF_8)).toString();
++    }
++
++    private String resolve(final List<ResourcePack> packs, final String path) {
++        if (!path.startsWith("sounds/") || path.contains("..") || path.contains("\\") || path.endsWith(".fsb") || path.endsWith(".wav")) {
++            return null;
++        }
++        final boolean explicit = path.endsWith(".ogg");
++        final String ogg = explicit ? path : path + ".ogg";
++        for (final ResourcePack pack : packs) {
++            final Content content = pack.content();
++            // The first pack with any matching sample wins, then FSB, OGG, WAV within that pack.
++            if (!explicit && content.contains(path + ".fsb")) {
++                return null;
++            }
++            if (content.contains(ogg)) {
++                final String file = "sample/" + id(ogg);
++                if (!this.files.containsKey(file)) {
++                    final byte[] bytes = content.get(ogg);
++                    if (bytes == null || bytes.length < 58 || bytes[0] != 'O' || bytes[1] != 'g' || bytes[2] != 'g' || bytes[3] != 'S'
++                            || bytes[26] != 1 || bytes[27] != 30 || bytes[28] != 1 || !"vorbis".equals(new String(bytes, 29, 6, StandardCharsets.US_ASCII))) {
++                        return null;
++                    }
++                    this.files.put(file, bytes);
++                }
++                return file;
++            }
++            if (!explicit && content.contains(path + ".wav")) {
++                return null;
++            }
++        }
++        return null;
++    }
++
++    public String event(final String name) {
++        return this.events.get(name);
++    }
++
++    public void write(final Content output) {
++        if (!this.events.isEmpty()) {
++            output.putJson("assets/viabedrock/sounds.json", this.definitions);
++            this.files.forEach((key, bytes) -> output.put("assets/viabedrock/sounds/" + key + ".ogg", bytes));
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
+index 9e86dc0593c02143aeb5ad104df751a65a0a442a..e435d42532cb4710d0d6071d3e97ad65d4c06b9d 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
+@@ -67,7 +67,7 @@ public class ConvertedResourcePackCache {
+     private static final int ZIP_FORMAT_VERSION = 2;
+     private static final String CONVERSION_VERSION = "native-appearance-rendering-metadata-offsets-forms-and-flipbooks-18";
+     // Advance when the set or format of emitted resources changes independently of converter profiles.
+-    private static final int RESOURCE_FORMAT_VERSION = 18;
++    private static final int RESOURCE_FORMAT_VERSION = 19;
+ 
+     private final Path directory;
+     private final String conversionVersion;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java b/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java
+index f50c29831a5aabfe6e8be0d7e83d5ad96aa87231..0292167fec43a90ffe0a8de7f34a6bf28b5ceee8 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/data/BedrockMappingData.java
+@@ -164,6 +164,7 @@ public class BedrockMappingData extends MappingDataBase {
+     private Map<String, String> bedrockBlockSounds;
+     private Map<String, Map<String, SoundDefinitions.ConfiguredSound>> bedrockLevelSoundEvents;
+     private Map<NoteBlockInstrument, String> bedrockNoteBlockInstrumentSounds;
++    private Map<String, SoundSource> bedrockToJavaSoundCategories;
+     private Map<String, JavaSound> bedrockToJavaSounds;
+     private Map<String, Map<String, JavaSound>> bedrockLevelSoundEventOverrides;
+     private Map<String, JavaParticle> bedrockToJavaParticles;
+@@ -869,17 +870,17 @@ public class BedrockMappingData extends MappingDataBase {
+             }
+ 
+             final JsonObject bedrockToJavaSoundCategoryMappingsJson = this.readJson("custom/sound_category_mappings.json");
+-            final Map<String, SoundSource> bedrockToJavaSoundCategories = new HashMap<>(bedrockToJavaSoundCategoryMappingsJson.size());
++            this.bedrockToJavaSoundCategories = new HashMap<>(bedrockToJavaSoundCategoryMappingsJson.size());
+             for (Map.Entry<String, JsonElement> entry : bedrockToJavaSoundCategoryMappingsJson.entrySet()) {
+                 final String bedrockName = entry.getKey();
+                 if (!bedrockSounds.containsValue(bedrockName)) {
+                     throw new IllegalStateException("Unknown bedrock sound category: " + bedrockName);
+                 }
+                 final SoundSource javaCategory = SoundSource.valueOf(entry.getValue().getAsString());
+-                bedrockToJavaSoundCategories.put(bedrockName, javaCategory);
++                this.bedrockToJavaSoundCategories.put(bedrockName, javaCategory);
+             }
+             for (String categoryName : bedrockSounds.values()) {
+-                if (!bedrockToJavaSoundCategories.containsKey(categoryName)) {
++                if (!this.bedrockToJavaSoundCategories.containsKey(categoryName)) {
+                     throw new IllegalStateException("Missing bedrock -> java sound category mapping for " + categoryName);
+                 }
+             }
+@@ -895,7 +896,7 @@ public class BedrockMappingData extends MappingDataBase {
+                 if (!this.javaSounds.containsKey(javaIdentifier)) {
+                     throw new IllegalStateException("Unknown java sound: " + javaIdentifier);
+                 }
+-                final JavaSound javaSoundMapping = new JavaSound(this.javaSounds.get(javaIdentifier), javaIdentifier, bedrockToJavaSoundCategories.get(bedrockSounds.get(bedrockIdentifier)));
++                final JavaSound javaSoundMapping = new JavaSound(this.javaSounds.get(javaIdentifier), javaIdentifier, this.bedrockToJavaSoundCategories.get(bedrockSounds.get(bedrockIdentifier)));
+                 this.bedrockToJavaSounds.put(bedrockIdentifier, javaSoundMapping);
+             }
+             for (String bedrockIdentifier : bedrockSounds.keySet()) {
+@@ -1549,6 +1550,10 @@ public class BedrockMappingData extends MappingDataBase {
+         return this.bedrockNoteBlockInstrumentSounds;
+     }
+ 
++    public SoundSource soundCategory(final String category) {
++        return this.bedrockToJavaSoundCategories.getOrDefault(category, SoundSource.MASTER);
++    }
++
+     public Map<String, JavaSound> getBedrockToJavaSounds() {
+         return this.bedrockToJavaSounds;
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index 82086044b4a93937d76d8d771cf9dec16181abab..7eda20fd2723d5ff7d6aa391bd9f6b51d8a89009 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -23,6 +23,7 @@ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.BlockPosition;
+ import com.viaversion.viaversion.api.minecraft.Holder;
+ import com.viaversion.viaversion.api.minecraft.Particle;
++import com.viaversion.viaversion.api.minecraft.SoundEvent;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
+@@ -104,6 +105,11 @@ public final class WorldEffectPackets {
+                     javaSound == null ? "" : javaSound.identifier(), javaSound == null ? 0 : javaSound.category().ordinal()))) {
+                 return;
+             }
++            final String event = stockEvent(wrapper.user(), sound.name());
++            if (event != null) {
++                writePlaySound(wrapper, sound, Holder.of(new SoundEvent(event, null)), stockCategory(wrapper.user(), sound.name()), ThreadLocalRandom.current().nextLong());
++                return;
++            }
+             if (javaSound == null) {
+                 ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Unknown bedrock sound: " + sound.name());
+                 wrapper.cancel();
+@@ -123,6 +129,12 @@ public final class WorldEffectPackets {
+             if (stopAll) {
+                 wrapper.write(Types.BYTE, (byte) 0); // flags
+             } else {
++                final String event = stockEvent(wrapper.user(), name);
++                if (event != null) {
++                    wrapper.write(Types.BYTE, (byte) 2);
++                    wrapper.write(Types.STRING, event);
++                    return;
++                }
+                 final BedrockMappingData.JavaSound javaSound = BedrockProtocol.MAPPINGS.getBedrockToJavaSounds().get(name);
+                 if (javaSound == null) {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Unknown bedrock sound: " + name);
+@@ -256,7 +268,8 @@ public final class WorldEffectPackets {
+                 }
+             }
+             final BedrockMappingData.JavaSound javaSound = BedrockProtocol.MAPPINGS.getJavaSoundForLevelSoundEvent(soundEvent, configuredSound.sound());
+-            if (javaSound == null) {
++            final String event = stockEvent(wrapper.user(), configuredSound.sound());
++            if (javaSound == null && event == null) {
+                 ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Unknown bedrock sound: " + configuredSound.sound());
+                 wrapper.cancel();
+                 return;
+@@ -267,8 +280,8 @@ public final class WorldEffectPackets {
+                 return;
+             }
+ 
+-            wrapper.write(Types.SOUND_EVENT, Holder.of(javaSound.id())); // sound id
+-            wrapper.write(Types.VAR_INT, javaSound.category().ordinal()); // category
++            wrapper.write(Types.SOUND_EVENT, event == null ? Holder.of(javaSound.id()) : Holder.of(new SoundEvent(event, null)));
++            wrapper.write(Types.VAR_INT, event == null ? javaSound.category().ordinal() : stockCategory(wrapper.user(), configuredSound.sound()));
+             wrapper.write(Types.INT, (int) (position.x() * 8F)); // x
+             wrapper.write(Types.INT, (int) (position.y() * 8F)); // y
+             wrapper.write(Types.INT, (int) (position.z() * 8F)); // z
+@@ -879,6 +892,16 @@ public final class WorldEffectPackets {
+         return configuredSound;
+     }
+ 
++    static String stockEvent(final UserConnection user, final String name) {
++        final ResourcePackStorage packs = user.get(ResourcePackStorage.class);
++        return packs != null && packs.isLoadedOnJavaClient() && packs.getPresentation().usesStockBedrock() ? packs.getSounds().stock().event(name) : null;
++    }
++
++    private static int stockCategory(final UserConnection user, final String name) {
++        final var definition = user.get(ResourcePackStorage.class).getSounds().soundDefinitions().get(name);
++        return BedrockProtocol.MAPPINGS.soundCategory(definition.category()).ordinal();
++    }
++
+     private static boolean nativeSound(final PacketWrapper wrapper, final SoundPlaybackMessage message) {
+         if (!wrapper.user().get(ChannelStorage.class).hasChannel(SoundPlaybackMessage.CHANNEL)) {
+             return false;
+@@ -890,7 +913,11 @@ public final class WorldEffectPackets {
+     }
+ 
+     static void writePlaySound(final PacketWrapper wrapper, final PlaySound sound, final int soundId, final int category, final long seed) {
+-        wrapper.write(Types.SOUND_EVENT, Holder.of(soundId));
++        writePlaySound(wrapper, sound, Holder.of(soundId), category, seed);
++    }
++
++    private static void writePlaySound(final PacketWrapper wrapper, final PlaySound sound, final Holder<SoundEvent> event, final int category, final long seed) {
++        wrapper.write(Types.SOUND_EVENT, event);
+         wrapper.write(Types.VAR_INT, category);
+         // Both protocols encode these fields in eighths of a block. Preserve the integers exactly.
+         wrapper.write(Types.INT, sound.positionEighths().x());
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java
+index af6f10763deb9fba59283101056fea61753413b4..e9e6ba9a26674a20fe5fae82ac5a4ec4beac67bc 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java
+@@ -78,6 +78,7 @@ public final class ResourcePackRewriter {
+         for (CompletableFuture<Content> task : tasks) {
+             merged.putAll(task.getNow(null));
+         }
++        resourcePackStorage.getSounds().stock().write(merged);
+         applyLighting(merged, resourcePackStorage.getPresentation());
+         final Content javaContent = merged;
+         javaContent.putJson("pack.mcmeta", createPackManifest());
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/StockSoundsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/StockSoundsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ac730d651145fd20a087454769b33eb249098be
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/StockSoundsTest.java
+@@ -0,0 +1,78 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import net.raphimc.viabedrock.api.resourcepack.BaseGameVersion;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import org.junit.jupiter.api.Test;
++
++import java.nio.charset.StandardCharsets;
++import java.util.List;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class StockSoundsTest {
++
++    @Test
++    void acceptedPackPlaysOnlyTheWinningVorbisSampleThroughItsPublishedEvent() {
++        final var high = pack();
++        final var low = pack();
++        low.content().putString("sounds/sound_definitions.json", """
++                {"sound_definitions":{"Map:Bell":{"category":"ui","sounds":[
++                {"name":"sounds/Big Bell","pitch":1.25,"volume":0.5,"weight":3,"stream":true},
++                "sounds/missing","sounds/masked","sounds/opus"]}}}
++                """);
++        low.content().put("sounds/Big Bell.ogg", header("vorbis", 1));
++        low.content().put("sounds/masked.ogg", header("vorbis", 2));
++        high.content().put("sounds/masked.wav", new byte[]{1});
++        high.content().put("sounds/opus.ogg", header("OpusHd", 3));
++        final byte[] chosen = header("vorbis", 4);
++        high.content().put("sounds/Big Bell.ogg", chosen);
++        final var storage = new ResourcePackStorage(List.of(high, low), List.of(), BaseGameVersion.CURRENT, Presentation.BEDROCK);
++        final var user = mock(UserConnection.class);
++        when(user.get(ResourcePackStorage.class)).thenReturn(storage);
++        final var output = new InMemoryContent();
++        storage.getSounds().stock().write(output);
++        assertNull(WorldEffectPackets.stockEvent(user, "Map:Bell"));
++        storage.setLoadedOnJavaClient();
++        final String event = WorldEffectPackets.stockEvent(user, "Map:Bell");
++        assertNotNull(event);
++        final var samples = output.getJson("assets/viabedrock/sounds.json").getAsJsonObject(event.substring("viabedrock:".length())).getAsJsonArray("sounds");
++        assertEquals(1, samples.size());
++        final var sample = samples.get(0).getAsJsonObject();
++        assertEquals(3, sample.get("weight").getAsInt());
++        assertEquals(1.25F, sample.get("pitch").getAsFloat());
++        assertEquals(0.5F, sample.get("volume").getAsFloat());
++        assertTrue(sample.get("stream").getAsBoolean());
++        final String file = sample.get("name").getAsString().substring("viabedrock:".length());
++        assertArrayEquals(chosen, output.get("assets/viabedrock/sounds/" + file + ".ogg"));
++        assertEquals(1, output.getFilesDeep("", ".ogg").size());
++    }
++
++    private static ResourcePack pack() {
++        final var content = new InMemoryContent();
++        content.putString("manifest.json", "{\"format_version\":2,\"header\":{\"uuid\":\"" + UUID.randomUUID() + "\",\"version\":[1,0,0],\"name\":\"test\"}}");
++        return new ResourcePack(content);
++    }
++
++    private static byte[] header(final String codec, final int serial) {
++        final byte[] page = new byte[58];
++        System.arraycopy("OggS".getBytes(StandardCharsets.US_ASCII), 0, page, 0, 4);
++        page[14] = (byte) serial;
++        page[26] = 1;
++        page[27] = 30;
++        page[28] = 1;
++        System.arraycopy(codec.getBytes(StandardCharsets.US_ASCII), 0, page, 29, 6);
++        return page;
++    }
++
++}

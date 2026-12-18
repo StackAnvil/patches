@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:08:58 +0100
+Subject: [PATCH] feat(particles): show authored point bursts on stock Java
+
+Follow the 1.26.70.3 particle layouts and BedrockParticleEffect
+instant rate and RGB/ARGB interpretation in the client add-on.
+Keep packet 118's actor resolution and prefer existing mappings
+and native playback. Only approximate unmapped opaque billboards
+with constant counts and colors using Java 26.4 dust arguments.
+
+The Java emitter supplies motion, sprite and lifetime. Skip looping
+and non-point shapes, transparency and expressions that require the
+Bedrock runtime. Bound the count to the existing 2000 particle cap.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ParticleDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ParticleDefinitions.java
+index 1a55304de1bab82bbeedaa7f29f01f4d12a92739..450eab6e853d0e111de115cd14e615cf619cd17f 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ParticleDefinitions.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ParticleDefinitions.java
+@@ -17,6 +17,7 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.definition;
+ 
++import com.viaversion.viaversion.libs.gson.JsonElement;
+ import com.viaversion.viaversion.libs.gson.JsonObject;
+ import com.viaversion.viaversion.util.Key;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+@@ -47,6 +48,9 @@ public class ParticleDefinitions {
+             final String identifier = Key.namespaced(particleEffect.getAsJsonObject("description").get("identifier").getAsString());
+             final ParticleDefinition particleDefinition = new ParticleDefinition(identifier);
+             this.particles.put(identifier, particleDefinition);
++            if (particleEffect.get("components") instanceof JsonObject components) {
++                particleDefinition.burst = Burst.read(components);
++            }
+         } catch (final Throwable e) {
+             System.err.println("Failed to load particle " + particlePath + ": " + e.getMessage());
+             //ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse particle definition " + particlePath + " in pack " + pack.key(), e);
+@@ -61,14 +65,71 @@ public class ParticleDefinitions {
+         return Collections.unmodifiableMap(this.particles);
+     }
+ 
++    /** A single opaque point burst can retain its count and tint without evaluating the emitter graph. */
++    public record Burst(int count, int color) {
++
++        static Burst read(final JsonObject components) {
++            if (!(components.get("minecraft:emitter_rate_instant") instanceof JsonObject instant)
++                    || !(components.get("minecraft:particle_appearance_tinting") instanceof JsonObject tint)
++                    || !(components.get("minecraft:particle_appearance_billboard") instanceof JsonObject)
++                    || components.has("minecraft:emitter_lifetime_looping")
++                    || components.keySet().stream().anyMatch(key -> key.startsWith("minecraft:emitter_shape_") && !key.equals("minecraft:emitter_shape_point"))) {
++                return null;
++            }
++            final double count = number(instant.get("num_particles"));
++            if (!(count >= 1 && count == Math.floor(count))) {
++                return null;
++            }
++            final JsonElement color = tint.get("color");
++            final int rgb;
++            if (color != null && color.isJsonPrimitive() && color.getAsJsonPrimitive().isString()
++                    && color.getAsString().matches("#(?:[fF]{2})?[a-fA-F0-9]{6}")) {
++                final String hex = color.getAsString();
++                rgb = Integer.parseInt(hex.substring(hex.length() - 6), 16);
++            } else if (color != null && color.isJsonArray()) {
++                final var channels = color.getAsJsonArray();
++                if (channels.size() != 3 && !(channels.size() == 4 && number(channels.get(3)) == 1)) {
++                    return null;
++                }
++                int packed = 0;
++                for (int i = 0; i < 3; i++) {
++                    final double channel = number(channels.get(i));
++                    if (!(channel >= 0 && channel <= 1)) {
++                        return null;
++                    }
++                    packed = packed << 8 | (int) Math.round(channel * 255);
++                }
++                rgb = packed;
++            } else {
++                return null;
++            }
++            return new Burst(Math.min(2000, (int) count), 0xFF000000 | rgb);
++        }
++
++        private static double number(final JsonElement value) {
++            if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) {
++                return Double.NaN;
++            }
++            final double number = value.getAsDouble();
++            return Double.isFinite(number) ? number : Double.NaN;
++        }
++
++    }
++
+     public static class ParticleDefinition {
+ 
++        private Burst burst;
++
+         private final String identifier;
+ 
+         public ParticleDefinition(final String identifier) {
+             this.identifier = identifier;
+         }
+ 
++        public Burst burst() {
++            return this.burst;
++        }
++
+         public String identifier() {
+             return this.identifier;
+         }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index 54bba82b932144c35a0e8ed5b9f0ca4a2eea6f4a..6f5de27275441b7db4c8a5bc806afcbf359b6bf7 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -173,6 +173,18 @@ public final class WorldEffectPackets {
+             final BedrockMappingData.JavaParticle javaParticle = BedrockProtocol.MAPPINGS.getBedrockToJavaParticles().get(effectIdentifier);
+             final boolean nativePlayback = NativeParticlePlaybackMessage.supports(wrapper.user());
+             if (javaParticle == null && !nativePlayback) {
++                final var packs = wrapper.user().get(ResourcePackStorage.class);
++                if (packs != null && packs.getPresentation().usesStockBedrock() && packs.isLoadedOnJavaClient()) {
++                    final var definition = packs.getParticles().get(effectIdentifier);
++                    final var burst = definition == null ? null : definition.burst();
++                    if (burst != null) {
++                        final Particle dust = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:dust"));
++                        dust.add(Types.INT, burst.color());
++                        dust.add(Types.FLOAT, 1F);
++                        PacketFactory.writeJavaLevelParticles(wrapper, position, new BedrockMappingData.JavaParticle(dust, 0, 0, 0, 0, burst.count()));
++                        return;
++                    }
++                }
+                 ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Unknown bedrock particle: " + effectIdentifier);
+                 wrapper.cancel();
+                 return;
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/definition/StockBurstTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/definition/StockBurstTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..df83939dcfa5189fd93f180b21ee0bb3df93a99d
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/definition/StockBurstTest.java
+@@ -0,0 +1,34 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.resourcepack.definition;
++
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class StockBurstTest {
++
++    @Test
++    void keepsConstantRgbAndBoundsParticleCountsWithoutGuessingMolangOrTransparency() {
++        final var components = JsonParser.parseString("""
++                {"minecraft:emitter_rate_instant":{"num_particles":7},
++                 "minecraft:particle_appearance_billboard":{},
++                 "minecraft:particle_appearance_tinting":{"color":[1,0.5,0,1]}}
++                """).getAsJsonObject();
++        assertEquals(new ParticleDefinitions.Burst(7, 0xFFFF8000), ParticleDefinitions.Burst.read(components));
++        final var tint = components.getAsJsonObject("minecraft:particle_appearance_tinting");
++        tint.addProperty("color", "#7F123456");
++        assertNull(ParticleDefinitions.Burst.read(components));
++        tint.addProperty("color", "#123456");
++        final var instant = components.getAsJsonObject("minecraft:emitter_rate_instant");
++        instant.addProperty("num_particles", "v.count");
++        assertNull(ParticleDefinitions.Burst.read(components));
++        instant.addProperty("num_particles", 100000);
++        assertEquals(new ParticleDefinitions.Burst(2000, 0xFF123456), ParticleDefinitions.Burst.read(components));
++    }
++
++}

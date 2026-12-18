@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:24:41 +0100
+Subject: [PATCH] feat(camera): project Bedrock fades through Java post effects
+
+Use the existing Bedrock camera fade timeline and its overlap rules.
+Java 26.4 POST_EFFECTS carries a list of identifiers (MCProtocolLib
+d9aedd5857b7144cd2204361ebaa04bd8f5235e2). Follow the shipped
+minecraft:invert pass and blit layout with one namespaced shader.
+Quantize to three levels per color channel and sixteen opacity steps
+because the packet cannot supply uniforms. Send only transitions after
+the enhanced pack loads. Clear on expiry or native channel registration
+so the add-on retains its continuous overlay and HUD composition.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
+index 6d712c1e89b09297abae998b419fa6444fd52e0c..b30f3ab6032091a4b8b251b2ae195990f05c320b 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
+@@ -67,7 +67,7 @@ public class ConvertedResourcePackCache {
+     private static final int ZIP_FORMAT_VERSION = 2;
+     private static final String CONVERSION_VERSION = "native-appearance-rendering-metadata-offsets-forms-and-flipbooks-18";
+     // Advance when the set or format of emitted resources changes independently of converter profiles.
+-    private static final int RESOURCE_FORMAT_VERSION = 16;
++    private static final int RESOURCE_FORMAT_VERSION = 17;
+ 
+     private final Path directory;
+     private final String conversionVersion;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/CameraFadeEffects.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/CameraFadeEffects.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b27f0fbbb632b6426de740221892c1fb039c25d
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/CameraFadeEffects.java
+@@ -0,0 +1,87 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.rewriter;
++
++import net.raphimc.viabedrock.api.model.CameraFadeState;
++import net.raphimc.viabedrock.api.model.CameraFovState;
++import net.raphimc.viabedrock.api.resourcepack.content.Content;
++
++import java.io.IOException;
++import java.io.UncheckedIOException;
++
++/** Java's post effect packet selects resources and cannot supply uniforms. */
++public final class CameraFadeEffects {
++
++    // A stock client does not report its local FOV. Project narrower angles from the default Java view.
++    private static final int DEFAULT_FOV = 70;
++    private static final int STEPS = 16;
++    private static final int COLORS = 27;
++
++    private CameraFadeEffects() {
++    }
++
++    public static String select(final CameraFadeState state) {
++        final int step = Math.round(state.alpha(state.elapsed()) * STEPS);
++        if (step == 0) {
++            return null;
++        }
++        final int color = channel(state.red()) * 9 + channel(state.green()) * 3 + channel(state.blue());
++        return id(color, step);
++    }
++
++    public static String zoom(final CameraFovState.Value value) {
++        if (value == null) {
++            return null;
++        }
++        final float degrees = value.resolve(DEFAULT_FOV * CameraFovState.DEGREES_TO_RADIANS) / CameraFovState.DEGREES_TO_RADIANS;
++        final int angle = Math.round(degrees);
++        return angle > 0 && angle < DEFAULT_FOV ? "viabedrock:zoom/" + angle : null;
++    }
++
++    private static int channel(final float value) {
++        return Math.round(Math.clamp(value, 0F, 1F) * 2);
++    }
++
++    private static String id(final int color, final int step) {
++        return "viabedrock:fade/" + color + "/" + step;
++    }
++
++    public static void write(final Content output) {
++        try (var shader = CameraFadeEffects.class.getResourceAsStream("/assets/viabedrock/shaders/fade.fsh")) {
++            if (shader == null) {
++                throw new IllegalStateException("Missing camera fade shader");
++            }
++            output.put("assets/viabedrock/shaders/post/fade.fsh", shader.readAllBytes());
++        } catch (final IOException e) {
++            throw new UncheckedIOException(e);
++        }
++        for (int color = 0; color < COLORS; color++) {
++            for (int step = 1; step <= STEPS; step++) {
++                writePass(output, id(color, step), color, (float) step / STEPS, 1F);
++            }
++        }
++        for (int angle = 1; angle < DEFAULT_FOV; angle++) {
++            final double scale = Math.tan(Math.toRadians(angle * .5)) / Math.tan(Math.toRadians(DEFAULT_FOV * .5));
++            writePass(output, "viabedrock:zoom/" + angle, 0, 0F, (float) scale);
++        }
++    }
++
++    private static void writePass(final Content output, final String effect, final int color, final float alpha, final float scale) {
++        final String path = "assets/viabedrock/post_effect/" + effect.substring("viabedrock:".length()) + ".json";
++        output.putString(path, """
++                {"targets":{"swap":{}},"passes":[
++                  {"vertex_shader":"minecraft:core/screentriangle","fragment_shader":"viabedrock:post/fade",
++                   "inputs":[{"sampler_name":"In","target":"minecraft:main"}],"output":"swap",
++                   "uniforms":{"FadeConfig":[{"name":"Tint","type":"vec4","value":[%s,%s,%s,%s]},
++                   {"name":"Scale","type":"float","value":%s}]}},
++                  {"vertex_shader":"minecraft:core/screentriangle","fragment_shader":"minecraft:post/blit",
++                   "inputs":[{"sampler_name":"In","target":"swap"}],"output":"minecraft:main",
++                   "uniforms":{"BlitConfig":[{"name":"ColorModulate","type":"vec4","value":[1,1,1,1]}]}}
++                ]}
++                """.formatted(color / 9 * .5F, color / 3 % 3 * .5F, color % 3 * .5F, alpha, scale));
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java
+index 9a8e13ad2bf88d3df5b59cc737ddf13bb9895624..af6f10763deb9fba59283101056fea61753413b4 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java
+@@ -91,6 +91,7 @@ public final class ResourcePackRewriter {
+         // Java multiplies the scene by the inverse of the vignette texture.
+         output.putPngImage("assets/minecraft/textures/misc/vignette.png", new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB));
+         if (presentation == Presentation.ENHANCED) {
++            CameraFadeEffects.write(output);
+             try (var shader = ResourcePackRewriter.class.getResourceAsStream("/assets/viabedrock/shaders/classic_lightmap.fsh")) {
+                 if (shader == null) {
+                     throw new IllegalStateException("Missing classic lightmap shader");
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
+index 270df5d74db5bbf4c0512ad711de728b9fcbd88b..c3e589e752119aa16dc4ea888d9d25412a457060 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
+@@ -13,6 +13,8 @@ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ 
+ import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
++import net.raphimc.viabedrock.protocol.rewriter.CameraFadeEffects;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistActivation;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistMessage;
+@@ -58,6 +60,9 @@ public final class CameraEffectsStorage extends StoredObject {
+     private long shakeUpdatedAt;
+     private long shakeSequence;
+     private boolean joined;
++    private String stockFade;
++    private String stockZoom;
++    private boolean fading;
+     private CameraInstruction lastInstruction;
+     private final CameraPositionController position = new CameraPositionController();
+     private long positionUpdatedAt;
+@@ -174,6 +179,8 @@ public final class CameraEffectsStorage extends StoredObject {
+             final long now = this.nanoTime.getAsLong();
+             this.fade.apply(instruction.fade(), this.elapsed(now));
+             this.updatedAt = now;
++            this.fading = true;
++            this.updateStockEffects(now);
+             this.sendFade();
+         }
+         if (fovCommand != null) {
+@@ -187,6 +194,7 @@ public final class CameraEffectsStorage extends StoredObject {
+             this.fovUpdatedAt = now;
+             this.fovSequence++;
+             this.sendFov(fovCommand);
++            this.updateStockEffects(now);
+         }
+         this.applyPosition(instruction);
+     }
+@@ -249,6 +257,7 @@ public final class CameraEffectsStorage extends StoredObject {
+ 
+     public void tick() {
+         final long now = this.nanoTime.getAsLong();
++        this.updateStockEffects(now);
+         this.shake.advance(
+                 this.shakeUpdatedAt == 0
+                         ? 0
+@@ -277,6 +286,43 @@ public final class CameraEffectsStorage extends StoredObject {
+         packet.send(BedrockProtocol.class);
+     }
+ 
++    private void updateStockEffects(final long now) {
++        if (!this.joined || !this.fading && this.stockFade == null && !this.fov.state().active() && this.stockZoom == null
++                || this.user().getProtocolInfo().getServerState() != State.PLAY) {
++            return;
++        }
++        final ResourcePackStorage packs = this.user().get(ResourcePackStorage.class);
++        final boolean enhanced = packs != null && packs.getPresentation() == Presentation.ENHANCED && packs.isLoadedOnJavaClient();
++        String fade = null;
++        if (this.fading) {
++            final CameraFadeState state = this.fade.snapshot(this.elapsed(now));
++            this.fading = !state.points().isEmpty();
++            if (enhanced && !this.canSend(CameraFadeState.CHANNEL)) {
++                fade = CameraFadeEffects.select(state);
++            }
++        }
++        String zoom = null;
++        if (enhanced && this.fov.state().active() && !this.canSend(CameraFovState.CHANNEL)) {
++            // Sample a copy. The native snapshot still needs the transition at its original timestamp.
++            final CameraFovTimeline view = new CameraFovTimeline();
++            view.restore(this.fov.state());
++            zoom = CameraFadeEffects.zoom(view.advance(elapsed(this.fovUpdatedAt, now)));
++        }
++        if (!Objects.equals(fade, this.stockFade) || !Objects.equals(zoom, this.stockZoom)) {
++            final String[] effects;
++            if (zoom == null) {
++                effects = fade == null ? new String[0] : new String[]{fade};
++            } else {
++                effects = fade == null ? new String[]{zoom} : new String[]{zoom, fade};
++            }
++            final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_4.POST_EFFECTS, this.user());
++            packet.write(Types.STRING_ARRAY, effects);
++            packet.send(BedrockProtocol.class);
++            this.stockFade = fade;
++            this.stockZoom = zoom;
++        }
++    }
++
+     private void sendFade() {
+         if (this.canSend(CameraFadeState.CHANNEL)) {
+             final PacketWrapper packet =
+diff --git a/src/main/resources/assets/viabedrock/shaders/fade.fsh b/src/main/resources/assets/viabedrock/shaders/fade.fsh
+new file mode 100644
+index 0000000000000000000000000000000000000000..52a7647ef3b0dd920396cd2eff731b9685eb0ea6
+--- /dev/null
++++ b/src/main/resources/assets/viabedrock/shaders/fade.fsh
+@@ -0,0 +1,17 @@
++#version 330
++#extension GL_ARB_separate_shader_objects : require
++
++uniform sampler2D InSampler;
++
++layout(std140) uniform FadeConfig {
++    vec4 Tint;
++    float Scale;
++};
++
++layout(location = 0) in vec2 texCoord;
++layout(location = 0) out vec4 fragColor;
++
++void main() {
++    vec4 scene = texture(InSampler, (texCoord - 0.5) * Scale + 0.5);
++    fragColor = vec4(mix(scene.rgb, Tint.rgb, Tint.a), scene.a);
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
+index cc206c00c6888b594face6d7b1ef59f7096cae2c..7337db27334a6072d2a46c0445a0f875100c274b 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorageTest.java
+@@ -9,7 +9,12 @@ import com.viaversion.viaversion.api.connection.ProtocolInfo;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import net.raphimc.viabedrock.PacketFixtures;
++import net.raphimc.viabedrock.api.model.CameraFadeState;
++import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
++import net.raphimc.viabedrock.protocol.rewriter.ResourcePackRewriter;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistActivation;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistMessage;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+@@ -37,6 +42,91 @@ import static org.mockito.Mockito.*;
+ 
+ class CameraEffectsStorageTest {
+ 
++    @Test
++    void stockZoomKeepsTheFadeAndRestoresTheWholeFrameOnClear() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var info = mock(ProtocolInfo.class);
++        when(user.getProtocolInfo()).thenReturn(info);
++        when(info.getServerState()).thenReturn(State.PLAY);
++        when(user.get(ChannelStorage.class)).thenReturn(new ChannelStorage());
++        final var packs = ResourcePackStorage.empty(Presentation.ENHANCED);
++        when(user.get(ResourcePackStorage.class)).thenReturn(packs);
++        final var output = ResourcePackRewriter.bedrockToJava(packs);
++        packs.setLoadedOnJavaClient();
++        final var clock = new AtomicLong(1);
++        final var storage = new CameraEffectsStorage(user, clock::get);
++        storage.markJoined();
++        final var packet = mock(PacketWrapper.class);
++        try (var wrappers = mockStatic(PacketWrapper.class)) {
++            wrappers.when(() -> PacketWrapper.create(ClientboundPackets26_4.POST_EFFECTS, user)).thenReturn(packet);
++            final var fov = new CameraInstruction.FieldOfView(30, 0, "linear", false);
++            storage.apply(new CameraInstruction(null, null, null, null, null, fov, null, null, null));
++            final var fade = new CameraInstruction.Fade(new CameraInstruction.Times(0, 1, 0), new CameraInstruction.Vec3(1, 0, 0));
++            storage.apply(new CameraInstruction(null, null, fade, null, null, null, null, null, null));
++            clock.addAndGet(1_000_000_000L);
++            storage.tick();
++            storage.apply(new CameraInstruction(null, true, null, null, null, null, null, null, null));
++            final var effects = ArgumentCaptor.forClass(String[].class);
++            verify(packet, times(4)).write(eq(Types.STRING_ARRAY), effects.capture());
++            final var sent = effects.getAllValues();
++            assertEquals(2, sent.get(1).length);
++            assertEquals(sent.getFirst()[0], sent.get(1)[0]);
++            assertArrayEquals(sent.getFirst(), sent.get(2));
++            assertArrayEquals(new String[0], sent.getLast());
++            final var path = sent.getFirst()[0].replace(":", "/post_effect/");
++            final var pass = output.getJson("assets/" + path + ".json").getAsJsonArray("passes").get(0).getAsJsonObject();
++            final var scale = pass.getAsJsonObject("uniforms").getAsJsonArray("FadeConfig").get(1).getAsJsonObject().get("value");
++            assertEquals(0.38268F, scale.getAsFloat(), 0.0001F);
++        }
++    }
++
++    @Test
++    void stockFadeWaitsForItsPackAndClearsOnExpiryOrNativeHandoff() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var info = mock(ProtocolInfo.class);
++        when(user.getProtocolInfo()).thenReturn(info);
++        when(info.getServerState()).thenReturn(State.PLAY);
++        final var channels = new ChannelStorage();
++        when(user.get(ChannelStorage.class)).thenReturn(channels);
++        final var packs = ResourcePackStorage.empty(Presentation.ENHANCED);
++        when(user.get(ResourcePackStorage.class)).thenReturn(packs);
++        final var output = ResourcePackRewriter.bedrockToJava(packs);
++        final var clock = new AtomicLong(1);
++        final var storage = new CameraEffectsStorage(user, clock::get);
++        storage.markJoined();
++        final var packet = mock(PacketWrapper.class);
++        final var fade = new CameraInstruction.Fade(new CameraInstruction.Times(0, 1, 0), new CameraInstruction.Vec3(1, .5F, 0));
++        final var instruction = new CameraInstruction(null, null, fade, null, null, null, null, null, null);
++        try (var wrappers = mockStatic(PacketWrapper.class)) {
++            wrappers.when(() -> PacketWrapper.create(ClientboundPackets26_4.POST_EFFECTS, user)).thenReturn(packet);
++            storage.apply(instruction);
++            verifyNoInteractions(packet);
++            packs.setLoadedOnJavaClient();
++            storage.tick();
++            storage.tick();
++            clock.addAndGet(1_000_000_000L);
++            storage.tick();
++            storage.apply(instruction);
++            channels.addChannels(List.of(CameraFadeState.CHANNEL));
++            storage.tick();
++            storage.tick();
++            final var effects = ArgumentCaptor.forClass(String[].class);
++            verify(packet, times(4)).write(eq(Types.STRING_ARRAY), effects.capture());
++            verify(packet, times(4)).send(any());
++            final var sent = effects.getAllValues();
++            assertArrayEquals(new String[0], sent.get(1));
++            assertArrayEquals(sent.getFirst(), sent.get(2));
++            assertArrayEquals(new String[0], sent.getLast());
++            final String path = sent.getFirst()[0].replace(":", "/post_effect/");
++            final var pass = output.getJson("assets/" + path + ".json").getAsJsonArray("passes").get(0).getAsJsonObject();
++            final var tint = pass.getAsJsonObject("uniforms").getAsJsonArray("FadeConfig").get(0).getAsJsonObject().getAsJsonArray("value");
++            assertEquals(1F, tint.get(0).getAsFloat());
++            assertEquals(.5F, tint.get(1).getAsFloat());
++            assertEquals(0F, tint.get(2).getAsFloat());
++            assertEquals(1F, tint.get(3).getAsFloat());
++        }
++    }
++
+     @Test
+     void activationRequiresCurrentPublishedViewAndDoesNotLoopOnServerSettings() throws Exception {
+         final var user = mock(UserConnection.class);

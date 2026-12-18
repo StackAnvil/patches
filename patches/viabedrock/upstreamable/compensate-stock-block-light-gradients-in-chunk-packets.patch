@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:47:41 +0100
+Subject: [PATCH] feat(lighting): compensate stock block light gradients in
+ chunk packets
+
+Bedrock 1.26.60.5 Fancy point and line controls in the classic
+lightmap patch and BedrockTerrainLight.vertexLight show that smooth
+corners retain the highest of four samples. Java 26.4 averages them.
+At two one-level slopes this loses one level. Approximate that gap
+only for enhanced clients accepting the pack. The add-on registers
+ChunkColumnState and handles the vertex calculation itself.
+
+Apply the same section-local transform on full and incremental
+packets. Retain the original nibble arrays for propagation and diff
+detection. Keep zero light, uniform floors, single slopes and peaks.
+At section edges allow a descending pair as supporting evidence only.
+A shared cell cannot reproduce every face or occlusion pattern.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+index 6dae2ddeca8479fa27f060ce3b6163c8bd57353e..c9d4d6fd54bdf916c312c8ccc24be5063a48027f 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+@@ -55,6 +55,7 @@ import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.api.model.ChunkColumnState;
+ import net.raphimc.viabedrock.api.model.CustomBlockVisual;
+ import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+@@ -1022,8 +1023,11 @@ public class ChunkTracker extends StoredObject {
+             wrapper.write(Types.BYTE_ARRAY_PRIMITIVE, skyLight); // sky light
+         }
+         wrapper.write(Types.VAR_INT, lightData.blockLightArrays().size()); // block light length
++        final ResourcePackStorage packs = this.user().get(ResourcePackStorage.class);
++        final boolean enhanced = packs.getPresentation() == Presentation.ENHANCED && packs.isLoadedOnJavaClient()
++                && !this.user().get(ChannelStorage.class).hasChannel(ChunkColumnState.CHANNEL);
+         for (byte[] blockLight : lightData.blockLightArrays()) {
+-            wrapper.write(Types.BYTE_ARRAY_PRIMITIVE, blockLight); // block light
++            wrapper.write(Types.BYTE_ARRAY_PRIMITIVE, enhanced ? StockBlockLight.project(blockLight) : blockLight);
+         }
+     }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/StockBlockLight.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/StockBlockLight.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f5efee265b494577227a6307bfdf9d8af68a7c66
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/StockBlockLight.java
+@@ -0,0 +1,61 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import net.raphimc.viabedrock.api.chunk.light.ChunkLight;
++
++/** Approximate the classic brightest-corner rule in a Java light packet, never in the propagation cache. */
++final class StockBlockLight {
++
++    private StockBlockLight() {
++    }
++
++    static byte[] project(final byte[] section) {
++        if (section == ChunkLight.FULL) {
++            return section;
++        }
++        byte[] output = section;
++        for (int i = 0; i < 4096; i++) {
++            final int light = level(section, i);
++            if (light == 0 || light == 15) {
++                continue;
++            }
++
++            // Across two one-step slopes a face samples L, L+1, L+1, L+2. Its maximum
++            // exceeds Java's average by one. Keep flat fields and single slopes intact.
++            final int x = slope(section, i, light, 1);
++            final int z = slope(section, i, light, 16);
++            final int y = slope(section, i, light, 256);
++            if (x + y + z >= 3 && (x == 2 || y == 2 || z == 2)) {
++                if (output == section) {
++                    output = section.clone();
++                }
++                output[i >> 1] += (byte) (1 << ((i & 1) * 4));
++            }
++        }
++        return output;
++    }
++
++    // A real brighter neighbor scores two. At a section edge only, a continuing
++    // inward descent scores one, so extrapolation alone cannot brighten a peak.
++    private static int slope(final byte[] section, final int index, final int light, final int stride) {
++        final int axis = index / stride & 15;
++        if (axis > 0 && level(section, index - stride) == light + 1
++                || axis < 15 && level(section, index + stride) == light + 1) {
++            return 2;
++        }
++        if (axis != 0 && axis != 15 || light < 3) {
++            return 0;
++        }
++        final int inward = axis == 0 ? stride : -stride;
++        return level(section, index + inward) == light - 1 && level(section, index + 2 * inward) == light - 2 ? 1 : 0;
++    }
++
++    private static int level(final byte[] section, final int index) {
++        return section[index >> 1] >> ((index & 1) * 4) & 15;
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/StockBlockLightTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/StockBlockLightTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..94b5c920d1cc00a3ddd199ae263dcb08e27178b7
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/StockBlockLightTest.java
+@@ -0,0 +1,43 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import org.junit.jupiter.api.Test;
++
++import java.util.Arrays;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class StockBlockLightTest {
++
++    @Test
++    void aPointLightRecoversTheBrightestCornerWithoutFeedingLightBackIntoTheCache() {
++        final byte[] section = new byte[2048];
++        for (int z = 0; z < 16; z++) {
++            for (int x = 0; x < 16; x++) {
++                final int light = Math.max(0, 14 - Math.abs(x - 4) - Math.abs(z - 4));
++                section[z * 8 + x / 2] |= (byte) (light << ((x & 1) * 4));
++            }
++        }
++        final byte[] original = section.clone();
++        final byte[] projected = StockBlockLight.project(section);
++        assertArrayEquals(original, section);
++        assertEquals(14, projected[4 * 8 + 2] & 15);
++        assertEquals(0x9A, projected[7 * 8 + 3] & 255);
++        assertEquals(0xBA, projected[5 * 8] & 255);
++        assertEquals(0, projected[15 * 8 + 7]);
++    }
++
++    @Test
++    void uniformFloorsAndSingleAxisLightDoNotGainBrightness() {
++        final byte[] section = new byte[2048];
++        for (int y = 0; y < 16; y++) {
++            Arrays.fill(section, y * 128, (y + 1) * 128, (byte) (y * 17));
++        }
++        assertSame(section, StockBlockLight.project(section));
++    }
++
++}

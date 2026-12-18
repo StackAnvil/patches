@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:28:47 +0100
+Subject: [PATCH] feat(fog): map Bedrock biome visibility to stock Java
+ attributes
+
+Reuse the 1.26.60.5 compiled distance defaults and pack inheritance
+from FogStorage and the water-only End control in the air fog patch.
+Project fixed and render-relative air and water settings independently
+when stock Bedrock presentation is selected. Use Java 26.4 visual
+attributes as in the Nether dimension and swamp biome resources.
+
+Resolve relative values once at configuration time. Java can still
+adjust visibility underwater. The native channel retains command layers,
+weather and timed transitions that static biome data cannot express.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/data/JavaRegistries.java b/src/main/java/net/raphimc/viabedrock/protocol/data/JavaRegistries.java
+index c34d76a2907299a34eb235d2240f81f81ad22e15..4bb8c493a99054ee854ee268f976c1883f79cbd7 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/data/JavaRegistries.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/data/JavaRegistries.java
+@@ -22,6 +22,7 @@ import com.viaversion.nbt.tag.ListTag;
+ import com.viaversion.nbt.tag.StringTag;
+ import com.viaversion.viaversion.util.Key;
+ import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.api.model.FogState;
+ import net.raphimc.viabedrock.api.resourcepack.definition.BiomeDefinitions;
+ import net.raphimc.viabedrock.api.resourcepack.definition.FogDefinitions;
+ import net.raphimc.viabedrock.api.util.MathUtil;
+@@ -29,6 +30,8 @@ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.data.enums.Dimension;
+ import net.raphimc.viabedrock.protocol.data.generated.java.RegistryKeys;
+ import net.raphimc.viabedrock.protocol.model.DimensionDefinition;
++import net.raphimc.viabedrock.protocol.storage.ClientSettingsStorage;
++import net.raphimc.viabedrock.protocol.storage.FogStorage;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ 
+@@ -45,7 +48,9 @@ public final class JavaRegistries {
+     public static CompoundTag createJavaRegistries(final GameSessionStorage gameSession, final ResourcePackStorage resourcePackStorage) {
+         final CompoundTag registries = BedrockProtocol.MAPPINGS.getJavaRegistries().copy();
+ 
+-        registries.put(RegistryKeys.WORLDGEN_BIOME, buildJavaBiomeRegistry(gameSession.getBedrockBiomeDefinitions(), resourcePackStorage));
++        final ClientSettingsStorage settings = gameSession.user().get(ClientSettingsStorage.class);
++        registries.put(RegistryKeys.WORLDGEN_BIOME, buildJavaBiomeRegistry(gameSession.getBedrockBiomeDefinitions(), resourcePackStorage,
++                settings != null ? Math.max(0, settings.viewDistance()) * 16F : 0F));
+         modifyDimensionRegistry(gameSession, registries.getCompoundTag(RegistryKeys.DIMENSION_TYPE));
+         if (resourcePackStorage.getPresentation().usesStockBedrock()) {
+             ClassicLighting.apply(registries);
+@@ -86,10 +91,16 @@ public final class JavaRegistries {
+         }
+     }
+ 
+-    private static CompoundTag buildJavaBiomeRegistry(final CompoundTag biomeDefinitions, final ResourcePackStorage resourcePackStorage) {
++    private static CompoundTag buildJavaBiomeRegistry(final CompoundTag biomeDefinitions, final ResourcePackStorage resourcePackStorage, final float renderDistance) {
+         final CompoundTag javaBiomes = new CompoundTag();
+         final FogDefinitions.FogDefinition defaultFogDefinition = resourcePackStorage.getFogs().resolve(resourcePackStorage.getBiomes().defaultFog());
+-        javaBiomes.put("minecraft:the_void", getTheVoidBiome(getAirFogColor(null, defaultFogDefinition)));
++        final CompoundTag voidBiome = getTheVoidBiome(getAirFogColor(null, defaultFogDefinition));
++        final Map<String, FogState.Distance> defaults = resourcePackStorage.getPresentation().usesStockBedrock()
++                ? FogStorage.defaults(resourcePackStorage.getBiomes(), defaultFogDefinition) : Map.of();
++        if (!defaults.isEmpty()) {
++            applyStockFog(voidBiome.getCompoundTag("attributes"), null, defaultFogDefinition, defaults, renderDistance);
++        }
++        javaBiomes.put("minecraft:the_void", voidBiome);
+ 
+         final Map<String, Object> foliageColor = BedrockProtocol.MAPPINGS.getBedrockToJavaBiomeExtraData().get("foliage_color");
+         final Map<String, Object> grassColor = BedrockProtocol.MAPPINGS.getBedrockToJavaBiomeExtraData().get("grass_color");
+@@ -144,11 +155,12 @@ public final class JavaRegistries {
+             } else {
+                 attributes.putInt("minecraft:visual/sky_color", getSkyColor(bedrockBiome.getDoubleTag("temperature").asFloat()));
+             }
+-            attributes.putInt("minecraft:visual/fog_color", getAirFogColor(bedrockFogDefinition, defaultFogDefinition));
+-            if (bedrockFogDefinition != null && bedrockFogDefinition.colors().containsKey("water")) {
+-                attributes.putInt("minecraft:visual/water_fog_color", bedrockFogDefinition.colors().get("water"));
++            if (defaults.isEmpty()) {
++                attributes.putInt("minecraft:visual/fog_color", getAirFogColor(bedrockFogDefinition, defaultFogDefinition));
++                attributes.putInt("minecraft:visual/water_fog_color", bedrockFogDefinition == null ? BEDROCK_DEFAULT_WATER_COLOR
++                        : bedrockFogDefinition.colors().getOrDefault("water", BEDROCK_DEFAULT_WATER_COLOR));
+             } else {
+-                attributes.putInt("minecraft:visual/water_fog_color", BEDROCK_DEFAULT_WATER_COLOR);
++                applyStockFog(attributes, bedrockFogDefinition, defaultFogDefinition, defaults, renderDistance);
+             }
+ 
+             final List<String> tags = bedrockBiome.getListTag("tags").stream().map(StringTag.class::cast).map(StringTag::getValue).toList();
+@@ -180,6 +192,22 @@ public final class JavaRegistries {
+         return javaBiomes;
+     }
+ 
++    static void applyStockFog(final CompoundTag attributes, final FogDefinitions.FogDefinition biome, final FogDefinitions.FogDefinition pack,
++                              final Map<String, FogState.Distance> defaults, final float renderDistance) {
++        for (final String medium : List.of("air", "water")) {
++            final FogState.Distance fallback = defaults.get(medium);
++            final FogState.Distance distance = biome == null ? fallback : biome.distances().getOrDefault(medium, fallback);
++            final int color = pack == null ? fallback.color() : pack.colors().getOrDefault(medium, fallback.color());
++            final String prefix = medium.equals("air") ? "minecraft:visual/fog_" : "minecraft:visual/water_fog_";
++            attributes.putInt(prefix + "color", biome == null ? color : biome.colors().getOrDefault(medium, color));
++            // Java registries use blocks and are fixed for the duration of play.
++            if (!distance.renderRelative() || renderDistance > 0) {
++                attributes.putFloat(prefix + "start_distance", distance.start(renderDistance));
++                attributes.putFloat(prefix + "end_distance", distance.end(renderDistance));
++            }
++        }
++    }
++
+     static int getAirFogColor(final FogDefinitions.FogDefinition biomeFogDefinition, final FogDefinitions.FogDefinition defaultFogDefinition) {
+         final Integer biomeColor = biomeFogDefinition != null ? biomeFogDefinition.colors().get("air") : null;
+         if (biomeColor != null) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/FogStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/FogStorage.java
+index e36b60a0a3ccb32d09f3ee32dbbcc36172e90ced..02013c793349642d53724fe1e6eb4c486de36567 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/FogStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/FogStorage.java
+@@ -81,7 +81,7 @@ public final class FogStorage extends StoredObject {
+      * default biome entry override its colors. A world that ships only biome overrides therefore still has a defined
+      * air, weather and water default, so biome samples without that medium blend toward it instead of black.
+      */
+-    private static Map<String, FogState.Distance> defaults(final BiomeDefinitions biomes,
++    public static Map<String, FogState.Distance> defaults(final BiomeDefinitions biomes,
+                                                            final FogDefinitions.@Nullable FogDefinition resolved) {
+         final Map<String, FogState.Distance> distances = new LinkedHashMap<>(NATIVE_DEFAULT_DISTANCES);
+         if (resolved != null) {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/data/JavaRegistriesFogTest.java b/src/test/java/net/raphimc/viabedrock/protocol/data/JavaRegistriesFogTest.java
+index 658e165229284dae6b49bd3a2330c4e56a0c4380..a225d5960061978932c99470680187a2166cd496 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/data/JavaRegistriesFogTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/data/JavaRegistriesFogTest.java
+@@ -18,13 +18,44 @@
+ package net.raphimc.viabedrock.protocol.data;
+ 
+ import java.util.Map;
++import com.viaversion.nbt.tag.CompoundTag;
++import net.raphimc.viabedrock.api.model.FogState;
+ import net.raphimc.viabedrock.api.resourcepack.definition.FogDefinitions.FogDefinition;
+ import org.junit.jupiter.api.Test;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
+ 
+ class JavaRegistriesFogTest {
+ 
++    @Test
++    void waterOnlyBiomeRetainsRelativeAirAndOverridesFixedUnderwaterVisibility() {
++        final var air = new FogState.Distance(-.1F, .75F, 0x112233, true);
++        final var water = new FogState.Distance(1, 8, 0, false);
++        final var biome = new FogDefinition("test:lake", Map.of("water", 0), Map.of("water", water));
++        final var defaults = Map.of("air", air, "water", new FogState.Distance(0, 15, 0x44AFF5, false));
++        final var attributes = new CompoundTag();
++        JavaRegistries.applyStockFog(attributes, biome, null, defaults, 160);
++        assertEquals(0x112233, attributes.getInt("minecraft:visual/fog_color"));
++        assertEquals(-16F, attributes.getFloat("minecraft:visual/fog_start_distance"));
++        assertEquals(120F, attributes.getFloat("minecraft:visual/fog_end_distance"));
++        assertEquals(0, attributes.getInt("minecraft:visual/water_fog_color", -1));
++        assertEquals(1F, attributes.getFloat("minecraft:visual/water_fog_start_distance"));
++        assertEquals(8F, attributes.getFloat("minecraft:visual/water_fog_end_distance"));
++    }
++
++    @Test
++    void colorOnlyDefaultPreservesWaterDistanceWithoutViewSettings() {
++        final var attributes = new CompoundTag();
++        final var pack = new FogDefinition("test:default", Map.of("water", 0x334455), Map.of());
++        JavaRegistries.applyStockFog(attributes, null, pack, Map.of(
++                "air", new FogState.Distance(.92F, 1, 0xABD2FF, true),
++                "water", new FogState.Distance(0, 15, 0x44AFF5, false)), 0);
++        assertEquals(0x334455, attributes.getInt("minecraft:visual/water_fog_color"));
++        assertEquals(15F, attributes.getFloat("minecraft:visual/water_fog_end_distance"));
++        assertFalse(attributes.contains("minecraft:visual/fog_end_distance"));
++    }
++
+     @Test
+     void explicitBiomeAirOverridesPackDefaultIncludingBlack() {
+         final var packDefault = new FogDefinition("minecraft:fog_default", Map.of("air", 0x112233), Map.of());

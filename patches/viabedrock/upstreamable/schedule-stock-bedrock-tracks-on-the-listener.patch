@@ -1,0 +1,443 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:56:55 +0100
+Subject: [PATCH] feat(music): schedule stock Bedrock tracks on the listener
+
+Project the Bedrock 1.26.60.5 music queue (0x14211e3d0,
+0x14211e6c0, 0x146ba138c) onto Java 26.4 entity-bound sounds.
+Follow the listener and use only the music category for stops.
+MCProtocolLib d9aedd5857b7144cd2204361ebaa04bd8f5235e2 confirms
+the ClientboundSoundEntityPacket field order.
+
+Use the last Ogg page granule and Vorbis sample rate to estimate
+playback duration for single-sample events (Vorbis I appendix A,
+RFC 3533 section 6). An unknown client-selected duration cannot
+drive a reliable loop or queue transition. Keep exact callbacks,
+fades and live volume changes on the native sound channel.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CustomMusic.java b/src/main/java/net/raphimc/viabedrock/api/model/CustomMusic.java
+index 0cce0fb0718b62a9c857eed2c46f306bc0097df0..0ea7159ac211dc63b993acba63ecd7b4e37a71ce 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/CustomMusic.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/CustomMusic.java
+@@ -131,6 +131,10 @@ public final class CustomMusic {
+             return !this.tracks.isEmpty();
+         }
+ 
++        public int size() {
++            return this.tracks.size();
++        }
++
+         public Track current() {
+             return this.tracks.peekFirst();
+         }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/StockSounds.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/StockSounds.java
+index 637ea6feae19326a8e3f824bd89942abf7c81ec3..1c8d931f2f29c40f4321d2528461efce7586c814 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/StockSounds.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/StockSounds.java
+@@ -12,6 +12,8 @@ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.api.resourcepack.content.Content;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ 
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
+ import java.nio.charset.StandardCharsets;
+ import java.util.Arrays;
+ import java.util.HashMap;
+@@ -22,6 +24,7 @@ import java.util.UUID;
+ /** Java can decode Vorbis directly. Never expose pack-controlled paths as Java identifiers. */
+ public final class StockSounds {
+ 
++    private final Map<String, Long> durations = new HashMap<>();
+     private final Map<String, String> events = new HashMap<>();
+     private final Map<String, byte[]> files = new HashMap<>();
+     private final JsonObject definitions = new JsonObject();
+@@ -31,6 +34,7 @@ public final class StockSounds {
+         if (packs.isEmpty() || !storage.getPresentation().usesStockBedrock()) {
+             return;
+         }
++        final Map<String, Double> seconds = new HashMap<>();
+         for (final var entry : authored.entrySet()) {
+             final JsonElement declared = entry.getValue().get("sounds");
+             final List<JsonElement> choices;
+@@ -44,6 +48,7 @@ public final class StockSounds {
+             }
+             final JsonArray samples = new JsonArray();
+             int totalWeight = 0;
++            long duration = 0;
+             for (final JsonElement sample : choices) {
+                 final JsonObject options = sample.isJsonObject() ? sample.getAsJsonObject() : new JsonObject();
+                 final JsonElement name = sample.isJsonObject() ? options.get("name") : sample;
+@@ -72,6 +77,10 @@ public final class StockSounds {
+                     javaSample.addProperty("stream", stream.getAsBoolean());
+                 }
+                 samples.add(javaSample);
++                if (samples.size() == 1) {
++                    final double length = seconds.computeIfAbsent(file, key -> seconds(this.files.get(key)));
++                    duration = (long) (length * 1_000_000_000D / Math.clamp(pitch, 0.5F, 2F));
++                }
+             }
+             if (!samples.isEmpty()) {
+                 final String key = "event/" + id(entry.getKey());
+@@ -79,6 +88,10 @@ public final class StockSounds {
+                 event.add("sounds", samples);
+                 this.definitions.add(key, event);
+                 this.events.put(entry.getKey(), "viabedrock:" + key);
++                // The client picks a random sample. Do not schedule an end for an unknown choice.
++                if (samples.size() == 1 && duration > 0) {
++                    this.durations.put(entry.getKey(), duration);
++                }
+             }
+         }
+     }
+@@ -127,6 +140,40 @@ public final class StockSounds {
+         return null;
+     }
+ 
++    /** Vorbis I, appendix A. The final Ogg granule counts PCM samples per channel. */
++    private static double seconds(final byte[] bytes) {
++        final ByteBuffer data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
++        final int rate = data.getInt(40);
++        final int serial = data.getInt(14);
++        if (rate <= 0) {
++            return 0;
++        }
++        int offset = 0;
++        while (offset <= bytes.length - 27) {
++            if (data.getInt(offset) != 0x5367674F || data.getInt(offset + 14) != serial) {
++                return 0;
++            }
++            final int segments = Byte.toUnsignedInt(bytes[offset + 26]);
++            int next = offset + 27 + segments;
++            if (next > bytes.length) {
++                return 0;
++            }
++            for (int i = 0; i < segments; i++) {
++                next += Byte.toUnsignedInt(bytes[offset + 27 + i]);
++            }
++            if ((bytes[offset + 5] & 4) != 0) {
++                final long frames = data.getLong(offset + 6);
++                return next == bytes.length && frames > 0 && frames <= 86400L * rate ? (double) frames / rate : 0;
++            }
++            offset = next;
++        }
++        return 0;
++    }
++
++    public long durationNanos(final String name) {
++        return this.durations.getOrDefault(name, 0L);
++    }
++
+     public String event(final String name) {
+         return this.events.get(name);
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index 073f2ce8a5eb7e2bbfff03950bba932964611ce7..286a0cd26e5a0bc55625ede1d564d62e1eaa89e3 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -200,6 +200,7 @@ public class BedrockProtocol
+         user.put(new HudVisibilityStorage(user));
+         user.put(new FogStorage(user));
+         user.put(new CameraEffectsStorage(user));
++        user.put(new StockMusic());
+         user.put(new PlayerListStorage());
+         user.put(new PlayerWaypointTracker(user));
+         user.put(new ScoreboardTracker());
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index 7eda20fd2723d5ff7d6aa391bd9f6b51d8a89009..54bba82b932144c35a0e8ed5b9f0ca4a2eea6f4a 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -71,6 +71,7 @@ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.storage.StockMusic;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+ import java.util.ArrayList;
+@@ -126,8 +127,15 @@ public final class WorldEffectPackets {
+                 return;
+             }
+ 
++            final ResourcePackStorage packs = wrapper.user().get(ResourcePackStorage.class);
++            final boolean stock = packs != null && packs.getPresentation().usesStockBedrock();
++            if (stock) {
++                wrapper.user().get(StockMusic.class).stopSound(wrapper.user(), name, stopAll, stopMusic);
++            }
+             if (stopAll) {
+                 wrapper.write(Types.BYTE, (byte) 0); // flags
++            } else if (stock && stopMusic && name.isEmpty()) {
++                wrapper.cancel();
+             } else {
+                 final String event = stockEvent(wrapper.user(), name);
+                 if (event != null) {
+@@ -698,9 +706,12 @@ public final class WorldEffectPackets {
+                             fallback = javaSound.identifier();
+                         }
+                     }
+-                    // Java has no queued, fading or looping music control. Only the native playback channel can play it.
+                     if (command == null || !nativeSound(wrapper, new SoundPlaybackMessage.Music(command, fallback))) {
+                         wrapper.cancel();
++                        final ResourcePackStorage packs = wrapper.user().get(ResourcePackStorage.class);
++                        if (command != null && packs != null && packs.getPresentation().usesStockBedrock()) {
++                            wrapper.user().get(StockMusic.class).accept(wrapper.user(), command, System.nanoTime());
++                        }
+                     }
+                 }
+                 case SleepingPlayers -> {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/StockMusic.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/StockMusic.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ab809a9a91fd74943e5b8a8349d01e0aaf44309
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/StockMusic.java
+@@ -0,0 +1,140 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.Holder;
++import com.viaversion.viaversion.api.minecraft.SoundEvent;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import net.raphimc.viabedrock.api.model.CustomMusic;
++import net.raphimc.viabedrock.api.model.SoundPlaybackMessage;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.data.enums.java.generated.SoundSource;
++
++import java.util.List;
++import java.util.concurrent.ThreadLocalRandom;
++
++/** Stock clients have no mixer callbacks. Advance only tracks with a known pack sample duration. */
++public final class StockMusic implements StorableObject {
++
++    private final CustomMusic.Queue queue = new CustomMusic.Queue();
++    private long deadline;
++    private boolean pending;
++
++    public void accept(final UserConnection user, final CustomMusic.Command command, final long now) {
++        if (command.action() == CustomMusic.Action.QUEUE && this.queue.size() >= 1024) {
++            return;
++        }
++        // Java can stop a channel, but cannot change a playing instance's gain without restarting it.
++        if (command.action() == CustomMusic.Action.SET_VOLUME && command.volume() == 0F) {
++            if (this.queue.active()) {
++                stop(user);
++                this.clear();
++            }
++            return;
++        }
++        this.apply(user, this.queue.accept(command, this.queue.active()), now);
++    }
++
++    public void tick(final UserConnection user, final long now) {
++        if (!this.queue.active()) {
++            return;
++        }
++        if (user.get(ChannelStorage.class).hasChannel(SoundPlaybackMessage.CHANNEL)) {
++            this.clear();
++            stop(user);
++            return;
++        }
++        if (this.deadline == 0 || now - this.deadline < 0 || user.getProtocolInfo().getServerState() != State.PLAY) {
++            return;
++        }
++        this.deadline = 0;
++        if (this.pending) {
++            this.start(user, this.queue.current(), now);
++        } else {
++            this.apply(user, this.queue.finished(), now);
++        }
++    }
++
++    public void stopSound(final UserConnection user, final String name, final boolean all, final boolean music) {
++        if (all || music || this.queue.active() && this.queue.current().name().equals(name)) {
++            this.clear();
++        }
++        // A single Java stop with both filters would only stop the named event in the music category.
++        if (music && !all) {
++            stop(user);
++        }
++    }
++
++    private void clear() {
++        this.deadline = 0;
++        this.pending = false;
++        this.queue.clear();
++    }
++
++    private void apply(final UserConnection user, final List<CustomMusic.Effect> effects, final long now) {
++        for (final var effect : effects) {
++            if (effect instanceof CustomMusic.FadeOut) {
++                this.deadline = 0;
++                this.pending = false;
++                stop(user);
++            } else if (effect instanceof CustomMusic.Start start) {
++                if (start.delaySeconds() > 0) {
++                    this.pending = true;
++                    this.deadline = now + (long) (Math.min(start.delaySeconds(), 10F) * 1_000_000_000D);
++                } else {
++                    this.start(user, start.track(), now);
++                }
++            }
++        }
++    }
++
++    private void start(final UserConnection user, final CustomMusic.Track track, final long now) {
++        this.pending = false;
++        final var packs = user.get(ResourcePackStorage.class);
++        final var player = user.get(EntityTracker.class).getClientPlayer();
++        if (player == null || packs == null || !packs.getPresentation().usesStockBedrock()) {
++            this.clear();
++            return;
++        }
++        final var sounds = packs.getSounds().stock();
++        final String event = packs.isLoadedOnJavaClient() ? sounds.event(track.name()) : null;
++        final Holder<SoundEvent> sound;
++        if (event != null) {
++            sound = Holder.of(new SoundEvent(event, null));
++            final long duration = sounds.durationNanos(track.name());
++            this.deadline = duration > 0 ? now + duration : 0;
++        } else {
++            final var mapped = BedrockProtocol.MAPPINGS.getBedrockToJavaSounds().get(track.name());
++            if (mapped == null) {
++                this.clear();
++                return;
++            }
++            sound = Holder.of(mapped.id());
++        }
++        // Attach the music to the listener so movement cannot leave it behind.
++        final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_4.SOUND_ENTITY, user);
++        packet.write(Types.SOUND_EVENT, sound);
++        packet.write(Types.VAR_INT, SoundSource.MUSIC.ordinal());
++        packet.write(Types.VAR_INT, player.javaId());
++        packet.write(Types.FLOAT, track.volume());
++        packet.write(Types.FLOAT, 1F);
++        packet.write(Types.LONG, ThreadLocalRandom.current().nextLong());
++        packet.send(BedrockProtocol.class);
++    }
++
++    private static void stop(final UserConnection user) {
++        final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_4.STOP_SOUND, user);
++        packet.write(Types.BYTE, (byte) 1);
++        packet.write(Types.VAR_INT, SoundSource.MUSIC.ordinal());
++        packet.send(BedrockProtocol.class);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/task/EntityTrackerTickTask.java b/src/main/java/net/raphimc/viabedrock/protocol/task/EntityTrackerTickTask.java
+index f9130be1e9f190c1b6538e6a35964621e3d44072..4de3dc57038afba4e804e3277dddcd943559fa04 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/task/EntityTrackerTickTask.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/task/EntityTrackerTickTask.java
+@@ -22,6 +22,7 @@ import com.viaversion.viaversion.api.connection.UserConnection;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.CameraEffectsStorage;
++import net.raphimc.viabedrock.protocol.storage.StockMusic;
+ 
+ public class EntityTrackerTickTask implements Runnable {
+ 
+@@ -37,6 +38,10 @@ public class EntityTrackerTickTask implements Runnable {
+ 
+                     try {
+                         entityTracker.tick();
++                        final StockMusic music = info.get(StockMusic.class);
++                        if (music != null) {
++                            music.tick(info, System.nanoTime());
++                        }
+                         final CameraEffectsStorage camera = info.get(CameraEffectsStorage.class);
+                         if (camera != null) {
+                             camera.tick();
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/StockSoundsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/StockSoundsTest.java
+index 5ac730d651145fd20a087454769b33eb249098be..dfdb7af24e955c07ba889b87faa80f8fe779e83c 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/StockSoundsTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/StockSoundsTest.java
+@@ -5,14 +5,26 @@
+  */
+ package net.raphimc.viabedrock.protocol.packet;
+ 
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
+ import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import net.raphimc.viabedrock.api.model.CustomMusic;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.resourcepack.BaseGameVersion;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
+ import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import net.raphimc.viabedrock.protocol.storage.StockMusic;
+ import org.junit.jupiter.api.Test;
+ 
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
+ import java.nio.charset.StandardCharsets;
+ import java.util.List;
+ import java.util.UUID;
+@@ -58,6 +70,56 @@ final class StockSoundsTest {
+         assertEquals(1, output.getFilesDeep("", ".ogg").size());
+     }
+ 
++    @Test
++    void musicFollowsThePlayerAndAdvancesAfterTheSampleAndQueueDelayUntilStopped() {
++        final var pack = pack();
++        pack.content().putString("sounds/sound_definitions.json", """
++                {"sound_definitions":{"theme":{"category":"music","sounds":["sounds/theme"]}}}
++                """);
++        // Identification page followed by a final granule at two seconds, even for stereo.
++        final ByteBuffer sample = ByteBuffer.allocate(87).order(ByteOrder.LITTLE_ENDIAN);
++        sample.put(header("vorbis", 1)).put(39, (byte) 2).putInt(40, 48000);
++        sample.putInt(58, 0x5367674F).put(63, (byte) 4).putLong(64, 96000).putInt(72, 1);
++        sample.put(84, (byte) 1).put(85, (byte) 1);
++        pack.content().put("sounds/theme.ogg", sample.array());
++        final var storage = new ResourcePackStorage(List.of(pack), List.of(), BaseGameVersion.CURRENT, Presentation.ENHANCED);
++        storage.setLoadedOnJavaClient();
++        final var user = mock(UserConnection.class);
++        final var tracker = mock(EntityTracker.class);
++        final var player = mock(ClientPlayerEntity.class);
++        final var info = mock(ProtocolInfo.class);
++        when(user.getProtocolInfo()).thenReturn(info);
++        when(info.getServerState()).thenReturn(State.PLAY);
++        when(user.get(ResourcePackStorage.class)).thenReturn(storage);
++        when(user.get(ChannelStorage.class)).thenReturn(new ChannelStorage());
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        when(tracker.getClientPlayer()).thenReturn(player);
++        when(player.javaId()).thenReturn(42);
++        final var play = mock(PacketWrapper.class);
++        final var stop = mock(PacketWrapper.class);
++        final var music = new StockMusic();
++        try (var wrappers = mockStatic(PacketWrapper.class)) {
++            wrappers.when(() -> PacketWrapper.create(ClientboundPackets26_4.SOUND_ENTITY, user)).thenReturn(play);
++            wrappers.when(() -> PacketWrapper.create(ClientboundPackets26_4.STOP_SOUND, user)).thenReturn(stop);
++            music.accept(user, new CustomMusic.Command(CustomMusic.Action.PLAY, new CustomMusic.Track("theme", 0.7F, 0, false), 0, 0), 0);
++            music.accept(user, new CustomMusic.Command(CustomMusic.Action.QUEUE, new CustomMusic.Track("theme", 0.3F, 1, true), 1, 0), 0);
++            verify(play).write(Types.VAR_INT, 42);
++            verify(play).write(Types.FLOAT, 0.7F);
++            music.tick(user, 2_000_000_000L);
++            music.tick(user, 2_999_999_999L);
++            verify(play).send(any());
++            music.tick(user, 3_000_000_000L);
++            music.stopSound(user, "other", false, false);
++            music.tick(user, 5_000_000_000L);
++            verify(play, times(2)).write(Types.FLOAT, 0.3F);
++            music.stopSound(user, "theme", false, false);
++            music.tick(user, 8_000_000_000L);
++            verify(play, times(3)).send(any());
++            music.stopSound(user, "other", false, true);
++            verify(stop).send(any());
++        }
++    }
++
+     private static ResourcePack pack() {
+         final var content = new InMemoryContent();
+         content.putString("manifest.json", "{\"format_version\":2,\"header\":{\"uuid\":\"" + UUID.randomUUID() + "\",\"version\":[1,0,0],\"name\":\"test\"}}");

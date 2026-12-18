@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:10:37 +0100
+Subject: [PATCH] feat(lighting): offer a classic lightmap in enhanced packs
+
+Match the Windows Bedrock 1.26.60.5 classic channel curves, vision normalization and per-channel gamma through the Java 26.4 lightmap interface. Use the registry ambient floor and Java weather and darkness inputs. The Nether offset, End flash and underwater visibility remain approximations.
+
+Keep the core override opt-in and separate cached packs by presentation. Both stock Bedrock modes remove the low-light vignette. Leave terrain, text and shader includes alone so renderer optimizations can keep their own pipelines. Check the actual converted pack in every mode.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
+index 8d01b3b394154f1c683e2a4ca1c456ce09aa5f32..e20a13fe6773bc43074742b50b863ed52b236e78 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
+@@ -24,6 +24,7 @@ import org.apache.commons.compress.archivers.zip.ZipFile;
+ import org.apache.commons.compress.utils.SeekableInMemoryByteChannel;
+ import net.raphimc.viabedrock.api.resourcepack.ui.JsonUiProgram;
+ import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
+ import net.raphimc.viabedrock.api.model.CustomBlockProperties;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePackExecutor;
+@@ -368,6 +369,10 @@ public class ConvertedResourcePackCache {
+             identity.append("\nshared-custom-block-textures:1\ncarrier-selectors:2");
+         }
+         identity.append("\nbase-game:").append(storage.getBaseGameVersion());
++        identity.append("\npresentation:").append(storage.getPresentation());
++        if (storage.getPresentation() == Presentation.ENHANCED) {
++            identity.append("\nclassic-lightmap:2");
++        }
+         identity.append("\nui:").append(JsonUiProgram.builtinIdentity());
+         storage.getCustomBlockVisuals().entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
+             final var visual = entry.getValue();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java
+index 521a8acfa09cedd74c2c9713d76027925e024ad7..9a8e13ad2bf88d3df5b59cc737ddf13bb9895624 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ResourcePackRewriter.java
+@@ -31,6 +31,11 @@ import net.raphimc.viabedrock.protocol.rewriter.resourcepack.ScoreboardUiResourc
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ import net.raphimc.viabedrock.protocol.rewriter.resourcepack.VanillaBlockVisualResourceRewriter;
+ 
++import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
++
++import java.awt.image.BufferedImage;
++import java.io.IOException;
++import java.io.UncheckedIOException;
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.concurrent.*;
+@@ -73,11 +78,30 @@ public final class ResourcePackRewriter {
+         for (CompletableFuture<Content> task : tasks) {
+             merged.putAll(task.getNow(null));
+         }
++        applyLighting(merged, resourcePackStorage.getPresentation());
+         final Content javaContent = merged;
+         javaContent.putJson("pack.mcmeta", createPackManifest());
+         return javaContent;
+     }
+ 
++    private static void applyLighting(final Content output, final Presentation presentation) {
++        if (!presentation.usesStockBedrock()) {
++            return;
++        }
++        // Java multiplies the scene by the inverse of the vignette texture.
++        output.putPngImage("assets/minecraft/textures/misc/vignette.png", new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB));
++        if (presentation == Presentation.ENHANCED) {
++            try (var shader = ResourcePackRewriter.class.getResourceAsStream("/assets/viabedrock/shaders/classic_lightmap.fsh")) {
++                if (shader == null) {
++                    throw new IllegalStateException("Missing classic lightmap shader");
++                }
++                output.put("assets/minecraft/shaders/core/lightmap.fsh", shader.readAllBytes());
++            } catch (final IOException e) {
++                throw new UncheckedIOException(e);
++            }
++        }
++    }
++
+     /** Only StartGame-dependent block resources; the accepted base pack must remain below this supplement. */
+     public static Content customBlocksToJava(final ResourcePackStorage resourcePackStorage) {
+         if (resourcePackStorage.getCustomBlockVisuals().isEmpty()) {
+diff --git a/src/main/resources/assets/viabedrock/shaders/classic_lightmap.fsh b/src/main/resources/assets/viabedrock/shaders/classic_lightmap.fsh
+new file mode 100644
+index 0000000000000000000000000000000000000000..1843bc35201dfea44eaee007ab589c204d584bba
+--- /dev/null
++++ b/src/main/resources/assets/viabedrock/shaders/classic_lightmap.fsh
+@@ -0,0 +1,62 @@
++#version 330
++#extension GL_ARB_separate_shader_objects : require
++
++layout(std140) uniform LightmapInfo {
++    float SkyFactor;
++    float BlockFactor;
++    float NightVisionFactor;
++    float DarknessScale;
++    float BossOverlayWorldDarkeningFactor;
++    float BrightnessFactor;
++    vec3 BlockLightTint;
++    vec3 SkyLightColor;
++    vec3 AmbientColor;
++    vec3 NightVisionColor;
++} lightmapInfo;
++
++layout(location = 0) in vec2 texCoord;
++layout(location = 0) out vec4 fragColor;
++
++vec3 classicLight(vec2 index) {
++    vec2 levels = index / 15.0;
++    vec2 brightness = levels / (4.0 - 3.0 * levels);
++    // LightmapInfo has no dimension ID. Recognize only the ambient colors sent by ClassicLighting.
++    vec3 ambient = round(lightmapInfo.AmbientColor * 255.0);
++    bool nether = all(equal(ambient, vec3(76.0, 64.0, 54.0)));
++    bool endDimension = all(equal(ambient, vec3(61.0, 76.0, 68.0)));
++    if (nether) brightness = min(brightness + 0.1, vec2(1.0));
++    // The classic palette has steady block light. Java's block factor includes torch flicker.
++    float block = brightness.x * 1.6;
++    vec3 emission = block * vec3(1.0, 0.36 * block + 0.64, 0.6 * block * block + 0.4);
++    vec3 sky = brightness.y * lightmapInfo.SkyLightColor * lightmapInfo.SkyFactor;
++    // The registry floor already includes the final lift. Undo it before applying gamma.
++    vec3 floorColor = max((lightmapInfo.AmbientColor - 0.03) / 0.96, vec3(0.0));
++    vec3 color = (emission + sky) * 0.96 + floorColor;
++    if (nether) {
++        color = (emission + vec3(brightness.y)) * 0.96 + 0.03;
++    } else if (endDimension) {
++        // Use the available sky factor as a proxy for the End flash.
++        vec3 flash = vec3(228.0, 93.0, 255.0) / 255.0 * brightness.y * lightmapInfo.SkyFactor;
++        color = (emission + flash) * 0.75 + vec3(0.22, 0.28, 0.25);
++    }
++    float peak = max(max(color.r, color.g), color.b);
++    color = mix(color, color / max(peak, 1.0 / 255.0), lightmapInfo.NightVisionFactor);
++    color = mix(color, color * vec3(0.7, 0.6, 0.6), lightmapInfo.BossOverlayWorldDarkeningFactor);
++    color = clamp(color - lightmapInfo.DarknessScale, 0.0, 1.0);
++    vec3 inverse = 1.0 - color;
++    vec3 gamma = 1.0 - inverse * inverse * inverse * inverse;
++    color = mix(color, gamma, lightmapInfo.BrightnessFactor);
++    return floor((color * 0.96 + 0.03) * 255.0) / 255.0;
++}
++
++void main() {
++    // Java 26.4 samples at packed / 255 + half a texel. Bedrock uses packed / 240.
++    // Resample the finished image so terrain and text keep their own shaders.
++    vec2 position = clamp(floor(texCoord * 16.0) * (255.0 / 240.0) - 0.5, 0.0, 15.0);
++    vec2 low = floor(position);
++    vec2 high = ceil(position);
++    vec2 weight = fract(position);
++    vec3 bottom = mix(classicLight(low), classicLight(vec2(high.x, low.y)), weight.x);
++    vec3 top = mix(classicLight(vec2(low.x, high.y)), classicLight(high), weight.x);
++    fragColor = vec4(mix(bottom, top, weight.y), 1.0);
++}
+diff --git a/src/main/resources/assets/viabedrock/viabedrock.yml b/src/main/resources/assets/viabedrock/viabedrock.yml
+index ee22c0a46834b86db79d1fa36dfb1de33fe30595..0a26f1a2f69e7eba52dc18f956e834d99bbdac25 100644
+--- a/src/main/resources/assets/viabedrock/viabedrock.yml
++++ b/src/main/resources/assets/viabedrock/viabedrock.yml
+@@ -1,5 +1,6 @@
+ # Reconnect after changing presentation. "native" keeps add-on negotiation and existing Java fallbacks.
+ # "java" keeps Java lighting. "bedrock" and "enhanced" use classic lighting on stock Java.
++# "enhanced" also overrides the Java 26.4 lightmap shader. Use "bedrock" if another pack changes shaders.
+ presentation: "native"
+ 
+ # Controls blob caching (Reduces network usage and loading time), Valid options: "disabled", "memory", "disk"
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCacheTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCacheTest.java
+index 7fdc6cdf3e8d0369810376f1e7faf4baff24569e..8a8f91df2d0de47e112c69938bfb18a41c87c78a 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCacheTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCacheTest.java
+@@ -27,6 +27,7 @@ import net.raphimc.viabedrock.api.resourcepack.content.Content;
+ import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
+ import net.raphimc.viabedrock.protocol.provider.impl.InMemoryResourcePackProvider;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
+ import net.raphimc.viabedrock.platform.ViaBedrockConfig;
+ import org.junit.jupiter.api.Test;
+ import org.junit.jupiter.api.io.TempDir;
+@@ -64,6 +65,13 @@ class ConvertedResourcePackCacheTest {
+     @TempDir
+     Path directory;
+ 
++    @Test
++    void neverReusesAnEnhancedShaderPackForOrdinaryClients() {
++        final String enhanced = ConvertedResourcePackCache.fingerprint(ResourcePackStorage.empty(Presentation.ENHANCED));
++        assertNotEquals(enhanced, ConvertedResourcePackCache.fingerprint(ResourcePackStorage.empty(Presentation.BEDROCK)));
++        assertNotEquals(enhanced, ConvertedResourcePackCache.fingerprint(ResourcePackStorage.empty(Presentation.NATIVE)));
++    }
++
+     @Test
+     void uiIdentityReadsOnlyMetadataFromMemoryAndDiskPacks() throws Exception {
+         final var output = new ByteArrayOutputStream();
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ClassicPackTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ClassicPackTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..766769744dfdd7c170ac642c69a612f7a3681c5d
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ClassicPackTest.java
+@@ -0,0 +1,50 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.rewriter;
++
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import java.util.Set;
++import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class ClassicPackTest {
++
++    @Test
++    void onlyEnhancedReplacesTheCoreShaderAndBothStockModesSuppressTheVignette() throws InterruptedException {
++        for (Presentation presentation : Presentation.values()) {
++            final var output = ResourcePackRewriter.bedrockToJava(ResourcePackStorage.empty(presentation));
++            final var overrides = Set.copyOf(output.getFilesDeep("assets/minecraft/shaders/", ""));
++            assertEquals(presentation == Presentation.ENHANCED ? Set.of("assets/minecraft/shaders/core/lightmap.fsh") : Set.of(), overrides);
++            final var vignette = output.getImage("assets/minecraft/textures/misc/vignette.png");
++            if (presentation == Presentation.BEDROCK || presentation == Presentation.ENHANCED) {
++                assertEquals(0, vignette.getImage().getRGB(0, 0));
++            } else {
++                assertNull(vignette);
++            }
++            final byte[] shader = output.get("assets/minecraft/shaders/core/lightmap.fsh");
++            if (presentation == Presentation.ENHANCED) {
++                assertTrue(shader.length > 0);
++            } else {
++                assertNull(shader);
++            }
++        }
++    }
++
++}

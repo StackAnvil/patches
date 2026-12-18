@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:33:18 +0100
+Subject: [PATCH] feat(entities): animate custom item displays in place
+
+Keep a Java display for each visible render-controller slot and send
+only changed metadata. This preserves movement across texture changes,
+avoids rebuilding items during scale changes and removes unused parts
+when a controller stops drawing. Retire displays on native handoff.
+
+Match the existing BedrockActorRenderTypes lightCoords rule for the
+Bedrock ignore_lighting flag with the Java 26.4 brightness override.
+Reset it to inherited world light on the reverse transition. Keep the
+nonluminous paper carrier so dynamic-light mods see no held light.
+Per-bone material lighting remains with the native renderer.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
+index 5c9f0d012e88f2f6602142dd8a064850f2d7b054..915f99d513d51fa7b749cbd48407186e26a018ac 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
+@@ -58,6 +58,8 @@ import org.redlance.mocha.runtime.value.Value;
+ 
+ import java.io.IOException;
+ import java.util.*;
++import java.util.function.Supplier;
++import java.util.function.ToIntFunction;
+ import java.util.logging.Level;
+ 
+ public class CustomEntity extends Entity {
+@@ -125,8 +127,7 @@ public class CustomEntity extends Entity {
+     public void tick() {
+         super.tick();
+         if (this.spawned && this.evaluateRenderControllerChange()) {
+-            this.despawn();
+-            this.spawn();
++            this.syncModels();
+         }
+     }
+ 
+@@ -136,7 +137,7 @@ public class CustomEntity extends Entity {
+ 
+         if (!this.spawned) {
+             this.evaluateRenderControllerChange();
+-            this.spawn();
++            this.syncModels();
+         } else {
+             this.partEntities.forEach(ItemDisplayEntity::updatePositionAndRotation);
+         }
+@@ -165,15 +166,13 @@ public class CustomEntity extends Entity {
+         super.onEntityDataChanged();
+ 
+         if (this.evaluateRenderControllerChange()) {
+-            this.despawn();
+-            this.spawn();
++            this.syncModels();
+         }
+     }
+ 
+     public void refreshNativeRenderer() {
+         if (this.spawned && this.nativeRendererAvailable()) {
+-            this.despawn();
+-            this.spawn();
++            this.syncModels();
+         }
+     }
+ 
+@@ -193,13 +192,15 @@ public class CustomEntity extends Entity {
+         payload.send(BedrockProtocol.class);
+     }
+ 
+-    private void spawn() {
++    private void syncModels() {
+         this.spawned = true;
+         if (this.nativeRendererAvailable()) {
++            this.removePartsFrom(0);
+             this.sendNativeState(new NativeCustomEntityMessage.Snapshot(this.javaUuid(), this.entityDefinition.identifier(), this.scale(), this.models));
+             return;
+         }
+         if (this.models.isEmpty()) {
++            this.removePartsFrom(0);
+             return;
+         }
+ 
+@@ -207,61 +208,76 @@ public class CustomEntity extends Entity {
+         final ResourcePackStorage resourcePackStorage = this.user.get(ResourcePackStorage.class);
+         final ChannelStorage channelStorage = this.user.get(ChannelStorage.class);
+         if (channelStorage.hasChannel(ViaBedrockUtilityInterface.CONFIRM_CHANNEL)) {
++            this.removePartsFrom(0);
+             ViaBedrockUtilityInterface.spawnCustomEntity(this.user, this.javaUuid(), this.entityDefinition.identifier(), this.entityData());
+             return;
+         }
+ 
++        int index = 0;
+         for (EvaluatedModel model : this.models) {
+-            final String converterKey = this.entityDefinition.identifier() + "_" + model.key();
+-            if (!resourcePackStorage.getConverterData().containsKey("ce_" + converterKey + "_scale")) {
++            final String key = "ce_" + this.entityDefinition.identifier() + "_" + model.key() + "_scale";
++            if (!(resourcePackStorage.getConverterData().get(key) instanceof Number fitted)) {
+                 continue;
+             }
+-
+-            final ItemDisplayEntity partEntity = new ItemDisplayEntity(entityTracker.getNextJavaEntityId());
+-            this.partEntities.add(partEntity);
+-            final List<EntityData> javaEntityData = new ArrayList<>();
+-
+-            final StructuredDataContainer data = ProtocolConstants.createStructuredDataContainer();
+-            data.set(StructuredDataKey.ITEM_MODEL, CustomEntityResourceRewriter.getItemModel(this.entityDefinition.identifier()));
+-            data.set(StructuredDataKey.CUSTOM_MODEL_DATA1_21_4, CustomEntityResourceRewriter.getCustomModelData(model.key()));
+-            final StructuredItem item = new StructuredItem(BedrockProtocol.MAPPINGS.getJavaItems().get("minecraft:paper"), 1, data);
+-            javaEntityData.add(new EntityData(partEntity.getJavaEntityDataIndex(EntityDataFields.ITEM_STACK), VersionedTypes.V26_4.entityDataTypes.itemType, item));
+-
+-            final float scale = ((Number) resourcePackStorage.getConverterData().get("ce_" + converterKey + "_scale")).floatValue() * this.scale();
+-            javaEntityData.add(new EntityData(partEntity.getJavaEntityDataIndex(EntityDataFields.SCALE), VersionedTypes.V26_4.entityDataTypes.vector3FType, new Vector3f(scale, scale, scale)));
+-            javaEntityData.add(new EntityData(partEntity.getJavaEntityDataIndex(EntityDataFields.TRANSLATION), VersionedTypes.V26_4.entityDataTypes.vector3FType, new Vector3f(0F, scale * 0.5F, 0F)));
+-
+-            final PacketWrapper addEntity = PacketWrapper.create(ClientboundPackets26_4.ADD_ENTITY, this.user);
+-            addEntity.write(Types.VAR_INT, partEntity.javaId()); // entity id
+-            addEntity.write(Types.UUID, partEntity.javaUuid()); // uuid
+-            addEntity.write(Types.VAR_INT, partEntity.javaType().getId()); // type id
+-            addEntity.write(Types.DOUBLE, (double) this.position.x()); // x
+-            addEntity.write(Types.DOUBLE, (double) this.position.y()); // y
+-            addEntity.write(Types.DOUBLE, (double) this.position.z()); // z
+-            addEntity.write(Types.LOW_PRECISION_VECTOR, Vector3d.ZERO); // velocity
+-            addEntity.write(Types.BYTE, MathUtil.float2Byte(this.rotation.x())); // pitch
+-            addEntity.write(Types.BYTE, MathUtil.float2Byte(this.rotation.y())); // yaw
+-            addEntity.write(Types.BYTE, MathUtil.float2Byte(this.rotation.z())); // head yaw
+-            addEntity.write(Types.VAR_INT, 0); // data
+-            addEntity.send(BedrockProtocol.class);
+-
+-            final PacketWrapper setEntityData = PacketWrapper.create(ClientboundPackets26_4.SET_ENTITY_DATA, this.user);
+-            setEntityData.write(Types.VAR_INT, partEntity.javaId()); // entity id
+-            setEntityData.write(VersionedTypes.V26_4.entityDataList, javaEntityData); // entity data
+-            setEntityData.send(BedrockProtocol.class);
++            final float scale = fitted.floatValue() * this.scale();
++            if (!Float.isFinite(scale)) {
++                continue;
++            }
++            // Reuse the display while a controller animates its texture or scale.
++            if (index == this.partEntities.size()) {
++                final ItemDisplayEntity part = new ItemDisplayEntity(entityTracker.getNextJavaEntityId());
++                this.partEntities.add(part);
++                this.spawnPart(part);
++            }
++            final ItemDisplayEntity part = this.partEntities.get(index++);
++            final DisplayState next = new DisplayState(model.key(), scale, model.ignoreLighting());
++            final List<EntityData> changes = next.changes(part.display, part::getJavaEntityDataIndex, () -> this.displayItem(model.key()));
++            if (!changes.isEmpty()) {
++                final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_4.SET_ENTITY_DATA, this.user);
++                packet.write(Types.VAR_INT, part.javaId());
++                packet.write(VersionedTypes.V26_4.entityDataList, changes);
++                packet.send(BedrockProtocol.class);
++                part.display = next;
++            }
+         }
++        this.removePartsFrom(index);
++    }
++
++    private StructuredItem displayItem(final String key) {
++        final StructuredDataContainer data = ProtocolConstants.createStructuredDataContainer();
++        data.set(StructuredDataKey.ITEM_MODEL, CustomEntityResourceRewriter.getItemModel(this.entityDefinition.identifier()));
++        data.set(StructuredDataKey.CUSTOM_MODEL_DATA1_21_4, CustomEntityResourceRewriter.getCustomModelData(key));
++        return new StructuredItem(BedrockProtocol.MAPPINGS.getJavaItems().get("minecraft:paper"), 1, data);
++    }
++
++    private void spawnPart(final ItemDisplayEntity part) {
++        final PacketWrapper addEntity = PacketWrapper.create(ClientboundPackets26_4.ADD_ENTITY, this.user);
++        addEntity.write(Types.VAR_INT, part.javaId()); // entity id
++        addEntity.write(Types.UUID, part.javaUuid()); // uuid
++        addEntity.write(Types.VAR_INT, part.javaType().getId()); // type id
++        addEntity.write(Types.DOUBLE, (double) this.position.x()); // x
++        addEntity.write(Types.DOUBLE, (double) this.position.y()); // y
++        addEntity.write(Types.DOUBLE, (double) this.position.z()); // z
++        addEntity.write(Types.LOW_PRECISION_VECTOR, Vector3d.ZERO); // velocity
++        addEntity.write(Types.BYTE, MathUtil.float2Byte(this.rotation.x())); // pitch
++        addEntity.write(Types.BYTE, MathUtil.float2Byte(this.rotation.y())); // yaw
++        addEntity.write(Types.BYTE, MathUtil.float2Byte(this.rotation.z())); // head yaw
++        addEntity.write(Types.VAR_INT, 0); // data
++        addEntity.send(BedrockProtocol.class);
+     }
+ 
+     private void despawn() {
+         this.spawned = false;
+-        final int[] entityIds = new int[this.partEntities.size()];
+-        for (int i = 0; i < this.partEntities.size(); i++) {
+-            entityIds[i] = this.partEntities.get(i).javaId();
+-        }
+-        this.partEntities.clear();
+-        if (entityIds.length == 0) {
++        this.removePartsFrom(0);
++    }
++
++    private void removePartsFrom(final int first) {
++        if (first == this.partEntities.size()) {
+             return;
+         }
++        final List<ItemDisplayEntity> removed = this.partEntities.subList(first, this.partEntities.size());
++        final int[] entityIds = removed.stream().mapToInt(Entity::javaId).toArray();
++        removed.clear();
+         final PacketWrapper removeEntities = PacketWrapper.create(ClientboundPackets26_4.REMOVE_ENTITIES, this.user);
+         removeEntities.write(Types.VAR_INT_ARRAY_PRIMITIVE, entityIds); // entity ids
+         removeEntities.send(BedrockProtocol.class);
+@@ -413,8 +429,30 @@ public class CustomEntity extends Entity {
+         }
+     }
+ 
++    record DisplayState(String key, float scale, boolean ignoreLighting) {
++
++        List<EntityData> changes(final DisplayState previous, final ToIntFunction<String> field, final Supplier<StructuredItem> item) {
++            final var types = VersionedTypes.V26_4.entityDataTypes;
++            final List<EntityData> changes = new ArrayList<>();
++            if (previous == null || !this.key.equals(previous.key)) {
++                changes.add(new EntityData(field.applyAsInt(EntityDataFields.ITEM_STACK), types.itemType, item.get()));
++            }
++            if (previous == null || this.scale != previous.scale) {
++                changes.add(new EntityData(field.applyAsInt(EntityDataFields.SCALE), types.vector3FType, new Vector3f(this.scale, this.scale, this.scale)));
++                changes.add(new EntityData(field.applyAsInt(EntityDataFields.TRANSLATION), types.vector3FType, new Vector3f(0F, this.scale * 0.5F, 0F)));
++            }
++            if (this.ignoreLighting != (previous != null && previous.ignoreLighting)) {
++                // -1 restores world light when an unlit controller yields to a lit one.
++                changes.add(new EntityData(field.applyAsInt(EntityDataFields.BRIGHTNESS_OVERRIDE), types.varIntType, this.ignoreLighting ? 15 << 4 | 15 << 20 : -1));
++            }
++            return changes;
++        }
++    }
++
+     private class ItemDisplayEntity extends Entity {
+ 
++        private DisplayState display;
++
+         ItemDisplayEntity(final int javaId) {
+             super(CustomEntity.this.user, 0L, 0L, null, javaId, UUID.randomUUID(), EntityTypes26_4.ITEM_DISPLAY);
+         }
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/CustomEntityDisplayTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/CustomEntityDisplayTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1d3b4ad30b727d8120df70d04fd6f0ba1d872c51
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/CustomEntityDisplayTest.java
+@@ -0,0 +1,55 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.api.model.entity;
++
++import com.viaversion.viaversion.api.minecraft.Vector3f;
++import com.viaversion.viaversion.api.minecraft.data.StructuredDataContainer;
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import com.viaversion.viaversion.api.minecraft.item.StructuredItem;
++import net.raphimc.viabedrock.api.model.entity.CustomEntity.DisplayState;
++import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class CustomEntityDisplayTest {
++
++    private static final List<String> FIELDS = List.of(EntityDataFields.ITEM_STACK, EntityDataFields.SCALE,
++            EntityDataFields.TRANSLATION, EntityDataFields.BRIGHTNESS_OVERRIDE);
++
++    @BeforeAll
++    static void initializeStructuredDataKeys() throws Exception {
++        Class.forName("com.viaversion.viaversion.api.minecraft.data.StructuredDataKey");
++    }
++
++    @Test
++    void textureAnimationRetainsPoseAndRestoresWorldLightWhenTheControllerChanges() {
++        final var frame = new DisplayState("idle", 2F, true);
++        final var item = new StructuredItem(1, 1, new StructuredDataContainer());
++        final var initial = frame.changes(null, FIELDS::indexOf, () -> item);
++        assertEquals(0xF000F0, (int) initial.getLast().value());
++        final var lit = new DisplayState("walk", 2F, false);
++        final var changes = lit.changes(frame, FIELDS::indexOf, () -> item);
++        assertEquals(List.of(0, 3), changes.stream().map(EntityData::id).toList());
++        assertSame(item, changes.getFirst().value());
++        assertEquals(-1, (int) changes.getLast().value());
++        assertTrue(lit.changes(lit, FIELDS::indexOf, () -> fail("Unexpected item rebuild")).isEmpty());
++    }
++
++    @Test
++    void scaleUpdatesKeepTheFeetAnchoredWithoutResendingTheItem() {
++        final var frame = new DisplayState("idle", 2F, false);
++        final var larger = new DisplayState("idle", 3F, false);
++        final var changes = larger.changes(frame, FIELDS::indexOf, () -> fail("Unexpected item rebuild"));
++        assertEquals(List.of(1, 2), changes.stream().map(EntityData::id).toList());
++        assertEquals(new Vector3f(3F, 3F, 3F), changes.getFirst().value());
++        assertEquals(new Vector3f(0F, 1.5F, 0F), changes.getLast().value());
++    }
++
++}

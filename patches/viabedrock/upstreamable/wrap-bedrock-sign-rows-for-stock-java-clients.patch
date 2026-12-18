@@ -1,0 +1,472 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 22:37:34 +0100
+Subject: [PATCH] feat(signs): wrap Bedrock sign rows for stock Java clients
+
+Bedrock 1.26.60.5 lays out four rows of 89 or 60 units before
+drawing (0x146a7f670, 0x140e69dd0). Follow the word and space rules,
+wide-script exclusions (0x140e6bbc0), and locale switch (0x14049f470)
+used by the add-on sign renderer. Measure the accepted Java bitmap
+providers, including overrides, and defer unknown glyphs to the client.
+
+Keep the wire source separate from these presentation rows. Send the
+original translation before opening the sign editor so display hyphens
+are never treated as authored content. The native presentation keeps
+its client-side layout, lighting and exact client font metrics.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
+index 96e1116e0026a3b85ad73c80bb4c47eec8da3f9e..a16a7522aa265b68d83fb74bd918d5c88ceefea2 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/JsonUiProgram.java
+@@ -217,6 +217,10 @@ public final class JsonUiProgram {
+         return Collections.unmodifiableMap(result);
+     }
+ 
++    public int bitmapAdvance(final int codePoint) {
++        return this.fonts.bitmapAdvance(codePoint);
++    }
++
+     public Map<String, byte[]> bitmapFontResources() {
+         return this.fonts.bitmapResources();
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBitmapFonts.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBitmapFonts.java
+index 425d74cdb1429e2886803036b78c59795e3349d4..244c46e7de8e71e872e9b5da25189cf11da912a7 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBitmapFonts.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBitmapFonts.java
+@@ -32,6 +32,10 @@ final class UiBitmapFonts {
+     private final Map<String, UnicodePage> unicode = new LinkedHashMap<>();
+     private Converted converted;
+ 
++    int advance(final int codePoint) {
++        return Character.isBmpCodePoint(codePoint) ? this.converted().advances()[codePoint] : 0;
++    }
++
+     void load(final Map<String, byte[]> layer) {
+         this.load(layer, false);
+     }
+@@ -77,6 +81,8 @@ final class UiBitmapFonts {
+ 
+     private Converted convert() {
+         final StringBuilder available = new StringBuilder();
++        final short[] advances = new short[65536];
++        advances[' '] = 4;
+         final Map<String, byte[]> result = new LinkedHashMap<>();
+         for (final String family : new String[] {"default8", "ascii_sga"}) {
+             final JsonArray providers = new JsonArray();
+@@ -165,6 +171,7 @@ final class UiBitmapFonts {
+                         controlProviders.add(controls);
+                     }
+                     if (family.equals("default8")) {
++                        measure(advances, image, chars, renderHeight);
+                         for (final var row : chars) {
+                             row.getAsString().chars().filter(character -> character != 0).forEach(character -> available.append((char) character));
+                         }
+@@ -178,9 +185,9 @@ final class UiBitmapFonts {
+                 final JsonArray unicodeProviders = new JsonArray();
+                 final JsonObject space = new JsonObject();
+                 space.addProperty("type", "space");
+-                final JsonObject advances = new JsonObject();
+-                advances.addProperty(" ", 4);
+-                space.add("advances", advances);
++                final JsonObject spaceAdvances = new JsonObject();
++                spaceAdvances.addProperty(" ", 4);
++                space.add("advances", spaceAdvances);
+                 unicodeProviders.add(space);
+                 this.unicode.forEach((path, source) -> {
+                     final byte[] bytes = source.bytes();
+@@ -226,6 +233,7 @@ final class UiBitmapFonts {
+                         // Keep named Unicode labels and private-use icons available in Java mode.
+                         if (!source.keepJavaFont() || page >= 0xE0 && page <= 0xF8) {
+                             providers.add(provider);
++                            measure(advances, image, chars, height);
+                         }
+                         unicodeProviders.add(provider);
+                     } catch (final IOException | RuntimeException ignored) {
+@@ -245,7 +253,32 @@ final class UiBitmapFonts {
+                         definition.toString().getBytes(StandardCharsets.UTF_8));
+             }
+         }
+-        return new Converted(Collections.unmodifiableMap(result), available.toString());
++        return new Converted(Collections.unmodifiableMap(result), available.toString(), advances);
++    }
++
++    // Stock Java measures the rightmost occupied column, including the left bearing.
++    private static void measure(final short[] advances, final BufferedImage image, final JsonArray chars, final int height) {
++        final int cellWidth = image.getWidth() / COLUMNS;
++        final int cellHeight = image.getHeight() / chars.size();
++        for (int row = 0; row < chars.size(); row++) {
++            final String glyphs = chars.get(row).getAsString();
++            for (int column = 0; column < COLUMNS; column++) {
++                final char glyph = glyphs.charAt(column);
++                if (glyph == 0 || advances[glyph] != 0) {
++                    continue;
++                }
++                int width = cellWidth;
++                search:
++                for (; width > 0; width--) {
++                    for (int y = 0; y < cellHeight; y++) {
++                        if (image.getRGB(column * cellWidth + width - 1, row * cellHeight + y) >>> 24 != 0) {
++                            break search;
++                        }
++                    }
++                }
++                advances[glyph] = (short) (Math.round((float) width * height / cellHeight) + 1);
++            }
++        }
+     }
+ 
+     private static BufferedImage image(final byte[] bytes) throws IOException {
+@@ -298,7 +331,7 @@ final class UiBitmapFonts {
+         return (int) number;
+     }
+ 
+-    private record Converted(Map<String, byte[]> resources, String characters) { }
++    private record Converted(Map<String, byte[]> resources, String characters, short[] advances) { }
+ 
+     private record UnicodePage(byte[] bytes, boolean keepJavaFont) { }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFonts.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFonts.java
+index a1e74544bebed0387537d19cfe39ef364b31d1bf..fbadd0afb17ec1329ec804c6b5d25071c786a951 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFonts.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/UiFonts.java
+@@ -417,6 +417,10 @@ final class UiFonts {
+         return null;
+     }
+ 
++    int bitmapAdvance(final int codePoint) {
++        return this.bitmaps.advance(codePoint);
++    }
++
+     Map<String, byte[]> bitmapResources() {
+         return this.bitmaps.resources();
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index a998ea27d5c16c9469d2d9ace573a92f218c9d91..21d29f8415ab27026cf226aa895dddcea288f506 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -74,6 +74,7 @@ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.provider.CameraRotationProvider;
+ import net.raphimc.viabedrock.protocol.provider.EmoteProvider;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
++import net.raphimc.viabedrock.protocol.rewriter.blockentity.SignBlockEntityRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.GameTypeRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.item.AdventureModeBlocks;
+@@ -535,6 +536,7 @@ public final class ClientPlayerPackets {
+             protected void register() {
+                 map(BedrockTypes.BLOCK_POSITION, Types.BLOCK_POSITION1_14); // position
+                 map(Types.BOOLEAN, Types.VAR_INT, b -> b ? 1 : 0); // sign text slot
++                handler(wrapper -> SignBlockEntityRewriter.prepareEditor(wrapper.user(), wrapper.get(Types.BLOCK_POSITION1_14, 0)));
+             }
+         });
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockEntityRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockEntityRewriter.java
+index 276925e13822b2d8a48fe0bca6b29149100a6607..4cff0481199b2c1e0e1f3924e3e1de98efe0336b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockEntityRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/BlockEntityRewriter.java
+@@ -82,7 +82,7 @@ public final class BlockEntityRewriter {
+         BLOCK_ENTITY_REWRITERS.put(CustomBlockTags.ENDER_CHEST, NOOP_REWRITER);
+         BLOCK_ENTITY_REWRITERS.put(CustomBlockTags.FLOWER_POT, new FlowerPotBlockEntityRewriter());
+         BLOCK_ENTITY_REWRITERS.put(CustomBlockTags.FURNACE, new FurnaceBlockEntityRewriter());
+-        BLOCK_ENTITY_REWRITERS.put(CustomBlockTags.HANGING_SIGN, new SignBlockEntityRewriter());
++        BLOCK_ENTITY_REWRITERS.put(CustomBlockTags.HANGING_SIGN, new SignBlockEntityRewriter(true));
+         BLOCK_ENTITY_REWRITERS.put(CustomBlockTags.HOPPER, new HopperBlockEntityRewriter());
+         BLOCK_ENTITY_REWRITERS.put(CustomBlockTags.ITEM_FRAME, NULL_REWRITER);
+         BLOCK_ENTITY_REWRITERS.put(CustomBlockTags.JIGSAW, new JigsawBlockEntityRewriter());
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriter.java
+index 046030b80460e349b1db2ae1859c02d16317e912..b06f25a60f0429a198bf2822c6e47d68502d4648 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriter.java
+@@ -19,12 +19,20 @@ package net.raphimc.viabedrock.protocol.rewriter.blockentity;
+ 
+ import com.viaversion.nbt.tag.*;
+ import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
+ import com.viaversion.viaversion.api.minecraft.blockentity.BlockEntity;
+ import com.viaversion.viaversion.api.minecraft.blockentity.BlockEntityImpl;
+ import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
+ import net.lenni0451.mcstructs_bedrock.text.utils.BedrockTextUtils;
+ import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
++import net.raphimc.viabedrock.api.util.PacketFactory;
+ import net.raphimc.viabedrock.api.util.TextUtil;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.data.generated.bedrock.CustomBlockTags;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
++import net.raphimc.viabedrock.protocol.storage.ClientSettingsStorage;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ import net.raphimc.viabedrock.protocol.data.enums.DyeColor;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockEntityRewriter;
+ 
+@@ -41,6 +49,16 @@ public class SignBlockEntityRewriter implements BlockEntityRewriter.Rewriter {
+     /** False when Bedrock starts each drawn row without the formatting of the rows before it. */
+     public static final String PERSIST_FORMATTING_TAG = "viabedrock:persist_formatting";
+ 
++    private final boolean hanging;
++
++    public SignBlockEntityRewriter() {
++        this(false);
++    }
++
++    public SignBlockEntityRewriter(final boolean hanging) {
++        this.hanging = hanging;
++    }
++
+     public static void upgradeData(final CompoundTag data) {
+         if (data.get("Text1") instanceof StringTag) {
+             final StringBuilder textBuilder = new StringBuilder();
+@@ -126,27 +144,56 @@ public class SignBlockEntityRewriter implements BlockEntityRewriter.Rewriter {
+ 
+     @Override
+     public BlockEntity toJava(final UserConnection user, final BedrockBlockEntity bedrockBlockEntity) {
++        final ResourcePackStorage packs = user == null ? null : user.get(ResourcePackStorage.class);
++        final StockSignLayout layout;
++        if (packs != null && packs.getPresentation().usesStockBedrock() && packs.isLoadedOnJavaClient()) {
++            final ClientSettingsStorage settings = user.get(ClientSettingsStorage.class);
++            layout = new StockSignLayout(this.hanging, settings == null ? "" : settings.locale(), packs.getJsonUiProgram()::bitmapAdvance);
++        } else {
++            layout = null;
++        }
++        return this.translate(bedrockBlockEntity, layout);
++    }
++
++    /** Never seed the editor with line breaks or hyphens inserted for display. */
++    public static void prepareEditor(final UserConnection user, final BlockPosition position) {
++        final ResourcePackStorage packs = user.get(ResourcePackStorage.class);
++        if (!packs.getPresentation().usesStockBedrock() || !packs.isLoadedOnJavaClient()) {
++            return;
++        }
++        final ChunkTracker chunks = user.get(ChunkTracker.class);
++        final BedrockBlockEntity entity = chunks.getBlockEntity(position);
++        final String tag = user.get(BlockStateRewriter.class).tag(chunks.getBlockState(position));
++        if (entity != null && (CustomBlockTags.SIGN.equals(tag) || CustomBlockTags.HANGING_SIGN.equals(tag))) {
++            final BlockEntity original = new SignBlockEntityRewriter().translate(entity, null);
++            PacketFactory.sendJavaBlockEntityData(user, position, original.withTypeId(BedrockProtocol.MAPPINGS.getJavaBlockEntities().get(tag)));
++        }
++    }
++
++    BlockEntity translate(final BedrockBlockEntity bedrockBlockEntity, final StockSignLayout layout) {
+         final CompoundTag bedrockTag = bedrockBlockEntity.tag().copy();
+         upgradeData(bedrockTag);
+         final CompoundTag javaTag = new CompoundTag();
+ 
+         if (bedrockTag.get("FrontText") instanceof CompoundTag frontText) {
+-            javaTag.put("front_text", this.translateText(frontText));
++            javaTag.put("front_text", this.translateText(frontText, layout));
+         }
+         if (bedrockTag.get("BackText") instanceof CompoundTag backText) {
+-            javaTag.put("back_text", this.translateText(backText));
++            javaTag.put("back_text", this.translateText(backText, layout));
+         }
+         this.copy(bedrockTag, javaTag, "IsWaxed", "is_waxed", ByteTag.class);
+ 
+         return new BlockEntityImpl(bedrockBlockEntity.packedXZ(), bedrockBlockEntity.y(), -1, javaTag);
+     }
+ 
+-    private CompoundTag translateText(final CompoundTag bedrockText) {
++    private CompoundTag translateText(final CompoundTag bedrockText, final StockSignLayout layout) {
+         final CompoundTag javaText = new CompoundTag();
+ 
+-        final String text = truncateUtf8(bedrockText.getString("Text", ""), MAX_TEXT_BYTES);
++        final String original = truncateUtf8(bedrockText.getString("Text", ""), MAX_TEXT_BYTES);
++        final boolean persist = bedrockText.get("PersistFormatting") instanceof ByteTag flag && flag.asByte() != 0;
++        final String text = layout == null ? original : layout.wrap(original, persist);
+         final List<TextComponent> components = new ArrayList<>();
+-        if (bedrockText.get("PersistFormatting") instanceof ByteTag persistFormatting && persistFormatting.asByte() != 0) {
++        if (persist) {
+             for (String line : BedrockTextUtils.split(text, "\n")) {
+                 components.add(TextUtil.stringToTextComponent(line));
+             }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StockSignLayout.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StockSignLayout.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac9641098f8ee0da64c1db6bd44f1f1e75cf2f04
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/StockSignLayout.java
+@@ -0,0 +1,124 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2026 RK_01/RaphiMC and contributors
++ * SPDX-License-Identifier: GPL-3.0-or-later
++ */
++package net.raphimc.viabedrock.protocol.rewriter.blockentity;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Locale;
++import java.util.Set;
++import java.util.function.IntUnaryOperator;
++
++/** Insert display breaks before Java clips each of the four sign rows. */
++record StockSignLayout(int width, boolean hyphenate, IntUnaryOperator advance) {
++
++    private static final Set<String> NO_HYPHENS = Set.of("ja_jp", "ko_kr", "zh_cn", "zh_tw");
++
++    StockSignLayout(final boolean hanging, final String language, final IntUnaryOperator advance) {
++        this(hanging ? 60 : 89, !NO_HYPHENS.contains(language.toLowerCase(Locale.ROOT)), advance);
++    }
++
++    String wrap(final String text, final boolean persist) {
++        final List<String> rows = new ArrayList<>(4);
++        boolean bold = false;
++        for (final String line : text.split("\n", -1)) {
++            if (rows.size() == 4) {
++                break;
++            }
++            final List<Glyph> glyphs = new ArrayList<>();
++            int start = 0;
++            for (int i = 0; i < line.length(); ) {
++                final int point = line.codePointAt(i);
++                i += Character.charCount(point);
++                if (point == '§' && i < line.length()) {
++                    final char code = Character.toLowerCase(line.charAt(i++));
++                    if (code == 'l' || code == 'r') {
++                        bold = code == 'l';
++                    }
++                    continue;
++                }
++                final int units = this.advance.applyAsInt(point);
++                if (units == 0) {
++                    // A client fallback font owns this glyph. Its width is unknown here.
++                    return text;
++                }
++                glyphs.add(new Glyph(point, start, i, units + (bold ? 1 : 0)));
++                start = i;
++            }
++            if (!persist) {
++                bold = false;
++            }
++            if (glyphs.isEmpty()) {
++                rows.add(line);
++                continue;
++            }
++            int first = 0;
++            while (first < glyphs.size() && rows.size() < 4) {
++                int end = first;
++                int used = 0;
++                int word = first;
++                while (end < glyphs.size() && used + glyphs.get(end).units <= this.width) {
++                    final Glyph glyph = glyphs.get(end++);
++                    used += glyph.units;
++                    if (glyph.point == ' ') {
++                        word = end;
++                    }
++                }
++                boolean hyphen = false;
++                if (end == glyphs.size()) {
++                    rows.add(line.substring(glyphs.get(first).start));
++                    break;
++                } else if (glyphs.get(end).point == ' ') {
++                    end++;
++                } else if (word > first && this.shortWord(glyphs, word)) {
++                    end = word;
++                } else if (this.hyphenate && end > first && canSplit(glyphs, end)) {
++                    final int dash = this.advance.applyAsInt('-');
++                    int split = end;
++                    while (split > first && used + dash > this.width) {
++                        used -= glyphs.get(--split).units;
++                    }
++                    if (dash > 0 && split > first && canSplit(glyphs, split)) {
++                        end = split;
++                        hyphen = true;
++                    }
++                }
++                end = Math.max(first + 1, end);
++                rows.add(line.substring(glyphs.get(first).start, glyphs.get(end - 1).end) + (hyphen ? "-" : ""));
++                first = end;
++            }
++        }
++        return String.join("\n", rows);
++    }
++
++    private boolean shortWord(final List<Glyph> glyphs, final int start) {
++        int length = 0;
++        for (int i = start; i < glyphs.size() && glyphs.get(i).point != ' '; i++) {
++            length += glyphs.get(i).units;
++        }
++        return length < this.width;
++    }
++
++    private static boolean canSplit(final List<Glyph> glyphs, final int split) {
++        final int left = glyphs.get(split - 1).point;
++        final int right = glyphs.get(split).point;
++        return left != '-' && right != '-' && left != ' ' && !wide(left) && !wide(right);
++    }
++
++    private static boolean wide(final int codePoint) {
++        return codePoint >= 0x1100 && codePoint <= 0x11FF
++                || codePoint >= 0x2329 && codePoint <= 0x232A
++                || codePoint >= 0x2E80 && codePoint <= 0xA4CF
++                || codePoint >= 0xAC00 && codePoint <= 0xD7FF
++                || codePoint >= 0xF900 && codePoint <= 0xFAFF
++                || codePoint >= 0xFE10 && codePoint <= 0xFE6F
++                || codePoint >= 0xFF01 && codePoint <= 0xFFEF
++                || codePoint >= 0x1B000 && codePoint <= 0x1B16F
++                || codePoint >= 0x20000 && codePoint <= 0x323AF;
++    }
++
++    private record Glyph(int point, int start, int end, int units) { }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBitmapFontsTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBitmapFontsTest.java
+index bfcc533ba5f719569bd9e10672ebbff45df89b0e..43d185d53210baf96ce3318f9dd8cf1626925f5a 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBitmapFontsTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/UiBitmapFontsTest.java
+@@ -23,6 +23,20 @@ import static org.junit.jupiter.api.Assertions.*;
+ 
+ final class UiBitmapFontsTest {
+ 
++    @Test
++    void signWidthsUseTheFirstBitmapProviderAtItsLogicalScale() throws IOException {
++        final var fonts = new UiBitmapFonts();
++        final var page = new BufferedImage(256, 256, BufferedImage.TYPE_INT_ARGB);
++        // A in the legacy layout is column one of row four. Its last ink lies in column ten.
++        page.setRGB(16 + 9, 64, 0xFFFFFFFF);
++        final var output = new ByteArrayOutputStream();
++        ImageIO.write(page, "png", output);
++        fonts.load(Map.of("font/default8.png", output.toByteArray(), "font/glyph_00.png", atlas(1, 0xFFFFFFFF)));
++        assertEquals(6, fonts.advance('A'));
++        assertEquals(4, fonts.advance(' '));
++        assertEquals(0, fonts.advance(0x1F600));
++    }
++
+     @Test
+     void javaTextKeepsPrivateIconsAndAcceptedServerPagesWithoutReplacingOrdinaryLetters() throws IOException {
+         final var fonts = new UiBitmapFonts();
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriterTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriterTest.java
+index f4386113ee012eb3f18ec4c9377d9c5ef153e04f..6747fb3efe00a66804ba43e2a9d8bd104192354a 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriterTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriterTest.java
+@@ -20,6 +20,33 @@ class SignBlockEntityRewriterTest {
+     private static final int BLACK = 0xFF000000;
+     private static final int BLUE = 0xFF003CFF;
+ 
++    @Test
++    void stockRowsWrapWordsWithoutChangingTheEditorSource() {
++        final var front = new CompoundTag();
++        front.putString("Text", "aaaaaaaa bbbbbbbb\nsecond\nthird\nfourth");
++        final var sign = new CompoundTag();
++        sign.put("FrontText", front);
++        final var source = new BedrockBlockEntity(new BlockPosition(0, 0, 0), sign);
++        final var rewriter = new SignBlockEntityRewriter();
++        final var layout = new StockSignLayout(false, "en_us", point -> point == ' ' ? 4 : 6);
++        final var rows = rewriter.translate(source, layout).tag().getCompoundTag("front_text").getListTag("messages");
++        assertEquals("aaaaaaaa ", text(rows.get(0)));
++        assertEquals("bbbbbbbb", text(rows.get(1)));
++        assertEquals("third", text(rows.get(3)));
++        final var editor = rewriter.translate(source, null).tag().getCompoundTag("front_text").getListTag("messages");
++        assertEquals("aaaaaaaa bbbbbbbb", text(editor.get(0)));
++        assertEquals("fourth", text(editor.get(3)));
++    }
++
++    @Test
++    void hangingSignsHyphenateOnlyInsideWordsAndRespectLocaleAndFallbackFonts() {
++        final var layout = new StockSignLayout(true, "en_us", point -> point > 65535 ? 0 : 6);
++        assertEquals("§cabcdefghi-\njkl", layout.wrap("§cabcdefghijkl", true));
++        assertEquals("abcdefghij\nkl", new StockSignLayout(true, "ja_JP", point -> 6).wrap("abcdefghijkl", true));
++        assertEquals("木".repeat(10) + "\n木", layout.wrap("木".repeat(11), false));
++        assertEquals("abcdefghijkl😀", layout.wrap("abcdefghijkl😀", true));
++    }
++
+     @Test
+     void undyedSignsKeepFormattingColorsAcrossLines() {
+         final ListTag<?> messages = frontMessages("§cRed line\nplain second\n§rnormal", BLACK);
