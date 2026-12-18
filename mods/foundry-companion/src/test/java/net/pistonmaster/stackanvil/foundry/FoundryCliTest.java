@@ -3,7 +3,6 @@ package net.pistonmaster.stackanvil.foundry;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import com.google.gson.JsonParser;
 import java.io.File;
@@ -12,15 +11,12 @@ import java.io.OutputStream;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ForkJoinPool;
@@ -51,52 +47,6 @@ class FoundryCliTest {
 
     @TempDir
     Path directory;
-
-    @Test
-    void locatesAQuotedExecutablePathCopiedFromAFileBrowser() throws IOException {
-        final Path executable = this.executableInPath();
-        final String copied = "  \"" + executable + "\"  ";
-
-        assertEquals(executable, FoundryCli.parseExecutablePath(copied));
-        assertEquals(Optional.of(executable), FoundryCli.locate(copied, null, null, WINDOWS));
-    }
-
-    @Test
-    void invalidSavedPathAllowsExecutableSetupAndReplacement() throws IOException {
-        final Path executable = this.executableInPath();
-        final String invalid = "invalid\u0000executable";
-
-        assertThrows(InvalidPathException.class, () -> FoundryCli.parseExecutablePath(invalid));
-        assertThrows(InvalidPathException.class, () -> FoundryCli.parseExecutablePath("\"" + executable));
-        assertEquals(Optional.empty(), FoundryCli.locate(invalid, null, executable.getParent().toString(), WINDOWS));
-        assertEquals(Optional.of(executable), FoundryCli.locate(executable.toString(), null, null, WINDOWS));
-    }
-
-    @Test
-    void locatesTheExecutableInAQuotedPathDirectory() throws IOException {
-        final Path executable = this.executableInPath();
-        final String path = "\"" + executable.getParent() + "\"";
-
-        assertEquals(Optional.of(executable), FoundryCli.locate(null, null, path, WINDOWS));
-    }
-
-    @Test
-    void locatesTheExecutableInAPathDirectoryEndingWithASpace() throws IOException {
-        assumeFalse(WINDOWS, "Windows directory names cannot end with a space");
-        final Path folder = Files.createDirectory(this.directory.resolve("Foundry installs "));
-        final Path executable = Files.copy(JAVA, folder.resolve("bedrock-foundry"), StandardCopyOption.COPY_ATTRIBUTES);
-        Files.createDirectory(this.directory.resolve("Foundry installs"));
-
-        assertEquals(Optional.of(executable), FoundryCli.locate(null, null, folder.toString(), false));
-    }
-
-    @Test
-    void skipsMalformedPathEntriesAndFindsTheNextExecutable() throws IOException {
-        final Path executable = this.executableInPath();
-        final String path = "invalid\u0000directory" + File.pathSeparator + executable.getParent();
-
-        assertEquals(Optional.of(executable), FoundryCli.locate(null, null, path, WINDOWS));
-    }
 
     @Test
     void listsInstalledAndUninstalledServers() throws Exception {
@@ -175,12 +125,6 @@ class FoundryCliTest {
         final HostedServer hosted = fake("run-failure").run(SERVER);
         await(() -> hosted.state() == HostedServer.State.FAILED);
         assertEquals(BEFORE_READY_FAILURE, hosted.failure());
-    }
-
-    private Path executableInPath() throws IOException {
-        final Path folder = Files.createDirectory(this.directory.resolve("Foundry installs"));
-        return Files.copy(JAVA, folder.resolve(WINDOWS ? "bedrock-foundry.exe" : "bedrock-foundry"),
-                StandardCopyOption.COPY_ATTRIBUTES);
     }
 
     private static FoundryCli fake(final String scenario, final String... arguments) throws URISyntaxException {

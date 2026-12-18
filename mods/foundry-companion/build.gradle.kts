@@ -1,9 +1,13 @@
+import java.net.URI
+import java.security.MessageDigest
+import java.util.HexFormat
+
 plugins {
     id("net.fabricmc.fabric-loom") version "1.19-SNAPSHOT"
 }
 
 group = "net.pistonmaster.stackanvil"
-version = "0.1.0"
+version = "0.2.0"
 description = "Host Bedrock Foundry servers and join them from Minecraft Java Edition."
 
 base {
@@ -67,4 +71,40 @@ tasks.jar {
 
 tasks.test {
     useJUnitPlatform()
+}
+
+// Keep native downloads out of the game. Verify both releases before expanding any archive.
+val foundryVersion = "0.2.0"
+val foundryArchives = mapOf(
+    "linux-x86_64.tar.gz" to "93de7719baab92a54041627595c435c5c86eabb7ec62223e4516b0f50862e264",
+    "windows-x86_64.zip" to "89018851c1ab69b253ceb47ee2f7a15a25ccd3b88fabd37b87a21f927eb575b4"
+)
+for ((suffix, checksum) in foundryArchives) {
+    val name = "bedrock-foundry-$foundryVersion-$suffix"
+    val archive = layout.buildDirectory.file("downloads/$name")
+    val platform = suffix.substringBefore('-')
+    val fetch = tasks.register("fetchFoundry_$platform") {
+        inputs.property("sha256", checksum)
+        outputs.file(archive)
+        doLast {
+            val url = URI.create("https://github.com/StackAnvil/BedrockFoundry/releases/download/v$foundryVersion/$name")
+            val file = archive.get().asFile
+            val bytes = url.toURL().openConnection().apply {
+                connectTimeout = 15000
+                readTimeout = 60000
+            }.getInputStream().use { it.readBytes() }
+            check(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)) == checksum) {
+                "SHA-256 mismatch for $name"
+            }
+            file.writeBytes(bytes)
+        }
+    }
+    tasks.processResources {
+        dependsOn(fetch)
+        from(if (platform == "windows") zipTree(archive) else tarTree(resources.gzip(archive))) {
+            include("*/bedrock-foundry", "*/bedrock-foundry.exe", "*/LICENSE", "*/THIRD_PARTY_NOTICES.md", "*/third-party-licenses.html")
+            includeEmptyDirs = false
+            eachFile { path = "stackanvil-foundry/$platform/${file.name}" }
+        }
+    }
 }

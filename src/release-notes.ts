@@ -124,7 +124,7 @@ export function releaseNotes({
     "",
     fileLink(downloads.companion),
     "",
-    "Adds your [Bedrock Foundry](https://github.com/StackAnvil/BedrockFoundry) servers to the ViaFabricPlus server list. It starts a server when you join it and stops it when you quit the game. Install it beside the Bedrock add-on. It needs Bedrock Foundry 0.2.0 or newer.",
+    "Adds your [Bedrock Foundry](https://github.com/StackAnvil/BedrockFoundry) servers to the ViaFabricPlus server list. It starts a server when you join it and stops it when you quit the game. Install it beside the Bedrock add-on. The companion includes Bedrock Foundry for x86-64 Windows and Linux. Select **Open Foundry** to set up a server.",
     "",
     "</details>",
     "",
