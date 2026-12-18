@@ -40,6 +40,13 @@ That list also contains the [complex gameplay](#complex-gameplay) cases and the 
 
 | Case | Java action | Bedrock result |
 | --- | --- | --- |
+| `movement-corner-place` | Aim down 60° at the southwest corner of a single block and use dirt | The block appears on the south face. |
+| `movement-wind-jump`, `movement-wind-late` | Fire straight down at takeoff or 110 ms later | The charge launches the player higher at takeoff. Both jumps end on the platform. |
+| `movement-sprint-bridge` | Sprint while placing blocks, then jump | The player crosses eight or more consecutive dirt blocks without falling. |
+| `movement-jump-bridge` | Hold Use and forward, then hold Jump | The player crosses eight or more consecutive dirt blocks and jumps twice without falling. |
+| `movement-sprint-jump`, `movement-low-ceiling` | Hold Jump while sprinting in the open or walking under a two-block ceiling | Jumps repeat every twelve ticks in the open and every ten ticks under the ceiling. |
+| `movement-diagonal-sprint`, `movement-sprint-reset` | Sprint diagonally or release forward twice while holding Sprint | Diagonal speed reaches 0.2806 blocks per tick. Sprint restarts after each release. |
+| `movement-air-knockback` | Jump forward and receive two hits seven ticks apart | Both hits reverse forward motion and lift the player above normal jump height. |
 | `movement-left`, `movement-right` | Hold A or D | The player moves at least 0.6 blocks in the requested local direction. |
 | `block-break`, `creative-block-break` | Break a dirt block in Survival or Creative | The block becomes air. |
 | `block-place` | Place a dirt block against stone | Exactly one dirt block appears next to the stone and one dirt item remains. |
@@ -142,8 +149,8 @@ Incoming-shot observations also retain player positions and velocities after lau
 The dodge assertion rejects movement that occurs only after the projectile passes.
 It rejects absent, stale, unordered, or non-finite player samples.
 The Script API reports `useDuration` as remaining ticks, not elapsed charge time.
-The movement cases retain up to 200 position, velocity, fluid, flight, and grounded frames.
-Knockback cases apply one Script API impulse four server ticks after the weapon's accepted start event.
+The movement cases retain up to 200 frames of position, velocity, fluid, flight, sprint and ground state. Jump intervals and total elapsed jump time allow one server tick of sampling variation.
+Ranged knockback cases apply one Script API impulse four server ticks after the weapon's accepted start event.
 They retain its requested force, position, and velocity before and after the call.
 Their assertions require upward and horizontal displacement during charging.
 A successful shot without that displacement cannot pass.

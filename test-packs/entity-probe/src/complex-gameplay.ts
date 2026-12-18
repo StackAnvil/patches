@@ -56,6 +56,7 @@ interface MotionObservation {
     inWater: boolean;
     flying: boolean;
     onGround: boolean;
+    sprinting: boolean;
     block: string;
     liquidDepth?: number | undefined;
   }[];
@@ -754,6 +755,7 @@ export function registerComplexGameplay(context: ProbeContext) {
           inWater: player.isInWater,
           flying: player.isFlying,
           onGround: player.isOnGround,
+          sprinting: player.isSprinting,
           block: block?.typeId ?? "unavailable",
           liquidDepth,
         });
@@ -801,6 +803,224 @@ export function registerComplexGameplay(context: ProbeContext) {
           expected: boots
             ? "Leather boots keep the player on the powder snow surface."
             : "The player sinks into powder snow.",
+        };
+      },
+    );
+  }
+
+  for (const id of [
+    "movement-sprint-jump",
+    "movement-air-knockback",
+    "movement-corner-place",
+    "movement-jump-bridge",
+    "movement-sprint-bridge",
+    "movement-wind-jump",
+    "movement-wind-late",
+    "movement-diagonal-sprint",
+    "movement-low-ceiling",
+    "movement-sprint-reset",
+  ]) {
+    define(
+      id,
+      "movement",
+      async (player) => {
+        await prepareArena(player);
+        if (id === "movement-corner-place") {
+          for (let x = -3; x <= 3; x++)
+            for (let z = -3; z <= 4; z++)
+              if (x !== 0 || z !== 0) blockAt(player.dimension, x, -1, z).setType("minecraft:air");
+          inventory(player).setItem(0, new ItemStack("minecraft:dirt", 1));
+          player.teleport(position(), { rotation: { x: 60, y: 45 } });
+          return motionFixture(player);
+        }
+        if (id.startsWith("movement-wind-")) {
+          inventory(player).setItem(0, new ItemStack("minecraft:wind_charge", 1));
+          player.teleport(position(), { rotation: { x: 90, y: 0 } });
+          return motionFixture(player);
+        }
+        const bridge = id === "movement-jump-bridge" || id === "movement-sprint-bridge";
+        const end = id === "movement-sprint-jump" ? 20 : 13;
+        const diagonal = id === "movement-diagonal-sprint";
+        for (let x = diagonal ? -9 : -1; x <= 3; x++) {
+          for (let z = 0; z <= end; z++) {
+            blockAt(player.dimension, x, -1, z).setType(
+              bridge && z > 0 ? "minecraft:air" : "minecraft:stone",
+            );
+            if (id === "movement-low-ceiling")
+              blockAt(player.dimension, x, 2, z).setType("minecraft:stone");
+            if (bridge) blockAt(player.dimension, x, -6, z).setType("minecraft:stone");
+          }
+        }
+        if (bridge) inventory(player).setItem(0, new ItemStack("minecraft:dirt", 64));
+        player.teleport(position(), { rotation: { x: bridge ? 65 : 0, y: 0 } });
+        const fixture = motionFixture(player);
+        if (id === "movement-air-knockback") {
+          // Schedule relative to takeoff so input delivery does not change the impact phase.
+          const interval = system.runInterval(() => {
+            if (fixture.closed || !player.isValid || fixture.motion.samples > 180) {
+              system.clearRun(interval);
+              return;
+            }
+            if (player.getVelocity().y < 0.4) return;
+            system.clearRun(interval);
+            for (const delay of [5, 12]) {
+              system.runTimeout(() => {
+                if (!fixture.closed && player.isValid)
+                  player.applyKnockback({ x: 0.25, z: -0.4 }, 0.35);
+              }, delay);
+            }
+          }, 1);
+        }
+        return fixture;
+      },
+      (player, fixture) => {
+        fixture.closed = true;
+        const { frames, start, error, maxY, minY } = fixture.motion;
+        const dx = player.location.x - start.x;
+        const dz = player.location.z - start.z;
+        const speed = Math.max(...frames.map((f) => Math.hypot(f.velocity.x, f.velocity.z)));
+        const starts = frames
+          .filter((f, i) => f.sprinting && !frames[i - 1]?.sprinting)
+          .map((f) => f.tick);
+        // Under a low ceiling ascent lasts a single input. The first airborne sample
+        // can already be descending, and an airborne hit is not another takeoff.
+        const jumps = frames
+          .filter((f, i) =>
+            id === "movement-low-ceiling"
+              ? !f.onGround && frames[i - 1]?.onGround && f.position.y > start.y + 0.1
+              : f.velocity.y > 0.15 &&
+                (frames[i - 1]?.velocity.y ?? 0) <= 0.1 &&
+                f.position.y < start.y + 1,
+          )
+          .map((f) => f.tick);
+        // The server can sample two client inputs in one tick. Bound the total drift as well
+        // as each interval so a consistently early or late jump still fails.
+        const cadence = (period: number) =>
+          jumps
+            .slice(1)
+            .every(
+              (tick, i) =>
+                Math.abs(tick - jumps[i]! - period) <= 1 &&
+                Math.abs(tick - jumps[0]! - (i + 1) * period) <= 1,
+            );
+        const observed = { dx, dz, speed, starts, jumps, maxY, minY, start, error };
+        const ready = !error && frames.length > 10;
+        if (id === "movement-corner-place") {
+          const south = blockAt(player.dimension, 0, -1, 1).typeId;
+          const west = blockAt(player.dimension, -1, -1, 0).typeId;
+          return {
+            passed: !error && south === "minecraft:dirt" && west === "minecraft:air",
+            observed: { south, west, error },
+            expected: "Place on the south face when aiming at the southwest corner.",
+          };
+        }
+        if (id.startsWith("movement-wind-")) {
+          const height = maxY - start.y;
+          const early = id === "movement-wind-jump";
+          // Impact can shift one input between the native and Java client clocks.
+          const inRange = early ? height > 8.8 && height < 12.4 : height > 4.2 && height < 7.4;
+          return {
+            passed:
+              ready &&
+              inRange &&
+              !inventory(player).getItem(0) &&
+              player.isOnGround &&
+              Math.abs(player.location.y - start.y) < 0.01,
+            observed: { ...observed, height },
+            expected: early
+              ? "Launch 9 to 12 blocks at takeoff and land."
+              : "Launch 4 to 7 blocks after takeoff and land.",
+          };
+        }
+        if (id === "movement-jump-bridge" || id === "movement-sprint-bridge") {
+          const sprint = id === "movement-sprint-bridge";
+          let length = 0;
+          while (
+            length < 13 &&
+            blockAt(player.dimension, 0, -1, length + 1).typeId === "minecraft:dirt"
+          )
+            length++;
+          return {
+            passed:
+              ready &&
+              length >= 8 &&
+              dz > 8 &&
+              (sprint ? starts.length > 0 && jumps.length > 0 : jumps.length >= 2) &&
+              minY >= start.y - 0.01,
+            observed: { ...observed, length },
+            expected: sprint
+              ? "Sprint and jump across eight consecutive placed blocks without falling."
+              : "Cross at least eight consecutive placed blocks with two jumps and no fall.",
+          };
+        }
+        if (id === "movement-sprint-jump") {
+          return {
+            passed:
+              ready &&
+              starts.length > 0 &&
+              dz > 12 &&
+              speed > 0.58 &&
+              jumps.length === 3 &&
+              Math.abs(maxY - start.y - 1.2522) < 0.01 &&
+              cadence(12),
+            observed,
+            expected: "Keep sprint momentum across three jumps spaced twelve ticks apart.",
+          };
+        }
+        if (id === "movement-air-knockback") {
+          // A delayed sample can already include drag. Identify the two changes in
+          // velocity instead of requiring a particular first-frame impulse magnitude.
+          const impacts = frames.filter(({ velocity }, i) => {
+            const previous = frames[i - 1]?.velocity;
+            return (
+              previous &&
+              velocity.x > previous.x &&
+              velocity.z < 0 &&
+              velocity.z < previous.z &&
+              velocity.y > previous.y + 0.15
+            );
+          });
+          return {
+            passed:
+              ready &&
+              dx > 1.4 &&
+              maxY > start.y + 2 &&
+              impacts.length === 2 &&
+              Math.abs(impacts[1]!.tick - impacts[0]!.tick - 7) <= 1,
+            observed: { ...observed, impacts },
+            expected:
+              "Two airborne hits reverse forward travel and lift the player above a normal jump.",
+          };
+        }
+        if (id === "movement-low-ceiling") {
+          return {
+            passed:
+              ready &&
+              dz > 6 &&
+              jumps.length >= 3 &&
+              cadence(10) &&
+              Math.abs(maxY - start.y - 0.2) < 0.001,
+            observed,
+            expected: "Jump every ten ticks with 0.2 blocks of overhead space.",
+          };
+        }
+        if (id === "movement-diagonal-sprint") {
+          return {
+            passed:
+              ready &&
+              dz > 5 &&
+              dx < -5 &&
+              Math.abs(dx + dz) < 0.3 &&
+              starts.length > 0 &&
+              Math.abs(speed - 0.2806) < 0.001,
+            observed,
+            expected: "Sprint diagonally at the straight sprint speed.",
+          };
+        }
+        return {
+          passed: ready && dz > 7 && starts.length === 3,
+          observed,
+          expected: "Restart sprint after both releases of forward.",
         };
       },
     );

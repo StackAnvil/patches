@@ -18,6 +18,14 @@ Prerequisites:
 
 ## Validation and remaining limits
 
+With keyboard auto-jump on, Bedrock 1.26.60.5 sprinted south from Z=0.5 toward one-block steps at Z=2 through 9. The last grounded frame before takeoff had 0.4864 to 0.7305 blocks between the player and the step. At 0.767 blocks the player still waited. The add-on uses 0.75 blocks as an estimate and keeps Java’s headroom and input checks. At Z=3 the old add-on jumped with 0.8448 blocks left and missed the brief wall contact. With the new limit, all eight takeoff ticks matched, counting from the first moving frame. The pre-jump positions differed by less than 0.000001 blocks. These controls cover straight sprints on stone.
+
+For the flight control, take off in creative mode and hover in a water column. Aim 15° above horizontal, charge a Riptide III trident for 830 ms and release it. Bedrock 1.26.60.5 and Java with the add-on both kept flight active. The server measured forward speeds of 2.898, 0.989 and 0.337 to 0.338 blocks per tick on the first three inputs. Both fell below 0.005 on the seventh.
+
+With open sky and rain, Bedrock 1.26.60.5 and the Java add-on launched a Riptide III trident at 33° above horizontal with the same vertical and forward speeds (1.635 and 2.516 blocks per tick). Releasing four inputs into a jump gave 1.717 and 2.516. During an elytra glide at 10° above horizontal, both clients kept gliding. The first boosted input moved 0.434 blocks up and 3.341 forward. Ten inputs later both moved 0.776 up and 2.838 forward.
+
+With a simulated player steering, both clients rode the rear camel seat 0.5 blocks behind the mount and 1.505 above its origin. At yaw zero, happy ghast passengers sat 1.7 blocks left, behind or right of the origin and 3.4 above it. Sneak dismounted the player beside the camel or onto the ghast's back. These comparisons use server positions and rider lists.
+
 The current full build passes with no failures: core 2,605 tests (177 skipped), add-on 1,778 (159 skipped), CubeConverter 46 and ViaProxy 4. The three new position regressions and the existing suites pass. Standalone PR applicability still requires the recorded production prerequisites.
 
 Active Bedrock worlds now process queued client packets after the whole client-tick group and before render extraction. A version-matched native receive/task control follows 319 packet handoffs and three supplied corrections: each command reaches its typed handler after the outgoing group in the same task invocation. The add-on baseline pumps before catch-up physics and applies each command between two ticks of that group. The frame integration moves the existing drain within the same requested frame. Login and Java sessions keep the original call. It adds no fixed tick delay or per-physics pump.

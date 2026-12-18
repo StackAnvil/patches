@@ -28,7 +28,11 @@ The inventory owns one even legacy ID sequence for placements and other legacy t
 Authoritative responses correct predicted counts without duplicate equipment echoes.
 Held-use swings share the target protocol factory with ordinary punches and explicit attacks, including the required hand byte.
 
+A held bridge can use a block as support before its server update arrives. Keep the preceding placement's remainder for the next placement against that block with the same hand, slot and item. Use its block state while the chunk still reports air. A smaller server count wins, and release clears the prediction. This leaves the chunk and authoritative inventory updates intact.
+
 ## Evidence and validation
+
+With Linux netem delaying each direction by 32 ms with 8 ms jitter and dropping 5% of packets, native Bedrock 1.26.60.5 crossed 10 blocks while walking and 12 while sprinting. Before the fix, a delayed slot update could send the same item count on successive placements. Repeated Java runs with both the proxy and Bedrock connections impaired crossed four 10-block bridges and four 12-block bridges without a gap or fall. The server measured the blocks and the player's minimum height.
 
 Native 1.26.60.5 and BDS 1.26.60.6 fixtures use protocol 2225.
 Fresh Survival fixtures force the native game mode and verify its HUD and inventory predictions.

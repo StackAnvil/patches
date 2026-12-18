@@ -38,6 +38,8 @@ For a forward bridge, stand on a solid edge with a block in your main hand. Aim 
 
 The survival control starts at (0.5, 221, 0.5) on stone ending at Z=0, facing south with dirt. Native Bedrock 1.26.60.5 places at (0, 220, 1) with pitches of 45°, 55° and 70° and leaves it empty at 44° and 75°. At 65°, press Use at 0 ms, forward at 60 ms and jump at 940 ms. Release jump at 2190 ms, forward at 2300 ms and Use at 2350 ms. Server block checks confirmed ten consecutive dirt blocks on native Bedrock and the Java add-on through ViaProxy with Bedrock 1.26.70.3. At 60° the clients differed on how far they continued, so the timing is approximate.
 
+On a single stone block at the same starting position, aim down 60° and use dirt. Bedrock 1.26.60.5 and the Java add-on placed south at yaw 0°, 30°, 40° and 45°, west at 50°, 60° and 90°, north at 135° and 180°, and east at −45° and −135°. The exact corners favor east, then north or south, then west. At X=0.18, Z=0.5 and yaw 40°, native still chose south at pitches of 60° and 70°. At X=0.5, Z=0.82 and yaw 50°, it still chose west. The first edge the ray crosses gives the wrong side in both cases.
+
 Adjacent build attempts establish a retained direction and next cell.
 For a block hit, test the visible ray segment against that cell before dispatching use.
 If it intersects, use the retained support and face while keeping the original world hit location.

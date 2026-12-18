@@ -1034,6 +1034,90 @@ async function driveGameplay(
       await Bun.sleep(350);
       return;
     }
+    case "movement-sprint-jump": {
+      await uiTimeline(ui, [
+        "0:press:Control_L",
+        "30:press:w",
+        "150:press:space",
+        "1850:release:space",
+        "1900:release:w",
+        "1950:release:Control_L",
+      ]);
+      return;
+    }
+    case "movement-corner-place": {
+      await uiTimeline(ui, ["0:press:right", "150:release:right"]);
+      return;
+    }
+    case "movement-wind-jump":
+    case "movement-wind-late": {
+      await uiTimeline(ui, [
+        "0:press:space",
+        id === "movement-wind-jump" ? "0:press:right" : "110:press:right",
+        "220:release:right",
+        "250:release:space",
+      ]);
+      await Bun.sleep(1800);
+      return;
+    }
+    case "movement-sprint-bridge": {
+      await uiTimeline(ui, [
+        "0:press:Control_L",
+        "0:press:right",
+        "140:press:w",
+        "870:press:space",
+        "1680:release:space",
+        "1700:release:Control_L",
+        "1740:release:w",
+        "2300:release:right",
+      ]);
+      return;
+    }
+    case "movement-jump-bridge": {
+      await uiTimeline(ui, [
+        "0:press:right",
+        "60:press:w",
+        "940:press:space",
+        "2190:release:space",
+        "2300:release:w",
+        "2350:release:right",
+      ]);
+      return;
+    }
+    case "movement-diagonal-sprint": {
+      await uiTimeline(ui, [
+        "0:press:Control_L",
+        "30:press:w",
+        "30:press:d",
+        "1480:release:d",
+        "1480:release:w",
+        "1550:release:Control_L",
+      ]);
+      return;
+    }
+    case "movement-sprint-reset": {
+      await uiTimeline(ui, [
+        "0:press:Control_L",
+        "30:press:w",
+        "500:release:w",
+        "620:press:w",
+        "1000:release:w",
+        "1120:press:w",
+        "1670:release:w",
+        "1670:release:Control_L",
+      ]);
+      return;
+    }
+    case "movement-air-knockback":
+    case "movement-low-ceiling": {
+      await uiTimeline(ui, [
+        "0:press:w",
+        "100:press:space",
+        "1750:release:space",
+        "1800:release:w",
+      ]);
+      return;
+    }
     case "movement-left":
     case "movement-right": {
       await ui(["ui", "key-hold", id === "movement-left" ? "a" : "d", "500", "--client", "java"]);
