@@ -8,6 +8,8 @@ Share bounded scene, layout, image, text and actor rendering primitives before r
 
 ## Design constraints
 
+Bedrock 1.26.60.5 and the add-on at 1.26.70.3 both render a busy chat feed at desktop scale 4 near 1080p. Java can draw the hotbar at scale 2 in the same window. Use Java’s scaled dimensions for HUD scenes so overlays resize with that hotbar. Bind the viewport during extraction so nested glyph placement and clipping use the same units. Restore the Bedrock viewport for menus and their pointer coordinates.
+
 GUI camera overrides retain their existing yaw values. World player queries use the [appearance layer's native head limits](0009-manage-character-creator-accounts-and-wardrobes.pr.md).
 
 Share authored scene, layout, image, text, actor, and focus primitives. Preserve same-pack bitmap metadata, legacy layouts, native atlas sampling, and GUI raster coverage.

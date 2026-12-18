@@ -217,5 +217,6 @@ Development builds expose a separate scale preference for supported native prese
 `Default (0)` keeps the native desktop default.
 Negative offsets make native presentations smaller, within the limits of the current window.
 The preference remains selected when a small window limits its visible effect.
-Java GUI scale remains separate.
-The same viewport supplies native drawing and pointer coordinates.
+The same viewport supplies native screen drawing and pointer coordinates.
+
+In-game overlays follow Java’s **GUI Scale**. Change it in **Video Settings** and check that chat, the scoreboard, titles and coordinates resize with the hotbar. Open the inventory to confirm it still uses the Bedrock UI scale offset.
