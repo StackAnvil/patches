@@ -8,7 +8,7 @@ import { buildArtifactEvidence, validationSteps, type ValidationReport } from ".
 import { root } from "../src/model.ts";
 import type { ViaFabricPlusPin } from "../src/viafabricplus.ts";
 import { writeClientJar } from "./helpers/client-artifacts.ts";
-import { companionProject } from "../src/client-artifacts.ts";
+import { companionProject, javaTarget } from "../src/client-artifacts.ts";
 import { execFileSync } from "node:child_process";
 
 test("release bundles verified client JARs and ignores stale launcher archives and modpacks", async () => {
@@ -38,10 +38,10 @@ test("release bundles verified client JARs and ignores stale launcher archives a
       }));
     }
     await mkdir(join(artifacts, "prism"));
-    const prism = "StackAnvil-26.4-Prism-Launcher_Config.zip";
+    const prism = `StackAnvil-${javaTarget.minecraft}-Prism-Launcher_Config.zip`;
     await writeFile(join(artifacts, "prism", prism), "Prism config");
     await mkdir(join(artifacts, "modpack"));
-    const pack = "StackAnvil-26.4.mrpack";
+    const pack = `StackAnvil-${javaTarget.minecraft}.mrpack`;
     await writeFile(join(artifacts, "modpack", pack), "Stale pack");
 
     const released = await prepareReleaseAssets(artifacts, output, projects, pin);

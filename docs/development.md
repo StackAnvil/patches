@@ -146,7 +146,7 @@ Do not disable checks to make a case pass.
 
 The local join suite starts fresh servers on temporary ports. It launches the Java and Bedrock clients on a private Wayland display with silent audio. Each case waits for a player spawn in the server log. Then it checks that the client stays connected for 20 seconds. Each Java route runs with plain StackAnvil and with the full Fabulously Optimized modpack. The Java server case also summons a vanilla interaction entity near the player. The suite downloads the target Minecraft server from Mojang and checks its published hash.
 
-The test modpack is the official Fabulously Optimized 16.0.0-alpha.3 `.mrpack` for Minecraft 26.4. The archive and its version lock are in [`integration/modpacks/`](../integration/modpacks/). The installer reads the pack manifest, downloads every client file, checks its SHA-512 hash, and installs the pack overrides. It adds the patched StackAnvil mods to a separate Prism instance. The pack's own Fabric loader version is used. The plain instance stays separate so the tests can catch pack-specific failures. Fabulously Optimized includes Iris, Sodium, and other client mods. The pack is under its [BSD-3-Clause license](../integration/modpacks/FABULOUSLY-OPTIMIZED-LICENSE.md).
+The test modpack is the official Fabulously Optimized 16.1.0-alpha.2 `.mrpack` for Minecraft 26.4.1. The archive and its version lock are in [`integration/modpacks/`](../integration/modpacks/). The installer reads the pack manifest, downloads every client file, checks its SHA-512 hash, and installs the pack overrides. It adds the patched StackAnvil mods to a separate Prism instance. The pack's own Fabric loader version is used. The plain instance stays separate so the tests can catch pack-specific failures. Fabulously Optimized includes Iris, Sodium, and other client mods. The pack is under its [BSD-3-Clause license](../integration/modpacks/FABULOUSLY-OPTIMIZED-LICENSE.md).
 
 Install Flatpak PrismLauncher and sign in to a Java account in PrismLauncher. Install BedrockOnLinux and sign in to a Bedrock account for the native case. Run `bun run build all` to build ViaProxy with the stack. Point the test at compatible Bedrock server installations:
 
@@ -158,9 +158,9 @@ bun run test:integration
 
 `BEDROCK_SERVER_HOME` is used for the native client. `STACKANVIL_JAVA_BEDROCK_SERVER_HOME` is used for Java through ViaProxy. You can omit the second variable when your ViaProxy build supports the same Bedrock version as the native client. The lab and join suite use the verified `dist/viaproxy/` artifact by default. Set `VIAPROXY_JAR` to select a different ViaProxy build. Use `--route java-java`, `--route java-bedrock`, or `--route bedrock-bedrock` to run one route. Use `--reuse-build` after a successful build when only changing the test runner.
 
-Use `--modpack-only` to skip the plain Java cases. To update the pinned modpack, run `bun run integration:modpack:update`. You can select a specific 26.4 release with `bun run integration:modpack:update --version VERSION`. Commit both the `.mrpack` and its JSON lock file. Run the join suite after an update.
+Use `--modpack-only` to skip the plain Java cases. To update the pinned modpack, run `bun run integration:modpack:update`. You can select a specific 26.4.1 release with `bun run integration:modpack:update --version VERSION`. Commit both the `.mrpack` and its JSON lock file. Run the join suite after an update.
 
-To test Java 26.4 without the add-on, use `--stock java`, `--stock bedrock`, or `--stock enhanced`. See [presentation modes](bedrock-coverage.md#current-status) for the differences. With `--plain-only`, the test starts an unmodified Java client. With `--modpack-only`, it starts Fabulously Optimized without StackAnvil mods. Add `--shaders` to test Iris with the pinned shader pack.
+To test Java 26.4.1 without the add-on, use `--stock java`, `--stock bedrock`, or `--stock enhanced`. See [presentation modes](bedrock-coverage.md#current-status) for the differences. With `--plain-only`, the test starts an unmodified Java client. With `--modpack-only`, it starts Fabulously Optimized without StackAnvil mods. Add `--shaders` to test Iris with the pinned shader pack.
 
 ```bash
 bun run lab leases
@@ -177,7 +177,7 @@ Each run reads the default account from the main Prism installation. If a stale 
 
 Use `--entity-probe`, `--gameplay-probe`, or `--resource-pack-probe` with `--route java-bedrock` to run the Bedrock probes. Select individual gameplay cases with `--gameplay-cases case-one,case-two`. See [the Bedrock probe guide](bedrock-test-packs.md) for case IDs, assertions, and known limits.
 
-The suite creates managed Prism instances named `StackAnvil Integration 26.4` and `Fabulously Optimized StackAnvil Integration 26.4`. It leaves your other instances alone. Server data and logs stay under `.stackanvil/integration/`. Native screenshots and HTTPS flows stay under `.stackanvil/captures/`. The test removes its temporary Bedrock server entry and stops only processes it started. The full join suite needs signed-in game clients. GitHub hosted CI runs the tooling tests and build, but does not run account-based game joins.
+The suite creates managed Prism instances named `StackAnvil Integration 26.4.1` and `Fabulously Optimized StackAnvil Integration 26.4.1`. It leaves your other instances alone. Server data and logs stay under `.stackanvil/integration/`. Native screenshots and HTTPS flows stay under `.stackanvil/captures/`. The test removes its temporary Bedrock server entry and stops only processes it started. The full join suite needs signed-in game clients. GitHub hosted CI runs the tooling tests and build, but does not run account-based game joins.
 
 To test with shaders, add `--shaders` to the join command:
 
@@ -200,7 +200,7 @@ bun run integration:graphics:prepare
 ```
 
 This command requires the current client builds in `dist/`.
-It creates `Fabulously Optimized Shaders StackAnvil Integration 26.4` in Prism.
+It creates `Fabulously Optimized Shaders StackAnvil Integration 26.4.1` in Prism.
 The standard Fabulously Optimized run explicitly disables shaders.
 The shader run fails if Iris does not activate the pinned pack or reports missing Bedrock pipeline overrides.
 A successful join alone does not prove correct geometry.

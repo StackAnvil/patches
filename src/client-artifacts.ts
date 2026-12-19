@@ -11,7 +11,7 @@ import { execFileAsync as execute } from "./process.ts";
  * The Java client that StackAnvil targets. Managed Prism instances, bundles, and test servers use
  * these versions, and the built client JARs must depend on this Minecraft version.
  */
-export const javaTarget = { minecraft: "26.4", fabricLoader: "0.20.1" } as const;
+export const javaTarget = { minecraft: "26.4.1", fabricLoader: "0.20.1" } as const;
 
 /** The StackAnvil-owned client mod in mods/foundry-companion. It ships beside the add-on in each client bundle. */
 export const companionProject = "foundry-companion";

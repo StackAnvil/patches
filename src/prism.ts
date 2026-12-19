@@ -130,7 +130,7 @@ export async function bundlePrism(): Promise<string> {
 /**
  * Prism passes each game JVM `-Djava.library.path=<data>/instances/<name>/natives`. Match that
  * whole path segment: one instance name can appear inside another, such as "StackAnvil
- * Integration 26.4" inside "Fabulously Optimized StackAnvil Integration 26.4".
+ * Integration 26.4.1" inside "Fabulously Optimized StackAnvil Integration 26.4.1".
  */
 export function findPrismProcess(processes: string, instanceName: string): number | undefined {
   const natives = `/instances/${instanceName}/natives `;

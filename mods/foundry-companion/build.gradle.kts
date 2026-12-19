@@ -34,7 +34,7 @@ repositories {
     mavenCentral()
 }
 
-val minecraftVersion = "26.4"
+val minecraftVersion = "26.4.1"
 val fabricLoaderVersion = "0.20.1"
 
 dependencies {

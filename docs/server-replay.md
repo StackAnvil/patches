@@ -33,7 +33,7 @@ Catalog experiences can use temporary endpoints, so resolve the address again be
 Named targets retain their configured address. Local targets still require loopback.
 The Hive guard also applies to its hostnames supplied through `record public`.
 
-The default login comes from the separate `StackAnvil Desktop 26.4` profile. Use `--account /absolute/path/bedrock.json` for another saved MinecraftAuth Bedrock account. The tool copies that account into its private client or proxy directory. It does not change the source account file.
+The default login comes from the separate `StackAnvil Desktop 26.4.1` profile. Use `--account /absolute/path/bedrock.json` for another saved MinecraftAuth Bedrock account. The tool copies that account into its private client or proxy directory. It does not change the source account file.
 
 The Java client uses a private copy of the integration instance. Its runtime libraries stay shared, while settings, mods, logs, and account files stay isolated. The client runs on the lab's private virtual display with silent audio. A recording lasts between 20 and 3600 seconds. A replay session allows 20 to 300 seconds. It allows one connection and blocks automatic reconnects. The tool accepts the Java pack prompt, saves a screenshot, and stops its processes. The add-on client is set to download every server pack, so the Bedrock download dialog does not wait for input.
 
@@ -133,7 +133,7 @@ They require a Java client and cannot configure the official Bedrock client.
 
 ### Profile a Java client
 
-The Java 26.4 test clients omit TaskManager because it has no compatible release. Use the replay audit for frame and memory data or [record a Java Flight Recorder trace](capture-lab.md) for call stacks.
+The Java 26.4.1 test clients omit TaskManager because it has no compatible release. Use the replay audit for frame and memory data or [record a Java Flight Recorder trace](capture-lab.md) for call stacks.
 
 Every Java replay and recording writes a private `performance-audit.jsonl` with one row per second. A row has the frame count, FPS, median, 95th and 99th percentile and longest frame time, frames over 50 ms, process CPU in cores, heap use, and garbage collections with their pause time.
 

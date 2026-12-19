@@ -97,7 +97,7 @@ const servers = new Map<string, string>(
 const prismData = join(homedir(), ".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher");
 const accountDefault = join(
   prismData,
-  "instances/StackAnvil Desktop 26.4/minecraft/config/viafabricplus/bedrock.json",
+  `instances/StackAnvil Desktop ${javaTarget.minecraft}/minecraft/config/viafabricplus/bedrock.json`,
 );
 const children: ChildProcess[] = [];
 let nativeClient: { pid: number; directory: string } | undefined;

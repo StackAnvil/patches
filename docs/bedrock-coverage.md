@@ -1,6 +1,6 @@
 # Bedrock compatibility status
 
-StackAnvil targets Bedrock **1.26.70 / protocol 2259** and Java **26.4**.
+StackAnvil targets Bedrock **1.26.70 / protocol 2259** and Java **26.4.1**.
 This page describes current support and known gaps. It is not a change log.
 Read the [source guide](bedrock-development-sources.md) before using evidence from another build.
 
@@ -15,7 +15,7 @@ Read the [source guide](bedrock-development-sources.md) before using evidence fr
 
 ## Current status
 
-For Java 26.4 through ViaProxy, set `presentation` in the proxy's `viabedrock.yml`. Restart ViaProxy, reconnect and accept the converted resource pack. The add-on can still handle features that it advertises.
+For Java 26.4.1 through ViaProxy, set `presentation` in the proxy's `viabedrock.yml`. Restart ViaProxy, reconnect and accept the converted resource pack. The add-on can still handle features that it advertises.
 
 | Mode | Result on Java |
 | --- | --- |
