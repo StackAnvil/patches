@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   enableReplayFlightRecording,
+  replayBedrockSettings,
   isReplayPackCache,
   keepReplayPackCache,
   prepareReplayInstanceCleanup,
@@ -28,6 +29,19 @@ import { requirePrivateCopySpace } from "../src/copy-space.ts";
 const roots: string[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+test("add-on replay skips both join prompts without resetting presentation settings", () => {
+  expect(replayBedrockSettings(undefined, "addon")).toEqual({
+    feel_preset_chosen: true,
+    resource_pack_downloads: "ALL",
+  });
+  const previous = { feel_preset_chosen: false, bedrock_fonts: false };
+  expect(replayBedrockSettings(previous, "addon")).toMatchObject({
+    feel_preset_chosen: true,
+    bedrock_fonts: false,
+  });
+  expect(replayBedrockSettings(previous, "proxy")).toMatchObject(previous);
 });
 
 test("flight recording keeps instance JVM arguments and overrides Prism's global arguments", async () => {

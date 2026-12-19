@@ -16,7 +16,16 @@ import {
 } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { requirePrivateCopySpace } from "../copy-space.ts";
-import { errorCode } from "../guards.ts";
+import { errorCode, isRecord } from "../guards.ts";
+
+/** Unattended joins cannot answer the preset or pack download prompts. */
+export function replayBedrockSettings(previous: unknown, client: "addon" | "proxy") {
+  return {
+    ...(isRecord(previous) ? previous : {}),
+    ...(client === "addon" ? { feel_preset_chosen: true } : {}),
+    resource_pack_downloads: "ALL",
+  };
+}
 
 function inside(directory: string, path: string): boolean {
   const name = relative(directory, path);

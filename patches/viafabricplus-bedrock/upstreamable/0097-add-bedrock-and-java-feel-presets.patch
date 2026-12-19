@@ -7,6 +7,8 @@ Derive the preset from individual settings so mixed profiles survive a restart. 
 
 Use the bundled 1.26.70.3 ui/hud_screen.json hotbar_slot_image, start and end caps, and hotbar_slot_selected_image with their textures/ui resources. Keep Java item drawing and server visibility intact. Show pending changes until reconnect or until the player restores the negotiated value.
 
+Wait for ViaFabricPlus to resolve the protocol on the connector thread before showing the first-join prompt. This includes cached and auto-detected Bedrock servers without probing twice. Scope the decision to the connector and intercept the temporary protocol change before it records a disconnect rollback. A cancelled join never writes shared state, even if a newer join has already selected the same protocol. Save a separate choice marker so loading never overwrites later manual changes.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 901aef5813af3032ef4d723eb30162d7f1c04bfd..fa9c3c6e29cf6ce10e517bab14c5579f18caf90e 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -276,6 +278,171 @@ index 0000000000000000000000000000000000000000..531bfdf6395fc21d1f283f83bc480e95
 +    }
 +
 +    public static void clear() { IMAGES.clear(); }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/ConnectScreenAccess.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/ConnectScreenAccess.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9163dc824b18a69472917cdc09647be383a01e6
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/ConnectScreenAccess.java
+@@ -0,0 +1,33 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.injection.mixin.core.connection;
++
++import net.minecraft.client.gui.screens.ConnectScreen;
++import net.minecraft.client.gui.screens.Screen;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.gen.Accessor;
++
++@Mixin(ConnectScreen.class)
++public interface ConnectScreenAccess {
++    @Accessor("parent")
++    Screen viaFabricPlusBedrock$parent();
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinConnectScreen_1.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinConnectScreen_1.java
+index 3f41f20e183f56d8f483ea6b6e7a3badf92326a1..3a91032d89936a5521eb195193769449af180b7b 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinConnectScreen_1.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinConnectScreen_1.java
+@@ -21,22 +21,32 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.injection.mixin.core.connection;
+ 
++import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+ import com.llamalad7.mixinextras.sugar.Local;
+ import com.viaversion.viafabricplus.ViaFabricPlus;
+ import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import com.viaversion.viafabricplus.bedrock.screen.FeelPresetScreen;
++import com.viaversion.viafabricplus.bedrock.settings.base.FeelPresetJoin;
+ import com.viaversion.viafabricplus.injection.access.core.IConnection;
+ import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
+ import java.io.IOException;
+ import java.security.KeyPair;
+ import java.util.UUID;
++import java.util.concurrent.CompletableFuture;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.screens.ConnectScreen;
+ import net.minecraft.network.Connection;
+ import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
+ import net.raphimc.minecraftauth.bedrock.model.MinecraftMultiplayerToken;
+ import net.raphimc.viabedrock.api.BedrockProtocolVersion;
+ import net.raphimc.viabedrock.protocol.storage.AuthData;
++import org.spongepowered.asm.mixin.Final;
+ import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Shadow;
++import org.spongepowered.asm.mixin.Unique;
+ import org.spongepowered.asm.mixin.injection.At;
+ import org.spongepowered.asm.mixin.injection.Inject;
+ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@@ -44,6 +54,42 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+ @Mixin(targets = "net.minecraft.client.gui.screens.ConnectScreen$1")
+ public abstract class MixinConnectScreen_1 {
+ 
++    @Shadow @Final private ConnectScreen this$0;
++
++    @WrapMethod(method = "run")
++    private void scopeFeelChoice(final Operation<Void> original) {
++        FeelPresetJoin.run(this::viaFabricPlusBedrock$confirm, () -> original.call());
++    }
++
++    // ViaFabricPlus resolves forced, cached and auto-detected versions inside its Optional.get wrapper.
++    @Inject(method = "run", at = @At(value = "INVOKE", target = "Ljava/util/Optional;get()Ljava/lang/Object;",
++            remap = false, shift = At.Shift.AFTER), cancellable = true)
++    private void stopCancelledJoin(final CallbackInfo ci) {
++        if (FeelPresetJoin.cancelled()) ci.cancel();
++    }
++
++    @Unique
++    private boolean viaFabricPlusBedrock$confirm(final ProtocolVersion resolved) {
++        final var settings = ViaFabricPlusBedrock.impl().settings();
++        if (!settings.needsFeelChoice(resolved)) return true;
++
++        final Minecraft client = Minecraft.getInstance();
++        final ConnectScreen connecting = this.this$0;
++        final var decision = new CompletableFuture<Boolean>();
++        CompletableFuture.runAsync(() -> {
++            if (client.gui.screen() != connecting) {
++                decision.complete(false);
++                return;
++            }
++            client.gui.setScreen(new FeelPresetScreen(((ConnectScreenAccess) connecting).viaFabricPlusBedrock$parent(), preset -> {
++                settings.chooseFeel(preset);
++                decision.complete(true);
++                client.gui.setScreen(connecting);
++            }, () -> decision.complete(false)));
++        }, client).join();
++        return decision.join();
++    }
++
+     @WrapOperation(method = "run", at = @At(value = "INVOKE", target = "Ljava/lang/Exception;getMessage()Ljava/lang/String;", remap = false))
+     private String handleNullExceptionMessage(final Exception instance, final Operation<String> original) {
+         // Vanilla doesn't have these cases, but we do because of NetherNet and other modifications to the Netty pipeline
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinProtocolTranslationImpl.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinProtocolTranslationImpl.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6cd2830c78233d9a417c4dcd387c280dfe453da
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinProtocolTranslationImpl.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.injection.mixin.core.connection;
++
++import com.viaversion.viafabricplus.bedrock.settings.base.FeelPresetJoin;
++import com.viaversion.viafabricplus.protocoltranslator.ProtocolTranslationImpl;
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++@Mixin(value = ProtocolTranslationImpl.class, remap = false)
++public abstract class MixinProtocolTranslationImpl {
++    // ViaFabricPlus records the disconnect rollback in this setter, before a channel exists.
++    @Inject(method = "setTargetVersion(Lcom/viaversion/viaversion/api/protocol/version/ProtocolVersion;Z)V",
++            at = @At("HEAD"), cancellable = true)
++    private void confirmJoinProtocol(final ProtocolVersion version, final boolean revertOnDisconnect, final CallbackInfo ci) {
++        if (!FeelPresetJoin.allowChange(version, revertOnDisconnect)) ci.cancel();
++    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinSettingsScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinSettingsScreen.java
 index fab14afb2f4cb4ad8455713866b9a0db59d973e7..08d6e31191c1683daa4dcc16c75dfecff47f25f2 100644
@@ -626,6 +793,75 @@ index 46d8ced9101d23fd1effea54d8730194255f453c..7c802ff393458e7a6c64179896976d2f
              BedrockEndSkyTexture.clear();
              owner = listener;
              clearFrame();
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/FeelPresetScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/FeelPresetScreen.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..76afda0688ef2f832e114061de0999f4f837bac3
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/FeelPresetScreen.java
+@@ -0,0 +1,63 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen;
++
++import com.viaversion.viafabricplus.bedrock.settings.base.FeelPreset;
++import java.util.function.Consumer;
++import net.minecraft.client.gui.screens.ConfirmScreen;
++import net.minecraft.client.gui.screens.Screen;
++import net.minecraft.client.input.KeyEvent;
++import net.minecraft.network.chat.Component;
++
++public final class FeelPresetScreen extends ConfirmScreen {
++    private final Screen parent;
++    private final Runnable cancel;
++
++    public FeelPresetScreen(final Screen parent, final Consumer<FeelPreset> choose, final Runnable cancel) {
++        super(bedrock -> choose.accept(bedrock ? FeelPreset.BEDROCK : FeelPreset.JAVA),
++                Component.translatable("bedrock_settings.viafabricplus.feel_prompt.title"),
++                Component.translatable("bedrock_settings.viafabricplus.feel_prompt.message"),
++                Component.translatable("bedrock_settings.viafabricplus.feel_prompt.bedrock"),
++                Component.translatable("bedrock_settings.viafabricplus.feel_prompt.java"));
++        this.parent = parent;
++        this.cancel = cancel;
++    }
++
++    @Override
++    public boolean keyPressed(final KeyEvent event) {
++        // ConfirmScreen treats Escape as a click on the second button.
++        if (!event.isEscape()) return super.keyPressed(event);
++        this.onClose();
++        return true;
++    }
++
++    @Override
++    public void removed() {
++        this.cancel.run();
++        super.removed();
++    }
++
++    @Override
++    public void onClose() {
++        this.minecraft.gui.setScreen(this.parent);
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockFurnacePreferences.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockFurnacePreferences.java
 index 985b2c9849d77600b0ca6fc2fcf799761eef38f0..47c1c394ef0437699805dedfc8b45e3c071d4fc6 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockFurnacePreferences.java
@@ -963,6 +1199,19 @@ index 3efe54e1df5a8b212992e12563f1f5f6ef2f3576..b95c304c6fac7d3fa55df84125b25965
 -    @Override public Type<NativeHudPayload> type() { return TYPE; }
 +    @Override public Type<NativeHudPayload> type() { return type(kind()); }
  }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/ActionSetting.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/ActionSetting.java
+index bb4e920febdaecb4bf98dffdadcf1bb9049e8eba..2393bb13a9ec4d74c84fb2f8344746b2b1ca1c3b 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/ActionSetting.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/ActionSetting.java
+@@ -26,7 +26,7 @@ import com.viaversion.viafabricplus.api.settings.base.Setting;
+ import java.util.function.Supplier;
+ import net.minecraft.network.chat.Component;
+ 
+-public final class ActionSetting implements Setting {
++public class ActionSetting implements Setting {
+ 
+     private final Component name;
+     private final Supplier<Component> value;
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelFeature.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelFeature.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..92dbaa9bccc7b31f2f5567c8765b7eaf9ae74f30
@@ -1154,6 +1403,134 @@ index 0000000000000000000000000000000000000000..0181dc365c45c502f3f05535fd45d8a2
 +        return Component.translatable("bedrock_settings.viafabricplus.feel_preset." + key);
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetAction.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetAction.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d11359c63e0cfd2c7938de86f7c628410a9f5ba
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetAction.java
+@@ -0,0 +1,65 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.settings.base;
++
++import com.google.gson.JsonObject;
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
++import java.util.List;
++import java.util.function.Supplier;
++import net.minecraft.network.chat.Component;
++import net.raphimc.viabedrock.api.BedrockProtocolVersion;
++
++/** Remember the decision separately so loading a profile never reapplies a preset over manual changes. */
++public final class FeelPresetAction extends ActionSetting {
++    private static final String CHOSEN = "feel_preset_chosen";
++    private boolean chosen;
++
++    public FeelPresetAction(final Supplier<Component> value, final Runnable next) {
++        super(Component.translatable("bedrock_settings.viafabricplus.feel_preset"), value, next);
++    }
++
++    public boolean needsChoice(final ProtocolVersion resolvedVersion) {
++        return !this.chosen && BedrockProtocolVersion.BEDROCK_LATEST.equals(resolvedVersion);
++    }
++
++    public void choose(final FeelPreset preset, final List<FeelPreset.Choice> choices) {
++        preset.apply(choices);
++        this.chosen = true;
++    }
++
++    @Override
++    public void run() {
++        super.run();
++        this.chosen = true;
++    }
++
++    @Override
++    public void write(final JsonObject object) {
++        object.addProperty(CHOSEN, this.chosen);
++    }
++
++    @Override
++    public void read(final JsonObject object) {
++        final var value = object.get(CHOSEN);
++        this.chosen = value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isBoolean() && value.getAsBoolean();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetJoin.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetJoin.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcfef60ffc4af7b674b4150a897b5b144c88b493
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetJoin.java
+@@ -0,0 +1,51 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.settings.base;
++
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
++import java.util.function.Predicate;
++
++/** Only the connector resolving this join may pause a temporary protocol change. */
++public final class FeelPresetJoin {
++    private static final ScopedValue<FeelPresetJoin> CURRENT = ScopedValue.newInstance();
++    private final Predicate<ProtocolVersion> confirm;
++    private boolean cancelled;
++
++    private FeelPresetJoin(final Predicate<ProtocolVersion> confirm) {
++        this.confirm = confirm;
++    }
++
++    public static void run(final Predicate<ProtocolVersion> confirm, final Runnable connect) {
++        ScopedValue.where(CURRENT, new FeelPresetJoin(confirm)).run(connect);
++    }
++
++    public static boolean allowChange(final ProtocolVersion version, final boolean revertOnDisconnect) {
++        if (!revertOnDisconnect || !CURRENT.isBound()) return true;
++        final FeelPresetJoin join = CURRENT.get();
++        join.cancelled = !join.confirm.test(version);
++        return !join.cancelled;
++    }
++
++    public static boolean cancelled() {
++        return CURRENT.isBound() && CURRENT.get().cancelled;
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelSetting.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelSetting.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..7f2fd680642da800ff26bd6b2b8b74fe17ffd97e
@@ -1273,10 +1650,10 @@ index 0000000000000000000000000000000000000000..6f359b647d8481388be99115ca15904a
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
-index d8813093de40b927cb4ff6738dff460f1f7180af..0ba5fb09f9093d35ff31d16430772b0513498f08 100644
+index d8813093de40b927cb4ff6738dff460f1f7180af..8455204a0b92ca36a5bb2c54c45cf7b709fdb4e7 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
-@@ -21,12 +21,18 @@
+@@ -21,12 +21,19 @@
  
  package com.viaversion.viafabricplus.bedrock.settings.impl;
  
@@ -1292,10 +1669,11 @@ index d8813093de40b927cb4ff6738dff460f1f7180af..0ba5fb09f9093d35ff31d16430772b05
  import com.viaversion.viafabricplus.bedrock.settings.base.CaptionDuration;
  import com.viaversion.viafabricplus.bedrock.settings.base.CaptionPosition;
 +import com.viaversion.viafabricplus.bedrock.settings.base.FeelPreset;
++import com.viaversion.viafabricplus.bedrock.settings.base.FeelPresetAction;
  import com.viaversion.viafabricplus.bedrock.settings.base.ParticleViewDistanceSetting;
  import com.viaversion.viafabricplus.bedrock.settings.base.FractionSetting;
  import com.viaversion.viafabricplus.bedrock.settings.base.NativeCookingControlStyle;
-@@ -40,6 +46,7 @@ import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
+@@ -40,6 +47,7 @@ import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
  import com.viaversion.viafabricplus.bedrock.settings.base.ActionSetting;
  import com.viaversion.viafabricplus.bedrock.screen.BedrockDressingRoomScreen;
  import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
@@ -1303,7 +1681,7 @@ index d8813093de40b927cb4ff6738dff460f1f7180af..0ba5fb09f9093d35ff31d16430772b05
  import java.util.Objects;
  import net.minecraft.client.Minecraft;
  import net.minecraft.network.chat.Component;
-@@ -55,10 +62,8 @@ public final class BedrockSettings {
+@@ -55,10 +63,8 @@ public final class BedrockSettings {
      private final BooleanSetting allowCameraShake;
      private final BooleanSetting nativeMouseSensitivity;
      private final EnumSetting<NativeUiScale> nativeUiScale;
@@ -1314,25 +1692,26 @@ index d8813093de40b927cb4ff6738dff460f1f7180af..0ba5fb09f9093d35ff31d16430772b05
      private final EnumSetting<NativeCookingControlStyle> nativeCookingControls;
      private final ParticleViewDistanceSetting particleViewDistance;
      private final FractionSetting hudTextBackgroundOpacity;
-@@ -68,6 +73,8 @@ public final class BedrockSettings {
+@@ -68,6 +74,10 @@ public final class BedrockSettings {
      private final EnumSetting<CaptionDuration> captionDuration;
      private final EnumSetting<CaptionPosition> captionPosition;
      private final BooleanSetting screenAnimations;
 +    private final EnumMap<FeelFeature, BooleanSetting> features = new EnumMap<>(FeelFeature.class);
 +    private final List<FeelPreset.Choice> feelChoices;
++
++    private final FeelPresetAction feelPreset = new FeelPresetAction(this::feelPresetName, this::applyNextFeelPreset);
  
      public BedrockSettings() {
          final SettingGroup group = ViaFabricPlus.api().settings().register("bedrock");
-@@ -75,6 +82,8 @@ public final class BedrockSettings {
+@@ -75,6 +85,7 @@ public final class BedrockSettings {
          group.register("dressing_room", new ActionSetting(Component.translatable("bedrock_settings.viafabricplus.dressing_room"),
              () -> Component.translatable("bedrock_settings.viafabricplus.dressing_room.open"),
              () -> new BedrockDressingRoomScreen().open(Minecraft.getInstance().gui.screen())));
-+        group.register("feel_preset", new ActionSetting(Component.translatable("bedrock_settings.viafabricplus.feel_preset"),
-+            this::feelPresetName, this::applyNextFeelPreset));
++        group.register("feel_preset", this.feelPreset);
          this.replaceDefaultPort = group.registerBoolean("replace_default_port", true);
          this.muteEmoteChat = group.registerBoolean("mute_emote_chat", false);
          this.alwaysUseJavaHand = group.registerBoolean("always_use_java_hand", false);
-@@ -82,11 +91,14 @@ public final class BedrockSettings {
+@@ -82,11 +93,14 @@ public final class BedrockSettings {
          this.allowCameraShake = group.registerBoolean("allow_camera_shake", true);
          this.nativeMouseSensitivity = group.registerBoolean("native_mouse_sensitivity", true);
          this.nativeUiScale = group.registerEnum("native_ui_scale", NativeUiScale.DEFAULT);
@@ -1349,7 +1728,7 @@ index d8813093de40b927cb4ff6738dff460f1f7180af..0ba5fb09f9093d35ff31d16430772b05
          this.nativeCookingControls = group.registerEnum("native_cooking_controls", NativeCookingControlStyle.MOUSE_AND_KEYBOARD);
          this.particleViewDistance = new ParticleViewDistanceSetting();
          group.register("particle_view_distance", this.particleViewDistance);
-@@ -100,6 +112,31 @@ public final class BedrockSettings {
+@@ -100,6 +114,39 @@ public final class BedrockSettings {
          this.captionPosition = group.registerEnum("caption_position", CaptionPosition.TOP_RIGHT);
          // Native options.txt screen_animations, 1 in a 1.26.60.5 profile.
          this.screenAnimations = group.registerBoolean("screen_animations", true);
@@ -1370,6 +1749,14 @@ index d8813093de40b927cb4ff6738dff460f1f7180af..0ba5fb09f9093d35ff31d16430772b05
 +        return this.features.get(feature).isActive();
 +    }
 +
++    public boolean needsFeelChoice(final ProtocolVersion resolvedVersion) {
++        return this.feelPreset.needsChoice(resolvedVersion);
++    }
++
++    public void chooseFeel(final FeelPreset preset) {
++        this.feelPreset.choose(preset, this.feelChoices);
++    }
++
 +    private Component feelPresetName() {
 +        final Component name = FeelPreset.component(FeelPreset.current(this.feelChoices));
 +        return FeelFeature.SESSION.pending(this::configured) && BedrockInputPermissions.isBedrockConnection()
@@ -1381,7 +1768,7 @@ index d8813093de40b927cb4ff6738dff460f1f7180af..0ba5fb09f9093d35ff31d16430772b05
      }
  
      private static Component accountName() {
-@@ -125,13 +162,11 @@ public final class BedrockSettings {
+@@ -125,13 +172,11 @@ public final class BedrockSettings {
  
      public EnumSetting<NativeUiScale> nativeUiScale() { return this.nativeUiScale; }
  
@@ -1396,10 +1783,10 @@ index d8813093de40b927cb4ff6738dff460f1f7180af..0ba5fb09f9093d35ff31d16430772b05
      public EnumSetting<NativeCookingControlStyle> nativeCookingControls() { return this.nativeCookingControls; }
  
 diff --git a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
-index 386560c531d780023f3546c5de2f824cc254320e..8d7d4a67164f9d4a7e6e097ba0b8a6ebc8d301ad 100644
+index 386560c531d780023f3546c5de2f824cc254320e..ab7b1189e6307dc57594297b1c3ff2b806ec5600 100644
 --- a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
 +++ b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
-@@ -11,6 +11,35 @@
+@@ -11,6 +11,39 @@
    "bedrock_settings.viafabricplus.account.login": "Click to log in",
    "bedrock_settings.viafabricplus.dressing_room": "Dressing Room",
    "bedrock_settings.viafabricplus.dressing_room.open": "Open",
@@ -1428,6 +1815,10 @@ index 386560c531d780023f3546c5de2f824cc254320e..8d7d4a67164f9d4a7e6e097ba0b8a6eb
 +  "bedrock_settings.viafabricplus.feel_now": "Changes immediately.",
 +  "bedrock_settings.viafabricplus.feel_missing": "Some server effects have no Java equivalent.",
 +  "bedrock_settings.viafabricplus.feel_fallback": "Uses Java rendering when disabled.",
++  "bedrock_settings.viafabricplus.feel_prompt.title": "How should Bedrock servers feel?",
++  "bedrock_settings.viafabricplus.feel_prompt.message": "Choose how menus, sounds and visuals work on Bedrock servers. You can change this later in Bedrock settings.",
++  "bedrock_settings.viafabricplus.feel_prompt.bedrock": "Bedrock feel (Recommended)",
++  "bedrock_settings.viafabricplus.feel_prompt.java": "Java feel",
 +  "bedrock_settings.viafabricplus.feel_preset": "Feel preset",
 +  "bedrock_settings.viafabricplus.feel_preset.bedrock": "Bedrock",
 +  "bedrock_settings.viafabricplus.feel_preset.java": "Java",
@@ -1435,7 +1826,7 @@ index 386560c531d780023f3546c5de2f824cc254320e..8d7d4a67164f9d4a7e6e097ba0b8a6eb
    "bedrock_settings.viafabricplus.replace_default_port": "Replace default port in server list",
    "bedrock_settings.viafabricplus.always_use_java_hand": "Always use Java hand",
    "bedrock_settings.viafabricplus.mute_emote_chat": "Mute emote chat",
-@@ -398,10 +427,8 @@
+@@ -398,10 +431,8 @@
    "bedrock_marketplace.viafabricplus.wallet_refresh": "Refresh balance",
    "bedrock_marketplace.viafabricplus.wallet_sign_in_short": "Sign in",
    "bedrock_settings.viafabricplus.native_ui_scale": "Bedrock UI scale offset",
@@ -1446,6 +1837,19 @@ index 386560c531d780023f3546c5de2f824cc254320e..8d7d4a67164f9d4a7e6e097ba0b8a6eb
    "bedrock_settings.viafabricplus.native_cooking_controls": "Cooking control style",
    "bedrock_settings.viafabricplus.native_cooking_controls.mouse": "Mouse and keyboard",
    "bedrock_settings.viafabricplus.native_cooking_controls.touch": "Touch",
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index 60ec9ecad22223ccb61fa4b6e941b4ca7b7ebde2..e672ed3e6b04f9c6e0d91015a38a75c17b512636 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -58,6 +58,8 @@
+     "jjwt.MixinDefaultJwtParserBuilder",
+     "core.access.MixinConfirmScreen",
+     "core.access.MixinServerAddress",
++    "core.connection.ConnectScreenAccess",
++    "core.connection.MixinProtocolTranslationImpl",
+     "core.connection.MixinConnectScreen_1",
+     "core.connection.MixinConnection",
+     "core.connection.MixinHttpUtil",
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreenTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreenTest.java
 index 2a782ebe9e80052d36aca1d90894e95e521797d6..86e89e81749023fa2e1bbc179e462ba5efb9629e 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreenTest.java
@@ -1490,10 +1894,10 @@ index d5e8838f2b0dbe0475f740b633ba7b654e5e9ebb..49dd197c48aebf439b9fa621a7803dad
                  when(settings.nativeCookingControls()).thenReturn(controls);
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f8b91aeee519939dc8f2ba879fcbcc884e417671
+index 0000000000000000000000000000000000000000..de2c408d76b0846bdcb3381557ce09f05e6c890f
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetTest.java
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,227 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1518,16 +1922,30 @@ index 0000000000000000000000000000000000000000..f8b91aeee519939dc8f2ba879fcbcc88
 +package com.viaversion.viafabricplus.bedrock.settings.base;
 +
 +import com.google.gson.JsonObject;
++import com.mojang.blaze3d.platform.InputConstants;
++import com.viaversion.viafabricplus.bedrock.MinecraftFixture;
++import com.viaversion.viafabricplus.bedrock.screen.FeelPresetScreen;
 +import com.viaversion.viafabricplus.api.settings.base.BooleanSetting;
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
++import com.viaversion.viafabricplus.protocoltranslator.ProtocolTranslationImpl;
++import io.netty.channel.embedded.EmbeddedChannel;
 +import java.util.EnumSet;
 +import java.util.List;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.Gui;
++import net.minecraft.client.gui.screens.Screen;
++import net.minecraft.client.input.KeyEvent;
 +import net.minecraft.network.chat.Component;
++import net.raphimc.viabedrock.api.BedrockProtocolVersion;
 +import org.junit.jupiter.api.Test;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
 +import static org.junit.jupiter.api.Assertions.assertFalse;
 +import static org.junit.jupiter.api.Assertions.assertNull;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.junit.jupiter.api.Assertions.fail;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.verify;
 +
 +class FeelPresetTest {
 +    @Test
@@ -1606,6 +2024,90 @@ index 0000000000000000000000000000000000000000..f8b91aeee519939dc8f2ba879fcbcc88
 +        FeelPreset.applyNext(choices);
 +        assertTrue(nativeScreens.isActive());
 +        assertTrue(nativeNameTags.isActive());
++    }
++
++    @Test
++    void firstJoinRemembersEitherChoiceWithoutOverwritingLaterChanges() {
++        for (final var preset : FeelPreset.values()) {
++            final var hand = new Toggle(false);
++            final var choices = List.of(new FeelPreset.Choice(hand, false));
++            final var profile = new JsonObject();
++            final var first = new FeelPresetAction(Component::empty, () -> FeelPreset.applyNext(choices));
++            assertFalse(first.needsChoice(ProtocolVersion.v1_21));
++            first.write(profile);
++            first.read(profile);
++            assertTrue(first.needsChoice(BedrockProtocolVersion.BEDROCK_LATEST));
++
++            first.choose(preset, choices);
++            assertEquals(preset == FeelPreset.JAVA, hand.isActive());
++            assertFalse(first.needsChoice(BedrockProtocolVersion.BEDROCK_LATEST));
++
++            hand.setActive(!hand.isActive());
++            first.write(profile);
++            final var restored = new FeelPresetAction(Component::empty, () -> FeelPreset.applyNext(choices));
++            restored.read(profile);
++            assertFalse(restored.needsChoice(BedrockProtocolVersion.BEDROCK_LATEST));
++            assertEquals(preset == FeelPreset.BEDROCK, hand.isActive());
++        }
++    }
++
++    @Test
++    void choosingInSettingsBeforeJoiningAlsoDismissesThePrompt() {
++        final var hand = new Toggle(false);
++        final var choices = List.of(new FeelPreset.Choice(hand, false));
++        final var action = new FeelPresetAction(Component::empty, () -> FeelPreset.applyNext(choices));
++        action.run();
++        assertTrue(hand.isActive());
++        assertFalse(action.needsChoice(BedrockProtocolVersion.BEDROCK_LATEST));
++    }
++
++    @Test
++    void escapeReturnsToParentWithoutChoosingJavaAndReleasesConnector() throws ReflectiveOperationException {
++        final var client = mock(Minecraft.class);
++        final var gui = mock(Gui.class);
++        MinecraftFixture.attachGui(client, gui);
++        final var parent = mock(Screen.class);
++        final var cancel = mock(Runnable.class);
++        try (var ignored = MinecraftFixture.use(client)) {
++            final var prompt = new FeelPresetScreen(parent, preset -> fail("Escape selected " + preset), cancel);
++            assertTrue(prompt.keyPressed(new KeyEvent(InputConstants.KEY_ESCAPE, 0, 0, false)));
++            verify(gui).setScreen(parent);
++            prompt.removed();
++            verify(cancel).run();
++        }
++    }
++
++    @Test
++    void cancellingBeforeChannelCreationLeavesNoRollbackForTheNextDisconnect() {
++        final var translation = new ProtocolTranslationImpl();
++        final var bedrock = BedrockProtocolVersion.BEDROCK_LATEST;
++        FeelPresetJoin.run(version -> false, () -> {
++            if (FeelPresetJoin.allowChange(bedrock, true)) translation.setTargetVersion(bedrock, true);
++            assertTrue(FeelPresetJoin.cancelled());
++        });
++        translation.setTargetVersion(ProtocolVersion.v1_21);
++        final var channel = new EmbeddedChannel();
++        translation.injectionPreviousVersionHandler(channel);
++        channel.finishAndReleaseAll();
++        assertEquals(ProtocolVersion.v1_21, translation.targetVersion());
++    }
++
++    @Test
++    void lateCancellationCannotUndoAnotherJoinToTheSameProtocol() {
++        final var translation = new ProtocolTranslationImpl();
++        final var bedrock = BedrockProtocolVersion.BEDROCK_LATEST;
++        FeelPresetJoin.run(version -> {
++            FeelPresetJoin.run(next -> true, () -> {
++                if (FeelPresetJoin.allowChange(bedrock, true)) translation.setTargetVersion(bedrock, true);
++                assertFalse(FeelPresetJoin.cancelled());
++            });
++            return false;
++        }, () -> {
++            assertFalse(FeelPresetJoin.allowChange(bedrock, true));
++            assertTrue(FeelPresetJoin.cancelled());
++        });
++        assertEquals(bedrock, translation.targetVersion());
++        assertFalse(FeelPresetJoin.cancelled());
 +    }
 +
 +    private static final class Toggle implements BooleanSetting {

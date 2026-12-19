@@ -41,6 +41,7 @@ import { inspectJournal } from "./journal.ts";
 import { prepareFormFixture, readFormFixturePlaybackSeconds } from "./form-fixture.ts";
 import {
   enableReplayFlightRecording,
+  replayBedrockSettings,
   isReplayPackCache,
   keepReplayPackCache,
   prepareReplayInstanceCleanup,
@@ -519,11 +520,7 @@ async function launchJava(
     JSON.stringify({
       ...settings,
       selected_protocol_version: client === "addon" ? "Bedrock 1.26.70" : javaTarget.minecraft,
-      // The add-on's default download dialog would wait for input.
-      bedrock: {
-        ...(isRecord(settings["bedrock"]) ? settings["bedrock"] : {}),
-        resource_pack_downloads: "ALL",
-      },
+      bedrock: replayBedrockSettings(settings["bedrock"], client),
     }),
     { mode: 0o600 },
   );
