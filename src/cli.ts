@@ -5,6 +5,7 @@ import { getSeries, getTarget, prPatchFile, targetIds } from "./model.ts";
 import { build, buildPr } from "./build.ts";
 import { abortApply, addPatch, continueApply, edit, rebuild, sync, workdir } from "./stack.ts";
 import { prBody, syncPr, updatePrParticipants } from "./pr.ts";
+import { uploadComparison } from "./pr-media.ts";
 import { devSetup } from "./dev.ts";
 import { healthFailed, healthMarkdown, patchHealth } from "./health.ts";
 import { reportMarkdownPath, writeReport } from "./validation.ts";
@@ -33,6 +34,7 @@ const commandOptions = {
     status: {},
   },
   pr: {
+    media: { before: { type: "string" }, after: { type: "string" } },
     check: patchOption,
     body: { ...patchOption, ...artifactOptions },
     build: patchOption,
@@ -109,6 +111,12 @@ async function main(): Promise<void> {
   }
   const { positionals, flag, text } = commandArguments(options);
   const [id, extra, ...rest] = positionals;
+  if (area === "pr" && action === "media") {
+    if (positionals.length > 0)
+      throw new Error("Usage: bun run pr media --before <file> --after <file>");
+    print(await uploadComparison(text("before"), text("after")));
+    return;
+  }
   if (!id) throw new Error(`Choose a project: ${(await targetIds()).join(", ")}`);
   const expected = action === "edit" ? 2 : action === "add" ? 3 : 1;
   const unexpected = positionals.slice(expected);

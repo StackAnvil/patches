@@ -6,6 +6,7 @@ import { getSeries, getTarget, root, type Target, type UpstreamablePatch } from 
 import { parsePatchMessage } from "./patch-message.ts";
 import { gh, git } from "./process.ts";
 import { assertPrProductionChanges, prMode, StackError, sync } from "./stack.ts";
+import { hasComparison } from "./pr-media.ts";
 import { printError } from "./output.ts";
 
 export interface ArtifactReference {
@@ -181,19 +182,21 @@ export function renderPrBody(
   const provenance = patchFile
     ? `This PR contains [one patch from StackAnvil's ${id} stack](https://github.com/StackAnvil/patches/blob/main/patches/${id}/upstreamable/${patchFile}), applied alone to the pinned upstream base.`
     : `This is the first upstreamable change from [StackAnvil's ${id} patch stack](https://github.com/StackAnvil/patches/tree/main/patches/${id}/upstreamable). The PR branch contains this patch alone, based on upstream.`;
-  const lines = [
-    `## What this changes`,
-    "",
-    description.trim(),
-    "",
-    provenance,
-    "",
-    id === "cubeconverter"
-      ? "This PR includes the complete CubeConverter feature and its regression tests. StackAnvil setup remains excluded."
-      : "Test sources, fixtures, and test-only build configuration stay in StackAnvil's local stack and are excluded from this PR.",
-    "",
-    extraBody.trim(),
-  ];
+  const lines = hasComparison(extraBody)
+    ? [extraBody.trim()]
+    : [
+        `## What this changes`,
+        "",
+        description.trim(),
+        "",
+        provenance,
+        "",
+        id === "cubeconverter"
+          ? "This PR includes the complete CubeConverter feature and its regression tests. StackAnvil setup remains excluded."
+          : "Test sources, fixtures, and test-only build configuration stay in StackAnvil's local stack and are excluded from this PR.",
+        "",
+        extraBody.trim(),
+      ];
   if (artifact.runId || artifact.artifactId) {
     lines.push("", "## Test artifacts", "");
     if (artifact.runId)
@@ -216,6 +219,7 @@ export const prBody = Effect.fn("prBody")(function* (
   id: string,
   artifact: ArtifactReference = {},
   patchFile?: string,
+  publishing = false,
 ) {
   const series = yield* Effect.promise(() => getSeries(id));
   const upstreamable = selectedPatch(series.upstreamable, patchFile);
@@ -233,6 +237,10 @@ export const prBody = Effect.fn("prBody")(function* (
         cause,
       }),
   });
+  if (publishing && !hasComparison(extraBody))
+    return yield* StackError.make({
+      message: `Add before and after screenshots or videos to ${extraBodyFile} with bun run pr media --before <file> --after <file> before publishing`,
+    });
   return renderPrBody(id, message.description, extraBody, artifact, patchFile);
 });
 
@@ -244,7 +252,7 @@ export const syncPr = Effect.fn("syncPr")(function* (
   const target = yield* Effect.promise(() => getTarget(id));
   const series = yield* Effect.promise(() => getSeries(id));
   const upstreamable = selectedPatch(series.upstreamable, patchFile);
-  const body = yield* prBody(id, artifact, patchFile);
+  const body = yield* prBody(id, artifact, patchFile, true);
   const bodyFile = join(root, ".stackanvil", `${id}-${prMode(patchFile)}-body.md`);
   yield* Effect.promise(() => mkdir(join(root, ".stackanvil"), { recursive: true }));
   yield* Effect.promise(() => writeFile(bodyFile, body));

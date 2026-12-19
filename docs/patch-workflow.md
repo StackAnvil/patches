@@ -63,7 +63,15 @@ bun run pr check viabedrock
 bun run build viabedrock
 ```
 
-Before opening a PR, add a non-empty `.pr.md` file beside its `.patch` file. Use it for evidence, review guidance, and test results that do not belong in the commit message. Run `bun run pr body <project>` to inspect the first patch's PR text. Run `bun run pr sync <project>` to update the fork's north-star branch and its PR.
+Write a short summary in the `.pr.md` beside the patch. Include the observable result and any test limits. Capture the same case on the pinned base and with the isolated patch. For a change without a UI, show the command output or another observable result. Identify synthetic fixtures.
+
+Review both files and remove private information. The following command uploads the two files publicly through StackAnvil and prints Markdown. Use two PNG or JPEG screenshots or two MP4 clips.
+
+```bash
+bun run pr media --before before.png --after after.png
+```
+
+Paste the output into the patch's `.pr.md`. Describe each screenshot in its alt text. Keep the table layout or the video headings and blank lines. Preview the result with `bun run pr body <project>`. The comparison makes this file the PR description, with any requested build links appended. `bun run pr sync <project>` checks for two distinct GitHub attachments before pushing the branch. Reuse the links until the result changes.
 
 To open another upstreamable patch as a separate PR, select its filename with `--patch`. The selected patch must apply alone to the pinned upstream base. The tool uses a separate checkout and fork branch for each patch. It checks for one PR commit before it pushes. Without `--patch`, or with the first patch's filename, the commands use the north-star checkout, branch, and PR.
 
