@@ -4,6 +4,7 @@ import { join, relative } from "node:path";
 import { Effect, Record } from "effect";
 import { patchPaths, getSeries, getTargets, root, type Target } from "./model.ts";
 import { command, gitCommand, scratchEnvironment } from "./process.ts";
+import { checkJavaHeaders } from "./java-headers.ts";
 import { upstreamMirror } from "./mirror.ts";
 
 const scratchConfig = [
@@ -113,6 +114,7 @@ export async function replayStack(
         return relative(repository, patch);
       }
     }
+    await Effect.runPromise(checkJavaHeaders(directory, target.baseSha, id));
     return undefined;
   } finally {
     await removeScratch(directory);

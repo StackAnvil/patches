@@ -122,5 +122,6 @@ If `stack sync` stops at a conflict, resolve it in the generated checkout, stage
 
 ## Java conventions
 
+- For new Java files, copy the full license header and package spacing from the pinned upstream project. Preserve third-party credits and original notices on imported files.
 - Import Java types instead of using fully qualified class names in code.
 - Use PascalCase for Java class names. Preserve the existing package roots.

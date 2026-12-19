@@ -321,3 +321,39 @@ tasks.test {
     await rm(directory, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("PR checks require the pinned Java notice and spacing, including staged resolutions", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "stackanvil-header-"));
+  const git = fixtureGit(directory);
+  try {
+    await initFixture(git);
+    const source = "src/main/java/net/raphimc/viabedrock";
+    await mkdir(join(directory, source), { recursive: true });
+    const credits = "/*\n * Copyright (C) Example authors\n";
+    const terms = " *\n * This program is free software under the example license.\n */\n\n";
+    const body = "package example;\n";
+    await writeFile(join(directory, source, "ViaBedrock.java"), credits + terms + body);
+    await git(["add", "."]);
+    await git(["commit", "-m", "chore: create upstream fixture"]);
+    const base = await git(["rev-parse", "HEAD"]);
+    const file = join(directory, source, "Player.java");
+    const check = (staged: boolean) =>
+      Effect.runPromise(assertPrProductionChanges(directory, base, staged, "viabedrock"));
+    for (const header of [
+      "/* SPDX-License-Identifier: GPL-3.0-or-later */\n",
+      credits + terms.slice(0, -1),
+    ]) {
+      await writeFile(file, header + body);
+      await git(["add", "."]);
+      await writeFile(file, credits + terms + body);
+      await rejects(check(true), /Player\.java must use the Java license header/u);
+    }
+    await git(["commit", "-m", "feat: add player"]);
+    await rejects(check(false), /Player\.java must use the Java license header/u);
+    await writeFile(file, credits + " * Additional attribution\n" + terms + body);
+    await git(["add", "."]);
+    await check(true);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30_000);

@@ -16,6 +16,7 @@ import {
   type Target,
 } from "./model.ts";
 import { parsePatchMessage } from "./patch-message.ts";
+import { checkJavaHeaders } from "./java-headers.ts";
 import { projectPrPatch } from "./pr-patch.ts";
 import { git, gitCommand } from "./process.ts";
 import { upstreamMirror } from "./mirror.ts";
@@ -145,6 +146,8 @@ const applyRemaining = Effect.fn("applyRemaining")(function* (
   }
   yield* git(["update-ref", syncedRef(modeKey), "HEAD"], dir);
   yield* Effect.promise(() => rm(path));
+  if (mode === "pr")
+    yield* checkJavaHeaders(dir, session.baseSha, id).pipe(Effect.mapError(stackError));
   return dir;
 });
 
@@ -362,6 +365,8 @@ export const assertPrProductionChanges = Effect.fn("assertPrProductionChanges")(
     try: () => projectPrPatch(diff, project),
     catch: (cause) => stackError(cause),
   });
+  if (project)
+    yield* checkJavaHeaders(dir, baseSha, project, staged).pipe(Effect.mapError(stackError));
   if (projected.omittedTests)
     return yield* StackError.make({
       message:
