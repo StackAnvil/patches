@@ -7,7 +7,7 @@ Derive the preset from individual settings so mixed profiles survive a restart. 
 
 Use the bundled 1.26.70.3 ui/hud_screen.json hotbar_slot_image, start and end caps, and hotbar_slot_selected_image with their textures/ui resources. Keep Java item drawing and server visibility intact. Show pending changes until reconnect or until the player restores the negotiated value.
 
-Wait for ViaFabricPlus to resolve the protocol on the connector thread before showing the first-join prompt. This includes cached and auto-detected Bedrock servers without probing twice. Restore the original protocol on cancellation because there is no channel to trigger disconnect cleanup yet. Save a separate choice marker so loading never overwrites later manual changes.
+Wait for ViaFabricPlus to resolve the protocol on the connector thread before showing the first-join prompt. This includes cached and auto-detected Bedrock servers without probing twice. Scope the decision to the connector and intercept the temporary protocol change before it records a disconnect rollback. A cancelled join never writes shared state, even if a newer join has already selected the same protocol. Save a separate choice marker so loading never overwrites later manual changes.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 901aef5813af3032ef4d723eb30162d7f1c04bfd..fa9c3c6e29cf6ce10e517bab14c5579f18caf90e 100644
@@ -319,14 +319,21 @@ index 0000000000000000000000000000000000000000..a9163dc824b18a69472917cdc09647be
 +    Screen viaFabricPlusBedrock$parent();
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinConnectScreen_1.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinConnectScreen_1.java
-index 3f41f20e183f56d8f483ea6b6e7a3badf92326a1..490b19d93e6b4aa016b0ed753a014486873cc5b3 100644
+index 3f41f20e183f56d8f483ea6b6e7a3badf92326a1..3a91032d89936a5521eb195193769449af180b7b 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinConnectScreen_1.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinConnectScreen_1.java
-@@ -26,17 +26,25 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+@@ -21,22 +21,32 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.injection.mixin.core.connection;
+ 
++import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
  import com.llamalad7.mixinextras.sugar.Local;
  import com.viaversion.viafabricplus.ViaFabricPlus;
  import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
 +import com.viaversion.viafabricplus.bedrock.screen.FeelPresetScreen;
++import com.viaversion.viafabricplus.bedrock.settings.base.FeelPresetJoin;
  import com.viaversion.viafabricplus.injection.access.core.IConnection;
  import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
@@ -348,26 +355,28 @@ index 3f41f20e183f56d8f483ea6b6e7a3badf92326a1..490b19d93e6b4aa016b0ed753a014486
  import org.spongepowered.asm.mixin.injection.At;
  import org.spongepowered.asm.mixin.injection.Inject;
  import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-@@ -44,6 +52,46 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@@ -44,6 +54,42 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  @Mixin(targets = "net.minecraft.client.gui.screens.ConnectScreen$1")
  public abstract class MixinConnectScreen_1 {
  
 +    @Shadow @Final private ConnectScreen this$0;
-+    @Unique private ProtocolVersion viaFabricPlusBedrock$originalVersion;
 +
-+    @Inject(method = "run", at = @At("HEAD"))
-+    private void rememberOriginalVersion(final CallbackInfo ci) {
-+        this.viaFabricPlusBedrock$originalVersion = ViaFabricPlus.api().targetVersion();
++    @WrapMethod(method = "run")
++    private void scopeFeelChoice(final Operation<Void> original) {
++        FeelPresetJoin.run(this::viaFabricPlusBedrock$confirm, () -> original.call());
 +    }
 +
 +    // ViaFabricPlus resolves forced, cached and auto-detected versions inside its Optional.get wrapper.
-+    // Wait on the connector thread before it creates the connection, never on the render thread.
 +    @Inject(method = "run", at = @At(value = "INVOKE", target = "Ljava/util/Optional;get()Ljava/lang/Object;",
 +            remap = false, shift = At.Shift.AFTER), cancellable = true)
-+    private void chooseBedrockFeel(final CallbackInfo ci) {
++    private void stopCancelledJoin(final CallbackInfo ci) {
++        if (FeelPresetJoin.cancelled()) ci.cancel();
++    }
++
++    @Unique
++    private boolean viaFabricPlusBedrock$confirm(final ProtocolVersion resolved) {
 +        final var settings = ViaFabricPlusBedrock.impl().settings();
-+        final ProtocolVersion resolved = ViaFabricPlus.api().targetVersion();
-+        if (!settings.needsFeelChoice(resolved)) return;
++        if (!settings.needsFeelChoice(resolved)) return true;
 +
 +        final Minecraft client = Minecraft.getInstance();
 +        final ConnectScreen connecting = this.this$0;
@@ -383,18 +392,58 @@ index 3f41f20e183f56d8f483ea6b6e7a3badf92326a1..490b19d93e6b4aa016b0ed753a014486
 +                client.gui.setScreen(connecting);
 +            }, () -> decision.complete(false)));
 +        }, client).join();
-+        if (!decision.join()) {
-+            // No channel exists yet to restore the previous protocol on disconnect.
-+            if (ViaFabricPlus.api().targetVersion() == resolved) {
-+                ViaFabricPlus.api().protocolTranslation().setTargetVersion(this.viaFabricPlusBedrock$originalVersion);
-+            }
-+            ci.cancel();
-+        }
++        return decision.join();
 +    }
 +
      @WrapOperation(method = "run", at = @At(value = "INVOKE", target = "Ljava/lang/Exception;getMessage()Ljava/lang/String;", remap = false))
      private String handleNullExceptionMessage(final Exception instance, final Operation<String> original) {
          // Vanilla doesn't have these cases, but we do because of NetherNet and other modifications to the Netty pipeline
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinProtocolTranslationImpl.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinProtocolTranslationImpl.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6cd2830c78233d9a417c4dcd387c280dfe453da
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/connection/MixinProtocolTranslationImpl.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.injection.mixin.core.connection;
++
++import com.viaversion.viafabricplus.bedrock.settings.base.FeelPresetJoin;
++import com.viaversion.viafabricplus.protocoltranslator.ProtocolTranslationImpl;
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++@Mixin(value = ProtocolTranslationImpl.class, remap = false)
++public abstract class MixinProtocolTranslationImpl {
++    // ViaFabricPlus records the disconnect rollback in this setter, before a channel exists.
++    @Inject(method = "setTargetVersion(Lcom/viaversion/viaversion/api/protocol/version/ProtocolVersion;Z)V",
++            at = @At("HEAD"), cancellable = true)
++    private void confirmJoinProtocol(final ProtocolVersion version, final boolean revertOnDisconnect, final CallbackInfo ci) {
++        if (!FeelPresetJoin.allowChange(version, revertOnDisconnect)) ci.cancel();
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinSettingsScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinSettingsScreen.java
 index fab14afb2f4cb4ad8455713866b9a0db59d973e7..08d6e31191c1683daa4dcc16c75dfecff47f25f2 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinSettingsScreen.java
@@ -1425,6 +1474,63 @@ index 0000000000000000000000000000000000000000..7d11359c63e0cfd2c7938de86f7c6284
 +        this.chosen = value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isBoolean() && value.getAsBoolean();
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetJoin.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetJoin.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcfef60ffc4af7b674b4150a897b5b144c88b493
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetJoin.java
+@@ -0,0 +1,51 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.settings.base;
++
++import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
++import java.util.function.Predicate;
++
++/** Only the connector resolving this join may pause a temporary protocol change. */
++public final class FeelPresetJoin {
++    private static final ScopedValue<FeelPresetJoin> CURRENT = ScopedValue.newInstance();
++    private final Predicate<ProtocolVersion> confirm;
++    private boolean cancelled;
++
++    private FeelPresetJoin(final Predicate<ProtocolVersion> confirm) {
++        this.confirm = confirm;
++    }
++
++    public static void run(final Predicate<ProtocolVersion> confirm, final Runnable connect) {
++        ScopedValue.where(CURRENT, new FeelPresetJoin(confirm)).run(connect);
++    }
++
++    public static boolean allowChange(final ProtocolVersion version, final boolean revertOnDisconnect) {
++        if (!revertOnDisconnect || !CURRENT.isBound()) return true;
++        final FeelPresetJoin join = CURRENT.get();
++        join.cancelled = !join.confirm.test(version);
++        return !join.cancelled;
++    }
++
++    public static boolean cancelled() {
++        return CURRENT.isBound() && CURRENT.get().cancelled;
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelSetting.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelSetting.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..7f2fd680642da800ff26bd6b2b8b74fe17ffd97e
@@ -1732,14 +1838,15 @@ index 386560c531d780023f3546c5de2f824cc254320e..ab7b1189e6307dc57594297b1c3ff2b8
    "bedrock_settings.viafabricplus.native_cooking_controls.mouse": "Mouse and keyboard",
    "bedrock_settings.viafabricplus.native_cooking_controls.touch": "Touch",
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index 60ec9ecad22223ccb61fa4b6e941b4ca7b7ebde2..1f0767fb040d3fcf98576d1adff451221d5f93da 100644
+index 60ec9ecad22223ccb61fa4b6e941b4ca7b7ebde2..e672ed3e6b04f9c6e0d91015a38a75c17b512636 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
-@@ -58,6 +58,7 @@
+@@ -58,6 +58,8 @@
      "jjwt.MixinDefaultJwtParserBuilder",
      "core.access.MixinConfirmScreen",
      "core.access.MixinServerAddress",
 +    "core.connection.ConnectScreenAccess",
++    "core.connection.MixinProtocolTranslationImpl",
      "core.connection.MixinConnectScreen_1",
      "core.connection.MixinConnection",
      "core.connection.MixinHttpUtil",
@@ -1787,10 +1894,10 @@ index d5e8838f2b0dbe0475f740b633ba7b654e5e9ebb..49dd197c48aebf439b9fa621a7803dad
                  when(settings.nativeCookingControls()).thenReturn(controls);
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c75c2e4fdd24bfc0625668881c46908194a5b1f0
+index 0000000000000000000000000000000000000000..de2c408d76b0846bdcb3381557ce09f05e6c890f
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelPresetTest.java
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,227 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1820,6 +1927,8 @@ index 0000000000000000000000000000000000000000..c75c2e4fdd24bfc0625668881c469081
 +import com.viaversion.viafabricplus.bedrock.screen.FeelPresetScreen;
 +import com.viaversion.viafabricplus.api.settings.base.BooleanSetting;
 +import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
++import com.viaversion.viafabricplus.protocoltranslator.ProtocolTranslationImpl;
++import io.netty.channel.embedded.EmbeddedChannel;
 +import java.util.EnumSet;
 +import java.util.List;
 +import net.minecraft.client.Minecraft;
@@ -1966,6 +2075,39 @@ index 0000000000000000000000000000000000000000..c75c2e4fdd24bfc0625668881c469081
 +            prompt.removed();
 +            verify(cancel).run();
 +        }
++    }
++
++    @Test
++    void cancellingBeforeChannelCreationLeavesNoRollbackForTheNextDisconnect() {
++        final var translation = new ProtocolTranslationImpl();
++        final var bedrock = BedrockProtocolVersion.BEDROCK_LATEST;
++        FeelPresetJoin.run(version -> false, () -> {
++            if (FeelPresetJoin.allowChange(bedrock, true)) translation.setTargetVersion(bedrock, true);
++            assertTrue(FeelPresetJoin.cancelled());
++        });
++        translation.setTargetVersion(ProtocolVersion.v1_21);
++        final var channel = new EmbeddedChannel();
++        translation.injectionPreviousVersionHandler(channel);
++        channel.finishAndReleaseAll();
++        assertEquals(ProtocolVersion.v1_21, translation.targetVersion());
++    }
++
++    @Test
++    void lateCancellationCannotUndoAnotherJoinToTheSameProtocol() {
++        final var translation = new ProtocolTranslationImpl();
++        final var bedrock = BedrockProtocolVersion.BEDROCK_LATEST;
++        FeelPresetJoin.run(version -> {
++            FeelPresetJoin.run(next -> true, () -> {
++                if (FeelPresetJoin.allowChange(bedrock, true)) translation.setTargetVersion(bedrock, true);
++                assertFalse(FeelPresetJoin.cancelled());
++            });
++            return false;
++        }, () -> {
++            assertFalse(FeelPresetJoin.allowChange(bedrock, true));
++            assertTrue(FeelPresetJoin.cancelled());
++        });
++        assertEquals(bedrock, translation.targetVersion());
++        assertFalse(FeelPresetJoin.cancelled());
 +    }
 +
 +    private static final class Toggle implements BooleanSetting {
