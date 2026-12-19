@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "net.pistonmaster.stackanvil"
-version = "0.2.0"
+version = "0.2.0" + providers.gradleProperty("stackanvilBuildId").map { "-StackAnvil.$it" }.getOrElse("")
 description = "Host Bedrock Foundry servers and join them from Minecraft Java Edition."
 
 base {

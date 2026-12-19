@@ -18,12 +18,12 @@ test("release bundles verified client JARs and ignores stale launcher archives a
     const output = join(directory, "release");
     const projects = ["cubeconverter", "viabedrock", "viafabricplus-bedrock", "viaproxy"];
     const pin = JSON.parse(await readFile(join(root, "viafabricplus.json"), "utf8")) as ViaFabricPlusPin;
-    const companionJar = "stackanvil-foundry-companion-1.jar";
+    const companionJar = "stackanvil-foundry-companion-1-StackAnvil.0.0.123.jar";
     for (const project of [...projects, "viafabricplus", companionProject]) {
       const projectDir = join(artifacts, project);
       await mkdir(projectDir, { recursive: true });
       const file = project === "viafabricplus" ? `ViaFabricPlus-${pin.version}.jar`
-        : project === companionProject ? companionJar : `${project}-1-StackAnvil.jar`;
+        : project === companionProject ? companionJar : `${project}-1-StackAnvil.0.0.123.jar`;
       const bytes = Buffer.from(project);
       const sha256 = project.startsWith("viafabricplus") || project === companionProject
         ? await writeClientJar(projectDir, file, project)
@@ -41,18 +41,18 @@ test("release bundles verified client JARs and ignores stale launcher archives a
     const prism = `StackAnvil-${javaTarget.minecraft}-Prism-Launcher_Config.zip`;
     await writeFile(join(artifacts, "prism", prism), "Prism config");
     await mkdir(join(artifacts, "modpack"));
-    const pack = `StackAnvil-${javaTarget.minecraft}.mrpack`;
+    const pack = `StackAnvil-${javaTarget.minecraft}-v0.0.123.mrpack`;
     await writeFile(join(artifacts, "modpack", pack), "Stale pack");
 
     const released = await prepareReleaseAssets(artifacts, output, projects, pin);
     expect(new Set(released)).toEqual(new Set([
       "viafabricplus-manifest.json", "viafabricplus-bedrock-manifest.json", `ViaFabricPlus-${pin.version}.jar`,
-      ...projects.map((project) => `${project}-1-StackAnvil.jar`), companionJar, pack,
+      ...projects.map((project) => `${project}-1-StackAnvil.0.0.123.jar`), companionJar, pack,
     ]));
     expect(new Set(await readdir(output))).toEqual(new Set(released));
     for (const project of ["viafabricplus", "viafabricplus-bedrock", companionProject]) {
       const file = project === "viafabricplus" ? `ViaFabricPlus-${pin.version}.jar`
-        : project === companionProject ? companionJar : `${project}-1-StackAnvil.jar`;
+        : project === companionProject ? companionJar : `${project}-1-StackAnvil.0.0.123.jar`;
       const embedded = execFileSync("unzip", ["-p", join(output, pack), `client-overrides/mods/${file}`]);
       expect(embedded).toEqual(await readFile(join(output, file)));
     }

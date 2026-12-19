@@ -46,3 +46,13 @@ test("mod publishing refuses project IDs outside the StackAnvil listings", async
   await expect(publishModrinth(artifact, "stack-v1.0.0", "Changes", "rIC2XJV4", "token")).rejects.toThrow(/StackAnvil/);
   await expect(publishCurseForge(artifact, "stack-v1.0.0", "Changes", "1684810", "token")).rejects.toThrow(/StackAnvil/);
 });
+
+test("publishing keeps the release version already shown by the launcher", () => {
+  const released = "1.2.1-StackAnvil.0.0.123";
+  const artifact = validatePublishArtifact({
+    ...manifest,
+    coordinates: `com.viaversion:viafabricplus-bedrock:${released}`,
+    artifacts: [{ ...manifest.artifacts[0]!, file: `viafabricplus-bedrock-${released}.jar` }],
+  }, { ...metadata, version: released }, bytes, ".");
+  expect(publishVersion(artifact, "stack-v0.0.123")).toBe(released);
+});

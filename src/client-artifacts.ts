@@ -1,3 +1,4 @@
+import { stackJarSuffix } from "./artifact-names.ts";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -89,7 +90,7 @@ export async function clientArtifacts(artifactsDir = join(root, "dist"), pin?: V
       !addon.jars?.some(
         ({ file }) =>
           modules.some((module) => basename(file).toLowerCase().startsWith(`${module}-`)) &&
-          file.endsWith("-StackAnvil.jar"),
+          stackJarSuffix.test(file),
       )
     ) {
       throw new Error(`The add-on does not embed the StackAnvil ${name} JAR`);
@@ -103,7 +104,9 @@ export async function clientArtifacts(artifactsDir = join(root, "dist"), pin?: V
     throw new Error(
       "The Foundry companion and the Bedrock add-on target different Minecraft versions",
     );
+  const buildId = stackJarSuffix.exec(basename(addonJar))?.[1];
   return {
+    bundleName: `StackAnvil-${javaTarget.minecraft}${buildId ? `-v${buildId}` : ""}`,
     baseJar,
     addonJar,
     companionJar,

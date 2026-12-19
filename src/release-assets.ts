@@ -1,3 +1,4 @@
+import { stackJarSuffix } from "./artifact-names.ts";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -55,7 +56,7 @@ export async function prepareReleaseAssets(
         ? !/^ViaFabricPlus-[^/]+\.jar$/u.test(artifact.file)
         : project === companionProject
           ? !/^stackanvil-foundry-companion-[^/]+\.jar$/u.test(artifact.file)
-          : !artifact.file.endsWith("-StackAnvil.jar"))
+          : !stackJarSuffix.test(artifact.file))
     ) {
       throw new Error(`Invalid ${project} release JAR name: ${artifact.file}`);
     }

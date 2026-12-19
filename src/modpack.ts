@@ -1,3 +1,4 @@
+import { modpackPattern } from "./artifact-names.ts";
 import { encodeJson, encodeIndentedJson, parseJson } from "./guards.ts";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -30,7 +31,7 @@ export async function modpackTarget(file: string) {
   const index = zipEntries(await readFile(file)).get("modrinth.index.json");
   if (!index) throw new Error(`${basename(file)} has no modrinth.index.json`);
   const { dependencies } = parseJson(ModpackIndexSchema, index().toString("utf8"));
-  if (basename(file) !== `StackAnvil-${dependencies.minecraft}.mrpack`)
+  if (modpackPattern.exec(basename(file))?.[1] !== dependencies.minecraft)
     throw new Error(
       `${basename(file)} does not name its Minecraft ${dependencies.minecraft} target`,
     );
@@ -50,10 +51,8 @@ export const bundleModpack = Effect.fn("bundleModpack")(function* (
     try: async () => {
       const artifactsDir = resolve(artifactsPath);
       const outputDir = resolve(outputPath);
-      const { baseJar, addonJar, companionJar, version, loader } = await clientArtifacts(
-        artifactsDir,
-        pin,
-      );
+      const { baseJar, addonJar, companionJar, version, loader, bundleName } =
+        await clientArtifacts(artifactsDir, pin);
       await mkdir(outputDir, { recursive: true });
       const staging = await mkdtemp(join(outputDir, ".modpack-"));
       try {
@@ -91,7 +90,7 @@ export const bundleModpack = Effect.fn("bundleModpack")(function* (
           cwd: staging,
         });
         await execute("unzip", ["-tq", archive]);
-        const output = join(outputDir, `StackAnvil-${version}.mrpack`);
+        const output = join(outputDir, `${bundleName}.mrpack`);
         await rename(archive, output);
         return output;
       } finally {

@@ -26,7 +26,9 @@ bun run bundle
 
 The add-on setup includes one compatibility patch for the current ViaBedrock API. The upstream PR branch does not include setup patches.
 
-`bun run bundle` creates `dist/modpack/StackAnvil-<minecraft>.mrpack` with the verified ViaFabricPlus and Bedrock add-on JARs. Import it into a launcher that supports Modrinth modpacks. The pack pins the Minecraft and Fabric Loader versions in `javaTarget` in [`src/client-artifacts.ts`](../src/client-artifacts.ts). The bundle stops if the client JARs depend on another Minecraft version. Managed Prism instance names and the integration test server use the same Minecraft version.
+Local builds use the first eight characters of the Git commit in StackAnvil JAR names and mod versions. Published builds use the release version, as in `viafabricplus-bedrock-1.2.1-StackAnvil.0.0.123.jar`. The pinned ViaFabricPlus JAR keeps its upstream name and version.
+
+`bun run bundle` creates `dist/modpack/StackAnvil-<minecraft>-v<commit>.mrpack` with the verified ViaFabricPlus and Bedrock add-on JARs. Import it into a launcher that supports Modrinth modpacks. The pack pins the Minecraft and Fabric Loader versions in `javaTarget` in [`src/client-artifacts.ts`](../src/client-artifacts.ts). The bundle stops if the client JARs depend on another Minecraft version. Managed Prism instance names and the integration test server use the same Minecraft version.
 
 ## Bundled Bedrock resources
 

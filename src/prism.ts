@@ -26,8 +26,8 @@ const prismHome = join(
 export const prismInstance =
   process.env["STACKANVIL_JAVA_INSTANCE"] ?? `StackAnvil ${javaTarget.minecraft}`;
 
-async function prepareFiles(): Promise<{ directory: string; version: string }> {
-  const { baseJar, addonJar, companionJar, version, loader } = await clientArtifacts();
+async function prepareFiles() {
+  const { baseJar, addonJar, companionJar, version, loader, bundleName } = await clientArtifacts();
   await rm(bundleRoot, { recursive: true, force: true });
   const modsDir = join(bundleRoot, "minecraft", "mods");
   await mkdir(modsDir, { recursive: true });
@@ -35,7 +35,7 @@ async function prepareFiles(): Promise<{ directory: string; version: string }> {
   await copyFile(addonJar, join(modsDir, basename(addonJar)), constants.COPYFILE_FICLONE);
   await copyFile(companionJar, join(modsDir, basename(companionJar)), constants.COPYFILE_FICLONE);
   await writePrismMetadata(bundleRoot, `StackAnvil ${version}`, version, loader);
-  return { directory: bundleRoot, version };
+  return { directory: bundleRoot, version, bundleName };
 }
 
 async function writePrismMetadata(
@@ -115,10 +115,10 @@ export async function installStockPrism(prismRoot: string, name: string, fabric:
 }
 
 export async function bundlePrism(): Promise<string> {
-  const { directory, version } = await prepareFiles();
+  const { directory, bundleName } = await prepareFiles();
   const output = join(root, "dist", "prism");
   await mkdir(output, { recursive: true });
-  const file = join(output, `StackAnvil-${version}-Prism-Launcher_Config.zip`);
+  const file = join(output, `${bundleName}-Prism-Launcher_Config.zip`);
   await rm(file, { force: true });
   await execute("zip", ["-q", "-r", file, "instance.cfg", "mmc-pack.json", "minecraft"], {
     cwd: directory,

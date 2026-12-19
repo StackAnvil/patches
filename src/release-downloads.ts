@@ -1,3 +1,5 @@
+import { addonPattern, proxyPattern, modpackPattern, stackJarSuffix } from "./artifact-names.ts";
+
 export type ReleaseDownloadId =
   | "modpack"
   | "addon"
@@ -21,17 +23,33 @@ interface DownloadPattern {
 }
 
 const downloadPatterns: readonly DownloadPattern[] = [
-  { id: "modpack", title: "Bedrock client modpack", pattern: /^StackAnvil-.+\.mrpack$/u },
-  { id: "addon", title: "Bedrock add-on", pattern: /^viafabricplus-bedrock-.+-StackAnvil\.jar$/u },
+  { id: "modpack", title: "Bedrock client modpack", pattern: modpackPattern },
+  {
+    id: "addon",
+    title: "Bedrock add-on",
+    pattern: addonPattern,
+  },
   { id: "viafabricplus", title: "ViaFabricPlus", pattern: /^ViaFabricPlus-.+\.jar$/u },
   {
     id: "companion",
     title: "Foundry companion",
     pattern: /^stackanvil-foundry-companion-.+\.jar$/u,
   },
-  { id: "viaproxy", title: "ViaProxy", pattern: /^ViaProxy-.+-StackAnvil\.jar$/u },
-  { id: "viabedrock", title: "ViaBedrock", pattern: /^ViaBedrock-.+-StackAnvil\.jar$/u },
-  { id: "cubeconverter", title: "CubeConverter", pattern: /^cubeconverter-.+-StackAnvil\.jar$/u },
+  {
+    id: "viaproxy",
+    title: "ViaProxy",
+    pattern: proxyPattern,
+  },
+  {
+    id: "viabedrock",
+    title: "ViaBedrock",
+    pattern: new RegExp(`^ViaBedrock-.+${stackJarSuffix.source}`, "u"),
+  },
+  {
+    id: "cubeconverter",
+    title: "CubeConverter",
+    pattern: new RegExp(`^cubeconverter-.+${stackJarSuffix.source}`, "u"),
+  },
 ];
 
 export function releaseDownloads(

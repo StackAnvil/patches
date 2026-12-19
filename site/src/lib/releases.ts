@@ -1,3 +1,4 @@
+import { addonPattern, proxyPattern, modpackPattern } from "../../../src/artifact-names.ts";
 import { site } from "./site";
 
 interface ReleaseAsset {
@@ -34,8 +35,6 @@ function githubUrl(value: unknown, prefix: string) {
     ? url.href
     : undefined;
 }
-
-const modpackPattern = /^StackAnvil-.+\.mrpack$/u;
 
 export function parseRelease(value: unknown): Release | null {
   if (!value || typeof value !== "object") return null;
@@ -76,6 +75,7 @@ export function parseRelease(value: unknown): Release | null {
   });
   // Two packs make the target ambiguous, so the page names no version rather than a guessed one.
   const modpack = only(assets, modpackPattern);
+  const minecraft = modpack ? modpackPattern.exec(modpack.name)?.[1] : undefined;
   const publishedAt =
     "published_at" in value && typeof value.published_at === "string" ? value.published_at : "";
   return {
@@ -84,7 +84,7 @@ export function parseRelease(value: unknown): Release | null {
     // The page formats this date during rendering, where an invalid date throws.
     publishedAt: Number.isNaN(Date.parse(publishedAt)) ? "" : publishedAt,
     assets,
-    ...(modpack ? { minecraft: modpack.name.slice("StackAnvil-".length, -".mrpack".length) } : {}),
+    ...(minecraft ? { minecraft } : {}),
   };
 }
 
@@ -103,7 +103,7 @@ interface DownloadOption {
 export function setupDownloads(release: Release | null, setup: Setup): DownloadOption[] {
   const assets = release?.assets ?? [];
   if (setup === "proxy") {
-    const proxy = only(assets, /^ViaProxy-.+-StackAnvil\.jar$/u);
+    const proxy = only(assets, proxyPattern);
     return proxy
       ? [
           {
@@ -118,7 +118,7 @@ export function setupDownloads(release: Release | null, setup: Setup): DownloadO
     assets,
     /^ViaFabricPlus-(?!.*(?:-sources|-javadoc|-api)\.jar$).+\.jar$/u,
   );
-  const addon = only(assets, /^viafabricplus-bedrock-.+-StackAnvil\.jar$/u);
+  const addon = only(assets, addonPattern);
   const modpack = only(assets, modpackPattern);
   return [
     ...(viafabricplus && addon

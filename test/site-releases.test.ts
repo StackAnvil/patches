@@ -29,16 +29,16 @@ test("Fabric offers the tested pair from one release or the modpack", () => {
     release([
       asset("ViaFabricPlus-5.1.4-SNAPSHOT.jar"),
       asset("ViaFabricPlus-5.1.4-SNAPSHOT-api.jar"),
-      asset("viafabricplus-bedrock-1.0-StackAnvil.jar"),
-      asset("ViaProxy-3.4-StackAnvil.jar"),
-      asset("StackAnvil-26.3.mrpack"),
+      asset("viafabricplus-bedrock-1.0-StackAnvil.1.0.0.jar"),
+      asset("ViaProxy-3.4-StackAnvil.1.0.0.jar"),
+      asset("StackAnvil-26.3-v1.0.0.mrpack"),
     ]),
   );
   expect(fileNames(setupDownloads(parsed, "fabric"))).toEqual([
-    ["ViaFabricPlus-5.1.4-SNAPSHOT.jar", "viafabricplus-bedrock-1.0-StackAnvil.jar"],
-    ["StackAnvil-26.3.mrpack"],
+    ["ViaFabricPlus-5.1.4-SNAPSHOT.jar", "viafabricplus-bedrock-1.0-StackAnvil.1.0.0.jar"],
+    ["StackAnvil-26.3-v1.0.0.mrpack"],
   ]);
-  expect(fileNames(setupDownloads(parsed, "proxy"))).toEqual([["ViaProxy-3.4-StackAnvil.jar"]]);
+  expect(fileNames(setupDownloads(parsed, "proxy"))).toEqual([["ViaProxy-3.4-StackAnvil.1.0.0.jar"]]);
   expect(parsed?.minecraft).toBe("26.3");
 });
 

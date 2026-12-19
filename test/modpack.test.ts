@@ -30,7 +30,7 @@ test("modpack preserves verified client bytes and refuses incompatible or corrup
           ? `ViaFabricPlus-${pin.version}.jar`
           : project === companionProject
             ? "stackanvil-foundry-companion-1.jar"
-            : `${project}-1-StackAnvil.jar`;
+            : `${project}-1-StackAnvil.0.0.123.jar`;
       const sha256 = await writeClientJar(dir, file, project, minecraft, converter);
       if (project === "viafabricplus") pin.sha256 = sha256;
       await writeFile(
@@ -50,6 +50,7 @@ test("modpack preserves verified client bytes and refuses incompatible or corrup
     const pack = await Effect.runPromise(
       bundleModpack(artifacts, relative(process.cwd(), output), pin),
     );
+    expect(basename(pack)).toBe(`StackAnvil-${javaTarget.minecraft}-v0.0.123.mrpack`);
     const index = JSON.parse(
       execFileSync("unzip", ["-p", pack, "modrinth.index.json"], { encoding: "utf8" }),
     );
@@ -76,7 +77,7 @@ test("modpack preserves verified client bytes and refuses incompatible or corrup
       /Foundry companion and the Bedrock add-on target different Minecraft/,
     );
     await client(companionProject);
-    await client("viafabricplus-bedrock", undefined, "cubeconverter-1-StackAnvil.jar");
+    await client("viafabricplus-bedrock", undefined, "cubeconverter-1-StackAnvil.0.0.123.jar");
     await Effect.runPromise(bundleModpack(artifacts, output, pin));
     const legacy = await readFile(pack);
     await client("viafabricplus-bedrock", undefined, "vv-json-1.jar");

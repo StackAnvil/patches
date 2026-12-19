@@ -1,3 +1,4 @@
+import { addonPattern } from "./artifact-names.ts";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
@@ -51,10 +52,7 @@ export function validatePublishArtifact(
   const [artifact] = manifest.artifacts;
   if (manifest.target !== addon || !artifact || manifest.artifacts.length !== 1)
     throw new Error("Expected one VFP Bedrock add-on artifact");
-  if (
-    basename(artifact.file) !== artifact.file ||
-    !/^viafabricplus-bedrock-.+-StackAnvil\.jar$/u.test(artifact.file)
-  ) {
+  if (basename(artifact.file) !== artifact.file || !addonPattern.test(artifact.file)) {
     throw new Error("Invalid VFP Bedrock add-on JAR name");
   }
   const sha256 = createHash("sha256").update(bytes).digest("hex");
@@ -110,6 +108,8 @@ export async function readPublishArtifact(manifestPath: string): Promise<Publish
 export function publishVersion(artifact: PublishArtifact, tag: string): string {
   if (!/^stack-v[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(tag))
     throw new Error("Expected a StackAnvil release tag");
+  if (artifact.version.endsWith(`-StackAnvil.${tag.slice("stack-v".length)}`))
+    return artifact.version;
   return `${artifact.version}+${tag}`;
 }
 

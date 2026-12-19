@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { constants, existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { Effect, Record as EffectRecord, Schema } from "effect";
-import { parseJson, encodeIndentedJson, required } from "./guards.ts";
+import { parseJson, encodeIndentedJson, optionalEnv, required } from "./guards.ts";
 import { buildOrder } from "./dependencies.ts";
 import { getTarget, getTargets, listArtifacts, root, type Target } from "./model.ts";
 import { command } from "./process.ts";
@@ -343,6 +343,7 @@ const buildOne = Effect.fn("buildOne")(function* (
   id: string,
   { target, environment, assetArguments }: BuildInputs,
   built: Map<string, Coordinates>,
+  buildId: string,
   libDataChannelVersion?: string,
 ) {
   const dir = yield* sync(id);
@@ -354,6 +355,26 @@ const buildOne = Effect.fn("buildOne")(function* (
       message: "The Bedrock add-on needs a pinned ViaFabricPlus artifact",
     });
   }
+  const versionArgs = [`-PstackanvilSuffix=.${buildId}`];
+  if (id !== "cubeconverter") {
+    const property = id === "viafabricplus-bedrock" ? "project_version" : "maven_version";
+    const properties = yield* Effect.promise(() =>
+      readFile(join(dir, "gradle.properties"), "utf8"),
+    );
+    const base = properties
+      .split(/\r?\n/u)
+      .find((line) => line.startsWith(`${property}=`))
+      ?.slice(property.length + 1);
+    if (!base?.endsWith("-StackAnvil"))
+      return yield* StackError.make({ message: `Missing StackAnvil ${property} for ${id}` });
+    versionArgs.push(`-P${property}=${base}.${buildId}`);
+  }
+  for (const dependency of target.dependsOn) {
+    const coordinate = built.get(dependency);
+    if (!coordinate) return yield* StackError.make({ message: `Missing build for ${dependency}` });
+    const key = dependency === "cubeconverter" ? "CubeConverter" : "ViaBedrock";
+    versionArgs.push(`-Pstackanvil${key}Version=${coordinate.version}`);
+  }
   const gradle = gradleCommand(
     [
       "--no-daemon",
@@ -363,6 +384,7 @@ const buildOne = Effect.fn("buildOne")(function* (
       ...(libDataChannelVersion
         ? [`-PstackanvilLibDataChannelVersion=${libDataChannelVersion}`]
         : []),
+      ...versionArgs,
       ...assetArguments,
       "clean",
       target.buildTask,
@@ -408,9 +430,12 @@ const buildOne = Effect.fn("buildOne")(function* (
     }
   }
   const name = basename(artifact);
-  if (!name.endsWith("-StackAnvil.jar")) {
+  if (
+    !coordinate.version.endsWith(`-StackAnvil.${buildId}`) ||
+    !name.endsWith(`-${coordinate.version}.jar`)
+  ) {
     return yield* StackError.make({
-      message: `Branding patch did not suffix ${name} with -StackAnvil.jar`,
+      message: `Expected ${name} and POM version ${coordinate.version} to identify StackAnvil.${buildId}`,
     });
   }
   const output = join(root, "dist", id);
@@ -445,7 +470,10 @@ const buildOne = Effect.fn("buildOne")(function* (
  * Builds the StackAnvil-owned Foundry companion mod after the add-on. It is repository source, not a patch target, and
  * compiles against the ViaFabricPlus and ViaBedrock builds from the same run.
  */
-const buildCompanion = Effect.fn("buildCompanion")(function* (built: Map<string, Coordinates>) {
+const buildCompanion = Effect.fn("buildCompanion")(function* (
+  built: Map<string, Coordinates>,
+  buildId: string,
+) {
   const viaFabricPlus = built.get("viafabricplus");
   const viaBedrock = built.get("viabedrock");
   if (!viaFabricPlus || !viaBedrock)
@@ -459,6 +487,7 @@ const buildCompanion = Effect.fn("buildCompanion")(function* (built: Map<string,
       "--no-daemon",
       "--stacktrace",
       `-PstackanvilMavenRepo=${localRepo}`,
+      `-PstackanvilBuildId=${buildId}`,
       `-PstackanvilViaFabricPlusVersion=${viaFabricPlus.version}`,
       `-PstackanvilViaBedrockVersion=${viaBedrock.version}`,
       "clean",
@@ -502,6 +531,12 @@ const buildCompanion = Effect.fn("buildCompanion")(function* (built: Map<string,
 });
 
 export const build = Effect.fn("build")(function* (id: string) {
+  const tag = yield* optionalEnv("STACKANVIL_RELEASE_TAG");
+  if (tag !== undefined && !/^stack-v[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(tag))
+    return yield* StackError.make({ message: "Expected a StackAnvil release tag" });
+  const buildId =
+    tag?.slice("stack-v".length) ??
+    (yield* command("git", ["rev-parse", "HEAD"], root)).slice(0, 8);
   const targets = id === "viafabricplus" ? undefined : yield* Effect.promise(() => getTargets());
   const order = targets === undefined ? [] : buildOrder(targets, id);
   if (order.length > 0) print("Checking JDKs and bundled resources");
@@ -528,12 +563,12 @@ export const build = Effect.fn("build")(function* (id: string) {
   }
   for (const [index, [target, input]] of [...inputs].entries()) {
     print(`Building ${target} (${index + 1}/${inputs.size})`);
-    yield* buildOne(target, input, built, libDataChannelVersion);
+    yield* buildOne(target, input, built, buildId, libDataChannelVersion);
   }
   const includeCompanion = order.includes("viafabricplus-bedrock");
   if (includeCompanion) {
     print(`Building ${companionProject}`);
-    yield* buildCompanion(built);
+    yield* buildCompanion(built, buildId);
   }
   return [
     ...(includeViaFabricPlus ? ["viafabricplus"] : []),
