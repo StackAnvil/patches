@@ -63,7 +63,9 @@ bun run pr check viabedrock
 bun run build viabedrock
 ```
 
-Write a short summary in the `.pr.md` beside the patch. Include the observable result and any test limits. Capture the same case on the pinned base and with the isolated patch. For a change without a UI, show the command output or another observable result. Identify synthetic fixtures.
+Write a short summary in the `.pr.md` beside the patch. Include the observable result and any test limits. To use the file as the complete description without the default introduction, put `<!-- full-pr-body -->` on the first line.
+
+Media is optional. Only include real game screenshots or clips that show the change directly. Capture the same scene on the pinned base and with the isolated patch. Label any fixture. If the result is only visible in logs, tests, or packet traces, summarize it in text. Omit terminal screenshots, mockups, and generated images.
 
 Review both files and remove private information. The following command uploads the two files publicly through StackAnvil and prints Markdown. Use two PNG or JPEG screenshots or two MP4 clips.
 
@@ -71,7 +73,7 @@ Review both files and remove private information. The following command uploads 
 bun run pr media --before before.png --after after.png
 ```
 
-Paste the output into the patch's `.pr.md`. Describe each screenshot in its alt text. Keep the table layout or the video headings and blank lines. Preview the result with `bun run pr body <project>`. The comparison makes this file the PR description, with any requested build links appended. `bun run pr sync <project>` checks for two distinct GitHub attachments before pushing the branch. Reuse the links until the result changes.
+Paste the output into the patch's `.pr.md`. Describe each screenshot in its alt text. Keep the table layout or the video headings and blank lines. Preview the result with `bun run pr body <project>`. A comparison also makes this file the complete description. The tool appends any requested build links. Refresh the captures when the visible result changes.
 
 To open another upstreamable patch as a separate PR, select its filename with `--patch`. The selected patch must apply alone to the pinned upstream base. The tool uses a separate checkout and fork branch for each patch. It checks for one PR commit before it pushes. Without `--patch`, or with the first patch's filename, the commands use the north-star checkout, branch, and PR.
 

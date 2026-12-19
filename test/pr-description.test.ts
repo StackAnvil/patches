@@ -107,3 +107,12 @@ test("PR participants do not receive duplicate review requests", () => {
   expect(missing.assignees).toEqual(["Exterminate5573", "Reviewer", "NewReviewer", "Author"]);
   expect(missing.reviewers).toEqual(["RaphiMC", "NewReviewer"]);
 });
+
+test("a complete text-only PR keeps its summary without media or a second introduction", () => {
+  const marker = "<!-- full-pr-body -->";
+  const summary = "Send login success once.\n\nThe early resource-pack test passed.";
+  expect(renderPrBody("viabedrock", "Internal rationale", marker + "\n" + summary)).toBe(
+    summary + "\n",
+  );
+  expect(() => renderPrBody("viabedrock", "Internal rationale", marker)).toThrow(/non-empty/);
+});

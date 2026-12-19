@@ -1,10 +1,7 @@
+<!-- full-pr-body -->
 Early Bedrock resource-pack traffic can arrive after Java login success but before the Java client acknowledges it. Because the server protocol state still says `LOGIN`, ViaBedrock's omitted-login fallback sends a second login success, which can reach a client already decoding configuration packets.
 
 Advance the server state to `CONFIGURATION` after login success for Java 1.20.2 and newer. Leave the client state pending its acknowledgment, while preserving omitted-login synthesis and the existing `PLAY` transition for older clients.
-
-| Before | After |
-| --- | --- |
-| ![Two login completions with the server still in LOGIN](https://github.com/user-attachments/assets/99d081c9-0678-4cc8-b6cc-45329b47420b) | ![One login completion with the server in CONFIGURATION](https://github.com/user-attachments/assets/02e02b47-313c-4ef0-84dd-6c187d3acb75) |
 
 The packet fixture sends resource-pack info before Java acknowledges login. ViaBedrock now sends one `LOGIN_FINISHED` and keeps the Java client in `LOGIN` until it acknowledges.
 

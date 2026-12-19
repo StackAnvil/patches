@@ -1,10 +1,7 @@
+<!-- full-pr-body -->
 When a server teleport replaces a pending local chunk-boundary correction, its acknowledgement can leave the prediction wait set indefinitely and freeze subsequent movement. Clear that wait when the current position sync is acknowledged, and compare the exact signed Java teleport ID so stale, duplicate, zero, and wrong-sign acknowledgements cannot complete it.
 
 Keep the latest authoritative teleport separate from a newer local correction. Its acknowledgement still reports HandledTeleport once, but cannot release the newer correction or grant its movement exception. Each new position sync also retires any unused exception from the previous teleport.
-
-| Before | After |
-| --- | --- |
-| ![The wait persists and both acknowledgments report the teleport](https://github.com/user-attachments/assets/b4d515de-2399-4071-95c8-5fe60b64b189) | ![The wait clears and the duplicate acknowledgment is ignored](https://github.com/user-attachments/assets/79ba488b-8ebb-4be0-98d1-d8ef233ff20e) |
 
 The movement fixture acknowledges a superseded correction, the current server teleport, then the same teleport again. The valid acknowledgment clears the wait and reports `HandledTeleport` once.
 

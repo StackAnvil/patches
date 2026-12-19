@@ -1,10 +1,7 @@
+<!-- full-pr-body -->
 Forward local game-mode updates even before the local actor has a player-list entry, using its StartGame unique ID. Keep the local profile and game-mode event updates on their existing path.
 
 Retain remote game types from spawn and player updates so world-default changes refresh inherited modes, including stale spectator state outside render distance. Preserve those modes across list refreshes, clear them on removal or actor replacement, and include the effective mode when re-adding a profile. Only send remote updates when the effective Java mode changes.
-
-| Before | After |
-| --- | --- |
-| ![The profile update omits all three game modes](https://github.com/user-attachments/assets/d1bca6f0-8f65-485c-a7e9-9e62672535a9) | ![The profile update carries Creative, Spectator and Survival](https://github.com/user-attachments/assets/0a864095-77cf-447a-8870-1b21c26961c9) |
 
 The packet fixture refreshes the player list with a Survival world default. The Java profile now receives the local actor’s mode on every refresh.
 
