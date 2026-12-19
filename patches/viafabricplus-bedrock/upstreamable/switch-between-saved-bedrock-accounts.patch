@@ -1,0 +1,870 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:02:37 +0100
+Subject: [PATCH] feat(accounts): switch between saved Bedrock accounts
+
+Migrate the existing Microsoft sign-in and keep credentials and server preferences keyed by Xbox user ID. Reuse the active login for token refresh and wardrobe previews. Select the assigned identity before multiplayer connection setup and keep it active after disconnecting.
+
+Allow changes only while disconnected. Clear account services on switches and ignore stale Realm and friend joins. Removing the active sign-in leaves the player signed out instead of choosing another identity.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/features/global/AccountBook.java b/src/main/java/com/viaversion/viafabricplus/bedrock/features/global/AccountBook.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcbf81d27289a13e3776e69253e2fe66ec6393bb
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/features/global/AccountBook.java
+@@ -0,0 +1,121 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.global;
++
++import com.google.common.net.HostAndPort;
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.function.Function;
++import org.jetbrains.annotations.Nullable;
++
++/** Keeps server preferences stable across gamertag changes and renewed sign-ins. */
++final class AccountBook<T> {
++    private final Map<String, T> accounts = new LinkedHashMap<>();
++    private final Map<String, String> servers = new LinkedHashMap<>();
++    private final Function<T, String> xuid;
++    private String active;
++
++    AccountBook(final Function<T, String> xuid) {
++        this.xuid = xuid;
++    }
++
++    synchronized void read(final JsonObject root, final Function<JsonObject, T> decode) {
++        if (!root.has("accounts")) {
++            this.add(decode.apply(root));
++            return;
++        }
++        for (final var entry : root.getAsJsonArray("accounts")) {
++            this.add(decode.apply(entry.getAsJsonObject()));
++        }
++        this.active = root.has("active") ? root.get("active").getAsString() : null;
++        root.getAsJsonObject("servers").entrySet().forEach(entry -> {
++            final String id = entry.getValue().getAsString();
++            if (this.accounts.containsKey(id)) this.servers.put(entry.getKey(), id);
++        });
++    }
++
++    synchronized JsonObject write(final Function<T, JsonObject> encode) {
++        final JsonObject root = new JsonObject();
++        final JsonArray entries = new JsonArray();
++        this.accounts.values().forEach(account -> entries.add(encode.apply(account)));
++        root.add("accounts", entries);
++        if (this.active != null) root.addProperty("active", this.active);
++        final JsonObject bindings = new JsonObject();
++        this.servers.forEach(bindings::addProperty);
++        root.add("servers", bindings);
++        return root;
++    }
++
++    synchronized List<T> all() {
++        return List.copyOf(this.accounts.values());
++    }
++
++    synchronized @Nullable T get() {
++        return this.accounts.get(this.active);
++    }
++
++    synchronized void add(final T account) {
++        final String id = this.xuid.apply(account);
++        if (id == null || !id.matches("[0-9]+")) throw new IllegalArgumentException("Missing Xbox user ID");
++        this.accounts.put(id, account);
++        this.active = id;
++    }
++
++    synchronized void remove(final T account) {
++        final String id = this.xuid.apply(account);
++        if (!this.accounts.remove(id, account)) return;
++        this.servers.values().removeIf(id::equals);
++        if (id.equals(this.active)) this.active = null;
++    }
++
++    synchronized void select(final T account) {
++        final String id = this.xuid.apply(account);
++        if (this.accounts.get(id) == account) this.active = id;
++    }
++
++    synchronized @Nullable T forServer(final String server) {
++        return this.accounts.get(this.servers.get(server));
++    }
++
++    synchronized void bind(final String server, final @Nullable T account) {
++        if (account == null) this.servers.remove(server);
++        else if (this.accounts.containsValue(account)) this.servers.put(server, this.xuid.apply(account));
++    }
++
++    synchronized List<String> servers() {
++        return List.copyOf(this.servers.keySet());
++    }
++
++    static @Nullable String serverKey(final String input, final int defaultPort) {
++        try {
++            final var address = HostAndPort.fromString(input.strip().toLowerCase(Locale.ROOT)).withDefaultPort(defaultPort);
++            if (address.getHost().isBlank() || address.getPort() == 0 || address.getHost().matches(".*[/?#@\\s].*")) return null;
++            return address.toString();
++        } catch (IllegalArgumentException ignored) {
++            return null;
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/features/global/BedrockAccount.java b/src/main/java/com/viaversion/viafabricplus/bedrock/features/global/BedrockAccount.java
+index bd42e63697b155c456797efbdb79c2de40eaba18..2bdb124d3e874273e741519801b2e22ccac6b52b 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/features/global/BedrockAccount.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/features/global/BedrockAccount.java
+@@ -30,7 +30,9 @@ import com.viaversion.viafabricplus.bedrock.screen.impl.realms.BedrockRealmsScre
+ import com.viaversion.viafabricplus.screen.base.VFPScreen;
+ import com.viaversion.viafabricplus.util.JsonSave;
+ import java.net.URI;
++import java.nio.file.Files;
+ import java.nio.file.Path;
++import java.util.List;
+ import java.util.function.Consumer;
+ import net.minecraft.client.Minecraft;
+ import net.minecraft.client.gui.screens.ConfirmScreen;
+@@ -48,78 +50,148 @@ public final class BedrockAccount {
+ 
+     private static final Component TITLE = Component.nullToEmpty("Microsoft Bedrock login");
+ 
+-    private BedrockAuthManager account;
++    private final AccountBook<BedrockAuthManager> book = new AccountBook<>(a -> a.getMinecraftMultiplayerToken().getCached().getXuid());
++    private boolean loaded;
+     private Thread thread;
+ 
+     public BedrockAccount(final Path path) {
++        this.loaded = Files.notExists(path);
+         JsonSave.load(path, object -> {
+-            this.account = BedrockAuthManager.fromJson(MinecraftAuth.createHttpClient(), ProtocolConstants.BEDROCK_VERSION_NAME, object);
+-        }, () -> {
+-            return this.account == null ? null : BedrockAuthManager.toJson(this.account);
+-        });
++            this.book.read(object, entry -> BedrockAuthManager.fromJson(MinecraftAuth.createHttpClient(), ProtocolConstants.BEDROCK_VERSION_NAME, entry));
++            this.loaded = true;
++        }, () -> this.loaded ? this.book.write(BedrockAuthManager::toJson) : null);
+     }
+ 
+     public @Nullable BedrockAuthManager get() {
+-        return this.account;
++        return this.loaded ? this.book.get() : null;
++    }
++
++    public List<BedrockAuthManager> accounts() {
++        return this.loaded ? this.book.all() : List.of();
+     }
+ 
+     public @Nullable String displayName() {
+-        if (this.account != null && this.account.getMinecraftMultiplayerToken().hasValue()) {
+-            return this.account.getMinecraftMultiplayerToken().getCached().getDisplayName();
+-        } else {
+-            return null;
+-        }
++        final var account = this.get();
++        return account == null ? null : account.getMinecraftMultiplayerToken().getCached().getDisplayName();
++    }
++
++    public boolean loaded() {
++        return this.loaded;
++    }
++
++    public boolean canChange() {
++        final Minecraft client = Minecraft.getInstance();
++        return this.loaded && this.thread == null && client.getConnection() == null && client.level == null;
++    }
++
++    public void select(final BedrockAuthManager account) {
++        if (!this.canChange() || account == this.get()) return;
++        this.book.select(account);
++        this.resetServices();
++    }
++
++    public void remove(final BedrockAuthManager account) {
++        if (!this.canChange()) return;
++        final boolean current = account == this.get();
++        this.book.remove(account);
++        if (current) this.resetServices();
++    }
++
++    private void resetServices() {
++        BedrockFriendsService.leaveCurrent();
++        BedrockPartyService.reset();
++        BedrockRealmsScreen.invalidate();
++    }
++
++    public List<String> servers() {
++        return this.book.servers();
++    }
++
++    public @Nullable String serverKey(final String address) {
++        return AccountBook.serverKey(address, ViaFabricPlusBedrock.impl().settings().replaceDefaultPort().isActive()
++            ? ProtocolConstants.BEDROCK_DEFAULT_PORT : 25565);
++    }
++
++    public @Nullable BedrockAuthManager forServer(final String server) {
++        return this.book.forServer(server);
++    }
++
++    public void bind(final String server, final @Nullable BedrockAuthManager account) {
++        if (this.canChange()) this.book.bind(server, account);
+     }
+ 
+     public void login() {
+-        this.thread = new Thread(this::performLogin, "ViaFabricPlus Bedrock login");
++        if (!this.canChange()) return;
++        final Screen previous = Minecraft.getInstance().gui.screen();
++        this.thread = new Thread(() -> this.performLogin(previous), "ViaFabricPlus Bedrock login");
+         this.thread.start();
+     }
+ 
+-    private void performLogin() {
++    private void performLogin(final Screen prevScreen) {
+         final Minecraft client = Minecraft.getInstance();
+-        final Screen prevScreen = client.gui.screen();
++        final Thread attempt = Thread.currentThread();
+         try {
+             final BedrockAuthManager account = BedrockAuthManager
+                 .create(MinecraftAuth.createHttpClient(), ProtocolConstants.BEDROCK_VERSION_NAME)
+                 .login(DeviceCodeMsaAuthService::new, (Consumer<MsaDeviceCode>) deviceCode -> {
+-                    VFPScreen.setScreen(new ConfirmScreen(copyUrl -> {
+-                        if (copyUrl) {
+-                            client.keyboardHandler.setClipboard(deviceCode.getDirectVerificationUri());
+-                        } else {
+-                            client.gui.setScreen(prevScreen);
+-                            this.thread.interrupt();
++                    client.execute(() -> {
++                        if (this.thread != attempt || client.gui.screen() != prevScreen) {
++                            if (this.thread == attempt) this.thread = null;
++                            attempt.interrupt();
++                            return;
+                         }
+-                    }, TITLE, Component.translatable("bedrock_account.viafabricplus.notice"), Component.translatable("base.viafabricplus.copy_link"), Component.translatable("base.viafabricplus.cancel")));
+-                    Blaze3D.openUri(URI.create(deviceCode.getDirectVerificationUri()));
++                        client.gui.setScreen(new ConfirmScreen(copyUrl -> {
++                            if (this.thread != attempt) return;
++                            if (copyUrl) {
++                                client.keyboardHandler.setClipboard(deviceCode.getDirectVerificationUri());
++                            } else {
++                                this.thread = null;
++                                client.gui.setScreen(prevScreen);
++                                attempt.interrupt();
++                            }
++                        }, TITLE, Component.translatable("bedrock_account.viafabricplus.notice"), Component.translatable("base.viafabricplus.copy_link"), Component.translatable("base.viafabricplus.cancel")));
++                        Blaze3D.openUri(URI.create(deviceCode.getDirectVerificationUri()));
++                    });
+                 });
+-            account.getChangeListeners().add(new ChangeListener() {
++            final ChangeListener progress = new ChangeListener() {
+                 @Override
+                 public <T> void onChange(final T oldValue, final T newValue) {
+-                    updateLoginStatus(account, newValue);
++                    updateLoginStatus(attempt, account, newValue);
++                }
++            };
++            account.getChangeListeners().add(progress);
++            try {
++                account.getMinecraftMultiplayerToken().refreshIfExpired();
++                account.getMinecraftCertificateChain().refreshIfExpired();
++            } finally {
++                account.getChangeListeners().remove(progress);
++            }
++            client.execute(() -> {
++                if (this.thread != attempt) return;
++                this.thread = null;
++                if (!this.canChange()) return;
++                try {
++                    this.book.add(account);
++                } catch (IllegalArgumentException invalidProfile) {
++                    client.gui.setScreen(prevScreen);
++                    VFPScreen.showToast(Component.translatable("base.viafabricplus.something_went_wrong"));
++                    return;
+                 }
++                this.resetServices();
++                client.gui.setScreen(prevScreen);
+             });
+-            account.getMinecraftMultiplayerToken().refreshIfExpired();
+-            account.getMinecraftCertificateChain().refreshIfExpired();
+-            this.account = account;
+-            BedrockFriendsService.leaveCurrent();
+-            BedrockPartyService.reset();
+-            BedrockRealmsScreen.invalidate(); // The realms of the previous account no longer apply
+-
+-            VFPScreen.setScreen(prevScreen);
+         } catch (final Exception e) {
+-            if (e instanceof InterruptedException) {
+-                return;
+-            }
+-
+-            this.thread.interrupt();
+-            ViaFabricPlusBedrock.impl().logger().error("Failed to log in to the Bedrock account!", e);
+-            VFPScreen.setScreen(prevScreen);
+-            VFPScreen.showToast(Component.translatable("base.viafabricplus.something_went_wrong"));
++            client.execute(() -> {
++                if (this.thread != attempt) return;
++                this.thread = null;
++                ViaFabricPlusBedrock.impl().logger().error("Failed to log in to the Bedrock account!", e);
++                client.gui.setScreen(prevScreen);
++                VFPScreen.showToast(Component.translatable("base.viafabricplus.something_went_wrong"));
++            });
+         }
+     }
+ 
+-    private static void updateLoginStatus(final BedrockAuthManager account, final Object value) {
++    private void updateLoginStatus(final Thread attempt, final BedrockAuthManager account, final Object value) {
+         final String step;
+         if (value == account.getMsaToken().getCached()) {
+             step = "msatoken";
+@@ -148,7 +220,7 @@ public final class BedrockAccount {
+         }
+ 
+         Minecraft.getInstance().execute(() -> {
+-            if (Minecraft.getInstance().gui.screen() instanceof ConfirmScreen confirmScreen) {
++            if (this.thread == attempt && Minecraft.getInstance().gui.screen() instanceof ConfirmScreen confirmScreen) {
+                 ((IConfirmScreen) confirmScreen).viaFabricPlusBedrock$updateMessage(Component.translatable("minecraftauth_library.viafabricplus." + step));
+             }
+         });
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinJoinMultiplayerScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinJoinMultiplayerScreen.java
+index 3fc866121342ed9644f4de7af099f66ef858c720..b40c53f39f419fbec0a760c03e0ebcb10739d5d1 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinJoinMultiplayerScreen.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/core/integration/MixinJoinMultiplayerScreen.java
+@@ -32,6 +32,7 @@ import com.viaversion.viafabricplus.bedrock.settings.impl.BedrockSettings;
+ import net.minecraft.client.gui.screens.multiplayer.JoinMultiplayerScreen;
+ import net.minecraft.client.multiplayer.ServerData;
+ import net.minecraft.client.multiplayer.resolver.ServerAddress;
++import net.raphimc.viabedrock.api.BedrockProtocolVersion;
+ import org.spongepowered.asm.mixin.Mixin;
+ import org.spongepowered.asm.mixin.injection.At;
+ 
+@@ -40,7 +41,15 @@ public abstract class MixinJoinMultiplayerScreen {
+ 
+     @WrapOperation(method = "join(Lnet/minecraft/client/multiplayer/ServerData;)V", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/multiplayer/resolver/ServerAddress;parseString(Ljava/lang/String;)Lnet/minecraft/client/multiplayer/resolver/ServerAddress;"))
+     private ServerAddress replaceDefaultPort(final String input, final Operation<ServerAddress> original, @Local(argsOnly = true) final ServerData data) {
+-        return original.call(ViaFabricPlusBedrock.impl().settings().replaceDefaultPort(input, BedrockConnectionUtil.connectionVersion(data)));
++        final var version = BedrockConnectionUtil.connectionVersion(data);
++        final var addon = ViaFabricPlusBedrock.impl();
++        if (BedrockProtocolVersion.BEDROCK_LATEST.equals(version)) {
++            final var accounts = addon.account();
++            final String key = accounts.serverKey(input);
++            final var preferred = key == null ? null : accounts.forServer(key);
++            if (preferred != null) accounts.select(preferred);
++        }
++        return original.call(addon.settings().replaceDefaultPort(input, version));
+     }
+ 
+ }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockAccountsScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockAccountsScreen.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc6f82ffa71dd77b9eca14dee0c74e190e64ea57
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockAccountsScreen.java
+@@ -0,0 +1,201 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen;
++
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockAppearanceStore;
++import com.viaversion.viafabricplus.bedrock.features.global.BedrockAccount;
++import com.viaversion.viafabricplus.bedrock.render.BedrockPlayerSkins;
++import com.viaversion.viafabricplus.screen.base.VFPScreen;
++import java.io.IOException;
++import java.util.List;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.client.gui.components.Button;
++import net.minecraft.client.gui.components.PlayerSkinWidget;
++import net.minecraft.client.gui.screens.ConfirmScreen;
++import net.minecraft.network.chat.Component;
++import net.raphimc.minecraftauth.bedrock.BedrockAuthManager;
++import org.jspecify.annotations.NonNull;
++
++public final class BedrockAccountsScreen extends VFPScreen {
++    private final BedrockAccount accounts = ViaFabricPlusBedrock.impl().account();
++    private BedrockAuthManager selected;
++    private BedrockPlayerSkins.Preview preview;
++    private PlayerSkinWidget widget;
++    private Button use;
++    private Component status;
++
++    public BedrockAccountsScreen() {
++        super(label("title"), true);
++    }
++
++    private static Component label(final String key, final Object... args) {
++        return Component.translatable("bedrock_accounts.viafabricplus." + key, args);
++    }
++
++    private static String name(final BedrockAuthManager account) {
++        return account.getMinecraftMultiplayerToken().getCached().getDisplayName();
++    }
++
++    @Override
++    protected void init() {
++        super.init();
++        final var split = BedrockScreenLayout.split(this.width, this.height, true, 280);
++        final var entries = this.accounts.accounts();
++        final var list = this.addRenderableWidget(new BedrockSkinList(this.minecraft, split.contentX(), split.top(),
++            split.contentWidth(), split.height(), index -> this.select(entries.get(index)), _ -> this.activate()));
++        final var active = this.accounts.get();
++        final int index = active == null ? 0 : entries.indexOf(active);
++        list.show(entries.stream().map(account -> new BedrockSkinList.Entry(Component.literal(name(account)),
++            label(account == active ? "active" : "saved"))).toList(), index);
++        list.setVisible(!entries.isEmpty());
++        this.widget = this.addRenderableWidget(new PlayerSkinWidget(split.previewWidth() - 8, split.height() - 8,
++            this.minecraft.getEntityModels(), () -> this.preview == null ? null : this.preview.skin()));
++        this.widget.setX(split.previewX() + 4);
++        this.widget.setY(split.top() + 4);
++        this.use = Button.builder(label("use"), _ -> this.activate()).build();
++        final var add = Button.builder(label("add"), _ -> this.accounts.login()).build();
++        final var remove = Button.builder(label("remove"), _ -> this.removeSelected()).build();
++        final var servers = Button.builder(label("servers"), _ -> new Servers(this.selected).open(this)).build();
++        add.active = this.accounts.canChange();
++        remove.active = servers.active = add.active && !entries.isEmpty();
++        this.addFooter(this.use, add, servers, remove);
++        this.select(entries.isEmpty() ? null : entries.get(index));
++    }
++
++    private void select(final BedrockAuthManager account) {
++        this.releasePreview();
++        this.selected = account;
++        this.use.active = this.accounts.canChange() && account != null && account != this.accounts.get();
++        this.status = !this.accounts.loaded() ? label("failed") : !this.accounts.canChange() ? label("locked")
++            : account == null ? label("empty") : null;
++        if (account != null) {
++            try {
++                final var appearance = ViaFabricPlusBedrock.impl().appearances().load(BedrockAppearanceStore.accountId(account));
++                this.preview = BedrockPlayerSkins.preview(appearance.skinData(""));
++            } catch (IOException ignored) {
++                if (this.status == null) this.status = label("no_preview");
++            }
++        }
++        this.widget.setVisible(this.preview != null && this.preview.skin() != null);
++    }
++
++    private void activate() {
++        if (!this.use.active) return;
++        this.accounts.select(this.selected);
++        this.rebuildWidgets();
++    }
++
++    private void removeSelected() {
++        final var account = this.selected;
++        this.minecraft.gui.setScreen(new ConfirmScreen(confirmed -> {
++            if (confirmed) this.accounts.remove(account);
++            this.minecraft.gui.setScreen(this);
++        }, label("forget", name(account)), label("confirm")));
++    }
++
++    @Override
++    public void renderTitle(final GuiGraphicsExtractor graphics) {
++        BedrockScreenLayout.title(graphics, this.font, this.width, this.title);
++    }
++
++    @Override
++    public void extractRenderState(final @NonNull GuiGraphicsExtractor graphics) {
++        super.extractRenderState(graphics);
++        if (this.selected == null && this.status != null) {
++            final int width = Math.min(260, this.width - 32);
++            graphics.textWithWordWrap(this.font, this.status, (this.width - width) / 2, this.height / 2 - 10, width, -1);
++        } else {
++            BedrockScreenLayout.status(graphics, this.font, this.width, this.height, true, this.status);
++        }
++    }
++
++    @Override
++    public void removed() {
++        this.releasePreview();
++        super.removed();
++    }
++
++    private void releasePreview() {
++        if (this.preview != null) this.preview.close();
++        this.preview = null;
++    }
++
++    private static final class Servers extends VFPScreen {
++        private final BedrockAccount accounts = ViaFabricPlusBedrock.impl().account();
++        private final BedrockAuthManager target;
++        private SubmitEditBox address;
++        private Button assign;
++        private Button clear;
++
++        Servers(final BedrockAuthManager target) {
++            super(label("for", name(target)), true);
++            this.target = target;
++        }
++
++        @Override
++        protected void init() {
++            super.init();
++            final int width = Math.min(340, this.width - 24);
++            final int left = (this.width - width) / 2;
++            this.address = this.addRenderableWidget(new SubmitEditBox(this.font, left, 34, width, 20, label("address"), () -> this.save(false)));
++            this.address.setMaxLength(260);
++            this.address.setHint(label("address"));
++            final List<String> keys = this.accounts.servers();
++            final var list = this.addRenderableWidget(new BedrockSkinList(this.minecraft, left, 60, width,
++                BedrockScreenLayout.contentBottom(this.height, true) - 60, index -> this.address.setValue(keys.get(index)), _ -> {}));
++            list.show(keys.stream().map(key -> new BedrockSkinList.Entry(Component.literal(key),
++                Component.literal(name(this.accounts.forServer(key))))).toList(), -1);
++            this.assign = Button.builder(label("assign"), _ -> this.save(false)).build();
++            this.clear = Button.builder(label("clear"), _ -> this.save(true)).build();
++            this.addFooter(this.assign, this.clear);
++            this.address.setResponder(this::update);
++            this.update("");
++            this.setInitialFocus(this.address);
++        }
++
++        private void update(final String input) {
++            final String key = this.accounts.serverKey(input);
++            final var current = key == null ? null : this.accounts.forServer(key);
++            this.assign.active = key != null && current != this.target;
++            this.clear.active = current != null;
++        }
++
++        private void save(final boolean remove) {
++            final String key = this.accounts.serverKey(this.address.getValue());
++            if (key == null) return;
++            this.accounts.bind(key, remove ? null : this.target);
++            this.rebuildWidgets();
++        }
++
++        @Override
++        public void renderTitle(final GuiGraphicsExtractor graphics) {
++            BedrockScreenLayout.title(graphics, this.font, this.width, this.title);
++        }
++
++        @Override
++        public void extractRenderState(final @NonNull GuiGraphicsExtractor graphics) {
++            super.extractRenderState(graphics);
++            BedrockScreenLayout.status(graphics, this.font, this.width, this.height, true, label("hint", name(this.target)));
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockServersScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockServersScreen.java
+index a7b4bb1988a6cf7804bfcac17644c4c87558a6b7..d0efc8d0d7d50ee8b4afe170e37422aa016113b0 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockServersScreen.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockServersScreen.java
+@@ -256,7 +256,7 @@ public final class BedrockServersScreen extends VFPScreen {
+ 
+     private void joinOrSignIn() {
+         if (ViaFabricPlusBedrock.impl().account().get() == null) {
+-            ViaFabricPlusBedrock.impl().account().login();
++            new BedrockAccountsScreen().open(this);
+         } else {
+             this.join();
+         }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/friends/BedrockFriendsScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/friends/BedrockFriendsScreen.java
+index a6d796ed783ec9676778a59541e45035d17a615b..e82a654c9c0cac7dbd77643faa6aeed7cc9d2e51 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/friends/BedrockFriendsScreen.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/friends/BedrockFriendsScreen.java
+@@ -454,6 +454,11 @@ public final class BedrockFriendsScreen extends VFPScreen {
+         BedrockFriendsService.join(account, world)
+                 .thenAcceptAsync(
+                         joined -> {
++                            if (ViaFabricPlusBedrock.impl().account().get() != account) {
++                                BedrockFriendsService.leaveIfCurrent(joined.address());
++                                this.joining = false;
++                                return;
++                            }
+                             final String sessionId = world.handleId();
+                             if (sessionId != null)
+                                 BedrockPartyTravel.prepare(
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/realms/BedrockRealmsScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/realms/BedrockRealmsScreen.java
+index 3d423a4e172eaab55bcc97804951c8a96890d7d4..5a371078cfd32b4c75b35344bfd509318c33e7bf 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/realms/BedrockRealmsScreen.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/realms/BedrockRealmsScreen.java
+@@ -71,6 +71,8 @@ public final class BedrockRealmsScreen extends VFPScreen {
+     private static @Nullable List<RealmsServer> realmsServers;
+     private static @Nullable BedrockRealmsService service;
+     private static boolean loading;
++    private static int generation;
++    private int requestGeneration;
+     private static Map<String, Integer> unread = Map.of();
+     private static boolean unreadDirty;
+     private static final Map<Long, Boolean> notificationSettings = new HashMap<>();
+@@ -100,6 +102,8 @@ public final class BedrockRealmsScreen extends VFPScreen {
+      * Drops the cached realms so the next opened screen requests them again.
+      */
+     public static void invalidate() {
++        generation++;
++        loading = false;
+         realmsServers = null;
+         service = null;
+         unread = Map.of();
+@@ -223,6 +227,7 @@ public final class BedrockRealmsScreen extends VFPScreen {
+             return;
+         }
+ 
++        this.requestGeneration = generation;
+         loading = true;
+         this.requested = true;
+         status = Component.translatable("bedrock_realms.viafabricplus.availability_check");
+@@ -234,8 +239,9 @@ public final class BedrockRealmsScreen extends VFPScreen {
+                         account.getRealmsXstsToken());
+         realmsService
+                 .isCompatibleAsync()
+-                .thenAccept(
++                .thenAcceptAsync(
+                         compatible -> {
++                            if (this.requestGeneration != generation) return;
+                             if (!compatible) {
+                                 loading = false;
+                                 status =
+@@ -247,8 +253,9 @@ public final class BedrockRealmsScreen extends VFPScreen {
+ 
+                             realmsService
+                                     .getWorldsAsync()
+-                                    .thenAccept(
++                                    .thenAcceptAsync(
+                                             worlds -> {
++                                                if (this.requestGeneration != generation) return;
+                                                 realmsServers = new ArrayList<>(worlds);
+                                                 service = realmsService;
+                                                 loading = false;
+@@ -275,13 +282,13 @@ public final class BedrockRealmsScreen extends VFPScreen {
+                                                                                     error);
+                                                                     return Map.of();
+                                                                 });
+-                                            })
++                                            }, Minecraft.getInstance())
+                                     .exceptionally(
+                                             throwable ->
+                                                     this.fail(
+                                                             "Failed to load the realm worlds",
+                                                             throwable));
+-                        })
++                        }, Minecraft.getInstance())
+                 .exceptionally(
+                         throwable ->
+                                 this.fail("Failed to check the realms availability", throwable));
+@@ -385,6 +392,7 @@ public final class BedrockRealmsScreen extends VFPScreen {
+                                         .execute(
+                                                 () -> {
+                                                     this.joining = false;
++                                                    if (this.requestGeneration != generation) return;
+                                                     if (error == null) {
+                                                         BedrockPartyTravel.prepare(
+                                                                 new BedrockPartyDestination(
+@@ -445,22 +453,25 @@ public final class BedrockRealmsScreen extends VFPScreen {
+ 
+     private void leave() {
+         final RealmsServer realmsServer = ((SlotEntry) this.list.getFocused()).realmsServer;
+-        service.leaveInvitedRealmAsync(realmsServer).thenAccept(_ -> {
++        service.leaveInvitedRealmAsync(realmsServer).thenAcceptAsync(_ -> {
++            if (this.requestGeneration != generation) return;
+             realmsServers.remove(realmsServer);
+             Minecraft.getInstance().execute(this::rebuildWidgets);
+-        }).exceptionally(throwable -> this.fail("Failed to leave the realm", throwable));
++        }, Minecraft.getInstance()).exceptionally(throwable -> this.fail("Failed to leave the realm", throwable));
+     }
+ 
+     private void acceptInvite(final String code) {
+-        service.acceptInviteAsync(code).thenAccept(realmsServer -> {
++        service.acceptInviteAsync(code).thenAcceptAsync(realmsServer -> {
++            if (this.requestGeneration != generation) return;
+             realmsServers.add(realmsServer);
+             Minecraft.getInstance().execute(this::rebuildWidgets);
+-        }).exceptionally(throwable -> this.fail("Failed to accept the invite", throwable));
++        }, Minecraft.getInstance()).exceptionally(throwable -> this.fail("Failed to accept the invite", throwable));
+     }
+ 
+     private Void fail(final String message, final Throwable throwable) {
+         ViaFabricPlusBedrock.impl().logger().error(message, throwable);
+         Minecraft.getInstance().execute(() -> {
++            if (this.requestGeneration != generation) return;
+             loading = false;
+             status = BedrockRealmsError.describe(throwable);
+             showToast(status);
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
+index 1291cf31449e1de73de3eebb713f3457040fdafe..d9e63eab0d7bfb949b58af18cfaf524522947482 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/impl/BedrockSettings.java
+@@ -46,6 +46,7 @@ import com.viaversion.viafabricplus.api.settings.base.EnumSetting;
+ import com.viaversion.viafabricplus.api.settings.base.SettingGroup;
+ import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
+ import com.viaversion.viafabricplus.bedrock.settings.base.ActionSetting;
++import com.viaversion.viafabricplus.bedrock.screen.BedrockAccountsScreen;
+ import com.viaversion.viafabricplus.bedrock.screen.BedrockDressingRoomScreen;
+ import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
+ import java.util.List;
+@@ -81,7 +82,7 @@ public final class BedrockSettings {
+ 
+     public BedrockSettings() {
+         final SettingGroup group = ViaFabricPlus.api().settings().register("bedrock");
+-        group.register("account", new ActionSetting(Component.translatable("bedrock_settings.viafabricplus.account"), BedrockSettings::accountName, () -> ViaFabricPlusBedrock.impl().account().login()));
++        group.register("account", new ActionSetting(Component.translatable("bedrock_settings.viafabricplus.account"), BedrockSettings::accountName, () -> new BedrockAccountsScreen().open(Minecraft.getInstance().gui.screen())));
+         group.register("dressing_room", new ActionSetting(Component.translatable("bedrock_settings.viafabricplus.dressing_room"),
+             () -> Component.translatable("bedrock_settings.viafabricplus.dressing_room.open"),
+             () -> new BedrockDressingRoomScreen().open(Minecraft.getInstance().gui.screen())));
+diff --git a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+index 584dc6841ebcca073230a2688025cbda70a79063..abdb95935ddb883376ff230d0f1f2a28c0b800c1 100644
+--- a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
++++ b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+@@ -21,7 +21,25 @@
+ 
+   "bedrock_settings.viafabricplus": "Bedrock",
+   "bedrock_settings.viafabricplus.account": "Account for Bedrock Edition",
+-  "bedrock_settings.viafabricplus.account.login": "Click to log in",
++  "bedrock_settings.viafabricplus.account.login": "Manage accounts",
++  "bedrock_accounts.viafabricplus.title": "Bedrock accounts",
++  "bedrock_accounts.viafabricplus.active": "Active",
++  "bedrock_accounts.viafabricplus.saved": "Saved",
++  "bedrock_accounts.viafabricplus.use": "Switch",
++  "bedrock_accounts.viafabricplus.add": "Add account",
++  "bedrock_accounts.viafabricplus.remove": "Remove",
++  "bedrock_accounts.viafabricplus.servers": "Servers",
++  "bedrock_accounts.viafabricplus.locked": "Disconnect before changing accounts.",
++  "bedrock_accounts.viafabricplus.failed": "Could not read bedrock.json. Your saved accounts have been left untouched.",
++  "bedrock_accounts.viafabricplus.empty": "Add an account to sign in with Microsoft.",
++  "bedrock_accounts.viafabricplus.no_preview": "Skin preview unavailable.",
++  "bedrock_accounts.viafabricplus.forget": "Remove %s?",
++  "bedrock_accounts.viafabricplus.confirm": "This removes the saved sign-in and server assignments from this device. Your wardrobe stays on disk.",
++  "bedrock_accounts.viafabricplus.address": "Server address (host or host:port)",
++  "bedrock_accounts.viafabricplus.assign": "Assign",
++  "bedrock_accounts.viafabricplus.clear": "Clear assignment",
++  "bedrock_accounts.viafabricplus.hint": "Joining this Bedrock server switches your active account to %s.",
++  "bedrock_accounts.viafabricplus.for": "Servers for %s",
+   "bedrock_settings.viafabricplus.dressing_room": "Dressing Room",
+   "bedrock_settings.viafabricplus.dressing_room.open": "Open",
+   "bedrock_settings.viafabricplus.native_hotbar": "Bedrock hotbar",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/features/global/AccountBookTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/features/global/AccountBookTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6ad9884607dac763979f930f6634c061ab4107b
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/features/global/AccountBookTest.java
+@@ -0,0 +1,92 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.features.global;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class AccountBookTest {
++    private static AccountBook<JsonObject> book() {
++        return new AccountBook<>(entry -> entry.get("xuid").getAsString());
++    }
++
++    private static JsonObject account(final String id, final String name) {
++        final JsonObject entry = new JsonObject();
++        entry.addProperty("xuid", id);
++        entry.addProperty("name", name);
++        return entry;
++    }
++
++    private static AccountBook<JsonObject> reopen(final AccountBook<JsonObject> book) {
++        final var copy = book();
++        copy.read(JsonParser.parseString(book.write(entry -> entry).toString()).getAsJsonObject(), entry -> entry);
++        return copy;
++    }
++
++    @Test
++    void legacyLoginAndServerPreferencesSurviveRenewalAndRestart() {
++        final var accounts = book();
++        final var first = account("11", "First");
++        accounts.read(first, entry -> entry);
++        assertSame(first, accounts.get());
++        accounts.add(account("22", "Second"));
++        accounts.bind(AccountBook.serverKey("Example.ORG", 19132), accounts.get());
++        accounts.add(account("22", "Renamed"));
++        accounts.select(first);
++
++        final var saved = reopen(accounts);
++        assertEquals(2, saved.all().size());
++        assertEquals(first, saved.get());
++        assertEquals(account("22", "Renamed"), saved.forServer("example.org:19132"));
++        assertNull(saved.forServer("example.org:19133"));
++    }
++
++    @Test
++    void rejectedSignInLeavesCurrentAccountAndAssignmentsIntact() {
++        final var accounts = book();
++        final var first = account("11", "First");
++        accounts.add(first);
++        accounts.bind("a:19132", first);
++        assertThrows(IllegalArgumentException.class, () -> accounts.add(account("", "Unknown")));
++        assertSame(first, accounts.get());
++        assertSame(first, accounts.forServer("a:19132"));
++    }
++
++    @Test
++    void removingActiveLoginClearsOnlyItsAssignmentsAndDoesNotSignInAnotherPlayer() {
++        final var accounts = book();
++        accounts.add(account("11", "First"));
++        accounts.bind("a:19132", accounts.get());
++        accounts.add(account("22", "Second"));
++        accounts.bind("b:19132", accounts.get());
++        accounts.remove(accounts.get());
++        final var saved = reopen(accounts);
++        assertNull(saved.get());
++        assertNull(saved.forServer("b:19132"));
++        assertEquals(account("11", "First"), saved.forServer("a:19132"));
++        saved.remove(saved.all().getFirst());
++        assertTrue(reopen(saved).all().isEmpty());
++    }
++}
