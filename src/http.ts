@@ -1,4 +1,4 @@
-import { Effect, type Layer } from "effect";
+import { Effect, type Layer, ManagedRuntime } from "effect";
 import {
   FetchHttpClient,
   HttpClient,
@@ -6,6 +6,8 @@ import {
   type HttpClientRequest,
   type HttpClientResponse,
 } from "effect/http";
+
+const httpRuntime = ManagedRuntime.make(FetchHttpClient.layer);
 
 export interface HttpResult<A> {
   /** True for a 2xx status, like `Response.ok`. */
@@ -25,7 +27,7 @@ export function sendRequest<A>(
   ) => Effect.Effect<A, HttpClientError.HttpClientError>,
   client: Layer.Layer<HttpClient.HttpClient> = FetchHttpClient.layer,
 ): Promise<HttpResult<A>> {
-  return HttpClient.execute(request).pipe(
+  const program = HttpClient.execute(request).pipe(
     Effect.flatMap((response) =>
       read(response).pipe(
         Effect.map((body) => ({
@@ -35,7 +37,8 @@ export function sendRequest<A>(
         })),
       ),
     ),
-    Effect.provide(client),
-    Effect.runPromise,
   );
+  return client === FetchHttpClient.layer
+    ? httpRuntime.runPromise(program)
+    : program.pipe(Effect.provide(client), Effect.runPromise);
 }
