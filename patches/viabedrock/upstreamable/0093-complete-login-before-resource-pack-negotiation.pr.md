@@ -1,20 +1,15 @@
-# Complete the Bedrock login transition before resource packs
+Early Bedrock resource-pack traffic can arrive after Java login success but before the Java client acknowledges it. Because the server protocol state still says `LOGIN`, ViaBedrock's omitted-login fallback sends a second login success, which can reach a client already decoding configuration packets.
 
-## Cause and behavior
+Advance the server state to `CONFIGURATION` after login success for Java 1.20.2 and newer. Leave the client state pending its acknowledgment, while preserving omitted-login synthesis and the existing `PLAY` transition for older clients.
 
-A strict BDS 1.26.51.1 capture, build 51061372 and protocol 2193, contains one Bedrock login-success packet.
-The ViaProxy log records two translated login successes, with `Skipping LOGIN state` between them.
-The Java 26.3 client then tries to decode a configuration disconnect and rejects an invalid NBT tag.
-The proxy's later cleanup exception follows the client failure.
-Java login success and configuration disconnect both use packet ID 2.
-The second login body therefore reaches the configuration disconnect decoder after the client changes state.
+| Before | After |
+| --- | --- |
+| ![Two login completions with the server still in LOGIN](https://github.com/user-attachments/assets/99d081c9-0678-4cc8-b6cc-45329b47420b) | ![One login completion with the server in CONFIGURATION](https://github.com/user-attachments/assets/02e02b47-313c-4ef0-84dd-6c187d3acb75) |
 
-ViaVersion leaves modern connections in `LOGIN` until the Java acknowledgment arrives.
-Early Bedrock pack traffic therefore triggers ViaBedrock's omitted-login fallback after a success has already been sent.
-Advance only the server state to `CONFIGURATION` after the first success.
-Keep the client state pending its acknowledgment and preserve the older-client `PLAY` transition.
+The packet fixture sends resource-pack info before Java acknowledges login. ViaBedrock now sends one `LOGIN_FINISHED` and keeps the Java client in `LOGIN` until it acknowledges.
 
-## Verification
+<details>
+<summary>Earlier tests and build checks</summary>
 
 - The sequence regression fails before the change because the server state remains `LOGIN`.
 - The regression passes after the change for Java 1.20.2 and 26.3.
@@ -38,3 +33,11 @@ All three recorders exit successfully, and the owned server stops.
 This change targets the duplicate login success caused by early resource-pack traffic.
 It does not establish complete configuration, reconfiguration, resource-pack, or platform parity.
 Raw captures and account data remain private.
+
+Validation against upstream `da6391a7b8714673331cee1d54b8dc9aae0460e5`:
+- `bun run pr check viabedrock --patch 0093-complete-login-before-resource-pack-negotiation.patch` passed; one production commit with five added lines in `JoinPackets.java`.
+- `bun run pr build viabedrock --patch 0093-complete-login-before-resource-pack-negotiation.patch` passed on Java 25 with upstream's Java 17 baseline unchanged.
+- Ordinary upstream `bash ./gradlew --no-daemon --max-workers=2 --console=plain build checkstyleMain` passed on Java 25 without StackAnvil properties.
+- The production-only assertion and `git diff --check` passed. Local regression tests and their configuration are excluded from this PR; no regression tests or native gameplay checks were rerun for this publication.
+
+</details>
