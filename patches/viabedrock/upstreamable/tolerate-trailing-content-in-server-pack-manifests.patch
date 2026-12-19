@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 17:25:23 +0100
+Subject: [PATCH] fix(resource-packs): tolerate trailing content in server pack
+ manifests
+
+A server pack failed during login because Gson checked for more input after reading the complete manifest. A trailing comment reproduces the reported assertFullConsumption failure.
+
+Read a single object from a lenient reader for both manifest names so later version lookups see the same header. Keep full consumption for other JSON documents and preserve pack header validation.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
+index 5e274ab79c7829d04b4b076f746b44ec379cff79..ee319d91b307ff58d668c585b02c92c3cb09fc15 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
+@@ -125,7 +125,12 @@ public abstract class Content {
+             return null;
+         }
+ 
+-        return GsonUtil.getGson().fromJson(string.trim(), JsonObject.class);
++        final String json = string.trim();
++        if (path.equals("manifest.json") || path.equals("pack_manifest.json")) {
++            // Some server packs append comments or stray tokens after the complete manifest.
++            return JsonUtil.readFirstObject(json);
++        }
++        return GsonUtil.getGson().fromJson(json, JsonObject.class);
+     }
+ 
+     public JsonObject getSortedJson(final String path) {
+diff --git a/src/main/java/net/raphimc/viabedrock/api/util/JsonUtil.java b/src/main/java/net/raphimc/viabedrock/api/util/JsonUtil.java
+index ace0f3359f68c22ab4d1b1afcccbe89d03834e5b..6c16d4b9a93318593448e833ab3c05cb10c8d6d8 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/util/JsonUtil.java
++++ b/src/main/java/net/raphimc/viabedrock/api/util/JsonUtil.java
+@@ -21,11 +21,21 @@ import com.viaversion.viaversion.libs.gson.JsonArray;
+ import com.viaversion.viaversion.libs.gson.JsonElement;
+ import com.viaversion.viaversion.libs.gson.JsonObject;
+ import com.viaversion.viaversion.libs.gson.JsonPrimitive;
++import com.viaversion.viaversion.libs.gson.Strictness;
++import com.viaversion.viaversion.libs.gson.stream.JsonReader;
++import com.viaversion.viaversion.util.GsonUtil;
+ 
++import java.io.StringReader;
+ import java.util.*;
+ 
+ public final class JsonUtil {
+ 
++    public static JsonObject readFirstObject(final String json) {
++        final JsonReader reader = new JsonReader(new StringReader(json));
++        reader.setStrictness(Strictness.LENIENT);
++        return GsonUtil.getGson().fromJson(reader, JsonObject.class);
++    }
++
+     public static <T extends JsonElement> T sort(final T element, final Comparator<String> comparator) {
+         if (element == null) {
+             return null;
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackManifestTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackManifestTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c49f878f4e528e727c9ba616c381cbb7ab9481a4
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackManifestTest.java
+@@ -0,0 +1,60 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.resourcepack;
++
++import com.viaversion.viaversion.libs.gson.JsonSyntaxException;
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import org.junit.jupiter.api.Test;
++
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class ResourcePackManifestTest {
++
++    private static final String MANIFEST = """
++            {"format_version":2,"header":{"name":"Fixture","version":[1,5,0],"uuid":"9071b6bc-915d-4d26-8486-05bb8db48762"}}
++            """;
++
++    @Test
++    void serverPackLoadsWithTrailingContentAfterItsManifest() {
++        for (final String suffix : new String[]{"// comment", "/* comment */", "}", "\uFEFF"}) {
++            final InMemoryContent content = new InMemoryContent();
++            content.putString("manifest.json", MANIFEST + suffix);
++            assertEquals(UUID.fromString("9071b6bc-915d-4d26-8486-05bb8db48762"), new ResourcePack(content).id());
++        }
++    }
++
++    @Test
++    void legacyManifestWithBomCanBeReadAgainAfterLoading() {
++        final InMemoryContent content = new InMemoryContent();
++        content.putString("pack_manifest.json", " \uFEFF" + MANIFEST + "// comment");
++        final ResourcePack pack = new ResourcePack(content);
++        assertEquals("Fixture", pack.content().getJson("pack_manifest.json").getAsJsonObject("header").get("name").getAsString());
++    }
++
++    @Test
++    void incompleteManifestAndExtraRootsInOtherFilesStillFail() {
++        final InMemoryContent content = new InMemoryContent();
++        content.putString("manifest.json", "{\"header\":");
++        assertThrows(JsonSyntaxException.class, () -> content.getJson("manifest.json"));
++        content.putString("other.json", "{} {}");
++        assertThrows(JsonSyntaxException.class, () -> content.getJson("other.json"));
++    }
++
++}
