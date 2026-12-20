@@ -1616,6 +1616,47 @@ world.afterEvents.playerInteractWithBlock.subscribe((event) => {
   }, 4);
 });
 
+for (const id of ["anvil-rename-stack", "anvil-clear-name", "anvil-repair-material"]) {
+  define(id, "inventory", async (player) => {
+    await prepareArena(player);
+    blockAt(player.dimension, 0, 0, 2).setType("minecraft:anvil");
+    player.teleport(position(), { dimension: arena.dimension, facingLocation: position(0.5, -1, 2.5) });
+    if (id === "anvil-repair-material") {
+      const sword = new ItemStack("minecraft:iron_sword");
+      const durability = sword.getComponent("minecraft:durability");
+      if (!durability) throw new Error("Missing iron sword durability.");
+      durability.damage = 100;
+      inventory(player).setItem(0, sword);
+      inventory(player).setItem(1, new ItemStack("minecraft:iron_ingot", 4));
+    } else {
+      const paper = new ItemStack("minecraft:paper", 4);
+      paper.nameTag = "old";
+      inventory(player).setItem(0, paper);
+    }
+    player.resetLevel();
+    player.addLevels(10);
+    return {};
+  }, (player) => {
+    const items = inventory(player);
+    if (id === "anvil-repair-material") {
+      const sword = items.getItem(0);
+      const observed = { swords: countItem(items, "minecraft:iron_sword"),
+        damage: sword?.getComponent("minecraft:durability")?.damage,
+        ingots: countItem(items, "minecraft:iron_ingot"), level: player.level };
+      return { passed: sword?.typeId === "minecraft:iron_sword" && observed.swords === 1
+        && observed.damage === 0 && observed.ingots === 2 && observed.level === 8,
+      observed, expected: { swords: 1, damage: 0, ingots: 2, level: 8 } };
+    }
+    const paper = items.getItem(0);
+    const observed = { total: countItem(items, "minecraft:paper"), amount: paper?.amount,
+      name: paper?.nameTag ?? "", level: player.level };
+    const name = id === "anvil-rename-stack" ? "note" : "";
+    return { passed: paper?.typeId === "minecraft:paper" && observed.total === 4 && observed.amount === 4
+      && observed.name === name && observed.level === 9,
+    observed, expected: { total: 4, amount: 4, name, level: 9 } };
+  });
+}
+
 define("enchant-basic", "inventory", async (player) => {
   await prepareArena(player);
   blockAt(player.dimension, 0, 1, 2).setType("minecraft:enchanting_table");

@@ -64,6 +64,9 @@ const gameplayCaseIds = [
   "smoker-book-cook",
   "blast-furnace-book-cook",
   "enchant-basic",
+  "anvil-rename-stack",
+  "anvil-clear-name",
+  "anvil-repair-material",
   "offhand-ineligible-block",
   "offhand-shield-use",
   "offhand-elytra-rocket",
@@ -109,6 +112,7 @@ export function gameplayCasesForBackend(geyser: boolean): GameplayCaseId[] {
     ? gameplayCaseIds
         .filter(
           (id) =>
+            !id.startsWith("anvil-") &&
             id !== "offhand-close-cursor" &&
             id !== "command-execute-completion" &&
             id !== "command-marker-completion" &&
@@ -1240,6 +1244,53 @@ async function driveGameplay(
     }
     case "brewing-quick-move": {
       await brewingQuickMove(ui);
+      return;
+    }
+    case "anvil-rename-stack":
+    case "anvil-clear-name":
+    case "anvil-repair-material": {
+      await uiMouse(ui, "right");
+      await Bun.sleep(650);
+      const window = await javaWindow(ui);
+      const click = nativePanelClick(ui, window);
+      await capture?.("open");
+      // The vanilla Java anvil shares the panel color but places the input elsewhere.
+      for (const [dx, dy, shade] of [
+        [-79, -8, 198],
+        [-58, -27, 139],
+      ] as const) {
+        const [x, y] = nativePanelPoint(window, dx, dy);
+        const rgb = (await ui(["ui", "pixel", String(x), String(y), "--client", "java"]))
+          .trim()
+          .split(/\s+/u)
+          .map(Number);
+        if (rgb.length !== 3 || !rgb.every((channel) => Math.abs(channel - shade) <= 2)) {
+          throw new Error("The authored anvil screen did not open.");
+        }
+      }
+      await click(-72, 66);
+      await Bun.sleep(350);
+      await click(-54, -28);
+      await Bun.sleep(450);
+      await capture?.("input");
+      if (id === "anvil-repair-material") {
+        await click(-54, 66);
+        await Bun.sleep(350);
+        await click(0, -28);
+      } else {
+        await click(25, -56);
+        await uiKey(ui, "End");
+        for (let i = 0; i < 3; i++) await uiKey(ui, "BackSpace");
+        if (id === "anvil-rename-stack") await ui(["ui", "type", "note", "--client", "java"]);
+      }
+      await Bun.sleep(450);
+      await capture?.("preview");
+      await click(54, -28);
+      await Bun.sleep(450);
+      await capture?.("taken");
+      await click(-72, 66);
+      await Bun.sleep(400);
+      await uiKey(ui, "Escape");
       return;
     }
     case "enchant-basic": {

@@ -75,6 +75,8 @@ That list also contains the [complex gameplay](#complex-gameplay) cases and the 
 | `furnace-quick-move-coal` | Shift-click eight coal into an empty furnace | All eight coal reach the fuel slot. |
 | `brewing-stand` | Add nether wart to a stand with three water bottles and blaze powder, then take the potions | The player has three identical brewed potions, and the stand holds no bottles or ingredient. |
 | `furnace-book-cook`, `smoker-book-cook`, `blast-furnace-book-cook` | Choose the recipe from the recipe book, then take the result | The player has one cooked beef, or one netherite scrap from the blast furnace. The input and output slots are empty. |
+| `anvil-rename-stack`, `anvil-clear-name` | Use an anvil on BDS to rename four sheets of paper or clear their custom name | All four sheets return to the first hotbar slot with the requested name or no custom name. The player spends one level. |
+| `anvil-repair-material` | Repair an iron sword with 100 damage using a stack of four ingots on BDS | The sword has full durability, two ingots remain, and the player spends two levels. |
 | `enchant-basic` | Add an iron sword and lapis to an enchanting table and choose an enchantment | The sword is enchanted, two lapis remain, and the player's level drops below 30. |
 | `offhand-ineligible-block` | Press F to swap dirt from the main hand to the offhand | Bedrock rejects offhand dirt. The offhand stays empty, the main hand keeps both dirt blocks, and no dirt is placed. |
 | `offhand-shield-use` | Hold use with a shield in the offhand | Bedrock sees the sneak input that raises the shield. |

@@ -1341,6 +1341,9 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
       ),
     );
   }
+  if (geyserRoute && gameplayCases.some((id) => id.startsWith("anvil-"))) {
+    return yield* labError("main", new Error("Anvil probes require the java-bedrock backend."));
+  }
   if (gameplayCases.includes("offhand-ineligible-block") && geyserRoute) {
     return yield* labError(
       "main",
