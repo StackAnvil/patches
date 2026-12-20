@@ -13,6 +13,8 @@ export const complexGameplayCaseIds = [
   "crossbow-fire",
   "splash-potion-throw",
   "lingering-potion-throw",
+  "frame-retrieve",
+  "glow-frame-retrieve",
   "fall-stone",
   "fall-hay",
   "fall-hay-high",

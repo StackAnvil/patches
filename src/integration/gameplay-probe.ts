@@ -996,6 +996,20 @@ async function driveGameplay(
       await Bun.sleep(1800);
       return;
     }
+    case "frame-retrieve":
+    case "glow-frame-retrieve": {
+      await uiMouse(ui, "right");
+      await Bun.sleep(700);
+      await capture?.("filled");
+      if (!start) throw new Error("Missing frame check.");
+      await start();
+      await uiMouse(ui, "left");
+      await Bun.sleep(600);
+      await capture?.("punched");
+      await ui(["ui", "key-hold", "w", "700", "--client", "java"]);
+      await Bun.sleep(450);
+      return;
+    }
     case "fall-stone":
     case "fall-hay":
     case "fall-hay-high":

@@ -1756,6 +1756,31 @@ define("eat-golden-apple", "equipment", async (player) => {
   return { passed: remaining === 0 && absorption > 0, observed: { remaining, absorption }, expected: { remaining: 0, absorption: "active" } };
 });
 
+for (const [id, type] of [["frame-retrieve", "minecraft:frame"], ["glow-frame-retrieve", "minecraft:glow_frame"]]) {
+  define(id, "interaction", async (player) => {
+    await prepareArena(player);
+    blockAt(player.dimension, 0, 1, 3).setType("minecraft:stone");
+    const frame = blockAt(player.dimension, 0, 1, 2);
+    frame.setPermutation(BlockPermutation.resolve(type, { facing_direction: 2 }));
+    const emerald = new ItemStack("minecraft:emerald");
+    emerald.nameTag = "Framed Emerald";
+    inventory(player).setItem(0, emerald);
+    player.teleport(position(), { facingLocation: position(0.5, 0, 2.5) });
+    return { frame };
+  }, (player, fixture) => {
+    const items = inventory(player);
+    const observed = { frame: fixture.frame.typeId, emeralds: countItem(items, "minecraft:emerald"),
+      name: items.getItem(0)?.nameTag,
+      drops: player.dimension.getEntities({ type: "minecraft:item", location: position(), maxDistance: 6 }).length };
+    return { passed: observed.frame === type && observed.emeralds === 1 && observed.name === "Framed Emerald"
+      && observed.drops === 0, observed,
+    expected: "A single punch returns the named emerald without breaking the frame." };
+  }, async (player, fixture) => {
+    if (fixture.frame.typeId !== type || countItem(inventory(player), "minecraft:emerald") !== 0)
+      throw new Error("The player did not insert the emerald into the frame.");
+  });
+}
+
 define("entity-attack", "interaction", async (player) => {
   await prepareArena(player);
   const entity = spawnTarget(player, "minecraft:cow");
