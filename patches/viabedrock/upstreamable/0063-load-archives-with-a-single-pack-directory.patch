@@ -10,6 +10,10 @@ directory or supply ZIP metadata that a streaming reader cannot resolve.
 Prefer the root manifest when both layouts exist. Normalize paths
 consistently so a nested pack sees the same assets as a root pack.
 
+Accept comments after the root of pack JSON documents. Java Saturation 1.5.0 ends its manifest with a line comment. Gson otherwise restores strict parsing for the final consumption check and rejects the whole pack. Keep the single-document check and scope leniency to pack content.
+
+Use the same pack reader for JSON documents loaded from byte arrays.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
 index f9183e2ba187d62d77aa7dd570b3a0bbb2931e22..cb3f44c0efefa7ec929ad054f2e42162f4b8ae6a 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
@@ -43,6 +47,44 @@ index f9183e2ba187d62d77aa7dd570b3a0bbb2931e22..cb3f44c0efefa7ec929ad054f2e42162
              if (!content.contains("manifest.json") && !content.contains("pack_manifest.json")) {
                  throw new IllegalStateException("Missing manifest.json");
              }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
+index 6cae87972e12fb66be66d939b92b9606432a8891..c4eed65c093a8b1f29fc7329ac47edf3d1618e4c 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
+@@ -17,7 +17,10 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.content;
+ 
++import com.viaversion.viaversion.libs.gson.Gson;
++import com.viaversion.viaversion.libs.gson.JsonElement;
+ import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.Strictness;
+ import com.viaversion.viaversion.util.GsonUtil;
+ import net.raphimc.viabedrock.api.util.JsonUtil;
+ 
+@@ -40,6 +43,9 @@ import java.util.stream.Collectors;
+ 
+ public abstract class Content {
+ 
++    // Keep comments legal through the end-of-document check, but still reject a second root value.
++    private static final Gson PACK_JSON = GsonUtil.getGson().newBuilder().setStrictness(Strictness.LENIENT).create();
++
+     private final Set<String> storedZipEntries = new HashSet<>();
+ 
+     private final Map<String, Map<String, String>> langCache = new ConcurrentHashMap<>();
+@@ -129,7 +135,11 @@ public abstract class Content {
+             return null;
+         }
+ 
+-        return GsonUtil.getGson().fromJson(string.trim(), JsonObject.class);
++        return PACK_JSON.fromJson(string.trim(), JsonObject.class);
++    }
++
++    public static JsonElement parseJson(final byte[] bytes) {
++        return PACK_JSON.fromJson(new String(bytes, StandardCharsets.UTF_8), JsonElement.class);
+     }
+ 
+     public JsonObject getSortedJson(final String path) {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java
 index 44de0670585ffff0d8a0e4cbd27e208f80fbe26e..234d22c9e82d7880befc3cb91c9773b020a95c30 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java
@@ -234,10 +276,10 @@ index e14a4e5f56cb57fd11a65983d52a6404defc1d21..f4e5786367b554855ed65329327c72b4
                              ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to download resource pack: " + info.key(), e);
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackArchiveTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackArchiveTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f18f0459654a8d66b0c33dcf0d21b65f713c3898
+index 0000000000000000000000000000000000000000..a0f95de58acc6589bb504630ad1543337f8b4b4c
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackArchiveTest.java
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,220 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -259,6 +301,7 @@ index 0000000000000000000000000000000000000000..f18f0459654a8d66b0c33dcf0d21b65f
 +
 +import com.viaversion.viaversion.libs.gson.JsonArray;
 +import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.JsonSyntaxException;
 +import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
 +import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
 +import org.junit.jupiter.api.Test;
@@ -275,6 +318,17 @@ index 0000000000000000000000000000000000000000..f18f0459654a8d66b0c33dcf0d21b65f
 +import static org.junit.jupiter.api.Assertions.*;
 +
 +class ResourcePackArchiveTest {
++
++    @Test
++    void acceptsCommentsAfterTheManifestButRejectsAnotherRoot() {
++        final UUID id = UUID.randomUUID();
++        final InMemoryContent pack = new InMemoryContent();
++        pack.putString("manifest.json", String.valueOf((char) 0xFEFF) + manifest(id) + "\n// pack credits");
++        assertEquals(id, new ResourcePack(pack).id());
++
++        pack.putString("manifest.json", manifest(id) + " /* credits */ {}");
++        assertThrows(JsonSyntaxException.class, () -> pack.getJson("manifest.json"));
++    }
 +
 +    @Test
 +    void storedDescriptorEntriesPreserveEmbeddedZipSignatures() throws Exception {
