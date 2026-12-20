@@ -7,7 +7,12 @@ import { root } from "../model.ts";
 import { geyserCaseIds, geyserNegativeControlIds } from "./geyser.ts";
 import { complexGameplayCaseIds, spread } from "./ranged-observation.ts";
 import type { IncomingProjectileObservation } from "./projectile-observation.ts";
-import { chestViewport, containerPoint, type ContainerWindow } from "./container-viewport.ts";
+import {
+  chestViewport,
+  containerPoint,
+  nativeContainerScale,
+  type ContainerWindow,
+} from "./container-viewport.ts";
 import { authoredInventoryCaseIds, isAuthoredInventoryCase } from "./inventory-ui-probe.ts";
 import { print, printError } from "../output.ts";
 
@@ -377,14 +382,18 @@ async function shiftClickGui(
 
 /**
  * A point in an authored native workstation panel, which opens beside its recipe book at
- * UI scale 1. Offsets are pixels from the window center; the first hotbar slot is at (3, 70).
+ * UI scale 1 in the lab. Offsets use native units from the window center; the first hotbar slot is at (3, 70).
  */
 function nativePanelPoint(
   window: { width: number; height: number },
   dx: number,
   dy: number,
 ): [number, number] {
-  return [(window.width / 2 + dx) / window.width, (window.height / 2 + dy) / window.height];
+  const scale = nativeContainerScale(window);
+  return [
+    (window.width / 2 + dx * scale) / window.width,
+    (window.height / 2 + dy * scale) / window.height,
+  ];
 }
 
 function nativePanelClick(ui: Ui, window: ContainerWindow) {
@@ -479,93 +488,77 @@ async function removeOffhandToInventory(ui: Ui): Promise<void> {
   await uiKey(ui, "Escape");
 }
 
-async function rejectIneligibleOffhandBlock(ui: Ui): Promise<void> {
+async function rejectIneligibleOffhandBlock(ui: Ui, alive: () => boolean): Promise<void> {
   const window = await javaWindow(ui);
+  // Sample the offhand and first hotbar slot in the authored inventory, then its frame.
   const slots = [
-    [80, 65],
-    [85, 70],
-    [90, 75],
-    [11, 145],
-    [16, 150],
-    [21, 155],
-    [150, 15],
-    [150, 162],
-    [10, 162],
+    [70, -18],
+    [75, -13],
+    [80, -8],
+    [-2, 65],
+    [3, 70],
+    [8, 75],
+    [-7, 76],
+    [157, 76],
+    [157, 0],
   ] as const;
-  const readSlots = () =>
-    Promise.all(
-      slots.map(async ([x, y]) => {
-        const left = (window.width - 176 * 2) / 2;
-        const top = (window.height - 166 * 2) / 2;
-        return (
-          await ui([
-            "ui",
-            "pixel",
-            String((left + x * 2 + 0.5) / (window.width - 1)),
-            String((top + y * 2 + 0.5) / (window.height - 1)),
-            "--client",
-            "java",
-          ])
-        )
+  const readSlots = async () => {
+    const pixels = await Promise.all(
+      slots.map(async ([dx, dy]) => {
+        const [x, y] = nativePanelPoint(window, dx, dy);
+        return (await ui(["ui", "pixel", String(x), String(y), "--client", "java"]))
           .trim()
           .split(/\s+/u)
           .map(Number);
       }),
     );
-  await uiKey(ui, "e");
-  const deadline = Date.now() + 10_000;
+    if (
+      !pixels
+        .slice(6)
+        .every(
+          (pixel) => pixel.length === 3 && pixel.every((channel) => Math.abs(channel - 198) <= 2),
+        )
+    )
+      return null;
+    return pixels.slice(0, 6);
+  };
+
   let baseline: number[][] | undefined;
-  while (Date.now() < deadline) {
-    const pixels = await readSlots();
-    // Observe the actual inventory panel and empty offhand before accepting
-    // colored dirt pixels in its main hotbar item as the reference snapshot.
-    const visible = pixels
-      .slice(6)
-      .every(
-        (pixel) => pixel.length === 3 && pixel.every((channel) => Math.abs(channel - 198) <= 2),
-      );
-    const empty = pixels.slice(0, 3).every((pixel) => pixel.length === 3 && spread(pixel) <= 2);
-    if (visible && empty && pixels.slice(3, 6).some((pixel) => spread(pixel) > 15)) {
-      baseline = pixels.slice(0, 6);
-      break;
-    }
-    await Bun.sleep(100);
+  await uiKey(ui, "e");
+  try {
+    await waitForPanel(async () => {
+      const pixels = await readSlots();
+      if (
+        !pixels ||
+        !pixels.slice(0, 3).every((pixel) => pixel.length === 3 && spread(pixel) <= 2) ||
+        !pixels.slice(3).some((pixel) => pixel.length === 3 && spread(pixel) > 15)
+      )
+        return false;
+      baseline = pixels;
+      return true;
+    }, "Java did not render the fixture's mainhand dirt and empty offhand in its inventory.");
+  } finally {
+    await uiKey(ui, "Escape");
   }
-  if (!baseline)
-    throw new Error("Java did not render the fixture's mainhand dirt in its inventory.");
-  await uiKey(ui, "Escape");
+  await waitForJavaWorldHud(ui, alive);
   await uiKey(ui, "f");
   await uiKey(ui, "e");
-  let synchronized = false;
-  const syncDeadline = Date.now() + 10_000;
-  while (Date.now() < syncDeadline) {
-    const pixels = await readSlots();
-    const visible = pixels
-      .slice(6)
-      .every(
-        (pixel) => pixel.length === 3 && pixel.every((channel) => Math.abs(channel - 198) <= 2),
-      );
-    if (
-      visible &&
-      pixels.slice(0, 6).every(
+  try {
+    await waitForPanel(async () => {
+      const pixels = await readSlots();
+      if (!pixels) return false;
+      return pixels.every(
         (pixel, index) =>
           pixel.length === 3 &&
           pixel.every((channel, component) => {
-            const expected = baseline[index]?.[component];
+            const expected = baseline?.[index]?.[component];
             return expected !== undefined && Math.abs(channel - expected) <= 2;
           }),
-      )
-    ) {
-      synchronized = true;
-      break;
-    }
-    await Bun.sleep(100);
+      );
+    }, "Java retained a ghost offhand item or lost its mainhand after the rejected swap.");
+  } finally {
+    await uiKey(ui, "Escape");
   }
-  await uiKey(ui, "Escape");
-  if (!synchronized)
-    throw new Error(
-      "Java retained a ghost offhand item or lost its mainhand after the rejected swap.",
-    );
 }
 
 async function openChest(ui: Ui, sneak = false): Promise<ContainerWindow> {
@@ -704,13 +697,7 @@ async function cookFromBook(ui: Ui, id: GameplayCaseId): Promise<void> {
 
 async function openBrewingStand(ui: Ui): Promise<ContainerWindow> {
   const window = await javaWindow(ui);
-  const native = {
-    ...window,
-    containerScale: Math.max(
-      1,
-      Math.min(8, Math.floor(window.width / 376), Math.floor(window.height / 250)),
-    ),
-  };
+  const native = { ...window, containerScale: nativeContainerScale(window) };
   await uiKey(ui, "2");
   let opened = false;
   for (let attempt = 0; attempt < 8 && !opened; attempt++) {
@@ -867,6 +854,7 @@ async function creativeSelect(
 async function driveGameplay(
   id: GameplayCaseId,
   ui: Ui,
+  alive: () => boolean,
   start?: () => Promise<void>,
   capture?: (phase: string) => Promise<void>,
 ): Promise<void> {
@@ -1150,7 +1138,7 @@ async function driveGameplay(
       return;
     }
     case "offhand-ineligible-block": {
-      await rejectIneligibleOffhandBlock(ui);
+      await rejectIneligibleOffhandBlock(ui, alive);
       return;
     }
     case "chest-authored-one-empty":
@@ -1225,7 +1213,8 @@ async function driveGameplay(
         "--output-dir",
         screenshotDirectory,
       ]);
-      const window = await javaWindow(ui);
+      const viewport = await javaWindow(ui);
+      const window = { ...viewport, containerScale: nativeContainerScale(viewport) };
       await clickGui(ui, window, 176, 166, 16, 150);
       await Bun.sleep(500);
       await clickGui(ui, window, 176, 166, 23, 55);
@@ -1789,6 +1778,7 @@ export async function runGameplayCases(
       await driveGameplay(
         id,
         options.ui,
+        alive,
         async () => {
           options.server.stdin?.write(`scriptevent vbprobe:start ${id} ${run}\n`);
           await waitForGameplayEvent(id, run, "start", log, alive, 30_000, 25);

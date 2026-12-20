@@ -4,6 +4,11 @@ export interface ContainerWindow {
   containerScale?: number;
 }
 
+// Native desktop UI uses a 376 x 250 minimum viewport independently of Java's GUI scale.
+export function nativeContainerScale(window: ContainerWindow): number {
+  return Math.max(1, Math.min(8, Math.floor(window.width / 376), Math.floor(window.height / 250)));
+}
+
 export function containerPoint(
   window: ContainerWindow,
   imageWidth: number,
@@ -23,11 +28,7 @@ export async function chestViewport(
   window: ContainerWindow,
   readPixel: (x: number, y: number) => Promise<number[]>,
 ): Promise<ContainerWindow | null> {
-  // Native desktop UI uses a 376 x 250 minimum viewport, independently of Java's GUI scale.
-  const nativeScale = Math.max(
-    1,
-    Math.min(8, Math.floor(window.width / 376), Math.floor(window.height / 250)),
-  );
+  const nativeScale = nativeContainerScale(window);
   for (const containerScale of new Set([nativeScale, 2])) {
     const candidate = { ...window, containerScale };
     const pixels = await Promise.all(
