@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -166,6 +166,16 @@ test("replay reports the first patch that no longer applies, even inside a hook'
 
     await series(["first.patch", "second.patch"]);
     expect(await replayStack("fixture", target, directory, scratch, upstream)).toBeUndefined();
+
+    // A failed Java check must block the push and leave no disposable checkout behind.
+    const check = async (_id: string, checkout: string) => {
+      expect(await readFile(join(checkout, "note.txt"), "utf8")).toBe("second\n");
+      throw new Error("Java tests failed");
+    };
+    await expect(
+      replayStack("fixture", target, directory, scratch, upstream, check),
+    ).rejects.toThrow("Java tests failed");
+    expect(await readdir(scratch)).toEqual([]);
 
     // Without the first patch, the second patch's preimage is missing, as after a textual rebase.
     await series(["second.patch"]);

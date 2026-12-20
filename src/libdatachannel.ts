@@ -28,10 +28,10 @@ const LibDataChannelPinSchema = Schema.Struct({
 });
 export type LibDataChannelPin = typeof LibDataChannelPinSchema.Type;
 
-export async function readLibDataChannelPin(): Promise<LibDataChannelPin> {
+export async function readLibDataChannelPin(directory = root): Promise<LibDataChannelPin> {
   return parseJson(
     LibDataChannelPinSchema,
-    await readFile(join(root, "libdatachannel.json"), "utf8"),
+    await readFile(join(directory, "libdatachannel.json"), "utf8"),
   );
 }
 

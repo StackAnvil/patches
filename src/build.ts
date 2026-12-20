@@ -7,7 +7,7 @@ import { Effect, Record as EffectRecord, Schema } from "effect";
 import { parseJson, encodeIndentedJson, optionalEnv, required } from "./guards.ts";
 import { buildOrder } from "./dependencies.ts";
 import { getTarget, getTargets, listArtifacts, root, type Target } from "./model.ts";
-import { command } from "./process.ts";
+import { command, scratchEnvironment } from "./process.ts";
 import { StackError, sync } from "./stack.ts";
 import { prepareViaFabricPlus } from "./viafabricplus.ts";
 import { installLibDataChannel, readLibDataChannelPin } from "./libdatachannel.ts";
@@ -231,7 +231,7 @@ export async function buildEnvironment(version: string): Promise<NodeJS.ProcessE
     ) ?? "PATH";
   const hostPath = process.env[pathKey];
   return {
-    ...process.env,
+    ...scratchEnvironment(),
     JAVA_HOME: jdk,
     [pathKey]: hostPath ? `${javaBin}${delimiter}${hostPath}` : javaBin,
   };
@@ -326,9 +326,14 @@ export async function readBuildArtifact(
   return { artifact, pom, coordinate: coordinates(pom) };
 }
 
-async function publishLocal(artifact: string, pom: string, coordinate: Coordinates): Promise<void> {
+async function publishLocal(
+  artifact: string,
+  pom: string,
+  coordinate: Coordinates,
+  repo = localRepo,
+): Promise<void> {
   const directory = join(
-    localRepo,
+    repo,
     ...coordinate.group.split("."),
     coordinate.artifact,
     coordinate.version,
@@ -339,14 +344,16 @@ async function publishLocal(artifact: string, pom: string, coordinate: Coordinat
   await writeFile(join(directory, `${stem}.pom`), pom);
 }
 
-const buildOne = Effect.fn("buildOne")(function* (
+const runGradle = Effect.fn("runGradle")(function* (
   id: string,
   { target, environment, assetArguments }: BuildInputs,
   built: Map<string, Coordinates>,
   buildId: string,
+  dir: string,
+  repo: string,
+  tasks: string[],
   libDataChannelVersion?: string,
 ) {
-  const dir = yield* sync(id);
   artifactProjectDirectory(dir, target.artifactProject);
   const viaFabricPlusVersion =
     id === "viafabricplus-bedrock" ? built.get("viafabricplus")?.version : undefined;
@@ -379,21 +386,43 @@ const buildOne = Effect.fn("buildOne")(function* (
     [
       "--no-daemon",
       "--stacktrace",
-      `-PstackanvilMavenRepo=${localRepo}`,
+      `-PstackanvilMavenRepo=${repo}`,
       ...(viaFabricPlusVersion ? [`-PstackanvilViaFabricPlusVersion=${viaFabricPlusVersion}`] : []),
       ...(libDataChannelVersion
         ? [`-PstackanvilLibDataChannelVersion=${libDataChannelVersion}`]
         : []),
       ...versionArgs,
       ...assetArguments,
-      "clean",
-      target.buildTask,
-      `${target.artifactProject ?? ""}:generatePomFileFor${target.publication}Publication`,
+      ...tasks,
     ],
     dir,
     environment,
   );
-  yield* command(gradle.program, gradle.args, dir, environment);
+  return yield* command(gradle.program, gradle.args, dir, environment);
+});
+
+const pomTask = (target: Target) =>
+  `${target.artifactProject ?? ""}:generatePomFileFor${target.publication}Publication`;
+
+const buildOne = Effect.fn("buildOne")(function* (
+  id: string,
+  input: BuildInputs,
+  built: Map<string, Coordinates>,
+  buildId: string,
+  libDataChannelVersion?: string,
+) {
+  const dir = yield* sync(id);
+  const { target } = input;
+  yield* runGradle(
+    id,
+    input,
+    built,
+    buildId,
+    dir,
+    localRepo,
+    ["clean", target.buildTask, pomTask(target)],
+    libDataChannelVersion,
+  );
   const { artifact, pom, coordinate } = yield* Effect.promise(() => readBuildArtifact(dir, target));
   if (["viabedrock", "viafabricplus-bedrock", "viaproxy"].includes(id)) {
     const assetsText = yield* Effect.promise(() =>
@@ -530,6 +559,62 @@ const buildCompanion = Effect.fn("buildCompanion")(function* (
   return output;
 });
 
+const prepareDependencies = Effect.fn("prepareDependencies")(function* (
+  order: readonly string[],
+  includeViaFabricPlus: boolean,
+  directory: string,
+) {
+  const built = new Map<string, Coordinates>();
+  if (includeViaFabricPlus) {
+    print("Fetching pinned ViaFabricPlus Jenkins build");
+    const { pin } = yield* Effect.promise(() => prepareViaFabricPlus(directory));
+    built.set("viafabricplus", {
+      group: "com.viaversion",
+      artifact: "viafabricplus",
+      version: pin.version,
+    });
+  }
+  // The NetherNet natives come from the pinned release of the StackAnvil libdatachannel-java fork
+  let libDataChannelVersion: string | undefined;
+  if (order.includes("viaproxy") || order.includes("viafabricplus-bedrock")) {
+    print("Fetching pinned libdatachannel-java release");
+    const pin = yield* Effect.promise(() => readLibDataChannelPin(directory));
+    yield* Effect.promise(() =>
+      installLibDataChannel(join(directory, ".stackanvil", "maven"), pin),
+    );
+    libDataChannelVersion = pin.version;
+  }
+  return { built, libDataChannelVersion };
+});
+
+/** Gradle check runs tests and all source-set Checkstyle tasks where the plugin is installed. */
+export async function prepareJavaChecks(
+  order: string[],
+  targets: Record<string, Target>,
+  snapshot: string,
+  buildId: string,
+) {
+  const inputs = await prepareBuildInputs(order, targets, snapshot);
+  const repo = join(snapshot, ".stackanvil", "maven");
+  const { built, libDataChannelVersion } = await Effect.runPromise(
+    prepareDependencies(order, order.includes("viafabricplus-bedrock"), snapshot),
+  );
+  return async (id: string, dir: string) => {
+    const input = required(inputs.get(id), id);
+    const publish = [...inputs.values()].some(({ target }) => target.dependsOn.includes(id));
+    const tasks = publish ? ["check", "assemble", pomTask(input.target)] : ["check"];
+    print(`Checking ${id} with Gradle`);
+    await Effect.runPromise(
+      runGradle(id, input, built, buildId, dir, repo, tasks, libDataChannelVersion),
+    );
+    if (publish) {
+      const { artifact, pom, coordinate } = await readBuildArtifact(dir, input.target);
+      await publishLocal(artifact, pom, coordinate, repo);
+      built.set(id, coordinate);
+    }
+  };
+}
+
 export const build = Effect.fn("build")(function* (id: string) {
   const tag = yield* optionalEnv("STACKANVIL_RELEASE_TAG");
   if (tag !== undefined && !/^stack-v[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(tag))
@@ -542,25 +627,12 @@ export const build = Effect.fn("build")(function* (id: string) {
   if (order.length > 0) print("Checking JDKs and bundled resources");
   const inputs = yield* Effect.promise(() => prepareBuildInputs(order, targets ?? {}));
   yield* Effect.promise(() => rm(localRepo, { recursive: true, force: true }));
-  const built = new Map<string, Coordinates>();
   const includeViaFabricPlus = id === "viafabricplus" || order.includes("viafabricplus-bedrock");
-  if (includeViaFabricPlus) {
-    print("Fetching pinned ViaFabricPlus Jenkins build");
-    const { pin } = yield* Effect.promise(() => prepareViaFabricPlus());
-    built.set("viafabricplus", {
-      group: "com.viaversion",
-      artifact: "viafabricplus",
-      version: pin.version,
-    });
-  }
-  // The NetherNet natives come from the pinned release of the StackAnvil libdatachannel-java fork
-  let libDataChannelVersion: string | undefined;
-  if (order.includes("viaproxy") || order.includes("viafabricplus-bedrock")) {
-    print("Fetching pinned libdatachannel-java release");
-    const pin = yield* Effect.promise(() => readLibDataChannelPin());
-    yield* Effect.promise(() => installLibDataChannel(localRepo, pin));
-    libDataChannelVersion = pin.version;
-  }
+  const { built, libDataChannelVersion } = yield* prepareDependencies(
+    order,
+    includeViaFabricPlus,
+    root,
+  );
   for (const [index, [target, input]] of [...inputs].entries()) {
     print(`Building ${target} (${index + 1}/${inputs.size})`);
     yield* buildOne(target, input, built, buildId, libDataChannelVersion);
