@@ -387,54 +387,56 @@ function nativePanelPoint(
   return [(window.width / 2 + dx) / window.width, (window.height / 2 + dy) / window.height];
 }
 
-async function craftSticksManually(ui: Ui): Promise<void> {
+function nativePanelClick(ui: Ui, window: ContainerWindow) {
+  return (dx: number, dy: number, button: "left" | "right" = "left") => {
+    const [x, y] = nativePanelPoint(window, dx, dy);
+    return ui(["ui", "click", String(x), String(y), button, "--client", "java"]);
+  };
+}
+
+async function craftSticks(ui: Ui, book: boolean): Promise<void> {
   await uiMouse(ui, "right");
   await Bun.sleep(500);
-  await ui([
-    "ui",
-    "screenshot",
-    "crafting-manual-open",
-    "--client",
-    "java",
-    "--output-dir",
-    screenshotDirectory,
-  ]);
   const window = await javaWindow(ui);
-  await clickGui(ui, window, 176, 166, 16, 150);
-  await Bun.sleep(500);
-  await ui([
-    "ui",
-    "screenshot",
-    "crafting-manual-picked",
-    "--client",
-    "java",
-    "--output-dir",
-    screenshotDirectory,
-  ]);
-  await clickGui(ui, window, 176, 166, 38, 26, "right");
-  await Bun.sleep(500);
-  await clickGui(ui, window, 176, 166, 38, 44, "right");
-  await ui([
-    "ui",
-    "screenshot",
-    "crafting-manual-grid",
-    "--client",
-    "java",
-    "--output-dir",
-    screenshotDirectory,
-  ]);
-  await Bun.sleep(300);
-  await clickGui(ui, window, 176, 166, 132, 44);
-  await ui([
-    "ui",
-    "screenshot",
-    "crafting-manual-output",
-    "--client",
-    "java",
-    "--output-dir",
-    screenshotDirectory,
-  ]);
-  await clickGui(ui, window, 176, 166, 34, 150);
+  const click = nativePanelClick(ui, window);
+  const screenshot = (phase: string) =>
+    ui([
+      "ui",
+      "screenshot",
+      `crafting-${book ? "book" : "manual"}-${phase}`,
+      "--client",
+      "java",
+      "--output-dir",
+      screenshotDirectory,
+    ]);
+  await screenshot("open");
+  if (book) {
+    await click(-32, -93);
+    await Bun.sleep(300);
+    // Filter out the bamboo recipe before selecting the plank recipe.
+    await click(-34, -56);
+    await click(-110, -57);
+    await ui(["ui", "type", "stick", "--client", "java"]);
+    await Bun.sleep(500);
+    await screenshot("filtered");
+    await click(-147, -36);
+    await Bun.sleep(350);
+    await screenshot("selected");
+  } else {
+    await click(3, 70);
+    await Bun.sleep(500);
+    await screenshot("picked");
+    await click(25, -58, "right");
+    await Bun.sleep(500);
+    await click(25, -40, "right");
+    await Bun.sleep(300);
+    await screenshot("grid");
+  }
+  await click(122, -38);
+  await Bun.sleep(350);
+  await screenshot("output");
+  await click(21, 70);
+  await Bun.sleep(350);
   await uiKey(ui, "Escape");
 }
 
@@ -442,10 +444,7 @@ async function craftSticksInBulk(ui: Ui): Promise<void> {
   await uiMouse(ui, "right");
   await Bun.sleep(500);
   const window = await javaWindow(ui);
-  const click = (dx: number, dy: number, button: "left" | "right" = "left") => {
-    const [x, y] = nativePanelPoint(window, dx, dy);
-    return ui(["ui", "click", String(x), String(y), button, "--client", "java"]);
-  };
+  const click = nativePanelClick(ui, window);
   await click(3, 70);
   for (const dy of [-58, -40]) {
     for (let count = 0; count < 4; count++) {
@@ -463,7 +462,8 @@ async function removeOffhandToInventory(ui: Ui): Promise<void> {
   await uiKey(ui, "e");
   await Bun.sleep(350);
   const window = await javaWindow(ui);
-  await clickGui(ui, window, 176, 166, 85, 70);
+  const click = nativePanelClick(ui, window);
+  await click(75, -13);
   await Bun.sleep(350);
   await ui([
     "ui",
@@ -474,7 +474,7 @@ async function removeOffhandToInventory(ui: Ui): Promise<void> {
     "--output-dir",
     screenshotDirectory,
   ]);
-  await clickGui(ui, window, 176, 166, 16, 92);
+  await click(3, 12);
   await Bun.sleep(500);
   await uiKey(ui, "Escape");
 }
@@ -1275,7 +1275,7 @@ async function driveGameplay(
       return;
     }
     case "crafting-manual-sticks": {
-      await craftSticksManually(ui);
+      await craftSticks(ui, false);
       return;
     }
     case "crafting-bulk-sticks": {
@@ -1283,102 +1283,7 @@ async function driveGameplay(
       return;
     }
     case "crafting-book-sticks": {
-      await uiMouse(ui, "right");
-      await Bun.sleep(500);
-      {
-        const window = await javaWindow(ui);
-        await clickGui(ui, window, 176, 166, 12, 40);
-        await Bun.sleep(300);
-        // The bamboo recipe sorts before the plank recipe. Select only craftable entries.
-        await ui([
-          "ui",
-          "click",
-          String((window.width / 2 - 92) / window.width),
-          String((window.height / 2 - 126) / window.height),
-          "left",
-          "--client",
-          "java",
-        ]);
-        await Bun.sleep(300);
-        await ui([
-          "ui",
-          "click",
-          String((window.width / 2 - 188) / window.width),
-          String((window.height / 2 - 126) / window.height),
-          "left",
-          "--client",
-          "java",
-        ]);
-        await ui(["ui", "type", "stick", "--client", "java"]);
-        await Bun.sleep(300);
-        await ui([
-          "ui",
-          "screenshot",
-          "crafting-book-filtered",
-          "--client",
-          "java",
-          "--output-dir",
-          screenshotDirectory,
-        ]);
-        await ui([
-          "ui",
-          "click",
-          String((window.width / 2 - 273) / window.width),
-          String((window.height / 2 - 80) / window.height),
-          "left",
-          "--client",
-          "java",
-        ]);
-        await Bun.sleep(350);
-        await ui([
-          "ui",
-          "screenshot",
-          "crafting-book-selected",
-          "--client",
-          "java",
-          "--output-dir",
-          screenshotDirectory,
-        ]);
-        await ui([
-          "ui",
-          "click",
-          String((window.width / 2 + 241) / window.width),
-          String((window.height / 2 - 80) / window.height),
-          "left",
-          "--client",
-          "java",
-        ]);
-        await Bun.sleep(500);
-        await ui([
-          "ui",
-          "screenshot",
-          "crafting-book-output",
-          "--client",
-          "java",
-          "--output-dir",
-          screenshotDirectory,
-        ]);
-        await ui([
-          "ui",
-          "click",
-          String((window.width / 2 + 45) / window.width),
-          String((window.height / 2 + 134) / window.height),
-          "left",
-          "--client",
-          "java",
-        ]);
-        // Recipe-book visibility persists and shifts the next crafting screen.
-        await ui([
-          "ui",
-          "click",
-          String((window.width / 2 + 3) / window.width),
-          String((window.height / 2 - 86) / window.height),
-          "left",
-          "--client",
-          "java",
-        ]);
-        await uiKey(ui, "Escape");
-      }
+      await craftSticks(ui, true);
       return;
     }
     case "creative-select":
