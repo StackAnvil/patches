@@ -70,6 +70,12 @@ omits that reset, because it draws nothing. The text is computed when the
 item is translated, so a later showTags change applies to items the
 server sends after it.
 
+Bedrock 1.26.70.3 copies packet 188 into the level settings at
+0x143efc4f0. In the block destroy check at 0x143fc1840 an immutable
+world takes the path through ability 18 at 0x143fc1a07. Respect the
+effective PrivilegedBuilder layer before testing ordinary mining and
+held-item restrictions. A higher layer can revoke the grant.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNames.java b/src/main/java/net/raphimc/viabedrock/api/chunk/blockstate/BlockRegistryNames.java
@@ -165,7 +171,7 @@ index b918651784eab6df6ab268839b397beb9b6b93bb..b3842d6f5d684fd2307c41412251b11b
          if (value.length() > MAX_TEXT) {
              return null;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index 87b2a6c5734038487a9fd21c3faf14f8d0e60252..d8e1ffd6ad1d786c16995e02872e0cd574bd3e2f 100644
+index 87b2a6c5734038487a9fd21c3faf14f8d0e60252..4d6b2814dd2263a7d9e84d1a4e64903b34ca85e0 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 @@ -31,6 +31,8 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets
@@ -188,10 +194,17 @@ index 87b2a6c5734038487a9fd21c3faf14f8d0e60252..d8e1ffd6ad1d786c16995e02872e0cd5
  import net.raphimc.viabedrock.protocol.storage.*;
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  
-@@ -104,6 +108,18 @@ public final class ClientPlayerPackets {
+@@ -104,6 +108,25 @@ public final class ClientPlayerPackets {
          }
      }
  
++    static boolean mayMine(final UserConnection user, final ClientPlayerEntity player, final BlockPosition position) {
++        if (user.get(GameSessionStorage.class).isImmutableWorld() && !player.abilities().getBooleanValue(AbilitiesIndex.PrivilegedBuilder)) {
++            return false;
++        }
++        return player.abilities().getBooleanValue(AbilitiesIndex.Mine) || heldItemMayBreak(user, position);
++    }
++
 +    /** A held item's CanDestroy list admits mining without the Mine ability, like the native destroy permission check. */
 +    static boolean heldItemMayBreak(final UserConnection user, final BlockPosition position) {
 +        final BedrockItem held = user.get(InventoryTracker.class).getInventoryContainer().getSelectedHotbarItem();
@@ -207,13 +220,12 @@ index 87b2a6c5734038487a9fd21c3faf14f8d0e60252..d8e1ffd6ad1d786c16995e02872e0cd5
      static void updateDestroyDirection(final ClientPlayerEntity clientPlayer, final BlockPosition position,
                                         final Direction direction, final boolean serverAuthoritative) {
          final ClientPlayerEntity.BlockBreakingInfo breakingInfo = clientPlayer.blockBreakingInfo();
-@@ -545,7 +561,8 @@ public final class ClientPlayerPackets {
+@@ -545,7 +568,7 @@ public final class ClientPlayerPackets {
              final int sequence = wrapper.read(Types.VAR_INT); // sequence number
  
              final boolean isMining = action == PlayerActionAction.START_DESTROY_BLOCK || action == PlayerActionAction.ABORT_DESTROY_BLOCK || action == PlayerActionAction.STOP_DESTROY_BLOCK || action == PlayerActionAction.CHANGE_DESTROY_DIRECTION;
 -            if (isMining && (gameSession.isImmutableWorld() || !clientPlayer.abilities().getBooleanValue(AbilitiesIndex.Mine))) {
-+            if (isMining && (gameSession.isImmutableWorld() || !clientPlayer.abilities().getBooleanValue(AbilitiesIndex.Mine)
-+                    && !heldItemMayBreak(wrapper.user(), position))) {
++            if (isMining && !mayMine(wrapper.user(), clientPlayer, position)) {
                  // TODO: Prevent breaking and cancel any packets that would be sent (swing, player action)
                  PacketFactory.sendJavaBlockUpdate(wrapper.user(), position, chunkTracker.getJavaBlockState(position));
                  PacketFactory.sendJavaBlockChangedAck(wrapper.user(), sequence);
@@ -561,6 +573,56 @@ index fa503220ebe565c946da655db5eadc341d2b8f0a..4037283783bde718fe99c70a61f1d8f7
      @Test
      void keepsEnchantmentAndDamageBeforeTheAuthoredLore() {
          final var data = stack(9, 2);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
+index f72c08ad05fdb056792815d69b727219a6e44e91..43f4097b6a98b36075534ab64a59de469f8100fc 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
+@@ -18,6 +18,7 @@
+ package net.raphimc.viabedrock.protocol.packet;
+ 
+ import com.google.common.collect.HashBiMap;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
+ import com.viaversion.viaversion.api.ViaManager;
+ import com.viaversion.viaversion.api.protocol.ProtocolManager;
+ import com.viaversion.viaversion.api.protocol.packet.PacketType;
+@@ -51,6 +52,8 @@ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.GameType;
+ import net.raphimc.viabedrock.protocol.data.enums.java.generated.GameMode;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.AbilitiesIndex;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.SerializedAbilitiesData_SerializedAbilitiesLayer;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+@@ -191,6 +194,28 @@ final class PlayerGameTypePacketTest {
+         assertEquals(1, fixture.sent.size());
+     }
+ 
++    @Test
++    void immutableWorldHonorsBuilderGrantsAndHigherLayerRevocations() throws Exception {
++        final var fixture = new Fixture();
++        final var position = new BlockPosition(4, 70, 5);
++        final var input = Unpooled.wrappedBuffer(new byte[]{0, 0, 1, 0, 0, 1, 1, 0, 1, 1});
++        try {
++            fixture.translate(ClientboundBedrockPackets.UPDATE_ADVENTURE_SETTINGS, input.readSlice(5));
++            assertFalse(ClientPlayerPackets.mayMine(fixture.user, fixture.local, position));
++
++            final PlayerAbilities abilities = fixture.local.abilities();
++            abilities.getOrCreateLayer(SerializedAbilitiesData_SerializedAbilitiesLayer.Base).setAbility(AbilitiesIndex.PrivilegedBuilder, true);
++            assertTrue(ClientPlayerPackets.mayMine(fixture.user, fixture.local, position));
++            abilities.getOrCreateLayer(SerializedAbilitiesData_SerializedAbilitiesLayer.Editor).setAbility(AbilitiesIndex.PrivilegedBuilder, false);
++            assertFalse(ClientPlayerPackets.mayMine(fixture.user, fixture.local, position));
++
++            fixture.translate(ClientboundBedrockPackets.UPDATE_ADVENTURE_SETTINGS, input);
++            assertTrue(ClientPlayerPackets.mayMine(fixture.user, fixture.local, position));
++        } finally {
++            input.release();
++        }
++    }
++
+     private static PlayerPrediction prediction(final long frame) {
+         return new PlayerPrediction(frame, new Position3f(0, 0, 0), new Position3f(0, 0, 0), PlayerPosture.STANDING, false, false, false, false, 1F, false, false);
+     }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocksTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/item/AdventureModeBlocksTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..4a6c76864c671a18d2980b887e22fd1a3ac6ec60
