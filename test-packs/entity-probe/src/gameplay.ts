@@ -1203,6 +1203,31 @@ define("drop-item", "inventory", async (player) => {
   return { passed: remaining === 3, observed: { remaining }, expected: 3 };
 });
 
+for (const [id, expected] of Object.entries({
+  "drop-switch": { emeralds: 3, diamonds: 5, droppedEmeralds: 1, droppedDiamonds: 1, slot: 1 },
+  "drop-repeat": { emeralds: 2, diamonds: 6, droppedEmeralds: 2, droppedDiamonds: 0, slot: 0 },
+  "drop-remainder": { emeralds: 0, diamonds: 6, droppedEmeralds: 4, droppedDiamonds: 0, slot: 0 },
+})) {
+  define(id, "inventory", async (player) => {
+    await prepareArena(player);
+    inventory(player).setItem(0, new ItemStack("minecraft:emerald", 4));
+    inventory(player).setItem(1, new ItemStack("minecraft:diamond", 6));
+    return {};
+  }, (player) => {
+    const drops = player.dimension.getEntities({ type: "minecraft:item", location: position(), maxDistance: 6 })
+      .map(entity => entity.getComponent("minecraft:item")?.itemStack);
+    const dropped = type => drops.reduce((sum, stack) => sum + (stack?.typeId === type ? stack.amount : 0), 0);
+    const observed = {
+      emeralds: countItem(inventory(player), "minecraft:emerald"),
+      diamonds: countItem(inventory(player), "minecraft:diamond"),
+      droppedEmeralds: dropped("minecraft:emerald"),
+      droppedDiamonds: dropped("minecraft:diamond"),
+      slot: player.selectedSlotIndex,
+    };
+    return { passed: Object.keys(expected).every(key => observed[key] === expected[key]), observed, expected };
+  });
+}
+
 async function prepareOffhandShield(player) {
   await prepareArena(player);
   const shield = new ItemStack("minecraft:shield");

@@ -28,6 +28,9 @@ const gameplayCaseIds = [
   "tnt-explosion",
   "water-flow",
   "drop-item",
+  "drop-switch",
+  "drop-repeat",
+  "drop-remainder",
   "inventory-script-slot",
   "creative-select",
   "creative-replace",
@@ -113,6 +116,9 @@ export function gameplayCasesForBackend(geyser: boolean): GameplayCaseId[] {
         .filter(
           (id) =>
             !id.startsWith("anvil-") &&
+            id !== "drop-switch" &&
+            id !== "drop-repeat" &&
+            id !== "drop-remainder" &&
             id !== "offhand-close-cursor" &&
             id !== "command-execute-completion" &&
             id !== "command-marker-completion" &&
@@ -1834,6 +1840,32 @@ async function driveGameplay(
       } finally {
         await uiKey(ui, "Escape");
       }
+      return;
+    }
+    case "drop-switch": {
+      await uiTimeline(ui, [
+        "0:press:q",
+        "40:release:q",
+        "50:press:2",
+        "90:release:2",
+        "100:press:q",
+        "140:release:q",
+      ]);
+      return;
+    }
+    case "drop-repeat": {
+      await uiTimeline(ui, ["0:press:q", "50:release:q", "100:press:q", "150:release:q"]);
+      return;
+    }
+    case "drop-remainder": {
+      await uiTimeline(ui, [
+        "0:press:q",
+        "60:release:q",
+        "120:press:Control_L",
+        "180:press:q",
+        "240:release:q",
+        "300:release:Control_L",
+      ]);
       return;
     }
     case "drop-item":
