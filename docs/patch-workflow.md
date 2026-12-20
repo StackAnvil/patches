@@ -24,7 +24,9 @@ Two historical stacks need corrections. For ViaBedrock at `5a089b48`, replay use
 
 Create the five empty repositories named in the [sync workflow](../.github/workflows/changestack.yml) under the same owner. Disable Actions in each destination before publishing. The source trees contain upstream workflows.
 
-Create a fine-grained GitHub token for only those five repositories. Grant write access to Contents and Workflows. Save the token as the Actions secret `CHANGESTACK_TOKEN` in the patches repository. Run **Sync source histories** on `main` to check all five histories. Subsequent pushes to `main` resume from each published tip. The workflow checks each changed active tree against a separate stack checkout before it pushes. It never force-pushes.
+Install a private GitHub App on only those five repositories. Grant write access to Contents and Workflows. In the patches repository, save the client ID as the Actions variable `CHANGESTACK_CLIENT_ID`. In the App credentials, create a workload federation policy for GitHub Actions. Select `StackAnvil/patches`, `.github/workflows/changestack.yml`, and the `main` branch. Allow only `push` and `workflow_dispatch` events. Each job requests a short-lived token for its destination repository.
+
+Run **Sync source histories** on `main` to check all five histories. Subsequent pushes to `main` resume from each published tip. The workflow checks each changed active tree against a separate stack checkout before it pushes. It never force-pushes.
 
 ## What Paper does today
 
