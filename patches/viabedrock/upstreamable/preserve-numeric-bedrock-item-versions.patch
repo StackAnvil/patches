@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:06:23 +0100
+Subject: [PATCH] fix(items): preserve numeric Bedrock item versions
+
+Protocol 2259 ItemData carries the version as a signed compressed integer. The 1.26.70.3 entry reader at 0x1444a86a0 stores the result of the signed decoder at 0x141112170 without converting unknown IDs to None.
+
+Retain the original value across registry reads and writes. Keep the existing enum constructor and interpretation for item definition consumers so an unrecognized value does not opt into a known factory.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/ItemEntry.java b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemEntry.java
+index fb504c3919ec1a3b3d5b9531a22bbcbefc6cb404..6e0cc6ff0c64829a8a398a4efb36cbfc4ea4fa6d 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/model/ItemEntry.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemEntry.java
+@@ -20,12 +20,21 @@ package net.raphimc.viabedrock.protocol.model;
+ import com.viaversion.nbt.tag.CompoundTag;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ItemVersion;
+ 
+-public record ItemEntry(String identifier, int id, boolean componentBased, ItemVersion version, CompoundTag componentData) {
++public record ItemEntry(String identifier, int id, boolean componentBased, int versionId, CompoundTag componentData) {
+ 
+     public ItemEntry {
+         componentData = componentData == null ? null : componentData.copy();
+     }
+ 
++    public ItemEntry(final String identifier, final int id, final boolean componentBased, final ItemVersion version, final CompoundTag componentData) {
++        this(identifier, id, componentBased, version.getValue(), componentData);
++    }
++
++    /** Existing definition consumers use None for unrecognized versions. The wire value remains available through versionId(). */
++    public ItemVersion version() {
++        return ItemVersion.getByValue(this.versionId, ItemVersion.None);
++    }
++
+     @Override
+     public CompoundTag componentData() {
+         return this.componentData == null ? null : this.componentData.copy();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/types/model/ItemEntryType.java b/src/main/java/net/raphimc/viabedrock/protocol/types/model/ItemEntryType.java
+index e6b2efb7f6f704373969697778c461d296a8c719..f5fd1ec29fad5c3c36b4d1c5841f10509c5663d7 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/types/model/ItemEntryType.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/types/model/ItemEntryType.java
+@@ -21,7 +21,6 @@ import com.viaversion.nbt.tag.CompoundTag;
+ import com.viaversion.viaversion.api.type.Type;
+ import com.viaversion.viaversion.util.Key;
+ import io.netty.buffer.ByteBuf;
+-import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ItemVersion;
+ import net.raphimc.viabedrock.protocol.model.ItemEntry;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+@@ -36,7 +35,7 @@ public class ItemEntryType extends Type<ItemEntry> {
+         final String identifier = Key.namespaced(BedrockTypes.STRING.read(buffer));
+         final int id = buffer.readShortLE();
+         final boolean componentBased = buffer.readBoolean();
+-        final ItemVersion version = ItemVersion.getByValue(BedrockTypes.VAR_INT.read(buffer), ItemVersion.None);
++        final int version = BedrockTypes.VAR_INT.readPrimitive(buffer);
+         final CompoundTag componentData = (CompoundTag) BedrockTypes.NETWORK_TAG.read(buffer);
+ 
+         return new ItemEntry(identifier, id, componentBased, version, componentData);
+@@ -47,7 +46,7 @@ public class ItemEntryType extends Type<ItemEntry> {
+         BedrockTypes.STRING.write(buffer, value.identifier());
+         buffer.writeShortLE(value.id());
+         buffer.writeBoolean(value.componentBased());
+-        BedrockTypes.VAR_INT.write(buffer, value.version().getValue());
++        BedrockTypes.VAR_INT.write(buffer, value.versionId());
+         BedrockTypes.NETWORK_TAG.write(buffer, value.componentData());
+     }
+ 
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/types/model/ItemEntryTypeTest.java b/src/test/java/net/raphimc/viabedrock/protocol/types/model/ItemEntryTypeTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..af562e7ba038f38da1e41aa5c2ccee457887dda2
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/types/model/ItemEntryTypeTest.java
+@@ -0,0 +1,54 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.types.model;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.ValueSource;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class ItemEntryTypeTest {
++
++    @ParameterizedTest
++    @ValueSource(ints = {-1, 3, 257, Integer.MIN_VALUE, Integer.MAX_VALUE})
++    void preservesUnknownVersionAndFollowingComponentsAcrossRegistryTransfers(final int version) {
++        final var input = Unpooled.buffer();
++        final var output = Unpooled.buffer();
++        try {
++            BedrockTypes.STRING.write(input, "test:custom");
++            input.writeShortLE(30001).writeBoolean(true);
++            BedrockTypes.VAR_INT.write(input, version);
++            final var data = new CompoundTag();
++            data.putString("name", "custom");
++            BedrockTypes.NETWORK_TAG.write(input, data);
++            final var expected = input.duplicate();
++            final var item = BedrockTypes.ITEM_ENTRY.read(input);
++            assertFalse(input.isReadable());
++            assertEquals(data, item.componentData());
++            BedrockTypes.ITEM_ENTRY.write(output, item);
++            assertEquals(expected, output);
++        } finally {
++            input.release();
++            output.release();
++        }
++    }
++
++}
