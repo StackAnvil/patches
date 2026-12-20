@@ -603,14 +603,14 @@ async function chestTransfer(ui: Ui, sneak = false, slots: readonly number[] = [
   await uiKey(ui, "Escape");
 }
 
-async function chestPickupAll(ui: Ui): Promise<void> {
+async function chestPickupAll(ui: Ui, id: GameplayCaseId): Promise<void> {
   const window = await openChest(ui);
   await clickGui(ui, window, 176, 168, 17, 27, "left", true);
   await Bun.sleep(600);
   await ui([
     "ui",
     "screenshot",
-    "chest-pickup-all-collected",
+    `${id}-collected`,
     "--client",
     "java",
     "--output-dir",
@@ -1177,8 +1177,13 @@ async function driveGameplay(
       await chestTransfer(ui, false, [0, 1]);
       return;
     }
+    case "custom-item-quick-move": {
+      await chestTransfer(ui, false, [0, 2]);
+      return;
+    }
+    case "custom-item-collect":
     case "chest-pickup-all": {
-      await chestPickupAll(ui);
+      await chestPickupAll(ui, id);
       return;
     }
     case "lab-table-then-chest": {

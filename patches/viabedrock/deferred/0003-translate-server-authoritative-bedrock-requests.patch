@@ -18,6 +18,12 @@ Match crafted outputs by the requested slot in the protocol 2259 stack response.
 
 Accumulate tagged destinations across the native stack-sized craft batch. Wait for the final count of each affected slot and send one refresh after replay, even when the last craft fails.
 
+Preserve display.Name on ordinary take, place and swap acknowledgments
+with an empty name. A protocol 2259 Geyser capture sent named token stacks
+in InventoryContent and an empty name for both split destinations in
+ItemStackResponse. Clearing the name broke subsequent merges with untouched
+tokens. Keep explicit corrections and output requests on their own paths.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d47a641808b46baa318bfdcafb2c32e99bcd1fc9
@@ -14133,10 +14139,10 @@ index 0000000000000000000000000000000000000000..ce032e9a969d7bca75f27ca6e6838f76
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..cdd16ecaa51dcc5e912e944e083ae8e0ea65ccbf
+index 0000000000000000000000000000000000000000..6dbf6d939d073a71a3e83e9f17ec5d37c4b64525
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
-@@ -0,0 +1,927 @@
+@@ -0,0 +1,931 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -14808,6 +14814,8 @@ index 0000000000000000000000000000000000000000..cdd16ecaa51dcc5e912e944e083ae8e0
 +    Set<Container> applySuccessfulResponse(final ItemStackResponseInfo response,
 +                                           final InventoryRequestStorage request) {
 +        final InventoryTracker tracker = this.user().get(InventoryTracker.class);
++        final var actions = request.requestInfo().actions();
++        final boolean transfer = !actions.isEmpty() && actions.stream().allMatch(InventoryRequestTracker::ordinaryTransfer);
 +        final Set<Container> changed = new HashSet<>(request.restoreUnconfirmedPredictions(tracker, response));
 +        if (!changed.isEmpty()) {
 +            this.clearQueuedInteractions();
@@ -14851,7 +14859,7 @@ index 0000000000000000000000000000000000000000..cdd16ecaa51dcc5e912e944e083ae8e0
 +                final BedrockItem identity = authoritativeIdentity && (requested == slot || newerIdentity) || predicted == null || predicted.isEmpty()
 +                        ? current : predicted;
 +                container.setItem(slot, reconcileResponseItem(identity, slotInfo,
-+                        !newerIdentity));
++                        !newerIdentity, transfer));
 +                changed.add(container);
 +            }
 +        }
@@ -14861,12 +14869,13 @@ index 0000000000000000000000000000000000000000..cdd16ecaa51dcc5e912e944e083ae8e0
 +    /** Applies a successful response's count, network ID, custom name and durability correction to the slot item. */
 +    static BedrockItem reconcileResponseItem(final BedrockItem current,
 +                                             final ItemStackResponseSlotInfo slotInfo) {
-+        return reconcileResponseItem(current, slotInfo, true);
++        return reconcileResponseItem(current, slotInfo, true, false);
 +    }
 +
 +    /** A newer authoritative slot update keeps its own durability; the correction belongs to the predicted item. */
 +    static BedrockItem reconcileResponseItem(final BedrockItem current,
-+                                             final ItemStackResponseSlotInfo slotInfo, final boolean correctDurability) {
++                                             final ItemStackResponseSlotInfo slotInfo, final boolean correctDurability,
++                                             final boolean transfer) {
 +        if (slotInfo.amount() == 0) {
 +            return BedrockItem.empty();
 +        }
@@ -14880,7 +14889,8 @@ index 0000000000000000000000000000000000000000..cdd16ecaa51dcc5e912e944e083ae8e0
 +            final CompoundTag updatedDisplay = display == null ? new CompoundTag() : display;
 +            updatedDisplay.putString("Name", slotInfo.customName());
 +            tag.put("display", updatedDisplay);
-+        } else if (display != null) {
++        } else if (!transfer && display != null) {
++            // Geyser sends an empty name for ordinary transfers, even when the moved stack is named.
 +            display.remove("Name");
 +            if (display.isEmpty()) {
 +                tag.remove("display");
@@ -45907,10 +45917,10 @@ index 0000000000000000000000000000000000000000..c946f414058092495cb22be665e3341d
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a085636900c8213e7bb58f43fad8b45807aac4c8
+index 0000000000000000000000000000000000000000..c3213dfaa36ecdab7bc31a436e2488da2272fb00
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,498 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -45930,6 +45940,7 @@ index 0000000000000000000000000000000000000000..a085636900c8213e7bb58f43fad8b458
 + */
 +package net.raphimc.viabedrock.protocol.storage;
 +
++import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import io.netty.buffer.Unpooled;
@@ -45967,6 +45978,35 @@ index 0000000000000000000000000000000000000000..a085636900c8213e7bb58f43fad8b458
 +import static org.mockito.Mockito.*;
 +
 +class InventoryTransferBatchTest {
++
++    @Test
++    void takingNamedItemsKeepsTheirStackingDataWhenTheResponseOmitsTheName() {
++        try (var fixture = new Fixture()) {
++            final var player = fixture.inventory.getInventoryContainer();
++            final var hud = fixture.inventory.getHudContainer();
++            final var token = item(4, 101);
++            final var display = new CompoundTag();
++            display.putString("Name", "§fProbe Token");
++            final var tag = new CompoundTag();
++            tag.put("display", display);
++            token.setTag(tag);
++            player.setItem(0, token);
++            final var take = new ItemStackRequestAction.TakeAction(4, player.requestSlotInfo(0, 101),
++                    hud.requestSlotInfo(0, 0));
++            final var request = new InventoryRequestStorage(new ItemStackRequestInfo(-3, List.of(take),
++                    List.of(), TextProcessingEventOrigin.unknown), 0, hud.copy(), List.of(player.copy()));
++            player.setItem(0, BedrockItem.empty());
++            hud.setItem(0, token.copy());
++            request.capturePrediction(fixture.inventory);
++
++            fixture.requests.applySuccessfulResponse(new ItemStackResponseInfo(ItemStackNetResult.Success, -3,
++                    List.of(new ItemStackResponseContainerInfo(new FullContainerName(ContainerEnumName.CursorContainer, null),
++                            List.of(new ItemStackResponseSlotInfo((byte) 0, (byte) 0, (byte) 4, 102, "", null, 0))))), request);
++
++            assertEquals(102, hud.getItem(0).netId());
++            assertEquals(tag, hud.getItem(0).tag());
++        }
++    }
 +
 +    @Test
 +    void responsesWaitForTheWholeBatchAndReconcileInRequestOrder() {

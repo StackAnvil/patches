@@ -105,6 +105,8 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
           "custom-entity-attack",
           "custom-entity-interact",
           "custom-item-transfer",
+          "custom-item-collect",
+          "custom-item-quick-move",
           "custom-block-break",
           "custom-block-place",
           "complex-world");
@@ -264,7 +266,7 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
                       .target
                       .getPersistentDataContainer()
                       .set(new NamespacedKey("stackanvil", "phase"), PersistentDataType.INTEGER, 0);
-              case "custom-item-transfer" -> {
+              case "custom-item-transfer", "custom-item-collect", "custom-item-quick-move" -> {
                 for (int slot = 0; slot < player.getInventory().getSize(); slot++) {
                   ItemStack stack = player.getInventory().getItem(slot);
                   if (stack != null
@@ -501,6 +503,13 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
                   if (active == f) p.teleport(new Location(nether, 0.5, 120, 0.5));
                 },
                 2);
+      }
+      case "custom-item-collect", "custom-item-quick-move" -> {
+        f.storage = chest(f, 0, 1, 2);
+        f.storage.setItem(0, customItem(4));
+        f.storage.setItem(1, item(Material.PAPER, 3));
+        f.storage.setItem(2, customItem(5));
+        p.getInventory().setItem(8, customItem(62));
       }
       case "chest-transfer", "chest-rapid-transfer", "chest-pickup-all", "custom-item-transfer" -> {
         f.storage = chest(f, 0, 1, 2);
@@ -922,6 +931,19 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
           observed.put("diamonds", count(inv, Material.DIAMOND));
         }
         expected = "The storage is empty and the player owns all fixture items.";
+      }
+      case "custom-item-collect", "custom-item-quick-move" -> {
+        int held = tokens(inv), paper = count(f.storage, Material.PAPER);
+        passed =
+            held == 71
+                && count(inv, Material.PAPER) == held
+                && inv.contains(customItem(64))
+                && inv.contains(customItem(7))
+                && paper == 3
+                && item(Material.PAPER, 3).equals(f.storage.getItem(1));
+        observed.putAll(
+            Map.of("tokens", held, "chestPaper", paper, "playerPaper", count(inv, Material.PAPER)));
+        expected = "Only tokens move, filling one stack of 64 and leaving seven in another.";
       }
       case "custom-item-transfer" -> {
         int stored = tokens(f.storage), held = tokens(inv);

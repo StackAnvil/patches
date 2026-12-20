@@ -21,6 +21,8 @@ These additional cases exercise Geyser custom content:
 | `custom-entity-attack` | Hit the animated entity | The Java entity loses health. Geyser updates its health property. |
 | `custom-entity-interact` | Use the animated entity | Its phase changes after the interaction. Geyser updates the phase, variant, and scale. |
 | `custom-item-transfer` | Transfer tokens from a chest | Four items retain their custom item model in the player inventory. |
+| `custom-item-collect` | Double-click the first token stack and place the collected tokens in the hotbar | The player has stacks of 64 and 7 tokens. The three sheets of ordinary paper stay in the chest. |
+| `custom-item-quick-move` | Shift-click both token stacks in sequence | The same stacks of 64 and 7 tokens reach the player. Ordinary paper stays in the chest. |
 | `custom-block-break` | Break a custom block | The corresponding Java block becomes air. |
 | `custom-block-place` | Place a custom block | One block appears and the inventory count decreases by one. |
 | `complex-world` | Walk through the test course | The player crosses chunk boundaries while 24 custom entities and blocks receive repeated updates. |
