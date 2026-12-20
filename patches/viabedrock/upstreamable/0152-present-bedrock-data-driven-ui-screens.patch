@@ -3,13 +3,9 @@ From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 21:30:54 +0100
 Subject: [PATCH] feat(ui): present Bedrock data-driven UI screens
 
-Decode the protocol 2225 data store and data-driven UI packets. Keep the
-client's store synchronized and resolve screen fields from that state,
-including arrays encoded as maps with numeric keys.
+Apply complete protocol 2259 variable batches before presenting a screen. Both scalar variants create or replace one named value with its own count. Bedrock 1.26.70.3 uses the complete name at 0x147690e00. Match the bundled UI root and indexed field paths while preserving the original name on edits.
 
-Route supported screens to a negotiated frontend or present a Java dialog.
-Preserve the active screen identity when sending edits and close
-notifications.
+Route supported screens to a negotiated frontend or present a Java dialog. Preserve the active screen identity when sending edits and close notifications.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/DataDrivenScreenMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/DataDrivenScreenMessage.java
 new file mode 100644
@@ -1347,10 +1343,10 @@ index 454f400a8c7d36183e1bb13f155b2e912a8e8165..a1a501a085b50af3bcf9e349068fe78c
                  wrapper.cancel();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ea5c0b476ce9c86e86b0d63e9c56b6de9fff8050
+index 0000000000000000000000000000000000000000..9455dc40866b75ce7aaf7345bc1243c8fb9dc12d
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorage.java
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,184 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1371,67 +1367,75 @@ index 0000000000000000000000000000000000000000..ea5c0b476ce9c86e86b0d63e9c56b6de
 +package net.raphimc.viabedrock.protocol.storage;
 +
 +import com.viaversion.viaversion.api.connection.StorableObject;
-+import java.util.ArrayList;
++import java.nio.charset.StandardCharsets;
 +import java.util.HashMap;
-+import java.util.List;
++import java.util.NavigableMap;
++import java.util.TreeMap;
 +import java.util.Map;
 +import net.raphimc.viabedrock.api.resourcepack.ui.DataDrivenScreenUi;
 +import net.raphimc.viabedrock.protocol.model.DataStoreAction;
 +
-+/**
-+ * The client's copy of the server data stores and the open data-driven screen. Native 1.26.60 clients keep one
-+ * update count per property and one per changed path. A client edit increments its path count and reports both counts.
-+ */
++/** Variable names and counters belong to the server. Screen paths select the corresponding scalar. */
 +public final class DataDrivenUiStorage implements StorableObject {
 +
-+    private final Map<String, Map<String, Property>> stores = new HashMap<>();
++    private final NavigableMap<String, Variable> variables = new TreeMap<>();
 +    private Screen screen;
 +    private long sequence;
 +
 +    public void apply(final DataStoreAction action) {
 +        switch (action) {
-+            case DataStoreAction.Removal removal -> this.stores.remove(removal.dataStore());
-+            case DataStoreAction.Change change -> {
-+                final Property property = new Property();
-+                property.value = change.value();
-+                property.updateCount = change.updateCount();
-+                this.stores.computeIfAbsent(change.dataStore(), name -> new HashMap<>()).put(change.property(), property);
-+            }
-+            case DataStoreAction.Update update -> {
-+                final Property property = this.property(update.dataStore(), update.property());
-+                // Native clients log and ignore an update for a property they never received.
-+                if (property != null && this.write(property, update.path(), update.value())) {
-+                    property.pathCounts.put(update.path(), update.pathUpdateCount());
-+                }
-+            }
++            case DataStoreAction.Removal removal -> this.variables.remove(removal.name());
++            case DataStoreAction.Change change -> this.variables.put(change.name(), new Variable(change.value(), change.updateCount()));
++            case DataStoreAction.Update update -> this.variables.put(update.name(), new Variable(update.value(), update.updateCount()));
 +        }
 +    }
 +
-+    /** Returns the value at a dotted path such as {@code layout[3].value}, or null when it does not exist. */
++    private String name(final String dataStore, final String property, final String path) {
++        final String key = dataStore + "." + property + (path.isEmpty() ? "" : "." + path);
++        return this.variables.containsKey("$." + key) || this.variables.containsKey("$." + key + ".length") ? "$." + key : key;
++    }
++
 +    public Object get(final String dataStore, final String property, final String path) {
-+        final Property entry = this.property(dataStore, property);
-+        if (entry == null) {
++        final String name = this.name(dataStore, property, path);
++        final Variable variable = this.variables.get(name);
++        if (variable != null) {
++            return variable.value();
++        }
++
++        // Collection bindings read the length and indexed children. Keep each child's own counter.
++        final Variable length = this.variables.get(name + ".length");
++        if (length == null || !(length.value() instanceof Number)) {
 +            return null;
 +        }
-+        Object value = entry.value;
-+        for (final Object segment : parsePath(path)) {
-+            value = child(value, segment);
-+            if (value == null) {
-+                return null;
++        final Map<String, Map<String, Object>> children = new HashMap<>();
++        final String prefix = name + "[";
++        for (final var entry : this.variables.tailMap(prefix).entrySet()) {
++            final String key = entry.getKey();
++            if (!key.startsWith(prefix)) {
++                break;
 +            }
++            final int end = key.indexOf("].", prefix.length());
++            if (end < 0) {
++                continue;
++            }
++            final String index = key.substring(prefix.length(), end);
++            children.computeIfAbsent(index, ignored -> new HashMap<>()).put(key.substring(end + 2), entry.getValue().value());
 +        }
-+        return value;
++        final Map<String, Object> entries = new HashMap<>(children);
++        entries.put("length", length.value());
++        return entries;
 +    }
 +
-+    /** Applies a client edit and returns the update to send, or null when the property is unknown. */
 +    public DataStoreAction.Update set(final String dataStore, final String property, final String path, final Object value) {
-+        final Property entry = this.property(dataStore, property);
-+        if (entry == null || !this.write(entry, path, value)) {
++        final String name = this.name(dataStore, property, path);
++        final Variable current = this.variables.get(name);
++        if (current == null || value instanceof String text && text.getBytes(StandardCharsets.UTF_8).length > 5000) {
 +            return null;
 +        }
-+        final long count = (entry.pathCounts.getOrDefault(path, 0L) + 1) & 0xFFFFFFFFL;
-+        entry.pathCounts.put(path, count);
-+        return new DataStoreAction.Update(dataStore, property, path, value, entry.updateCount, count);
++        final long next = current.count() == 0xFFFFFFFEL ? 0 : current.count() + 1;
++        final var update = new DataStoreAction.Update(name, value, next);
++        this.apply(update);
++        return update;
 +    }
 +
 +    public Screen open(final String screenId, final long formId, final Long dataInstanceId) {
@@ -1449,70 +1453,7 @@ index 0000000000000000000000000000000000000000..ea5c0b476ce9c86e86b0d63e9c56b6de
 +        return closed;
 +    }
 +
-+    private Property property(final String dataStore, final String property) {
-+        final Map<String, Property> store = this.stores.get(dataStore);
-+        return store == null ? null : store.get(property);
-+    }
-+
-+    @SuppressWarnings("unchecked")
-+    private boolean write(final Property property, final String path, final Object value) {
-+        final List<Object> segments = parsePath(path);
-+        if (segments.isEmpty()) {
-+            property.value = value;
-+            return true;
-+        }
-+        Object parent = property.value;
-+        for (int index = 0; index < segments.size() - 1 && parent != null; index++) {
-+            parent = child(parent, segments.get(index));
-+        }
-+        final Object leaf = segments.getLast();
-+        if (parent instanceof Map<?, ?> map) {
-+            ((Map<String, Object>) map).put(leaf.toString(), value);
-+            return true;
-+        }
-+        if (parent instanceof List<?> list && leaf instanceof Integer position && position >= 0 && position < list.size()) {
-+            ((List<Object>) list).set(position, value);
-+            return true;
-+        }
-+        return false;
-+    }
-+
-+    private static Object child(final Object value, final Object segment) {
-+        if (value instanceof Map<?, ?> map) {
-+            return map.get(segment.toString());
-+        }
-+        if (value instanceof List<?> list && segment instanceof Integer position && position >= 0 && position < list.size()) {
-+            return list.get(position);
-+        }
-+        return null;
-+    }
-+
-+    /** OreUI joins object keys with dots and appends list positions in brackets. */
-+    static List<Object> parsePath(final String path) {
-+        final List<Object> segments = new ArrayList<>();
-+        if (path == null || path.isEmpty()) {
-+            return segments;
-+        }
-+        for (final String part : path.split("\\.", -1)) {
-+            int bracket = part.indexOf('[');
-+            final String key = bracket < 0 ? part : part.substring(0, bracket);
-+            if (!key.isEmpty()) {
-+                segments.add(key.chars().allMatch(Character::isDigit) && key.length() < 10 ? (Object) Integer.parseInt(key) : key);
-+            }
-+            while (bracket >= 0) {
-+                final int end = part.indexOf(']', bracket);
-+                if (end < 0) {
-+                    break;
-+                }
-+                try {
-+                    segments.add(Integer.parseInt(part.substring(bracket + 1, end)));
-+                } catch (final NumberFormatException invalid) {
-+                    segments.add(part.substring(bracket + 1, end));
-+                }
-+                bracket = part.indexOf('[', end);
-+            }
-+        }
-+        return segments;
++    private record Variable(Object value, long count) {
 +    }
 +
 +    /** The open screen and the presentation last shown for it. */
@@ -1589,12 +1530,6 @@ index 0000000000000000000000000000000000000000..ea5c0b476ce9c86e86b0d63e9c56b6de
 +
 +    }
 +
-+    private static final class Property {
-+        private Object value;
-+        private long updateCount;
-+        private final Map<String, Long> pathCounts = new HashMap<>();
-+    }
-+
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
 index 8d7869139563fed6dedd4605ce84819d7aa11cba..bfdd93188b16705ac77301b49175409387a51153 100644
@@ -1651,22 +1586,21 @@ index 1d3b37136b2d30bbfc6d43dd85c2098e2f775844..551ba460c50905dc58167c96e9c17ae9
          return this.scoreboardUi;
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/types/BedrockTypes.java b/src/main/java/net/raphimc/viabedrock/protocol/types/BedrockTypes.java
-index d83e920a7f4a3e64738d605630811ee57717ee87..59a464867eb2a232d5ac6b058acfa1f9c52c8dc2 100644
+index d83e920a7f4a3e64738d605630811ee57717ee87..93ffb4f1b11a0b1a3cee1280c860b91cf9022ea3 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/types/BedrockTypes.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/types/BedrockTypes.java
-@@ -80,6 +80,9 @@ public final class BedrockTypes {
+@@ -80,6 +80,8 @@ public final class BedrockTypes {
      public static final Type<Position2f> POSITION_2F = new Position2fType();
      public static final Type<GameRule> GAME_RULE = new GameRuleType();
      public static final Type<GameRule[]> GAME_RULE_ARRAY = new ArrayType<>(GAME_RULE, UNSIGNED_VAR_INT);
-+    public static final Type<DataStoreAction> DATA_STORE_ACTION = new DataStoreActionType();
-+    public static final Type<DataStoreAction[]> DATA_STORE_ACTION_ARRAY = new ArrayType<>(DATA_STORE_ACTION, UNSIGNED_VAR_INT);
++    public static final Type<DataStoreAction[]> DATA_STORE_ACTION_ARRAY = new DataStoreActionType.BatchType();
 +    public static final Type<DataStoreAction.Update> DATA_STORE_UPDATE = new DataStoreActionType.UpdateType();
      public static final Type<Experiment> EXPERIMENT = new ExperimentType();
      public static final Type<Experiment[]> EXPERIMENT_ARRAY = new ArrayType<>(EXPERIMENT, UNSIGNED_INT_LE);
      public static final Type<EducationUriResource> EDUCATION_URI_RESOURCE = new EducationUriResourceType();
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUiTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUiTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..af36707c9f890ea8c9d598f925c1ad19471ed2d9
+index 0000000000000000000000000000000000000000..ae67d11ad5a8b82df54e7e273bc90175cfda7653
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ui/DataDrivenScreenUiTest.java
 @@ -0,0 +1,119 @@
@@ -1694,7 +1628,7 @@ index 0000000000000000000000000000000000000000..af36707c9f890ea8c9d598f925c1ad19
 +import java.util.List;
 +import java.util.Map;
 +import java.util.function.UnaryOperator;
-+import net.raphimc.viabedrock.protocol.model.DataStoreAction;
++import net.raphimc.viabedrock.protocol.storage.DataStoreFixture;
 +import net.raphimc.viabedrock.protocol.storage.DataDrivenUiStorage;
 +import org.junit.jupiter.api.Test;
 +
@@ -1705,7 +1639,7 @@ index 0000000000000000000000000000000000000000..af36707c9f890ea8c9d598f925c1ad19
 +    @Test
 +    void resolvesTheNativeCustomFormThroughItsInstanceProperty() {
 +        final DataDrivenUiStorage values = new DataDrivenUiStorage();
-+        values.apply(new DataStoreAction.Change("minecraft", "custom_form_data_7", 1, Map.of(
++        DataStoreFixture.populate(values, "$.minecraft.custom_form_data_7", Map.of(
 +                "title", "Settings",
 +                "style_id", "modalForm",
 +                "top_close_button_visible", true,
@@ -1719,7 +1653,7 @@ index 0000000000000000000000000000000000000000..af36707c9f890ea8c9d598f925c1ad19
 +                                Map.of("visible", true, "label", "Left", "onClick", 0D, "image_src", "textures/ui/left",
 +                                        "image_pack_id", "pack"))),
 +                        Map.of("visible", true, "image_visible", true, "image_src", "textures/ui/banner", "image_pack", "pack",
-+                                "image_width", 0.5D, "image_clickable", true, "image_onClick", 0D)))));
++                                "image_width", 0.5D, "image_clickable", true, "image_onClick", 0D))));
 +        final var form = DataDrivenScreenUi.of(List.of())
 +                .resolve("minecraft:custom_form", 7L, values::get, UnaryOperator.identity());
 +
@@ -1755,8 +1689,8 @@ index 0000000000000000000000000000000000000000..af36707c9f890ea8c9d598f925c1ad19
 +        layout.put("0", Map.of("visible", true, "label_visible", true, "text", "Body"));
 +        layout.put("length", 2L);
 +        final DataDrivenUiStorage values = new DataDrivenUiStorage();
-+        values.apply(new DataStoreAction.Change("minecraft", "custom_form_data_9", 1, Map.of(
-+                "title", "Game Settings", "layout", layout)));
++        DataStoreFixture.populate(values, "$.minecraft.custom_form_data_9", Map.of(
++                "title", "Game Settings", "layout", layout));
 +
 +        final var controls = DataDrivenScreenUi.of(List.of())
 +                .resolve("minecraft:custom_form", 9L, values::get, UnaryOperator.identity()).controls().stream()
@@ -1780,7 +1714,7 @@ index 0000000000000000000000000000000000000000..af36707c9f890ea8c9d598f925c1ad19
 +        final var ui = new DataDrivenScreenUi(List.of(JsonUiProgram.builtinFiles(),
 +                Map.of("ddui/root/box.json", definition.getBytes(StandardCharsets.UTF_8))));
 +        final DataDrivenUiStorage values = new DataDrivenUiStorage();
-+        values.apply(new DataStoreAction.Change("minecraft", "box_3", 1, Map.of("ok", "OK")));
++        DataStoreFixture.populate(values, "$.minecraft.box_3", Map.of("ok", "OK"));
 +
 +        assertEquals(List.of(new DataDrivenScreenUi.Button("OK", "", new DataDrivenScreenUi.Binding("minecraft", "box_3", "ok_click"),
 +                true, false)), ui.resolve("minecraft:message_box", 3L, values::get, UnaryOperator.identity()).elements());
@@ -1791,10 +1725,10 @@ index 0000000000000000000000000000000000000000..af36707c9f890ea8c9d598f925c1ad19
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..de3c7fbc2cfccfe66176af570be0dce410c2ed67
+index 0000000000000000000000000000000000000000..4021ea175e40641b47202a1e22ead6cc57a45a41
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/DataDrivenUiPacketsTest.java
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,324 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1825,6 +1759,9 @@ index 0000000000000000000000000000000000000000..de3c7fbc2cfccfe66176af570be0dce4
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
 +import io.netty.buffer.Unpooled;
++import io.netty.handler.codec.DecoderException;
++import com.viaversion.viaversion.exception.InformativeException;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
 +import java.util.ArrayList;
 +import java.util.HashMap;
 +import java.util.HexFormat;
@@ -1836,7 +1773,7 @@ index 0000000000000000000000000000000000000000..de3c7fbc2cfccfe66176af570be0dce4
 +import net.raphimc.viabedrock.api.resourcepack.ui.DataDrivenScreenUi;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
-+import net.raphimc.viabedrock.protocol.model.DataStoreAction;
++import net.raphimc.viabedrock.protocol.storage.DataStoreFixture;
 +import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
 +import net.raphimc.viabedrock.protocol.storage.DataDrivenUiStorage;
 +import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
@@ -1850,6 +1787,20 @@ index 0000000000000000000000000000000000000000..de3c7fbc2cfccfe66176af570be0dce4
 +import static org.mockito.Mockito.*;
 +
 +class DataDrivenUiPacketsTest {
++
++    @Test
++    void malformedBatchDoesNotRemoveAnExistingTitle() {
++        final Fixture fixture = new Fixture();
++        final var input = Unpooled.wrappedBuffer(HexFormat.of().parseHex("0202" + name("$.minecraft.custom_form_data_7.title") + "03"));
++        try {
++            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.DATA_STORE, input, fixture.user);
++            final var failure = assertThrows(InformativeException.class, () -> DataDrivenUiPackets.handleDataStore(packet));
++            assertInstanceOf(DecoderException.class, failure.getCause());
++            assertEquals("Settings", fixture.storage.get("minecraft", "custom_form_data_7", "title"));
++        } finally {
++            input.release();
++        }
++    }
 +
 +    @Test
 +    void refusesSecondAndUndefinedScreensWithTheNativeReasons() {
@@ -1975,7 +1926,7 @@ index 0000000000000000000000000000000000000000..de3c7fbc2cfccfe66176af570be0dce4
 +    }
 +
 +    private static String update(final String path, final String value, final int pathCount) {
-+        return name("minecraft") + name("custom_form_data_7") + name(path) + value + "01000000"
++        return name("$.minecraft.custom_form_data_7." + path) + value
 +                + HexFormat.of().formatHex(new byte[]{(byte) pathCount, 0, 0, 0});
 +    }
 +
@@ -2015,6 +1966,8 @@ index 0000000000000000000000000000000000000000..de3c7fbc2cfccfe66176af570be0dce4
 +            when(this.user.has(any())).thenAnswer(call -> storages.containsKey(call.getArgument(0)));
 +            final var info = mock(ProtocolInfo.class);
 +            when(info.getClientState()).thenReturn(State.PLAY);
++            when(info.protocolVersion()).thenReturn(ProtocolConstants.JAVA_VERSION);
++            when(info.serverProtocolVersion()).thenReturn(ProtocolConstants.JAVA_VERSION);
 +            when(this.user.getProtocolInfo()).thenReturn(info);
 +            final Map<String, Object> form = new LinkedHashMap<>();
 +            form.put("title", "Settings");
@@ -2025,7 +1978,7 @@ index 0000000000000000000000000000000000000000..de3c7fbc2cfccfe66176af570be0dce4
 +                    "minValue", 0D, "maxValue", 10D, "step", 1D)));
 +            layout.add(new LinkedHashMap<>(Map.of("visible", true, "button_visible", true, "label", "Apply", "onClick", 0D)));
 +            form.put("layout", layout);
-+            this.storage.apply(new DataStoreAction.Change("minecraft", "custom_form_data_7", 1, form));
++            DataStoreFixture.populate(this.storage, "$.minecraft.custom_form_data_7", form);
 +        }
 +
 +        private void show(final String screenId, final long formId, final Long instanceId) {
@@ -2102,10 +2055,10 @@ index 0000000000000000000000000000000000000000..de3c7fbc2cfccfe66176af570be0dce4
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorageTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..00a5d65eb86f13562508ff6adaa9067425abcac3
+index 0000000000000000000000000000000000000000..17dc07448d1716325380bf3f080e5d83d7318b46
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/DataDrivenUiStorageTest.java
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,41 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2125,10 +2078,6 @@ index 0000000000000000000000000000000000000000..00a5d65eb86f13562508ff6adaa90674
 + */
 +package net.raphimc.viabedrock.protocol.storage;
 +
-+import java.util.ArrayList;
-+import java.util.LinkedHashMap;
-+import java.util.List;
-+import java.util.Map;
 +import net.raphimc.viabedrock.protocol.model.DataStoreAction;
 +import org.junit.jupiter.api.Test;
 +
@@ -2137,56 +2086,75 @@ index 0000000000000000000000000000000000000000..00a5d65eb86f13562508ff6adaa90674
 +class DataDrivenUiStorageTest {
 +
 +    @Test
-+    void clientEditsContinueTheServerPathCountAndEchoThePropertyCount() {
-+        final DataDrivenUiStorage storage = new DataDrivenUiStorage();
-+        storage.apply(new DataStoreAction.Change("minecraft", "form", 4, form()));
-+        storage.apply(new DataStoreAction.Update("minecraft", "form", "layout[1].value", 2D, 4, 6));
-+        assertEquals(2D, storage.get("minecraft", "form", "layout[1].value"));
-+
-+        assertEquals(new DataStoreAction.Update("minecraft", "form", "layout[1].value", 9D, 4, 7),
-+                storage.set("minecraft", "form", "layout[1].value", 9D));
-+        assertEquals(new DataStoreAction.Update("minecraft", "form", "layout[0].text", "a", 4, 1),
-+                storage.set("minecraft", "form", "layout[0].text", "a"));
-+        assertEquals(9D, storage.get("minecraft", "form", "layout[1].value"));
++    void editsUseTheServerNameAndLatestCountAndRemovalLeavesSiblingsAlone() {
++        final var storage = new DataDrivenUiStorage();
++        storage.apply(new DataStoreAction.Change("$.minecraft.form.title", 4, "Old"));
++        storage.apply(new DataStoreAction.Update("$.minecraft.form.title", "New", 6));
++        storage.apply(new DataStoreAction.Change("minecraft.form.enabled", 8, true));
++        assertEquals("New", storage.get("minecraft", "form", "title"));
++        assertEquals(new DataStoreAction.Update("$.minecraft.form.title", "Edited", 7),
++                storage.set("minecraft", "form", "title", "Edited"));
++        storage.apply(new DataStoreAction.Removal("$.minecraft.form.title"));
++        assertNull(storage.set("minecraft", "form", "title", "Ignored"));
++        assertEquals(true, storage.get("minecraft", "form", "enabled"));
 +    }
 +
-+    @Test
-+    void aWholePropertyChangeResetsPathCounts() {
-+        final DataDrivenUiStorage storage = new DataDrivenUiStorage();
-+        storage.apply(new DataStoreAction.Change("minecraft", "form", 1, form()));
-+        storage.set("minecraft", "form", "title", "x");
-+        storage.apply(new DataStoreAction.Change("minecraft", "form", 2, form()));
-+        assertEquals(new DataStoreAction.Update("minecraft", "form", "title", "y", 2, 1),
-+                storage.set("minecraft", "form", "title", "y"));
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/DataStoreFixture.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/DataStoreFixture.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f620b0026520d2a44c5b4d21671fae2953884d9
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/DataStoreFixture.java
+@@ -0,0 +1,43 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import java.util.List;
++import java.util.Map;
++import net.raphimc.viabedrock.protocol.model.DataStoreAction;
++
++public final class DataStoreFixture {
++
++    private DataStoreFixture() {
 +    }
 +
-+    @Test
-+    void ignoresUpdatesForUnknownPropertiesAndRemovedStores() {
-+        final DataDrivenUiStorage storage = new DataDrivenUiStorage();
-+        storage.apply(new DataStoreAction.Update("minecraft", "form", "title", "x", 1, 1));
-+        assertNull(storage.get("minecraft", "form", "title"));
-+        storage.apply(new DataStoreAction.Change("minecraft", "form", 1, form()));
-+        storage.apply(new DataStoreAction.Removal("minecraft"));
-+        assertNull(storage.set("minecraft", "form", "title", "x"));
-+    }
-+
-+    private static Map<String, Object> form() {
-+        final Map<String, Object> form = new LinkedHashMap<>();
-+        form.put("title", "Settings");
-+        final List<Object> layout = new ArrayList<>();
-+        layout.add(new LinkedHashMap<>(Map.of("text", "")));
-+        layout.add(new LinkedHashMap<>(Map.of("value", 1D)));
-+        form.put("layout", layout);
-+        return form;
++    public static void populate(final DataDrivenUiStorage storage, final String name, final Object value) {
++        if (value instanceof Map<?, ?> map) {
++            map.forEach((key, child) -> populate(storage, name + (map.containsKey("length") && !"length".equals(key)
++                    ? "[" + key + "]" : "." + key), child));
++        } else if (value instanceof List<?> list) {
++            populate(storage, name + ".length", (double) list.size());
++            for (int i = 0; i < list.size(); i++) {
++                populate(storage, name + "[" + i + "]", list.get(i));
++            }
++        } else {
++            storage.apply(new DataStoreAction.Change(name, 0, value instanceof Number number ? number.doubleValue() : value));
++        }
 +    }
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/types/DataStoreActionTypeTest.java b/src/test/java/net/raphimc/viabedrock/protocol/types/DataStoreActionTypeTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..03350966df8b1dc043f95f15a34b65ccf6519342
+index 0000000000000000000000000000000000000000..c028bdbb01897ead6033fc8521fb4f0738794563
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/types/DataStoreActionTypeTest.java
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,71 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2208,11 +2176,9 @@ index 0000000000000000000000000000000000000000..03350966df8b1dc043f95f15a34b65cc
 +
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.Unpooled;
-+import java.nio.charset.StandardCharsets;
-+import java.util.Arrays;
++import io.netty.handler.codec.DecoderException;
 +import java.util.HexFormat;
 +import java.util.List;
-+import java.util.Map;
 +import net.raphimc.viabedrock.protocol.model.DataStoreAction;
 +import org.junit.jupiter.api.Test;
 +
@@ -2221,66 +2187,42 @@ index 0000000000000000000000000000000000000000..03350966df8b1dc043f95f15a34b65cc
 +class DataStoreActionTypeTest {
 +
 +    @Test
-+    void decodesChangeUpdateAndRemovalFromTheNativeLayout() {
-+        final ByteBuf input = Unpooled.buffer();
++    void decodesMixedActionsWithTheCounterOnEitherSideOfTheValue() {
++        final ByteBuf input = Unpooled.wrappedBuffer(HexFormat.of().parseHex(
++                "03" + "0101610200000002024869" + "000162000000000000001640feffffff" + "020163"));
 +        try {
-+            input.writeByte(3); // action count
-+            input.writeByte(1); // change
-+            string(input, "minecraft");
-+            string(input, "form_7");
-+            input.writeIntLE(2); // property update count
-+            input.writeIntLE(6); // map
-+            input.writeByte(2);
-+            string(input, "title");
-+            input.writeIntLE(4);
-+            string(input, "Hi");
-+            string(input, "layout");
-+            input.writeIntLE(5); // list
-+            input.writeByte(2);
-+            input.writeIntLE(2); // int64
-+            input.writeLongLE(-3);
-+            input.writeIntLE(0); // null
-+            input.writeByte(0); // update
-+            string(input, "minecraft");
-+            string(input, "form_7");
-+            string(input, "layout[0]");
-+            input.writeByte(0); // double
-+            input.writeDoubleLE(5.5);
-+            input.writeIntLE(-1); // property update count 0xffffffff
-+            input.writeIntLE(1);
-+            input.writeByte(2); // removal
-+            string(input, "other");
-+
-+            final DataStoreAction[] actions = BedrockTypes.DATA_STORE_ACTION_ARRAY.read(input);
++            assertEquals(List.of(new DataStoreAction.Change("a", 2, "Hi"),
++                    new DataStoreAction.Update("b", 5.5D, 0xFFFFFFFEL), new DataStoreAction.Removal("c")),
++                    List.of(BedrockTypes.DATA_STORE_ACTION_ARRAY.read(input)));
 +            assertFalse(input.isReadable());
-+            assertEquals(List.of(
-+                    new DataStoreAction.Change("minecraft", "form_7", 2, Map.of("title", "Hi", "layout",
-+                            Arrays.asList(-3L, null))),
-+                    new DataStoreAction.Update("minecraft", "form_7", "layout[0]", 5.5, 0xFFFFFFFFL, 1),
-+                    new DataStoreAction.Removal("other")), List.of(actions));
 +        } finally {
 +            input.release();
 +        }
 +    }
 +
 +    @Test
-+    void encodesTheServerboundUpdateWithoutItsVariantIndex() {
-+        final ByteBuf output = Unpooled.buffer();
-+        try {
-+            BedrockTypes.DATA_STORE_UPDATE.write(output, new DataStoreAction.Update("s", "p", "a", true, 2, 3));
-+            final byte[] bytes = new byte[output.readableBytes()];
-+            output.readBytes(bytes);
-+            // name, property and path strings, value variant 1 (boolean), then two little-endian uint32 counts.
-+            assertEquals("01730170016101010200000003000000", HexFormat.of().formatHex(bytes));
-+        } finally {
-+            output.release();
++    void rejectsUnknownTagsOversizedBatchesAndIncompleteScalars() {
++        for (final String hex : List.of("0103", "0100016103", "f503", "01000161020461", "010001610101ffffffff")) {
++            final ByteBuf input = Unpooled.wrappedBuffer(HexFormat.of().parseHex(hex));
++            try {
++                assertThrows(DecoderException.class, () -> BedrockTypes.DATA_STORE_ACTION_ARRAY.read(input));
++            } finally {
++                input.release();
++            }
 +        }
 +    }
 +
-+    private static void string(final ByteBuf buffer, final String value) {
-+        final byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
-+        buffer.writeByte(bytes.length);
-+        buffer.writeBytes(bytes);
++    @Test
++    void sendsOnlyTheNameScalarAndCounterForClientEdits() {
++        final ByteBuf output = Unpooled.buffer();
++        try {
++            BedrockTypes.DATA_STORE_UPDATE.write(output, new DataStoreAction.Update("s", true, 3));
++            final byte[] bytes = new byte[output.readableBytes()];
++            output.readBytes(bytes);
++            assertEquals("0173010103000000", HexFormat.of().formatHex(bytes));
++        } finally {
++            output.release();
++        }
 +    }
 +
 +}
