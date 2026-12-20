@@ -58,7 +58,8 @@ That list also contains the [complex gameplay](#complex-gameplay) cases and the 
 | `creative-replace-main` | Replace an emerald in the first main inventory slot with a nether star | The server sees the nether star in that slot. |
 | `creative-replace-twice` | Replace an emerald in the first hotbar slot with a nether star, then with ender pearls | The slot holds ender pearls, and no emerald or nether star remains. |
 | `equip-helmet`, `equip-offhand`, `eat-golden-apple` | Use or swap the held item | The equipment slot or effect state changes. |
-| `offhand-remove` | Open the inventory and move the offhand shield into a slot | The offhand is empty and the inventory holds the shield. |
+| `offhand-remove` | Open the inventory and move the offhand shield into a slot | The first main inventory slot holds one shield with its name and lore intact. The offhand and cursor are empty. |
+| `offhand-close-cursor` | On Bedrock Dedicated Server, close the inventory while carrying the offhand shield on the cursor | The first hotbar slot gets one shield with its name and lore intact. The cursor and offhand are empty. |
 | `entity-attack`, `entity-name` | Hit or name a cow | The cow loses health or has the expected name. |
 | `map-hold` | Use an empty map | The held item becomes a filled map. The runner saves a Java screenshot for visual review. |
 | `command-time`, `command-completion`, `command-denied` | Submit `/time set day`, including Tab completion | Time changes for an allowed player and stays at night for a denied player. |

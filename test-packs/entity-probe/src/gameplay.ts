@@ -1203,22 +1203,46 @@ define("drop-item", "inventory", async (player) => {
   return { passed: remaining === 3, observed: { remaining }, expected: 3 };
 });
 
-define("offhand-remove", "inventory", async (player) => {
+async function prepareOffhandShield(player) {
   await prepareArena(player);
-  equipment(player).setEquipment(EquipmentSlot.Offhand, new ItemStack("minecraft:shield"));
+  const shield = new ItemStack("minecraft:shield");
+  shield.nameTag = "Probe shield";
+  shield.setLore(["Offhand transfer"]);
+  equipment(player).setEquipment(EquipmentSlot.Offhand, shield);
   await nextTick();
-  if (equipment(player).getEquipment(EquipmentSlot.Offhand)?.typeId !== "minecraft:shield") {
+  if (equipment(player).getEquipment(EquipmentSlot.Offhand)?.typeId !== shield.typeId) {
     throw new Error("Bedrock did not equip the offhand shield.");
   }
   return {};
-}, (player) => {
+}
+
+function isProbeShield(item) {
+  return item?.typeId === "minecraft:shield" && item.amount === 1 && item.nameTag === "Probe shield"
+    && item.getLore().length === 1 && item.getLore()[0] === "Offhand transfer";
+}
+
+function inspectOffhandTransfer(player, destination) {
+  const items = inventory(player);
   const observed = {
     offhand: equipment(player).getEquipment(EquipmentSlot.Offhand)?.typeId ?? null,
-    inventory: countItem(inventory(player), "minecraft:shield"),
+    cursor: player.getComponent("minecraft:cursor_inventory").item?.typeId ?? null,
+    inventory: countItem(items, "minecraft:shield"),
+    destinationItem: items.getItem(destination)?.typeId ?? null,
+    intact: isProbeShield(items.getItem(destination)),
   };
-  const expected = { offhand: null, inventory: 1 };
-  return { passed: observed.offhand === expected.offhand && observed.inventory === expected.inventory,
-    observed, expected };
+  return { passed: !observed.offhand && !observed.cursor && observed.inventory === 1 && observed.intact,
+    observed, expected: `One named shield with lore in slot ${destination}, with an empty offhand and cursor.` };
+}
+
+define("offhand-remove", "inventory", prepareOffhandShield, player => inspectOffhandTransfer(player, 9));
+
+define("offhand-close-cursor", "inventory", prepareOffhandShield, player => inspectOffhandTransfer(player, 0), async (player) => {
+  const cursor = player.getComponent("minecraft:cursor_inventory");
+  for (let tick = 0; tick < 20 && !cursor.item; tick++) await nextTick();
+  if (!isProbeShield(cursor.item) || equipment(player).getEquipment(EquipmentSlot.Offhand)
+      || countItem(inventory(player), "minecraft:shield") !== 0) {
+    throw new Error("The shield must be on the server cursor alone before closing the inventory.");
+  }
 });
 
 define("inventory-script-slot", "inventory", async (player) => {

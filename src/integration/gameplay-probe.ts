@@ -36,6 +36,7 @@ const gameplayCaseIds = [
   "equip-helmet",
   "equip-offhand",
   "offhand-remove",
+  "offhand-close-cursor",
   "eat-golden-apple",
   "entity-attack",
   "entity-name",
@@ -107,6 +108,7 @@ export function gameplayCasesForBackend(geyser: boolean): GameplayCaseId[] {
     ? gameplayCaseIds
         .filter(
           (id) =>
+            id !== "offhand-close-cursor" &&
             id !== "command-execute-completion" &&
             id !== "command-marker-completion" &&
             id !== "lab-table-then-chest" &&
@@ -482,27 +484,6 @@ async function craftSticksInBulk(
   await shiftClickAt(ui, ...nativePanelPoint(window, 122, -38));
   await Bun.sleep(500);
   await capture?.("output");
-  await uiKey(ui, "Escape");
-}
-
-async function removeOffhandToInventory(ui: Ui): Promise<void> {
-  await uiKey(ui, "e");
-  await Bun.sleep(350);
-  const window = await javaWindow(ui);
-  const click = nativePanelClick(ui, window);
-  await click(75, -13);
-  await Bun.sleep(350);
-  await ui([
-    "ui",
-    "screenshot",
-    "offhand-remove-cursor",
-    "--client",
-    "java",
-    "--output-dir",
-    screenshotDirectory,
-  ]);
-  await click(3, 12);
-  await Bun.sleep(500);
   await uiKey(ui, "Escape");
 }
 
@@ -1700,8 +1681,25 @@ async function driveGameplay(
       await uiKey(ui, "f");
       return;
     }
-    case "offhand-remove": {
-      await removeOffhandToInventory(ui);
+    case "offhand-remove":
+    case "offhand-close-cursor": {
+      await uiKey(ui, "e");
+      try {
+        await Bun.sleep(350);
+        const click = nativePanelClick(ui, await javaWindow(ui));
+        await click(75, -13);
+        await Bun.sleep(350);
+        await capture?.("cursor");
+        if (id === "offhand-close-cursor") {
+          if (!start) throw new Error("Missing offhand cursor check.");
+          await start();
+        } else {
+          await click(3, 12);
+          await Bun.sleep(500);
+        }
+      } finally {
+        await uiKey(ui, "Escape");
+      }
       return;
     }
     case "drop-item":
@@ -1827,6 +1825,9 @@ export async function runGameplayCases(
         },
         capture,
       );
+      if (!options.nativeClient && (id === "offhand-close-cursor" || id === "offhand-remove")) {
+        await waitForJavaWorldHud(options.ui, alive);
+      }
       await Bun.sleep(350);
       await capture("after");
       options.server.stdin?.write(`scriptevent vbprobe:verify ${id} ${run}\n`);
