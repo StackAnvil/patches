@@ -488,7 +488,11 @@ async function removeOffhandToInventory(ui: Ui): Promise<void> {
   await uiKey(ui, "Escape");
 }
 
-async function rejectIneligibleOffhandBlock(ui: Ui, alive: () => boolean): Promise<void> {
+async function rejectIneligibleOffhandBlock(
+  ui: Ui,
+  alive: () => boolean,
+  capture?: (phase: string) => Promise<void>,
+): Promise<void> {
   const window = await javaWindow(ui);
   // Sample the offhand and first hotbar slot in the authored inventory, then its frame.
   const slots = [
@@ -497,7 +501,7 @@ async function rejectIneligibleOffhandBlock(ui: Ui, alive: () => boolean): Promi
     [80, -8],
     [-2, 65],
     [3, 70],
-    [8, 75],
+    [-2, 74], // Stay clear of the count overlay. The server checks the exact stack size.
     [-7, 76],
     [157, 76],
     [157, 0],
@@ -537,6 +541,7 @@ async function rejectIneligibleOffhandBlock(ui: Ui, alive: () => boolean): Promi
       baseline = pixels;
       return true;
     }, "Java did not render the fixture's mainhand dirt and empty offhand in its inventory.");
+    await capture?.("before-swap");
   } finally {
     await uiKey(ui, "Escape");
   }
@@ -557,7 +562,11 @@ async function rejectIneligibleOffhandBlock(ui: Ui, alive: () => boolean): Promi
       );
     }, "Java retained a ghost offhand item or lost its mainhand after the rejected swap.");
   } finally {
-    await uiKey(ui, "Escape");
+    try {
+      await capture?.("after-swap");
+    } finally {
+      await uiKey(ui, "Escape");
+    }
   }
 }
 
@@ -1138,7 +1147,7 @@ async function driveGameplay(
       return;
     }
     case "offhand-ineligible-block": {
-      await rejectIneligibleOffhandBlock(ui, alive);
+      await rejectIneligibleOffhandBlock(ui, alive, capture);
       return;
     }
     case "chest-authored-one-empty":
