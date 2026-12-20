@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:12:11 +0100
+Subject: [PATCH] fix(particles): honor Bedrock critical hit counts
+
+Protocol 2259 Animate carries a float for actions 4 and 5. Bedrock 1.26.70.3 truncates it at 0x143ef38f0 and supplies variable.particle_count at 0x14381de30. The stock Java animation drops this count and ignores pack emitters.
+
+Use the actor-bound playback path with a single mapped particle fallback. Limit stock output to the frontend particle budget and skip empty bursts because Java interprets zero as a directed particle.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 16d7284cf3e4a696da2a9d6390c70f8971683caf..9355839b182f9c5b5ca631d55e2d243e371edd40 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -855,7 +855,7 @@ public final class EntityPackets {
+         protocol.registerClientbound(ClientboundBedrockPackets.ANIMATE, ClientboundPackets26_4.ANIMATE, wrapper -> {
+             final AnimatePacketPayload_Action action = AnimatePacketPayload_Action.getByValue(wrapper.read(Types.UNSIGNED_BYTE), AnimatePacketPayload_Action.NoAction); // action
+             final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
+-            wrapper.read(BedrockTypes.FLOAT_LE); // data
++            final float data = wrapper.read(BedrockTypes.FLOAT_LE);
+             wrapper.read(BedrockTypes.OPTIONAL_STRING); // swing source
+             final HandSlot hand = HandSlot.getByValue(wrapper.read(Types.BYTE), HandSlot.Mainhand); // hand
+ 
+@@ -865,6 +865,11 @@ public final class EntityPackets {
+                 return;
+             }
+ 
++            if (action == AnimatePacketPayload_Action.CriticalHit || action == AnimatePacketPayload_Action.MagicCriticalHit) {
++                WorldEffectPackets.writeCriticalHit(wrapper, entity, action == AnimatePacketPayload_Action.MagicCriticalHit, data);
++                return;
++            }
++
+             wrapper.write(Types.VAR_INT, entity.javaId()); // entity id
+             switch (action) {
+                 case NoAction -> wrapper.cancel();
+@@ -874,8 +879,6 @@ public final class EntityPackets {
+                     wrapper.write(SwingAnimation.TYPE, DEFAULT_SWING_ANIMATION);
+                 }
+                 case WakeUp -> wrapper.write(Types.UNSIGNED_BYTE, (short) AnimateAction.WAKE_UP.ordinal()); // action
+-                case CriticalHit -> wrapper.write(Types.UNSIGNED_BYTE, (short) AnimateAction.CRITICAL_HIT.ordinal()); // action
+-                case MagicCriticalHit -> wrapper.write(Types.UNSIGNED_BYTE, (short) AnimateAction.MAGIC_CRITICAL_HIT.ordinal()); // action
+                 default -> throw new IllegalStateException("Unhandled AnimatePacket_Action: " + action);
+             }
+         });
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index 6f5de27275441b7db4c8a5bc806afcbf359b6bf7..9d251af4bfb1002851c7f9f3432be3b5b6831627 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -202,25 +202,7 @@ public final class WorldEffectPackets {
+                 });
+             }
+             if (nativePlayback) {
+-                final byte[] fallback;
+-                final var buffer = Unpooled.buffer();
+-                try {
+-                    if (javaParticle == null) {
+-                        fallback = new byte[0];
+-                    } else {
+-                        wrapper.writeToBuffer(buffer);
+-                        Types.VAR_INT.readPrimitive(buffer); // The consumer decodes the packet body with Java's codec.
+-                        fallback = new byte[buffer.readableBytes()];
+-                        buffer.readBytes(fallback);
+-                    }
+-                } finally {
+-                    buffer.release();
+-                }
+-                final var binding = actor == null ? null : new NativeParticlePlaybackMessage.Actor(actor.javaId(), actor.javaUuid());
+-                wrapper.clearPacket();
+-                wrapper.setPacketType(ClientboundPackets26_4.CUSTOM_PAYLOAD);
+-                wrapper.write(Types.STRING, NativeParticlePlaybackMessage.CHANNEL);
+-                wrapper.write(NativeParticlePlaybackMessage.TYPE, new NativeParticlePlaybackMessage(effect, position, binding, fallback));
++                writeNativeParticle(wrapper, effect, position, actor, javaParticle != null);
+             }
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.LEVEL_SOUND_EVENT, ClientboundPackets26_4.SOUND, wrapper -> {
+@@ -842,6 +824,54 @@ public final class WorldEffectPackets {
+         });
+     }
+ 
++    static void writeCriticalHit(final PacketWrapper wrapper, final Entity actor, final boolean magic, final float data) {
++        // Java interprets a zero particle count as one directed particle. Bedrock truncates before emission.
++        final int count = (int) data;
++        if (count <= 0 || data >= 0x1p31F) {
++            wrapper.cancel();
++            return;
++        }
++
++        final String identifier = magic ? "minecraft:magic_critical_hit_emitter" : "minecraft:critical_hit_emitter";
++        final Position3f feet = actor.javaPosition();
++        final Position3f center = feet.add(0F, actor.boundingBoxDimensions().height().orElse(0F) / 2F, 0F);
++        final var particle = BedrockProtocol.MAPPINGS.getBedrockToJavaParticles().get(identifier);
++        wrapper.setPacketType(ClientboundPackets26_4.LEVEL_PARTICLES);
++        // Keep the stock fallback within the same particle budget as the native frontend.
++        PacketFactory.writeJavaLevelParticles(wrapper, center, particle.withCount(Math.min(count, 16384)));
++        if (NativeParticlePlaybackMessage.supports(wrapper.user())) {
++            final int dimension = wrapper.user().get(ChunkTracker.class).getDimension().ordinal();
++            final String variables = """
++                    [{"name":"variable.particle_count","value":{"type":"float","value":%s}}]""".formatted(Integer.toString(count));
++            final boolean world = actor.uniqueId() == SpawnParticleEffect.WORLD;
++            final var effect = new SpawnParticleEffect(dimension, actor.uniqueId(), world ? center : Position3f.ZERO, identifier, variables);
++            writeNativeParticle(wrapper, effect, center, world ? null : actor, true);
++        }
++    }
++
++    private static void writeNativeParticle(final PacketWrapper wrapper, final SpawnParticleEffect effect, final Position3f position,
++                                            final Entity actor, final boolean hasFallback) {
++        final byte[] fallback;
++        final var buffer = Unpooled.buffer();
++        try {
++            if (!hasFallback) {
++                fallback = new byte[0];
++            } else {
++                wrapper.writeToBuffer(buffer);
++                Types.VAR_INT.readPrimitive(buffer); // The consumer decodes the packet body with Java's codec.
++                fallback = new byte[buffer.readableBytes()];
++                buffer.readBytes(fallback);
++            }
++        } finally {
++            buffer.release();
++        }
++        final var binding = actor == null ? null : new NativeParticlePlaybackMessage.Actor(actor.javaId(), actor.javaUuid());
++        wrapper.clearPacket();
++        wrapper.setPacketType(ClientboundPackets26_4.CUSTOM_PAYLOAD);
++        wrapper.write(Types.STRING, NativeParticlePlaybackMessage.CHANNEL);
++        wrapper.write(NativeParticlePlaybackMessage.TYPE, new NativeParticlePlaybackMessage(effect, position, binding, fallback));
++    }
++
+     static int jukeboxSongId(final CompoundTag registry, final String song) {
+         if (registry == null) {
+             return -1;
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/CriticalHitPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/CriticalHitPacketTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c49f03861b2cd490fb9e6c7e3ee66e806ac4536
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/CriticalHitPacketTest.java
+@@ -0,0 +1,112 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.Particle;
++import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.MolangVariables;
++import net.raphimc.viabedrock.api.model.NativeParticlePlaybackMessage;
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
++import net.raphimc.viabedrock.protocol.data.enums.Dimension;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class CriticalHitPacketTest {
++
++    @Test
++    void criticalHitsCarryTheRequestedCountToOneActorBoundEmitterOrStockParticles() throws Exception {
++        Class.forName(StructuredDataKey.class.getName());
++        final var protocol = mock(BedrockProtocol.class);
++        EntityPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.ANIMATE), eq(ClientboundPackets26_4.ANIMATE), handler.capture());
++        final var user = mock(UserConnection.class);
++        final var actor = mock(Entity.class);
++        final var tracker = mock(EntityTracker.class);
++        final var chunks = mock(ChunkTracker.class);
++        final var channels = new ChannelStorage();
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        when(user.get(ChunkTracker.class)).thenReturn(chunks);
++        when(user.get(ChannelStorage.class)).thenReturn(channels);
++        when(chunks.getDimension()).thenReturn(Dimension.OVERWORLD);
++        when(tracker.getEntityByRid(7)).thenReturn(actor);
++        when(actor.javaPosition()).thenReturn(new Position3f(1, 2, 3));
++        when(actor.boundingBoxDimensions()).thenReturn(new Entity.BoundingBoxDimensions(Optional.empty(), Optional.of(2F)));
++        when(actor.javaId()).thenReturn(11);
++        when(actor.javaUuid()).thenReturn(UUID.randomUUID());
++        when(actor.uniqueId()).thenReturn(42L);
++
++        final var field = BedrockMappingData.class.getDeclaredField("bedrockToJavaParticles");
++        field.setAccessible(true);
++        final Object previous = field.get(BedrockProtocol.MAPPINGS);
++        try {
++            final var particle = new BedrockMappingData.JavaParticle(new Particle(1), 0, 0, 0, 0, 10);
++            field.set(BedrockProtocol.MAPPINGS, Map.of("minecraft:critical_hit_emitter", particle, "minecraft:magic_critical_hit_emitter", particle));
++            final var stock = receive(user, handler.getValue(), 4, 55.8F);
++            assertEquals(ClientboundPackets26_4.LEVEL_PARTICLES, stock.getPacketType());
++            assertEquals(55, stock.get(Types.VAR_INT, 0));
++            assertEquals(3D, stock.get(Types.DOUBLE, 1));
++            assertTrue(receive(user, handler.getValue(), 4, 0F).isCancelled());
++            channels.addChannels(List.of(NativeParticlePlaybackMessage.CHANNEL));
++            final var packet = receive(user, handler.getValue(), 5, 15F);
++            assertEquals(ClientboundPackets26_4.CUSTOM_PAYLOAD, packet.getPacketType());
++            final var message = packet.get(NativeParticlePlaybackMessage.TYPE, 0);
++            assertEquals("minecraft:magic_critical_hit_emitter", message.effect().identifier());
++            assertEquals(new NativeParticlePlaybackMessage.Actor(11, actor.javaUuid()), message.actor());
++            assertEquals(List.of(new MolangVariables.Member("variable.particle_count", new MolangVariables.Scalar(15F))), message.variables().entries());
++            assertTrue(message.fallback().length > 0);
++        } finally {
++            field.set(BedrockProtocol.MAPPINGS, previous);
++        }
++    }
++
++    private static PacketWrapperImpl receive(final UserConnection user, final PacketHandler handler, final int action, final float count) throws Exception {
++        final var input = Unpooled.buffer();
++        try {
++            input.writeByte(action).writeByte(7).writeFloatLE(count).writeBoolean(false).writeByte(0);
++            final var packet = new PacketWrapperImpl(ClientboundPackets26_4.ANIMATE, input, user);
++            handler.handle(packet);
++            assertFalse(input.isReadable());
++            return packet;
++        } finally {
++            input.release();
++        }
++    }
++
++}
