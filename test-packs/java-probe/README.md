@@ -23,8 +23,8 @@ These additional cases exercise Geyser custom content:
 | `custom-item-transfer` | Transfer tokens from a chest | Four items retain their custom item model in the player inventory. |
 | `custom-item-ground` | Watch two dropped items rotate | Both items remain on the ground. The client shows a green token with a pink border on the left and plain paper on the right. |
 | `custom-item-drop` | Drop one token from the hotbar, Shift-click the chest stack, then pick up the dropped token | The chest is empty. The player picks up one token and has all nine in one stack. |
-| `custom-item-collect` | Double-click the first token stack and place the collected tokens in the hotbar | The player has stacks of 64 and 7 tokens. The three sheets of ordinary paper stay in the chest. |
-| `custom-item-quick-move` | Shift-click both token stacks in sequence | The same stacks of 64 and 7 tokens reach the player. Ordinary paper stays in the chest. |
+| `custom-item-collect` | Double-click the first token stack and place the collected tokens in the hotbar | Probe Tokens form stacks of 64 and 7. Both Other Token stacks and the plain paper stay in their original slots. |
+| `custom-item-quick-move` | Shift-click the two Probe Token stacks in sequence | Only the Probe Tokens merge. The player has stacks of 64 and 7, and all other items stay in place. |
 | `custom-block-break` | Break a custom block | The corresponding Java block becomes air. |
 | `custom-block-place` | Place a custom block | One block appears and the inventory count decreases by one. |
 | `complex-world` | Walk through the test course | The player crosses chunk boundaries while 24 custom entities and blocks receive repeated updates. |
@@ -66,7 +66,7 @@ Boat verification requires forward movement, limited lateral drift, and an unint
 
 The offhand use cases follow native Bedrock 1.26.51.1 behavior. Captures used protocol 2193 and the pinned official Geyser. The native inventory contained two offhand dirt blocks or three offhand rockets. Right-click placed no dirt and consumed no offhand rocket during a valid glide. Mainhand controls placed one dirt block and consumed a rocket with a speed increase. The offhand cases require unchanged item counts, and the rocket case also requires glide and movement samples.
 
-Negative controls change server state after a successful case and require verification to reject the result. Controls restore entity health, reset its phase, strip an item's custom model, undo block actions, remove a stress entity, or refill a chest. An error or timeout does not count as a successful control.
+Negative controls change server state after a successful case and require verification to reject the result. Controls restore entity health, reset its phase, strip an item's custom model, change a token name without changing its model or count, undo block actions, remove a stress entity, or refill a chest. An error or timeout does not count as a successful control.
 
 The custom cases run first. If a later action disconnects the client, the runner records the failure and marks the remaining cases as skipped. CI compiles the fixture without launching a game client.
 

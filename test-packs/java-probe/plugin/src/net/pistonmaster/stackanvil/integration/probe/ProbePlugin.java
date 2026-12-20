@@ -271,8 +271,9 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
                       .target
                       .getPersistentDataContainer()
                       .set(new NamespacedKey("stackanvil", "phase"), PersistentDataType.INTEGER, 0);
-              case "custom-item-transfer", "custom-item-collect", "custom-item-quick-move",
-                  "custom-item-drop" -> {
+              case "custom-item-collect", "custom-item-quick-move" ->
+                  fixture.storage.setItem(1, customItem(6));
+              case "custom-item-transfer", "custom-item-drop" -> {
                 for (int slot = 0; slot < player.getInventory().getSize(); slot++) {
                   ItemStack stack = player.getInventory().getItem(slot);
                   if (stack != null
@@ -379,11 +380,15 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
   }
 
   private static ItemStack customItem(int count) {
+    return customItem(count, "Probe Token");
+  }
+
+  private static ItemStack customItem(int count, String name) {
     ItemStack stack = item(Material.PAPER, count);
     stack.editMeta(
         meta -> {
           meta.setItemModel(new NamespacedKey("stackanvil", "probe_token"));
-          meta.displayName(Component.text("Probe Token"));
+          meta.displayName(Component.text(name));
         });
     return stack;
   }
@@ -530,8 +535,10 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
       case "custom-item-collect", "custom-item-quick-move" -> {
         f.storage = chest(f, 0, 1, 2);
         f.storage.setItem(0, customItem(4));
-        f.storage.setItem(1, item(Material.PAPER, 3));
+        f.storage.setItem(1, customItem(6, "Other Token"));
         f.storage.setItem(2, customItem(5));
+        f.storage.setItem(3, item(Material.PAPER, 3));
+        p.getInventory().setItem(7, customItem(8, "Other Token"));
         p.getInventory().setItem(8, customItem(62));
       }
       case "chest-transfer", "chest-rapid-transfer", "chest-pickup-all", "custom-item-transfer" -> {
@@ -979,17 +986,24 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
         expected = "The player picks up one dropped token and holds all nine in one stack.";
       }
       case "custom-item-collect", "custom-item-quick-move" -> {
-        int held = tokens(inv), paper = count(f.storage, Material.PAPER);
+        int held = count(inv, Material.PAPER), paper = count(f.storage, Material.PAPER);
+        boolean otherInPlayerSlot = customItem(8, "Other Token").equals(inv.getItem(7));
+        boolean otherInChestSlot = customItem(6, "Other Token").equals(f.storage.getItem(1));
         passed =
-            held == 71
-                && count(inv, Material.PAPER) == held
+            held == 79
                 && inv.contains(customItem(64))
                 && inv.contains(customItem(7))
-                && paper == 3
-                && item(Material.PAPER, 3).equals(f.storage.getItem(1));
+                && otherInPlayerSlot
+                && paper == 9
+                && otherInChestSlot
+                && item(Material.PAPER, 3).equals(f.storage.getItem(3));
         observed.putAll(
-            Map.of("tokens", held, "chestPaper", paper, "playerPaper", count(inv, Material.PAPER)));
-        expected = "Only tokens move, filling one stack of 64 and leaving seven in another.";
+            Map.of(
+                "playerPaper", held,
+                "chestPaper", paper,
+                "otherInPlayerSlot", otherInPlayerSlot,
+                "otherInChestSlot", otherInChestSlot));
+        expected = "Only Probe Tokens merge into stacks of 64 and 7. Other Tokens and paper stay put.";
       }
       case "custom-item-transfer" -> {
         int stored = tokens(f.storage), held = tokens(inv);
