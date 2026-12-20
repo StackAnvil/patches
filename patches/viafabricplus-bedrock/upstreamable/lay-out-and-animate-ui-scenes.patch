@@ -5,6 +5,10 @@ Subject: [PATCH] feat(ui): lay out and animate UI scenes
 
 Resolve control bounds, scrolling and animation against the current viewport.
 
+A failed CubeCraft menu only reported the control type "custom". Identify
+the renderer, root and child indices when parsing or revealing a control.
+Bound identifiers and omit labels, URLs and payloads from diagnostics.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiAnimations.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiAnimations.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..59d6dfd44efdd0615128dba159853c2db7d2c8ec
@@ -2541,10 +2545,10 @@ index 0000000000000000000000000000000000000000..66861bf9bef2e436d4a8142572bf5004
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiScene.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiScene.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d7f3cf39edf75cadc5f4606da8c6e07a6338868d
+index 0000000000000000000000000000000000000000..0023fc7189335735625f9d41d7cd8133e64968dd
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiScene.java
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,261 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -2593,30 +2597,60 @@ index 0000000000000000000000000000000000000000..d7f3cf39edf75cadc5f4606da8c6e07a
 +        final JsonObject scene = JsonParser.parseString(json).getAsJsonObject();
 +        final int format = scene.get("format").getAsBigDecimal().intValueExact();
 +        if (format != 1 && format != 2) throw new IllegalArgumentException("Unsupported native UI format");
-+        return new NativeUiScene(node(scene.getAsJsonObject("root"), 0, new int[1], true, renderers));
++        final JsonObject root = scene.getAsJsonObject("root");
++        return new NativeUiScene(node(root, 0, new ControlPath(string(root, "name", "")), true, renderers));
 +    }
 +
 +    public static void validateVisibleControls(final Node node, final Set<String> renderers) {
-+        validateVisibleControls(node, true, renderers);
++        validateVisibleControls(node, 0, new ControlPath(node.name()), renderers);
 +    }
 +
-+    private static void validateVisibleControls(final Node node, final boolean inheritedVisible, final Set<String> renderers) {
-+        final boolean visible = inheritedVisible && node.flag("visible", true) && !node.flag("ignored", false);
-+        if (visible && (!TYPES.contains(node.type()) || node.type().equals("custom") && !renderers.contains(node.string("renderer", ""))))
-+            throw new IllegalArgumentException("Unsupported native UI control: " + node.type());
-+        for (final var child : node.children()) validateVisibleControls(child, visible, renderers);
++    private static void validateVisibleControls(final Node node, final int depth, final ControlPath path, final Set<String> renderers) {
++        if (!node.flag("visible", true) || node.flag("ignored", false)) return;
++        path.check(depth, node.type(), node.properties, renderers);
++        for (int i = 0; i < node.children().size(); i++) {
++            path.indices[depth] = i;
++            validateVisibleControls(node.children().get(i), depth + 1, path, renderers);
++        }
 +    }
 +
-+    private static Node node(final JsonObject value, final int depth, final int[] count, final boolean inheritedVisible,
++    // One stack per traversal. Only build a diagnostic on failure. Child indices disambiguate repeated grid
++    // templates without logging labels, bound text, texture URLs or the server-supplied scene.
++    private static final class ControlPath {
++        private final String host;
++        private final int[] indices = new int[65];
++        private int count;
++
++        private ControlPath(final String host) {
++            this.host = host;
++        }
++
++        private void check(final int depth, final String type, final JsonObject properties, final Set<String> renderers) {
++            final boolean custom = type.equals("custom");
++            final String renderer = custom ? string(properties, "renderer", "") : "";
++            if (TYPES.contains(type) && (!custom || renderers.contains(renderer))) return;
++            final StringBuilder path = new StringBuilder("root");
++            for (int i = 0; i < depth; i++) path.append("/children[").append(this.indices[i]).append(']');
++            throw new IllegalArgumentException("Unsupported native UI control " + identifier(type)
++                    + (custom ? " renderer=" + identifier(renderer) : "") + " host=" + identifier(this.host) + " path=" + path);
++        }
++
++        private static String identifier(final String value) {
++            return value != null && value.length() <= 96 && value.matches("[a-zA-Z0-9_.-]+") ? value : "<unknown>";
++        }
++    }
++
++    private static Node node(final JsonObject value, final int depth, final ControlPath path, final boolean inheritedVisible,
 +                             final Set<String> renderers) {
-+        if (depth > 64 || ++count[0] > MAX_NODES) throw new IllegalArgumentException("Native UI scene exceeds layout limits");
++        if (depth >= path.indices.length || ++path.count > MAX_NODES) throw new IllegalArgumentException("Native UI scene exceeds layout limits");
 +        final String type = string(value, "type", "panel");
 +        final boolean visible = inheritedVisible && flag(value, "visible", true) && !flag(value, "ignored", false);
-+        if (visible && (!TYPES.contains(type) || type.equals("custom") && !renderers.contains(string(value, "renderer", ""))))
-+            throw new IllegalArgumentException("Unsupported native UI control: " + type);
++        if (visible) path.check(depth, type, value, renderers);
 +        final List<Node> children = new ArrayList<>();
-+        if (value.has("children")) for (final JsonElement child : value.getAsJsonArray("children"))
-+            children.add(node(child.getAsJsonObject(), depth + 1, count, visible, renderers));
++        if (value.has("children")) for (final JsonElement child : value.getAsJsonArray("children")) {
++            path.indices[depth] = children.size();
++            children.add(node(child.getAsJsonObject(), depth + 1, path, visible, renderers));
++        }
 +        // The JSON parser created this tree exclusively for this scene. Transfer its properties
 +        // after constructing the children rather than duplicating every nested property.
 +        final JsonObject properties = value;
@@ -3966,10 +4000,10 @@ index 0000000000000000000000000000000000000000..331041761eba9955a2415989409990c2
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ff6ab140791ba18f2989ea7bc0e967053ae448d6
+index 0000000000000000000000000000000000000000..bb12d95f9a967c592ccbc630cddc52d99e15682e
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneTest.java
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,78 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -4002,6 +4036,23 @@ index 0000000000000000000000000000000000000000..ff6ab140791ba18f2989ea7bc0e96705
 +import static org.junit.jupiter.api.Assertions.*;
 +
 +final class NativeUiSceneTest {
++    @Test
++    void failureIdentifiesTheSameRendererWhenItsParentBecomesVisibleWithoutExposingText() {
++        final String scene = """
++                {"format":1,"root":{"name":"chest.small_chest_screen","children":[{},{"visible":false,"children":[
++                  {"type":"custom","renderer":"camera_renderer","text":"private title","name":"https://private.example"}
++                ]}]}}
++                """;
++        final var root = NativeUiScene.parse(scene, Set.of()).root();
++        root.children().get(1).properties().addProperty("visible", true);
++        final var revealed = assertThrows(IllegalArgumentException.class, () -> NativeUiScene.validateVisibleControls(root, Set.of()));
++        final var initial = assertThrows(IllegalArgumentException.class, () -> NativeUiScene.parse(scene.replace("false", "true"), Set.of()));
++        assertEquals(initial.getMessage(), revealed.getMessage());
++        assertTrue(initial.getMessage().contains("renderer=camera_renderer host=chest.small_chest_screen path=root/children[1]/children[0]"));
++        assertFalse(initial.getMessage().contains("private"));
++        NativeUiScene.validateVisibleControls(root, Set.of("camera_renderer"));
++    }
++
 +    @Test
 +    void preservesNativeIntegerTypesAndPropertyDefaults() {
 +        for (final String encoded : List.of("true", "-1", "1", "100000000000000000", "-100000000000000000", "9223372036854775807", "9223372036854775808", "18446744073709551615")) {
