@@ -1,0 +1,356 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:53:09 +0100
+Subject: [PATCH] feat(vehicles): select the Bedrock controlling seat
+
+Bedrock 1.26.70.3 SetVehicleInputIntent at 0x14f1a1810 sign-extends the index from ActorDataControllingSeatIndexComponent and rejects an empty seat. REA links the component to SetActorData field 74. Gate input, corrections and prediction ownership on the selected rider.
+
+Keep the Bedrock list in seat order for dismounts and the add-on. Plain Java steers from its first seat, so move the driver to the front of its packet only. Discard old seat interpolation while driving so riders keep their new position after a handoff.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+index 378fdfcdf899070d70db504fb609305155f3f53a..941fa4beed6de400d0fc007ceaa195cd34175e64 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+@@ -113,7 +113,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+     private boolean requestedDismount = false;
+     private boolean dismountSneakHeld;
+     private Position3f requestedDismountExit;
+-    private final NativeVehicleLerp vehicleLerp = new NativeVehicleLerp();
++    private NativeVehicleLerp vehicleLerp;
+     private long predictedVehicleRuntimeId = -1;
+     private Position3f previousVehiclePosition;
+     private Position3f lastVehicleDelta = Position3f.ZERO;
+@@ -647,6 +647,9 @@ public class ClientPlayerEntity extends PlayerEntity {
+             return null;
+         }
+         final List<Long> riders = vehicle.passengers();
++        if (this.vehicleLerp == null) {
++            this.vehicleLerp = new NativeVehicleLerp();
++        }
+         final Position3f position = this.vehicleLerp.tick(vehicle);
+         final float yaw = vehicle.rotation().y();
+         final Position3f eye = VehicleDismount.riderEye(Key.namespaced(vehicle.type()), position, yaw, riders.indexOf(this.uniqueId()), riders.size());
+@@ -786,6 +789,8 @@ public class ClientPlayerEntity extends PlayerEntity {
+     }
+ 
+     public Position3f vehiclePositionDelta(final Entity vehicle) {
++        // Predicted movement does not increment the server spatial revision. Resume at the last driven position.
++        this.vehicleLerp = null;
+         final Position3f delta = this.predictedVehicleRuntimeId == vehicle.runtimeId() && this.previousVehiclePosition != null
+                 ? vehicle.position().subtract(this.previousVehiclePosition)
+                 : Position3f.ZERO;
+@@ -804,6 +809,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+     @Override
+     public void setMountEntityRuntimeId(final long runtimeId) {
+         if (this.mountRuntimeId != runtimeId) {
++            this.vehicleLerp = null;
+             // A new riding link can replace the old mount before its unlink arrives.
+             this.requestedDismount = false;
+             this.requestedDismountExit = null;
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+index 76c26cae224c290047f0be073aea3c39a0afe300..ec90c2af03b5c800e25c36077a775ff1e56263e7 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+@@ -77,7 +77,7 @@ public class Entity {
+             ActorDataIds.OWNER, ActorDataIds.SITTING_AMOUNT, ActorDataIds.SITTING_AMOUNT_PREVIOUS,
+             ActorDataIds.LAYING_AMOUNT, ActorDataIds.LAYING_AMOUNT_PREVIOUS, ActorDataIds.SEAT_LOCK_PASSENGER_ROTATION,
+             ActorDataIds.SEAT_LOCK_PASSENGER_ROTATION_DEGREES, ActorDataIds.SEAT_ROTATION_OFFSET_DEGREES,
+-            ActorDataIds.SEAT_THIRD_PERSON_CAMERA_RADIUS, ActorDataIds.ROW_TIME_LEFT, ActorDataIds.ROW_TIME_RIGHT);
++            ActorDataIds.SEAT_THIRD_PERSON_CAMERA_RADIUS, ActorDataIds.RESERVED_074, ActorDataIds.ROW_TIME_LEFT, ActorDataIds.ROW_TIME_RIGHT);
+ 
+     /**
+      * Actors whose constructors add UsesDefaultStepSoundComponent (REA: chicken 0x149a7f860, parrot 0x149a89c80, iron golem
+@@ -735,6 +735,17 @@ public class Entity {
+         this.hasBossBar = hasBossBar;
+     }
+ 
++    /** SetVehicleInputIntent uses a signed byte. An unoccupied seat gives no passenger control. */
++    public final int controllingSeat() {
++        final EntityData seat = this.entityData.get(ActorDataIds.RESERVED_074);
++        return seat != null && seat.value() instanceof Byte value ? value : 0;
++    }
++
++    public final boolean controlledBy(final long passengerUniqueId) {
++        final int seat = this.controllingSeat();
++        return seat >= 0 && seat < this.passengers.size() && this.passengers.get(seat) == passengerUniqueId;
++    }
++
+     public void addPassenger(final long passengerRuntimeId) {
+         if (!this.passengers.contains(passengerRuntimeId)) {
+             this.passengers.add(passengerRuntimeId);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/PlayerActionPacketFactory.java b/src/main/java/net/raphimc/viabedrock/protocol/PlayerActionPacketFactory.java
+index 5eda0050415268f23579f1902970f1ada316111f..2038ab9dbacfe65800f502857d78890a733a7ff4 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/PlayerActionPacketFactory.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/PlayerActionPacketFactory.java
+@@ -21,7 +21,7 @@ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.BlockPosition;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.type.Types;
+-import com.viaversion.viaversion.protocols.v1_21_9to1_21_11.packet.ClientboundPackets1_21_11;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InteractPacketPayload_Action;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerActionType;
+@@ -53,8 +53,8 @@ public final class PlayerActionPacketFactory {
+ 
+     public static void sendJavaSetPassengers(final UserConnection user, final Entity vehicle) {
+         final EntityTracker entityTracker = user.get(EntityTracker.class);
+-        final List<Entity> passengers = entityTracker.getTrackedPassengers(vehicle);
+-        final PacketWrapper setPassengersPacket = PacketWrapper.create(ClientboundPackets1_21_11.SET_PASSENGERS, user);
++        final List<Entity> passengers = entityTracker.javaPassengers(vehicle);
++        final PacketWrapper setPassengersPacket = PacketWrapper.create(ClientboundPackets26_4.SET_PASSENGERS, user);
+         setPassengersPacket.write(Types.VAR_INT, vehicle.javaId()); // vehicle
+         setPassengersPacket.write(Types.VAR_INT, passengers.size()); // number of passengers
+         for (Entity passenger : passengers) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 21d29f8415ab27026cf226aa895dddcea288f506..54431b8cf221ab8031a0f08f79c8a6a686b3331f 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -186,7 +186,7 @@ public final class ClientPlayerPackets {
+     static Entity predictedVehicle(final EntityTracker entityTracker, final ClientPlayerEntity clientPlayer) {
+         final Entity vehicle = entityTracker.getEntityByRid(clientPlayer.mountEntityRuntimeId());
+         // Native vehicle input intent follows only the passenger in the controlling seat.
+-        if (vehicle == null || vehicle.passengers().isEmpty() || vehicle.passengers().getFirst() != clientPlayer.uniqueId()
++        if (vehicle == null || !vehicle.controlledBy(clientPlayer.uniqueId())
+                 || !(vehicle.javaType().isOrHasParent(EntityTypes26_4.ABSTRACT_BOAT)
+                 || vehicle instanceof AbstractHorseEntity horse && horse.isClientPredicted())) {
+             return null;
+@@ -200,9 +200,14 @@ public final class ClientPlayerPackets {
+      * vehicle correction instead.
+      */
+     static boolean isServerMovedVehicle(final EntityTracker entityTracker, final ClientPlayerEntity clientPlayer, final Entity vehicle) {
+-        return clientPlayer != null && vehicle.runtimeId() == clientPlayer.mountEntityRuntimeId() && vehicle.mountEntityRuntimeId() == -1
+-                && !vehicle.passengers().isEmpty() && vehicle.passengers().getFirst() == clientPlayer.uniqueId()
+-                && predictedVehicle(entityTracker, clientPlayer) == null;
++        if (clientPlayer == null || vehicle.runtimeId() != clientPlayer.mountEntityRuntimeId()
++                || vehicle.mountEntityRuntimeId() != -1 || vehicle.passengers().isEmpty()) {
++            return false;
++        }
++        // Plain Java still simulates its first passenger's vehicle if Bedrock selects an empty seat.
++        final int seat = vehicle.controllingSeat();
++        final int javaDriver = seat >= 0 && seat < vehicle.passengers().size() ? seat : 0;
++        return vehicle.passengers().get(javaDriver) == clientPlayer.uniqueId() && predictedVehicle(entityTracker, clientPlayer) == null;
+     }
+ 
+     static void handleNativeActorAttack(final UserConnection user, final NativeActorAttack attack) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index f289b41e922654420cf28154d034e71d08dc3de1..16d7284cf3e4a696da2a9d6390c70f8971683caf 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -54,6 +54,7 @@ import net.raphimc.viabedrock.api.util.MathUtil;
+ import net.raphimc.viabedrock.api.util.PacketFactory;
+ import net.raphimc.viabedrock.api.util.RegistryUtil;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.PlayerActionPacketFactory;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+@@ -801,7 +802,11 @@ public final class EntityPackets {
+             }
+ 
+             final List<EntityData> javaEntityData = new ArrayList<>();
++            final int previousSeat = entity.controllingSeat();
+             entity.updateEntityData(entityData, javaEntityData);
++            if (previousSeat != entity.controllingSeat() && entity.passengers().size() > 1 && !entityTracker.nativeSeatSelection()) {
++                PlayerActionPacketFactory.sendJavaSetPassengers(wrapper.user(), entity);
++            }
+             sendHistoricalMetadata(wrapper.user(), entityTracker, entity, entityData, tick);
+             entity.translateEntityProperties(entityProperties, javaEntityData);
+             wrapper.write(Types.VAR_INT, entity.javaId()); // entity id
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
+index 11b42ce2ce5eb63013a72cefdf84981082a45c2c..9438f8ebb625b802ac18671f350c77d53795a934 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
+@@ -427,20 +427,7 @@ public final class InteractionPackets {
+ 
+     static void sendPassengerUpdates(final PacketWrapper source, final EntityTracker entityTracker) {
+         for (Entity vehicle : entityTracker.drainPassengerUpdates()) {
+-            final PacketWrapper passengersPacket = PacketWrapper.create(ClientboundPackets26_4.SET_PASSENGERS,
+-                    source.user());
+-            writeJavaPassengers(passengersPacket, entityTracker, vehicle);
+-            passengersPacket.send(BedrockProtocol.class);
+-        }
+-    }
+-
+-    private static void writeJavaPassengers(final PacketWrapper wrapper,
+-                                            final EntityTracker entityTracker, final Entity vehicle) {
+-        final List<Entity> passengers = entityTracker.getTrackedPassengers(vehicle);
+-        wrapper.write(Types.VAR_INT, vehicle.javaId()); // vehicle
+-        wrapper.write(Types.VAR_INT, passengers.size()); // number of passengers
+-        for (Entity passenger : passengers) {
+-            wrapper.write(Types.VAR_INT, passenger.javaId()); // passenger id
++            PlayerActionPacketFactory.sendJavaSetPassengers(source.user(), vehicle);
+         }
+     }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
+index 229a8c2f51e946575a3d815189e11f304bf22ac5..5915a026293164334be30878a866c7b202ac1b9a 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
+@@ -295,6 +295,21 @@ public class EntityTracker extends StoredObject {
+         passenger.setMountEntityRuntimeId(vehicle.runtimeId());
+     }
+ 
++    public boolean nativeSeatSelection() {
++        final ChannelStorage channels = this.user().get(ChannelStorage.class);
++        return channels != null && channels.hasChannel(NativeActorMessage.DATA_CHANNEL);
++    }
++
++    /** Plain Java steers from the first seat. Keep the Bedrock list intact for rider positions and exits. */
++    public List<Entity> javaPassengers(final Entity vehicle) {
++        final List<Entity> riders = this.getTrackedPassengers(vehicle);
++        final int seat = vehicle.controllingSeat();
++        if (seat > 0 && seat < riders.size() && !this.nativeSeatSelection()) {
++            riders.addFirst(riders.remove(seat));
++        }
++        return riders;
++    }
++
+     public List<Entity> getTrackedPassengers(final Entity vehicle) {
+         final List<Entity> passengers = new ArrayList<>();
+         for (long passengerUid : List.copyOf(vehicle.passengers())) {
+@@ -619,7 +634,7 @@ public class EntityTracker extends StoredObject {
+         return this.itemFramesByJavaId.get(javaId);
+     }
+ 
+-    /** Native vehicle control follows the first passenger, with saddle and tame gates for horses. */
++    /** Native vehicle control follows the selected seat, with saddle and tame gates for horses. */
+     public boolean isLocallyControlledVehicle(final Entity vehicle) {
+         if (!(vehicle instanceof BoatEntity || vehicle instanceof AbstractHorseEntity)
+                 || this.getEntityByRid(vehicle.runtimeId()) != vehicle || vehicle.passengers().isEmpty()) {
+@@ -628,8 +643,8 @@ public class EntityTracker extends StoredObject {
+         if (vehicle instanceof AbstractHorseEntity horse && !horse.isClientPredicted()) {
+             return false;
+         }
+-        final Entity controller = this.getEntityByUid(vehicle.passengers().getFirst());
+-        return controller != null && controller == this.getClientPlayer()
++        final Entity controller = this.getClientPlayer();
++        return controller != null && vehicle.controlledBy(controller.uniqueId()) && this.getEntityByUid(controller.uniqueId()) == controller
+                 && this.getEntityByRid(controller.runtimeId()) == controller;
+     }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/VehiclePredictionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/VehiclePredictionStorage.java
+index 08ab19163d916067d98cd8fa0d26b44e1bdfb9e2..5d14c9429a00638c8d38ee4623592015c6469c82 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/VehiclePredictionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/VehiclePredictionStorage.java
+@@ -117,7 +117,7 @@ public final class VehiclePredictionStorage extends StoredObject {
+         }
+         final Entity candidate = tracker.getEntityByRid(player.mountEntityRuntimeId());
+         if (candidate == null || candidate.position() == null || tracker.getEntityByUid(candidate.uniqueId()) != candidate || candidate.mountEntityRuntimeId() != -1
+-                || candidate.passengers().isEmpty() || candidate.passengers().getFirst() != player.uniqueId()
++                || !candidate.controlledBy(player.uniqueId())
+                 || !(candidate.javaType().isOrHasParent(EntityTypes26_4.ABSTRACT_BOAT)
+                 || candidate instanceof AbstractHorseEntity horse && horse.isClientPredicted())) {
+             return null;
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ControlledVehicleSpatialTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ControlledVehicleSpatialTest.java
+index b5e8f8c7f67ade557be09866c1302da03e5ff47a..85ef45c878cdfb6d4c47d302ac7301197822ae87 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/ControlledVehicleSpatialTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ControlledVehicleSpatialTest.java
+@@ -29,6 +29,7 @@ import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import io.netty.buffer.ByteBuf;
+ import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.NativeActorMessage;
+ import net.raphimc.viabedrock.api.model.VehiclePredictionContext;
+ import net.raphimc.viabedrock.api.model.entity.AbstractHorseEntity;
+ import net.raphimc.viabedrock.api.model.entity.BoatEntity;
+@@ -90,7 +91,7 @@ final class ControlledVehicleSpatialTest {
+     }
+ 
+     @Test
+-    void controlFollowsTheFirstPassengerAndRequiresBothNativeHorseFlags() {
++    void controlDefaultsToTheFirstPassengerAndRequiresBothNativeHorseFlags() {
+         for (boolean horse : new boolean[]{false, true}) {
+             for (boolean tamed : new boolean[]{false, true}) {
+                 for (boolean saddled : new boolean[]{false, true}) {
+@@ -109,6 +110,27 @@ final class ControlledVehicleSpatialTest {
+         }
+     }
+ 
++    @Test
++    void steeringFromTheSecondSeatSuppressesServerMotionUntilControlReturnsToTheFirstSeat() throws Exception {
++        final var context = new Context(false);
++        context.vehicle.addPassenger(context.remote.uniqueId());
++        context.vehicle.addPassenger(context.local.uniqueId());
++        context.vehicle.entityData().put(ActorDataIds.RESERVED_074, new EntityData(74, EntityDataTypesBedrock.BYTE, (byte) 1));
++        assertEquals(List.of(context.local, context.remote), context.tracker.javaPassengers(context.vehicle));
++        assertEquals(List.of(context.remote, context.local), context.tracker.getTrackedPassengers(context.vehicle));
++        final var channels = new ChannelStorage();
++        channels.addChannels(List.of(NativeActorMessage.DATA_CHANNEL));
++        when(context.user.get(ChannelStorage.class)).thenReturn(channels);
++        assertEquals(List.of(context.remote, context.local), context.tracker.javaPassengers(context.vehicle));
++        try (var packets = mockStatic(PacketFactory.class)) {
++            assertTrue(context.translate(true, 0));
++            assertEquals(LIVE, context.vehicle.position());
++            context.vehicle.entityData().put(ActorDataIds.RESERVED_074, new EntityData(74, EntityDataTypesBedrock.BYTE, (byte) 0));
++            assertFalse(context.translate(true, 0));
++            assertEquals(RECEIVED, context.vehicle.position());
++        }
++    }
++
+     @Test
+     void aStaleControllerRuntimeIdentityCannotSuppressAnIncomingTransform() throws Exception {
+         final var context = new Context(false);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PredictedVehicleTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PredictedVehicleTest.java
+index 5e0f5ec8665f812644c05b619554555d8c721deb..3be45c7865fe95776e98929f8a5fbab85a2b66e0 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/PredictedVehicleTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PredictedVehicleTest.java
+@@ -17,6 +17,7 @@
+  */
+ package net.raphimc.viabedrock.protocol.packet;
+ 
++import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
+ import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
+ import net.raphimc.viabedrock.api.model.entity.AbstractHorseEntity;
+@@ -24,6 +25,8 @@ import net.raphimc.viabedrock.api.model.entity.BoatEntity;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
+ import org.junit.jupiter.api.Test;
+@@ -83,6 +86,41 @@ class PredictedVehicleTest {
+         assertEquals(boat, predictedVehicle(boat));
+     }
+ 
++    @Test
++    void steeringChangesSeatsWithoutMovingTheRiders() {
++        final Entity boat = new BoatEntity(null, 12, VEHICLE_RUNTIME_ID, "minecraft:boat", 14, UUID.randomUUID(), EntityTypes26_4.OAK_BOAT);
++        boat.addPassenger(DRIVER_UNIQUE_ID);
++        boat.addPassenger(PLAYER_UNIQUE_ID);
++        for (byte seat : new byte[]{1, 0, -1, 2, 1}) {
++            boat.entityData().put(ActorDataIds.RESERVED_074, new EntityData(74, EntityDataTypesBedrock.BYTE, seat));
++            assertEquals(seat == 1 ? boat : null, predictedVehicle(boat));
++            assertEquals(List.of(DRIVER_UNIQUE_ID, PLAYER_UNIQUE_ID), boat.passengers());
++            assertEquals(seat, boat.nativeActorSnapshot().numericMetadata().get(ActorDataIds.RESERVED_074));
++        }
++        boat.removePassenger(DRIVER_UNIQUE_ID);
++        assertNull(predictedVehicle(boat));
++        assertTrue(isServerMovedVehicle(boat, boat));
++    }
++
++    @Test
++    void returningToTheRearSeatReportsTheBoatWhereThePlayerStoppedSteering() {
++        final var user = mock(UserConnection.class);
++        final var tracker = mock(EntityTracker.class);
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        final var player = new ClientPlayerEntity(user, 8, UUID.randomUUID(), new PlayerAbilities(PLAYER_UNIQUE_ID, (byte) 0, (byte) 0));
++        final var boat = new BoatEntity(user, 12, VEHICLE_RUNTIME_ID, "minecraft:boat", 14, UUID.randomUUID(), EntityTypes26_4.OAK_BOAT);
++        when(tracker.getEntityByRid(VEHICLE_RUNTIME_ID)).thenReturn(boat);
++        boat.addPassenger(DRIVER_UNIQUE_ID);
++        boat.addPassenger(PLAYER_UNIQUE_ID);
++        boat.setRotation(new Position3f(0, 90, 0));
++        boat.setPosition(new Position3f(1, 59.375F, 10));
++        player.setMountEntityRuntimeId(VEHICLE_RUNTIME_ID);
++        assertEquals(9.4F, player.tickRiderSeatEye().z(), .001F);
++        boat.setPredictedJavaPosition(new Position3f(1, 59, 15));
++        player.vehiclePositionDelta(boat);
++        assertEquals(14.4F, player.tickRiderSeatEye().z(), .001F);
++    }
++
+     @Test
+     void javaSteeredServerMovedMountsReceiveVehicleCorrections() {
+         final Entity pig = new Entity(null, 12, VEHICLE_RUNTIME_ID, "minecraft:pig", 14, UUID.randomUUID(), EntityTypes26_4.PIG);
