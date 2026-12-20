@@ -635,37 +635,38 @@ async function furnaceQuickMove(ui: Ui): Promise<void> {
   await uiKey(ui, "Escape");
 }
 
+async function nativePanelVisible(ui: Ui, window: ContainerWindow): Promise<boolean> {
+  const pixels = await Promise.all(
+    // Sample the frame away from the top-right toast and the item slots.
+    (
+      [
+        [-7, 76],
+        [157, 76],
+        [157, 0],
+        [-7, -78],
+      ] as const
+    ).map(async ([dx, dy]) => {
+      const [x, y] = nativePanelPoint(window, dx, dy);
+      return (await ui(["ui", "pixel", String(x), String(y), "--client", "java"]))
+        .trim()
+        .split(/\s+/u)
+        .map(Number);
+    }),
+  );
+  return pixels.every(
+    (pixel) => pixel.length === 3 && pixel.every((channel) => Math.abs(channel - 198) <= 2),
+  );
+}
+
 async function openRecipePanel(ui: Ui, kind: "crafting" | "cooking"): Promise<ContainerWindow> {
   const window = await javaWindow(ui);
   // The authored recipe panel opens at UI scale 1 with its recipe book beside it. Offsets are
   // pixels from the window center, measured on the 854x480 Java window.
-  const opened = async () => {
-    const pixels = await Promise.all(
-      (
-        [
-          [-7, -78],
-          // The top-right corner can sit under a toast.
-          [157, -25],
-          [-7, 76],
-          [157, 76],
-        ] as const
-      ).map(async ([dx, dy]) => {
-        const [x, y] = nativePanelPoint(window, dx, dy);
-        return (await ui(["ui", "pixel", String(x), String(y), "--client", "java"]))
-          .trim()
-          .split(/\s+/u)
-          .map(Number);
-      }),
-    );
-    return pixels.every(
-      (pixel) => pixel.length === 3 && pixel.every((channel) => Math.abs(channel - 198) <= 2),
-    );
-  };
   let open = false;
   for (let attempt = 0; attempt < 8 && !open; attempt++) {
     await uiMouse(ui, "right");
     await Bun.sleep(500);
-    open = await opened();
+    open = await nativePanelVisible(ui, window);
   }
   if (!open) throw new Error(`The ${kind} panel did not open after right click.`);
   return window;
@@ -1798,8 +1799,12 @@ async function driveGameplay(
     case "offhand-close-cursor": {
       await uiKey(ui, "e");
       try {
-        await Bun.sleep(350);
-        const click = nativePanelClick(ui, await javaWindow(ui));
+        const window = await javaWindow(ui);
+        await waitForPanel(
+          () => nativePanelVisible(ui, window),
+          "The player inventory did not open.",
+        );
+        const click = nativePanelClick(ui, window);
         await click(75, -13);
         await Bun.sleep(350);
         await capture?.("cursor");

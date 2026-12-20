@@ -528,6 +528,8 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
         }
       }
       case "custom-item-drop" -> {
+        // Keep the dropped token from sliding under the floating chest and out of pickup range.
+        f.block(0, 0, 2).setType(Material.STONE);
         f.storage = chest(f, 0, 1, 2);
         f.storage.setItem(0, customItem(5));
         p.getInventory().setItem(0, customItem(4));
