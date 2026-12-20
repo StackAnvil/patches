@@ -1,0 +1,105 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 23:43:46 +0100
+Subject: [PATCH] fix(network): identify dropped Bedrock subclient packets
+
+Bedrock 1.26.70.3 selects the handler by sender bits at 0x142b6d910 and skips an unbound nonzero sender at 0x142b6d9e3. Preserve that behavior on a single-client connection.
+
+Report packet ID, known name, sender and target at the codec boundary. Post-codec listeners cannot recover the rejected header. Never include the payload.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/netty/PacketCodec.java b/src/main/java/net/raphimc/viabedrock/netty/PacketCodec.java
+index 030d4ccc83487e17cb4d8dd70d23435161db79f2..6de4362bb1781ccf1f1a99a1dcc9dabb368c1ab7 100644
+--- a/src/main/java/net/raphimc/viabedrock/netty/PacketCodec.java
++++ b/src/main/java/net/raphimc/viabedrock/netty/PacketCodec.java
+@@ -22,6 +22,7 @@ import io.netty.buffer.ByteBuf;
+ import io.netty.channel.ChannelHandlerContext;
+ import io.netty.handler.codec.ByteToMessageCodec;
+ import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.MinecraftPacketIds;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+ import java.util.List;
+@@ -44,8 +45,13 @@ public class PacketCodec extends ByteToMessageCodec<ByteBuf> {
+         final int header = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(in);
+         final int packetId = header & 1023;
+         final int senderSubClientId = (header >> 10) & 3;
+-        if (senderSubClientId != 0) { // Bedrock client drops the packet if sender sub client id is not 0
+-            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Dropping packet with invalid sender sub client id: " + senderSubClientId);
++        // A single-client connection binds only sender 0. Record the header before the packet leaves the pipeline.
++        if (senderSubClientId != 0) {
++            final int targetSubClientId = (header >> 12) & 3;
++            final MinecraftPacketIds type = MinecraftPacketIds.getByValue(packetId);
++            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Dropping Bedrock packet " + packetId
++                    + (type == null ? "" : " (" + type.name() + ")") + " from unbound sender subclient " + senderSubClientId
++                    + " to target subclient " + targetSubClientId);
+             in.skipBytes(in.readableBytes());
+             return;
+         }
+diff --git a/src/test/java/net/raphimc/viabedrock/netty/PacketCodecTest.java b/src/test/java/net/raphimc/viabedrock/netty/PacketCodecTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ff099b100790fbc02363702f3593fbe41194c6f
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/netty/PacketCodecTest.java
+@@ -0,0 +1,62 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.netty;
++
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import io.netty.channel.embedded.EmbeddedChannel;
++import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
++import org.junit.jupiter.api.Test;
++
++import java.util.logging.Level;
++import java.util.logging.Logger;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class PacketCodecTest {
++
++    @Test
++    void unboundSenderLogsOnlyTheHeaderAndTheNextFrameStillDecodes() {
++        final var channel = new EmbeddedChannel(new PacketCodec());
++        try (var via = mockStatic(ViaBedrock.class)) {
++            final var platform = mock(ViaBedrockPlatform.class);
++            final var logger = mock(Logger.class);
++            via.when(ViaBedrock::getPlatform).thenReturn(platform);
++            when(platform.getLogger()).thenReturn(logger);
++
++            // Packet 9, sender 3, target 2. None of the trailing bytes should be interpreted as another frame.
++            assertFalse(channel.writeInbound(Unpooled.wrappedBuffer(new byte[]{(byte) 0x89, 0x58, 9, 17, 25})));
++            verify(logger).log(Level.WARNING, "Dropping Bedrock packet 9 (Text) from unbound sender subclient 3 to target subclient 2");
++            verifyNoMoreInteractions(logger);
++            assertTrue(channel.writeInbound(Unpooled.wrappedBuffer(new byte[]{9, 42})));
++            final ByteBuf packet = channel.readInbound();
++            try {
++                assertEquals(2, packet.readableBytes());
++                assertEquals(9, packet.readUnsignedByte());
++                assertEquals(42, packet.readUnsignedByte());
++            } finally {
++                packet.release();
++            }
++        } finally {
++            channel.finishAndReleaseAll();
++        }
++    }
++
++}
