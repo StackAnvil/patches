@@ -1730,14 +1730,20 @@ define("command-time", "commands", async (player) => {
   return { passed: time < 6000, observed: { time }, expected: "Daytime after the Java client runs /time set day." };
 });
 
-define("command-completion", "commands", async (player) => {
-  await prepareArena(player);
-  world.setTimeOfDay(18000);
-  return {};
-}, () => {
-  const time = world.getTimeOfDay();
-  return { passed: time < 6000, observed: { time }, expected: "Daytime after completing /time set day with Tab." };
-});
+for (const [id, command] of [
+  ["command-completion", "time set day"],
+  ["command-execute-completion", "execute run time set day"],
+  ["command-marker-completion", "time set day next"],
+]) {
+  define(id, "commands", async (player) => {
+    await prepareArena(player);
+    world.setTimeOfDay(18000);
+    return {};
+  }, () => {
+    const time = world.getTimeOfDay();
+    return { passed: time < 6000, observed: { time }, expected: `Daytime after completing /${command} with Tab.` };
+  });
+}
 
 define("command-denied", "commands", async (player) => {
   await prepareArena(player);

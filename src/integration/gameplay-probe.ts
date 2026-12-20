@@ -42,6 +42,8 @@ const gameplayCaseIds = [
   "map-hold",
   "command-time",
   "command-completion",
+  "command-execute-completion",
+  "command-marker-completion",
   "command-denied",
   "respawn",
   "dimension-change",
@@ -105,6 +107,8 @@ export function gameplayCasesForBackend(geyser: boolean): GameplayCaseId[] {
     ? gameplayCaseIds
         .filter(
           (id) =>
+            id !== "command-execute-completion" &&
+            id !== "command-marker-completion" &&
             id !== "lab-table-then-chest" &&
             id !== "brewing-stand" &&
             id !== "brewing-quick-move" &&
@@ -1717,9 +1721,18 @@ async function driveGameplay(
       await uiKey(ui, "Return");
       return;
     }
+    case "command-marker-completion": {
+      await uiKey(ui, "slash");
+      await ui(["ui", "type", "time set day ne", "--client", "java"]);
+      await uiKey(ui, "Tab");
+      await uiKey(ui, "Return");
+      return;
+    }
+    case "command-execute-completion":
     case "command-completion": {
       await uiKey(ui, "slash");
-      await ui(["ui", "type", "time se", "--client", "java"]);
+      const commandPrefix = id === "command-execute-completion" ? "execute run time se" : "time se";
+      await ui(["ui", "type", commandPrefix, "--client", "java"]);
       await uiKey(ui, "Tab");
       await ui(["ui", "type", " day", "--client", "java"]);
       await uiKey(ui, "Return");
