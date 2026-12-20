@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:24:36 +0100
+Subject: [PATCH] feat(hud): animate queued Bedrock effect icons
+
+Bedrock 1.26.70.3 advances one effect every 40 player ticks at 0x143378f5a. The renderer at 0x145d54a90 chooses a UI texture by effect and 0x145d55950 scales and rotates the quad with interpolated progress.
+
+Share the existing HUD texture cache and prefer the active pack. Project the spin in Java GUI units and fit the off-center pivot inside short windows. Keep missing icons in the timeline and clear the queue on disconnect.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index be89bd88ee8fa0fe35a17fdaaeccd5f10b45f5f7..0e1d06a08014d6bd261a1109973d608a5cec5cde 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -89,6 +89,8 @@ import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
+ import com.viaversion.viafabricplus.bedrock.input.InputPermissionsPayload;
+ import com.viaversion.viafabricplus.bedrock.input.ItemUseStopPayload;
+ import com.viaversion.viafabricplus.bedrock.hud.HudVisibilityPayload;
++import com.viaversion.viafabricplus.bedrock.hud.BedrockScreenEffects;
++import com.viaversion.viafabricplus.bedrock.hud.ScreenEffectPayload;
+ import com.viaversion.viafabricplus.bedrock.camera.CameraFadePayload;
+ import com.viaversion.viafabricplus.bedrock.render.fog.BedrockFog;
+ import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraFade;
+@@ -311,6 +313,10 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+         PayloadTypeRegistry.clientboundPlay().register(CartographyPayload.TYPE, CartographyPayload.CODEC);
+         ClientPlayNetworking.registerGlobalReceiver(CartographyPayload.TYPE,
+             (payload, context) -> BedrockCartographyContext.accept(payload.state()));
++        PayloadTypeRegistry.clientboundPlay().register(ScreenEffectPayload.TYPE, ScreenEffectPayload.CODEC);
++        ClientPlayNetworking.registerGlobalReceiver(ScreenEffectPayload.TYPE, (payload, context) -> {
++            if (BedrockInputPermissions.isBedrockConnection()) BedrockScreenEffects.HUD.enqueue(payload.effectId());
++        });
+         PayloadTypeRegistry.clientboundPlay().register(HudVisibilityPayload.TYPE, HudVisibilityPayload.CODEC);
+         ClientPlayNetworking.registerGlobalReceiver(HudVisibilityPayload.TYPE,
+             (payload, context) -> BedrockHudVisibility.accept(payload.state()));
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockLocatorBar.java b/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockLocatorBar.java
+index 2ec3aa981a3c12278cfc57d6b85d481d8ce308e7..39ba04e6d77d3fcf4babbfe35020a8c6ea4683ed 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockLocatorBar.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockLocatorBar.java
+@@ -43,7 +43,7 @@ import net.raphimc.viabedrock.api.model.LocatorBarWaypoint;
+ /** Retains native groups and uses the current camera and interpolated actor positions. */
+ public final class BedrockLocatorBar {
+     private static final LocatorBarSession SESSION = new LocatorBarSession();
+-    private static final LocatorBarImages IMAGES = new LocatorBarImages();
++    static final LocatorBarImages IMAGES = new LocatorBarImages();
+     private static final LocatorBarMotion MOTION = new LocatorBarMotion();
+     private static final LocatorBarExperience EXPERIENCE = new LocatorBarExperience();
+     private static final LocatorBarGeometry GEOMETRY = new LocatorBarGeometry();
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockScreenEffects.java b/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockScreenEffects.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e541530bc2de08c741d18e67dc5ae1d724bf90ce
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockScreenEffects.java
+@@ -0,0 +1,94 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.hud;
++
++import java.util.ArrayDeque;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.util.Mth;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import org.joml.Matrix3f;
++import org.joml.Matrix3x2f;
++
++public final class BedrockScreenEffects {
++
++    public static final BedrockScreenEffects HUD = new BedrockScreenEffects();
++
++    private static final int DURATION = 40;
++    private final ArrayDeque<Integer> queue = new ArrayDeque<>();
++    private int age;
++
++    public void enqueue(final int id) {
++        this.queue.addLast(id);
++    }
++
++    public void tick() {
++        // Even an unknown effect occupies its full slot before the next icon.
++        if (!this.queue.isEmpty() && ++this.age == DURATION) {
++            this.queue.removeFirst();
++            this.age = 0;
++        }
++    }
++
++    public void clear() {
++        this.queue.clear();
++        this.age = 0;
++    }
++
++    Integer current() {
++        return this.queue.peekFirst();
++    }
++
++    public void draw(final GuiGraphicsExtractor graphics) {
++        final Integer id = this.current();
++        if (id == null) return;
++        final String effect = BedrockProtocol.MAPPINGS.getBedrockEffects().inverse().get(id);
++        if (effect == null) return;
++        final var image = BedrockLocatorBar.IMAGES.image("textures/ui/" + effect.substring(effect.indexOf(':') + 1) + "_effect");
++        if (image == null) return;
++
++        final float progress = (this.age + graphics.deltaTracker().getGameTimeDeltaPartialTick(false)) / DURATION;
++        final var pose = graphics.pose();
++        pose.pushMatrix();
++        try {
++            pose.translate(graphics.guiWidth() * 0.5F, graphics.guiHeight() * 0.5F);
++            pose.mul(projection(progress, graphics.guiWidth(), graphics.guiHeight()));
++            image.draw(graphics, -0.5F, -0.75F, 1, 1, -1);
++        } finally {
++            pose.popMatrix();
++        }
++    }
++
++    static Matrix3x2f projection(final float t, final int width, final int height) {
++        final float square = t * t;
++        final float cube = square * t;
++        final float phase = 10.25F * cube * square - 24.95F * square * square + 25.5F * cube - 13.8F * square + 4 * t;
++        final float wave = Mth.sin(phase * Mth.PI);
++        // The native pivot is three quarters down the icon. Fit its tilted top corners
++        // inside small Java viewports without changing the relative size during a spin.
++        final float fit = Math.min(1F, Math.min(width, height) / (225F * 1.62F));
++        final float size = fit * (50 + 175 * wave);
++        final float tilt = Mth.cos(t * 8) * 6 * Mth.DEG_TO_RAD;
++        final var rotation = new Matrix3f().rotationY(Math.abs(wave) * 720 * Mth.DEG_TO_RAD).rotateX(tilt).rotateZ(tilt);
++        // Project the rotating quad onto the GUI plane, with positive Y pointing down.
++        return new Matrix3x2f(rotation.m00(), -rotation.m01(), -rotation.m10(), rotation.m11(), 0, 0).scale(size);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/hud/ScreenEffectPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/hud/ScreenEffectPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6764604f111b528b9446f5abb727441878afe6bb
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/hud/ScreenEffectPayload.java
+@@ -0,0 +1,42 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.hud;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.protocol.packet.HudPackets;
++
++public record ScreenEffectPayload(int effectId) implements CustomPacketPayload {
++
++    public static final Type<ScreenEffectPayload> TYPE = new Type<>(Identifier.parse(HudPackets.SCREEN_EFFECT_CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, ScreenEffectPayload> CODEC = CustomPacketPayload.codec(
++            (payload, buffer) -> buffer.writeInt(payload.effectId),
++            buffer -> new ScreenEffectPayload(buffer.readInt()));
++
++    @Override
++    public Type<ScreenEffectPayload> type() {
++        return TYPE;
++    }
++
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMinecraftHudVisibility.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMinecraftHudVisibility.java
+index df181356e96c3ef1cdbda8ce0e8781486c3ee04e..43391e52a618a8fcc01924337d281841980922db 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMinecraftHudVisibility.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinMinecraftHudVisibility.java
+@@ -23,6 +23,7 @@ package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
+ 
+ import com.viaversion.viafabricplus.bedrock.hud.BedrockHudVisibility;
+ import com.viaversion.viafabricplus.bedrock.hud.BedrockLocatorBar;
++import com.viaversion.viafabricplus.bedrock.hud.BedrockScreenEffects;
+ import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraFade;
+ import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraFov;
+ import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraShake;
+@@ -40,6 +41,7 @@ public abstract class MixinMinecraftHudVisibility {
+     private void clearHud(final Screen screen, final boolean transferring, final boolean skipSaving, final CallbackInfo ci) {
+         BedrockHudVisibility.clear();
+         BedrockLocatorBar.clear();
++        BedrockScreenEffects.HUD.clear();
+         BedrockCameraFade.clear();
+         BedrockCameraFov.clear();
+         BedrockCameraShake.clear();
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinNativeHudOverlays.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinNativeHudOverlays.java
+index e30ce6ea2dc8c4b23e7e70366ff0546ab74ce099..f38af9399e83875829a5026862aeb3a0d9f2a72b 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinNativeHudOverlays.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinNativeHudOverlays.java
+@@ -23,6 +23,7 @@ package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
+ 
+ import com.viaversion.viafabricplus.bedrock.settings.base.FeelFeature;
+ import com.viaversion.viafabricplus.bedrock.hud.BedrockStatusLines;
++import com.viaversion.viafabricplus.bedrock.hud.BedrockScreenEffects;
+ import com.viaversion.viafabricplus.bedrock.screen.death.BedrockDeathScreenView;
+ import com.viaversion.viafabricplus.bedrock.screen.ui.BedrockHudOverlays;
+ import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiHudPolicy;
+@@ -50,6 +51,7 @@ public abstract class MixinNativeHudOverlays {
+             BedrockHudOverlays.draw(Kind.POPUP, graphics, graphics.deltaTracker());
+             BedrockHudOverlays.draw(Kind.JUKEBOX, graphics, graphics.deltaTracker());
+             BedrockHudOverlays.draw(Kind.TIP, graphics, graphics.deltaTracker());
++            BedrockScreenEffects.HUD.draw(graphics);
+             // The native chat items carry (not #on_new_death_screen).
+             if (!BedrockDeathScreenView.coversHud()) BedrockHudOverlays.draw(Kind.CHAT, graphics, graphics.deltaTracker());
+         }
+@@ -68,5 +70,8 @@ public abstract class MixinNativeHudOverlays {
+         if (BedrockHudOverlays.draw(Kind.ACTIONBAR, graphics, graphics.deltaTracker())) ci.cancel();
+     }
+     @Inject(method = "tick()V", at = @At("TAIL"))
+-    private void tickNativeOverlays(final CallbackInfo ci) { BedrockHudOverlays.tick(); }
++    private void tickNativeOverlays(final CallbackInfo ci) {
++        BedrockHudOverlays.tick();
++        BedrockScreenEffects.HUD.tick();
++    }
+ }
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/hud/BedrockScreenEffectsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/hud/BedrockScreenEffectsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2236e7c5aa1b2715f621226351d43e71aa563a7
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/hud/BedrockScreenEffectsTest.java
+@@ -0,0 +1,73 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.hud;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class BedrockScreenEffectsTest {
++
++    @Test
++    void laterArrivalsDoNotRestartTheCurrentAnimationOrSkipUnknownEffects() {
++        final var effects = new BedrockScreenEffects();
++        effects.enqueue(29);
++        for (int i = 0; i < 39; i++) effects.tick();
++        effects.enqueue(-1);
++        effects.enqueue(28);
++        assertEquals(29, effects.current());
++        effects.tick();
++        assertEquals(-1, effects.current());
++        for (int i = 0; i < 39; i++) effects.tick();
++        assertEquals(-1, effects.current());
++        effects.tick();
++        assertEquals(28, effects.current());
++        effects.tick();
++        effects.clear();
++        assertNull(effects.current());
++        effects.enqueue(36);
++        for (int i = 0; i < 39; i++) effects.tick();
++        assertEquals(36, effects.current());
++        effects.tick();
++        assertNull(effects.current());
++    }
++
++    @Test
++    void iconGrowsFromFiftyGuiUnitsAndTurnsThroughItsBackFace() {
++        assertEquals(50, BedrockScreenEffects.projection(0, 854, 480).m00(), 0.5);
++        assertTrue(BedrockScreenEffects.projection(0.025F, 854, 480).determinant() < 0);
++        assertTrue(BedrockScreenEffects.projection(0.5F, 854, 480).m00() > 220);
++    }
++
++    @Test
++    void tiltedIconStaysInsideTheSmallestJavaViewport() {
++        for (int i = 0; i <= 160; i++) {
++            final var pose = BedrockScreenEffects.projection(i / 160F, 320, 240);
++            for (float x : new float[]{-0.5F, 0.5F}) {
++                for (float y : new float[]{-0.75F, 0.25F}) {
++                    assertTrue(Math.abs(pose.m00() * x + pose.m10() * y) <= 160);
++                    assertTrue(Math.abs(pose.m01() * x + pose.m11() * y) <= 120);
++                }
++            }
++        }
++    }
++}
