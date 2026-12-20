@@ -1223,11 +1223,22 @@ define("offhand-remove", "inventory", async (player) => {
 
 define("inventory-script-slot", "inventory", async (player) => {
   await prepareArena(player);
-  inventory(player).setItem(0, new ItemStack("minecraft:emerald", 2));
+  const emerald = new ItemStack("minecraft:emerald", 2);
+  emerald.nameTag = "Probe emerald";
+  emerald.setLore(["Split stack"]);
+  inventory(player).setItem(0, emerald);
   return {};
 }, (player) => {
-  const remaining = countItem(inventory(player), "minecraft:emerald");
-  return { passed: remaining === 1, observed: { remaining }, expected: 1 };
+  const items = inventory(player);
+  const dropped = player.dimension.getEntities({ type: "minecraft:item", location: position(), maxDistance: 6 })
+    .map(entity => entity.getComponent("minecraft:item")?.itemStack)
+    .filter(item => item?.typeId === "minecraft:emerald");
+  const describe = item => item && ({ type: item.typeId, amount: item.amount, name: item.nameTag, lore: item.getLore() });
+  const observed = { remaining: countItem(items, "minecraft:emerald"), held: describe(items.getItem(0)), dropped: dropped.map(describe) };
+  const intact = item => item?.type === "minecraft:emerald" && item.amount === 1 && item.name === "Probe emerald"
+    && item.lore.length === 1 && item.lore[0] === "Split stack";
+  return { passed: observed.remaining === 1 && intact(observed.held) && dropped.length === 1 && intact(observed.dropped[0]),
+    observed, expected: "One emerald in the first slot and one on the ground, both with the original name and lore." };
 });
 
 for (const [id, initialPlayer] of [["chest-authored-one-empty", 0], ["chest-authored-one-merge", 62]]) {

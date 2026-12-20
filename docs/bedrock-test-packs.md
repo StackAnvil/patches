@@ -52,7 +52,7 @@ That list also contains the [complex gameplay](#complex-gameplay) cases and the 
 | `block-place` | Place a dirt block against stone | Exactly one dirt block appears next to the stone and one dirt item remains. |
 | `tnt-explosion` | Light TNT with flint and steel in Creative | The TNT is gone and at least one nearby floor block is removed. |
 | `water-flow` | Empty a water bucket against stone | Water spreads into more than one block. |
-| `drop-item`, `inventory-script-slot` | Drop one emerald | The server inventory count decreases by one, including when the pack sets the slot through Script API. |
+| `drop-item`, `inventory-script-slot` | Drop one emerald | The inventory count decreases by one. For the scripted stack, the held and dropped emeralds must both keep their name and lore. |
 | `creative-select` | Search for a nether star and place it in the hotbar | The server sees a nether star in the player inventory. |
 | `creative-replace` | Replace an emerald in the first hotbar slot with a nether star | The server sees the nether star in that slot. |
 | `creative-replace-main` | Replace an emerald in the first main inventory slot with a nether star | The server sees the nether star in that slot. |
