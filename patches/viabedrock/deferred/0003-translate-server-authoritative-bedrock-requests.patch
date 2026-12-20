@@ -38,6 +38,11 @@ the AnvilText filter entry.
 Save the material count before clearing the input refreshes the preview
 so local prediction consumes the same quantity as the request.
 
+Protocol 2259 distinguishes the requested and actual response slots.
+A buffered redirect still retires the requested prediction when a
+later server update supersedes the actual destination. Use the full
+reply for prediction cleanup and only current slots for item writes.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d47a641808b46baa318bfdcafb2c32e99bcd1fc9
@@ -14168,10 +14173,10 @@ index 0000000000000000000000000000000000000000..ce032e9a969d7bca75f27ca6e6838f76
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a9cd3705822833e48443e6d6c9b2c35ba508158c
+index 0000000000000000000000000000000000000000..60767af1dc21a3a0217f1b7e4db0b56f38848ddd
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
-@@ -0,0 +1,934 @@
+@@ -0,0 +1,947 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -14691,6 +14696,10 @@ index 0000000000000000000000000000000000000000..a9cd3705822833e48443e6d6c9b2c35b
 +            }
 +            return;
 +        }
++        this.settleResponse(response, response);
++    }
++
++    private void settleResponse(final ItemStackResponseInfo response, final ItemStackResponseInfo reported) {
 +        final InventoryRequestStorage request = this.requests.remove(response.requestId());
 +        if (request == null) {
 +            ViaBedrock.getPlatform()
@@ -14718,7 +14727,7 @@ index 0000000000000000000000000000000000000000..a9cd3705822833e48443e6d6c9b2c35b
 +                changed.addAll(this.restoreRejectedRequest(request));
 +            }
 +        } else {
-+            changed.addAll(this.applySuccessfulResponse(response, request));
++            changed.addAll(this.applySuccessfulResponse(response, request, reported));
 +            if (this.synchronizeCraftedItems(request, response) && this.batchChanges == null) {
 +                this.requestInventoryRefresh();
 +            }
@@ -14756,11 +14765,12 @@ index 0000000000000000000000000000000000000000..a9cd3705822833e48443e6d6c9b2c35b
 +                changed.addAll(this.restoreRejectedRequest(request));
 +            }
 +            for (final var request : batch.requests()) {
-+                final var response = batch.responses().get(request.requestInfo().requestId()).current(inventory, request);
++                final var buffered = batch.responses().get(request.requestInfo().requestId());
++                final var response = buffered.current(inventory, request);
 +                if (response.result() == ItemStackNetResult.Success) {
 +                    changed.addAll(request.applyPrediction(inventory));
 +                }
-+                this.handleResponse(response);
++                this.settleResponse(response, buffered.response());
 +            }
 +            if (this.craftedItemSynchronization != null) {
 +                this.requestInventoryRefresh();
@@ -14842,13 +14852,21 @@ index 0000000000000000000000000000000000000000..a9cd3705822833e48443e6d6c9b2c35b
 +
 +    Set<Container> applySuccessfulResponse(final ItemStackResponseInfo response,
 +                                           final InventoryRequestStorage request) {
++        return this.applySuccessfulResponse(response, request, response);
++    }
++
++    private Set<Container> applySuccessfulResponse(final ItemStackResponseInfo response,
++                                                   final InventoryRequestStorage request,
++                                                   final ItemStackResponseInfo reported) {
 +        final InventoryTracker tracker = this.user().get(InventoryTracker.class);
 +        final var actions = request.requestInfo().actions();
 +        // A partial drop also leaves the original item in its slot, but is not eligible for transfer batching.
 +        final boolean preserveName = !actions.isEmpty() && actions.stream().allMatch(action ->
 +                ordinaryTransfer(action) || action instanceof ItemStackRequestAction.DropAction drop
 +                        && drop.item().container().name() != ContainerEnumName.CreatedOutputContainer);
-+        final Set<Container> changed = new HashSet<>(request.restoreUnconfirmedPredictions(tracker, response));
++        // A newer slot update supersedes the destination contents, but the original redirect
++        // still tells us which requested slot must lose its prediction.
++        final Set<Container> changed = new HashSet<>(request.restoreUnconfirmedPredictions(tracker, reported));
 +        if (!changed.isEmpty()) {
 +            this.clearQueuedInteractions();
 +        }
@@ -45969,10 +45987,10 @@ index 0000000000000000000000000000000000000000..c946f414058092495cb22be665e3341d
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..516a1c125941316b79394076d8490efade754636
+index 0000000000000000000000000000000000000000..270f9c405fb5f67eeef0d65c41abb4a1874efae6
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java
-@@ -0,0 +1,526 @@
+@@ -0,0 +1,556 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -46187,6 +46205,36 @@ index 0000000000000000000000000000000000000000..516a1c125941316b79394076d8490efa
 +            fixture.requests.handleResponse(rejected(batch.getLast()));
 +            assertEquals(item(3, 301), fixture.furnace.getItem(0));
 +            assertEquals(item(8, 309), fixture.inventory.getInventoryContainer().getItem(9));
++        }
++    }
++
++    @Test
++    void newerDestinationUpdateStillRetiresTheRedirectedTransferPrediction() {
++        try (var fixture = new Fixture()) {
++            final var player = fixture.inventory.getInventoryContainer();
++            player.setItem(0, item(7, 1000));
++            player.setItem(9, item(5, 1009));
++            final int id = fixture.requests.nextRequestId();
++            final var move = new ItemStackRequestAction.PlaceAction(7, player.requestSlotInfo(0, 1000), player.requestSlotInfo(1, 0));
++            final var first = new InventoryRequestStorage(new ItemStackRequestInfo(id, List.of(move),
++                    List.of(), TextProcessingEventOrigin.unknown), 0, fixture.inventory.getHudContainer().copy(), List.of(player.copy()));
++            player.setItem(0, BedrockItem.empty());
++            player.setItem(1, item(7, id));
++            first.capturePrediction(fixture.inventory);
++            final var last = fixture.transfer(9, 5);
++            fixture.requests.addTransferBatch(List.of(first, last));
++
++            fixture.requests.handleResponse(new ItemStackResponseInfo(ItemStackNetResult.Success, id, List.of(
++                    new ItemStackResponseContainerInfo(player.getFullContainerName(0), List.of(
++                            new ItemStackResponseSlotInfo((byte) 0, (byte) 0, (byte) 0, 0, "", null, 0),
++                            new ItemStackResponseSlotInfo((byte) 1, (byte) 2, (byte) 7, 201, "", null, 0))))));
++            player.setServerItem(2, item(3, 301));
++            fixture.requests.handleResponse(rejected(last));
++
++            assertTrue(player.getItem(0).isEmpty());
++            assertTrue(player.getItem(1).isEmpty());
++            assertEquals(item(3, 301), player.getItem(2));
++            assertEquals(item(5, 1009), player.getItem(9));
 +        }
 +    }
 +
