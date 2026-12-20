@@ -51,7 +51,13 @@ import {
   convertedTextureMatches,
   installResourceProbe,
 } from "./resource-probe.ts";
-import { connectionFailure, joinRoutes, waitForJoinEffect, type JoinRoute } from "./join.ts";
+import {
+  connectionFailure,
+  joinRoutes,
+  proxyReadyForPacks,
+  waitForJoinEffect,
+  type JoinRoute,
+} from "./join.ts";
 import { complexGameplayCaseIds } from "./ranged-observation.ts";
 import { integrationHelp, integrationOptions } from "./options.ts";
 import { installModpack } from "./modpack.ts";
@@ -586,14 +592,12 @@ const javaJoinEffect = Effect.fn("Integration.javaJoin")(function* (
           120_000,
         );
         if (proxyLog) {
-          // Geyser can finish loading the base packs before StartGame supplies custom blocks.
-          // Wait for this connection's StartGame before allowing time for the Java prompt.
-          const ready = /Server feature version:/u;
-          const proxyLogText = async () => (await textFile(proxyLog)).slice(connectionLogStart);
           const deadline = (yield* Clock.currentTimeMillis) + 120_000;
           while (true) {
-            const proxyOutput = yield* labIO("javaJoin", async () => proxyLogText());
-            if (ready.test(proxyOutput)) break;
+            const ready = yield* labIO("javaJoin", async () =>
+              proxyReadyForPacks(route, (await textFile(proxyLog)).slice(connectionLogStart)),
+            );
+            if (ready) break;
             if (!alive(gamePid))
               return yield* labError(
                 "javaJoin",

@@ -1,5 +1,15 @@
 import { expect, test } from "bun:test";
-import { connectionFailure, joinedPlayer, waitForJoin } from "../src/integration/join.ts";
+import { connectionFailure, joinedPlayer, proxyReadyForPacks, waitForJoin } from "../src/integration/join.ts";
+
+test("pack readiness reports a NetherNet rejection before StartGame", () => {
+  const kick = "[PROXY KICK] Connect failed: ConnectException";
+  const cause = "Signaling connection failed: NetherNet capability check returned HTTP 404";
+  expect(() => proxyReadyForPacks("java-bedrock", `${kick}\n${cause}\n`)).toThrow(
+    "NetherNet capability check returned HTTP 404",
+  );
+  expect(proxyReadyForPacks("java-geyser", "Resource packs loaded")).toBe(false);
+  expect(proxyReadyForPacks("java-geyser", "Server feature version: *")).toBe(true);
+});
 
 test("join parser requires a completed player spawn", () => {
   expect(joinedPlayer("java-java", "AlexProgrammerDE joined the game")).toBe("AlexProgrammerDE");

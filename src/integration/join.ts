@@ -29,17 +29,31 @@ export function connectionFailure(
   server: string,
   connection = "",
 ): string | undefined {
-  const disconnect = stripVTControlCharacters(connection)
-    .split("\n")
-    .find((line) => line.includes("[SERVER DISCONNECT]") || line.includes("[PROXY KICK]"));
-  if (disconnect)
-    return `Proxy closed the ${route} connection: ${disconnect.slice(disconnect.indexOf("["))}`;
+  const lines = stripVTControlCharacters(connection).split("\n");
+  for (const [index, disconnect] of lines.entries()) {
+    if (!disconnect.includes("[SERVER DISCONNECT]") && !disconnect.includes("[PROXY KICK]"))
+      continue;
+    // ViaProxy prints the HTTP failure below the kick. Do not copy arbitrary following log lines.
+    const cause =
+      /^Signaling connection failed: (NetherNet capability check returned HTTP [0-9]{3})$/u.exec(
+        lines[index + 1]?.trim() ?? "",
+      );
+    const message = `Proxy closed the ${route} connection: ${disconnect.slice(disconnect.indexOf("["))}`;
+    return cause ? `${message} (${cause[1]})` : message;
+  }
   if (!player) return undefined;
   const java = javaBackend(route);
   const stopped = stripVTControlCharacters(server)
     .split("\n")
     .some((line) => disconnectedPlayer(line, java) === player);
   return stopped ? `${player} disconnected on ${route}.` : undefined;
+}
+
+export function proxyReadyForPacks(route: JoinRoute, output: string): boolean {
+  const failure = connectionFailure(route, undefined, "", output);
+  if (failure) throw new Error(failure);
+  // Geyser can load the base packs before StartGame supplies custom blocks.
+  return /Server feature version:/u.test(output);
 }
 
 export interface JoinProbe {
