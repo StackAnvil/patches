@@ -16,6 +16,8 @@ Read the same icon shapes from registry components as from item JSON. Prefer the
 
 Match crafted outputs by the requested slot in the protocol 2259 stack response. Track the acknowledged slot for the full item refresh so a redirected map cannot release queued actions with a preview UUID.
 
+Accumulate tagged destinations across the native stack-sized craft batch. Wait for the final count of each affected slot and send one refresh after replay, even when the last craft fails.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d47a641808b46baa318bfdcafb2c32e99bcd1fc9
@@ -13192,10 +13194,10 @@ index f97be6cd819af67e91791f19a4726e8be2316dba..da9e6bd8c50388af93ed7d7787e1ccab
              return;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftedItemSynchronization.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftedItemSynchronization.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b2f136e20571f44bfc93c4e1dee6295d9f1364eb
+index 0000000000000000000000000000000000000000..63ee240e0e2cc57796df9d6b2e563a90847640e2
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftedItemSynchronization.java
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,150 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -13242,13 +13244,20 @@ index 0000000000000000000000000000000000000000..b2f136e20571f44bfc93c4e1dee6295d
 +    static CraftedItemSynchronization from(final InventoryRequestStorage request,
 +                                           final ItemStackResponseInfo response,
 +                                           final InventoryTracker inventory) {
++        return accumulate(null, request, response, inventory);
++    }
++
++    static CraftedItemSynchronization accumulate(final CraftedItemSynchronization pending,
++                                                 final InventoryRequestStorage request,
++                                                 final ItemStackResponseInfo response,
++                                                 final InventoryTracker inventory) {
 +        // Creative results already carry the complete server palette stack. Unlike recipe
 +        // outputs, they cannot acquire new native identity during the acknowledgment.
 +        if (request.requestInfo().actions().stream()
 +                .anyMatch(ItemStackRequestAction.CraftCreativeAction.class::isInstance)) {
-+            return null;
++            return pending;
 +        }
-+        final Set<Target> targets = new HashSet<>();
++        final Set<Target> targets = pending == null ? new HashSet<>() : pending.targets;
 +        for (final ItemStackRequestAction action : request.requestInfo().actions()) {
 +            final ItemStackRequestSlotInfo source;
 +            final ItemStackRequestSlotInfo destination;
@@ -13276,7 +13285,7 @@ index 0000000000000000000000000000000000000000..b2f136e20571f44bfc93c4e1dee6295d
 +                    final Container container = inventory.getContainerFromName(
 +                            containerInfo.containerName(), responseSlot);
 +                    // Match the action by its requested slot, then wait at the server's actual destination.
-+                    if (container != target || slotInfo.amount() == 0 || request.responseSlot(target,
++                    if (container != target || request.responseSlot(target,
 +                            containerInfo.containerName(), Byte.toUnsignedInt(slotInfo.requestedSlot())) != slot) {
 +                        continue;
 +                    }
@@ -13284,11 +13293,16 @@ index 0000000000000000000000000000000000000000..b2f136e20571f44bfc93c4e1dee6295d
 +                    if (actual < 0 || !request.acceptsResponse(inventory, target, actual)) {
 +                        continue;
 +                    }
-+                    if (actual != slot) {
++                    if (actual != slot && slotInfo.amount() != 0) {
 +                        final BedrockItem predicted = request.predictedItem(target, slot);
 +                        if (predicted == null || predicted.isEmpty()) {
 +                            continue;
 +                        }
++                    }
++                    // A later craft can fill the same stack. Only its final count can match the refresh.
++                    targets.removeIf(previous -> previous.container() == target && previous.slot() == actual);
++                    if (slotInfo.amount() == 0) {
++                        continue;
 +                    }
 +                    // Ordinary results already have complete identity after acknowledgment.
 +                    final BedrockItem acknowledged = target.getItem(actual);
@@ -13299,7 +13313,10 @@ index 0000000000000000000000000000000000000000..b2f136e20571f44bfc93c4e1dee6295d
 +                }
 +            }
 +        }
-+        return targets.isEmpty() ? null : new CraftedItemSynchronization(targets, inventory);
++        if (targets.isEmpty()) {
++            return null;
++        }
++        return pending == null ? new CraftedItemSynchronization(targets, inventory) : pending;
 +    }
 +
 +    void observe(final Container container, final boolean fullContent, final int slot) {
@@ -14116,10 +14133,10 @@ index 0000000000000000000000000000000000000000..ce032e9a969d7bca75f27ca6e6838f76
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..cbc2abfd422885a6614a43ec1e363cc31fd9522e
+index 0000000000000000000000000000000000000000..cdd16ecaa51dcc5e912e944e083ae8e0ea65ccbf
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
-@@ -0,0 +1,921 @@
+@@ -0,0 +1,927 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -14647,7 +14664,9 @@ index 0000000000000000000000000000000000000000..cbc2abfd422885a6614a43ec1e363cc3
 +                            "Received unknown inventory request response: " + response.requestId());
 +            return;
 +        }
-+        this.resetRecovery();
++        if (this.batchChanges == null) {
++            this.resetRecovery();
++        }
 +
 +        final InventoryTracker tracker = this.user().get(InventoryTracker.class);
 +        final Set<Container> changed = new HashSet<>();
@@ -14665,7 +14684,7 @@ index 0000000000000000000000000000000000000000..cbc2abfd422885a6614a43ec1e363cc3
 +            }
 +        } else {
 +            changed.addAll(this.applySuccessfulResponse(response, request));
-+            if (this.synchronizeCraftedItems(request, response)) {
++            if (this.synchronizeCraftedItems(request, response) && this.batchChanges == null) {
 +                this.requestInventoryRefresh();
 +            }
 +        }
@@ -14691,6 +14710,7 @@ index 0000000000000000000000000000000000000000..cbc2abfd422885a6614a43ec1e363cc3
 +        final InventoryTracker inventory = this.user().get(InventoryTracker.class);
 +        final Set<Container> changed = new HashSet<>();
 +        this.transferBatch = null;
++        this.resetRecovery();
 +        this.batchChanges = changed;
 +        final boolean wasPredicting = this.predictingClick;
 +        this.predictingClick = true;
@@ -14706,6 +14726,9 @@ index 0000000000000000000000000000000000000000..cbc2abfd422885a6614a43ec1e363cc3
 +                    changed.addAll(request.applyPrediction(inventory));
 +                }
 +                this.handleResponse(response);
++            }
++            if (this.craftedItemSynchronization != null) {
++                this.requestInventoryRefresh();
 +            }
 +        } finally {
 +            this.predictingClick = wasPredicting;
@@ -14751,8 +14774,8 @@ index 0000000000000000000000000000000000000000..cbc2abfd422885a6614a43ec1e363cc3
 +
 +    boolean synchronizeCraftedItems(final InventoryRequestStorage request,
 +                                     final ItemStackResponseInfo response) {
-+        this.craftedItemSynchronization = CraftedItemSynchronization.from(
-+                request, response, this.user().get(InventoryTracker.class));
++        this.craftedItemSynchronization = CraftedItemSynchronization.accumulate(
++                this.craftedItemSynchronization, request, response, this.user().get(InventoryTracker.class));
 +        if (this.craftedItemSynchronization == null) {
 +            return false;
 +        }
@@ -45884,10 +45907,10 @@ index 0000000000000000000000000000000000000000..c946f414058092495cb22be665e3341d
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e8b5e1e126bb7fedbd2019646ac4e0ab592847d6
+index 0000000000000000000000000000000000000000..a085636900c8213e7bb58f43fad8b45807aac4c8
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,468 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -45908,6 +45931,7 @@ index 0000000000000000000000000000000000000000..e8b5e1e126bb7fedbd2019646ac4e0ab
 +package net.raphimc.viabedrock.protocol.storage;
 +
 +import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.ConnectionFixtures;
 +import net.raphimc.viabedrock.ViaBedrock;
@@ -45915,6 +45939,7 @@ index 0000000000000000000000000000000000000000..e8b5e1e126bb7fedbd2019646ac4e0ab
 +import net.raphimc.viabedrock.api.model.container.block.FurnaceContainer;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ItemStackNetResult;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.TextProcessingEventOrigin;
@@ -45926,6 +45951,7 @@ index 0000000000000000000000000000000000000000..e8b5e1e126bb7fedbd2019646ac4e0ab
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseContainerInfo;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseInfo;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseSlotInfo;
++import net.raphimc.viabedrock.protocol.rewriter.InventoryTransactionRewriter;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import net.raphimc.viabedrock.protocol.types.inventory.ItemStackResponseType;
 +import org.junit.jupiter.api.Test;
@@ -46135,6 +46161,38 @@ index 0000000000000000000000000000000000000000..e8b5e1e126bb7fedbd2019646ac4e0ab
 +            assertTrue(fixture.inventory.getHudContainer().getItem(28).isEmpty());
 +            assertEquals(item(64, 208), fixture.inventory.getInventoryContainer().getItem(0));
 +            assertEquals(item(64, 209), fixture.inventory.getInventoryContainer().getItem(1));
++        }
++    }
++
++    @Test
++    void laterCraftCannotReleaseAnEarlierTaggedOutputBeforeItsRefresh() {
++        try (var fixture = new Fixture();
++             var transport = mockStatic(PacketWrapper.class)) {
++            final var player = fixture.inventory.getInventoryContainer();
++            final var batch = fixture.prepareCrafting();
++            fixture.storage.put(InventoryTransactionRewriter.class, mock(InventoryTransactionRewriter.class));
++            transport.when(() -> PacketWrapper.create(ServerboundBedrockPackets.INVENTORY_TRANSACTION, fixture.user))
++                    .thenReturn(mock(PacketWrapper.class));
++            fixture.requests.addCraftingBatch(batch);
++            final var first = fixture.craftingResponse(batch.getFirst(), false);
++            final var outputs = first.containers().getLast();
++            fixture.requests.handleResponse(new ItemStackResponseInfo(first.result(), first.requestId(), List.of(
++                    first.containers().getFirst(), new ItemStackResponseContainerInfo(outputs.containerName(), List.of(
++                        new ItemStackResponseSlotInfo((byte) 0, (byte) 0, (byte) 64, 208, "Named", null, 0),
++                        new ItemStackResponseSlotInfo((byte) 1, (byte) 1, (byte) 4, 209, "Named", null, 0))))));
++            fixture.requests.handleResponse(fixture.craftingResponse(batch.getLast(), true));
++            assertTrue(fixture.requests.hasPending());
++
++            transport.verify(() -> PacketWrapper.create(ServerboundBedrockPackets.INVENTORY_TRANSACTION, fixture.user));
++            player.setItem(0, item(4, 208));
++            for (var container : List.of(player, fixture.inventory.getHudContainer(),
++                    fixture.inventory.getArmorContainer(), fixture.inventory.getOffhandContainer())) {
++                fixture.requests.handleAuthoritativeContent(container);
++            }
++            assertTrue(fixture.requests.hasPending());
++            player.setItem(0, item(64, 208));
++            fixture.requests.handleAuthoritativeSlot(player, 0);
++            assertFalse(fixture.requests.hasPending());
 +        }
 +    }
 +
