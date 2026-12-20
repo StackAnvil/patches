@@ -788,21 +788,24 @@ export function registerComplexGameplay(context: ProbeContext) {
         fixture.closed = true;
         const motion = fixture.motion;
         const displacement = player.location.y - motion.start.y;
+        const footwear = equipment(player).getEquipment(EquipmentSlot.Feet)?.typeId;
+        const inSnow = motion.frames.filter(
+          (frame) => frame.block === "minecraft:powder_snow",
+        ).length;
         return {
           passed:
             !motion.error &&
             motion.samples >= 10 &&
+            player.isOnGround &&
             (boots
-              ? motion.minY >= motion.start.y - 0.05 && Math.abs(displacement) < 0.05
-              : motion.minY < motion.start.y - 0.25 && displacement < -0.25),
-          observed: {
-            ...motion,
-            displacement,
-            boots: equipment(player).getEquipment(EquipmentSlot.Feet)?.typeId,
-          },
+              ? footwear === "minecraft:leather_boots" &&
+                motion.minY >= motion.start.y - 0.05 &&
+                Math.abs(displacement) < 0.05
+              : !footwear && inSnow >= 10 && Math.abs(displacement + 2) < 0.05),
+          observed: { ...motion, displacement, boots: footwear, inSnow },
           expected: boots
             ? "Leather boots keep the player on the powder snow surface."
-            : "The player sinks into powder snow.",
+            : "The player sinks through both layers of powder snow and reaches the floor.",
         };
       },
     );
@@ -1053,6 +1056,23 @@ export function registerComplexGameplay(context: ProbeContext) {
     },
   );
 
+  async function waitForFluid(player: Player, ticks: number) {
+    // The column can spread sideways while it forms. Keep the player above the water
+    // so the test starts without a push or a fall from the previous position.
+    blockAt(player.dimension, 2, 2, 0).setType("minecraft:stone");
+    blockAt(player.dimension, 2, 4, 0).setType("minecraft:air");
+    player.teleport(position(2.5, 3, 0.5));
+    await waitTicks(ticks);
+    const velocity = player.getVelocity();
+    if (
+      !player.isOnGround ||
+      player.isInWater ||
+      Math.hypot(velocity.x, velocity.y, velocity.z) > 0.001
+    ) {
+      throw new Error("The player did not settle on the dry platform before entering the fluid.");
+    }
+  }
+
   define(
     "water-current",
     "fluids",
@@ -1068,7 +1088,7 @@ export function registerComplexGameplay(context: ProbeContext) {
       // Server commands schedule fluid updates; a Script API permutation can remain stationary.
       const source = blockAt(player.dimension, 0, 0, 0).location;
       player.runCommand(`setblock ${source.x} ${source.y} ${source.z} flowing_water`);
-      await waitTicks(40);
+      await waitForFluid(player, 40);
       player.teleport(position(0.5, 0, 1.5), { rotation: { x: 0, y: 0 } });
       return motionFixture(player);
     },
@@ -1099,7 +1119,7 @@ export function registerComplexGameplay(context: ProbeContext) {
       const source = blockAt(player.dimension, 0, 0, 0).location;
       player.runCommand(`setblock ${source.x} ${source.y} ${source.z} flowing_lava`);
       // Overworld lava spreads one block every 30 ticks.
-      await waitTicks(120);
+      await waitForFluid(player, 120);
       player.teleport(position(0.5, 0, 1.5), { rotation: { x: 0, y: 0 } });
       return motionFixture(player);
     },
@@ -1169,7 +1189,7 @@ export function registerComplexGameplay(context: ProbeContext) {
             for (let y = -3; y <= 2; y++)
               blockAt(player.dimension, x, y, z).setType("minecraft:water");
           }
-        await waitTicks(40);
+        await waitForFluid(player, 40);
         player.teleport(position(0.5, 0, 0.5));
         return motionFixture(player);
       },
@@ -1180,10 +1200,13 @@ export function registerComplexGameplay(context: ProbeContext) {
           passed:
             !fixture.motion.error &&
             fixture.motion.bubbleSamples >= 10 &&
-            (down ? delta < -0.5 : delta > 0.5),
+            (down
+              ? Math.abs(delta + 3) < 0.05 && player.isOnGround
+              : fixture.motion.maxY >= fixture.motion.start.y + 3 && delta > 0.5),
           observed: { ...fixture.motion, delta },
-          expected:
-            "An idle player moves in the column's direction with ten bubble-column samples.",
+          expected: down
+            ? "The player settles on the magma after at least ten column samples."
+            : "The column launches the player above the water after at least ten column samples overall.",
         };
       },
     );
