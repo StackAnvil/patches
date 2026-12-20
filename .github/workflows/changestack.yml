@@ -1,0 +1,75 @@
+name: Sync source histories
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: changestack
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: viabedrock
+            repository: ViaBedrock-changestack
+          - project: viafabricplus-bedrock
+            repository: viafabricplus-bedrock-changestack
+          - project: cubeconverter
+            repository: CubeConverter-changestack
+          - project: viaproxy
+            repository: ViaProxy-changestack
+          - project: viafabricplus
+            repository: ViaFabricPlus-changestack
+    env:
+      PROJECT: ${{ matrix.project }}
+      MIRROR: .stackanvil/changestack/${{ matrix.project }}.git
+      REMOTE: https://github.com/${{ github.repository_owner }}/${{ matrix.repository }}.git
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - run: bun install --frozen-lockfile
+      - name: Fetch published history
+        run: |
+          git init --bare -q "$MIRROR"
+          existing=$(git ls-remote "$REMOTE" refs/heads/main)
+          if [[ -n "$existing" ]]; then
+            git -C "$MIRROR" fetch --no-tags "$REMOTE" refs/heads/main:refs/heads/main
+          fi
+      - name: Reconstruct unpublished changes and check the final tree
+        id: replay
+        run: |
+          before=$(git -C "$MIRROR" for-each-ref --format='%(objectname)' refs/heads/main)
+          bun run changestack backfill "$PROJECT"
+          if [[ "$before" == "$(git -C "$MIRROR" rev-parse main)" && "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+            exit 0
+          fi
+          if [[ "$PROJECT" == viafabricplus ]]; then
+            bun run changestack verify "$PROJECT"
+          else
+            bun run stack sync "$PROJECT"
+            test "$(git -C "$MIRROR" rev-parse 'main^{tree}')" = "$(git -C ".worktrees/$PROJECT" rev-parse 'HEAD^{tree}')"
+          fi
+          if [[ "$before" != "$(git -C "$MIRROR" rev-parse main)" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish fast-forward updates
+        if: steps.replay.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.CHANGESTACK_TOKEN }}
+        run: |
+          : "${GH_TOKEN:?Set the CHANGESTACK_TOKEN Actions secret to publish changes}"
+          git -C "$MIRROR" -c 'credential.helper=!gh auth git-credential' push "$REMOTE" refs/heads/main:refs/heads/main

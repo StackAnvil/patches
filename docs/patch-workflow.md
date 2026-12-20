@@ -4,6 +4,28 @@ StackAnvil keeps one ordered patch series per upstream project. The source check
 
 The first `stack sync` of a project in any worktree creates a bare mirror of its upstream under the repository's common Git directory, `.git/stackanvil/mirrors/`. Later checkouts in every worktree borrow its objects through Git alternates, so a new worktree does not clone the upstream from GitHub again. Do not delete a mirror while checkouts use it.
 
+## Inspect changes to the combined source
+
+Use a full clone of the patches repository. Run these commands from its root.
+
+```bash
+bun run changestack backfill all
+git -C .stackanvil/changestack/viabedrock.git log --first-parent --oneline main
+git -C .stackanvil/changestack/viabedrock.git diff main^ main
+```
+
+Replace `all` with a project ID to replay one project. The first run fetches pinned upstream commits. Each bare repository stores the combined source after each change on the first-parent history of `HEAD`. The commit message records the patches commit and upstream pin. A pin change adds the new upstream commit as a second parent. Other changes that leave the source tree unchanged produce no commit.
+
+Run `bun run changestack sync all` to append changes. If a replay stops, run `backfill` again after you fix the cause. Both commands resume from the last generated commit. Run `bun run changestack verify all` to reconstruct the history from the start and compare commit IDs without moving any branch.
+
+Two historical stacks need corrections. For ViaBedrock at `5a089b48`, replay uses the inventory patch's test dependencies, as confirmed by `b702f8c6`. For the add-on at `c368b973`, replay uses the corrected server status patch from `7d40b30b`. ViaFabricPlus history ends at its last tracked stack.
+
+### Publish source histories
+
+Create the five empty repositories named in the [sync workflow](../.github/workflows/changestack.yml) under the same owner. Disable Actions in each destination before publishing. The source trees contain upstream workflows.
+
+Create a fine-grained GitHub token for only those five repositories. Grant write access to Contents and Workflows. Save the token as the Actions secret `CHANGESTACK_TOKEN` in the patches repository. Run **Sync source histories** on `main` to check all five histories. Subsequent pushes to `main` resume from each published tip. The workflow checks each changed active tree against a separate stack checkout before it pushes. It never force-pushes.
+
 ## What Paper does today
 
 Paper's [current contribution guide](https://github.com/PaperMC/Paper/blob/main/CONTRIBUTING.md) separates patches into `sources`, `resources`, and `features`. Source and resource patches change individual Minecraft files. Feature patches are larger commits that can span files. Contributors run `./gradlew applyPatches`, edit the generated checkout, then run `./gradlew rebuildPatches`. To edit an older feature, they amend or autosquash into its commit, replay later commits, and rebuild the patch files. Paper asks for patch notes in commit bodies when a future maintainer will need the reasoning.

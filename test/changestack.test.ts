@@ -1,0 +1,92 @@
+import { expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { Effect } from "effect";
+import { replay } from "../src/changestack.ts";
+import { root } from "../src/model.ts";
+import { gitCommand, scratchEnvironment } from "../src/process.ts";
+
+test("source history skips patch metadata, resumes across pin changes and stops at a broken patch", async () => {
+  const scratch = join(root, ".stackanvil");
+  await mkdir(scratch, { recursive: true });
+  const source = await mkdtemp(join(scratch, "history-"));
+  const output = join(source, ".stackanvil/changestack/viaproxy.git");
+  const patches = join(source, "patches/viaproxy");
+  const git = (cwd: string, ...args: string[]) =>
+    Effect.runPromise(
+      gitCommand(
+        ["-c", "user.name=History Fixture", "-c", "user.email=fixture@example.org", ...args],
+        cwd,
+        scratchEnvironment(),
+      ),
+    );
+  const run = (mode: "backfill" | "sync" | "verify") =>
+    Effect.runPromise(replay("viaproxy", mode, source));
+  const commit = async (subject: string) => {
+    await git(source, "add", "targets.json", "patches");
+    await git(source, "commit", "-qm", subject);
+    return git(source, "rev-parse", "HEAD");
+  };
+  const pin = (baseSha: string) =>
+    writeFile(join(source, "targets.json"), JSON.stringify({ viaproxy: { baseSha } }));
+  const patch = (group: string, text: string) =>
+    writeFile(
+      join(patches, group, "feature.patch"),
+      `diff --git a/example b/example
+new file mode 100644
+--- /dev/null
++++ b/example
+@@ -0,0 +1 @@
++${text}
+`,
+    );
+  try {
+    await git(source, "init", "-q");
+    await git(source, "init", "-q", "--bare", output);
+    await git(output, "read-tree", "--empty");
+    const empty = await git(output, "write-tree");
+    const first = await git(output, "commit-tree", empty, "-m", "initial");
+    const second = await git(output, "commit-tree", empty, "-p", first, "-m", "update");
+    await pin(first);
+    await mkdir(join(patches, "custom"), { recursive: true });
+    await patch("custom", "old");
+    await writeFile(
+      join(patches, "series.json"),
+      JSON.stringify({ branding: [], features: [], custom: ["feature.patch"] }),
+    );
+    const original = await commit("feat: introduce example");
+    await run("backfill");
+    const tip = await git(output, "rev-parse", "main");
+    expect(await git(output, "show", "main:example")).toBe("old");
+    expect(await git(output, "show", "-s", "--format=%B", "main")).toContain(
+      "StackAnvil-Commit: " + original,
+    );
+    await mkdir(join(patches, "downstream"));
+    await patch("downstream", "old");
+    await writeFile(
+      join(patches, "series.json"),
+      JSON.stringify({
+        setup: [],
+        upstreamable: [],
+        deferred: [],
+        downstream: [{ file: "feature.patch", reason: "local" }],
+      }),
+    );
+    await commit("refactor: migrate the series");
+    await pin(second);
+    await commit("build: advance upstream");
+    await patch("downstream", "new");
+    await commit("fix: update example");
+    await run("sync");
+    expect(await git(output, "show", "main:example")).toBe("new");
+    expect(await git(output, "show", "-s", "--format=%P", "main^")).toBe(tip + " " + second);
+    await run("verify");
+    const saved = await git(output, "rev-parse", "main");
+    await writeFile(join(patches, "downstream/feature.patch"), "broken");
+    await commit("fix: invalid patch");
+    await expect(run("sync")).rejects.toBeDefined();
+    expect(await git(output, "rev-parse", "main")).toBe(saved);
+  } finally {
+    await rm(source, { recursive: true, force: true });
+  }
+});
