@@ -1022,6 +1022,7 @@ async function driveGameplay(
     }
     case "fall-stone":
     case "fall-hay":
+    case "fall-honey":
     case "fall-hay-high":
     case "fall-slime": {
       if (!start) throw new Error("The fall start event is unavailable.");

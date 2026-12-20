@@ -777,6 +777,7 @@ export function registerComplexGameplay(context: ProbeContext) {
   for (const [id, surface, height, damage] of [
     ["fall-stone", "minecraft:stone", 10, 7],
     ["fall-hay", "minecraft:hay_block", 10, 0],
+    ["fall-honey", "minecraft:honey_block", 10, 2],
     ["fall-hay-high", "minecraft:hay_block", 20, 1],
     ["fall-slime", "minecraft:slime", 10, 0],
   ] as const) {

@@ -21,6 +21,7 @@ export const complexGameplayCaseIds = [
   "glow-frame-retrieve",
   "fall-stone",
   "fall-hay",
+  "fall-honey",
   "fall-hay-high",
   "fall-slime",
   "powder-snow-sink",
