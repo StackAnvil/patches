@@ -996,14 +996,19 @@ async function driveGameplay(
       await Bun.sleep(1800);
       return;
     }
+    case "frame-tap":
+    case "frame-break":
+    case "creative-frame-break":
     case "frame-retrieve":
     case "glow-frame-retrieve": {
-      await uiMouse(ui, "right");
-      await Bun.sleep(700);
-      await capture?.("filled");
-      if (!start) throw new Error("Missing frame check.");
-      await start();
-      await uiMouse(ui, "left");
+      if (id === "frame-retrieve" || id === "glow-frame-retrieve") {
+        await uiMouse(ui, "right");
+        await Bun.sleep(700);
+        await capture?.("filled");
+        if (!start) throw new Error("Missing frame check.");
+        await start();
+      }
+      await uiMouse(ui, "left", id === "frame-break" || id === "glow-frame-retrieve" ? 600 : 150);
       await Bun.sleep(600);
       await capture?.("punched");
       await ui(["ui", "key-hold", "w", "700", "--client", "java"]);

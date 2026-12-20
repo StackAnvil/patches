@@ -32,12 +32,18 @@ on the next input released one emerald and preserved the frame. Use
 the same mining permission check as other blocks and let the server
 publish the new contents.
 
+On BDS 1.26.71.1 an immediate survival prediction left the empty
+frame intact. Cracking events reported 8738 units per tick and the
+server accepted a prediction on tick eight. Accumulate the reported
+rate only for held attacks on the same empty frame. Abort on missing
+input and leave block updates and frame drops to the server.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerMiningInput.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerMiningInput.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9b93091f6eaa7a450c64410cccccc8eea0d2e3e0
+index 0000000000000000000000000000000000000000..6a486225ad9f2669102d31c26d98bbae21664adf
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerMiningInput.java
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,57 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -63,7 +69,7 @@ index 0000000000000000000000000000000000000000..9b93091f6eaa7a450c64410cccccc8ee
 +import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
 +
 +/** Held target admission and successful one-hit survival breaks. */
-+public record PlayerMiningInput(boolean continuing, boolean instantBreak) {
++public record PlayerMiningInput(boolean continuing, boolean instantBreak, boolean holdingFrame) {
 +
 +    public static final String CHANNEL = "viabedrock:mining_input";
 +    public static final Type<PlayerMiningInput> TYPE = new Type<>(PlayerMiningInput.class) {
@@ -75,16 +81,20 @@ index 0000000000000000000000000000000000000000..9b93091f6eaa7a450c64410cccccc8ee
 +            }
 +            // Keep the original false/true encodings for release and held attack.
 +            final int flags = buffer.readUnsignedByte();
-+            return new PlayerMiningInput((flags & 1) != 0, (flags & 2) != 0);
++            return new PlayerMiningInput((flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0);
 +        }
 +
 +        @Override
 +        public void write(final ByteBuf buffer, final PlayerMiningInput value) {
 +            Types.VAR_INT.writePrimitive(buffer, 1);
 +            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
-+            buffer.writeByte((value.continuing() ? 1 : 0) | (value.instantBreak() ? 2 : 0));
++            buffer.writeByte((value.continuing() ? 1 : 0) | (value.instantBreak() ? 2 : 0) | (value.holdingFrame() ? 4 : 0));
 +        }
 +    };
++
++    public PlayerMiningInput(final boolean continuing, final boolean instantBreak) {
++        this(continuing, instantBreak, false);
++    }
 +
 +    public PlayerMiningInput(final boolean continuing) {
 +        this(continuing, false);
@@ -196,10 +206,10 @@ index f7079d2f62691bef8a10e121b03224eab5ba2b4d..d267b5f146ae97254fd09ab88ebfa736
                  && !this.user.get(InventoryRequestTracker.class).isPredictingClick()) {
              final PacketWrapper mobEquipment =
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-index 25c2b561e7c3bc9fb1dca057a376d43de5593265..5d3cd759f75519182ea009d86ec495fa00851e39 100644
+index 25c2b561e7c3bc9fb1dca057a376d43de5593265..2f893bd85c82be800c53d479aff014dc7429d4f1 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
-@@ -48,12 +48,15 @@ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+@@ -48,15 +48,19 @@ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
  import net.raphimc.viabedrock.api.model.HoveredActor;
  import net.raphimc.viabedrock.api.model.PlayerCorrection;
  import net.raphimc.viabedrock.api.model.PlayerInputPermissions;
@@ -215,7 +225,11 @@ index 25c2b561e7c3bc9fb1dca057a376d43de5593265..5d3cd759f75519182ea009d86ec495fa
  import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
  import net.raphimc.viabedrock.protocol.rewriter.GameTypeRewriter;
  import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
-@@ -100,6 +103,9 @@ public class ClientPlayerEntity extends PlayerEntity {
++import net.raphimc.viabedrock.protocol.storage.BreakingTracker;
+ import net.raphimc.viabedrock.protocol.storage.CommandsStorage;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.PlayerInputStorage;
+@@ -100,6 +104,9 @@ public class ClientPlayerEntity extends PlayerEntity {
      private final Set<PlayerAuthInputData> authInputData = EnumSet.noneOf(PlayerAuthInputData.class);
      private final List<AuthInputBlockAction> authInputBlockActions = new ArrayList<>();
      private final FoodUseFeed foodUseFeed = new FoodUseFeed();
@@ -225,7 +239,7 @@ index 25c2b561e7c3bc9fb1dca057a376d43de5593265..5d3cd759f75519182ea009d86ec495fa
      private Set<InputFlag> inputFlags = EnumSet.noneOf(InputFlag.class);
      private Set<InputFlag> prevInputFlags = EnumSet.noneOf(InputFlag.class);
      private boolean horizontalCollision;
-@@ -126,6 +132,11 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -126,6 +133,16 @@ public class ClientPlayerEntity extends PlayerEntity {
      private boolean cancelNextSwingPacket;
      private boolean flightLegacyFriction;
      private BlockBreakingInfo blockBreakingInfo;
@@ -233,11 +247,16 @@ index 25c2b561e7c3bc9fb1dca057a376d43de5593265..5d3cd759f75519182ea009d86ec495fa
 +    private BlockBreakingInfo completedBlockBreaking;
 +    private boolean nativeMiningInput;
 +    private boolean nextInstantBreak;
++    private boolean holdingFrame;
++    private EntityTracker.ItemFrame attackedFrame;
++    private int attackedFrameId;
++    private int frameTicks;
++    private long frameProgress;
 +    private boolean closingCompletedBlockBreak;
      private long hoveredActorRuntimeId;
      private Position3f hoveredActorPosition;
  
-@@ -388,6 +399,97 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -388,6 +405,143 @@ public class ClientPlayerEntity extends PlayerEntity {
          this.authInputBlockActions.add(blockAction);
      }
  
@@ -267,8 +286,53 @@ index 25c2b561e7c3bc9fb1dca057a376d43de5593265..5d3cd759f75519182ea009d86ec495fa
 +        return true;
 +    }
 +
++    public void attackFrame(final int javaId, final EntityTracker.ItemFrame frame) {
++        this.addAuthInputBlockAction(new AuthInputBlockAction(PlayerActionType.StartDestroyBlock, frame.position(), frame.facing()));
++        this.attackedFrame = frame;
++        this.attackedFrameId = javaId;
++        this.frameTicks = 0;
++        this.frameProgress = 0;
++    }
++
++    /** A frame is a Java entity. Only a held attack on the same empty frame can continue its Bedrock block break. */
++    public void advanceFrameAttack() {
++        final boolean held = this.holdingFrame;
++        this.holdingFrame = false;
++        final EntityTracker.ItemFrame frame = this.attackedFrame;
++        if (frame == null) {
++            return;
++        }
++        final var position = frame.position();
++        final var data = this.user.get(ChunkTracker.class).getBlockEntity(position);
++        if (!held || !this.hasNativeMiningInput() || this.user.get(EntityTracker.class).getItemFrameByJid(this.attackedFrameId) != frame
++                || data == null || data.tag().contains("Item")) {
++            final var abort = new AuthInputBlockAction(PlayerActionType.AbortDestroyBlock, position, frame.facing());
++            if (this.frameTicks == 0) {
++                this.addNextAuthInputBlockAction(abort);
++            } else {
++                this.addAuthInputBlockAction(abort);
++            }
++            this.attackedFrame = null;
++            return;
++        }
++        if (++this.frameTicks == 1) {
++            return;
++        }
++        this.addAuthInputBlockAction(new AuthInputBlockAction(PlayerActionType.ContinueDestroyBlock, position, frame.facing()));
++        // The first cracking event arrives after Start. Include the ticks already held while waiting for it.
++        final long rate = this.user.get(BreakingTracker.class).progressPerTick(position);
++        this.frameProgress += rate * (this.frameProgress == 0 ? this.frameTicks : 1);
++        if (this.frameProgress >= 65535) {
++            this.addAuthInputBlockAction(new AuthInputBlockAction(PlayerActionType.PredictDestroyBlock, position, frame.facing()));
++            this.addNextAuthInputBlockAction(new AuthInputBlockAction(PlayerActionType.AbortDestroyBlock, position, frame.facing()));
++            this.attackedFrame = null;
++        }
++    }
++
 +    public void applyMiningInput(final PlayerMiningInput input) {
 +        this.nativeMiningInput = true;
++        // Java also sends stopDestroyBlock for an entity hit. Preserve the frame signal until this tick ends.
++        this.holdingFrame |= input.holdingFrame();
 +        this.nextInstantBreak = input.instantBreak() && this.hasNativeMiningInput();
 +        if (!input.continuing() || !this.hasNativeMiningInput()) {
 +            this.cancelCompletedBlockBreaking();
@@ -277,6 +341,7 @@ index 25c2b561e7c3bc9fb1dca057a376d43de5593265..5d3cd759f75519182ea009d86ec495fa
 +
 +    public void disableNativeMiningInput() {
 +        this.nativeMiningInput = false;
++        this.holdingFrame = false;
 +        this.nextInstantBreak = false;
 +        this.cancelCompletedBlockBreaking();
 +    }
@@ -335,7 +400,7 @@ index 25c2b561e7c3bc9fb1dca057a376d43de5593265..5d3cd759f75519182ea009d86ec495fa
      @Override
      public void setPosition(final Position3f position) {
          super.setPosition(position);
-@@ -927,7 +1029,14 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -927,7 +1081,14 @@ public class ClientPlayerEntity extends PlayerEntity {
          return this.blockBreakingInfo;
      }
  
@@ -350,7 +415,7 @@ index 25c2b561e7c3bc9fb1dca057a376d43de5593265..5d3cd759f75519182ea009d86ec495fa
          this.blockBreakingInfo = blockBreakingInfo;
      }
  
-@@ -935,6 +1044,32 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -935,6 +1096,32 @@ public class ClientPlayerEntity extends PlayerEntity {
          return this.foodUseFeed;
      }
  
@@ -383,7 +448,7 @@ index 25c2b561e7c3bc9fb1dca057a376d43de5593265..5d3cd759f75519182ea009d86ec495fa
      public void setRequestedDismount(final boolean requestedDismount) {
          this.requestedDismount = requestedDismount;
      }
-@@ -1044,7 +1179,12 @@ public class ClientPlayerEntity extends PlayerEntity {
+@@ -1044,7 +1231,12 @@ public class ClientPlayerEntity extends PlayerEntity {
      public record DimensionChangeInfo(Long loadingScreenId) {
      }
  
@@ -426,7 +491,7 @@ index 305557db02c492094b8c0e25df0534d957481d94..5b704df843413c44a5833090ff5ba01c
              implements ItemStackRequestAction {
          @Override
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index dd972fd61c9317d9b7b07b881d50b82b5205a60b..053dea42b14f2766ca84bbe6f26e294a3619a05a 100644
+index dd972fd61c9317d9b7b07b881d50b82b5205a60b..4b4d371aa8437abef8f240094546a08e88fadb17 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 @@ -19,6 +19,9 @@ package net.raphimc.viabedrock.protocol.packet;
@@ -688,7 +753,7 @@ index dd972fd61c9317d9b7b07b881d50b82b5205a60b..053dea42b14f2766ca84bbe6f26e294a
                      }
  
                      chunkTracker.handleBlockChange(position, 0, chunkTracker.bedrockAirId());
-@@ -698,6 +854,19 @@ public final class ClientPlayerPackets {
+@@ -698,6 +854,15 @@ public final class ClientPlayerPackets {
          protocol.registerServerbound(ServerboundPackets26_3.ATTACK, ServerboundBedrockPackets.INVENTORY_TRANSACTION, wrapper -> {
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
              final int entityId = wrapper.read(Types.VAR_INT); // entity id
@@ -697,18 +762,14 @@ index dd972fd61c9317d9b7b07b881d50b82b5205a60b..053dea42b14f2766ca84bbe6f26e294a
 +                wrapper.cancel();
 +                final ClientPlayerEntity player = entityTracker.getClientPlayer();
 +                if (mayMine(wrapper.user(), player, frame.position())) {
-+                    // A Java frame attack has no release packet. Tap the Bedrock block without predicting its removal.
-+                    player.addAuthInputBlockAction(new ClientPlayerEntity.AuthInputBlockAction(
-+                            PlayerActionType.StartDestroyBlock, frame.position(), frame.facing()));
-+                    player.addNextAuthInputBlockAction(new ClientPlayerEntity.AuthInputBlockAction(
-+                            PlayerActionType.AbortDestroyBlock, frame.position(), frame.facing()));
++                    player.attackFrame(entityId, frame);
 +                }
 +                return;
 +            }
              final Entity entity = entityTracker.getEntityByJid(entityId);
              if (entity == null) {
                  wrapper.cancel();
-@@ -867,6 +1036,8 @@ public final class ClientPlayerPackets {
+@@ -867,6 +1032,8 @@ public final class ClientPlayerPackets {
                  // Held sneak is state, not a one-shot transition. Java releases it when the death screen opens.
                  clientPlayer.setSneaking(clientPlayer.inputFlags().contains(InputFlag.SHIFT));
                  clientPlayer.setShieldBlockingHand(null);
@@ -717,15 +778,16 @@ index dd972fd61c9317d9b7b07b881d50b82b5205a60b..053dea42b14f2766ca84bbe6f26e294a
                  wrapper.cancel();
                  return;
              }
-@@ -997,6 +1168,7 @@ public final class ClientPlayerPackets {
+@@ -997,6 +1164,8 @@ public final class ClientPlayerPackets {
              if (Via.getManager().getProviders().get(EmoteProvider.class).isEmoting(wrapper.user())) {
                  clientPlayer.addAuthInputData(PlayerAuthInputData.Emoting);
              }
++            clientPlayer.advanceFrameAttack();
 +            finishInstantBreak(wrapper.user(), clientPlayer);
              wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, clientPlayer.authInputData().size()); // input flags count
              for (PlayerAuthInputData inputData : clientPlayer.authInputData()) {
                  wrapper.write(BedrockTypes.VAR_INT, inputData.getValue()); // input flag
-@@ -1011,8 +1183,23 @@ public final class ClientPlayerPackets {
+@@ -1011,8 +1180,23 @@ public final class ClientPlayerPackets {
              predictionStorage.remember(clientPlayer.age(), predictions.clockFrame());
              wrapper.write(BedrockTypes.UNSIGNED_VAR_LONG, (long) clientPlayer.age()); // tick
              wrapper.write(BedrockTypes.POSITION_3F, velocity); // delta
@@ -751,7 +813,7 @@ index dd972fd61c9317d9b7b07b881d50b82b5205a60b..053dea42b14f2766ca84bbe6f26e294a
              final boolean hasBlockActions = clientPlayer.authInputData().contains(PlayerAuthInputData.PerformBlockActions);
              wrapper.write(Types.BOOLEAN, hasBlockActions);
              if (hasBlockActions) {
-@@ -1037,8 +1224,7 @@ public final class ClientPlayerPackets {
+@@ -1037,8 +1221,7 @@ public final class ClientPlayerPackets {
              wrapper.write(BedrockTypes.POSITION_3F, MathUtil.calculateCameraOrientation(clientPlayer.rotation().y(), clientPlayer.rotation().x())); // camera orientation
              wrapper.write(BedrockTypes.POSITION_2F, playerInput.rawInput().movement()); // raw move vector
  
@@ -761,7 +823,7 @@ index dd972fd61c9317d9b7b07b881d50b82b5205a60b..053dea42b14f2766ca84bbe6f26e294a
          });
          protocol.registerServerbound(ServerboundPackets26_3.PLAYER_ABILITIES, null, wrapper -> {
              wrapper.cancel();
-@@ -1077,17 +1263,20 @@ public final class ClientPlayerPackets {
+@@ -1077,17 +1260,20 @@ public final class ClientPlayerPackets {
                  return;
              }
  
@@ -832,6 +894,22 @@ index b424eb198e7d2838de56073c3a6cd47e8b477d22..ccb3e5c05e8d6a6639ffb37d14aad24e
          if (channel.equals(PlayerPrediction.CHANNEL)) {
              if (wrapper.user().getProtocolInfo().getClientState() == State.PLAY
                      && wrapper.user().get(ChannelStorage.class).hasChannel(PlayerInputPermissions.CHANNEL)) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/BreakingTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/BreakingTracker.java
+index 42e3b06a527f9c7b6e9de378fcfe48a25632b2fd..5787dc5a8f4fd7c9f2fcd278cdf92059f49f9753 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/BreakingTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/BreakingTracker.java
+@@ -52,6 +52,11 @@ public class BreakingTracker extends StoredObject {
+         }
+     }
+ 
++    public long progressPerTick(final BlockPosition position) {
++        final BlockCrackingInfo info = this.blockCrackingInfos.get(new Position3f(position.x(), position.y(), position.z()));
++        return info == null ? 0 : Math.clamp(info.breakTime(), 0, 65535);
++    }
++
+     public void stopCracking(final Position3f position3f) {
+         final Map.Entry<Position3f, BlockCrackingInfo> entry = this.crackingInfoFromPosition(position3f);
+         if (entry == null) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
 index 289db4533b16f883cce2a451d9aa4489f213e9a7..71c4f4dbcd98d3862f8415c94aa911e1682a0de0 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
@@ -1149,10 +1227,10 @@ index d480e06f62000031d192ad773366b8d37df6d99c..bbc33d69df28b462190dd0fd7b5362ee
          final ClientPlayerEntity player = player();
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MiningInputPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MiningInputPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..eac7984aee3ff29e9b203a9dbbad64349d19ce31
+index 0000000000000000000000000000000000000000..06707bec60ff4066e7408bf73f1e8be030e0379b
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MiningInputPacketTest.java
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,200 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1181,6 +1259,7 @@ index 0000000000000000000000000000000000000000..eac7984aee3ff29e9b203a9dbbad6434
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 +import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
 +import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
 +import net.raphimc.viabedrock.api.model.PlayerInputPermissions;
 +import net.raphimc.viabedrock.api.model.PlayerMiningInput;
 +import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
@@ -1194,6 +1273,7 @@ index 0000000000000000000000000000000000000000..eac7984aee3ff29e9b203a9dbbad6434
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
 +import net.raphimc.viabedrock.protocol.storage.BlockInteractionSoundTracker;
++import net.raphimc.viabedrock.protocol.storage.BreakingTracker;
 +import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
 +import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
@@ -1235,6 +1315,33 @@ index 0000000000000000000000000000000000000000..eac7984aee3ff29e9b203a9dbbad6434
 +        when(user.get(EntityTracker.class)).thenReturn(entities);
 +        when(entities.getClientPlayer()).thenReturn(player);
 +        return user;
++    }
++
++    @Test
++    void losingFrameInputBeforeCompletionAbortsInsteadOfPredictingRemoval() {
++        final var user = survivalConnection();
++        final var entities = user.get(EntityTracker.class);
++        final var player = entities.getClientPlayer();
++        final var position = new BlockPosition(2, 65, 3);
++        final var frame = new EntityTracker.ItemFrame(position, 2);
++        when(entities.getItemFrameByJid(17)).thenReturn(frame);
++        final var chunks = mock(ChunkTracker.class);
++        when(user.get(ChunkTracker.class)).thenReturn(chunks);
++        when(chunks.getBlockEntity(position)).thenReturn(new BedrockBlockEntity(position, new CompoundTag()));
++        final var breaking = mock(BreakingTracker.class);
++        when(user.get(BreakingTracker.class)).thenReturn(breaking);
++        when(breaking.progressPerTick(position)).thenReturn(22000L);
++        player.attackFrame(17, frame);
++        for (final var action : List.of(PlayerActionType.StartDestroyBlock, PlayerActionType.ContinueDestroyBlock)) {
++            player.applyMiningInput(new PlayerMiningInput(false, false, true));
++            player.applyMiningInput(new PlayerMiningInput(false)); // Java stops ordinary block mining on entity hits.
++            player.advanceFrameAttack();
++            assertEquals(List.of(new ClientPlayerEntity.AuthInputBlockAction(action, position, 2)), player.authInputBlockActions());
++            player.completeAuthInputFrame();
++        }
++        player.advanceFrameAttack();
++        assertEquals(List.of(new ClientPlayerEntity.AuthInputBlockAction(
++                PlayerActionType.AbortDestroyBlock, position, 2)), player.authInputBlockActions());
 +    }
 +
 +    @Test

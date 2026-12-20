@@ -1756,17 +1756,35 @@ define("eat-golden-apple", "equipment", async (player) => {
   return { passed: remaining === 0 && absorption > 0, observed: { remaining, absorption }, expected: { remaining: 0, absorption: "active" } };
 });
 
+async function prepareFrame(player, type, mode = GameMode.Survival) {
+  await prepareArena(player, mode);
+  const support = blockAt(player.dimension, 0, 1, 3);
+  support.setType("minecraft:stone");
+  const frame = blockAt(player.dimension, 0, 1, 2);
+  frame.setPermutation(BlockPermutation.resolve(type, { facing_direction: 2 }));
+  player.teleport(position(), { facingLocation: position(0.5, 0, 2.5) });
+  return { frame, support };
+}
+
+for (const id of ["frame-tap", "frame-break", "creative-frame-break"]) {
+  const mode = id === "creative-frame-break" ? GameMode.Creative : GameMode.Survival;
+  define(id, "interaction", (player) => prepareFrame(player, "minecraft:frame", mode), (player, fixture) => {
+    const observed = { frame: fixture.frame.typeId, support: fixture.support.typeId,
+      frames: countItem(inventory(player), "minecraft:frame"),
+      drops: player.dimension.getEntities({ type: "minecraft:item", location: position(), maxDistance: 6 }).length };
+    const expected = { frame: id === "frame-tap" ? "minecraft:frame" : "minecraft:air", support: "minecraft:stone",
+      frames: id === "frame-break" ? 1 : 0, drops: 0 };
+    return { passed: Object.keys(expected).every(key => observed[key] === expected[key]), observed, expected };
+  });
+}
+
 for (const [id, type] of [["frame-retrieve", "minecraft:frame"], ["glow-frame-retrieve", "minecraft:glow_frame"]]) {
   define(id, "interaction", async (player) => {
-    await prepareArena(player);
-    blockAt(player.dimension, 0, 1, 3).setType("minecraft:stone");
-    const frame = blockAt(player.dimension, 0, 1, 2);
-    frame.setPermutation(BlockPermutation.resolve(type, { facing_direction: 2 }));
+    const fixture = await prepareFrame(player, type);
     const emerald = new ItemStack("minecraft:emerald");
     emerald.nameTag = "Framed Emerald";
     inventory(player).setItem(0, emerald);
-    player.teleport(position(), { facingLocation: position(0.5, 0, 2.5) });
-    return { frame };
+    return fixture;
   }, (player, fixture) => {
     const items = inventory(player);
     const observed = { frame: fixture.frame.typeId, emeralds: countItem(items, "minecraft:emerald"),
