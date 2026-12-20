@@ -81,6 +81,12 @@ only the Java view up to rows. VirtualContainerClosePacketPayload keys
 the close exchange by session and confirms after inventory work drains.
 Keep that session pending so stale closes cannot retire a reused window.
 
+Protocol 2259 InventoryMismatchData describes server rejection actions.
+Record the corrected slots as server updates before notifying observers
+so a later rejected stack request only rolls back unconfirmed cells.
+The mismatch carries no modern request ID. Keep the pending snapshot
+until its own response or recovery instead of guessing which click failed.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d47a641808b46baa318bfdcafb2c32e99bcd1fc9
@@ -11202,18 +11208,25 @@ index 2a7ddb28e0fbcaa356e9939192c3b38b1f782986..3dcbc7e1a6c1c01fc42b301ce873f088
              final String inputKey = String.valueOf(elementIndex);
              if (!payload.contains(inputKey)) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index 11b42ce2ce5eb63013a72cefdf84981082a45c2c..7cdcd6a529411a82f218e200bf8be0fca4419ba1 100644
+index 11b42ce2ce5eb63013a72cefdf84981082a45c2c..d035e7f19a14904630b9539fa8913719916d2f20 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-@@ -60,6 +60,7 @@ import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
+@@ -60,9 +60,14 @@ import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
  import net.raphimc.viabedrock.protocol.storage.EntityTracker;
  import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
  import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
 +import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  
++import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
  import java.util.List;
-@@ -116,42 +117,46 @@ public final class InteractionPackets {
++import java.util.Map;
++import java.util.Set;
+ import java.util.logging.Level;
+ 
+ public final class InteractionPackets {
+@@ -116,42 +121,46 @@ public final class InteractionPackets {
              return true;
          }
  
@@ -11286,6 +11299,55 @@ index 11b42ce2ce5eb63013a72cefdf84981082a45c2c..7cdcd6a529411a82f218e200bf8be0fc
      }
  
      public static void sendUseItemOnBlock(final UserConnection user, final BlockPosition position, final int faceInt,
+@@ -392,24 +401,34 @@ public final class InteractionPackets {
+                 return;
+             }
+ 
+-            if (inventoryTransaction.actions() != null && !inventoryTransaction.actions().isEmpty()) {
+-                for (InventoryActionData action : inventoryTransaction.actions()) {
+-                    if (action.source().type() == InventorySourceType.Container_Inventory) {
+-                        final Container container = inventoryTracker.getContainerClientbound((byte) action.source().containerId(), null, null);
+-
+-                        if (container != null) {
+-                            container.setItem(action.slot(), action.toItem());
+-                            PacketFactory.sendJavaContainerSetContent(wrapper.user(), container);
+-                        } else {
+-                            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received inventory action for unknown container ID: " + action.source().containerId());
+-                        }
+-                    }
++            // Apply the entire correction before an authoritative slot can release queued clicks.
++            final Map<Container, Set<Integer>> changed = new LinkedHashMap<>();
++            for (final InventoryActionData action : inventoryTransaction.actions()) {
++                if (action.source().type() != InventorySourceType.Container_Inventory) {
++                    continue;
++                }
++                final Container container = inventoryTracker.getContainerClientboundSlot(
++                        (byte) action.source().containerId(), action.slot(), null, null);
++                if (container == null) {
++                    ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received inventory action for unknown container ID: " + action.source().containerId());
++                    continue;
++                }
++                container.retainStackIdentity(action.slot(), action.toItem());
++                if (container.setServerItem(action.slot(), action.toItem())) {
++                    changed.computeIfAbsent(container, ignored -> new LinkedHashSet<>()).add(action.slot());
+                 }
+             }
++            final var requests = wrapper.user().get(InventoryRequestTracker.class);
++            changed.forEach((container, slots) -> {
++                for (final int slot : slots) {
++                    requests.handleAuthoritativeSlot(container, slot);
++                }
++                PacketFactory.sendJavaContainerSetContent(wrapper.user(), container);
++            });
+ 
+             switch (inventoryTransaction.transactionType()) {
+-                case NormalTransaction -> {
+-                    break; // Nothing to do here for now
++                case NormalTransaction, InventoryMismatch -> {
++                    // Neither identifies a modern stack request. Its own response settles the prediction.
+                 }
+                 default -> {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received unsupported inventory transaction type: " + inventoryTransaction.transactionType());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 index 1233fe459fe1673be5ed2e6a43c127560094d143..6c7b2a9be89482654506b8a58895733da281c951 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
@@ -47224,10 +47286,10 @@ index 0000000000000000000000000000000000000000..73b8cb12a94a90c88aa528e4d96b44f5
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeContainerResponseTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeContainerResponseTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..608f6021a3933f679f798312232b1603539be429
+index 0000000000000000000000000000000000000000..12b160047db3807f013464785bcc43fa71eed25d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeContainerResponseTest.java
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,477 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -47248,26 +47310,45 @@ index 0000000000000000000000000000000000000000..608f6021a3933f679f798312232b1603
 +package net.raphimc.viabedrock.protocol.storage;
 +
 +import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.ConnectionFixtures;
++import net.raphimc.viabedrock.ViaBedrock;
 +import net.raphimc.viabedrock.api.model.container.ChestContainer;
 +import net.raphimc.viabedrock.api.model.container.Container;
 +import net.raphimc.viabedrock.api.model.container.NativeContainerActionSession;
 +import net.raphimc.viabedrock.api.model.container.NativeContainerAutoPlacement;
 +import net.raphimc.viabedrock.api.model.container.block.CraftingTableContainer;
 +import net.raphimc.viabedrock.api.model.container.block.EnchantmentContainer;
-+import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ComplexInventoryTransaction_Type;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InventorySourceFlags;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InventorySourceType;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ItemStackNetResult;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.TextProcessingEventOrigin;
 +import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.FullContainerName;
++import net.raphimc.viabedrock.protocol.model.inventory.BedrockInventoryTransaction;
++import net.raphimc.viabedrock.protocol.model.inventory.InventoryActionData;
++import net.raphimc.viabedrock.protocol.model.inventory.InventorySource;
++import net.raphimc.viabedrock.protocol.model.inventory.InventoryTransactionData;
++import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseContainerInfo;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseInfo;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseSlotInfo;
++import net.raphimc.viabedrock.protocol.packet.InteractionPackets;
++import net.raphimc.viabedrock.protocol.rewriter.InventoryTransactionRewriter;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.types.item.NetworkItemStackDescriptorType;
++import net.raphimc.viabedrock.protocol.types.item.NetworkItemStackFixtures;
 +import org.junit.jupiter.api.Test;
 +import org.mockito.MockedStatic;
 +
@@ -47276,11 +47357,54 @@ index 0000000000000000000000000000000000000000..608f6021a3933f679f798312232b1603
 +import java.util.Map;
 +import java.util.Set;
 +import java.util.concurrent.atomic.AtomicInteger;
++import java.util.logging.Logger;
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +import static org.mockito.Mockito.*;
 +
 +final class NativeContainerResponseTest {
++
++    @Test
++    void mismatchCorrectionsSurviveRejectedPickupAndSupplyTheNextStackId() throws Exception {
++        try (var via = mockStatic(ViaBedrock.class);
++             var fixture = new Fixture(false)) {
++            final var platform = mock(ViaBedrockPlatform.class);
++            when(platform.getLogger()).thenReturn(Logger.getAnonymousLogger());
++            via.when(ViaBedrock::getPlatform).thenReturn(platform);
++            final var source = new InventorySource(InventorySourceType.Container_Inventory, 6, InventorySourceFlags.No_Flag);
++            final var transaction = new BedrockInventoryTransaction(0, List.of(), List.of(
++                    new InventoryActionData(source, 9, item(2, 1008), item(3, 3001)),
++                    new InventoryActionData(source, 17, item(6, 1009), item(7, 3002))),
++                    ComplexInventoryTransaction_Type.InventoryMismatch, new InventoryTransactionData.MismatchTransactionData());
++            final var input = Unpooled.buffer();
++            try {
++                fixture.user.get(InventoryTransactionRewriter.class).getInventoryTransactionType().write(input, transaction);
++                final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.INVENTORY_TRANSACTION, input, fixture.user);
++                new BedrockProtocol() {
++                    void translate() throws Exception {
++                        InteractionPackets.register(this);
++                        final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
++                        mapping.applyType(packet);
++                        mapping.handler().handle(packet);
++                    }
++                }.translate();
++                assertFalse(input.isReadable());
++                assertTrue(packet.isCancelled());
++            } finally {
++                input.release();
++            }
++            assertTrue(fixture.requests.hasPending());
++            fixture.requests.handleResponse(new ItemStackResponseInfo(ItemStackNetResult.Error, fixture.requestId, List.of()));
++            assertTrue(fixture.inventory.getHudContainer().getItem(0).isEmpty());
++            assertEquals(3, fixture.menu.getItem(9).amount());
++            assertEquals(7, fixture.menu.getItem(17).amount());
++            assertEquals(3002, fixture.menu.getItem(17).netId());
++            assertTrue(fixture.menu.handleClick(0, (short) 9, (byte) 0, ContainerInput.PICKUP));
++            assertEquals(List.of(new ItemStackRequestAction.TakeAction(3, fixture.menu.requestSlotInfo(9, 3001),
++                    fixture.inventory.getHudContainer().requestSlotInfo(0, 0))),
++                    fixture.requests.getRequest(fixture.requestId).requestInfo().actions());
++        }
++    }
 +
 +    @Test
 +    void cursorOnlySuccessDoesNotConfirmThePredictedTransfer() {
@@ -47592,6 +47716,8 @@ index 0000000000000000000000000000000000000000..608f6021a3933f679f798312232b1603
 +            stores.put(InventoryRequestTracker.class, this.requests);
 +            stores.put(GameSessionStorage.class, game);
 +            stores.put(ItemRewriter.class, items);
++            stores.put(InventoryTransactionRewriter.class, new InventoryTransactionRewriter(this.user));
++            when(items.newItemType()).thenReturn(new NetworkItemStackDescriptorType(0, true, NetworkItemStackFixtures.CONTEXT));
 +            ConnectionFixtures.bindStorage(this.user, stores);
 +            when(game.isInventoryServerAuthoritative()).thenReturn(true);
 +            when(items.maxStackSize(any())).thenReturn(64);
