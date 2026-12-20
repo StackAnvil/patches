@@ -11,6 +11,8 @@ consumers so sound and particle events follow the same playback timeline.
 Bound resource work and retire session state when the connection or pack
 selection changes.
 
+The native actor snapshot distinguishes a lifetime from a reusable UUID. Keep roll, sneeze and heartbeat clocks across metadata updates within that lifetime. Use weak carrier identity so a replacement or disconnected world cannot inherit the prior actor's elapsed ticks.
+
 diff --git a/.gitignore b/.gitignore
 index d845caa57c02a0321c45fd6ffd10c2e7f1ded60e..e1f9fb539aa782676017e3d5b8ed9fd089281a76 100644
 --- a/.gitignore
@@ -1300,10 +1302,10 @@ index 0000000000000000000000000000000000000000..9a5757713514395ac12190c08591346c
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..43b1f37e697de00115513c17bc5d3d47d739e038
+index 0000000000000000000000000000000000000000..5a3d0f9e526b84470183f1659af2108531435de1
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,514 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1336,7 +1338,6 @@ index 0000000000000000000000000000000000000000..43b1f37e697de00115513c17bc5d3d47
 +import java.util.Map;
 +import java.util.Set;
 +import java.util.UUID;
-+import java.util.concurrent.ConcurrentHashMap;
 +import net.minecraft.util.Mth;
 +import net.minecraft.core.component.DataComponents;
 +import net.minecraft.world.item.ItemStack;
@@ -1551,19 +1552,37 @@ index 0000000000000000000000000000000000000000..43b1f37e697de00115513c17bc5d3d47
 +        return index < 0 || index >= armor.length || armor[index].isEmpty() ? null : armor[index];
 +    }
 +
-+    /** Client-side tick counters that run while a native status flag stays set. */
-+    enum FlagCounters {
-+        SNEEZE, ROLL;
++    // A Java carrier can outlive a native actor. Weak identity keys also separate carriers with reused entity IDs.
++    private static final Map<Entity, ActorClocks> CLOCKS = new MapMaker().weakKeys().makeMap();
 +
-+        private final Map<UUID, Long> starts = new ConcurrentHashMap<>();
++    private record ActorClocks(UUID lifetime, long sneeze, long roll, long beat) {
++        private static final long INACTIVE = Long.MIN_VALUE;
 +
-+        float count(final UUID actor, final boolean active, final long gameTime) {
-+            if (actor == null) return 0F;
-+            if (!active) {
-+                this.starts.remove(actor);
-+                return 0F;
++        static ActorClocks sample(final Entity actor, final UUID lifetime, final Set<ActorFlags> flags, final int interval, final long now) {
++            final boolean sneezing = flags.contains(ActorFlags.SNEEZING);
++            final boolean rolling = flags.contains(ActorFlags.ROLLING);
++            final var previous = CLOCKS.get(actor);
++            if (!sneezing && !rolling && interval <= 0) {
++                if (previous != null) CLOCKS.remove(actor);
++                return null;
 +            }
-+            return gameTime - this.starts.computeIfAbsent(actor, _ -> gameTime) + 1L;
++            final boolean same = previous != null && previous.lifetime.equals(lifetime);
++            final long sneeze = start(sneezing, same ? previous.sneeze : INACTIVE, now);
++            final long roll = start(rolling, same ? previous.roll : INACTIVE, now);
++            final long beat = start(interval > 0, same && previous.beat >= now - interval ? previous.beat : INACTIVE, now);
++            if (same && previous.sneeze == sneeze && previous.roll == roll && previous.beat == beat) return previous;
++            final var clocks = new ActorClocks(lifetime, sneeze, roll, beat);
++            CLOCKS.put(actor, clocks);
++            return clocks;
++        }
++
++        private static long start(final boolean active, final long previous, final long now) {
++            if (!active) return INACTIVE;
++            return previous == INACTIVE || previous > now ? now : previous;
++        }
++
++        private static float count(final long start, final long now) {
++            return start == INACTIVE ? 0F : now - start + 1L;
 +        }
 +    }
 +
@@ -1589,26 +1608,6 @@ index 0000000000000000000000000000000000000000..43b1f37e697de00115513c17bc5d3d47
 +
 +    static float nativeHealth(final float health) {
 +        return health <= 0F ? 0F : (float) Math.ceil(health);
-+    }
-+
-+    /** Native heartbeat state per actor: the level tick of the last beat. */
-+    static final class Heartbeats {
-+        private static final Map<UUID, Long> LAST_BEAT = new ConcurrentHashMap<>();
-+
-+        private Heartbeats() {}
-+
-+        static float phase(final UUID actor, final int interval, final long gameTime) {
-+            if (actor == null || interval <= 0) {
-+                if (actor != null) LAST_BEAT.remove(actor);
-+                return 0F;
-+            }
-+            long last = LAST_BEAT.getOrDefault(actor, Long.MIN_VALUE);
-+            if (last == Long.MIN_VALUE || gameTime > last + interval) {
-+                last = gameTime;
-+                LAST_BEAT.put(actor, last);
-+            }
-+            return Math.clamp((float) (gameTime - last) / interval, 0F, 1F);
-+        }
 +    }
 +
 +    static float wolfTailAngle(final Set<ActorFlags> flags, final float health, final float maxHealth) {
@@ -1739,14 +1738,15 @@ index 0000000000000000000000000000000000000000..43b1f37e697de00115513c17bc5d3d47
 +        // query.sneeze_counter (0x142cb4be0) and query.roll_counter (0x142cb4d20) return those counters.
 +        final Set<ActorFlags> counted = state == null ? Set.of() : state.flags();
 +        final long gameTime = actor.level() == null ? 0L : actor.level().getGameTime();
-+        queries.put("sneeze_counter", FlagCounters.SNEEZE.count(actor.getUUID(), counted.contains(ActorFlags.SNEEZING), gameTime));
-+        queries.put("roll_counter", FlagCounters.ROLL.count(actor.getUUID(), counted.contains(ActorFlags.ROLLING), gameTime));
 +        // query.heartbeat_phase (0x142cbb010) reads the heartbeat component that 0x146d27200 updates each tick: a beat
 +        // starts once the level tick passes the last beat by HEARTBEAT_INTERVAL_TICKS, and the phase is the ticks since
 +        // the beat over the interval, clamped to [0, 1]. A zero interval keeps the phase at 0.
 +        final int interval = state == null || state.integerMetadata() == null ? 0
 +                : state.integerMetadata().getOrDefault(ActorDataIds.HEARTBEAT_INTERVAL_TICKS, 0);
-+        queries.put("heartbeat_phase", Heartbeats.phase(actor.getUUID(), interval, gameTime));
++        final var clocks = ActorClocks.sample(actor, state == null ? null : state.lifetime(), counted, interval, gameTime);
++        queries.put("sneeze_counter", clocks == null ? 0F : ActorClocks.count(clocks.sneeze, gameTime));
++        queries.put("roll_counter", clocks == null ? 0F : ActorClocks.count(clocks.roll, gameTime));
++        queries.put("heartbeat_phase", interval <= 0 ? 0F : (float) (gameTime - clocks.beat) / interval);
 +        // query.time_since_last_vibration_detection (0x142cbac30) is the seconds since the vibration listener last
 +        // detected something. Java's warden keeps the same moment as a 10 tick tendril countdown, which also matches the
 +        // vanilla 0.5 second tendril animation, so the countdown gives the elapsed ticks until it ends.
@@ -11645,10 +11645,10 @@ index 0000000000000000000000000000000000000000..58edc5e93499e58889a748aef3c00c53
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..09b51030cfca35957e7a8181e9f609211a86e472
+index 0000000000000000000000000000000000000000..9a5e796fd20a7c52f4cf13cd56abec707a1fc10e
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,504 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -12063,15 +12063,44 @@ index 0000000000000000000000000000000000000000..09b51030cfca35957e7a8181e9f60921
 +        }
 +    }
 +
++    private static NativeActorMessage.Snapshot timedActor(final UUID uuid, final UUID lifetime, final Set<ActorFlags> flags, final int interval) {
++        return new NativeActorMessage.Snapshot(uuid, lifetime, false, 1, "test:actor", "", 1F, flags,
++                0, 0, null, Map.of(), -7L, 0L, Map.of(ActorDataIds.HEARTBEAT_INTERVAL_TICKS, interval));
++    }
++
++    @Test
++    void replacementActorWithTheSameUuidStartsItsOwnAnimationClocks() {
++        final var actor = mock(Entity.class);
++        final var level = mock(Level.class);
++        final var uuid = UUID.randomUUID();
++        final var lifetime = UUID.randomUUID();
++        final var flags = Set.of(ActorFlags.SNEEZING, ActorFlags.ROLLING);
++        when(actor.getUUID()).thenReturn(uuid);
++        when(actor.level()).thenReturn(level);
++        when(level.getGameTime()).thenReturn(100L, 110L, 120L);
++        BedrockActorQueries.actorState(actor, timedActor(uuid, lifetime, flags, 40));
++        final var updated = BedrockActorQueries.actorState(actor, timedActor(uuid, lifetime, flags, 40));
++        assertEquals(11F, updated.get("sneeze_counter"));
++        assertEquals(.25F, updated.get("heartbeat_phase"));
++        final var replacement = BedrockActorQueries.actorState(actor, timedActor(uuid, UUID.randomUUID(), flags, 40));
++        assertAll(() -> assertEquals(1F, replacement.get("roll_counter")),
++                () -> assertEquals(1F, replacement.get("sneeze_counter")),
++                () -> assertEquals(0F, replacement.get("heartbeat_phase")));
++    }
++
 +    @Test
 +    void countsPandaSneezeTicksWhileTheFlagStaysSetAndResetsAfterwards() {
-+        final UUID panda = UUID.randomUUID();
-+        assertEquals(0F, BedrockActorQueries.FlagCounters.SNEEZE.count(panda, false, 10L));
-+        assertEquals(1F, BedrockActorQueries.FlagCounters.SNEEZE.count(panda, true, 10L));
-+        assertEquals(1F, BedrockActorQueries.FlagCounters.SNEEZE.count(panda, true, 10L), "frames within one tick keep the count");
-+        assertEquals(4F, BedrockActorQueries.FlagCounters.SNEEZE.count(panda, true, 13L));
-+        assertEquals(0F, BedrockActorQueries.FlagCounters.SNEEZE.count(panda, false, 14L));
-+        assertEquals(1F, BedrockActorQueries.FlagCounters.SNEEZE.count(panda, true, 20L));
++        final var panda = mock(Entity.class);
++        final var level = mock(Level.class);
++        when(panda.level()).thenReturn(level);
++        when(level.getGameTime()).thenReturn(10L, 10L, 13L, 14L, 20L);
++        final var active = timedActor(UUID.randomUUID(), UUID.randomUUID(), Set.of(ActorFlags.SNEEZING), 0);
++        final var idle = timedActor(active.uuid(), active.lifetime(), Set.of(), 0);
++        assertEquals(1F, BedrockActorQueries.actorState(panda, active).get("sneeze_counter"));
++        assertEquals(1F, BedrockActorQueries.actorState(panda, active).get("sneeze_counter"));
++        assertEquals(4F, BedrockActorQueries.actorState(panda, active).get("sneeze_counter"));
++        assertEquals(0F, BedrockActorQueries.actorState(panda, idle).get("sneeze_counter"));
++        assertEquals(1F, BedrockActorQueries.actorState(panda, active).get("sneeze_counter"));
 +    }
 +
 +    @Test
@@ -12100,12 +12129,17 @@ index 0000000000000000000000000000000000000000..09b51030cfca35957e7a8181e9f60921
 +
 +    @Test
 +    void advancesTheHeartbeatPhaseOverTheSyncedIntervalAndRestartsAfterIt() {
-+        final UUID warden = UUID.randomUUID();
-+        assertEquals(0F, BedrockActorQueries.Heartbeats.phase(warden, 40, 100L));
-+        assertEquals(.5F, BedrockActorQueries.Heartbeats.phase(warden, 40, 120L));
-+        assertEquals(1F, BedrockActorQueries.Heartbeats.phase(warden, 40, 140L));
-+        assertEquals(0F, BedrockActorQueries.Heartbeats.phase(warden, 40, 141L), "a new beat starts after the interval");
-+        assertEquals(0F, BedrockActorQueries.Heartbeats.phase(warden, 0, 150L));
++        final var warden = mock(Entity.class);
++        final var level = mock(Level.class);
++        when(warden.level()).thenReturn(level);
++        when(level.getGameTime()).thenReturn(100L, 120L, 140L, 141L, 150L);
++        final var active = timedActor(UUID.randomUUID(), UUID.randomUUID(), Set.of(), 40);
++        final var idle = timedActor(active.uuid(), active.lifetime(), Set.of(), 0);
++        assertEquals(0F, BedrockActorQueries.actorState(warden, active).get("heartbeat_phase"));
++        assertEquals(.5F, BedrockActorQueries.actorState(warden, active).get("heartbeat_phase"));
++        assertEquals(1F, BedrockActorQueries.actorState(warden, active).get("heartbeat_phase"));
++        assertEquals(0F, BedrockActorQueries.actorState(warden, active).get("heartbeat_phase"));
++        assertEquals(0F, BedrockActorQueries.actorState(warden, idle).get("heartbeat_phase"));
 +    }
 +
 +    @Test
