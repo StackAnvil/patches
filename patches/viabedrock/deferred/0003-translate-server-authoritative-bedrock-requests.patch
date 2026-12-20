@@ -24,6 +24,11 @@ in InventoryContent and an empty name for both split destinations in
 ItemStackResponse. Clearing the name broke subsequent merges with untouched
 tokens. Keep explicit corrections and output requests on their own paths.
 
+A protocol 2259 Geyser drop of one of four named items also returned an
+empty name for the remaining three. Preserve their name so the next five
+merge into that stack. Exclude created outputs and keep batch admission
+unchanged.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d47a641808b46baa318bfdcafb2c32e99bcd1fc9
@@ -14139,10 +14144,10 @@ index 0000000000000000000000000000000000000000..ce032e9a969d7bca75f27ca6e6838f76
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6dbf6d939d073a71a3e83e9f17ec5d37c4b64525
+index 0000000000000000000000000000000000000000..a9cd3705822833e48443e6d6c9b2c35ba508158c
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
-@@ -0,0 +1,931 @@
+@@ -0,0 +1,934 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -14815,7 +14820,10 @@ index 0000000000000000000000000000000000000000..6dbf6d939d073a71a3e83e9f17ec5d37
 +                                           final InventoryRequestStorage request) {
 +        final InventoryTracker tracker = this.user().get(InventoryTracker.class);
 +        final var actions = request.requestInfo().actions();
-+        final boolean transfer = !actions.isEmpty() && actions.stream().allMatch(InventoryRequestTracker::ordinaryTransfer);
++        // A partial drop also leaves the original item in its slot, but is not eligible for transfer batching.
++        final boolean preserveName = !actions.isEmpty() && actions.stream().allMatch(action ->
++                ordinaryTransfer(action) || action instanceof ItemStackRequestAction.DropAction drop
++                        && drop.item().container().name() != ContainerEnumName.CreatedOutputContainer);
 +        final Set<Container> changed = new HashSet<>(request.restoreUnconfirmedPredictions(tracker, response));
 +        if (!changed.isEmpty()) {
 +            this.clearQueuedInteractions();
@@ -14859,7 +14867,7 @@ index 0000000000000000000000000000000000000000..6dbf6d939d073a71a3e83e9f17ec5d37
 +                final BedrockItem identity = authoritativeIdentity && (requested == slot || newerIdentity) || predicted == null || predicted.isEmpty()
 +                        ? current : predicted;
 +                container.setItem(slot, reconcileResponseItem(identity, slotInfo,
-+                        !newerIdentity, transfer));
++                        !newerIdentity, preserveName));
 +                changed.add(container);
 +            }
 +        }
@@ -14875,7 +14883,7 @@ index 0000000000000000000000000000000000000000..6dbf6d939d073a71a3e83e9f17ec5d37
 +    /** A newer authoritative slot update keeps its own durability; the correction belongs to the predicted item. */
 +    static BedrockItem reconcileResponseItem(final BedrockItem current,
 +                                             final ItemStackResponseSlotInfo slotInfo, final boolean correctDurability,
-+                                             final boolean transfer) {
++                                             final boolean preserveName) {
 +        if (slotInfo.amount() == 0) {
 +            return BedrockItem.empty();
 +        }
@@ -14889,8 +14897,8 @@ index 0000000000000000000000000000000000000000..6dbf6d939d073a71a3e83e9f17ec5d37
 +            final CompoundTag updatedDisplay = display == null ? new CompoundTag() : display;
 +            updatedDisplay.putString("Name", slotInfo.customName());
 +            tag.put("display", updatedDisplay);
-+        } else if (!transfer && display != null) {
-+            // Geyser sends an empty name for ordinary transfers, even when the moved stack is named.
++        } else if (!preserveName && display != null) {
++            // Geyser sends an empty name for transfers and drops, even when the stack is named.
 +            display.remove("Name");
 +            if (display.isEmpty()) {
 +                tag.remove("display");
@@ -45917,10 +45925,10 @@ index 0000000000000000000000000000000000000000..c946f414058092495cb22be665e3341d
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c3213dfaa36ecdab7bc31a436e2488da2272fb00
+index 0000000000000000000000000000000000000000..516a1c125941316b79394076d8490efade754636
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,526 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -45980,16 +45988,34 @@ index 0000000000000000000000000000000000000000..c3213dfaa36ecdab7bc31a436e2488da
 +class InventoryTransferBatchTest {
 +
 +    @Test
++    void droppingOneNamedItemKeepsTheRemainingStackNamed() {
++        try (var fixture = new Fixture()) {
++            final var player = fixture.inventory.getInventoryContainer();
++            final var token = namedTokens();
++            player.setItem(0, token);
++            final var drop = new ItemStackRequestAction.DropAction(1, player.requestSlotInfo(0, 101), false);
++            final var request = new InventoryRequestStorage(new ItemStackRequestInfo(-3, List.of(drop),
++                    List.of(), TextProcessingEventOrigin.unknown), 0, fixture.inventory.getHudContainer().copy(), List.of(player.copy()));
++            final var remaining = token.copy();
++            remaining.setAmount(3);
++            player.setItem(0, remaining);
++            request.capturePrediction(fixture.inventory);
++
++            fixture.requests.applySuccessfulResponse(new ItemStackResponseInfo(ItemStackNetResult.Success, -3,
++                    List.of(new ItemStackResponseContainerInfo(new FullContainerName(ContainerEnumName.CombinedHotbarAndInventoryContainer, null),
++                            List.of(new ItemStackResponseSlotInfo((byte) 0, (byte) 0, (byte) 3, 101, "", null, 0))))), request);
++
++            assertEquals(3, player.getItem(0).amount());
++            assertEquals(token.tag(), player.getItem(0).tag());
++        }
++    }
++
++    @Test
 +    void takingNamedItemsKeepsTheirStackingDataWhenTheResponseOmitsTheName() {
 +        try (var fixture = new Fixture()) {
 +            final var player = fixture.inventory.getInventoryContainer();
 +            final var hud = fixture.inventory.getHudContainer();
-+            final var token = item(4, 101);
-+            final var display = new CompoundTag();
-+            display.putString("Name", "§fProbe Token");
-+            final var tag = new CompoundTag();
-+            tag.put("display", display);
-+            token.setTag(tag);
++            final var token = namedTokens();
 +            player.setItem(0, token);
 +            final var take = new ItemStackRequestAction.TakeAction(4, player.requestSlotInfo(0, 101),
 +                    hud.requestSlotInfo(0, 0));
@@ -46004,7 +46030,7 @@ index 0000000000000000000000000000000000000000..c3213dfaa36ecdab7bc31a436e2488da
 +                            List.of(new ItemStackResponseSlotInfo((byte) 0, (byte) 0, (byte) 4, 102, "", null, 0))))), request);
 +
 +            assertEquals(102, hud.getItem(0).netId());
-+            assertEquals(tag, hud.getItem(0).tag());
++            assertEquals(token.tag(), hud.getItem(0).tag());
 +        }
 +    }
 +
@@ -46297,6 +46323,16 @@ index 0000000000000000000000000000000000000000..c3213dfaa36ecdab7bc31a436e2488da
 +        } finally {
 +            wire.release();
 +        }
++    }
++
++    private static BedrockItem namedTokens() {
++        final var token = item(4, 101);
++        final var display = new CompoundTag();
++        display.putString("Name", "§fProbe Token");
++        final var tag = new CompoundTag();
++        tag.put("display", display);
++        token.setTag(tag);
++        return token;
 +    }
 +
 +    private static BedrockItem item(final int amount, final int id) {

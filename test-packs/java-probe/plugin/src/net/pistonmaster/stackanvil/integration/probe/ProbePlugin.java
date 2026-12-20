@@ -36,6 +36,7 @@ import org.bukkit.entity.minecart.StorageMinecart;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.entity.ProjectileHitEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
@@ -105,6 +106,7 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
           "custom-entity-attack",
           "custom-entity-interact",
           "custom-item-transfer",
+          "custom-item-drop",
           "custom-item-collect",
           "custom-item-quick-move",
           "custom-block-break",
@@ -124,6 +126,7 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
     Location lastVehicle;
     Location dismount;
     double initialHealth;
+    int tokensPickedUp;
     int interactions;
     int hits;
     int damageEvents;
@@ -266,7 +269,8 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
                       .target
                       .getPersistentDataContainer()
                       .set(new NamespacedKey("stackanvil", "phase"), PersistentDataType.INTEGER, 0);
-              case "custom-item-transfer", "custom-item-collect", "custom-item-quick-move" -> {
+              case "custom-item-transfer", "custom-item-collect", "custom-item-quick-move",
+                  "custom-item-drop" -> {
                 for (int slot = 0; slot < player.getInventory().getSize(); slot++) {
                   ItemStack stack = player.getInventory().getItem(slot);
                   if (stack != null
@@ -503,6 +507,11 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
                   if (active == f) p.teleport(new Location(nether, 0.5, 120, 0.5));
                 },
                 2);
+      }
+      case "custom-item-drop" -> {
+        f.storage = chest(f, 0, 1, 2);
+        f.storage.setItem(0, customItem(5));
+        p.getInventory().setItem(0, customItem(4));
       }
       case "custom-item-collect", "custom-item-quick-move" -> {
         f.storage = chest(f, 0, 1, 2);
@@ -932,6 +941,20 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
         }
         expected = "The storage is empty and the player owns all fixture items.";
       }
+      case "custom-item-drop" -> {
+        passed =
+            f.tokensPickedUp == 1
+                && f.storage.isEmpty()
+                && count(inv, Material.PAPER) == 9
+                && inv.contains(customItem(9));
+        observed.putAll(
+            Map.of(
+                "pickedUp", f.tokensPickedUp,
+                "tokens", tokens(inv),
+                "chest", tokens(f.storage),
+                "singleStack", inv.contains(customItem(9))));
+        expected = "The player picks up one dropped token and holds all nine in one stack.";
+      }
       case "custom-item-collect", "custom-item-quick-move" -> {
         int held = tokens(inv), paper = count(f.storage, Material.PAPER);
         passed =
@@ -1155,6 +1178,16 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
         "verify",
         passed ? "pass" : "fail",
         Map.of("observed", observed, "expected", expected));
+  }
+
+  @EventHandler(ignoreCancelled = true)
+  public void pickup(EntityPickupItemEvent event) {
+    if (active != null
+        && active.id.equals("custom-item-drop")
+        && active.player.equals(event.getEntity().getUniqueId())
+        && customItem(1).equals(event.getItem().getItemStack())) {
+      active.tokensPickedUp++;
+    }
   }
 
   @EventHandler

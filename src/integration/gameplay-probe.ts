@@ -1177,6 +1177,21 @@ async function driveGameplay(
       await chestTransfer(ui, false, [0, 1]);
       return;
     }
+    case "custom-item-drop": {
+      const window = await openChest(ui);
+      const [x, y] = containerPoint(window, 176, 168, 17, 150);
+      await ui(["ui", "move", String(x), String(y), "--client", "java"]);
+      // The drop key targets the slot hovered on the last rendered frame.
+      await Bun.sleep(350);
+      await uiKey(ui, "q");
+      await Bun.sleep(300);
+      await shiftClickGui(ui, window, 176, 168, 17, 27);
+      await Bun.sleep(500);
+      await capture?.("merged");
+      await uiKey(ui, "Escape");
+      await ui(["ui", "key-hold", "w", "900", "--client", "java"]);
+      return;
+    }
     case "custom-item-quick-move": {
       await chestTransfer(ui, false, [0, 2]);
       return;
