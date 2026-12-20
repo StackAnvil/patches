@@ -208,17 +208,12 @@ The shader run fails if Iris does not activate the pinned pack or reports missin
 A successful join alone does not prove correct geometry.
 Use [a recorded scene replay](server-replay.md) to exercise custom actors and geometry skins.
 
-## Try native UI scale offsets
+## Check Bedrock UI scale
 
-Development builds expose a separate scale preference for supported native presentations.
+Bedrock forms and inventory screens follow Java’s **GUI Scale** by default.
+Change it in **Video Settings**, then reopen a form and check that its controls resize with the hotbar and respond under the pointer.
 
-1. Open the Bedrock tab in ViaFabricPlus settings.
-2. Select `Bedrock UI scale offset` to cycle through the available offsets.
-3. Open a supported native screen to inspect the result.
-
-`Default (0)` keeps the native desktop default.
-Negative offsets make native presentations smaller, within the limits of the current window.
-The preference remains selected when a small window limits its visible effect.
-The same viewport supplies native screen drawing and pointer coordinates.
-
-In-game overlays follow Java’s **GUI Scale**. Change it in **Video Settings** and check that chat, the scoreboard, titles and coordinates resize with the hotbar. Open the inventory to confirm it still uses the Bedrock UI scale offset.
+To use Bedrock’s desktop scale, open the **Bedrock** tab in ViaFabricPlus settings.
+Cycle **Bedrock UI scale** to **Bedrock (0)** or choose a negative offset for smaller menus.
+The window size limits the available reduction. In-game overlays always follow Java’s scale.
+Select **Java GUI Scale** to restore the default.
