@@ -14,6 +14,8 @@ a window change.
 
 Read the same icon shapes from registry components as from item JSON. Prefer the item properties when both are supplied. Without the icon the client receives paper even when the atlas model exists.
 
+Match crafted outputs by the requested slot in the protocol 2259 stack response. Track the acknowledged slot for the full item refresh so a redirected map cannot release queued actions with a preview UUID.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d47a641808b46baa318bfdcafb2c32e99bcd1fc9
@@ -13190,10 +13192,10 @@ index f97be6cd819af67e91791f19a4726e8be2316dba..da9e6bd8c50388af93ed7d7787e1ccab
              return;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftedItemSynchronization.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftedItemSynchronization.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e6b2c9bcc00e43da86091fd26eb4bd7ee03144cf
+index 0000000000000000000000000000000000000000..b2f136e20571f44bfc93c4e1dee6295d9f1364eb
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftedItemSynchronization.java
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,135 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -13268,20 +13270,30 @@ index 0000000000000000000000000000000000000000..e6b2c9bcc00e43da86091fd26eb4bd7e
 +            if (slot < 0 || !request.acceptsResponse(inventory, target, slot)) {
 +                continue;
 +            }
-+            final BedrockItem acknowledged = target.getItem(slot);
-+            // Ordinary recipe results have complete identity already. A successful response
-+            // supplies their final count and network ID; a mismatch refresh is unnecessary.
-+            if (!acknowledged.isEmpty() && (acknowledged.tag() == null || acknowledged.tag().isEmpty())) {
-+                continue;
-+            }
 +            for (final var containerInfo : response.containers()) {
 +                for (final var slotInfo : containerInfo.slots()) {
 +                    final int responseSlot = Byte.toUnsignedInt(slotInfo.slot());
 +                    final Container container = inventory.getContainerFromName(
 +                            containerInfo.containerName(), responseSlot);
-+                    if (container == target && slotInfo.amount() != 0
-+                            && request.responseSlot(container, containerInfo.containerName(), responseSlot) == slot) {
-+                        targets.add(new Target(target, slot, slotInfo.itemNetId(),
++                    // Match the action by its requested slot, then wait at the server's actual destination.
++                    if (container != target || slotInfo.amount() == 0 || request.responseSlot(target,
++                            containerInfo.containerName(), Byte.toUnsignedInt(slotInfo.requestedSlot())) != slot) {
++                        continue;
++                    }
++                    final int actual = request.responseSlot(target, containerInfo.containerName(), responseSlot);
++                    if (actual < 0 || !request.acceptsResponse(inventory, target, actual)) {
++                        continue;
++                    }
++                    if (actual != slot) {
++                        final BedrockItem predicted = request.predictedItem(target, slot);
++                        if (predicted == null || predicted.isEmpty()) {
++                            continue;
++                        }
++                    }
++                    // Ordinary results already have complete identity after acknowledgment.
++                    final BedrockItem acknowledged = target.getItem(actual);
++                    if (acknowledged.isEmpty() || acknowledged.tag() != null && !acknowledged.tag().isEmpty()) {
++                        targets.add(new Target(target, actual, slotInfo.itemNetId(),
 +                                Byte.toUnsignedInt(slotInfo.amount())));
 +                    }
 +                }
@@ -42565,10 +42577,10 @@ index 0000000000000000000000000000000000000000..25097532e9ea9657d70bc16b2a809f23
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/CraftedItemSynchronizationTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/CraftedItemSynchronizationTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a115fb0b874161ab5512b5cc43d02e80fdc5a68b
+index 0000000000000000000000000000000000000000..14ea90c77ca8b2d025105bed5616d061d559047f
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/CraftedItemSynchronizationTest.java
-@@ -0,0 +1,287 @@
+@@ -0,0 +1,316 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -42655,6 +42667,35 @@ index 0000000000000000000000000000000000000000..a115fb0b874161ab5512b5cc43d02e80
 +        assertEquals(824460016L, placedMapId.get());
 +        fixture.requests.handleAuthoritativeContent(cursor);
 +        assertEquals(824460016L, placedMapId.get());
++    }
++
++    @Test
++    void redirectedMapWaitsForFinalIdentityAtTheServerSelectedSlot() {
++        final Fixture fixture = new Fixture();
++        final Container inventory = fixture.inventory.getInventoryContainer();
++        final var destination = inventory.requestSlotInfo(9, 0);
++        final var request = new InventoryRequestStorage(new ItemStackRequestInfo(-5, List.of(take(destination)),
++                List.of(), TextProcessingEventOrigin.unknown), 0, fixture.inventory.getHudContainer().copy(),
++                List.of(inventory.copy()));
++        inventory.setItem(9, map(-5, 1, 17));
++        request.capturePrediction(fixture.inventory);
++        final var response = new ItemStackResponseInfo(ItemStackNetResult.Success, -5, List.of(
++                new ItemStackResponseContainerInfo(destination.container(), List.of(
++                        new ItemStackResponseSlotInfo((byte) 9, (byte) 10, (byte) 1, 30, "", null, 0)))));
++
++        fixture.requests.applySuccessfulResponse(response, request);
++        assertTrue(inventory.getItem(9).isEmpty());
++        assertEquals(17, inventory.getItem(10).tag().getLong("map_uuid"));
++        assertTrue(fixture.requests.synchronizeCraftedItems(request, response));
++
++        inventory.setItem(10, BedrockItem.empty());
++        for (final Container container : fixture.playerContainers()) {
++            fixture.requests.handleAuthoritativeContent(container);
++        }
++        assertTrue(fixture.requests.hasPending());
++        inventory.setItem(10, map(30, 1, 42));
++        fixture.requests.handleAuthoritativeSlot(inventory, 10);
++        assertFalse(fixture.requests.hasPending());
 +    }
 +
 +    @Test
