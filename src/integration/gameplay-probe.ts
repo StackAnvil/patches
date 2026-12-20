@@ -999,14 +999,19 @@ async function driveGameplay(
     case "frame-tap":
     case "frame-break":
     case "creative-frame-break":
+    case "frame-waterlog":
     case "frame-retrieve":
     case "glow-frame-retrieve": {
-      if (id === "frame-retrieve" || id === "glow-frame-retrieve") {
+      if (id === "frame-waterlog" || id === "frame-retrieve" || id === "glow-frame-retrieve") {
         await uiMouse(ui, "right");
         await Bun.sleep(700);
         await capture?.("filled");
         if (!start) throw new Error("Missing frame check.");
         await start();
+        if (id === "frame-waterlog") {
+          await Bun.sleep(500);
+          await capture?.("drained");
+        }
       }
       await uiMouse(ui, "left", id === "frame-break" || id === "glow-frame-retrieve" ? 600 : 150);
       await Bun.sleep(600);

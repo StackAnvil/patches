@@ -1778,7 +1778,8 @@ for (const id of ["frame-tap", "frame-break", "creative-frame-break"]) {
   });
 }
 
-for (const [id, type] of [["frame-retrieve", "minecraft:frame"], ["glow-frame-retrieve", "minecraft:glow_frame"]]) {
+for (const id of ["frame-waterlog", "frame-retrieve", "glow-frame-retrieve"]) {
+  const type = id === "glow-frame-retrieve" ? "minecraft:glow_frame" : "minecraft:frame";
   define(id, "interaction", async (player) => {
     const fixture = await prepareFrame(player, type);
     const emerald = new ItemStack("minecraft:emerald");
@@ -1796,6 +1797,13 @@ for (const [id, type] of [["frame-retrieve", "minecraft:frame"], ["glow-frame-re
   }, async (player, fixture) => {
     if (fixture.frame.typeId !== type || countItem(inventory(player), "minecraft:emerald") !== 0)
       throw new Error("The player did not insert the emerald into the frame.");
+    if (id === "frame-waterlog") {
+      fixture.frame.setWaterlogged(true);
+      await new Promise(resolve => system.runTimeout(resolve, 4));
+      if (!fixture.frame.isWaterlogged) throw new Error("The frame did not fill with water.");
+      fixture.frame.setWaterlogged(false);
+      if (fixture.frame.isWaterlogged) throw new Error("The frame did not drain.");
+    }
   });
 }
 

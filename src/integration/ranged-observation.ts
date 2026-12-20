@@ -16,6 +16,7 @@ export const complexGameplayCaseIds = [
   "frame-tap",
   "frame-break",
   "creative-frame-break",
+  "frame-waterlog",
   "frame-retrieve",
   "glow-frame-retrieve",
   "fall-stone",
