@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:22:39 +0100
+Subject: [PATCH] feat(editors): open server-requested block editors
+
+Bedrock 1.26.70.3 protocol 2259 uses ContainerOpen types 14 and 32. The client dispatch at 0x143f0fd70 passes the type and block position to the UI but skips inventory manager ID binding for both editors.
+
+Refresh the translated block entity before asking a capable client to open its editor. Reject stale blocks and retain the local interaction fallback for clients without the channel. Keep the existing load template query and standard Java edit packets.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/StructureBlockSettings.java b/src/main/java/net/raphimc/viabedrock/api/model/StructureBlockSettings.java
+index 6cb7fa59e6076919c5f91293da78bbccffe69d94..4afaeb472fad4aae363e4972f11759b8052f21d9 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/StructureBlockSettings.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/StructureBlockSettings.java
+@@ -34,6 +34,7 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.StructureRed
+ public record StructureBlockSettings(BlockPosition position, boolean removeBlocks, int redstoneSaveMode, int animationMode,
+                                      float animationSeconds, boolean waterlog) {
+ 
++    public static final String OPEN_CHANNEL = "viabedrock:block_editor_v1";
+     public static final String CHANNEL = "viabedrock:structure_block_settings_v2";
+     /**
+      * The tracked-tag key for the waterlog toggle. The native block entity saves no waterlog value (its load and save
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
+index 1233fe459fe1673be5ed2e6a43c127560094d143..0563af4be462c36fdad1e9f0f1f77fef8449af40 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
+@@ -159,9 +159,8 @@ public final class InventoryPackets {
+                     }
+                     return;
+                 }
+-                case STRUCTURE_EDITOR -> {
+-                    wrapper.cancel();
+-                    StructureBlockPackets.handleEditorOpen(wrapper.user(), containerId, blockEntity);
++                case STRUCTURE_EDITOR, JIGSAW_EDITOR -> {
++                    StructureBlockPackets.handleEditorOpen(wrapper, containerId, type, blockEntity);
+                     return;
+                 }
+                 case NONE, CAULDRON, JUKEBOX, ARMOR, HAND, HUD, DECORATED_POT -> { // Bedrock client can't open these containers
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java
+index cf14597dc19e9093e10630bc3bc244d5f18a4a66..e53c48aa2bc817cf5d5afd7cca5e2d27691be218 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/StructureBlockPackets.java
+@@ -27,6 +27,7 @@ import com.viaversion.viaversion.api.minecraft.blockentity.BlockEntity;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
+ import net.raphimc.viabedrock.api.chunk.BedrockChunk;
+ import net.raphimc.viabedrock.api.model.StructureBlockSettings;
+@@ -39,9 +40,12 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerTyp
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.StructureBlockType;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.StructureTemplateRequestOperation;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.StructureTemplateResponseType;
++import net.raphimc.viabedrock.protocol.data.generated.bedrock.CustomBlockTags;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockEntityRewriter;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.blockentity.StructureBlockBlockEntityRewriter;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.StructureTemplateQueries;
+@@ -141,16 +145,43 @@ public final class StructureBlockPackets {
+         }
+     }
+ 
+-    /**
+-     * Answers a native STRUCTURE_EDITOR window. Java opens its own editor from the block entity, so the native window
+-     * closes at once. The native editor queries a Load mode template when it opens (0x1470a9020).
+-     */
+-    static void handleEditorOpen(final UserConnection user, final byte containerId, final BedrockBlockEntity blockEntity) {
+-        if (blockEntity != null && "StructureBlock".equals(blockEntity.tag().getString("id"))
+-                && intValue(blockEntity.tag(), "data", -1) == StructureBlockType.Load.getValue()) {
+-            requestTemplateQuery(user, blockEntity.position(), blockEntity.tag());
++    // These editors use block data, not a bound inventory manager or a Java menu ID.
++    static void handleEditorOpen(final PacketWrapper wrapper, final byte containerId, final ContainerType type,
++                                 final BedrockBlockEntity block) {
++        if (!openBlockEditor(wrapper, type, block)) {
++            // Plain Java opens its own editor during local interaction.
++            wrapper.cancel();
++            PacketFactory.sendBedrockContainerClose(wrapper.user(), containerId, ContainerType.NONE);
++        }
++    }
++
++    private static boolean openBlockEditor(final PacketWrapper wrapper, final ContainerType type, final BedrockBlockEntity block) {
++        final UserConnection user = wrapper.user();
++        final boolean jigsaw = type == ContainerType.JIGSAW_EDITOR;
++        if (block == null || block.tag() == null || !(jigsaw ? "JigsawBlock" : "StructureBlock").equals(block.tag().getString("id"))) {
++            return false;
++        }
++        final int state = user.get(ChunkTracker.class).getBlockState(block.position());
++        final String tag = user.get(BlockStateRewriter.class).tag(state);
++        if (!(jigsaw ? CustomBlockTags.JIGSAW : CustomBlockTags.STRUCTURE_BLOCK).equals(tag)) {
++            return false;
++        }
++        if (!jigsaw && intValue(block.tag(), "data", -1) == StructureBlockType.Load.getValue()) {
++            requestTemplateQuery(user, block.position(), block.tag());
++        }
++        if (!user.get(ChannelStorage.class).hasChannel(StructureBlockSettings.OPEN_CHANNEL)) {
++            return false;
++        }
++        final BlockEntity translated = BlockEntityRewriter.toJava(user, state, block);
++        if (translated == null || translated.tag() == null) {
++            return false;
+         }
+-        PacketFactory.sendBedrockContainerClose(user, containerId, ContainerType.NONE);
++        PacketFactory.sendJavaBlockEntityData(user, block.position(), translated);
++        wrapper.setPacketType(ClientboundPackets26_4.CUSTOM_PAYLOAD);
++        wrapper.write(Types.STRING, StructureBlockSettings.OPEN_CHANNEL);
++        wrapper.write(Types.BYTE, (byte) type.getValue());
++        wrapper.write(Types.BLOCK_POSITION1_14, block.position());
++        return true;
+     }
+ 
+     static void requestTemplateQuery(final UserConnection user, final BlockPosition position, final CompoundTag state) {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockEditorOpenTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockEditorOpenTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c39b499238d36a7e0cb714462e03c63364196b0c
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockEditorOpenTest.java
+@@ -0,0 +1,74 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
++import net.raphimc.viabedrock.api.model.StructureBlockSettings;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
++import net.raphimc.viabedrock.protocol.data.generated.bedrock.CustomBlockTags;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class BlockEditorOpenTest {
++
++    @Test
++    void aReplacedJigsawCannotOpenTheEditorForItsOldBlockEntity() {
++        final UserConnection user = mock(UserConnection.class);
++        final ChunkTracker chunks = mock(ChunkTracker.class);
++        final BlockStateRewriter states = mock(BlockStateRewriter.class);
++        final ChannelStorage channels = new ChannelStorage();
++        when(user.get(ChannelStorage.class)).thenReturn(channels);
++        when(user.get(ChunkTracker.class)).thenReturn(chunks);
++        when(user.get(BlockStateRewriter.class)).thenReturn(states);
++
++        final BlockPosition position = new BlockPosition(-5, 65, 17);
++        final CompoundTag tag = new CompoundTag();
++        tag.putString("id", "JigsawBlock");
++        final BedrockBlockEntity block = new BedrockBlockEntity(position, tag);
++        when(chunks.getBlockState(position)).thenReturn(41, 42);
++        when(states.tag(41)).thenReturn(CustomBlockTags.JIGSAW);
++        when(states.tag(42)).thenReturn(CustomBlockTags.STRUCTURE_BLOCK);
++        try (var packets = mockStatic(PacketFactory.class)) {
++            final var plain = new PacketWrapperImpl(ClientboundPackets26_4.OPEN_SCREEN, null, user);
++            StructureBlockPackets.handleEditorOpen(plain, (byte) 7, ContainerType.JIGSAW_EDITOR, block);
++            assertTrue(plain.isCancelled());
++            packets.verify(() -> PacketFactory.sendBedrockContainerClose(user, (byte) 7, ContainerType.NONE));
++
++            channels.addChannels(List.of(StructureBlockSettings.OPEN_CHANNEL));
++            final var stale = new PacketWrapperImpl(ClientboundPackets26_4.OPEN_SCREEN, null, user);
++            StructureBlockPackets.handleEditorOpen(stale, (byte) 8, ContainerType.JIGSAW_EDITOR, block);
++            assertTrue(stale.isCancelled());
++            packets.verify(() -> PacketFactory.sendBedrockContainerClose(user, (byte) 8, ContainerType.NONE));
++            packets.verifyNoMoreInteractions();
++        }
++    }
++
++}
