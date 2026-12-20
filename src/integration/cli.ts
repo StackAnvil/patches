@@ -877,7 +877,7 @@ const javaJoinEffect = Effect.fn("Integration.javaJoin")(function* (
                       }
                       if (!(await convertedGeyserTexturesMatch(join(dir, "viaproxy-geyser")))) {
                         throw new Error(
-                          "The converted Geyser pack is missing the custom entity model or fixture textures.",
+                          "The converted Geyser item, entity, or block model does not resolve to its expected fixture texture.",
                         );
                       }
                       if (id.startsWith("custom-entity") || id === "complex-world") {

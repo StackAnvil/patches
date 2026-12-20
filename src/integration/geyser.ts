@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { cp, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { delimiter, join, resolve } from "node:path";
 import { inflateSync } from "node:zlib";
-import { isRecord } from "../guards.ts";
+import { decodeJson, isRecord } from "../guards.ts";
 import { root } from "../model.ts";
 import pins from "../../integration/geyser.json";
 import { print, printError } from "../output.ts";
@@ -145,32 +145,40 @@ export async function convertedGeyserTexturesMatch(proxyHome: string): Promise<b
   for (const file of await readdir(converted)) {
     if (!file.endsWith(".zip")) continue;
     const entries = zipEntries(Buffer.from(await Bun.file(join(converted, file)).bytes()));
-    const pixels = (path: string) => {
+    const binding = (path: string, keys: string[]) => {
       const read = entries.get(path);
-      return read ? rgbaPixels(read()) : undefined;
+      if (!read) return undefined;
+      const model = decodeJson(read().toString("utf8"));
+      if (!isRecord(model)) return undefined;
+      const textures = model["textures"];
+      if (!isRecord(textures)) return undefined;
+      const [key] = keys;
+      if (!key) return undefined;
+      const first = textures[key];
+      return typeof first === "string" && keys.every((name) => textures[name] === first)
+        ? first
+        : undefined;
     };
-    item ||= samePixels(
-      pixels("assets/viabedrock/textures/item/item_textures/items/probe_token.png"),
-      expectedItem,
+    const matches = (id: string, expected: Uint8Array | undefined) => {
+      const read = entries.get(`assets/viabedrock/textures/${id.slice("viabedrock:".length)}.png`);
+      return !!read && samePixels(rgbaPixels(read()), expected);
+    };
+    const token = binding("assets/viabedrock/models/item_textures/stackanvil_probe_token/0.json", [
+      "layer0",
+    ]);
+    item ||=
+      token === "viabedrock:item/item_textures/items/probe_token" && matches(token, expectedItem);
+    const faces = ["down", "east", "north", "south", "up", "west"];
+    const probe = binding(
+      "assets/viabedrock/models/entities/stackanvil/probe_entity/default_default.json",
+      faces.map((face) => face.toUpperCase()),
     );
-    entity ||=
-      entries.has(
-        "assets/viabedrock/models/entities/stackanvil/probe_entity/default_default.json",
-      ) &&
-      samePixels(
-        pixels("assets/viabedrock/textures/item/entities/entity/probe.png"),
-        expectedEntity,
-      );
-    const names = [...entries.keys()];
-    block ||=
-      names.some((name) =>
-        /^assets\/viabedrock\/models\/block\/custom\/slot_\d+\.json$/u.test(name),
-      ) &&
-      names.some(
-        (name) =>
-          /^assets\/viabedrock\/textures\/block\/custom\/.+\.png$/u.test(name) &&
-          samePixels(pixels(name), expectedBlock),
-      );
+    entity ||= probe === "viabedrock:item/entities/entity/probe" && matches(probe, expectedEntity);
+    block ||= [...entries.keys()].some((name) => {
+      if (!/^assets\/viabedrock\/models\/block\/custom\/slot_\d+\.json$/u.test(name)) return false;
+      const id = binding(name, faces);
+      return !!id && id.startsWith("viabedrock:block/custom/") && matches(id, expectedBlock);
+    });
   }
   return item && entity && block;
 }

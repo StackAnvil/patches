@@ -15,6 +15,7 @@ import {
 } from "../src/integration/geyser.ts";
 import { connectionFailure, joinedPlayer, waitForJoin } from "../src/integration/join.ts";
 import { runGameplayCases, waitForGameplayEvent } from "../src/integration/gameplay-probe.ts";
+import { encodeJson } from "../src/guards.ts";
 import { expectRejection } from "./helpers/expect-rejection.ts";
 import { fixtureZip } from "./helpers/fixture-zip.ts";
 
@@ -242,15 +243,28 @@ test("converted Geyser textures match across the base pack and the block supplem
   const read = async (name: string) => new Uint8Array(await readFile(join(textures, name)));
   const block = rgbaPixels(await read("blocks/probe_block.png"));
   if (!block) throw new Error("The probe block texture is not 8-bit RGBA.");
+  const faces = ["down", "east", "north", "south", "up", "west"];
   const base = fixtureZip({
+    "assets/viabedrock/models/item_textures/stackanvil_probe_token/0.json": encodeJson({
+      textures: { layer0: "viabedrock:item/item_textures/items/probe_token" },
+    }),
     "assets/viabedrock/textures/item/item_textures/items/probe_token.png":
       await read("items/probe_token.png"),
     "assets/viabedrock/textures/item/entities/entity/probe.png": await read("entity/probe.png"),
-    "assets/viabedrock/models/entities/stackanvil/probe_entity/default_default.json": "{}",
+    "assets/viabedrock/models/entities/stackanvil/probe_entity/default_default.json": encodeJson({
+      textures: Object.fromEntries(
+        faces.map((face) => [face.toUpperCase(), "viabedrock:item/entities/entity/probe"]),
+      ),
+    }),
   });
-  const supplement = (pixels: Uint8Array) =>
+  const supplement = (pixels: Uint8Array, north = "viabedrock:block/custom/shared/0123") =>
     fixtureZip({
-      "assets/viabedrock/models/block/custom/slot_680.json": "{}",
+      "assets/viabedrock/models/block/custom/slot_680.json": encodeJson({
+        textures: {
+          ...Object.fromEntries(faces.map((face) => [face, "viabedrock:block/custom/shared/0123"])),
+          north,
+        },
+      }),
       "assets/viabedrock/textures/block/custom/shared/0123.png": subFilteredPng(pixels, 16),
     });
   const changed = block.slice();
@@ -262,6 +276,11 @@ test("converted Geyser textures match across the base pack and the block supplem
     await writeFile(join(converted, "base.zip"), base);
     await writeFile(join(converted, "blocks.zip"), supplement(block));
     expect(await convertedGeyserTexturesMatch(dir)).toBe(true);
+    await writeFile(
+      join(converted, "blocks.zip"),
+      supplement(block, "viabedrock:block/custom/missing"),
+    );
+    expect(await convertedGeyserTexturesMatch(dir)).toBe(false);
     await writeFile(join(converted, "blocks.zip"), supplement(changed));
     expect(await convertedGeyserTexturesMatch(dir)).toBe(false);
   } finally {
