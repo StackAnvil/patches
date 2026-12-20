@@ -8,6 +8,12 @@ servers. Read the current connection's metadata when resolving collision,
 selection, occlusion and light. Keep selection separate from collision so a
 player can target a non-solid shape.
 
+Invalidate the Via user together with the definitions when the session
+ends. Otherwise an unchanged transport can keep using the previous
+user's collision data. Publish a new snapshot only if a reload or clear
+has not superseded the lookup. Cache a generation token on global block
+states so they cannot retain the entire connection and pack registry.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index fe2b48898b956d5c01d289fd98fb1184535a6d14..cd0c0234e54c1d5fc2dd6caca81fa1fec5910ce1 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -136,10 +142,10 @@ index 904cf4957e978da200f7d272482420c493561d50..ae858cdd228e25233e8910eae1cc83f6
      }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2c490b78c57a3809b1c55634ed1f90a50f73a338
+index 0000000000000000000000000000000000000000..1e6c02f3c5cd1bf1e308b19cc1376ec8cb461ea1
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocks.java
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,208 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -185,17 +191,13 @@ index 0000000000000000000000000000000000000000..2c490b78c57a3809b1c55634ed1f90a5
 +/** Session-specific shapes for block states reserved by the resource-pack converter. */
 +public final class BedrockCustomBlocks {
 +
-+    private static volatile Snapshot snapshot = new Snapshot(null, Map.of(), Map.of(), Map.of(), false);
-+
-+    private static volatile Owner user = new Owner(null, null);
-+
-+    private record Owner(@Nullable Object connection, @Nullable UserConnection user) {}
++    private static volatile Snapshot snapshot = Snapshot.empty();
 +
 +    private BedrockCustomBlocks() {
 +    }
 +
-+    public static void clear() {
-+        snapshot = new Snapshot(null, Map.of(), Map.of(), Map.of(), false);
++    public static synchronized void clear() {
++        snapshot = Snapshot.empty();
 +    }
 +
 +    public static @Nullable Visual current(final BlockState state) {
@@ -205,12 +207,12 @@ index 0000000000000000000000000000000000000000..2c490b78c57a3809b1c55634ed1f90a5
 +
 +    private static @Nullable Visual visual(final Snapshot current, final BlockState state) {
 +        // Chunk meshing asks every state for its shapes and light, so each state remembers its lookup per snapshot.
-+        // One immutable holder keeps the snapshot and its result together across meshing threads.
++        // One immutable holder keeps the generation and its result together across meshing threads.
 +        final var holder = (CachedState) state;
 +        final CachedVisual cached = holder.viaFabricPlusBedrock$customVisual();
-+        if (cached != null && cached.snapshot() == current) return cached.visual();
++        if (cached != null && cached.generation() == current.generation()) return cached.visual();
 +        final Visual visual = current.visuals().isEmpty() ? null : current.visuals().get(BedrockCarrierBlock.visualId(state));
-+        holder.viaFabricPlusBedrock$customVisual(new CachedVisual(current, visual));
++        holder.viaFabricPlusBedrock$customVisual(new CachedVisual(current.generation(), visual));
 +        return visual;
 +    }
 +
@@ -221,7 +223,7 @@ index 0000000000000000000000000000000000000000..2c490b78c57a3809b1c55634ed1f90a5
 +        void viaFabricPlusBedrock$customVisual(CachedVisual visual);
 +    }
 +
-+    public record CachedVisual(Object snapshot, @Nullable Visual visual) {}
++    public record CachedVisual(Object generation, @Nullable Visual visual) {}
 +
 +    /**
 +     * Whether a state's custom collision leaves its block, resolved against the current session once, or null when no
@@ -241,45 +243,39 @@ index 0000000000000000000000000000000000000000..2c490b78c57a3809b1c55634ed1f90a5
 +    /** An object that changes whenever the custom block definitions do. */
 +    public static Object generation() {
 +        final Snapshot current = currentSnapshot();
-+        return current != null ? current : NO_SESSION;
++        return current != null ? current.generation() : NO_SESSION;
 +    }
 +
 +    private static @Nullable Snapshot currentSnapshot() {
-+        if (Minecraft.getInstance() == null || Minecraft.getInstance().getConnection() == null) {
-+            return null;
-+        }
-+        final Object owner = Minecraft.getInstance().getConnection().getConnection();
-+        // Resolving the Via connection compares protocol versions, and this runs for every block state lookup.
-+        Owner known = user;
-+        if (known.connection() != owner || known.user() == null) {
-+            known = new Owner(owner, ViaFabricPlus.api().userConnection());
-+            user = known;
-+        }
-+        final UserConnection connection = known.user();
++        final Snapshot current = snapshot;
++        final Minecraft client = Minecraft.getInstance();
++        final var listener = client == null ? null : client.getConnection();
++        if (listener == null) return null;
++        final Object owner = listener.getConnection();
++        // Keep the Via lookup and the definitions in the same session so clear() invalidates both.
++        final UserConnection connection = current.connection() == owner && current.user() != null
++            ? current.user() : ViaFabricPlus.api().userConnection();
 +        final ResourcePackStorage storage = connection != null ? connection.get(ResourcePackStorage.class) : null;
 +        final Map<Integer, CustomBlockVisual> direct = storage != null ? storage.getCustomBlockVisuals() : Map.of();
 +        final Map<Integer, CustomBlockProperties> remote = BedrockCustomBlockResources.current();
-+        Snapshot current = snapshot;
-+        if (current.connection() != owner || current.direct() != direct || current.remote() != remote) {
-+            current = createSnapshot(owner, direct, remote);
-+        }
-+        return current;
++        if (current.matches(owner, connection, direct, remote)) return current;
++        return createSnapshot(current, owner, connection, direct, remote);
 +    }
 +
-+    private static synchronized Snapshot createSnapshot(final Object connection, final Map<Integer, CustomBlockVisual> direct,
-+                                                        final Map<Integer, CustomBlockProperties> remote) {
++    private static synchronized Snapshot createSnapshot(final Snapshot previous, final Object owner, final @Nullable UserConnection user,
++                                                        final Map<Integer, CustomBlockVisual> direct, final Map<Integer, CustomBlockProperties> remote) {
 +        final Snapshot current = snapshot;
-+        if (current.connection() == connection && current.direct() == direct && current.remote() == remote) {
-+            return current;
-+        }
++        if (current.matches(owner, user, direct, remote)) return current;
 +        final Map<Integer, Visual> visuals = new HashMap<>();
 +        if (!direct.isEmpty()) {
 +            direct.forEach((state, definition) -> visuals.put(state, visual(CustomBlockProperties.of(definition))));
 +        } else {
 +            remote.forEach((state, definition) -> visuals.put(state, visual(definition)));
 +        }
-+        final Snapshot updated = new Snapshot(connection, direct, remote, Map.copyOf(visuals), visuals.values().stream().anyMatch(Visual::largeCollision));
-+        snapshot = updated;
++        final Snapshot updated = new Snapshot(new Object(), owner, user, direct, remote, Map.copyOf(visuals),
++            visuals.values().stream().anyMatch(Visual::largeCollision));
++        // A meshing task that started before a disconnect or reload must not publish the old definitions again.
++        if (current == previous) snapshot = updated;
 +        return updated;
 +    }
 +
@@ -344,7 +340,18 @@ index 0000000000000000000000000000000000000000..2c490b78c57a3809b1c55634ed1f90a5
 +
 +    }
 +
-+    private record Snapshot(Object connection, Map<Integer, CustomBlockVisual> direct, Map<Integer, CustomBlockProperties> remote, Map<Integer, Visual> visuals, boolean extendedCollision) {
++    // Globally interned block states may outlive the session. Give them only the identity token and their own visual.
++    private record Snapshot(Object generation, @Nullable Object connection, @Nullable UserConnection user,
++                            Map<Integer, CustomBlockVisual> direct, Map<Integer, CustomBlockProperties> remote,
++                            Map<Integer, Visual> visuals, boolean extendedCollision) {
++        static Snapshot empty() {
++            return new Snapshot(new Object(), null, null, Map.of(), Map.of(), Map.of(), false);
++        }
++
++        boolean matches(final Object owner, final @Nullable UserConnection user, final Map<Integer, CustomBlockVisual> direct,
++                        final Map<Integer, CustomBlockProperties> remote) {
++            return this.connection == owner && this.user == user && this.direct == direct && this.remote == remote;
++        }
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisions.java b/src/main/java/com/viaversion/viafabricplus/bedrock/block/ParticleBlockCollisions.java
@@ -2272,10 +2279,10 @@ index 0000000000000000000000000000000000000000..3abed01c10f23fcfe56797c71db498f2
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocksTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocksTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e92996ea5e23ab86ffe3d42b7db71d5373892f8b
+index 0000000000000000000000000000000000000000..c590607b588841123c9145167a1ba9c83dacda48
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/block/BedrockCustomBlocksTest.java
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,175 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -2299,13 +2306,21 @@ index 0000000000000000000000000000000000000000..e92996ea5e23ab86ffe3d42b7db71d53
 +
 +package com.viaversion.viafabricplus.bedrock.block;
 +
-+import net.raphimc.viabedrock.api.model.CustomBlockOffset;
-+import net.minecraft.core.Direction;
++import com.viaversion.viafabricplus.ViaFabricPlus;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import net.minecraft.SharedConstants;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.multiplayer.ClientPacketListener;
 +import net.minecraft.core.BlockPos;
++import net.minecraft.core.Direction;
++import net.minecraft.network.Connection;
++import net.minecraft.server.Bootstrap;
 +import net.minecraft.world.phys.shapes.BooleanOp;
 +import net.minecraft.world.phys.shapes.Shapes;
-+import net.raphimc.viabedrock.api.model.CustomBlockVisual;
++import net.raphimc.viabedrock.api.model.CustomBlockOffset;
 +import net.raphimc.viabedrock.api.model.CustomBlockProperties;
++import net.raphimc.viabedrock.api.model.CustomBlockVisual;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +import org.junit.jupiter.api.Test;
 +
 +import java.util.List;
@@ -2313,9 +2328,47 @@ index 0000000000000000000000000000000000000000..e92996ea5e23ab86ffe3d42b7db71d53
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
 +import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertNull;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.when;
 +
 +class BedrockCustomBlocksTest {
++
++    @Test
++    void clearingTheSessionDropsExtendedCollisionsEvenWhenTheTransportSurvives() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++        try (final var game = mockStatic(Minecraft.class);
++             final var via = mockStatic(ViaFabricPlus.class, RETURNS_DEEP_STUBS)) {
++            final Minecraft client = mock(Minecraft.class);
++            final ClientPacketListener listener = mock(ClientPacketListener.class);
++            final Connection transport = mock(Connection.class);
++            game.when(Minecraft::getInstance).thenReturn(client);
++            when(client.getConnection()).thenReturn(listener);
++            when(listener.getConnection()).thenReturn(transport);
++
++            final UserConnection first = mock(UserConnection.class);
++            final UserConnection second = mock(UserConnection.class);
++            final ResourcePackStorage packs = mock(ResourcePackStorage.class);
++            when(first.get(ResourcePackStorage.class)).thenReturn(packs);
++            final var block = new CustomBlockVisual("probe:tall", 1, "probe", "{}", "opaque",
++                List.of(box(0, 0, 0, 1, 1.5, 1)), List.of(), false, 0, 0, Map.of(), Map.of(), CustomBlockOffset.NONE);
++            when(packs.getCustomBlockVisuals()).thenReturn(Map.of(1, block));
++            when(ViaFabricPlus.api().userConnection()).thenReturn(first);
++            assertNotNull(BedrockCustomBlocks.extendedCollisions());
++
++            BedrockCustomBlocks.clear();
++            when(ViaFabricPlus.api().userConnection()).thenReturn(second);
++            assertNull(BedrockCustomBlocks.extendedCollisions());
++        } finally {
++            BedrockCustomBlocks.clear();
++        }
++    }
++
 +
 +    @Test
 +    void keepsSelectionWhenCollisionIsDisabledAndDoesNotOccludeCutoutGeometry() {
