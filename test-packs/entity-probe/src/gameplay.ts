@@ -1232,7 +1232,9 @@ for (const [prefix, type] of [["drop", "minecraft:dirt"], ["drop-custom", "stack
   for (const action of ["place", "transfer"]) {
     define(prefix + "-" + action, "inventory", async (player) => {
       await prepareArena(player);
-      blockAt(player.dimension, 0, 1, 2).setType("minecraft:stone");
+      // Leave space for repeated placements so one click cannot silently spend extra items.
+      blockAt(player.dimension, 0, 1, 4).setType("minecraft:stone");
+      player.teleport(position(), { dimension: arena.dimension, rotation: { x: 0, y: 0 } });
       const item = new ItemStack(type, 4);
       item.nameTag = "Drop probe";
       item.setLore(["Keep this lore"]);
@@ -1246,9 +1248,9 @@ for (const [prefix, type] of [["drop", "minecraft:dirt"], ["drop-custom", "stack
       const stack = inventory(player).getItem(place ? 0 : 9);
       const observed = { remaining: countItem(inventory(player), type), stack: stack?.amount, intact: intact(stack),
         dropped: dropped.length, droppedCount: dropped[0]?.amount, droppedIntact: intact(dropped[0]),
-        placed: blockAt(player.dimension, 0, 1, 1).typeId === "minecraft:dirt" };
+        placed: [3, 2, 1].filter(z => blockAt(player.dimension, 0, 1, z).typeId === "minecraft:dirt") };
       return { passed: observed.remaining === (place ? 2 : 3) && observed.stack === observed.remaining && observed.intact
-        && observed.dropped === 1 && observed.droppedCount === 1 && observed.droppedIntact && observed.placed === place,
+        && observed.dropped === 1 && observed.droppedCount === 1 && observed.droppedIntact && observed.placed.length === (place ? 1 : 0) && (!place || observed.placed[0] === 3),
         observed, expected: "One intact drop and the named remainder after " + action };
     });
   }
