@@ -10,6 +10,12 @@ entry to identify the requested stack.
 Resynchronize creative slots after server updates and expose the current
 catalog to clients that support native inventory presentation.
 
+Prepare survival recipes on the connection's inventory tick after spawn.
+Keep the preview separate from active menus and action authority. Only
+the first matching opening can claim its populated model. Recheck the
+catalog, recipe revision, slot sources, player rules and UI program before
+reuse, and let an early request take the normal path without waiting.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBundleAction.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBundleAction.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..e29461d16fc1c25a4382ff6e18d975b0b4135696
@@ -3541,10 +3547,10 @@ index c61126d0c28c05992569f8793e8eae2336513ab8..3edd387261ac8a163d6cd33b113720af
          return definition != null ? definition.receiver().category() : 0;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerRecipeContext.java b/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerRecipeContext.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..6a0d62c6788ec345f2511fdf6eae0cef3ca26a44
+index 0000000000000000000000000000000000000000..4d99c3062155eccf9c8f7089814fe9e041e12c7c
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/PlayerRecipeContext.java
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,189 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -3587,8 +3593,9 @@ index 0000000000000000000000000000000000000000..6a0d62c6788ec345f2511fdf6eae0cef
 +    private final UserConnection user;
 +    private final InventoryTracker inventory;
 +    private final boolean workbench;
-+    private final BooleanSupplier current;
-+    private final Supplier<Container> anchor;
++    private BooleanSupplier current;
++    private Supplier<Container> anchor;
++    private boolean preview;
 +    private final Container acknowledged;
 +    private Preparation preparation;
 +
@@ -3610,6 +3617,26 @@ index 0000000000000000000000000000000000000000..6a0d62c6788ec345f2511fdf6eae0cef
 +                () -> owner != null && generation != 0 && inventory.getCurrentContainer() == owner
 +                        && inventory.currentContainerGeneration() == generation,
 +                () -> owner, owner);
++    }
++
++    /** A private read of player slots before any inventory request. It can be claimed only once. */
++    public static PlayerRecipeContext forPreview(final UserConnection user) {
++        final var inventory = Objects.requireNonNull(user.get(InventoryTracker.class));
++        final var context = new PlayerRecipeContext(user, false, () -> inventory.getCurrentContainer() == null,
++                inventory::getInventoryContainer, null);
++        context.preview = true;
++        return context;
++    }
++
++    public void claim(final PlayerRecipeContext opening) {
++        if (!this.preview || opening.preview || opening.workbench || opening.acknowledged != null
++                || opening.inventory != this.inventory || opening.user != this.user) {
++            throw new IllegalStateException("Invalid player recipe preview owner");
++        }
++        opening.requireCurrent();
++        this.preview = false;
++        this.current = opening.current;
++        this.anchor = opening.anchor;
 +    }
 +
 +    /** An installed E-key screen can read cached player slots while its native open is pending. */
@@ -5199,10 +5226,10 @@ index 6b9753420195a058d9f7dc83d9df819c5686d60f..284390ccb52d7856528f07c5129bc8a2
          this.cursorItems = null;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativePlayerRecipeState.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativePlayerRecipeState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f0e841723f222387df959ff86ae41d661363d454
+index 0000000000000000000000000000000000000000..7406b51f8b257aaed0bfbc5372f5074d4f7066ac
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativePlayerRecipeState.java
-@@ -0,0 +1,790 @@
+@@ -0,0 +1,896 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -5288,6 +5315,11 @@ index 0000000000000000000000000000000000000000..f0e841723f222387df959ff86ae41d66
 +/** Retains the installed player/workbench model without granting it item-request ownership. */
 +public final class NativePlayerRecipeState extends StoredObject {
 +
++    private volatile boolean previewRequested;
++    private boolean joinAttempted;
++    private long joinInventoryRevision;
++    private Pending pending;
++    private volatile NativePlayerInventoryMessage preview;
 +    private long opening;
 +    private PlayerRecipeContext context;
 +    private PlayerRecipeModel model;
@@ -5313,11 +5345,94 @@ index 0000000000000000000000000000000000000000..f0e841723f222387df959ff86ae41d66
 +        if (this.opening == opening && this.model() != null) {
 +            return;
 +        }
-+        this.begin(PlayerRecipeContext.forPlayerOpening(this.user(), this.user().get(PlayerInventoryScreenTracker.class), opening));
-+        this.opening = opening;
++        final var context = PlayerRecipeContext.forPlayerOpening(this.user(), this.user().get(PlayerInventoryScreenTracker.class), opening);
++        final var pending = this.pending;
++        final var preview = this.preview;
++        this.joinAttempted = true;
++        this.pending = null;
++        this.preview = null;
++        if (pending != null && pending.state.context.isCurrent() && pending.recipes == this.user().get(CraftingDataTracker.class)
++                && pending.state.catalog == this.user().get(ItemRewriter.class).creativeCatalog()
++                && pending.state.inputs.equals(this.inputs(context, this.user().get(InventoryOptionsStorage.class).inventoryOptions()))
++                && pending.program == this.user().get(ResourcePackStorage.class).getJsonUiProgram()
++                && preview.context() == this.user().get(ResourcePackStorage.class).getUiContextGeneration()
++                && Objects.equals(pending.state.armorHidden, this.armorHidden(context))
++                && Arrays.equals(this.query, pending.state.query)) {
++            this.clear();
++            pending.state.context.claim(context);
++            this.context = pending.state.context;
++            this.model = pending.state.model;
++            this.catalog = pending.state.catalog;
++            this.preferences = pending.state.preferences;
++            this.inputs = pending.state.inputs;
++            this.armorHidden = pending.state.armorHidden;
++            this.opening = opening;
++            // Publish under the actual request now. The screen still waits for the server's open acknowledgment.
++            this.publish(preview);
++        } else {
++            this.begin(context);
++            this.opening = opening;
++        }
++    }
++
++    /**
++     * The local client requests a preview once it has installed the world and player inventory.
++     * Recipe reads stay on the connection thread. Until it has a snapshot the client can poll without blocking.
++     */
++    public NativePlayerInventoryMessage requestPreview() {
++        if (!this.previewRequested) {
++            this.previewRequested = true;
++        }
++        return this.preview;
++    }
++
++    private void prepareJoin() {
++        if (this.joinAttempted || !this.previewRequested || !this.actionsAdvertised) {
++            return;
++        }
++        final var screens = this.user().get(PlayerInventoryScreenTracker.class);
++        final var items = this.user().get(ItemRewriter.class);
++        final var recipes = this.user().get(CraftingDataTracker.class);
++        final var entities = this.user().get(EntityTracker.class);
++        if (screens == null || !screens.deferredEnabled() || items == null || items.creativeCatalog().entries().isEmpty()
++                || recipes == null || recipes.catalogRevision() == 0 || entities == null || entities.getClientPlayer() == null
++                || !entities.getClientPlayer().isInitiallySpawned() || this.user().get(InventoryTracker.class).getCurrentContainer() != null) {
++            return;
++        }
++        // Spawn can precede the saved inventory. Wait for a server update and one tick without
++        // changes so that the client can also receive the corresponding slot and recipe packets.
++        final long revision = this.user().get(InventoryTracker.class).getInventoryContainer().serverRevision();
++        if (revision == 0 || revision != this.joinInventoryRevision) {
++            this.joinInventoryRevision = revision;
++            return;
++        }
++        this.joinAttempted = true;
++        if (GameTypeRewriter.isCreativeMode(entities.getClientPlayer().gameType(), this.user().get(GameSessionStorage.class).getLevelGameType())) {
++            return;
++        }
++        // Keep all mutable recipe reads on the inventory tick. Never send an open or expose this model to actions.
++        try {
++            final var pending = new NativePlayerRecipeState(this.user());
++            pending.begin(PlayerRecipeContext.forPreview(this.user()));
++            pending.model.prepare();
++            try {
++                pending.refreshCollections();
++                final var snapshot = pending.snapshot(0);
++                final var resources = this.user().get(ResourcePackStorage.class);
++                this.preview = new NativePlayerInventoryMessage(resources.getUiContextGeneration(), 0, 1, 0, 1,
++                        GsonUtil.getGson().toJson(snapshot.state), snapshot.items);
++                this.pending = new Pending(pending, recipes, resources.getJsonUiProgram());
++            } finally {
++                pending.model.release();
++            }
++        } catch (final RuntimeException unsupported) {
++            ViaBedrock.getPlatform().getLogger().log(Level.FINE, "Unable to prepare player recipes during join", unsupported);
++        }
 +    }
 +
 +    public void containerOpened(final Container container) {
++        this.pending = null;
++        this.preview = null;
 +        if (!this.user().get(PlayerInventoryScreenTracker.class).enabled()) {
 +            this.clear();
 +        } else if (container instanceof CraftingTableContainer) {
@@ -5380,18 +5495,20 @@ index 0000000000000000000000000000000000000000..f0e841723f222387df959ff86ae41d66
 +        this.refreshCapability();
 +        final var model = this.model();
 +        if (model == null) {
++            this.prepareJoin();
 +            return;
 +        }
 +        // Nothing changes the inventory, recipes or rules during one tick, so every row reads one source capture.
 +        model.prepare();
 +        try {
-+            this.prepared();
++            this.refreshCollections();
++            this.publish(null);
 +        } finally {
 +            model.release();
 +        }
 +    }
 +
-+    private void prepared() {
++    private void refreshCollections() {
 +        final var items = this.user().get(ItemRewriter.class);
 +        final var preferences = this.user().get(InventoryOptionsStorage.class).inventoryOptions();
 +        if (items.creativeCatalog() != this.catalog) {
@@ -5404,22 +5521,12 @@ index 0000000000000000000000000000000000000000..f0e841723f222387df959ff86ae41d66
 +            this.model.reinstallPolicies(preferences.filtering());
 +        }
 +        this.preferences = preferences;
-+        final var rules = this.user().get(GameRulesStorage.class);
-+        final var player = this.user().get(EntityTracker.class).getClientPlayer();
-+        final var session = this.user().get(GameSessionStorage.class);
-+        // A missing value means the eye control is unavailable. A visibility change does not invalidate recipes.
-+        final Boolean hidden = !this.context.workbench() && rules != null && Boolean.TRUE.equals(rules.getGameRule("invisibleArmor"))
-+                ? player.entityFlags().contains(ActorFlags.HIDE_ARMOR) : null;
++        final Boolean hidden = this.armorHidden(this.context);
 +        if (!Objects.equals(hidden, this.armorHidden)) {
 +            this.armorHidden = hidden;
 +            this.presentationDirty = true;
 +        }
-+        final var inputs = new Inputs(this.context.sources(true), this.context.recipeTags(this.user().get(CraftingDataTracker.class)),
-+                this.user().get(CraftingDataTracker.class).catalogRevision(),
-+                this.user().get(EntityTracker.class).getClientPlayer().abilities().getBooleanValue(AbilitiesIndex.Instabuild),
-+                rules != null && Boolean.TRUE.equals(rules.getGameRule("recipesUnlock")),
-+                rules != null && Boolean.TRUE.equals(rules.getGameRule("doLimitedCrafting")), preferences,
-+                player.gameType(), session == null ? null : session.getLevelGameType());
++        final var inputs = this.inputs(this.context, preferences);
 +        if (!Objects.equals(this.inputs, inputs)) {
 +            if (this.inputs != null && (this.inputs.recipes != inputs.recipes || this.inputs.gameType != inputs.gameType
 +                    || this.inputs.levelGameType != inputs.levelGameType)) {
@@ -5434,7 +5541,26 @@ index 0000000000000000000000000000000000000000..f0e841723f222387df959ff86ae41d66
 +        if (this.model.settle(preferences.leftTab())) {
 +            this.presentationDirty = true;
 +        }
-+        this.publish();
++    }
++
++    private Boolean armorHidden(final PlayerRecipeContext context) {
++        final var rules = this.user().get(GameRulesStorage.class);
++        final var player = this.user().get(EntityTracker.class).getClientPlayer();
++        // A missing value means the eye control is unavailable. A visibility change does not invalidate recipes.
++        return !context.workbench() && rules != null && Boolean.TRUE.equals(rules.getGameRule("invisibleArmor"))
++                ? player.entityFlags().contains(ActorFlags.HIDE_ARMOR) : null;
++    }
++
++    private Inputs inputs(final PlayerRecipeContext context, final InventoryOptions preferences) {
++        final var rules = this.user().get(GameRulesStorage.class);
++        final var player = this.user().get(EntityTracker.class).getClientPlayer();
++        final var session = this.user().get(GameSessionStorage.class);
++        return new Inputs(context.sources(true), context.recipeTags(this.user().get(CraftingDataTracker.class)),
++                this.user().get(CraftingDataTracker.class).catalogRevision(),
++                player.abilities().getBooleanValue(AbilitiesIndex.Instabuild),
++                rules != null && Boolean.TRUE.equals(rules.getGameRule("recipesUnlock")),
++                rules != null && Boolean.TRUE.equals(rules.getGameRule("doLimitedCrafting")), preferences,
++                player.gameType(), session == null ? null : session.getLevelGameType());
 +    }
 +
 +    public boolean actionsEnabled() {
@@ -5446,8 +5572,8 @@ index 0000000000000000000000000000000000000000..f0e841723f222387df959ff86ae41d66
 +                && this.user().getProtocolInfo().getClientState() == State.PLAY;
 +    }
 +
-+    /** Invoked on the same inventory tick after source and retained-collection updates. */
-+    private void publish() {
++    /** Publish only after validating the preview or refreshing the active collections. */
++    private void publish(final NativePlayerInventoryMessage preview) {
 +        if (!this.actionsEnabled() || this.publicationFailed || !this.model.collections().settled()) {
 +            return;
 +        }
@@ -5461,15 +5587,20 @@ index 0000000000000000000000000000000000000000..f0e841723f222387df959ff86ae41d66
 +            return;
 +        }
 +        try {
-+            final var snapshot = this.snapshot(generation);
 +            final int menuId = this.context.workbench() ? Byte.toUnsignedInt(inventory.getCurrentContainer().javaContainerId()) : 0;
 +            final int uiContext = resources.getUiContextGeneration();
 +            if (uiContext == 0 || !new PlayerInventoryUi(program).presents(this.context.workbench())) {
 +                throw new IllegalArgumentException("Missing authored player inventory host");
 +            }
-+            final var message = new NativePlayerInventoryMessage(uiContext, menuId, this.opening, generation,
-+                    this.publication == null ? 1 : Math.incrementExact(this.publication.revision()),
-+                    GsonUtil.getGson().toJson(snapshot.state), snapshot.items, snapshot.craftingPreview);
++            final NativePlayerInventoryMessage message;
++            if (preview != null) {
++                message = new NativePlayerInventoryMessage(uiContext, menuId, this.opening, generation, 1, preview.snapshot(), preview.items());
++            } else {
++                final var snapshot = this.snapshot(generation);
++                message = new NativePlayerInventoryMessage(uiContext, menuId, this.opening, generation,
++                        this.publication == null ? 1 : Math.incrementExact(this.publication.revision()),
++                        GsonUtil.getGson().toJson(snapshot.state), snapshot.items, snapshot.craftingPreview);
++            }
 +            this.context.requireCurrent();
 +            if (this.publication == null || !message.snapshot().equals(this.publication.snapshot())
 +                    || !JavaItems.same(message.items(), this.publication.items())
@@ -5984,6 +6115,8 @@ index 0000000000000000000000000000000000000000..f0e841723f222387df959ff86ae41d66
 +        this.presentationDirty = true;
 +        this.publicationFailed = false;
 +    }
++
++    private record Pending(NativePlayerRecipeState state, CraftingDataTracker recipes, JsonUiProgram program) { }
 +
 +    private record Presentation(PlayerInventoryUi.State state, Map<Integer, Item> items, Map<Integer, Item> craftingPreview) { }
 +
@@ -8378,10 +8511,10 @@ index 0000000000000000000000000000000000000000..b6ff64279a54b27aeacc973032c8647e
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/PlayerRecipeModelTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/PlayerRecipeModelTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..41da30386aa99359c48a607d29bceb75ff8f1c2f
+index 0000000000000000000000000000000000000000..596d49390c8c7f8d58256af9eff4d430ca8010e8
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/PlayerRecipeModelTest.java
-@@ -0,0 +1,796 @@
+@@ -0,0 +1,854 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -8405,6 +8538,8 @@ index 0000000000000000000000000000000000000000..41da30386aa99359c48a607d29bceb75
 +import com.viaversion.viaversion.api.minecraft.item.Item;
 +import com.viaversion.viaversion.util.GsonUtil;
 +import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.protocol.packet.State;
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.protocol.packet.PacketType;
 +import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
@@ -8475,6 +8610,62 @@ index 0000000000000000000000000000000000000000..41da30386aa99359c48a607d29bceb75
 +class PlayerRecipeModelTest {
 +
 +    private static final int IDENTIFIER = 30001;
++
++    @Test
++    void joinSettlesRecipesWithoutOpeningAndRejectsChangedInputs() throws Exception {
++        for (final boolean changed : List.of(false, true)) {
++            final var f = installed(false, false);
++            final var user = f.context.items.user();
++            final var player = user.get(EntityTracker.class).getClientPlayer();
++            when(player.gameType()).thenReturn(GameType.Survival);
++            when(player.isInitiallySpawned()).thenReturn(false);
++            final var session = mock(GameSessionStorage.class);
++            when(session.getLevelGameType()).thenReturn(GameType.Survival);
++            when(user.get(GameSessionStorage.class)).thenReturn(session);
++            final var resources = mock(ResourcePackStorage.class, RETURNS_DEEP_STUBS);
++            when(resources.getTexts().translate(anyString())).thenAnswer(call -> call.getArgument(0));
++            when(resources.getJsonUiProgram()).thenReturn(new ResourcePackStorage(List.of()).getJsonUiProgram());
++            when(resources.getUiContextGeneration()).thenReturn(1);
++            when(user.get(ResourcePackStorage.class)).thenReturn(resources);
++            final var preview = javaItem();
++            doAnswer(call -> preview.copy()).when(f.context.items).javaItem(any(BedrockItem.class));
++            doReturn(true).when(f.screens).deferredEnabled();
++            final var protocol = mock(ProtocolInfo.class);
++            when(user.getProtocolInfo()).thenReturn(protocol);
++            when(protocol.getClientState()).thenReturn(State.PLAY);
++            final var state = spy(f.state);
++            doReturn(true).when(state).actionsEnabled();
++            when(user.get(NativePlayerRecipeState.class)).thenReturn(state);
++            try (var packets = mockStatic(PacketWrapper.class, RETURNS_MOCKS)) {
++                state.tick();
++                assertNull(state.requestPreview());
++                when(player.isInitiallySpawned()).thenReturn(true);
++                state.tick();
++                assertNull(state.requestPreview());
++                f.context.inventory.inventory().getInventoryContainer().markServerUpdate();
++                state.tick();
++                assertNull(state.requestPreview());
++                state.tick();
++                assertNotNull(state.requestPreview());
++                assertNull(state.model());
++                assertNull(state.publication());
++                assertFalse(f.screens.ownsPresentation(1));
++                if (changed) {
++                    user.get(CraftingDataTracker.class).updateUnlockedRecipes(1, List.of());
++                }
++                f.screens.request(new PlayerInventoryScreenRequest(1, true));
++                assertNull(state.requestPreview());
++                final var installed = state.model();
++                assertEquals(!changed, installed.collections().ready());
++                assertEquals(!changed, state.publication() != null);
++                state.tick();
++                assertTrue(installed.collections().ready());
++                assertNotNull(state.publication());
++                f.screens.request(new PlayerInventoryScreenRequest(1, false));
++                assertThrows(IllegalStateException.class, () -> installed.updateQuery("late"));
++            }
++        }
++    }
 +
 +    @Test
 +    @SuppressWarnings("unchecked")

@@ -12,6 +12,30 @@ authoritative changes and sends actions for the current menu.
 
 The Java 26.4.1 slot widget adds the supplied menu origin to each slot. Pass a zero origin because the authored pose already moves the slot into the scene. The previous arguments drew a hotbar item at (149, 996) instead of (8, 142) before that transform, leaving the count visible without its icon.
 
+Resolve and parse deferred survival inventory openings on a worker with
+a separate binding session. Recheck the pending menu, opening token and
+view before installation so late work cannot reopen a closed screen or
+replace newer slot data. Keep item access on the client thread.
+
+Compare visible recipe ranges with the cells the resolver actually built.
+A one-cell catalog already fits the initial window, even when the previous
+catalog had more recipes. Rebuilding that same scene stalled the first frame.
+
+Install the admitted survival screen directly to avoid initializing an
+unused Java recipe book. Keep the ordinary screen for unsupported menus
+and allow creative inventory initialization to redirect as usual.
+
+Prepare the layout, input geometry and visible recipe grid in the same
+detached session. Use measurements from the last layout only as hints.
+Validate each measurement and viewport on the client, and solve again
+when fonts, images or the window changed. Warm slot widgets and the
+translated recipe heading during level loading.
+
+Use the local translator's survival recipe preview to prepare a detached
+screen during join. Consume it once after admission only if the recipe
+view, inventory slots, window ranges, UI context and viewport still agree.
+An early open or a changed inventory follows the ordinary preparation path.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 995186c0f3955ceb9388725c76cd70c046527ff6..e68ec2b81428e9e1d96ff407a288810dcddd2c38 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -1334,10 +1358,10 @@ index 0000000000000000000000000000000000000000..985b2c9849d77600b0ca6fc2fcf79976
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e98aa22e33
+index 0000000000000000000000000000000000000000..b3cc31f36a1c6c8c169078da1e4909acc110c257
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
-@@ -0,0 +1,2858 @@
+@@ -0,0 +1,2897 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1517,7 +1541,7 @@ index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e9
 +    private final Map<NativeUiScene.Node, NativeUiCollectionWindow> windows = new IdentityHashMap<>();
 +    private NativeContainerGeometry geometry;
 +    private List<NativeUiPresentation.Draw> draws = List.of();
-+    private final NativeContainerDraws presentationDraws = new NativeContainerDraws();
++    private NativeContainerDraws presentationDraws = new NativeContainerDraws();
 +    private long previousPresentationRevision = -1;
 +    private Map<Integer, ItemStack> recipePreviews = Map.of();
 +    private Map<Integer, ItemStack> craftingPreview = Map.of();
@@ -1536,7 +1560,7 @@ index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e9
 +    private NativeInventoryItemPresentation.BundleTooltip renderedBundle;
 +    private final Set<Integer> capturedButtons = new HashSet<>();
 +    private final Set<Integer> nativeButtons = new HashSet<>();
-+    private final NativeContainerInput inventoryInput = new NativeContainerInput(this::revealFocus);
++    private NativeContainerInput inventoryInput = new NativeContainerInput(this::revealFocus);
 +    private NativeContainerInput nativeInput = this.inventoryInput;
 +    private boolean helpView;
 +    private NativeUiAnimationLifecycle inventoryLifecycle;
@@ -1724,7 +1748,7 @@ index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e9
 +    private List<ItemStack> previous = List.of();
 +    private ItemStack previousCarried = ItemStack.EMPTY;
 +    private boolean fallingBack;
-+    private final NativeContainerScroll scroll = new NativeContainerScroll();
++    private NativeContainerScroll scroll = new NativeContainerScroll();
 +    private final NativeInventoryFlights flights = new NativeInventoryFlights();
 +    private final Map<Integer, Preview> previews = new HashMap<>();
 +    private final Map<Integer, NativeInventoryFlights.Anchor> anchors = new HashMap<>();
@@ -1853,6 +1877,28 @@ index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e9
 +        return false;
 +    }
 +
++    private boolean warming;
++
++    void warm(final Font font) {
++        this.warming = true;
++        final var viewport = this.nativeViewport();
++        this.prepare(font, viewport.width(), viewport.height());
++        this.updateSlotWidgets();
++        // Exercise the same entrance geometry and local textures as the first visible frame. Never
++        // start a remote image request just to warm the inventory.
++        this.layout(250_000_000L, -1, -1);
++        final var textures = Minecraft.getInstance().getTextureManager();
++        final Set<String> loaded = new HashSet<>();
++        for (final var draw : this.draws) {
++            final var node = draw.box().node();
++            if (!node.type().equals("image") || !node.string("texture_file_system", "path").equals("path")) continue;
++            final String texture = node.string("texture", "");
++            if (texture.isEmpty() || !loaded.add(texture)) continue;
++            final var image = this.images.image(node);
++            if (image != null) textures.getTexture(image.id());
++        }
++    }
++
 +    void prepare(final Font font, final int width, final int height) {
 +        this.prepared = null;
 +        this.width = width;
@@ -1958,7 +2004,7 @@ index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e9
 +        if (this.logical != null && !this.logical.received())
 +            throw new IllegalStateException("Logical native inventory contents are unavailable");
 +        this.renderer.reset();
-+        this.showTags = this.showTags();
++        this.showTags = showTags(this.owner);
 +        if (this.authoredController()) this.tooltipData(NativeInventorySourceState.CURSOR);
 +        else NativeInventoryItemPresentation.requireTooltip(this.menu.getCarried());
 +        if (this.presentation instanceof NativeContainerPresentation container && container.kind() == ContainerUi.Kind.SMITHING_TABLE)
@@ -2072,8 +2118,12 @@ index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e9
 +            this.windowScene = this.scene;
 +            this.windows.clear();
 +        }
-+        return player.windows(NativeUiCollectionWindow.visible(this.root, focused,
-+                node -> this.windows.computeIfAbsent(node, NativeUiCollectionWindow::from)));
++        final var visible = NativeUiCollectionWindow.visible(this.root, focused,
++                node -> this.windows.computeIfAbsent(node, NativeUiCollectionWindow::from));
++        // A seed from a longer catalog is clamped by the resolver. Compare the cells actually present
++        // before rebuilding the whole scene for a range that already fits.
++        final boolean changed = player.windows(visible);
++        return changed && this.windows.values().stream().anyMatch(window -> !window.range().equals(visible.get(window.key())));
 +    }
 +
 +    private void refreshScene(final List<ContainerUi.Slot> slots, final long instant) {
@@ -2105,7 +2155,7 @@ index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e9
 +        final boolean help = this.helping();
 +        final boolean enteringHelp = help && !this.helpView;
 +        if (help) NativeInventoryHelpText.resolve(resolved, this::nativeHelpKey);
-+        this.scene = NativeUiScene.parse(resolved, RENDERERS).root();
++        this.scene = frame.prepared() != null ? frame.prepared().scene : NativeUiScene.parse(resolved, RENDERERS).root();
 +        final Map<Source, Integer> sourceSlots = new HashMap<>();
 +        this.tooltipSlots(this.scene, sourceSlots);
 +        this.tooltipSlots = Map.copyOf(sourceSlots);
@@ -2126,7 +2176,25 @@ index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e9
 +        }
 +        if (this.scene.flag("close_on_player_hurt", false) && this.scene.number("native_hurt_policy", 0) != 1)
 +            throw new IllegalArgumentException("Native player-hurt screen policy is unavailable");
-+        if (this.lifecycle == null) {
++        final var opening = frame.prepared();
++        if (opening != null && this.lifecycle == null && !help) {
++            this.animationStarted = instant;
++            this.lifecycle = opening.lifecycle;
++            opening.input.bindFocus(this::revealFocus);
++            this.nativeInput = this.inventoryInput = opening.input;
++            this.scroll = opening.scroll;
++            if (opening.attach(this.renderer, this.width, this.height)) {
++                this.renderer.prepare(this.scene);
++                this.selectedCursorRoots.addAll(opening.selected);
++                this.cursor(this.scene, false, false);
++                this.cursorPlacement = opening.cursorPlacement;
++                this.presentationDraws = opening.draws;
++                this.solver = opening.solver;
++                this.root = opening.root;
++                this.finishLayout(0, -1, -1);
++                return;
++            }
++        } else if (this.lifecycle == null) {
 +            this.animationStarted = instant;
 +            this.lifecycle = new NativeUiAnimationLifecycle(this.scene);
 +            this.lifecycle.animations().event(this.scene, "screen.entrance_push", 0);
@@ -2217,25 +2285,27 @@ index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e9
 +        this.renderer.prepare(this.scene);
 +        this.cursorPlacement = false;
 +        this.selectedCursorRoots.clear();
-+        this.selectedCursorNodes(this.scene);
++        NativeOpeningLayout.selectedCursorNodes(this.scene, this.selectedCursorRoots);
 +        // Boxes mirror the scene's nodes, so cursor-following controls are known before placement.
 +        this.vanillaCursor.clear();
 +        this.cursor(this.scene, false, false);
 +        final var cursor = new NativeUiCursorPlacement((float) this.pointerX, (float) this.pointerY, true);
-+        this.solver = new NativeUiLayout(this.renderer, animations);
-+        this.solvedScene = this.scene;
-+        this.solvedWidth = this.width;
-+        this.solvedHeight = this.height;
++        final var metrics = this.warming ? new NativeOpeningLayout.Metrics(this.renderer) : null;
++        this.solver = new NativeUiLayout(metrics == null ? this.renderer : metrics, animations);
 +        this.root = this.solver.layout(this.scene, this.width, this.height, this.scroll.offsets(this.scene), node -> {
-+            if (this.selectedCursorRoots.contains(node)) {
-+                this.cursorPlacement = true;
-+                return cursor;
-+            }
-+            if (!node.string("renderer", "").equals("bundle_tooltip_renderer") || node.children().stream()
-+                    .noneMatch(child -> child.flag("visible", true) && !child.flag("ignored", false))) return null;
++            if (!NativeOpeningLayout.follows(node, this.selectedCursorRoots)) return null;
 +            this.cursorPlacement = true;
 +            return cursor;
 +        });
++        if (metrics != null) metrics.publish();
++        this.finishLayout(now, pointerX, pointerY);
++    }
++
++    private void finishLayout(final long now, final double pointerX, final double pointerY) {
++        final var animations = this.lifecycle.animations();
++        this.solvedScene = this.scene;
++        this.solvedWidth = this.width;
++        this.solvedHeight = this.height;
 +        this.nativeInput.takeVisualChanges();
 +        animations.takeMoved();
 +        animations.takeResized();
@@ -2614,8 +2684,8 @@ index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e9
 +        }
 +    }
 +
-+    private Boolean showTags() {
-+        if (!(this.owner.getConnection() instanceof IConnection connection)) return null;
++    static Boolean showTags(final ClientPacketListener owner) {
++        if (!(owner.getConnection() instanceof IConnection connection)) return null;
 +        final var user = connection.viaFabricPlus$getUserConnection();
 +        final var storage = user == null ? null : user.get(GameRulesStorage.class);
 +        final Object rule = storage == null ? null : storage.getGameRule("showTags");
@@ -2674,7 +2744,7 @@ index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e9
 +        // Menu data, such as the beacon's pyramid level, changes without a slot update.
 +        if (!changed && this.beacon() && this.menu instanceof BeaconMenu beacon && this.presentation instanceof NativeContainerPresentation container)
 +            changed = !container.data().equals(this.beaconData(beacon));
-+        return changed || !Objects.equals(this.showTags, this.showTags()) || this.images.revision() != this.imageRevision;
++        return changed || !Objects.equals(this.showTags, showTags(this.owner)) || this.images.revision() != this.imageRevision;
 +    }
 +
 +    private void refreshSafely() {
@@ -3037,13 +3107,6 @@ index 0000000000000000000000000000000000000000..a7d474cd40339322e18280ef226166e9
 +                        () -> graphics.item(frame.stack(), 0, 0));
 +            } finally { graphics.pose().popMatrix(); }
 +        }
-+    }
-+
-+    private boolean selectedCursorNodes(final NativeUiScene.Node node) {
-+        boolean selected = node.has("inventory_selected_slot");
-+        for (final var child : node.children()) selected |= this.selectedCursorNodes(child);
-+        if (selected && node.flag("follows_cursor", false)) this.selectedCursorRoots.add(node);
-+        return selected;
 +    }
 +
 +    private void cursor(final NativeUiScene.Node node, final boolean inherited, final boolean selectedParent) {
@@ -4817,10 +4880,10 @@ index 0000000000000000000000000000000000000000..9ab99ad86fd2896e444c1cc487795829
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativePlayerInventory.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativePlayerInventory.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368d20f2f7c
+index 0000000000000000000000000000000000000000..99a7fd1bf5f4f8e700480f5eb490027de0b4407a
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativePlayerInventory.java
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,340 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -4848,10 +4911,15 @@ index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368
 +import com.viaversion.viafabricplus.bedrock.appearance.BedrockInventorySounds;
 +import com.viaversion.viafabricplus.bedrock.creative.BedrockCreativeCatalog;
 +import com.viaversion.viafabricplus.bedrock.screen.ui.BedrockUiContext;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiViewport;
 +import com.viaversion.viaversion.util.GsonUtil;
++import com.viaversion.viafabricplus.injection.access.core.IConnection;
++import java.util.ArrayList;
 +import java.util.HashMap;
 +import java.util.List;
 +import java.util.Map;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.ForkJoinPool;
 +import java.util.concurrent.atomic.AtomicBoolean;
 +import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
@@ -4859,6 +4927,7 @@ index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368
 +import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
 +import net.minecraft.client.Minecraft;
 +import net.minecraft.client.gui.screens.LevelLoadingScreen;
++import net.minecraft.client.gui.screens.Screen;
 +import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 +import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
 +import net.minecraft.client.gui.screens.inventory.InventoryScreen;
@@ -4869,8 +4938,11 @@ index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368
 +import net.raphimc.viabedrock.api.model.NativePlayerInventoryAction;
 +import net.raphimc.viabedrock.api.model.NativeBundleAction;
 +import net.raphimc.viabedrock.api.model.NativePlayerInventoryMessage;
++import net.raphimc.viabedrock.api.resourcepack.ui.ContainerUi;
 +import net.raphimc.viabedrock.api.resourcepack.ui.PlayerInventoryUi;
 +import net.raphimc.viabedrock.protocol.model.InventoryOptions;
++import net.raphimc.viabedrock.protocol.storage.NativePlayerRecipeState;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +
 +/** Direct and proxy routes use the same typed snapshots and exact installed-screen owner. */
 +final class BedrockNativePlayerInventory {
@@ -4882,6 +4954,8 @@ index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368
 +    private static long retiredOpening;
 +    private static long retiredGeneration;
 +    private static int warmedGeneration;
++    private static NativePlayerPresentation joinPreview;
++    private static boolean awaitingPreview;
 +    private static final NativeWorkbenchWait<AbstractContainerMenu> WORKBENCH = new NativeWorkbenchWait<>(20);
 +
 +    private BedrockNativePlayerInventory() {}
@@ -4897,6 +4971,7 @@ index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368
 +        ClientPlayConnectionEvents.INIT.register((listener, client) -> {
 +            clear();
 +            owner = listener;
++            awaitingPreview = true;
 +            ClientPlayNetworking.registerReceiver(NativePlayerInventoryPayload.TYPE,
 +                    (payload, context) -> client.execute(() -> accept(listener, payload.message())));
 +            ClientPlayNetworking.registerReceiver(NativePlayerInventoryResultPayload.TYPE, (payload, context) -> client.execute(() -> {
@@ -4912,14 +4987,33 @@ index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368
 +        ClientTickEvents.END_CLIENT_TICK.register(BedrockNativePlayerInventory::warm);
 +    }
 +
-+    /**
-+     * Builds and discards one empty inventory presentation behind the join loading screen. The first real open
-+     * otherwise pays for loading the presentation classes and resolving the authored inventory scene while a frame
-+     * waits; native Bedrock shows no stall there. The scene sends nothing to the server and never becomes current.
-+     */
++    /** The local translator exposes a detached recipe snapshot after spawn, never an installed menu. */
++    private static void prepareJoin(final Minecraft client) {
++        if (!(owner.getConnection() instanceof IConnection connection)) return;
++        final var user = connection.viaFabricPlus$getUserConnection();
++        final var recipes = user == null ? null : user.get(NativePlayerRecipeState.class);
++        final var hint = recipes == null ? null : recipes.requestPreview();
++        if (hint == null) return;
++        awaitingPreview = false;
++        if (hint.context() != BedrockUiContext.generation()) return;
++        try {
++            final Map<Integer, ItemStack> items = new HashMap<>();
++            hint.items().forEach((id, item) -> items.put(id, BedrockCreativeCatalog.toNative(item, client.player.registryAccess())));
++            final var preview = new NativePlayerPresentation(hint, items, Map.of(), System::nanoTime);
++            prepare(preview, client.player.inventoryMenu, null);
++            joinPreview = preview;
++        } catch (final RuntimeException unsupported) {
++            ViaFabricPlusBedrock.impl().logger().debug("Unable to prepare the joining player's recipes", unsupported);
++        }
++    }
++
 +    private static void warm(final Minecraft client) {
-+        if (!(client.gui.screen() instanceof LevelLoadingScreen) || client.player == null || owner == null
++        final boolean loading = client.gui.screen() instanceof LevelLoadingScreen;
++        if ((!loading && !awaitingPreview) || client.player == null || owner == null
 +                || client.getConnection() != owner || !BedrockNativeContainers.enabled()) return;
++        // The level loading screen can still precede the saved hotbar and recipe unlocks.
++        if (awaitingPreview && client.gui.screen() == null && client.level != null) prepareJoin(client);
++        if (!loading) return;
 +        final int generation = BedrockUiContext.generation();
 +        if (generation == 0 || generation == warmedGeneration || BedrockUiContext.program(generation) == null) return;
 +        warmedGeneration = generation;
@@ -4928,7 +5022,10 @@ index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368
 +        BedrockNativeContainerScreen screen = null;
 +        NativePlayerPresentation warmup = null;
 +        try {
-+            final var state = new PlayerInventoryUi.State(false, false, 2, 2, 5, 2, true, "", "Recipes", "Crafting",
++            final var user = ((IConnection) owner.getConnection()).viaFabricPlus$getUserConnection();
++            final var texts = user.get(ResourcePackStorage.class).getTexts();
++            final var state = new PlayerInventoryUi.State(false, false, 2, 2, 5, 2, false, "",
++                    texts.translate("craftingScreen.tab.allRecipes"), texts.translate("container.crafting"),
 +                    List.of(0, 0, 0, 0), List.of(), "", -1);
 +            final var message = new NativePlayerInventoryMessage(generation, client.player.inventoryMenu.containerId, 1, 0, 1,
 +                    GsonUtil.getGson().toJson(state), Map.of());
@@ -4936,7 +5033,7 @@ index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368
 +            final var ordinary = new InventoryScreen(client.player);
 +            screen = new BedrockNativeContainerScreen(owner, ordinary, client.player.getInventory(), ordinary.getTitle(), warmup,
 +                    false, 1, System::nanoTime, preparing::get);
-+            screen.prepare(client.font, screen.nativeViewport().width(), screen.nativeViewport().height());
++            screen.warm(client.font);
 +        } catch (final RuntimeException unsupported) {
 +            ViaFabricPlusBedrock.impl().logger().debug("Native player inventory warm-up failed", unsupported);
 +        } finally {
@@ -4949,6 +5046,8 @@ index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368
 +    private static void clear() {
 +        if (presentation != null) presentation.retire();
 +        presentation = null;
++        awaitingPreview = false;
++        joinPreview = null;
 +        retainedQuery = null;
 +        menu = null;
 +        owner = null;
@@ -4997,6 +5096,37 @@ index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368
 +        }
 +    }
 +
++    private static CompletableFuture<?> prepare(final NativePlayerPresentation active, final AbstractContainerMenu menu,
++                                                final NativePlayerPresentation preview) {
++        final Boolean tags = BedrockNativeContainerScreen.showTags(owner);
++        final List<ContainerUi.Slot> slots = new ArrayList<>();
++        for (final var slot : menu.slots) slots.add(new ContainerUi.Slot(slots.size(),
++                NativeInventoryItemPresentation.values(slot.getItem(), false, tags)));
++        final var cursor = NativeInventoryItemPresentation.values(menu.getCarried(), true, tags);
++        return active.prepareOpening(slots, cursor, tags, NativeUiViewport.current(), ForkJoinPool.commonPool(), preview);
++    }
++
++    static boolean prepareOpening(final ClientPacketListener listener, final long opening, final Runnable admit) {
++        final var active = presentation;
++        if (active == null || active.message().opening() != opening || !current(listener, menu)
++                || active.state().workbench() || active.state().creative() || !BedrockNativeContainers.enabled()) return false;
++        final var client = Minecraft.getInstance();
++        try {
++            awaitingPreview = false;
++            final var preview = joinPreview;
++            joinPreview = null;
++            prepare(active, menu, preview)
++                    .whenComplete((result, failure) -> client.execute(() -> {
++                        if (failure != null) ViaFabricPlusBedrock.impl().logger().debug("Inventory preparation failed", failure);
++                        admit.run();
++                    }));
++            return true;
++        } catch (final RuntimeException unsupported) {
++            ViaFabricPlusBedrock.impl().logger().debug("Unable to prepare the player inventory", unsupported);
++            return false;
++        }
++    }
++
 +    /** Whether an ordinary crafting screen should stay undrawn while its authored workbench presentation is due. */
 +    static boolean awaitingWorkbench(final AbstractContainerScreen<?> ordinary, final long now) {
 +        final var client = Minecraft.getInstance();
@@ -5005,15 +5135,19 @@ index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368
 +                && WORKBENCH.hides(ordinary.getMenu(), now);
 +    }
 +
-+    /** Replaces the installed ordinary screen with the current presentation; runs every tick and on deferred admission. */
 +    static void present(final Minecraft client) {
++        present(client, client.gui.screen());
++    }
++
++    /** The requested inventory can still be pending when the server confirms the opening. */
++    static void present(final Minecraft client, final Screen requested) {
 +        final var active = presentation;
 +        if (active == null || !BedrockNativeContainers.enabled()) return;
 +        if (!current(owner, menu) || active.expired()) {
 +            retire(active);
 +            return;
 +        }
-+        if (!(client.gui.screen() instanceof AbstractContainerScreen<?> displayed)) return;
++        if (!(requested instanceof AbstractContainerScreen<?> displayed)) return;
 +        if (displayed instanceof BedrockNativeContainerScreen nativeScreen && nativeScreen.presents(active)) return;
 +        AbstractContainerScreen<?> ordinary = displayed instanceof BedrockNativeContainerScreen nativeScreen ? nativeScreen.original() : displayed;
 +        if (!active.state().workbench() && displayed instanceof CreativeModeInventoryScreen) {
@@ -5092,10 +5226,10 @@ index 0000000000000000000000000000000000000000..71ee3673b455b422d33e02b51974d368
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockPlayerInventory.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockPlayerInventory.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..648e5043224c13f6782c84d21174d27ec8dd155d
+index 0000000000000000000000000000000000000000..57d72e1cce027c9b0eefe85b616037844ae4f278
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockPlayerInventory.java
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,178 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -5130,6 +5264,7 @@ index 0000000000000000000000000000000000000000..648e5043224c13f6782c84d21174d27e
 +import net.minecraft.client.gui.screens.Screen;
 +import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 +import net.minecraft.client.gui.screens.inventory.CreativeModeInventoryScreen;
++import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 +import net.minecraft.client.multiplayer.ClientPacketListener;
 +import net.minecraft.world.inventory.AbstractContainerMenu;
 +import net.raphimc.viabedrock.api.BedrockProtocolVersion;
@@ -5213,14 +5348,29 @@ index 0000000000000000000000000000000000000000..648e5043224c13f6782c84d21174d27e
 +        final var client = Minecraft.getInstance();
 +        if (client.getConnection() != owner || client.player == null || client.gui.screen() != null
 +                || SCREENS.opening(owner, client.player.inventoryMenu) != opening) return;
++        if (SCREENS.pending(owner) && BedrockNativePlayerInventory.prepareOpening(owner, opening, () -> install(owner, opening))) return;
++        install(owner, opening);
++    }
++
++    private static void install(final ClientPacketListener owner, final long opening) {
++        final var client = Minecraft.getInstance();
++        if (client.getConnection() != owner || client.player == null || client.gui.screen() != null
++                || SCREENS.opening(owner, client.player.inventoryMenu) != opening) return;
 +        final var screen = SCREENS.ready(owner, opening);
 +        if (screen == null) return;
-+        // InventoryScreen can redirect to Creative during init before setScreen returns.
 +        admitting = true;
-+        try { client.gui.setScreen(screen); }
-+        finally { admitting = false; }
-+        // ViaBedrock sends ready after the native presentation, so it replaces the screen before a Java frame draws.
-+        BedrockNativePlayerInventory.present(client);
++        try {
++            // Avoid initializing the Java recipe book just to replace it in the same frame.
++            // Creative still needs InventoryScreen.init to redirect to the creative menu.
++            if (screen instanceof InventoryScreen && !client.player.hasInfiniteMaterials()) {
++                BedrockNativePlayerInventory.present(client, screen);
++                if (client.gui.screen() != null) return;
++            }
++            client.gui.setScreen(screen);
++            BedrockNativePlayerInventory.present(client);
++        } finally {
++            admitting = false;
++        }
 +    }
 +
 +    private static void send(final PlayerInventoryScreenRequest request) {
@@ -5428,6 +5578,34 @@ index 0000000000000000000000000000000000000000..ec5a477cf6c0c6da01bc1bf054f1fc68
 +        return true;
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerInput.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerInput.java
+index f26fe54340e17825ea4c3bb168e415d8e71bbba5..0a1cf3e6f9eee75bb895392c17004e9ad15bfebf 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerInput.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerInput.java
+@@ -47,7 +47,7 @@ import java.util.function.Consumer;
+ final class NativeContainerInput {
+     private final NativeUiInputRouter<List<Identity>> router = new NativeUiInputRouter<>();
+     private final NativeUiFocus.History history = new NativeUiFocus.History();
+-    private final Consumer<NativeUiScene.Node> revealFocus;
++    private Consumer<NativeUiScene.Node> revealFocus;
+     private Map<List<Identity>, Entry> entries = Map.of();
+     private Map<List<Identity>, NativeUiScene.Node> nodes = Map.of();
+     private Map<NativeUiScene.Node, Entry> indexed = Map.of();
+@@ -63,7 +63,14 @@ final class NativeContainerInput {
+     private boolean initialized;
+     private long toggleRevision;
+ 
++    // A worker can collect controls and geometry before there is a screen to reveal a focused slot.
++    NativeContainerInput() {}
++
+     NativeContainerInput(final Consumer<NativeUiScene.Node> revealFocus) {
++        this.bindFocus(revealFocus);
++    }
++
++    void bindFocus(final Consumer<NativeUiScene.Node> revealFocus) {
+         this.revealFocus = Objects.requireNonNull(revealFocus);
+     }
+ 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerPending.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerPending.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..4d0ff112d655f756a38920fab5f700072a80b288
@@ -6277,6 +6455,23 @@ index 0000000000000000000000000000000000000000..a33f7961f599f006928e8daec1a7e0fa
 +        this.revision++;
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeInventoryPresentation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeInventoryPresentation.java
+index d965ba91eab5b1a82b5b042914b25b111d7dd74f..c214e5f39bacec00600a5b7f2f3c57c8ce9927fc 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeInventoryPresentation.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeInventoryPresentation.java
+@@ -45,10 +45,10 @@ sealed interface NativeInventoryPresentation permits NativeContainerPresentation
+     long revision();
+ 
+     record Frame(JsonObject scene, int containerSlots, Map<Integer, ItemStack> recipes, Map<Integer, Set<String>> recipeActions,
+-                 Map<Integer, ItemStack> craftingPreview) {
++                 Map<Integer, ItemStack> craftingPreview, NativeOpeningLayout prepared) {
+         public Frame(final JsonObject scene, final int containerSlots, final Map<Integer, ItemStack> recipes,
+                      final Map<Integer, Set<String>> recipeActions) {
+-            this(scene, containerSlots, recipes, recipeActions, Map.of());
++            this(scene, containerSlots, recipes, recipeActions, Map.of(), null);
+         }
+ 
+         public Frame {
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeLogicalContents.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeLogicalContents.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..414f76586d465043f98252e8fe6967117c1aa25f
@@ -6375,6 +6570,377 @@ index 0000000000000000000000000000000000000000..414f76586d465043f98252e8fe696711
 +        @Override public boolean mayPickup(final Player player) { return false; }
 +    }
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeOpeningLayout.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeOpeningLayout.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..82df58c5a42004ac77c93b7ad09a06bf95bda497
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeOpeningLayout.java
+@@ -0,0 +1,157 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen.container;
++
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiAnimationLifecycle;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiCollectionWindow;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiCursorPlacement;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiLayout;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiLayout.Size;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiScene;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiViewport;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.IdentityHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import net.raphimc.viabedrock.api.resourcepack.ui.UiBindings;
++
++/** Detached first layout. The worker never reads Minecraft's font, texture manager or window. */
++final class NativeOpeningLayout {
++    final NativeUiScene.Node scene;
++    final Map<Integer, Set<String>> recipeActions = new HashMap<>();
++    final Set<Integer> recipeIds = new HashSet<>();
++    final NativeUiAnimationLifecycle lifecycle;
++    final NativeContainerInput input = new NativeContainerInput();
++    final NativeContainerDraws draws = new NativeContainerDraws();
++    final NativeContainerScroll scroll = new NativeContainerScroll();
++    final Set<NativeUiScene.Node> selected = Collections.newSetFromMap(new IdentityHashMap<>());
++    final NativeUiLayout solver;
++    final NativeUiLayout.Box root;
++    boolean cursorPlacement;
++    private final NativeUiViewport viewport;
++    private final Metrics metrics = new Metrics(null);
++
++    NativeOpeningLayout(final NativeUiScene.Node scene, final NativeUiViewport viewport) {
++        this.scene = scene;
++        this.viewport = viewport;
++        this.lifecycle = new NativeUiAnimationLifecycle(scene);
++        this.lifecycle.animations().event(scene, "screen.entrance_push", 0);
++        this.lifecycle.advance(0);
++        this.input.prepare(scene);
++        selectedCursorNodes(scene, this.selected);
++        final var cursor = new NativeUiCursorPlacement(-1, -1, true);
++        this.solver = new NativeUiLayout(this.metrics, this.lifecycle.animations());
++        this.root = this.solver.layout(scene, viewport.width(), viewport.height(), this.scroll.offsets(scene), node -> {
++            if (!follows(node, this.selected)) return null;
++            this.cursorPlacement = true;
++            return cursor;
++        });
++    }
++
++    void prepareInput() {
++        final var frame = this.draws.update(this.root, -1, -1, this.lifecycle.animations(), this.input, 0);
++        this.input.layout(this.root, frame, this.viewport.width(), this.viewport.height());
++    }
++
++    Map<String, UiBindings.Window> expandedWindows() {
++        final List<NativeUiCollectionWindow> windows = new ArrayList<>();
++        final var visible = NativeUiCollectionWindow.visible(this.root, null, node -> {
++            final var window = NativeUiCollectionWindow.from(node);
++            windows.add(window);
++            return window;
++        });
++        return windows.stream().anyMatch(window -> !window.range().equals(visible.get(window.key()))) ? visible : null;
++    }
++
++    boolean fits(final NativeUiViewport viewport) {
++        return this.viewport.equals(viewport);
++    }
++
++    boolean attach(final NativeUiLayout.Metrics renderer, final int width, final int height) {
++        return width == this.viewport.width() && height == this.viewport.height() && this.metrics.attach(renderer);
++    }
++
++    static boolean follows(final NativeUiScene.Node node, final Set<NativeUiScene.Node> selected) {
++        return selected.contains(node) || node.string("renderer", "").equals("bundle_tooltip_renderer")
++                && node.children().stream().anyMatch(child -> child.flag("visible", true) && !child.flag("ignored", false));
++    }
++
++    static boolean selectedCursorNodes(final NativeUiScene.Node node, final Set<NativeUiScene.Node> roots) {
++        boolean selected = node.has("inventory_selected_slot");
++        for (final var child : node.children()) selected |= selectedCursorNodes(child, roots);
++        if (selected && node.flag("follows_cursor", false)) roots.add(node);
++        return selected;
++    }
++
++    // Only the last opening's sizes are hints. Check every measurement against the live renderer before
++    // using the boxes, including repeated names, changed translations and reloaded resource packs.
++    static final class Metrics implements NativeUiLayout.Metrics {
++        private record Key(String type, String name, int textHash, float width) {
++            Key(final NativeUiScene.Node node, final float width) {
++                this(node.type(), node.name(), node.type().equals("label") ? node.string("text", "").hashCode() : 0, width);
++            }
++        }
++        private static final Size UNKNOWN = new Size(0, 0);
++        private static volatile Map<Key, Size> hints = Map.of();
++        private final Map<Key, Size> snapshot = hints;
++        private Map<Key, Size> measured = new HashMap<>();
++        private final Map<NativeUiScene.Node, Map<Float, Size>> requests = new IdentityHashMap<>();
++        private NativeUiLayout.Metrics live;
++
++        Metrics(final NativeUiLayout.Metrics live) { this.live = live; }
++
++        @Override
++        public Size intrinsic(final NativeUiScene.Node node) { return this.constrained(node, Float.NaN); }
++
++        @Override
++        public Size constrained(final NativeUiScene.Node node, final float width) {
++            if (this.live != null) {
++                final Size size = Float.isNaN(width) ? this.live.intrinsic(node) : this.live.constrained(node, width);
++                if (this.measured != null) this.measured.put(new Key(node, width), size);
++                return size;
++            }
++            return this.requests.computeIfAbsent(node, _ -> new HashMap<>()).computeIfAbsent(width,
++                    _ -> this.snapshot.getOrDefault(new Key(node, width), UNKNOWN));
++        }
++
++        boolean attach(final NativeUiLayout.Metrics renderer) {
++            this.live = renderer;
++            boolean matches = true;
++            for (final var entry : this.requests.entrySet()) {
++                for (final var request : entry.getValue().entrySet())
++                    matches &= request.getValue().equals(this.constrained(entry.getKey(), request.getKey()));
++            }
++            this.requests.clear();
++            this.publish();
++            return matches;
++        }
++
++        void publish() {
++            hints = Map.copyOf(this.measured);
++            this.measured = null;
++        }
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentation.java
+index fc39409f3a6347fc1d5b3571d13ea594e1267cee..23d8775bc63079f3bb48680c9a0ef2e4b405dc91 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentation.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentation.java
+@@ -23,6 +23,7 @@ package com.viaversion.viafabricplus.bedrock.screen.container;
+ 
+ import com.viaversion.viafabricplus.bedrock.screen.ui.BedrockUiContext;
+ import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiScene;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiViewport;
+ import com.viaversion.viaversion.libs.gson.JsonElement;
+ import com.viaversion.viaversion.libs.gson.JsonObject;
+ import com.viaversion.viaversion.libs.gson.JsonParser;
+@@ -33,6 +34,8 @@ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.Executor;
+ import java.util.function.Consumer;
+ import java.util.function.LongSupplier;
+ import net.minecraft.world.item.ItemStack;
+@@ -137,6 +140,7 @@ final class NativePlayerPresentation implements NativeInventoryPresentation {
+         if (!sameProgram) {
+             final var context = BedrockUiContext.program(message.context());
+             if (context == null) throw new IllegalArgumentException("Player inventory belongs to another UI program");
++            this.preparing = null;
+             this.program = message.ui(context);
+         }
+         // A republished but identical snapshot keeps the revision, so the screen does not rebuild its scene.
+@@ -301,11 +305,9 @@ final class NativePlayerPresentation implements NativeInventoryPresentation {
+ 
+     @Override public long revision() { return this.revision + this.help.revision(); }
+ 
+-    @Override
+-    public Frame resolve(final int menuId, final String title, final List<ContainerUi.Slot> slots,
+-                         final Map<String, JsonElement> cursor, final Boolean showTags, final BundleTooltipUi.View tooltip) {
+-        if (menuId != this.message.menuId() || this.retired) throw new IllegalArgumentException("Retired player menu");
+-        if (this.helping()) return new Frame(this.help.resolve(), 46, Map.of(), Map.of());
++    private PlayerInventoryUi.MenuView view(final int menuId, final List<ContainerUi.Slot> slots,
++                                             final Map<String, JsonElement> cursor, final Boolean showTags,
++                                             final Map<Integer, ItemStack> ghosts) {
+         final var source = this.state;
+         final var cells = source.cells().stream().map(cell -> {
+             final Map<String, JsonElement> values = new HashMap<>(NativeInventoryItemPresentation.values(this.previews.get(cell.id()), false, showTags));
+@@ -315,7 +317,6 @@ final class NativePlayerPresentation implements NativeInventoryPresentation {
+         }).toList();
+         final var state = new PlayerInventoryUi.State(source.workbench(), source.creative(), source.inventoryLayout(), source.craftingLayout(), source.leftTab(), source.rightTab(),
+                 source.filtering(), this.query(), source.tabLabel(), source.craftingLabel(), source.categoryCounts(), cells, "", PlayerInventoryUi.DRAWN_SELECTION, source.armorHidden());
+-        final Map<Integer, ItemStack> ghosts = new HashMap<>();
+         final var displayedSlots = slots.stream().map(slot -> {
+             final var ghost = this.craftingPreview.get(slot.javaSlot());
+             if (ghost == null || slot.presentation().get("#inventory_stack_count").getAsInt() != 0) return slot;
+@@ -325,25 +326,105 @@ final class NativePlayerPresentation implements NativeInventoryPresentation {
+             ghosts.put(slot.javaSlot(), ghost);
+             return new ContainerUi.Slot(slot.javaSlot(), values);
+         }).toList();
+-        final var view = new PlayerInventoryUi.MenuView(menuId, state, displayedSlots, cursor);
++        return new PlayerInventoryUi.MenuView(menuId, state, displayedSlots, cursor);
++    }
++
++    private record Prepared(Opening opening, PlayerInventoryUi program, NativeOpeningLayout layout, Map<String, UiBindings.Window> windows) {
++        Prepared {
++            layout.prepareInput();
++            scope(opening.scene().getAsJsonObject("root"), layout.recipeActions, layout.recipeIds);
++        }
++    }
++    private CompletableFuture<Prepared> preparing;
++
++    // Snapshot item properties on the client thread. Only the detached program and JSON trees go to the worker.
++    CompletableFuture<?> prepareOpening(final List<ContainerUi.Slot> slots, final Map<String, JsonElement> cursor,
++                                        final Boolean showTags, final NativeUiViewport viewport, final Executor executor) {
++        return this.prepareOpening(slots, cursor, showTags, viewport, executor, null);
++    }
++
++    CompletableFuture<?> prepareOpening(final List<ContainerUi.Slot> slots, final Map<String, JsonElement> cursor,
++                                        final Boolean showTags, final NativeUiViewport viewport, final Executor executor,
++                                        final NativePlayerPresentation preview) {
++        if (this.preparing != null) return this.preparing;
++        final var view = this.view(this.message.menuId(), slots, cursor, showTags, new HashMap<>());
++        final var windows = this.windows;
++        final var tooltip = BundleTooltipUi.View.inactive();
++        final var seed = this.seed();
++        if (preview != null && preview.preparing != null && preview.seed().equals(seed)) {
++            // Consume a detached layout once. Live slots, query, recipes and windows must all still agree.
++            final var future = preview.preparing;
++            preview.preparing = null;
++            final var ready = future.isCompletedExceptionally() ? null : future.getNow(null);
++            if (ready != null && ready.opening().matches(view, windows, tooltip) && ready.layout().fits(viewport)) {
++                return this.preparing = future;
++            }
++        }
++        final var program = this.message.ui(BedrockUiContext.program(this.message.context()));
++        return this.preparing = CompletableFuture.supplyAsync(() -> {
++            final var cached = cachedOpening(seed, view, windows, tooltip);
++            final var scene = cached != null ? cached.scene().deepCopy() : program.resolve(view, windows, tooltip);
++            final var opening = new Opening(view, windows, tooltip, scene);
++            final var root = NativeUiScene.parse(scene, BedrockNativeContainerScreen.RENDERERS).root();
++            final var layout = new NativeOpeningLayout(root, viewport);
++            // The first pass may contain only one recipe. Expand the grid here, while its retained binding
++            // session is still on the worker. The installed screen verifies the range at its actual viewport.
++            final var visible = layout.expandedWindows();
++            if (visible != null && !windows.equals(visible)) {
++                if (cached != null) program.resolve(view, windows, tooltip);
++                final var expanded = program.resolve(view, visible, tooltip);
++                final var expandedRoot = NativeUiScene.parse(expanded, BedrockNativeContainerScreen.RENDERERS).root();
++                return new Prepared(new Opening(view, windows, tooltip, expanded), program,
++                        new NativeOpeningLayout(expandedRoot, viewport), visible);
++            }
++            if (cached == null) remember(seed, view, windows, tooltip, scene);
++            return new Prepared(opening, cached == null ? program : null, layout, windows);
++        }, executor);
++    }
++
++    private static Opening cachedOpening(final Seed seed, final PlayerInventoryUi.MenuView view,
++                                         final Map<String, UiBindings.Window> windows, final BundleTooltipUi.View tooltip) {
++        final Opening cached;
++        synchronized (OPENINGS) {
++            cached = OPENINGS.get(seed);
++        }
++        return cached != null && cached.matches(view, windows, tooltip) ? cached : null;
++    }
++
++    private static void remember(final Seed seed, final PlayerInventoryUi.MenuView view, final Map<String, UiBindings.Window> windows,
++                                 final BundleTooltipUi.View tooltip, final JsonObject scene) {
++        final var copy = new Opening(view, windows, tooltip, scene.deepCopy());
++        synchronized (OPENINGS) {
++            OPENINGS.put(seed, copy);
++        }
++    }
++
++    @Override
++    public Frame resolve(final int menuId, final String title, final List<ContainerUi.Slot> slots,
++                         final Map<String, JsonElement> cursor, final Boolean showTags, final BundleTooltipUi.View tooltip) {
++        if (menuId != this.message.menuId() || this.retired) throw new IllegalArgumentException("Retired player menu");
++        if (this.helping()) return new Frame(this.help.resolve(), 46, Map.of(), Map.of());
++        final Map<Integer, ItemStack> ghosts = new HashMap<>();
++        final var view = this.view(menuId, slots, cursor, showTags, ghosts);
+         final JsonObject scene;
++        NativeOpeningLayout prepared = null;
+         if (this.resolved != this.program) {
+-            this.resolved = this.program;
+-            final Seed seed = this.seed();
+-            final Opening opening;
+-            synchronized (OPENINGS) {
+-                opening = OPENINGS.get(seed);
+-            }
+-            if (opening != null && opening.matches(view, this.windows, tooltip)) {
+-                scene = opening.scene().deepCopy();
+-                this.reused = opening;
++            final var ready = this.preparing == null || this.preparing.isCompletedExceptionally() ? null : this.preparing.getNow(null);
++            this.preparing = null;
++            if (ready != null && ready.opening().matches(view, this.windows, tooltip)) {
++                if (ready.program() != null) this.program = ready.program();
++                this.reused = ready.program() == null ? ready.opening() : null;
++                prepared = ready.layout();
++                this.windows = ready.windows();
++                scene = ready.opening().scene();
+             } else {
+-                scene = this.program.resolve(view, this.windows, tooltip);
+-                synchronized (OPENINGS) {
+-                    OPENINGS.put(seed, new Opening(view, this.windows, tooltip, scene.deepCopy()));
+-                }
+-                this.reused = null;
++                this.reused = cachedOpening(this.seed(), view, this.windows, tooltip);
++                if (this.reused == null) {
++                    scene = this.program.resolve(view, this.windows, tooltip);
++                    remember(this.seed(), view, this.windows, tooltip, scene);
++                } else scene = this.reused.scene().deepCopy();
+             }
++            this.resolved = this.program;
+         } else {
+             // Once-bound values keep what an opening's first resolve read, so a reused opening runs that resolve
+             // before its first change.
+@@ -353,24 +434,25 @@ final class NativePlayerPresentation implements NativeInventoryPresentation {
+             }
+             scene = this.program.resolve(view, this.windows, tooltip);
+         }
+-        final Map<Integer, Set<String>> actions = new HashMap<>();
++        final Map<Integer, Set<String>> actions = prepared == null ? new HashMap<>() : prepared.recipeActions;
++        final Set<Integer> ids = prepared == null ? new HashSet<>() : prepared.recipeIds;
++        if (prepared == null) scope(scene.getAsJsonObject("root"), actions, ids);
+         final Map<Integer, ItemStack> visible = new HashMap<>();
+-        this.scope(scene.getAsJsonObject("root"), actions, visible);
+-        return new Frame(scene, 46, visible, actions, ghosts);
+-    }
+-
+-    private void scope(final JsonObject node, final Map<Integer, Set<String>> actions, final Map<Integer, ItemStack> visible) {
+-        if (node.has("recipe_id")) {
+-            final int id = node.get("recipe_id").getAsInt();
++        for (final int id : ids) {
+             final var item = this.previews.get(id);
+             if (item == null) throw new IllegalArgumentException("Unknown player cell");
+             visible.put(id, item);
+         }
++        return new Frame(scene, 46, visible, actions, ghosts, prepared);
++    }
++
++    private static void scope(final JsonObject node, final Map<Integer, Set<String>> actions, final Set<Integer> ids) {
++        if (node.has("recipe_id")) ids.add(node.get("recipe_id").getAsInt());
+         if (node.has("recipe_actions")) {
+             final int id = node.get("recipe_id").getAsInt();
+             final Set<String> values = actions.computeIfAbsent(id, ignored -> new HashSet<>());
+             for (final var action : node.getAsJsonArray("recipe_actions")) values.add(action.getAsJsonObject().get("to_button_id").getAsString());
+         }
+-        if (node.has("children")) for (final var child : node.getAsJsonArray("children")) this.scope(child.getAsJsonObject(), actions, visible);
++        if (node.has("children")) for (final var child : node.getAsJsonArray("children")) scope(child.getAsJsonObject(), actions, ids);
+     }
+ }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeStonecutterSelection.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeStonecutterSelection.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..a528b7afd5c5065585093c542e22dad1636894b7
@@ -14925,10 +15491,10 @@ index 0000000000000000000000000000000000000000..29e269697495e06b1cb78ff1fdae84c3
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentationTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentationTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3929bead7e8b420cf55191828bb1154111c34dbd
+index 0000000000000000000000000000000000000000..d8934958254c690b9ec11475e544135ebbb52b69
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerPresentationTest.java
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,423 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -14967,6 +15533,7 @@ index 0000000000000000000000000000000000000000..3929bead7e8b420cf55191828bb11541
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiRenderer;
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiPresentation;
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiScene;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiViewport;
 +import java.nio.charset.StandardCharsets;
 +import java.util.ArrayList;
 +import java.util.List;
@@ -15196,13 +15763,38 @@ index 0000000000000000000000000000000000000000..3929bead7e8b420cf55191828bb11541
 +        final int context = UiProgramFixtures.publish(new JsonUiProgram(List.of(Map.of("ui/inventory_screen.json",
 +                document.getBytes(StandardCharsets.UTF_8)))));
 +        try {
-+            final var opened = new NativePlayerPresentation(message(context, 1), Map.of(), Map.of(), () -> 0)
-+                    .resolve(0, "", counted(2), Map.of(), false).scene();
++            final var viewport = new NativeUiViewport(640, 360, 2, 1);
++            final var preview = new NativePlayerPresentation(message(context, 1), Map.of(), Map.of(), () -> 0);
++            preview.prepareOpening(counted(2), Map.of(), false, viewport, Runnable::run).join();
++            final var initial = new NativePlayerPresentation(message(context, 1), Map.of(), Map.of(), () -> 0);
++            initial.prepareOpening(counted(2), Map.of(), false, viewport,
++                    task -> fail("An unchanged join preview should already be ready"), preview).join();
++            final var opened = initial.resolve(0, "", counted(2), Map.of(), false);
++            opened.prepared().scene.set("visible", false);
++
 +            final var reopened = new NativePlayerPresentation(message(context, 2), Map.of(), Map.of(), () -> 0);
-+            assertEquals(opened, reopened.resolve(0, "", counted(2), Map.of(), false).scene());
++            reopened.prepareOpening(counted(2), Map.of(), false, viewport, Runnable::run, preview).join();
++            final var next = reopened.resolve(0, "", counted(2), Map.of(), false);
++            assertTrue(next.prepared().scene.flag("visible", true));
++            assertEquals(opened.scene(), next.scene());
 +            final var changed = reopened.resolve(0, "", counted(5), Map.of(), false).scene();
 +            assertEquals("2", label(changed, "once"));
 +            assertEquals("5", label(changed, "always"));
++
++            // A pickup after joining must also replace once-bound text before accepting the real opening.
++            final var stale = new NativePlayerPresentation(message(context, 1), Map.of(), Map.of(), () -> 0);
++            stale.prepareOpening(counted(2), Map.of(), false, viewport, Runnable::run).join();
++            final var pickup = new NativePlayerPresentation(message(context, 4), Map.of(), Map.of(), () -> 0);
++            pickup.prepareOpening(counted(6), Map.of(), false, viewport, Runnable::run, stale).join();
++            assertEquals("6", label(pickup.resolve(0, "", counted(6), Map.of(), false).scene(), "once"));
++
++            // A slot changed between the server's admission and the first visible frame.
++            final var pending = new NativePlayerPresentation(message(context, 3), Map.of(), Map.of(), () -> 0);
++            pending.prepareOpening(counted(2), Map.of(), false, new NativeUiViewport(640, 360, 2, 1), Runnable::run).join();
++            final var updated = pending.resolve(0, "", counted(7), Map.of(), false);
++            assertNull(updated.prepared());
++            assertEquals("7", label(updated.scene(), "once"));
++            assertEquals("7", label(updated.scene(), "always"));
 +        } finally {
 +            UiProgramFixtures.defaultContext();
 +        }
@@ -15328,10 +15920,10 @@ index 0000000000000000000000000000000000000000..3929bead7e8b420cf55191828bb11541
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerScreenTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerScreenTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5e309fc70ebdd6bcbd95dd377c7ca37d1adab666
+index 0000000000000000000000000000000000000000..d9056b6bf938f8b5cf0fd5897e60e9f703ead93c
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativePlayerScreenTest.java
-@@ -0,0 +1,1486 @@
+@@ -0,0 +1,1521 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -15368,6 +15960,7 @@ index 0000000000000000000000000000000000000000..5e309fc70ebdd6bcbd95dd377c7ca37d
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiPresentation;
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiRenderer;
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiScene;
++import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiViewport;
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiLayout;
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiAnimationLifecycle;
 +import com.viaversion.viafabricplus.bedrock.screen.ui.NativeUiAnimations;
@@ -15429,6 +16022,7 @@ index 0000000000000000000000000000000000000000..5e309fc70ebdd6bcbd95dd377c7ca37d
 +import net.raphimc.viabedrock.api.model.NativeBundleTooltipItems;
 +import net.raphimc.viabedrock.api.model.NativePlayerInventoryResult;
 +import net.raphimc.viabedrock.api.model.NativeItemStorageData;
++import net.raphimc.viabedrock.api.resourcepack.ui.ContainerUi;
 +import net.raphimc.viabedrock.api.resourcepack.ui.PlayerInventoryUi;
 +import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +import net.raphimc.viabedrock.protocol.model.InventoryOptions;
@@ -15518,6 +16112,28 @@ index 0000000000000000000000000000000000000000..5e309fc70ebdd6bcbd95dd377c7ca37d
 +                network.verifyNoInteractions();
 +            } finally { screen.discard(); }
 +        }
++    }
++
++    @Test
++    void preparedLabelsRejectChangedFontMetricsAndKeepRepeatedSlotNamesSeparate() {
++        final var oneDigit = new JsonObject();
++        oneDigit.addProperty("text", "4");
++        final var twoDigits = new JsonObject();
++        twoDigits.addProperty("text", "12");
++        final var first = new NativeUiScene.Node("count", "label", oneDigit, List.of(), -1);
++        final var second = new NativeUiScene.Node("count", "label", twoDigits, List.of(), -1);
++        final NativeUiLayout.Metrics font = node -> new NativeUiLayout.Size(node.string("text", "").length() * 6, 10);
++        final var warm = new NativeOpeningLayout.Metrics(font);
++        warm.intrinsic(first);
++        warm.intrinsic(second);
++        warm.publish();
++        final var measured = new NativeOpeningLayout.Metrics(null);
++        assertEquals(new NativeUiLayout.Size(6, 10), measured.intrinsic(first));
++        assertEquals(new NativeUiLayout.Size(12, 10), measured.intrinsic(second));
++        assertTrue(measured.attach(font));
++        final var changed = new NativeOpeningLayout.Metrics(null);
++        changed.intrinsic(first);
++        assertFalse(changed.attach(node -> new NativeUiLayout.Size(7, 10)));
 +    }
 +
 +    @Test
@@ -16446,12 +17062,23 @@ index 0000000000000000000000000000000000000000..5e309fc70ebdd6bcbd95dd377c7ca37d
 +            final var previews = IntStream.range(0, recipes).boxed().collect(Collectors.toMap(id -> id, id -> new ItemStack(Items.IRON_INGOT)));
 +            final List<Integer> resolves = new ArrayList<>();
 +            // The player alternates between two recipe layouts, as between the inventory and a crafting table.
-+            final List<Integer> layouts = List.of(2, 3, 2, 3);
++            final List<Integer> layouts = List.of(2, 3, 2, 3, 2);
 +            for (long opening = 1; opening <= layouts.size(); opening++) {
++                // The last catalog shrinks to one recipe. Its clamped first window already contains every cell.
++                final boolean single = opening == layouts.size();
++                final var shown = single ? cells.subList(0, 1) : cells;
++                final var catalog = single ? Map.of(0, items.get(0)) : items;
++                final var visiblePreviews = single ? Map.of(0, previews.get(0)) : previews;
 +                final var state = new PlayerInventoryUi.State(false, false, layouts.get((int) opening - 1), 2, 5, 2, false, "", "All",
-+                        "Crafting", List.of(recipes, 0, 0, 0), cells, "", -1);
-+                final var source = new NativePlayerInventoryMessage(program, 0, opening, 8, 1, GsonUtil.getGson().toJson(state), items);
-+                final var presentation = spy(new NativePlayerPresentation(source, previews, Map.of(), clock));
++                        "Crafting", List.of(shown.size(), 0, 0, 0), shown, "", -1);
++                final var source = new NativePlayerInventoryMessage(program, 0, opening, 8, 1, GsonUtil.getGson().toJson(state), catalog);
++                final var presentation = spy(new NativePlayerPresentation(source, visiblePreviews, Map.of(), clock));
++                if (opening == 1) {
++                    final var slots = menu.slots.stream().map(slot -> new ContainerUi.Slot(slot.index,
++                            NativeInventoryItemPresentation.values(slot.getItem(), false, null))).toList();
++                    presentation.prepareOpening(slots, NativeInventoryItemPresentation.values(menu.getCarried(), true, null),
++                            null, new NativeUiViewport(640, 360, 2, 1), Runnable::run).join();
++                }
 +                final var screen = new BedrockNativeContainerScreen(owner, ordinary, inventory, Component.empty(), presentation,
 +                        false, 1, clock, () -> true);
 +                set(Screen.class, screen, "minecraft", game);
@@ -16466,14 +17093,14 @@ index 0000000000000000000000000000000000000000..5e309fc70ebdd6bcbd95dd377c7ca37d
 +                    }
 +                    // The translator republishes the unchanged snapshot under a newer revision.
 +                    assertTrue(presentation.update(new NativePlayerInventoryMessage(program, 0, opening, 8, 2,
-+                            GsonUtil.getGson().toJson(state), items), previews, Map.of()));
++                            GsonUtil.getGson().toJson(state), catalog), visiblePreviews, Map.of()));
 +                    tick.invoke(screen);
 +                    resolves.add(mockingDetails(presentation).getInvocations().stream()
 +                            .filter(call -> call.getMethod().getName().equals("resolve")).toList().size());
 +                } finally { screen.discard(); }
 +            }
-+            // Only the first opening of each layout after a client start lays out once without recipe windows.
-+            assertEquals(List.of(2, 2, 1, 1), resolves);
++            // The prepared grid already covers the first viewport. The other layout still needs a second pass.
++            assertEquals(List.of(1, 2, 1, 1, 1), resolves);
 +            assertTrue(mockingDetails(logger).getInvocations().isEmpty());
 +        }
 +    }
@@ -16868,10 +17495,10 @@ index 0000000000000000000000000000000000000000..3294d2798e1b806469743d7ac26bd48f
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/PlayerInventoryAdmissionTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/PlayerInventoryAdmissionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d6ea6724f933c3849ae0b9446db28ff239f4e657
+index 0000000000000000000000000000000000000000..7ff56a055f5360f64b6708f81b49f6fc943c8371
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/PlayerInventoryAdmissionTest.java
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,182 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -16952,6 +17579,25 @@ index 0000000000000000000000000000000000000000..d6ea6724f933c3849ae0b9446db28ff2
 +            when(f.gui.screen()).thenReturn(null);
 +            BedrockPlayerInventory.ready(f.owner, opening);
 +            verify(f.gui, never()).setScreen(any());
++        }
++    }
++
++    @Test
++    void aLatePreparedInventoryCannotReplaceANewerRequest() throws Exception {
++        try (var f = new Fixture(); var nativeInventory = mockStatic(BedrockNativePlayerInventory.class)) {
++            final List<Runnable> completions = new ArrayList<>();
++            nativeInventory.when(() -> BedrockNativePlayerInventory.prepareOpening(eq(f.owner), anyLong(), any()))
++                    .thenAnswer(call -> completions.add(call.getArgument(2)));
++            assertFalse(BedrockPlayerInventory.admit(f.screen));
++            BedrockPlayerInventory.ready(f.owner, f.sent.getFirst().request().opening());
++            verify(f.gui, never()).setScreen(any());
++            assertTrue(BedrockPlayerInventory.admit(mock(Screen.class)));
++            assertFalse(BedrockPlayerInventory.admit(f.screen));
++            BedrockPlayerInventory.ready(f.owner, f.sent.getLast().request().opening());
++            completions.getFirst().run();
++            verify(f.gui, never()).setScreen(any());
++            completions.getLast().run();
++            verify(f.gui).setScreen(f.screen);
 +        }
 +    }
 +
