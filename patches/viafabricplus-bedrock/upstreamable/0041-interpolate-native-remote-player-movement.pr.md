@@ -50,11 +50,7 @@ The [appearance query correction](0009-manage-character-creator-accounts-and-war
 
 Targeted regressions cover respawn pitch, queued movement, and position-history ordering. Further tests cover exact previous-eye precision, reset admission, retained live head state, distinct previous positions, and queued handoff through the real handler.
 
-The current full build passes 3,362 tests, with 325 skipped and no failures. This run includes the conditional 256-case native comparison. The respawn body-history regression fails with the old ordering and passes with the correction. A separate replay-scope regression protects the live position history.
-
-Fresh replay reproduces the exact built source trees. All 157 patches replay against pinned and current upstream tips. Bundle generation, ten artifact/manifest hashes, and 1,651 embedded core-class comparisons pass. Installed hashes match the compared builds.
-
-All owned Java/display, relay, and server processes are gone. The reset comparison restores owned server configuration and leaves the native profile untouched.
+On Java 26.4.1, the player class overrides the interpolation factory. A protocol 2259 replay delivered matching 30-tick movement receipts to two remote players, but both used the standard Java handler and arrived early. After attaching the decorator to the player factory, both players were still moving at 0.9 seconds on the outbound and return paths. The ordinary damage flash appeared at the start and the positioned flash appeared at the destination. This fixture checks the add-on only. The earlier native comparisons above cover a different build.
 
 Full factory, readiness, region, scheduler, and ground-state admission remain unverified. Mounted movement, broader head/body transitions, complete trajectories, and skin parity remain open.
 
