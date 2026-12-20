@@ -30,7 +30,7 @@ function Root() {
       <body>
         <RootProvider
           theme={{ defaultTheme: "dark", storageKey: "stackanvil-theme" }}
-          search={{ SearchDialog: SiteSearch, preload: false }}
+          search={{ SearchDialog: SiteSearch }}
         >
           <SiteHeader />
           <Outlet />
