@@ -32,10 +32,10 @@ test("source history skips patch metadata, resumes across pin changes and stops 
   const patch = (group: string, text: string) =>
     writeFile(
       join(patches, group, "feature.patch"),
-      `diff --git a/example b/example
+      `diff --git a/README.md b/README.md
 new file mode 100644
 --- /dev/null
-+++ b/example
++++ b/README.md
 @@ -0,0 +1 @@
 +${text}
 `,
@@ -57,7 +57,7 @@ new file mode 100644
     const original = await commit("feat: introduce example");
     await run("backfill");
     const tip = await git(output, "rev-parse", "main");
-    expect(await git(output, "show", "main:example")).toBe("old");
+    expect(await git(output, "show", "main:README.md")).toBe("old");
     expect(await git(output, "show", "-s", "--format=%B", "main")).toContain(
       "StackAnvil-Commit: " + original,
     );
@@ -78,8 +78,19 @@ new file mode 100644
     await patch("downstream", "new");
     await commit("fix: update example");
     await run("sync");
-    expect(await git(output, "show", "main:example")).toBe("new");
+    expect(await git(output, "show", "main:README.md")).toBe("new");
     expect(await git(output, "show", "-s", "--format=%P", "main^")).toBe(tip + " " + second);
+    await mkdir(join(source, ".github"));
+    await writeFile(join(source, ".github/changestack-notice.md"), "# Read only\n");
+    await git(source, "add", ".github");
+    await commit("docs: mark generated repositories");
+    await run("sync");
+    expect(await git(output, "show", "main:README.md")).toBe("# Read only\n\nnew");
+    expect(await git(output, "show", "main^:README.md")).toBe("new");
+    await patch("downstream", "updated");
+    await commit("docs: update the upstream README");
+    await run("sync");
+    expect(await git(output, "show", "main:README.md")).toBe("# Read only\n\nupdated");
     await run("verify");
     const saved = await git(output, "rev-parse", "main");
     await writeFile(join(patches, "downstream/feature.patch"), "broken");

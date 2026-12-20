@@ -15,6 +15,7 @@ const projects = {
   viafabricplus: "ViaVersion/ViaFabricPlus",
 };
 type Project = keyof typeof projects;
+const noticePath = ".github/changestack-notice.md";
 const targets = Schema.Record(Schema.String, Schema.Struct({ baseSha: Schema.String }));
 const series = Schema.Record(
   Schema.String,
@@ -99,6 +100,7 @@ export const replay = Effect.fn("replay")(function* (
     "HEAD",
     "--",
     "targets.json",
+    noticePath,
     prefix,
   )).split("\n");
   if (mode !== "backfill" && !current)
@@ -120,12 +122,17 @@ export const replay = Effect.fn("replay")(function* (
   const seen = new Set<string>();
   let count = 0;
   for (const sha of history.slice(start)) {
-    const metadata = yield* read("show", `${sha}:targets.json`);
+    // Version the notice with the stack so earlier published commits keep their IDs.
+    const notice = yield* read("ls-tree", "--format=%(objectname)", sha, noticePath);
+    // ViaFabricPlus left the stack in 4030240b. Use its last snapshot for notice updates.
+    const snapshot =
+      notice && project === "viafabricplus" ? "e79f1c9d96f4d6cbb49e03743c9a11560963b95d" : sha;
+    const metadata = yield* read("show", `${snapshot}:targets.json`);
     const target = parseJson(targets, metadata)[project];
     if (!target) continue;
     const pin = target.baseSha;
     if (!/^[a-f0-9]{40}$/u.test(pin)) return yield* Effect.fail(`Invalid pin ${pin}`);
-    const path = `${sha}:${prefix}`;
+    const path = `${snapshot}:${prefix}`;
     const list = yield* read("ls-tree", "-r", "--format=%(objectname)%x09%(path)", path);
     const manifest = yield* read("show", `${path}/series.json`);
     const ids = patchIds(list, manifest);
@@ -144,17 +151,25 @@ export const replay = Effect.fn("replay")(function* (
         yield* git("read-tree", pin);
         if (files.length > 0)
           yield* git("apply", "--cached", "--quiet", "--whitespace=nowarn", ...flags, ...files);
-        return yield* git("write-tree");
       });
     // b702f8c6 confirms the inventory patch's build.gradle (4dc057a0) resolves
     // the overlapping test dependencies in the preceding resource pack change.
     const gradleConflict =
       project === "viabedrock" && sha === "5a089b4897838bf12c6cf2acfcbc699a702a7cc8";
-    const next = yield* apply([]).pipe(
+    yield* apply([]).pipe(
       Effect.catch(() => apply(gradleConflict ? ["--3way", "--theirs"] : ["--3way"])),
       Effect.mapError((error) => `${project} at ${sha}: ${error.message}`),
     );
 
+    if (notice) {
+      const header = yield* read("cat-file", "blob", notice);
+      const original = yield* gitCommand(["show", ":README.md"], dir, indexEnv, false);
+      const file = join(cache, "README.md");
+      writeFileSync(file, `${header}\n\n${original}`);
+      const blob = yield* git("hash-object", "-w", file);
+      yield* git("update-index", "--cacheinfo", `100644,${blob},README.md`);
+    }
+    const next = yield* git("write-tree");
     if (next === tree && pin === base) continue;
     const [name, email, date, committer, mail, time, body] = (yield* read(
       "show",
