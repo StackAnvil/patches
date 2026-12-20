@@ -5,6 +5,8 @@ import { Effect, Record } from "effect";
 import { patchPaths, getSeries, getTargets, root, type Target } from "./model.ts";
 import { command, gitCommand, scratchEnvironment } from "./process.ts";
 import { checkJavaHeaders } from "./java-headers.ts";
+import { prepareJavaChecks } from "./build.ts";
+import { buildOrder } from "./dependencies.ts";
 import { upstreamMirror } from "./mirror.ts";
 
 const scratchConfig = [
@@ -102,6 +104,7 @@ export async function replayStack(
   repository: string,
   scratch: string,
   upstream = `https://github.com/${target.upstream}.git`,
+  check?: (id: string, dir: string) => Promise<void>,
 ): Promise<string | undefined> {
   const patches = await seriesFiles(id, repository);
   const directory = await scratchRepository(id, target, scratch, upstream);
@@ -115,6 +118,7 @@ export async function replayStack(
       }
     }
     await Effect.runPromise(checkJavaHeaders(directory, target.baseSha, id));
+    await check?.(id, directory);
     return undefined;
   } finally {
     await removeScratch(directory);
@@ -126,6 +130,7 @@ export async function extractSnapshot(
   revision: string,
   scratch: string,
   name: string,
+  java = false,
 ): Promise<string> {
   const snapshot = join(scratch, name);
   await mkdir(snapshot);
@@ -139,6 +144,15 @@ export async function extractSnapshot(
       revision,
       "targets.json",
       "patches",
+      ...(java
+        ? [
+            "assets/bedrock",
+            "bedrock-assets.json",
+            "native/oreui-shaper",
+            "libdatachannel.json",
+            "viafabricplus.json",
+          ]
+        : []),
     ],
     root,
   );
@@ -151,23 +165,34 @@ export async function extractSnapshot(
  * Replays the stacks that the given paths affect, as committed at `revision`.
  * Resolves with one message per stack that does not apply.
  */
-export async function verifyStacks(files: readonly string[], revision = "HEAD"): Promise<string[]> {
+export async function verifyStacks(
+  files: readonly string[],
+  revision = "HEAD",
+  java = false,
+): Promise<string[]> {
   const scratchRoot = join(root, ".stackanvil");
   await mkdir(scratchRoot, { recursive: true });
   const scratch = await mkdtemp(join(scratchRoot, "verify-"));
   try {
     // Patch files merge as plain text, so check the committed snapshot, not the working tree.
-    const snapshot = await extractSnapshot(revision, scratch, "snapshot");
+    const commit = await runGit(["rev-parse", revision], root);
+    const snapshot = await extractSnapshot(commit, scratch, "snapshot", java);
     const targets = await getTargets(snapshot);
     const failures: string[] = [];
-    for (const id of affectedProjects(files, Record.keys(targets))) {
+    const affected = affectedProjects(files, Record.keys(targets));
+    const order = java ? [...new Set(affected.flatMap((id) => buildOrder(targets, id)))] : affected;
+    const check = java
+      ? await prepareJavaChecks(order, targets, snapshot, commit.slice(0, 8))
+      : undefined;
+    for (const id of order) {
       const target = targets[id];
       if (!target) continue;
-      const failed = await replayStack(id, target, snapshot, scratch);
+      const failed = await replayStack(id, target, snapshot, scratch, undefined, check);
       if (failed)
         failures.push(
           `${id} stops at ${failed}. Run bun run stack sync ${id}, resolve the conflict, then stack continue and stack rebuild.`,
         );
+      if (failed && java) break;
     }
     return failures;
   } finally {

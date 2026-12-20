@@ -78,10 +78,11 @@ async function main(): Promise<void> {
     return;
   }
   if (area === "stack" && action === "verify") {
-    const files = process.argv.slice(4);
+    const java = process.argv[4] === "--java";
+    const files = process.argv.slice(java ? 5 : 4);
     if (files.length === 0)
       throw new Error("Choose changed paths, for example: bun run stack verify patches/viabedrock");
-    const failures = await verifyStacks(files);
+    const failures = await verifyStacks(files, "HEAD", java);
     for (const failure of failures) printError(failure);
     if (failures.length > 0) process.exitCode = 1;
     else print("Every affected patch stack applies to its pinned base.");

@@ -10,7 +10,6 @@ import { sendRequest } from "./http.ts";
 const jenkins = "https://ci.viaversion.com/job/ViaFabricPlus";
 const maven = "https://repo.viaversion.com/com/viaversion/viafabricplus";
 const apiMaven = "https://repo.viaversion.com/com/viaversion/viafabricplus-api";
-const repository = join(root, ".stackanvil", "maven");
 
 export interface ViaFabricPlusPin {
   build: number;
@@ -54,10 +53,10 @@ interface PinnedManifest {
   artifacts: { file: string; sha256: string }[];
 }
 
-export async function readViaFabricPlusPin(): Promise<ViaFabricPlusPin> {
+export async function readViaFabricPlusPin(directory = root): Promise<ViaFabricPlusPin> {
   return parseJson(
     ViaFabricPlusPinSchema,
-    await readFile(join(root, "viafabricplus.json"), "utf8"),
+    await readFile(join(directory, "viafabricplus.json"), "utf8"),
   );
 }
 
@@ -108,8 +107,11 @@ async function download(url: string, expectedSha: string): Promise<Buffer> {
   return bytes;
 }
 
-export async function prepareViaFabricPlus(): Promise<{ output: string; pin: ViaFabricPlusPin }> {
-  const pin = await readViaFabricPlusPin();
+export async function prepareViaFabricPlus(
+  directory = root,
+): Promise<{ output: string; pin: ViaFabricPlusPin }> {
+  const pin = await readViaFabricPlusPin(directory);
+  const repository = join(directory, ".stackanvil", "maven");
   const jarName = `ViaFabricPlus-${pin.version}.jar`;
   const artifactPath = `build/libs/${jarName}`;
   const metadataResponse = await sendRequest(
@@ -150,7 +152,7 @@ export async function prepareViaFabricPlus(): Promise<{ output: string; pin: Via
       throw new Error(`ViaFabricPlus API POM has an unexpected ${tag}`);
   }
 
-  const output = join(root, "dist", "viafabricplus");
+  const output = join(directory, "dist", "viafabricplus");
   await rm(output, { recursive: true, force: true });
   await mkdir(output, { recursive: true });
   await writeFile(join(output, jarName), jar);

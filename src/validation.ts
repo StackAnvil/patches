@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { Effect, Schema } from "effect";
 import { artifact, companionProject } from "./client-artifacts.ts";
 import { root, targetIds } from "./model.ts";
-import { git } from "./process.ts";
+import { git, scratchEnvironment } from "./process.ts";
 import type { ViaFabricPlusPin } from "./viafabricplus.ts";
 import { isOneOf } from "./guards.ts";
 import { print, printError } from "./output.ts";
@@ -309,7 +309,7 @@ async function validate(profile: ValidationProfile, cycles: number): Promise<Val
             env:
               profile === "release"
                 ? { ...process.env, STACKANVIL_REQUIRE_ALL_OREUI_SHAPERS: "1" }
-                : process.env,
+                : scratchEnvironment(),
           });
           const code = await child.exited;
           // Build/test diagnostics were already public in CI. Account-based lifecycle logs stay private.
