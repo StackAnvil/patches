@@ -996,6 +996,15 @@ async function driveGameplay(
       await Bun.sleep(1800);
       return;
     }
+    case "fall-stone":
+    case "fall-hay":
+    case "fall-hay-high":
+    case "fall-slime": {
+      if (!start) throw new Error("The fall start event is unavailable.");
+      await start();
+      await Bun.sleep(2000);
+      return;
+    }
     case "powder-snow-sink":
     case "powder-snow-boots": {
       await Bun.sleep(1800);

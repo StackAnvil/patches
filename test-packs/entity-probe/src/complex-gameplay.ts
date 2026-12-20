@@ -63,7 +63,13 @@ interface MotionObservation {
   error?: string;
 }
 
+interface FallObservation {
+  playerId: string;
+  hits: { cause: string; damage: number }[];
+}
+
 interface Fixture {
+  fall?: FallObservation;
   playerUse?: PlayerUseObservation | undefined;
   fishing?: FishingObservation | undefined;
   fishingTarget?: Entity | undefined;
@@ -393,6 +399,9 @@ export function registerComplexGameplay(context: ProbeContext) {
   world.afterEvents.entityHurt.subscribe((event) => {
     const fixture = getActive()?.fixture;
     if (fixture?.closed) return;
+    if (fixture?.fall && fixture.fall.playerId === event.hurtEntity.id) {
+      fixture.fall.hits.push({ cause: event.damageSource.cause, damage: event.damage });
+    }
     const ranged = fixture?.ranged;
     const target =
       ranged?.targets?.find((candidate) => candidate.id === event.hurtEntity.id) ??
@@ -763,6 +772,59 @@ export function registerComplexGameplay(context: ProbeContext) {
       motion.error = String(error);
     }
   }, 1);
+
+  // BDS 1.26.71.1 reports no damage on hay from ten blocks and one point from twenty.
+  for (const [id, surface, height, damage] of [
+    ["fall-stone", "minecraft:stone", 10, 7],
+    ["fall-hay", "minecraft:hay_block", 10, 0],
+    ["fall-hay-high", "minecraft:hay_block", 20, 1],
+    ["fall-slime", "minecraft:slime", 10, 0],
+  ] as const) {
+    define(
+      id,
+      "terrain",
+      async (player) => {
+        await prepareArena(player);
+        blockAt(player.dimension, 0, -1, 0).setType(surface);
+        blockAt(player.dimension, 0, height - 1, 0).setType("minecraft:stone");
+        player.teleport(position(0.5, height, 0.5));
+        const fall: FallObservation = { playerId: player.id, hits: [] };
+        return { ...motionFixture(player), fall };
+      },
+      (player, fixture) => {
+        fixture.closed = true;
+        const { motion, fall } = fixture;
+        const floor = position().y;
+        const contact = motion.frames.findIndex((frame) => frame.position.y <= floor + 0.05);
+        const rebound = contact < 0 ? 0 : Math.max(
+          0,
+          ...motion.frames.slice(contact + 1).map((frame) => frame.position.y - floor),
+        );
+        const hit = fall.hits[0];
+        const correctDamage = damage === 0
+          ? fall.hits.length === 0
+          : fall.hits.length === 1 && hit?.cause === "fall" && hit.damage === damage;
+        const bounce = id === "fall-slime";
+        return {
+          passed:
+            !motion.error &&
+            contact > 0 &&
+            motion.minY >= floor - 0.05 &&
+            correctDamage &&
+            (bounce ? rebound > 6 && rebound < 7 : player.isOnGround && rebound < 0.05),
+          observed: { hits: fall.hits, contact, rebound, motion },
+          expected: { surface, height, damage, bounce },
+        };
+      },
+      async (player, fixture) => {
+        if (!player.isOnGround || Math.abs(player.location.y - position().y - height) > 0.05)
+          throw new Error("Player did not settle on the drop platform.");
+        fixture.motion = motionFixture(player).motion;
+        fixture.fall.hits.length = 0;
+        blockAt(player.dimension, 0, height - 1, 0).setType("minecraft:air");
+      },
+    );
+  }
 
   for (const boots of [false, true]) {
     define(
