@@ -18,6 +18,7 @@ export const geyserCaseIds = [
   "custom-entity-interact",
   "custom-item-transfer",
   "custom-item-drop",
+  "custom-item-ground",
   "custom-item-collect",
   "custom-item-quick-move",
   "custom-block-break",

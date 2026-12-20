@@ -21,6 +21,7 @@ These additional cases exercise Geyser custom content:
 | `custom-entity-attack` | Hit the animated entity | The Java entity loses health. Geyser updates its health property. |
 | `custom-entity-interact` | Use the animated entity | Its phase changes after the interaction. Geyser updates the phase, variant, and scale. |
 | `custom-item-transfer` | Transfer tokens from a chest | Four items retain their custom item model in the player inventory. |
+| `custom-item-ground` | Watch two dropped items rotate | Both items remain on the ground. The client shows a green token with a pink border on the left and plain paper on the right. |
 | `custom-item-drop` | Drop one token from the hotbar, Shift-click the chest stack, then pick up the dropped token | The chest is empty. The player picks up one token and has all nine in one stack. |
 | `custom-item-collect` | Double-click the first token stack and place the collected tokens in the hotbar | The player has stacks of 64 and 7 tokens. The three sheets of ordinary paper stay in the chest. |
 | `custom-item-quick-move` | Shift-click both token stacks in sequence | The same stacks of 64 and 7 tokens reach the player. Ordinary paper stays in the chest. |

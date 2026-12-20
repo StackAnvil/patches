@@ -28,6 +28,7 @@ import org.bukkit.entity.Cow;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Husk;
+import org.bukkit.entity.Item;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Skeleton;
@@ -107,6 +108,7 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
           "custom-entity-interact",
           "custom-item-transfer",
           "custom-item-drop",
+          "custom-item-ground",
           "custom-item-collect",
           "custom-item-quick-move",
           "custom-block-break",
@@ -280,6 +282,7 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
                   }
                 }
               }
+              case "custom-item-ground" -> fixture.entities.getFirst().remove();
               case "custom-block-break" -> fixture.block(0, 1, 2).setType(Material.NOTE_BLOCK);
               case "custom-block-place" -> {
                 for (int[] offset :
@@ -507,6 +510,17 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
                   if (active == f) p.teleport(new Location(nether, 0.5, 120, 0.5));
                 },
                 2);
+      }
+      case "custom-item-ground" -> {
+        arenaWorld.setTime(6000);
+        face(p, f.position(0.5, 0, 0.5), f.position(0.5, 0.25, 2.75));
+        for (boolean token : List.of(true, false)) {
+          Item drop = arenaWorld.dropItem(
+              f.position(token ? 1.35 : -0.35, 0.1, 2.75),
+              token ? customItem(1) : item(Material.PAPER, 1));
+          drop.setVelocity(new Vector());
+          f.entities.add(drop);
+        }
       }
       case "custom-item-drop" -> {
         f.storage = chest(f, 0, 1, 2);
@@ -940,6 +954,15 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
           observed.put("diamonds", count(inv, Material.DIAMOND));
         }
         expected = "The storage is empty and the player owns all fixture items.";
+      }
+      case "custom-item-ground" -> {
+        Item token = (Item) f.entities.getFirst();
+        Item paper = (Item) f.entities.getLast();
+        passed =
+            token.isValid() && customItem(1).equals(token.getItemStack())
+                && paper.isValid() && item(Material.PAPER, 1).equals(paper.getItemStack());
+        observed.putAll(Map.of("token", token.isValid(), "paper", paper.isValid()));
+        expected = "The token and plain paper remain on the ground.";
       }
       case "custom-item-drop" -> {
         passed =

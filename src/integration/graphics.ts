@@ -179,6 +179,38 @@ export async function resourceBlockMatches(image: string, variant: "a" | "b"): P
   );
 }
 
+// The drops rotate independently. Check each side of the crosshair across the full sequence
+// so an edge-on frame cannot hide the token's green center, pink border or the white paper.
+export async function groundItemsMatch(screenshots: readonly string[]): Promise<boolean> {
+  let token = false;
+  let paper = false;
+  for (const path of screenshots) {
+    const frame = await pixels(await readFile(path), true);
+    for (const left of [46, 86]) {
+      let green = 0;
+      let pink = 0;
+      let white = 0;
+      for (let y = 36; y < 52; y++) {
+        for (let x = left; x < left + 28; x++) {
+          const offset = (y * 160 + x) * 4;
+          const r = frame.readUInt8(offset);
+          const g = frame.readUInt8(offset + 1);
+          const b = frame.readUInt8(offset + 2);
+          if (Math.min(g, b) > r + 40) green++;
+          if (Math.min(r, b) > g + 40) pink++;
+          if (Math.min(r, g, b) > 130 && Math.max(r, g, b) - Math.min(r, g, b) < 25) white++;
+        }
+      }
+      if (left === 46) token ||= green >= 4 && pink >= 2;
+      else {
+        if (green >= 4 && pink >= 2) return false;
+        paper ||= white >= 4;
+      }
+    }
+  }
+  return token && paper;
+}
+
 // The top half of the probe cube changes from pink to cyan. Skip the crosshair and sky.
 export async function displayVariantMatches(dir: string, profile: string) {
   async function tint(phase: string) {

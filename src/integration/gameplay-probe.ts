@@ -5,6 +5,7 @@ import { Number as Num, Schema } from "effect";
 import { isOneOf, isRecord, parseJson } from "../guards.ts";
 import { root } from "../model.ts";
 import { geyserCaseIds, geyserNegativeControlIds } from "./geyser.ts";
+import { groundItemsMatch } from "./graphics.ts";
 import { complexGameplayCaseIds, spread } from "./ranged-observation.ts";
 import type { IncomingProjectileObservation } from "./projectile-observation.ts";
 import {
@@ -1177,6 +1178,13 @@ async function driveGameplay(
       await chestTransfer(ui, false, [0, 1]);
       return;
     }
+    case "custom-item-ground": {
+      for (let frame = 0; frame < 5; frame++) {
+        await Bun.sleep(350);
+        await capture?.(`ground-${frame}`);
+      }
+      return;
+    }
     case "custom-item-drop": {
       const window = await openChest(ui);
       const [x, y] = containerPoint(window, 176, 168, 17, 150);
@@ -1855,6 +1863,11 @@ export async function runGameplayCases(
       if (id === "minecart-dismount" && !minecartDismountHasClearance(event.observed)) {
         throw new Error(
           `Minecart dismount left the rail or clipped below its floor: ${JSON.stringify(event.observed)}`,
+        );
+      }
+      if (id === "custom-item-ground" && !(await groundItemsMatch(screenshots))) {
+        throw new Error(
+          "Expected a green token with a pink border on the left and plain paper on the right.",
         );
       }
       await options.inspectClient?.(id, log, event);
