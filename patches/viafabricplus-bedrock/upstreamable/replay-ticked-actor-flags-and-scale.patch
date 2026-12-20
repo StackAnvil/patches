@@ -1,0 +1,389 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:39:09 +0100
+Subject: [PATCH] feat(movement): replay ticked actor flags and scale
+
+Bedrock 1.26.70.3 RouteTickedReplayUpdate marks the next retained input for replay. Check both snapshots and the vehicle control lease. Preserve replayed flag words and scale across unrelated actor changes.
+
+In a protocol 2259 Java replay, an untimed gravity change after landing left the player grounded. Giving the same change a retained input tick recalculated the jump.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinEntityPhysicsState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinEntityPhysicsState.java
+index 6f67953b3358dae8e856a15262fffafda988b6d8..fce56cd61be6693ded651a6db91250c27438433a 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinEntityPhysicsState.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/movement/MixinEntityPhysicsState.java
+@@ -95,6 +95,15 @@ public abstract class MixinEntityPhysicsState implements PhysicalStateAccess.Bas
+     @Shadow @Final private double[] pistonDeltas;
+     @Shadow @Final private EntityFluidInteraction fluidInteraction;
+ 
++    @Override
++    public void applyMovementFlags(final boolean sneaking, final boolean sprinting, final boolean swimming, final boolean gliding) {
++        // Match a shared flags packet without modifying the sprint speed attribute.
++        this.setSharedFlag(1, sneaking);
++        this.setSharedFlag(3, sprinting);
++        this.setSharedFlag(4, swimming);
++        this.setSharedFlag(7, gliding);
++    }
++
+     @Override
+     public void captureBasePhysics(final PhysicalState.Builder state) {
+         final Entity entity = (Entity) (Object) this;
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/ActorMetadataPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/ActorMetadataPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e34565c5e4da8af507a2ff139e2acf9381dd19b0
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/ActorMetadataPayload.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.input;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.ActorMetadataCommand;
++
++public record ActorMetadataPayload(ActorMetadataCommand command) implements CustomPacketPayload {
++    public static final Type<ActorMetadataPayload> TYPE = new Type<>(Identifier.parse(ActorMetadataCommand.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, ActorMetadataPayload> CODEC = CustomPacketPayload.codec(
++            (payload, buffer) -> ActorMetadataCommand.TYPE.write(buffer, payload.command),
++            buffer -> new ActorMetadataPayload(ActorMetadataCommand.TYPE.read(buffer)));
++
++    @Override
++    public Type<ActorMetadataPayload> type() {
++        return TYPE;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockMovementEffects.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockMovementEffects.java
+index e13de4d1f61ec6c81f3f19113701775b2052ed8d..39b067aa3cacad58366988a803f771c37ff14cc1 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockMovementEffects.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockMovementEffects.java
+@@ -53,6 +53,7 @@ public final class BedrockMovementEffects {
+         PayloadTypeRegistry.clientboundPlay().register(MovementEffectPayload.TYPE, MovementEffectPayload.CODEC);
+         PayloadTypeRegistry.clientboundPlay().register(UnderwaterMovementPayload.TYPE, UnderwaterMovementPayload.CODEC);
+         PayloadTypeRegistry.clientboundPlay().register(FlightMovementPayload.TYPE, FlightMovementPayload.CODEC);
++        PayloadTypeRegistry.clientboundPlay().register(ActorMetadataPayload.TYPE, ActorMetadataPayload.CODEC);
+         PayloadTypeRegistry.clientboundPlay().register(PlayerUpdateTimingPayload.TYPE, PlayerUpdateTimingPayload.CODEC);
+         PayloadTypeRegistry.clientboundPlay().register(ChunkColumnPayload.TYPE, ChunkColumnPayload.CODEC);
+         ClientPlayConnectionEvents.INIT.register((listener, client) -> {
+@@ -86,6 +87,13 @@ public final class BedrockMovementEffects {
+                         UNDERWATER_SPEEDS.put(payload.attribute().entityId(), payload.attribute().speed());
+                     }
+                 }));
++        ClientPlayConnectionEvents.INIT.register((listener, client) ->
++            ClientPlayNetworking.registerReceiver(ActorMetadataPayload.TYPE,
++                (payload, context) -> {
++                    if (context.client().getConnection() == listener) {
++                        BedrockPhysicalReplay.metadata(payload.command());
++                    }
++                }));
+         ClientPlayConnectionEvents.INIT.register((listener, client) ->
+             ClientPlayNetworking.registerReceiver(PlayerUpdateTimingPayload.TYPE,
+                 (payload, context) -> {
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPhysicalReplay.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPhysicalReplay.java
+index b61075b412c204a83d099a5197da77ff2a2f708c..0891ac6cca4dca4284be1dbf362a51c520ffa433 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPhysicalReplay.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPhysicalReplay.java
+@@ -29,6 +29,10 @@ import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalMovementCorr
+ import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
+ import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockTeleportTravel;
+ import net.raphimc.viabedrock.api.model.PlayerCorrection;
++import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalStateAccess;
++import net.minecraft.world.entity.ai.attributes.Attributes;
++import net.raphimc.viabedrock.api.model.ActorMetadataCommand;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ import net.raphimc.viabedrock.api.model.ActorMotionCommand;
+ import net.raphimc.viabedrock.api.model.PlayerUpdateTiming;
+ import net.raphimc.viabedrock.api.model.PlayerModeMessage;
+@@ -121,6 +125,12 @@ public final class BedrockPhysicalReplay {
+         }
+     }
+ 
++    public static void metadata(final ActorMetadataCommand command) {
++        final Minecraft client = Minecraft.getInstance();
++        final Session current = sessionFor(client, client.player);
++        if (current != null) current.commands.add(new Metadata(command));
++    }
++
+     public static void motion(final ActorMotionCommand command) {
+         final Minecraft client = Minecraft.getInstance();
+         // Teleports retire old history, but the next packet must still update live velocity.
+@@ -310,9 +320,10 @@ public final class BedrockPhysicalReplay {
+         else action.run();
+     }
+ 
+-    private sealed interface Command permits Correction, Motion, Mode, Update {}
++    private sealed interface Command permits Correction, Motion, Metadata, Mode, Update {}
+     private record Correction(PlayerCorrection value) implements Command {}
+     private record CorrectionGroup(UUID actor, UUID lifetime) {}
++    private record Metadata(ActorMetadataCommand value) implements Command {}
+     private record Motion(ActorMotionCommand value) implements Command {}
+     private record Mode(PlayerModeMessage value) implements Command {}
+     private record Update(PlayerUpdateTiming timing, Runnable change) implements Command {}
+@@ -450,6 +461,7 @@ public final class BedrockPhysicalReplay {
+             for (Command command : this.commands) {
+                 switch (command) {
+                     case Correction correction -> this.scheduleCorrection(correction.value);
++                    case Metadata metadata -> this.scheduleMetadata(metadata.value);
+                     case Motion motion -> this.scheduleMotion(motion.value);
+                     case Mode mode -> this.scheduleMode(mode.value);
+                     case Update update -> this.scheduleUpdate(update.timing, update.change);
+@@ -529,6 +541,33 @@ public final class BedrockPhysicalReplay {
+             this.history.schedule(placement.frame(), state -> true, change, placement.dirty() || placement.pending());
+         }
+ 
++        private void scheduleMetadata(final ActorMetadataCommand command) {
++            final var target = command.target();
++            final boolean vehicle = command.vehicleEpoch() != -1;
++            final Entity actor = vehicle ? this.controlledRoot : this.player;
++            if (actor == null || vehicle && command.vehicleEpoch() != this.controlEpoch) return;
++            final long lease = this.controlLease;
++            final Predicate<PhysicalGraphState> applicable = state -> (!vehicle || this.controlLease == lease)
++                    && state.acceptsMetadata(actor, this.player, command, lease);
++            this.history.scheduleMetadata(target.timing(), applicable, () -> {
++                final var updated = command.apply(BedrockActorState.state(actor.getUUID()));
++                PhysicalReplayContext.actor(actor.getUUID(), updated);
++                if (command.flags() != null) {
++                    final var flags = updated.flags();
++                    ((PhysicalStateAccess.Base) actor).applyMovementFlags(flags.contains(ActorFlags.SNEAKING),
++                            flags.contains(ActorFlags.SPRINTING), flags.contains(ActorFlags.SWIMMING), flags.contains(ActorFlags.GLIDING));
++                    actor.setNoGravity(!flags.contains(ActorFlags.HAS_GRAVITY));
++                }
++                if (command.scale() != null && command.scale() != 0 && actor instanceof LivingEntity living) {
++                    final AttributeInstance scale = living.getAttribute(Attributes.SCALE);
++                    if (scale != null) {
++                        scale.setBaseValue(command.scale());
++                        scale.removeModifiers();
++                    }
++                }
++            });
++        }
++
+         private Entity motionActor(final ActorMotionCommand command) {
+             final Entity actor = command.entityId() == this.player.getId() ? this.player : this.level.getEntity(command.entityId());
+             if (actor == null || actor.level() != this.level || actor.isRemoved() || !actor.getUUID().equals(command.uuid())
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalGraphState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalGraphState.java
+index 18f8f650d834e79a823fc5e2348cc76193d4d7d4..8168cfca5c16bf0d8c64fddd5524b754bcd2fd5c 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalGraphState.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalGraphState.java
+@@ -21,6 +21,7 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.movement.replay;
+ 
++import net.raphimc.viabedrock.api.model.ActorMetadataCommand;
+ import net.raphimc.viabedrock.api.model.PlayerCorrection;
+ import net.raphimc.viabedrock.api.model.PlayerModeMessage;
+ import net.raphimc.viabedrock.api.model.ActorMotionCommand;
+@@ -65,6 +66,17 @@ public final class PhysicalGraphState {
+         return state != null && state.accepts(command, player) && (!command.vehicle() || this.controlLease == currentLease);
+     }
+ 
++    public boolean acceptsMetadata(final Entity actor, final LocalPlayer player, final ActorMetadataCommand command, final long lease) {
++        final PhysicalActorState state = this.actors.get(actor);
++        final var target = command.target();
++        if (state == null || !state.physical() || !state.valid(player) || state.metadata() == null
++                || state.id() != target.entityId() || !state.metadata().uuid().equals(target.uuid())
++                || !state.metadata().lifetime().equals(target.lifetime())) return false;
++        if (command.vehicleEpoch() == -1) return actor == player;
++        return this.controlLease == lease && state.correction().authoritative()
++                && player.getUUID().equals(state.correction().controller());
++    }
++
+     public boolean acceptsMode(final LocalPlayer player, final PlayerModeMessage message) {
+         final PhysicalActorState state = this.actors.get(player);
+         return state != null && state.physical() && state.valid(player) && state.mode() != null
+@@ -95,7 +107,7 @@ public final class PhysicalGraphState {
+             if (before == null || before.physical() != value.physical()) changes.add(value::restore);
+             else {
+                 if (!Objects.equals(value.metadata(), before.metadata())) {
+-                    changes.add(() -> PhysicalReplayContext.actor(value.uuid(), value.metadata()));
++                    changes.add(() -> PhysicalReplayContext.changeActor(value.uuid(), before.metadata(), value.metadata()));
+                 }
+                 changes.add(value.state().changesSince(before.state())::apply);
+             }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContext.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContext.java
+index ad911ba571200188264a2c647ef547947f9a54d7..b16dc2ae81fbc53e362e94f3ec3a3fd695337a85 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContext.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContext.java
+@@ -21,6 +21,8 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.movement.replay;
+ 
++import java.util.EnumSet;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ import net.minecraft.world.entity.Entity;
+ import net.minecraft.client.player.ClientInput;
+ import net.minecraft.world.entity.EquipmentSlot;
+@@ -184,6 +186,31 @@ public final class PhysicalReplayContext {
+         return state != null && state.metadata.containsKey(uuid) ? state.metadata.get(uuid) : live.get();
+     }
+ 
++    /** A later name or property update must not reset replayed flag words or scale. */
++    static void changeActor(final UUID uuid, final NativeActorMessage.Snapshot previous, final NativeActorMessage.Snapshot next) {
++        final var current = CURRENT.get().metadata.get(uuid);
++        if (previous == null || next == null || current == null || current == previous
++                || !current.lifetime().equals(next.lifetime()) || !previous.lifetime().equals(next.lifetime())) {
++            actor(uuid, next);
++            return;
++        }
++        final var flags = EnumSet.noneOf(ActorFlags.class);
++        int changedWords = 0;
++        for (ActorFlags flag : ActorFlags.values()) {
++            if (previous.flags().contains(flag) != next.flags().contains(flag)) {
++                changedWords |= 1 << (flag.getValue() / Long.SIZE);
++            }
++        }
++        for (ActorFlags flag : ActorFlags.values()) {
++            final boolean changed = (changedWords & (1 << (flag.getValue() / Long.SIZE))) != 0;
++            if ((changed ? next : current).flags().contains(flag)) flags.add(flag);
++        }
++        actor(uuid, new NativeActorMessage.Snapshot(next.uuid(), next.lifetime(), next.localPlayer(), next.runtimeId(),
++                next.identifier(), next.name(), previous.scale() == next.scale() ? current.scale() : next.scale(), flags,
++                next.variant(), next.markVariant(), next.spellColor(), next.properties(), next.uniqueId(),
++                next.targetId(), next.integerMetadata(), next.colors(), next.numericMetadata()));
++    }
++
+     public static void actor(final UUID uuid, final NativeActorMessage.Snapshot value) {
+         CURRENT.get().metadata.put(uuid, value);
+     }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayHistory.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayHistory.java
+index 5edafcdd456b958a91fb378c99ff754fc83a9f73..d2660baa1180e20ad928bbb6da405f187fd14acd 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayHistory.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayHistory.java
+@@ -22,6 +22,7 @@
+ package com.viaversion.viafabricplus.bedrock.movement.replay;
+ 
+ import net.raphimc.viabedrock.api.model.MovementCorrectionTiming;
++import net.raphimc.viabedrock.api.model.PlayerModeTiming;
+ 
+ import java.util.ArrayList;
+ import java.util.HashSet;
+@@ -142,6 +143,16 @@ public final class PhysicalReplayHistory<S> {
+         return false;
+     }
+ 
++    /** Metadata is already live. Rewind only when the same actor owns both completed snapshots. */
++    public boolean scheduleMetadata(final PlayerModeTiming timing, final Predicate<S> applicable, final Runnable action) {
++        final Frame<S> source = this.frames.get(timing.sourceFrame());
++        final Frame<S> following = this.frames.get(timing.followingFrame());
++        return source != null && following != null && source.after != null && following.after != null
++                && timing.sourceFrame() < timing.followingFrame() && timing.inputFrame() <= this.completed
++                && applicable.test(source.after) && applicable.test(following.before)
++                && this.schedule(timing.followingFrame(), applicable, action, true);
++    }
++
+     /** The live velocity is already applied; retain its native tick placement independently. */
+     public boolean scheduleMotion(final MovementCorrectionTiming timing, final Predicate<S> applicable, final Runnable action) {
+         final var placement = timing.locateMotion(this.oldestFrame(), this.completedFrame());
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalStateAccess.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalStateAccess.java
+index 016743159863a39f7869694e69135e9eb37490f3..fa1d6de7cf3c81cd132791a9e6a0bc8875b0e380 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalStateAccess.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalStateAccess.java
+@@ -30,6 +30,7 @@ public final class PhysicalStateAccess {
+         void restorePhysicalInput(PhysicalInput value);
+     }
+     public interface Base {
++        void applyMovementFlags(boolean sneaking, boolean sprinting, boolean swimming, boolean gliding);
+         void captureBasePhysics(PhysicalState.Builder state);
+         void captureRelationships(PhysicalState.Builder state);
+     }
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContextTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContextTest.java
+index f2a4d9dab4d08ecbcdeae99d50ee01cb3c5bc03f..3422981431a7435fb5d1c9aa4885fb2c1611abd6 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContextTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContextTest.java
+@@ -21,6 +21,10 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.movement.replay;
+ 
++import java.util.Map;
++import java.util.UUID;
++import net.raphimc.viabedrock.api.model.NativeActorMessage;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ import net.minecraft.client.player.ClientInput;
+ import net.minecraft.network.Connection;
+ import net.minecraft.network.protocol.PacketFlow;
+@@ -38,6 +42,27 @@ import java.util.concurrent.atomic.AtomicInteger;
+ import static org.junit.jupiter.api.Assertions.*;
+ 
+ final class PhysicalReplayContextTest {
++    @Test
++    void laterCrawlingAndNameChangesPreserveReplayedGravityAndScale() {
++        final UUID id = UUID.randomUUID();
++        final UUID lifetime = UUID.randomUUID();
++        final var before = new NativeActorMessage.Snapshot(id, lifetime, true, 1, "minecraft:player", "old",
++                1F, Set.of(ActorFlags.HAS_GRAVITY), 0, 0, null, Map.of());
++        final var after = new NativeActorMessage.Snapshot(id, lifetime, true, 1, "minecraft:player", "new",
++                1F, Set.of(ActorFlags.HAS_GRAVITY, ActorFlags.CRAWLING), 0, 0, null, Map.of());
++        final var historical = new NativeActorMessage.Snapshot(id, lifetime, true, 1, "minecraft:player", "old",
++                .5F, Set.of(), 0, 0, null, Map.of());
++        try (var ignored = PhysicalReplayContext.enter(null, null, Set.of())) {
++            PhysicalReplayContext.actor(id, historical);
++            PhysicalReplayContext.changeActor(id, before, after);
++            final var updated = PhysicalReplayContext.actor(id, () -> after);
++            assertEquals("new", updated.name());
++            assertEquals(Set.of(ActorFlags.CRAWLING), updated.flags());
++            assertEquals(.5F, updated.scale());
++        }
++        assertSame(after, PhysicalReplayContext.actor(id, () -> after));
++    }
++
+     @Test
+     void retainsHistoricalSprintEligibilityWithoutRewindingLaterMeals() {
+         final FoodData food = new FoodData();
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayHistoryTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayHistoryTest.java
+index 4bd4810c491c1cbbb5c7742ed4ec3d777f95d70c..cca38d1b9a3ae5a249afc024ae950864b982a68d 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayHistoryTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayHistoryTest.java
+@@ -21,6 +21,7 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.movement.replay;
+ 
++import net.raphimc.viabedrock.api.model.PlayerModeTiming;
+ import org.junit.jupiter.api.Test;
+ 
+ import java.util.ArrayList;
+@@ -35,6 +36,25 @@ import java.util.stream.Collectors;
+ import static org.junit.jupiter.api.Assertions.*;
+ 
+ final class PhysicalReplayHistoryTest {
++    @Test
++    void appliesLateMetadataAfterItsSourceInputOnlyForAnActorPresentInBothFrames() {
++        final GraphFixture graph = new GraphFixture();
++        final GraphActor original = new GraphActor();
++        final GraphActor replacement = new GraphActor();
++        graph.active.add(original);
++        graph.tick(20, () -> original.position++);
++        graph.active.add(replacement);
++        graph.tick(21, () -> original.position *= 2);
++        graph.tick(22, () -> original.position++);
++        final var timing = new PlayerModeTiming(100, 102, 22, 100, 20, 21);
++        assertFalse(graph.history.scheduleMetadata(timing, actors -> actors.containsKey(replacement), () -> fail("stale actor")));
++        assertFalse(graph.history.needsReplay());
++        assertTrue(graph.history.scheduleMetadata(timing, actors -> actors.containsKey(original), () -> original.position += 3));
++        assertTrue(graph.history.replay());
++        assertEquals(9, original.position);
++        assertFalse(graph.history.needsReplay());
++    }
++
+     @Test
+     void replaysACorrectionThatRestoresThePredictionBeforeAnEarlierCorrection() {
+         final Fixture actor = new Fixture(20);

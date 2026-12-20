@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:34:22 +0100
+Subject: [PATCH] feat(movement): bind actor flags and scale to retained input
+ frames
+
+Bedrock 1.26.70.3 SetActorData carries PlayerInputTick after properties. REA HandleClientSetActorData and RouteTickedReplayUpdate show that flags and scale can rewind from the next input after a retained source. Clamp expired ticks and skip missing bindings while preserving all live metadata and property updates.
+
+Transport accepted fields independently from Java metadata and attributes. Reuse the motion ownership checks so a replacement vehicle cannot inherit old commands.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/ActorMetadataCommand.java b/src/main/java/net/raphimc/viabedrock/api/model/ActorMetadataCommand.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..24ec107e4791ae53caf86dee1db4bcf9c0e9b5f1
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/ActorMetadataCommand.java
+@@ -0,0 +1,96 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import java.util.EnumSet;
++import java.util.Objects;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
++
++/** Only the fields supplied in this SetActorData may overwrite a historical snapshot. */
++public record ActorMetadataCommand(PlayerUpdateTiming target, long vehicleEpoch, Long flags, Long flags2, Long flags3, Float scale) {
++
++    public static final String CHANNEL = "viabedrock:actor_metadata_v1";
++    public static final Type<ActorMetadataCommand> TYPE = new Type<>(ActorMetadataCommand.class) {
++        @Override
++        public ActorMetadataCommand read(final ByteBuf buffer) {
++            final long epoch = Types.VAR_LONG.readPrimitive(buffer);
++            final int mask = buffer.readUnsignedByte();
++            if ((mask & ~15) != 0) {
++                throw new IllegalArgumentException("Invalid actor metadata mask");
++            }
++            final Long first = (mask & 1) != 0 ? buffer.readLong() : null;
++            final Long second = (mask & 2) != 0 ? buffer.readLong() : null;
++            final Long third = (mask & 4) != 0 ? buffer.readLong() : null;
++            final Float scale = (mask & 8) != 0 ? buffer.readFloat() : null;
++            return new ActorMetadataCommand(PlayerUpdateTiming.TYPE.read(buffer), epoch, first, second, third, scale);
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final ActorMetadataCommand value) {
++            Types.VAR_LONG.writePrimitive(buffer, value.vehicleEpoch);
++            buffer.writeByte((value.flags != null ? 1 : 0) | (value.flags2 != null ? 2 : 0)
++                    | (value.flags3 != null ? 4 : 0) | (value.scale != null ? 8 : 0));
++            if (value.flags != null) {
++                buffer.writeLong(value.flags);
++            }
++            if (value.flags2 != null) {
++                buffer.writeLong(value.flags2);
++            }
++            if (value.flags3 != null) {
++                buffer.writeLong(value.flags3);
++            }
++            if (value.scale != null) {
++                buffer.writeFloat(value.scale);
++            }
++            PlayerUpdateTiming.TYPE.write(buffer, value.target);
++        }
++    };
++
++    public ActorMetadataCommand {
++        Objects.requireNonNull(target);
++        final var timing = target.timing();
++        if (timing.sourceFrame() < 0 || timing.followingFrame() <= timing.sourceFrame()
++                || Long.compareUnsigned(timing.tick(), timing.inputTick()) >= 0
++                || flags == null && flags2 == null && flags3 == null && scale == null
++                || scale != null && !Float.isFinite(scale)) {
++            throw new IllegalArgumentException("Invalid historical actor metadata");
++        }
++    }
++
++    public NativeActorMessage.Snapshot apply(final NativeActorMessage.Snapshot before) {
++        if (!before.uuid().equals(this.target.uuid()) || !before.lifetime().equals(this.target.lifetime())) {
++            throw new IllegalArgumentException("Actor metadata lifetime mismatch");
++        }
++        final var merged = EnumSet.noneOf(ActorFlags.class);
++        for (ActorFlags flag : ActorFlags.values()) {
++            final int bit = flag.getValue();
++            final Long word = bit < 64 ? this.flags : bit < 128 ? this.flags2 : this.flags3;
++            if (word == null ? before.flags().contains(flag) : (word & (1L << (bit % 64))) != 0) {
++                merged.add(flag);
++            }
++        }
++        return new NativeActorMessage.Snapshot(before.uuid(), before.lifetime(), before.localPlayer(), before.runtimeId(),
++                before.identifier(), before.name(), this.scale == null ? before.scale() : this.scale, merged,
++                before.variant(), before.markVariant(), before.spellColor(), before.properties(), before.uniqueId(),
++                before.targetId(), before.integerMetadata(), before.colors(), before.numericMetadata());
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index f98dbc7d2168b6225313947800217ba700b02ca5..f289b41e922654420cf28154d034e71d08dc3de1 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -38,7 +38,9 @@ import com.viaversion.viaversion.util.Key;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.NativeUiHurtEvent;
+ import net.raphimc.viabedrock.api.model.NativeActorMessage;
++import net.raphimc.viabedrock.api.model.ActorMetadataCommand;
+ import net.raphimc.viabedrock.api.model.ActorMotionCommand;
++import net.raphimc.viabedrock.api.model.PlayerUpdateTiming;
+ import net.raphimc.viabedrock.api.model.RemotePlayerMovement;
+ import net.raphimc.viabedrock.api.model.MovementCorrectionTiming;
+ import net.raphimc.viabedrock.api.model.NativeAnimationMessage;
+@@ -790,7 +792,7 @@ public final class EntityPackets {
+             final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
+             final EntityData[] entityData = wrapper.read(BedrockTypes.ENTITY_DATA_ARRAY); // entity data
+             final EntityProperties entityProperties = wrapper.read(BedrockTypes.ENTITY_PROPERTIES); // entity properties
+-            wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // tick
++            final long tick = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // tick
+ 
+             final Entity entity = entityTracker.getEntityByRid(entityRuntimeId);
+             if (entity == null) {
+@@ -800,6 +802,7 @@ public final class EntityPackets {
+ 
+             final List<EntityData> javaEntityData = new ArrayList<>();
+             entity.updateEntityData(entityData, javaEntityData);
++            sendHistoricalMetadata(wrapper.user(), entityTracker, entity, entityData, tick);
+             entity.translateEntityProperties(entityProperties, javaEntityData);
+             wrapper.write(Types.VAR_INT, entity.javaId()); // entity id
+             wrapper.write(VersionedTypes.V26_4.entityDataList, javaEntityData); // entity data
+@@ -1022,30 +1025,87 @@ public final class EntityPackets {
+         return true;
+     }
+ 
+-    private static void writeTickedEntityMotion(final PacketWrapper wrapper, final long runtimeId, final Position3f motion, final long tick) {
+-        final EntityTracker tracker = wrapper.user().get(EntityTracker.class);
+-        final Entity entity = tracker.getEntityByRid(runtimeId);
+-        final PlayerPredictionStorage predictions = wrapper.user().get(PlayerPredictionStorage.class);
+-        final ChannelStorage channels = wrapper.user().get(ChannelStorage.class);
+-        if (entity == null || tick == 0 || predictions == null || predictions.inputFrame() < 0
+-                || channels == null || !channels.hasChannel(ActorMotionCommand.CHANNEL)
++    private static void sendHistoricalMetadata(final UserConnection user, final EntityTracker tracker, final Entity entity,
++                                               final EntityData[] changes, final long tick) {
++        if (tick == 0 || !tracker.nativeActorsJoined() || user.getProtocolInfo().getServerState() != State.PLAY
+                 || entity != tracker.getClientPlayer() && !tracker.isLocallyControlledVehicle(entity)) {
+-            writeEntityMotion(wrapper, runtimeId, motion);
+             return;
+         }
++        final ChannelStorage channels = user.get(ChannelStorage.class);
++        final PlayerPredictionStorage predictions = user.get(PlayerPredictionStorage.class);
++        if (channels == null || !channels.hasChannel(ActorMetadataCommand.CHANNEL) || predictions == null) {
++            return;
++        }
++        final var timing = predictions.metadataTiming(tick);
++        if (timing == null) {
++            return;
++        }
++        final Long epoch = predictionEpoch(user, tracker, entity);
++        if (epoch == null) {
++            return;
++        }
++        Long flags = null;
++        Long flags2 = null;
++        Long flags3 = null;
++        Float scale = null;
++        for (EntityData change : changes) {
++            final ActorDataIds id = ActorDataIds.getByValue(change.id());
++            if (id == null || entity.entityData().get(id) != change) {
++                continue;
++            }
++            switch (id) {
++                case RESERVED_0 -> flags = change.value();
++                case RESERVED_092 -> flags2 = change.value();
++                case RESERVED_139 -> flags3 = change.value();
++                case RESERVED_038 -> {
++                    if (change.value() instanceof Float value && Float.isFinite(value)) {
++                        scale = value;
++                    }
++                }
++            }
++        }
++        if (flags == null && flags2 == null && flags3 == null && scale == null) {
++            return;
++        }
++        final var target = new PlayerUpdateTiming(entity.javaId(), entity.javaUuid(), entity.nativeActorSnapshot().lifetime(), timing);
++        final PacketWrapper payload = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, user);
++        payload.write(Types.STRING, ActorMetadataCommand.CHANNEL);
++        payload.write(ActorMetadataCommand.TYPE, new ActorMetadataCommand(target, epoch, flags, flags2, flags3, scale));
++        payload.send(BedrockProtocol.class);
++    }
++
++    private static Long predictionEpoch(final UserConnection user, final EntityTracker tracker, final Entity entity) {
+         long vehicleEpoch = -1;
+         if (entity != tracker.getClientPlayer()) {
+-            final VehiclePredictionStorage vehicles = wrapper.user().get(VehiclePredictionStorage.class);
++            final VehiclePredictionStorage vehicles = user.get(VehiclePredictionStorage.class);
+             final var context = vehicles == null ? null : vehicles.context();
+             if (context == null || context.vehicle() == null || context.vehicle().javaId() != entity.javaId()
+                     || context.vehicle().runtimeId() != entity.runtimeId() || context.vehicle().uniqueId() != entity.uniqueId()
+                     || !context.vehicle().javaUuid().equals(entity.javaUuid())
+                     || !context.vehicle().lifetime().equals(entity.nativeActorSnapshot().lifetime())) {
+-                writeEntityMotion(wrapper, runtimeId, motion);
+-                return;
++                return null;
+             }
+             vehicleEpoch = context.epoch();
+         }
++        return vehicleEpoch;
++    }
++
++    private static void writeTickedEntityMotion(final PacketWrapper wrapper, final long runtimeId, final Position3f motion, final long tick) {
++        final EntityTracker tracker = wrapper.user().get(EntityTracker.class);
++        final Entity entity = tracker.getEntityByRid(runtimeId);
++        final PlayerPredictionStorage predictions = wrapper.user().get(PlayerPredictionStorage.class);
++        final ChannelStorage channels = wrapper.user().get(ChannelStorage.class);
++        if (entity == null || tick == 0 || predictions == null || predictions.inputFrame() < 0
++                || channels == null || !channels.hasChannel(ActorMotionCommand.CHANNEL)
++                || entity != tracker.getClientPlayer() && !tracker.isLocallyControlledVehicle(entity)) {
++            writeEntityMotion(wrapper, runtimeId, motion);
++            return;
++        }
++        final Long vehicleEpoch = predictionEpoch(wrapper.user(), tracker, entity);
++        if (vehicleEpoch == null) {
++            writeEntityMotion(wrapper, runtimeId, motion);
++            return;
++        }
+         final long retainedTick = Long.compareUnsigned(tick, predictions.oldestInputTick()) < 0 ? predictions.oldestInputTick() : tick;
+         final var timing = new MovementCorrectionTiming(tick, predictions.inputTick(), predictions.inputFrame(),
+                 predictions.oldestInputTick(), predictions.clientFrame(retainedTick + 1));
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerPredictionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerPredictionStorage.java
+index d4f9c77f4dd11f9a1450ecce6b91821d863314a7..6b2a2758cc7900053cfa239d59be47c1c7d7d4ec 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerPredictionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerPredictionStorage.java
+@@ -120,6 +120,16 @@ public final class PlayerPredictionStorage implements StorableObject {
+         return new PlayerModeTiming(tick, this.inputTick, this.inputFrame, this.oldestInputTick(), this.clientFrame(tick), this.clientFrame(tick + 1));
+     }
+ 
++    /** SetActorData clamps expired clocks but only rewinds across two retained, ordered inputs. */
++    public PlayerModeTiming metadataTiming(final long tick) {
++        if (tick == 0 || this.historyCount < 2 || Long.compareUnsigned(tick, this.inputTick) >= 0) {
++            return null;
++        }
++        final long oldest = this.oldestInputTick();
++        final var timing = this.timing(Long.compareUnsigned(tick, oldest) < 0 ? oldest : tick);
++        return timing != null && timing.sourceFrame() >= 0 && timing.followingFrame() > timing.sourceFrame() ? timing : null;
++    }
++
+     public long inputTick() {
+         return this.inputTick;
+     }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorMetadataCommandTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorMetadataCommandTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa36d4fb8ea7584037c19bdf9f715991bc9a53c0
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorMetadataCommandTest.java
+@@ -0,0 +1,79 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import io.netty.buffer.Unpooled;
++import java.util.Map;
++import java.util.Set;
++import java.util.UUID;
++import net.raphimc.viabedrock.api.model.ActorMetadataCommand;
++import net.raphimc.viabedrock.api.model.NativeActorMessage;
++import net.raphimc.viabedrock.api.model.PlayerPosture;
++import net.raphimc.viabedrock.api.model.PlayerPrediction;
++import net.raphimc.viabedrock.api.model.PlayerUpdateTiming;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++class ActorMetadataCommandTest {
++
++    @Test
++    void rewindsExpiredTicksButNeverBridgesMissingInputBindings() {
++        final var predictions = history();
++        assertEquals(21, predictions.metadataTiming(99).followingFrame());
++        assertNull(predictions.metadataTiming(0));
++        assertNull(predictions.metadataTiming(101));
++        assertNull(predictions.metadataTiming(102));
++        assertNull(predictions.metadataTiming(104));
++        assertNull(predictions.metadataTiming(-1));
++    }
++
++    @Test
++    void clearsOneFlagWordWithoutReplacingOtherHistoricalFieldsOrAnotherLifetime() {
++        final var target = new PlayerUpdateTiming(1, UUID.randomUUID(), UUID.randomUUID(), history().metadataTiming(103));
++        final var command = new ActorMetadataCommand(target, -1, 0L, null, null, .5F);
++        final var buffer = Unpooled.buffer();
++        try {
++            ActorMetadataCommand.TYPE.write(buffer, command);
++            final var received = ActorMetadataCommand.TYPE.read(buffer);
++            final var before = new NativeActorMessage.Snapshot(target.uuid(), target.lifetime(), true, 1, "minecraft:player",
++                    "test", 1F, Set.of(ActorFlags.HAS_GRAVITY, ActorFlags.CRAWLING), 0, 0, null, Map.of());
++            final var after = received.apply(before);
++            assertEquals(Set.of(ActorFlags.CRAWLING), after.flags());
++            assertEquals(.5F, after.scale());
++            assertTrue(before.flags().contains(ActorFlags.HAS_GRAVITY));
++            final var stale = new NativeActorMessage.Snapshot(target.uuid(), UUID.randomUUID(), true, 1, "minecraft:player",
++                    "test", 1F, Set.of(), 0, 0, null, Map.of());
++            assertThrows(IllegalArgumentException.class, () -> received.apply(stale));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    private static PlayerPredictionStorage history() {
++        final var predictions = new PlayerPredictionStorage();
++        for (int frame = 20; frame <= 24; frame++) {
++            predictions.remember(frame + 80, frame == 22 ? null : new PlayerPrediction(frame, Position3f.ZERO, Position3f.ZERO,
++                    PlayerPosture.STANDING, false, false, false, false, 1F, false, false));
++        }
++        return predictions;
++    }
++
++}
