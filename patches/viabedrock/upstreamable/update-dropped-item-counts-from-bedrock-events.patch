@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:44:03 +0100
+Subject: [PATCH] feat(entities): update dropped item counts from Bedrock
+ events
+
+Bedrock 1.26.70.3 installs the AddItemActor stack at +0x3e8. The event override at 0x1451d4600 passes the low byte of event 69 to 0x143252080, which clamps the count to the stack maximum.
+
+Keep the translated stack on the dropped entity so updates follow its lifetime, preserve components and use the registered Bedrock limit. Emit fresh item metadata only when the effective count changes.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntity.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..266871534d1afe124a3a3f4cf41e1f460c6c48a5
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntity.java
+@@ -0,0 +1,53 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model.entity;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
++import com.viaversion.viaversion.api.minecraft.item.Item;
++import com.viaversion.viaversion.api.minecraft.item.StructuredItem;
++
++import java.util.UUID;
++
++public final class DroppedItemEntity extends Entity {
++
++    private final int maximum;
++    private Item stack;
++
++    public DroppedItemEntity(final UserConnection user, final long uniqueId, final long runtimeId, final int javaId, final Item stack, final int maximum) {
++        super(user, uniqueId, runtimeId, "minecraft:item", javaId, UUID.randomUUID(), EntityTypes26_4.ITEM);
++        this.stack = stack;
++        this.maximum = maximum > 0 ? maximum : 255;
++    }
++
++    /** Return new metadata only when the effective count changes. Never mutate the item in an earlier packet. */
++    public Item updateStackSize(final int data) {
++        final int amount = Math.min(data & 0xFF, this.maximum);
++        if (this.stack.isEmpty() || this.stack.amount() == amount) {
++            return null;
++        }
++        if (amount == 0) {
++            this.stack = StructuredItem.empty();
++        } else {
++            this.stack = this.stack.copy();
++            this.stack.setAmount(amount);
++        }
++        return this.stack;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 9355839b182f9c5b5ca631d55e2d243e371edd40..7138cf2f6122b38a34f680993d10297c9e0fb45c 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -47,6 +47,7 @@ import net.raphimc.viabedrock.api.model.NativeAnimationMessage;
+ import net.raphimc.viabedrock.api.model.VehiclePredictionContext;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.CustomEntity;
++import net.raphimc.viabedrock.api.model.entity.DroppedItemEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.api.model.entity.LivingEntity;
+ import net.raphimc.viabedrock.api.resourcepack.definition.EntityDefinitions;
+@@ -294,7 +295,9 @@ public final class EntityPackets {
+             final EntityData[] entityData = wrapper.read(BedrockTypes.ENTITY_DATA_ARRAY); // entity data
+             wrapper.read(Types.BOOLEAN); // from fishing
+ 
+-            final Entity entity = entityTracker.addEntity(entityUniqueId, entityRuntimeId, "minecraft:item", EntityTypes26_4.ITEM);
++            final var stack = itemRewriter.javaItem(item);
++            final Entity entity = entityTracker.addEntity(new DroppedItemEntity(wrapper.user(), entityUniqueId, entityRuntimeId,
++                    entityTracker.getNextJavaEntityId(), stack, itemRewriter.maxStackSize(item)));
+             entity.setPosition(position);
+ 
+             wrapper.write(Types.VAR_INT, entity.javaId()); // entity id
+@@ -314,7 +317,7 @@ public final class EntityPackets {
+ 
+             final List<EntityData> javaEntityData = new ArrayList<>();
+             entity.updateEntityData(entityData, javaEntityData);
+-            javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.ITEM), VersionedTypes.V26_4.entityDataTypes.itemType, itemRewriter.javaItem(item)));
++            javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.ITEM), VersionedTypes.V26_4.entityDataTypes.itemType, stack));
+             final PacketWrapper setEntityData = PacketWrapper.create(ClientboundPackets26_4.SET_ENTITY_DATA, wrapper.user());
+             setEntityData.write(Types.VAR_INT, entity.javaId()); // entity id
+             setEntityData.write(VersionedTypes.V26_4.entityDataList, javaEntityData); // entity data
+@@ -737,6 +740,17 @@ public final class EntityPackets {
+                         livingEntity.sendAttribute("minecraft:health");
+                     }
+                 }
++                case UPDATE_STACK_SIZE -> {
++                    final var stack = entity instanceof DroppedItemEntity dropped ? dropped.updateStackSize(data) : null;
++                    if (stack == null) {
++                        wrapper.cancel();
++                        return;
++                    }
++                    wrapper.setPacketType(ClientboundPackets26_4.SET_ENTITY_DATA);
++                    wrapper.write(Types.VAR_INT, entity.javaId());
++                    wrapper.write(VersionedTypes.V26_4.entityDataList, List.of(new EntityData(
++                            entity.getJavaEntityDataIndex(EntityDataFields.ITEM), VersionedTypes.V26_4.entityDataTypes.itemType, stack)));
++                }
+                 case LEASH_DESTROYED -> {
+                     wrapper.cancel();
+                     dropLeash(wrapper.user(), entity);
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntityTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntityTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a9b3b9711064ca5014ab8e123c30edc658dc9dc
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntityTest.java
+@@ -0,0 +1,42 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model.entity;
++
++import com.viaversion.viaversion.api.minecraft.data.StructuredDataContainer;
++import com.viaversion.viaversion.api.minecraft.item.StructuredItem;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++final class DroppedItemEntityTest {
++
++    @Test
++    void stackEventsUseTheLowByteAndPreserveAlreadySentStacks() {
++        final var spawn = new StructuredItem(7, 1, new StructuredDataContainer());
++        final var drop = new DroppedItemEntity(null, 10, 11, 12, spawn, 16);
++        final var first = drop.updateStackSize(0x103);
++        assertEquals(7, first.identifier());
++        assertEquals(3, first.amount());
++        assertEquals(16, drop.updateStackSize(-1).amount());
++        assertNull(drop.updateStackSize(20));
++        assertEquals(1, spawn.amount());
++        assertEquals(3, first.amount());
++        assertTrue(drop.updateStackSize(0).isEmpty());
++    }
++
++}
