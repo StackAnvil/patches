@@ -1075,6 +1075,22 @@ async function driveGameplay(
       await Bun.sleep(350);
       return;
     }
+    case "movement-slide-honey": {
+      await Bun.sleep(4200);
+      return;
+    }
+    case "movement-jump-honey": {
+      await ui(["ui", "key-hold", "space", "150", "--client", "java"]);
+      await Bun.sleep(900);
+      return;
+    }
+    case "movement-walk-honey":
+    case "movement-web-berry":
+    case "movement-berry-web": {
+      await ui(["ui", "key-hold", "w", "1500", "--client", "java"]);
+      await Bun.sleep(400);
+      return;
+    }
     case "movement-sprint-jump": {
       await uiTimeline(ui, [
         "0:press:Control_L",

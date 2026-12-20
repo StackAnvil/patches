@@ -875,6 +875,11 @@ export function registerComplexGameplay(context: ProbeContext) {
   }
 
   for (const id of [
+    "movement-slide-honey",
+    "movement-jump-honey",
+    "movement-walk-honey",
+    "movement-web-berry",
+    "movement-berry-web",
     "movement-sprint-jump",
     "movement-air-knockback",
     "movement-corner-place",
@@ -891,6 +896,28 @@ export function registerComplexGameplay(context: ProbeContext) {
       "movement",
       async (player) => {
         await prepareArena(player);
+        if (id === "movement-slide-honey") {
+          for (let y = 0; y < 9; y++) blockAt(player.dimension, 0, y, 0).setType("minecraft:honey_block");
+          player.teleport(position(1.27, 9, 0.5), { rotation: { x: 0, y: 0 } });
+          return motionFixture(player);
+        }
+        if (id === "movement-jump-honey" || id === "movement-walk-honey") {
+          for (let z = 0; z < 5; z++) blockAt(player.dimension, 0, -1, z).setType("minecraft:honey_block");
+          player.teleport(position(), { rotation: { x: 0, y: 0 } });
+          return motionFixture(player);
+        }
+        if (id === "movement-web-berry" || id === "movement-berry-web") {
+          // Straddle the boundary so both blocks apply their slowdown on every tick.
+          for (let x = 0; x < 2; x++) {
+            const web = (x === 0) === (id === "movement-web-berry");
+            for (let z = 0; z < 3; z++) {
+              blockAt(player.dimension, x, -1, z).setType("minecraft:dirt");
+              blockAt(player.dimension, x, 0, z).setType(web ? "minecraft:web" : "minecraft:sweet_berry_bush");
+            }
+          }
+          player.teleport(position(1), { rotation: { x: 0, y: 0 } });
+          return motionFixture(player);
+        }
         if (id === "movement-corner-place") {
           for (let x = -3; x <= 3; x++)
             for (let z = -3; z <= 4; z++)
@@ -971,6 +998,29 @@ export function registerComplexGameplay(context: ProbeContext) {
             );
         const observed = { dx, dz, speed, starts, jumps, maxY, minY, start, error };
         const ready = !error && frames.length > 10;
+        if (id === "movement-slide-honey") {
+          const sliding = frames.filter((frame) => Math.abs(frame.velocity.y + 0.12) < 0.001).length;
+          return {
+            passed: ready && sliding >= 60 && player.isOnGround && Math.abs(start.y - minY - 9) < 0.01,
+            observed: { ...observed, sliding },
+            expected: "Slide nine blocks down the honey wall at 0.12 blocks per tick and land.",
+          };
+        }
+        if (id === "movement-jump-honey") {
+          return {
+            passed: ready && jumps.length === 1 && Math.abs(maxY - start.y - 0.514) < 0.01 && player.isOnGround,
+            observed,
+            expected: "Jump about half a block from honey and land on the surface.",
+          };
+        }
+        if (id === "movement-walk-honey" || id === "movement-web-berry" || id === "movement-berry-web") {
+          const expectedSpeed = id === "movement-walk-honey" ? 0.05928 : 0.0245;
+          return {
+            passed: ready && Math.abs(speed - expectedSpeed) < 0.001 && Math.abs(dz / expectedSpeed - 30) <= 3,
+            observed,
+            expected: `Walk forward for 30 ticks at a peak of ${expectedSpeed} blocks per tick.`,
+          };
+        }
         if (id === "movement-corner-place") {
           const south = blockAt(player.dimension, 0, -1, 1).typeId;
           const west = blockAt(player.dimension, -1, -1, 0).typeId;

@@ -44,6 +44,9 @@ That list also contains the [complex gameplay](#complex-gameplay) cases and the 
 | `movement-wind-jump`, `movement-wind-late` | Fire straight down at takeoff or 110 ms later | The charge launches the player higher at takeoff. Both jumps end on the platform. |
 | `movement-sprint-bridge` | Sprint while placing blocks, then jump | The player crosses eight or more consecutive dirt blocks without falling. |
 | `movement-jump-bridge` | Hold Use and forward, then hold Jump | The player crosses eight or more consecutive dirt blocks and jumps twice without falling. |
+| `movement-jump-honey`, `movement-walk-honey` | Jump or walk on honey | The jump rises 0.514 blocks. Walking speed reaches 0.05928 blocks per tick. |
+| `movement-slide-honey` | Fall against a nine-block honey wall | The player slides at 0.12 blocks per tick and lands. |
+| `movement-web-berry`, `movement-berry-web` | Walk along the boundary between a web and a sweet berry bush | The web limits movement to 0.0245 blocks per tick on either side. |
 | `movement-sprint-jump`, `movement-low-ceiling` | Hold Jump while sprinting in the open or walking under a two-block ceiling | Jumps repeat every twelve ticks in the open and every ten ticks under the ceiling. |
 | `movement-diagonal-sprint`, `movement-sprint-reset` | Sprint diagonally or release forward twice while holding Sprint | Diagonal speed reaches 0.2806 blocks per tick. Sprint restarts after each release. |
 | `movement-air-knockback` | Jump forward and receive two hits seven ticks apart | Both hits reverse forward motion and lift the player above normal jump height. |
