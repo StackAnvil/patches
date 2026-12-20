@@ -43,6 +43,20 @@ A buffered redirect still retires the requested prediction when a
 later server update supersedes the actual destination. Use the full
 reply for prediction cleanup and only current slots for item writes.
 
+Match incoming closes to the active or pending Bedrock container ID
+before retiring a window. A chest can keep its Java window across a
+Bedrock ID change. Protocol 2259 captures show BDS 1.26.71.1 echoing
+the chest ID in the acknowledgment. Geyser also sent a subsequent
+server-initiated close with the same ID.
+A delayed packet from an older ID must not dismiss a rebound chest
+or release the pending close for a newer window.
+
+Resolve rollback and predicted item identity through the captured
+container owner. Its snapshot still has the old ID after a rebind,
+so looking up that ID can lose the rollback or give a successful
+pickup an empty item type. Keep the generation and slot revision
+checks for replacement windows and newer server writes.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d47a641808b46baa318bfdcafb2c32e99bcd1fc9
@@ -11055,7 +11069,7 @@ index 11b42ce2ce5eb63013a72cefdf84981082a45c2c..ffa4236ff5219c7b74135583b971a11f
  
      public static void sendUseItemOnBlock(final UserConnection user, final BlockPosition position, final int faceInt,
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index 1233fe459fe1673be5ed2e6a43c127560094d143..9b53318e5fb80fe4e4c8f26d01689bffac0dc61f 100644
+index 1233fe459fe1673be5ed2e6a43c127560094d143..10cf4e9b89803ec71ffd12ba05aeec9dc3838e55 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -17,15 +17,20 @@
@@ -11135,7 +11149,7 @@ index 1233fe459fe1673be5ed2e6a43c127560094d143..9b53318e5fb80fe4e4c8f26d01689bff
  
  import java.util.ArrayList;
  import java.util.List;
-@@ -73,9 +82,91 @@ import java.util.logging.Level;
+@@ -73,390 +82,742 @@ import java.util.logging.Level;
  
  public final class InventoryPackets {
  
@@ -11227,21 +11241,27 @@ index 1233fe459fe1673be5ed2e6a43c127560094d143..9b53318e5fb80fe4e4c8f26d01689bff
 +        final boolean serverInitiated =
 +                wrapper.read(Types.BOOLEAN); // server initiated
  
++        final byte containerId = (byte) (int) wrapper.get(Types.VAR_INT, 0);
          final CommandBlockSession command = wrapper.user().get(CommandBlockSession.class);
-         if (command != null && command.matches((byte) (int) wrapper.get(Types.VAR_INT, 0))) {
-@@ -85,378 +176,646 @@ public final class InventoryPackets {
+-        if (command != null && command.matches((byte) (int) wrapper.get(Types.VAR_INT, 0))) {
++        if (command != null && command.matches(containerId)) {
+             WorldPackets.sendNativeCommandScreen(wrapper.user(), new CommandBlockOpen(false, command.containerId(), null));
+             wrapper.user().remove(CommandBlockSession.class);
+             wrapper.cancel();
              return;
          }
  
 -        final InventoryTracker inventoryTracker = wrapper.user().get(InventoryTracker.class);
 -        final Container container = serverInitiated ? inventoryTracker.getCurrentContainer() : inventoryTracker.getPendingCloseContainer();
+-        if (container == null) {
 +        final InventoryTracker inventoryTracker =
 +                wrapper.user().get(InventoryTracker.class);
 +        final Container container =
 +                serverInitiated
 +                        ? inventoryTracker.getCurrentContainer()
 +                        : inventoryTracker.getPendingCloseContainer();
-         if (container == null) {
++        // A reopened menu may keep its Java window while Bedrock assigns a new ID.
++        if (container == null || container.containerId() != containerId) {
              wrapper.cancel();
              return;
          }
@@ -12206,7 +12226,7 @@ index 1233fe459fe1673be5ed2e6a43c127560094d143..9b53318e5fb80fe4e4c8f26d01689bff
          protocol.registerServerbound(
                  ServerboundPackets26_3.EDIT_BOOK,
                  null,
-@@ -507,29 +866,51 @@ public final class InventoryPackets {
+@@ -507,29 +868,51 @@ public final class InventoryPackets {
                      updatedTag.put("pages", updatedPages);
                      book.setTag(updatedTag);
                  });
@@ -12280,7 +12300,7 @@ index 1233fe459fe1673be5ed2e6a43c127560094d143..9b53318e5fb80fe4e4c8f26d01689bff
      }
  
      private static void sendBookEdits(final UserConnection user, final int slot,
-@@ -564,7 +945,33 @@ public final class InventoryPackets {
+@@ -564,7 +947,33 @@ public final class InventoryPackets {
          }
      }
  
@@ -13870,10 +13890,10 @@ index 0000000000000000000000000000000000000000..d46f1b5bcb891140514877dae67c0bfe
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ce032e9a969d7bca75f27ca6e6838f763625723c
+index 0000000000000000000000000000000000000000..e7385b4dfd7cb6b45f8d8ba1de5f5ea7c2acc423
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestStorage.java
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,307 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -13972,6 +13992,18 @@ index 0000000000000000000000000000000000000000..ce032e9a969d7bca75f27ca6e6838f76
 +                List.copyOf(containers), tracker.getCurrentContainer(), tracker.latestContainerGeneration());
 +    }
 +
++    void restoreContainers(final InventoryTracker tracker, final Set<Container> changed) {
++        // The menu can acquire a different Bedrock ID while its request is in flight.
++        for (final ContainerPrediction snapshot : this.prediction.containers()) {
++            final Container owner = snapshot.owner();
++            if (resolveSnapshotContainer(tracker, owner) == owner && this.acceptsResponse(tracker, owner)
++                    && (owner != tracker.getHudContainer() || this.hasCurrentMenu(tracker))
++                    && owner.restoreItems(snapshot.before())) {
++                changed.add(owner);
++            }
++        }
++    }
++
 +    /** Replay only this request's delta after restoring the batch's initial snapshot. */
 +    Set<Container> applyPrediction(final InventoryTracker tracker) {
 +        final Set<Container> changed = new HashSet<>();
@@ -14037,10 +14069,8 @@ index 0000000000000000000000000000000000000000..ce032e9a969d7bca75f27ca6e6838f76
 +            return this.prediction.cursor().after().getItem(slot);
 +        }
 +        for (final ContainerPrediction snapshot : this.prediction.containers()) {
-+            final Container container = snapshot.after();
-+            if (container.containerId() == target.containerId()
-+                    && container.getFullContainerName(slot).equals(target.getFullContainerName(slot))) {
-+                return container.getItem(slot);
++            if (snapshot.owner() == target) {
++                return snapshot.after().getItem(slot);
 +            }
 +        }
 +        return null;
@@ -14173,10 +14203,10 @@ index 0000000000000000000000000000000000000000..ce032e9a969d7bca75f27ca6e6838f76
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..60767af1dc21a3a0217f1b7e4db0b56f38848ddd
+index 0000000000000000000000000000000000000000..46e96a6dfabd545462266576ac16424403f7168f
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
-@@ -0,0 +1,947 @@
+@@ -0,0 +1,940 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -14839,14 +14869,7 @@ index 0000000000000000000000000000000000000000..60767af1dc21a3a0217f1b7e4db0b56f
 +            hud.setItem(0, request.prevCursorContainer().getItem(0).copy());
 +        }
 +        changed.add(tracker.getInventoryContainer());
-+        for (final Container snapshot : request.prevContainers()) {
-+            final Container container = InventoryRequestStorage.resolveSnapshotContainer(tracker, snapshot);
-+            if (container != null && request.acceptsResponse(tracker, container)
-+                    && (container != hud || request.hasCurrentMenu(tracker))
-+                    && container.restoreItems(snapshot)) {
-+                changed.add(container);
-+            }
-+        }
++        request.restoreContainers(tracker, changed);
 +        return changed;
 +    }
 +
@@ -38682,10 +38705,10 @@ index 0000000000000000000000000000000000000000..401b27d852899aae8184de3d51d76bcb
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b3b3ea523bdbdcfabbeff0e52d2231d31fc301e6
+index 0000000000000000000000000000000000000000..713f35072838c24b8ed5a8de7539d875e011e9e4
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,514 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -38841,6 +38864,39 @@ index 0000000000000000000000000000000000000000..b3b3ea523bdbdcfabbeff0e52d2231d3
 +            assertSame(menu, f.inventory.getContainerClientbound((byte) 9, null, null));
 +            menu.beginClose();
 +            f.packets.verify(() -> PacketFactory.sendBedrockContainerClose(f.user, (byte) 9, ContainerType.NONE));
++        }
++    }
++
++    @Test
++    void retiredBedrockIdCannotDismissTheReboundChest() throws Exception {
++        try (var f = new Fixture()) {
++            f.tag = CustomBlockTags.CHEST;
++            f.open(-1, "container.chest");
++            final Container menu = f.inventory.getCurrentContainer();
++            assertTrue(f.translate(ClientboundBedrockPackets.CONTAINER_OPEN, input -> openAtPosition(input, 9)));
++
++            assertTrue(f.translate(ClientboundBedrockPackets.CONTAINER_CLOSE, input ->
++                    input.writeByte(8).writeByte(ContainerType.CONTAINER.getValue()).writeBoolean(true)));
++            assertSame(menu, f.inventory.getContainerServerbound((byte) 8));
++            assertSame(menu, f.inventory.getContainerClientbound((byte) 9, null, null));
++            f.packets.verifyNoInteractions();
++        }
++    }
++
++    @Test
++    void delayedAcknowledgmentCannotReleaseAnotherChestPendingClose() throws Exception {
++        try (var f = new Fixture()) {
++            f.tag = CustomBlockTags.CHEST;
++            f.open(-1, "container.chest");
++            final Container menu = f.inventory.getCurrentContainer();
++            menu.beginClose();
++
++            assertTrue(f.translate(ClientboundBedrockPackets.CONTAINER_CLOSE, input ->
++                    input.writeByte(7).writeByte(ContainerType.NONE.getValue()).writeBoolean(false)));
++            assertSame(menu, f.inventory.getPendingCloseContainer());
++            assertTrue(f.translate(ClientboundBedrockPackets.CONTAINER_CLOSE, input ->
++                    input.writeByte(8).writeByte(ContainerType.NONE.getValue()).writeBoolean(false)));
++            assertNull(f.inventory.getPendingCloseContainer());
 +        }
 +    }
 +
@@ -39447,10 +39503,10 @@ index 0000000000000000000000000000000000000000..1b73a491656f9c7eb48cd03a43023d49
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f16a56ec0df2ccadab6a5cf00387b2cd80398a98
+index 0000000000000000000000000000000000000000..016053a24f1155a37521d6fb68472ad0feec0788
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,297 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -39536,6 +39592,8 @@ index 0000000000000000000000000000000000000000..f16a56ec0df2ccadab6a5cf00387b2cd
 +        final CloseFixture fixture = new CloseFixture();
 +        final Container workbench = mock(Container.class);
 +        when(workbench.type()).thenReturn(ContainerType.WORKBENCH);
++        when(workbench.containerId()).thenReturn((byte) 2);
++        when(workbench.javaContainerId()).thenReturn((byte) 2);
 +        fixture.inventory.setCurrentContainer(workbench);
 +        fixture.inventory.markPendingClose(workbench);
 +        final PacketWrapper response = fixture.closePacket(ContainerType.NONE, false);
@@ -39554,6 +39612,8 @@ index 0000000000000000000000000000000000000000..f16a56ec0df2ccadab6a5cf00387b2cd
 +        final CloseFixture fixture = new CloseFixture();
 +        final Container workbench = mock(Container.class);
 +        when(workbench.type()).thenReturn(ContainerType.WORKBENCH);
++        when(workbench.containerId()).thenReturn((byte) 2);
++        when(workbench.javaContainerId()).thenReturn((byte) 2);
 +        fixture.inventory.setCurrentContainer(workbench);
 +        final PacketWrapper response = fixture.closePacket(ContainerType.WORKBENCH, true);
 +        response.set(Types.VAR_INT, 0, 2);
@@ -43080,10 +43140,10 @@ index 0000000000000000000000000000000000000000..d14a6447470b7dcc6d5d87130079ff03
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/IncrementalInventoryDragTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/IncrementalInventoryDragTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5331a88d8f96b49157222dbf951ea26b21c1cfaf
+index 0000000000000000000000000000000000000000..d89bfe2e7c827f50f3c541c40612c33cff2c6a8f
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/IncrementalInventoryDragTest.java
-@@ -0,0 +1,738 @@
+@@ -0,0 +1,743 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -43573,12 +43633,13 @@ index 0000000000000000000000000000000000000000..5331a88d8f96b49157222dbf951ea26b
 +            f.input(-999, 0);
 +            f.input(9, 1);
 +            f.input(10, 1);
++            final var responses = f.responses();
 +            InventoryPackets.handleContainerClose(f.user, f.menu);
 +            f.inventory.setCurrentContainerClosed(false);
 +            final var replacement = new ChestContainer(f.user, f.menu.containerId(), null, null, 27);
 +            f.inventory.setCurrentContainer(replacement);
 +            replacement.setItem(10, item(7, 300));
-+            f.accept();
++            f.accept(responses);
 +            assertSame(replacement, f.inventory.getCurrentContainer());
 +            assertNull(f.inventory.getPendingCloseContainer());
 +            assertEquals(7, replacement.getItem(10).amount());
@@ -43666,11 +43727,12 @@ index 0000000000000000000000000000000000000000..5331a88d8f96b49157222dbf951ea26b
 +            f.input(-999, 0);
 +            f.input(9, 1);
 +            f.input(10, 1);
++            final var responses = f.responses();
 +            final var replacement = new ChestContainer(f.user, (byte) 6, null, null, 27);
 +            f.inventory.setCurrentContainerClosed(false);
 +            f.inventory.setCurrentContainer(replacement);
 +            replacement.setItem(10, item(7, 300));
-+            f.accept();
++            f.accept(responses);
 +            assertEquals(7, replacement.getItem(10).amount());
 +            assertEquals(300, replacement.getItem(10).netId());
 +            assertEquals(1, f.sent.size());
@@ -43802,7 +43864,10 @@ index 0000000000000000000000000000000000000000..5331a88d8f96b49157222dbf951ea26b
 +        }
 +
 +        private void accept() {
-+            final var responses = this.responses();
++            this.accept(this.responses());
++        }
++
++        private void accept(final List<ItemStackResponseInfo> responses) {
 +            // The response owner must reconcile a transfer batch in request order.
 +            for (final var response : responses.reversed()) {
 +                this.requests.handleResponse(response);
@@ -46816,10 +46881,10 @@ index 0000000000000000000000000000000000000000..73b8cb12a94a90c88aa528e4d96b44f5
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeContainerResponseTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeContainerResponseTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ed3411d6225f977a6beaac7f2e679ce5dacacdfd
+index 0000000000000000000000000000000000000000..608f6021a3933f679f798312232b1603539be429
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeContainerResponseTest.java
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,413 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -47036,6 +47101,36 @@ index 0000000000000000000000000000000000000000..ed3411d6225f977a6beaac7f2e679ce5
 +            assertEquals(2, fixture.inventory.getInventoryContainer().getItem(0).amount());
 +            assertEquals(3002, fixture.inventory.getInventoryContainer().getItem(0).netId());
 +            assertEquals(6, fixture.menu.getItem(17).amount());
++        }
++    }
++
++    @Test
++    void rejectedPickupRestoresTheReboundChestWithoutUndoingNewerSlots() {
++        try (var fixture = new Fixture(false)) {
++            fixture.menu.rebindBedrockId((byte) 7);
++            fixture.requests.setPredictingClick(true);
++            fixture.menu.setServerItem(17, item(7, 3001));
++            fixture.requests.restoreRejectedRequest(fixture.requests.getRequest(fixture.requestId));
++            fixture.requests.setPredictingClick(false);
++
++            assertTrue(fixture.inventory.getHudContainer().getItem(0).isEmpty());
++            assertEquals(item(4, 1008), fixture.menu.getItem(9));
++            assertEquals(item(7, 3001), fixture.menu.getItem(17));
++        }
++    }
++
++    @Test
++    void acknowledgedPickupKeepsThePredictedItemIdentityAfterChestRebind() {
++        try (var fixture = new Fixture(false)) {
++            fixture.menu.rebindBedrockId((byte) 7);
++            fixture.requests.setPredictingClick(true);
++            fixture.menu.setServerItem(9, BedrockItem.empty());
++            fixture.requests.setPredictingClick(false);
++            fixture.respond(List.of(ack(ContainerEnumName.LevelEntityContainer, 9, 2, 3001),
++                    ack(ContainerEnumName.CursorContainer, 0, 2, 3002)));
++
++            assertEquals(item(2, 3001), fixture.menu.getItem(9));
++            assertEquals(item(2, 3002), fixture.inventory.getHudContainer().getItem(0));
 +        }
 +    }
 +
