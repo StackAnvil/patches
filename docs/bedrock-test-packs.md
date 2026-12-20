@@ -183,13 +183,17 @@ The [complex gameplay matrix](bedrock-complex-gameplay.md) retains the remaining
 
 ## Resource pack conversion
 
-The [resource probe](../test-packs/resource-probe/resource_pack/manifest.json) replaces the diamond texture and defines a textured custom block. Run the cache and rendering test.
+The [resource probe](../test-packs/resource-probe/resource_pack/manifest.json) defines a custom item texture and a block with the same checkerboard pattern. Run the cache and rendering test.
 
 ```bash
 bun run test:bedrock:resources
 ```
 
-The runner joins with texture A twice. It then restarts ViaProxy against texture B while keeping the same cache directory. It checks that A converts once, the repeat reuses the conversion, and B converts again. Each run compares the converted item texture with the source image.
+The server places the block before the first join. The runner checks that Java shows a pink checkerboard on the first join and after it reconnects.
+The second join must reuse the cached conversion.
+
+The runner then restarts ViaProxy with the same cache directory and a new pack version. Java must show a cyan checkerboard.
+On each join, the runner also compares the converted item and block textures with the source image.
 
 To test a custom actor on unmodified Java, run the probe with a stock Bedrock mode.
 
@@ -200,8 +204,6 @@ bun run test:bedrock:resources --plain-only --stock bedrock
 On the first join, the server summons a pink cube. The runner right-clicks the cube and checks that it turns cyan. It then attacks the cube and checks that it turns pink again.
 
 The runner also checks for a green particle burst beside the cube. It checks the converted sound and sends playback commands with the client muted. Use `--stock enhanced` to include the lightmap shader and camera fade.
-
-The runner places the custom block in a loaded Bedrock chunk. It checks the converted Java block model and texture. It also rejects a fallback block-state mapping for that block.
 
 The test writes a unique token into the pack for each run. This prevents a result from an earlier local run from hiding a conversion failure. The runner uses a private server and never edits the source Bedrock installation.
 

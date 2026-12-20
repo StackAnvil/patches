@@ -163,6 +163,22 @@ export async function pixels(data: Buffer, thumbnail = false): Promise<Buffer> {
   return bytes;
 }
 
+// The front face is 2.5 blocks from the camera. Sample the center of each checkerboard
+// square on the 160 by 90 thumbnail, clear of the block outline and crosshair.
+export async function resourceBlockMatches(image: string, variant: "a" | "b"): Promise<boolean> {
+  const frame = await pixels(await readFile(image), true);
+  return [38, 44, 51, 57].every((y, row) =>
+    [70, 76, 83, 89].every((x, column) => {
+      const offset = (y * 160 + x) * 4;
+      const red = frame.readUInt8(offset);
+      const green = frame.readUInt8(offset + 1);
+      const blue = frame.readUInt8(offset + 2);
+      if ((row + column) % 2 === 0) return Math.max(red, green, blue) < 70;
+      return variant === "a" ? Math.min(red, blue) > green + 75 : Math.min(green, blue) > red + 75;
+    }),
+  );
+}
+
 // The top half of the probe cube changes from pink to cyan. Skip the crosshair and sky.
 export async function displayVariantMatches(dir: string, profile: string) {
   async function tint(phase: string) {

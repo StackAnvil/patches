@@ -66,6 +66,7 @@ import {
   compareUniformLight,
   sampleTorchWall,
   displayVariantMatches,
+  resourceBlockMatches,
   burstVisible,
   graphicsFailures,
   zoomMatches,
@@ -342,7 +343,7 @@ const bedrockServerEffect = Effect.fn("Integration.bedrockServer")(function* (
     yield* waitForLogEffect(log, /Added ticking area centered/u, child, 30_000);
     let placed = false;
     for (let attempt = 0; attempt < 10 && !placed; attempt++) {
-      child.stdin?.write("setblock 0 64 0 stackanvil:resource_probe_block\n");
+      child.stdin?.write("setblock 0 221 3 stackanvil:resource_probe_block\n");
       yield* Effect.sleep(1000);
       placed = (yield* textFileEffect(log)).includes("Block placed");
     }
@@ -682,8 +683,9 @@ const javaJoinEffect = Effect.fn("Integration.javaJoin")(function* (
           yield* Effect.sleep(2300);
           input?.write("music stop 0\n");
           yield* Effect.sleep(500);
+          // Keep the actor clear of the checkerboard at x=0, even when the player spawns there.
           input?.write(
-            "time set noon\ngamemode creative @a\nexecute at @p run fill ~-2 219 ~-2 ~2 219 ~4 stone\nexecute as @a at @s run tp @s ~ 220 ~ 0 0\n",
+            "time set noon\ngamemode creative @a\nfill 6 219 -2 10 219 4 stone\ntp @a 8.5 220 0.5 0 0\n",
           );
           yield* Effect.sleep(1600);
           input?.write("execute at @p run summon stackanvil:display ~ 221 ~3\n");
@@ -753,6 +755,34 @@ const javaJoinEffect = Effect.fn("Integration.javaJoin")(function* (
               new Error("Enhanced camera fade failed to cover and release the world."),
             );
         }
+      }
+      if (resource && entityProbe) {
+        // Face the block already in the ticking area. Replacing it here would mask stale chunk data.
+        entityProbe.child.stdin?.write(
+          "time set noon\nfill -2 219 -2 2 219 5 stone\ntp @a 0.5 220 0.5 0 0\n",
+        );
+        let visible = false;
+        for (let attempt = 1; attempt <= 6 && !visible; attempt++) {
+          yield* Effect.sleep(750);
+          const image = yield* captureEffect([
+            "ui",
+            "screenshot",
+            `resource-block-${resource.label}-${attempt}`,
+            "--client",
+            "java",
+            "--output-dir",
+            dir,
+          ]);
+          visible = yield* labIO("resource block", () =>
+            resourceBlockMatches(image, resource.variant),
+          );
+        }
+        if (!visible)
+          return yield* labError(
+            "resource block",
+            new Error(`Resource probe ${resource.label} did not render the expected checkerboard.`),
+          );
+        print(`PASS resource block ${resource.label}: Java rendered the expected checkerboard.`);
       }
       const clientOutput = yield* textFileEffect(clientLog);
       const shaderPack =
