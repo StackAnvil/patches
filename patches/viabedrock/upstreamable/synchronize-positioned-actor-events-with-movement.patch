@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:13:02 +0100
+Subject: [PATCH] fix(entities): synchronize positioned actor events with
+ movement
+
+Protocol 2259 ActorEvent carries an optional Fire At Position. Bedrock 1.26.70.3 queues ten events per actor, dropping the oldest at capacity (REA 0x1479d46a0). The client checks the target and current position against a half-block radius and counts down independently for each event (0x14772e620).
+
+Use the admitted movement clock for remote players and a separate position sample since the server position has already advanced. Re-enter normal dispatch without the position so effects use current metadata and run once. Keep the queue on the actor to prevent runtime ID reuse from transferring events.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+index b10a03dc5d07581f41b84979e60fd9f35ee0ad39..76c26cae224c290047f0be073aea3c39a0afe300 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+@@ -116,6 +116,7 @@ public class Entity {
+     private ActorSpatialCommand.Action spatialAction = ActorSpatialCommand.Action.MOVE;
+     private short admittedMovementFlags = 0xFF;
+     private long admittedInterpolationTicks;
++    private SynchedActorEvents synchedEvents;
+     private long spatialRevision;
+     private ActorSpatialCommand publishedSpatialCommand;
+     /**
+@@ -194,8 +195,35 @@ public class Entity {
+         }
+     }
+ 
++    private SynchedActorEvents synchedEvents() {
++        if (this.synchedEvents == null) {
++            this.synchedEvents = new SynchedActorEvents();
++        }
++        return this.synchedEvents;
++    }
++
++    public final void queueActorEvent(final short event, final int data, final Position3f position) {
++        this.synchedEvents().enqueue(event, data, position);
++    }
++
++    private void fireActorEvent(final SynchedActorEvents.Pending entry) {
++        if (this.user.get(EntityTracker.class).getEntityByRid(this.runtimeId) != this) {
++            return;
++        }
++        // Re-enter the normal event handler with no position so it reads current metadata exactly once.
++        final PacketWrapper packet = PacketWrapper.create(ClientboundBedrockPackets.ENTITY_EVENT, this.user);
++        packet.write(BedrockTypes.UNSIGNED_VAR_LONG, this.runtimeId);
++        packet.write(Types.UNSIGNED_BYTE, entry.event);
++        packet.write(BedrockTypes.VAR_INT, entry.data);
++        packet.write(BedrockTypes.OPTIONAL_POSITION_3F, null);
++        packet.send(BedrockProtocol.class, false);
++    }
++
+     public void tick() {
+         this.age++;
++        if (this.synchedEvents != null && this.synchedEvents.tick(this::fireActorEvent)) {
++            this.synchedEvents = null;
++        }
+         this.tickClientSounds();
+     }
+ 
+@@ -389,6 +417,7 @@ public class Entity {
+     }
+ 
+     public void remove() {
++        this.synchedEvents = null;
+         if (this.publishedNativeState != null && this.nativeStateAvailable()) {
+             this.sendNativeActorMessage(new NativeActorMessage.Remove(this.javaUuid(), this.nativeLifetime, this instanceof ClientPlayerEntity));
+             this.publishedNativeState = null;
+@@ -585,12 +614,19 @@ public class Entity {
+         this.admittedMovementFlags = flags;
+         this.admittedInterpolationTicks = interpolationTicks;
+         this.spatialRevision = Math.incrementExact(this.spatialRevision);
++        // Prediction history replaces interpolation on non-player actors.
++        if (this instanceof PlayerEntity && !(this instanceof ClientPlayerEntity) && this.position != null) {
++            this.synchedEvents().move(this.nativeSpatialCommand(), this.position);
++        }
+         this.sendNativeSpatialCommand(false);
+     }
+ 
+     /** Retire interpolation independently of the absolute/delta receive cache and admitted history. */
+     public final void clearSpatialInterpolation() {
+         this.spatialAction = ActorSpatialCommand.Action.CLEAR_INTERPOLATION;
++        if (this.synchedEvents != null) {
++            this.synchedEvents.clearInterpolation();
++        }
+         this.spatialRevision = Math.incrementExact(this.spatialRevision);
+         this.sendNativeSpatialCommand(false);
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/SynchedActorEvents.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/SynchedActorEvents.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..44f38e8a57f53a683bcdbc638a1473c10864e57c
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/SynchedActorEvents.java
+@@ -0,0 +1,101 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model.entity;
++
++import net.raphimc.viabedrock.api.model.ActorSpatialCommand;
++import net.raphimc.viabedrock.api.model.NativeMovementSources;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.function.Consumer;
++
++/** ClientSynchedActorEventComponent. Each event follows its own interpolation countdown. */
++final class SynchedActorEvents {
++
++    private static final int CAPACITY = 10;
++    private static final float RADIUS = 0.5F;
++    private final List<Pending> pending = new ArrayList<>();
++    private NativeMovementSources movement;
++    private Position3f current;
++
++    void move(final ActorSpatialCommand command, final Position3f position) {
++        if (this.movement == null) {
++            this.movement = new NativeMovementSources(command);
++            this.current = position;
++        } else {
++            this.movement.apply(command);
++        }
++    }
++
++    void clearInterpolation() {
++        this.movement = null;
++    }
++
++    void enqueue(final short event, final int data, final Position3f position) {
++        if (this.pending.size() == CAPACITY) {
++            this.pending.removeFirst();
++        }
++        this.pending.add(new Pending(event, data, position));
++    }
++
++    boolean tick(final Consumer<Pending> fire) {
++        final var interpolation = this.movement == null ? NativeMovementSources.Interpolation.EMPTY : this.movement.interpolation();
++        final int steps = interpolation.positionSteps();
++        final Position3f target = interpolation.target();
++        for (final var iterator = this.pending.iterator(); iterator.hasNext(); ) {
++            final Pending entry = iterator.next();
++            if (steps > entry.remaining && entry.remaining != 0 && steps > 0
++                    && entry.position.distanceTo(target) <= RADIUS && entry.position.distanceTo(this.current) > RADIUS) {
++                entry.remaining = steps + 1;
++            }
++            if (entry.remaining > 0) {
++                entry.remaining--;
++            } else {
++                iterator.remove();
++                fire.accept(entry);
++            }
++        }
++        if (this.movement != null && steps <= 0) {
++            this.movement = null;
++        } else if (steps > 0) {
++            // The translator already stores the destination. Advance a separate sample for the next distance check.
++            final Position3f delta = target.subtract(this.current);
++            this.current = this.current.add(delta.x() / steps, delta.y() / steps, delta.z() / steps);
++            this.movement.beforePhysics(this.current);
++            if (this.movement.interpolation().positionSteps() <= 0) {
++                this.movement = null;
++            }
++        }
++        return this.pending.isEmpty() && this.movement == null;
++    }
++
++    static final class Pending {
++        final short event;
++        final int data;
++        private final Position3f position;
++        private int remaining = -1;
++
++        private Pending(final short event, final int data, final Position3f position) {
++            this.event = event;
++            this.data = data;
++            this.position = position;
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 3847dc2f113d4c80d161953865864669a358d52d..f98dbc7d2168b6225313947800217ba700b02ca5 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -582,13 +582,18 @@ public final class EntityPackets {
+                 return;
+             }
+             final int data = wrapper.read(BedrockTypes.VAR_INT); // data
+-            wrapper.read(BedrockTypes.OPTIONAL_POSITION_3F); // fire at position
++            final Position3f fireAt = wrapper.read(BedrockTypes.OPTIONAL_POSITION_3F);
+ 
+             final Entity entity = entityTracker.getEntityByRid(entityRuntimeId);
+             if (entity == null) {
+                 wrapper.cancel();
+                 return;
+             }
++            if (fireAt != null) {
++                entity.queueActorEvent(rawEvent, data, fireAt);
++                wrapper.cancel();
++                return;
++            }
+             final ChannelStorage channels = wrapper.user().get(ChannelStorage.class);
+             if (entity == entityTracker.getClientPlayer() && NativeUiHurtEvent.isHurt(rawEvent)
+                     && channels.hasChannel(NativeUiHurtEvent.CHANNEL) && NativeActorMessage.hasStateChannel(channels::hasChannel)) {
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/SynchedActorEventsTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/SynchedActorEventsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..16305270d2730a215f63e8668d4a71e7b736ab79
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/SynchedActorEventsTest.java
+@@ -0,0 +1,92 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model.entity;
++
++import net.raphimc.viabedrock.api.model.ActorSpatialCommand;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++final class SynchedActorEventsTest {
++
++    private static final Position3f TARGET = new Position3f(6, 0, 0);
++    private final SynchedActorEvents events = new SynchedActorEvents();
++    private final List<Integer> delivered = new ArrayList<>();
++
++    @Test
++    void delaysOnlyMatchingDestinationsAndLetsOtherEventsPass() {
++        this.move(Position3f.ZERO, 3, 1);
++        this.events.enqueue((short) 2, 1, TARGET.add(0, 0.5F, 0));
++        this.events.enqueue((short) 2, 2, TARGET.add(0, 0.501F, 0));
++        this.events.enqueue((short) 2, 3, TARGET);
++        assertFalse(this.tick());
++        assertEquals(List.of(2), this.delivered);
++        for (int tick = 0; tick < 3; tick++) {
++            assertFalse(this.tick());
++        }
++        assertEquals(List.of(2), this.delivered);
++        assertTrue(this.tick());
++        assertEquals(List.of(2, 1, 3), this.delivered);
++    }
++
++    @Test
++    void nearbyActorsDoNotWaitAndOverflowDropsOnlyTheOldest() {
++        this.move(TARGET.add(-0.5F, 0, 0), 5, 1);
++        for (int id = 0; id <= 10; id++) {
++            this.events.enqueue((short) 2, id, TARGET);
++        }
++        this.tick();
++        assertEquals(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10), this.delivered);
++        this.events.clearInterpolation();
++        assertTrue(this.tick());
++        assertEquals(10, this.delivered.size());
++    }
++
++    @Test
++    void extendsAnActiveDelayButNeverRestartsAnExpiredOne() {
++        this.move(Position3f.ZERO, 3, 1);
++        this.events.enqueue((short) 2, -42, TARGET);
++        this.tick();
++        this.move(Position3f.ZERO, 4, 2);
++        this.tick();
++        for (int tick = 0; tick < 4; tick++) {
++            this.tick();
++        }
++        assertTrue(this.delivered.isEmpty());
++        this.move(Position3f.ZERO, 6, 3);
++        this.tick();
++        assertEquals(List.of(-42), this.delivered);
++    }
++
++    private boolean tick() {
++        return this.events.tick(entry -> this.delivered.add(entry.data));
++    }
++
++    private void move(final Position3f position, final int steps, final long revision) {
++        this.events.move(new ActorSpatialCommand(ActorSpatialCommand.Action.MOVE, 1, new UUID(0, 1), new UUID(0, 2),
++                false, revision, TARGET, (short) 0, steps, false, true, false, 0), position);
++    }
++
++}
