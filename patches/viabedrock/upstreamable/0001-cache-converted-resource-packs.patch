@@ -11,6 +11,11 @@ Write the archive and index atomically. Validate the ZIP before reuse and
 restore converter metadata for each connection so a cache hit produces the
 same mappings as a fresh conversion.
 
+A running proxy can retain a disk descriptor after its ZIP is replaced
+or removed. Reuse its converter metadata but check the archive on the
+conversion worker before advertising it again. Concurrent joins share
+the validation and any needed rebuild.
+
 Co-authored-by: Miles Tech Studios <291174896+milesalexg-tech@users.noreply.github.com>
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
@@ -115,10 +120,10 @@ index 0000000000000000000000000000000000000000..8116e4658803148bd31bda8727e08aff
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a8982bced9291f4b34ae859d8456d9c15f1838a3
+index 0000000000000000000000000000000000000000..252363bf309c3edc3b33ee5d0ccb75a3afea5d74
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCache.java
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,329 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -238,12 +243,7 @@ index 0000000000000000000000000000000000000000..a8982bced9291f4b34ae859d8456d9c1
 +
 +    synchronized CompletableFuture<Pack> prepare(final String key, final ResourcePackStorage storage) {
 +        final Pack cached = this.completed.get(key);
-+        if (cached != null) {
-+            if (cached.path() != null) {
-+                // A memory hit is a use too; otherwise a popular archive is the first to leave the disk after memory.
-+                FileSystemUtil.touch(this.directory.resolve(key + ConverterDataManifest.SUFFIX));
-+                FileSystemUtil.touch(cached.path());
-+            }
++        if (cached != null && cached.path() == null) {
 +            return CompletableFuture.completedFuture(cached);
 +        }
 +        final CompletableFuture<Pack> existing = this.pending.get(key);
@@ -252,9 +252,12 @@ index 0000000000000000000000000000000000000000..a8982bced9291f4b34ae859d8456d9c1
 +        }
 +        final CompletableFuture<Pack> future = new CompletableFuture<>();
 +        this.pending.put(key, future);
-+        this.executor.submit(() -> this.mode == ViaBedrockConfig.PackCacheMode.DISK ? this.loadOrConvert(key, storage) : this.convert(storage)).whenComplete((pack, error) -> {
++        this.executor.submit(() -> this.mode == ViaBedrockConfig.PackCacheMode.DISK ? this.loadOrConvert(key, storage, cached) : this.convert(storage)).whenComplete((pack, error) -> {
 +            synchronized (this) {
 +                this.pending.remove(key, future);
++                if (cached != null && this.completed.remove(key, cached)) {
++                    this.completedBytes -= retainedBytes(cached);
++                }
 +                if (error == null && !this.stopped) {
 +                    this.retain(key, pack);
 +                }
@@ -304,14 +307,17 @@ index 0000000000000000000000000000000000000000..a8982bced9291f4b34ae859d8456d9c1
 +        this.executor.stop();
 +    }
 +
-+    private Pack loadOrConvert(final String key, final ResourcePackStorage storage) {
++    private Pack loadOrConvert(final String key, final ResourcePackStorage storage, final Pack retained) {
 +        try {
 +            Files.createDirectories(this.directory);
 +            // The index is written after its ZIP, so a present index names a complete archive unless the ZIP was damaged.
 +            final Path index = this.directory.resolve(key + ConverterDataManifest.SUFFIX);
-+            if (Files.isRegularFile(index)) {
++            if (retained != null || Files.isRegularFile(index)) {
 +                try {
-+                    final ConverterDataManifest.Index cached = ConverterDataManifest.decodeIndex(Files.readString(index));
++                    // A retained descriptor saves decoding the index, but the file can change between joins.
++                    final ConverterDataManifest.Index cached = retained != null
++                            ? new ConverterDataManifest.Index(retained.sha1(), retained.converterData())
++                            : ConverterDataManifest.decodeIndex(Files.readString(index));
 +                    final Path cachedPath = this.directory.resolve(cached.sha1() + ".zip");
 +                    if (Files.isRegularFile(cachedPath)) {
 +                        final Pack pack = describe(cachedPath, cached.converterData());
@@ -2232,10 +2238,10 @@ index 0000000000000000000000000000000000000000..faba4b03bd13c03ae7cf8557163d8522
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCacheTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCacheTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7d731909568910d28a19b91e240348cf7c925954
+index 0000000000000000000000000000000000000000..6d5f3c71828c5a02330c365e06554bc17410b65a
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCacheTest.java
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,543 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2614,6 +2620,36 @@ index 0000000000000000000000000000000000000000..7d731909568910d28a19b91e240348cf
 +        } finally {
 +            bounded.stop();
 +            oversized.stop();
++        }
++    }
++
++    @Test
++    void repeatJoinsRepairReplacedAndMissingArchivesWithoutRestartingTheProxy() throws Exception {
++        final AtomicInteger conversions = new AtomicInteger();
++        final ConvertedResourcePackCache cache = new ConvertedResourcePackCache(this.directory, ViaBedrockConfig.PackCacheMode.DISK, storage -> {
++            conversions.incrementAndGet();
++            storage.getConverterData().put("ce_example_scale", 2.5F);
++            final InMemoryContent content = new InMemoryContent();
++            content.put("assets/example/texture", new byte[]{1, 2, 3});
++            return content;
++        });
++        try {
++            final var original = cache.prepare(new ResourcePackStorage(List.of())).join();
++            final byte[] complete = Files.readAllBytes(original.path());
++            Files.write(original.path(), new byte[complete.length]);
++            final var connection = new ResourcePackStorage(List.of());
++            final var repaired = cache.prepare(connection).join();
++            assertArrayEquals(complete, Files.readAllBytes(repaired.path()));
++            assertEquals(original.converterData(), connection.getConverterData());
++
++            Files.delete(repaired.path());
++            final var restored = cache.prepare(new ResourcePackStorage(List.of())).join();
++            assertArrayEquals(complete, Files.readAllBytes(restored.path()));
++            assertEquals(original.id(), restored.id());
++            cache.prepare(new ResourcePackStorage(List.of())).join();
++            assertEquals(3, conversions.get());
++        } finally {
++            cache.stop();
 +        }
 +    }
 +
