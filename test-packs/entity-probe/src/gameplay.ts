@@ -1493,6 +1493,24 @@ define("crafting-bulk-sticks", "crafting", async (player) => {
     observed, expected };
 });
 
+define("crafting-multistack-sticks", "crafting", async (player) => {
+  await prepareArena(player);
+  blockAt(player.dimension, 0, 1, 2).setType("minecraft:crafting_table");
+  inventory(player).setItem(0, new ItemStack("minecraft:oak_planks", 34));
+  return {};
+}, (player) => {
+  const items = inventory(player);
+  const stacks = [];
+  for (let slot = 0; slot < items.size; slot++) {
+    const item = items.getItem(slot);
+    if (item?.typeId === "minecraft:stick") stacks.push(item.amount);
+  }
+  stacks.sort((a, b) => a - b);
+  const observed = { planks: countItem(items, "minecraft:oak_planks"), stacks };
+  const passed = observed.planks === 0 && stacks.length === 2 && stacks[0] === 4 && stacks[1] === 64;
+  return { passed, observed, expected: { planks: 0, stacks: [4, 64] } };
+});
+
 define("lab-table-then-chest", "inventory", async (player) => {
   await prepareArena(player);
   blockAt(player.dimension, 0, 1, 2).setType("minecraft:lab_table");

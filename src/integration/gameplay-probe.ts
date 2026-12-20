@@ -84,6 +84,7 @@ const gameplayCaseIds = [
   "crafting-manual-sticks",
   "crafting-book-sticks",
   "crafting-bulk-sticks",
+  "crafting-multistack-sticks",
 ] as const;
 
 export const allGameplayCaseIds = [
@@ -404,9 +405,7 @@ function nativePanelClick(ui: Ui, window: ContainerWindow) {
 }
 
 async function craftSticks(ui: Ui, book: boolean): Promise<void> {
-  await uiMouse(ui, "right");
-  await Bun.sleep(500);
-  const window = await javaWindow(ui);
+  const window = await openRecipePanel(ui, "crafting");
   const click = nativePanelClick(ui, window);
   const screenshot = (phase: string) =>
     ui([
@@ -449,21 +448,36 @@ async function craftSticks(ui: Ui, book: boolean): Promise<void> {
   await uiKey(ui, "Escape");
 }
 
-async function craftSticksInBulk(ui: Ui): Promise<void> {
-  await uiMouse(ui, "right");
-  await Bun.sleep(500);
-  const window = await javaWindow(ui);
+async function craftSticksInBulk(
+  ui: Ui,
+  splitStack: boolean,
+  capture?: (phase: string) => Promise<void>,
+): Promise<void> {
+  const window = await openRecipePanel(ui, "crafting");
   const click = nativePanelClick(ui, window);
-  await click(3, 70);
-  for (const dy of [-58, -40]) {
-    for (let count = 0; count < 4; count++) {
-      await click(25, dy, "right");
-      await Bun.sleep(150);
+  if (splitStack) {
+    // Split 34 planks into two equal inputs. The seventeenth craft needs another output stack.
+    await click(3, 70, "right");
+    await Bun.sleep(250);
+    await click(25, -58);
+    await Bun.sleep(250);
+    await click(3, 70);
+    await Bun.sleep(250);
+    await click(25, -40);
+  } else {
+    await click(3, 70);
+    for (const dy of [-58, -40]) {
+      for (let count = 0; count < 4; count++) {
+        await click(25, dy, "right");
+        await Bun.sleep(150);
+      }
     }
   }
   await Bun.sleep(350);
+  await capture?.("grid");
   await shiftClickAt(ui, ...nativePanelPoint(window, 122, -38));
   await Bun.sleep(500);
+  await capture?.("output");
   await uiKey(ui, "Escape");
 }
 
@@ -631,9 +645,9 @@ async function furnaceQuickMove(ui: Ui): Promise<void> {
   await uiKey(ui, "Escape");
 }
 
-async function cookFromBook(ui: Ui, id: GameplayCaseId): Promise<void> {
+async function openRecipePanel(ui: Ui, kind: "crafting" | "cooking"): Promise<ContainerWindow> {
   const window = await javaWindow(ui);
-  // The authored cooking panel opens at UI scale 1 with its recipe book beside it. Offsets are
+  // The authored recipe panel opens at UI scale 1 with its recipe book beside it. Offsets are
   // pixels from the window center, measured on the 854x480 Java window.
   const opened = async () => {
     const pixels = await Promise.all(
@@ -657,6 +671,19 @@ async function cookFromBook(ui: Ui, id: GameplayCaseId): Promise<void> {
       (pixel) => pixel.length === 3 && pixel.every((channel) => Math.abs(channel - 198) <= 2),
     );
   };
+  let open = false;
+  for (let attempt = 0; attempt < 8 && !open; attempt++) {
+    await uiMouse(ui, "right");
+    await Bun.sleep(500);
+    open = await opened();
+  }
+  if (!open) throw new Error(`The ${kind} panel did not open after right click.`);
+  return window;
+}
+
+async function cookFromBook(ui: Ui, id: GameplayCaseId): Promise<void> {
+  await uiKey(ui, "2");
+  const window = await openRecipePanel(ui, "cooking");
   const click = async (dx: number, dy: number) => {
     const [x, y] = nativePanelPoint(window, dx, dy);
     await ui(["ui", "click", String(x), String(y), "left", "--client", "java"]);
@@ -671,14 +698,6 @@ async function cookFromBook(ui: Ui, id: GameplayCaseId): Promise<void> {
       "--output-dir",
       screenshotDirectory,
     ]);
-  await uiKey(ui, "2");
-  let open = false;
-  for (let attempt = 0; attempt < 8 && !open; attempt++) {
-    await uiMouse(ui, "right");
-    await Bun.sleep(500);
-    open = await opened();
-  }
-  if (!open) throw new Error("The cooking panel did not open after right click.");
   await screenshot("open");
   // The book opens on a category tab; its search field shows only on the search tab.
   await click(-32, -93);
@@ -1276,8 +1295,9 @@ async function driveGameplay(
       await craftSticks(ui, false);
       return;
     }
-    case "crafting-bulk-sticks": {
-      await craftSticksInBulk(ui);
+    case "crafting-bulk-sticks":
+    case "crafting-multistack-sticks": {
+      await craftSticksInBulk(ui, id === "crafting-multistack-sticks", capture);
       return;
     }
     case "crafting-book-sticks": {

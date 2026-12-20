@@ -88,6 +88,7 @@ That list also contains the [complex gameplay](#complex-gameplay) cases and the 
 | `crafting-manual-sticks` | Place two planks in a crafting table grid and take the output | The player has four sticks and no planks. |
 | `crafting-book-sticks` | Choose the stick recipe from the recipe book and take the output | The player has four sticks and no planks. |
 | `crafting-bulk-sticks` | Fill two grid cells with four planks each and shift-click the output | The player has sixteen sticks and no planks. |
+| `crafting-multistack-sticks` | Split 34 planks equally between two grid cells and shift-click the output once | The player has stacks of 64 and 4 sticks and no planks. |
 
 Visual cases also run on the native client for reference captures: `bun run test:integration -- --route bedrock-bedrock --gameplay-cases native-items,native-boats` joins the native Bedrock client and sends the cases' screenshots and input to its window. Only cases without Java-specific checks work there.
 

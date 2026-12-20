@@ -101,6 +101,7 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
           "crafting-manual-sticks",
           "crafting-book-sticks",
           "crafting-bulk-sticks",
+          "crafting-multistack-sticks",
           "custom-entity-attack",
           "custom-entity-interact",
           "custom-item-transfer",
@@ -537,10 +538,18 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
         p.getInventory().setItem(1, item(Material.LAPIS_LAZULI, 3));
         p.setLevel(30);
       }
-      case "crafting-manual-sticks", "crafting-book-sticks", "crafting-bulk-sticks" -> {
+      case "crafting-manual-sticks",
+          "crafting-book-sticks",
+          "crafting-bulk-sticks",
+          "crafting-multistack-sticks" -> {
         f.block(0, 1, 2).setType(Material.CRAFTING_TABLE);
-        p.getInventory()
-            .setItem(0, item(Material.OAK_PLANKS, f.id.equals("crafting-bulk-sticks") ? 8 : 2));
+        int planks =
+            switch (f.id) {
+              case "crafting-multistack-sticks" -> 34;
+              case "crafting-bulk-sticks" -> 8;
+              default -> 2;
+            };
+        p.getInventory().setItem(0, item(Material.OAK_PLANKS, planks));
         p.discoverRecipe(NamespacedKey.minecraft("stick"));
       }
       case "offhand-elytra-rocket", "mainhand-elytra-rocket" -> {
@@ -956,6 +965,19 @@ public final class ProbePlugin extends JavaPlugin implements Listener {
             Map.of(
                 "planks", count(inv, Material.OAK_PLANKS), "sticks", count(inv, Material.STICK)));
         expected = "All fixture planks become " + wanted + " sticks.";
+      }
+      case "crafting-multistack-sticks" -> {
+        List<Integer> stacks =
+            Arrays.stream(inv.getContents())
+                .filter(Objects::nonNull)
+                .filter(stack -> stack.getType() == Material.STICK)
+                .map(ItemStack::getAmount)
+                .sorted()
+                .toList();
+        int planks = count(inv, Material.OAK_PLANKS);
+        passed = planks == 0 && stacks.equals(List.of(4, 64));
+        observed.putAll(Map.of("planks", planks, "stacks", stacks));
+        expected = "Two stacks of 4 and 64 sticks and no planks.";
       }
       case "offhand-shield-use" -> {
         passed = f.usingShield;
