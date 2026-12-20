@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:10:33 +0100
+Subject: [PATCH] fix(protocol): apply Bedrock player health corrections
+
+Bedrock 1.26.70.3 handles packet 42 independently of UpdateAttributes. The client handler at 0x143ef3b00 passes the signed value to 0x1435ad430, which adjusts current health by the requested value minus the ceiling of current health from 0x14886f470.
+
+Preserve fractional health and existing limits. Publish the stored correction even for invulnerable players while keeping incoming attribute damage checks. Share the local death transition so a following death event cannot open a second screen.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
+index 81b75549e1ca8c98bc3fae32a443af38a59fd2f1..863bcb3de3e0edb7f9409cd8d0e48a07f63cc594 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
+@@ -92,7 +92,8 @@ public class LivingEntity extends Entity {
+         for (EntityAttribute attribute : attributes) {
+             if (attribute.name().equals("minecraft:health") && this instanceof PlayerEntity player && player.abilities().getBooleanValue(AbilitiesIndex.Invulnerable)) {
+                 final EntityAttribute oldAttribute = this.attributes.get(attribute.name());
+-                if (attribute.computeClampedValue() <= oldAttribute.computeClampedValue()) {
++                // An explicit resend publishes the stored value, including SetHealth and respawn corrections.
++                if (attribute != oldAttribute && attribute.computeClampedValue() <= oldAttribute.computeClampedValue()) {
+                     continue;
+                 }
+             }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 54431b8cf221ab8031a0f08f79c8a6a686b3331f..5421f4f0c52679ac67306879e0416f147eeb3250 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -265,6 +265,24 @@ public final class ClientPlayerPackets {
+     }
+ 
+     public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.SET_HEALTH, null, wrapper -> {
++            wrapper.cancel();
++            final int requested = wrapper.read(BedrockTypes.VAR_INT);
++            final ClientPlayerEntity player = wrapper.user().get(EntityTracker.class).getClientPlayer();
++            if (player == null) {
++                return;
++            }
++
++            // Bedrock applies an integer delta to the current attribute, preserving fractional health.
++            final var health = player.attributes().get("minecraft:health");
++            final float current = health.computeClampedValue();
++            final float updated = current + (requested - (long) Math.ceil(current));
++            player.setHealth(health.withValue(updated).computeClampedValue());
++            player.sendAttribute("minecraft:health");
++            if (player.isDead()) {
++                PacketFactory.sendJavaLocalDeath(wrapper.user(), current > 0F);
++            }
++        });
+         protocol.registerClientbound(ClientboundBedrockPackets.RESPAWN, ClientboundPackets26_4.RESPAWN, wrapper -> {
+             final Position3f position = wrapper.read(BedrockTypes.POSITION_3F); // position
+             final byte rawState = wrapper.read(Types.BYTE); // state
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
+index 510a162bc63ccdc3360db79259dfe7be64be179a..e842757a2ab8b7495d080f771af3e229f8e0313f 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
+@@ -29,7 +29,6 @@ public final class UnhandledPackets {
+         protocol.cancelClientbound(ClientboundBedrockPackets.PLAY_AUDIO_CONTENT); // Signed audio content requires the Bedrock content service
+         protocol.cancelClientbound(ClientboundBedrockPackets.ATTRIBUTE_LAYER_SYNC); // The native client only marks it handled
+         protocol.cancelClientbound(ClientboundBedrockPackets.GRAPHICS_OVERRIDE_PARAMETER); // Vibrant Visuals parameters have no Java renderer
+-        protocol.cancelClientbound(ClientboundBedrockPackets.SET_HEALTH); // Seems to do nothing meaningful
+         protocol.cancelClientbound(ClientboundBedrockPackets.GUI_DATA_PICK_ITEM); // Java shows the selected item name when the hotbar slot changes
+         protocol.cancelClientbound(ClientboundBedrockPackets.CAMERA); // Not relevant (Education Edition)
+         protocol.cancelClientbound(ClientboundBedrockPackets.PHOTO_TRANSFER); // Not relevant (Education Edition)
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/DeathMessagePacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/DeathMessagePacketsTest.java
+index 00df3f742d37759f4d8797a780e6e98fb774cafa..a19e62ddc2cc652fd39ace4887fb98a220d28b96 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/DeathMessagePacketsTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/DeathMessagePacketsTest.java
+@@ -69,6 +69,30 @@ import static org.mockito.Mockito.*;
+ 
+ final class DeathMessagePacketsTest {
+ 
++    @Test
++    void setHealthPreservesFractionalHealthAndLimitsHealingToTheCurrentMaximum() throws Exception {
++        try (var fixture = new Fixture()) {
++            when(fixture.player.attributes()).thenReturn(Map.of("minecraft:health", new EntityAttribute("minecraft:health", 12.5F, 0F, 24F)));
++            fixture.receive(ClientboundBedrockPackets.SET_HEALTH, buffer -> BedrockTypes.VAR_INT.write(buffer, 7));
++            verify(fixture.player).setHealth(6.5F);
++            fixture.receive(ClientboundBedrockPackets.SET_HEALTH, buffer -> BedrockTypes.VAR_INT.write(buffer, 29));
++            verify(fixture.player).setHealth(24F);
++            verify(fixture.player, times(2)).sendAttribute("minecraft:health");
++            assertTrue(fixture.messages.isEmpty());
++        }
++    }
++
++    @Test
++    void setHealthThenDeathEventOnlyOpensOneDeathScreen() throws Exception {
++        try (var fixture = new Fixture()) {
++            fixture.receive(ClientboundBedrockPackets.SET_HEALTH, buffer -> BedrockTypes.VAR_INT.write(buffer, Integer.MIN_VALUE));
++            verify(fixture.player).setHealth(0F);
++            assertEquals(1, fixture.messages.size());
++            fixture.death();
++            assertEquals(1, fixture.messages.size());
++        }
++    }
++
+     @Test
+     void hidesTheReasonWithoutSuppressingTheDeathScreenInEitherPacketOrder() throws Exception {
+         for (final boolean infoFirst : List.of(false, true)) {
