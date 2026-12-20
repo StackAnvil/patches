@@ -63,6 +63,17 @@ then rejected the repeated four-to-three debit and resynced the
 inventory. Start the next drop from the predicted remainder while
 allowing authoritative slot and content packets to replace it.
 
+Refresh a surviving stack on server-authoritative inventories.
+BDS 1.26.71.1 rejects a later transfer with the old stack ID, and
+an InventoryMismatch refresh supplies the replacement. Keep the
+world drop transaction because Geyser does not acknowledge a stack
+request from the hotbar outside a menu.
+
+Coalesce these refreshes until a menu needs the stack IDs. Requesting
+one on every drop lets a stale server hotbar selection undo a rapid
+slot change. Send the refresh before opening the player inventory so
+the replacement ID is available even for queued clicks.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d47a641808b46baa318bfdcafb2c32e99bcd1fc9
@@ -11005,10 +11016,18 @@ index 2a7ddb28e0fbcaa356e9939192c3b38b1f782986..3dcbc7e1a6c1c01fc42b301ce873f088
              final String inputKey = String.valueOf(elementIndex);
              if (!payload.contains(inputKey)) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index 11b42ce2ce5eb63013a72cefdf84981082a45c2c..52ab1109926ab761bcbf6dd989eda7d824881649 100644
+index 11b42ce2ce5eb63013a72cefdf84981082a45c2c..7cdcd6a529411a82f218e200bf8be0fca4419ba1 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-@@ -116,42 +116,42 @@ public final class InteractionPackets {
+@@ -60,6 +60,7 @@ import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+ import java.util.List;
+@@ -116,42 +117,46 @@ public final class InteractionPackets {
              return true;
          }
  
@@ -11020,6 +11039,10 @@ index 11b42ce2ce5eb63013a72cefdf84981082a45c2c..52ab1109926ab761bcbf6dd989eda7d8
 +        // Successful drops can arrive without a slot echo. Debit locally before the next player action.
 +        final InventoryActionData debit = transaction.actions().getFirst();
 +        inventory.setItem(debit.slot(), debit.toItem());
++        // A partial drop can replace the stack network ID without an inventory slot update.
++        if (!debit.toItem().isEmpty() && wrapper.user().get(GameSessionStorage.class).isInventoryServerAuthoritative()) {
++            wrapper.user().get(InventoryRequestTracker.class).markPartialDrop();
++        }
 +        return true;
 +    }
 +
@@ -14212,10 +14235,10 @@ index 0000000000000000000000000000000000000000..e7385b4dfd7cb6b45f8d8ba1de5f5ea7
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..46e96a6dfabd545462266576ac16424403f7168f
+index 0000000000000000000000000000000000000000..ef1ae8a9a18c1b346edaeba6c62ad0edf3a00a10
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
-@@ -0,0 +1,940 @@
+@@ -0,0 +1,955 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -14290,6 +14313,7 @@ index 0000000000000000000000000000000000000000..46e96a6dfabd545462266576ac164244
 +    private long pendingSinceNanos;
 +    private boolean closeTemporaryInventory;
 +    private boolean predictingClick;
++    private boolean partialDrop;
 +    private CraftedItemSynchronization craftedItemSynchronization;
 +    private TransferBatch transferBatch;
 +    private Set<Container> batchChanges;
@@ -14474,7 +14498,20 @@ index 0000000000000000000000000000000000000000..46e96a6dfabd545462266576ac164244
 +        return this.pendingInventoryOpenClicks.isWaiting() || screens != null && screens.hasPendingOpen();
 +    }
 +
++    public void markPartialDrop() {
++        this.partialDrop = true;
++    }
++
++    // Refresh before queued clicks need stack IDs. Refreshing during a drop can undo a newer hotbar selection.
++    void refreshDroppedStacks() {
++        if (this.partialDrop) {
++            this.partialDrop = false;
++            this.requestInventoryRefresh();
++        }
++    }
++
 +    public boolean beginInventoryOpen() {
++        this.refreshDroppedStacks();
 +        final var screens = this.user().get(PlayerInventoryScreenTracker.class);
 +        return (screens == null || !screens.hasPendingOpen())
 +                && this.pendingInventoryOpenClicks.begin(System.nanoTime());
@@ -14486,6 +14523,7 @@ index 0000000000000000000000000000000000000000..46e96a6dfabd545462266576ac164244
 +
 +    public boolean queueInventoryOpenClick(final int revision, final short slot,
 +                                           final byte button, final ContainerInput action) {
++        this.refreshDroppedStacks();
 +        return this.pendingInventoryOpenClicks.add(
 +                new InventoryOpenClick(revision, slot, button, action), System.nanoTime());
 +    }
@@ -15157,7 +15195,7 @@ index 0000000000000000000000000000000000000000..46e96a6dfabd545462266576ac164244
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
-index bfdd93188b16705ac77301b49175409387a51153..7fbbfde0c4d05c6ca4ac475eb08e71b4024d72f4 100644
+index bfdd93188b16705ac77301b49175409387a51153..37a6f6a6fd4a72d55adc0e2da4a58847c6fe16a3 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
 @@ -27,10 +27,13 @@ import com.viaversion.viaversion.api.connection.UserConnection;
@@ -15522,7 +15560,7 @@ index bfdd93188b16705ac77301b49175409387a51153..7fbbfde0c4d05c6ca4ac475eb08e71b4
                  this.forceCloseCurrentContainer();
              }
          }
-@@ -219,6 +429,27 @@ public class InventoryTracker extends StoredObject {
+@@ -219,6 +429,31 @@ public class InventoryTracker extends StoredObject {
          return this.hudContainer;
      }
  
@@ -15539,6 +15577,10 @@ index bfdd93188b16705ac77301b49175409387a51153..7fbbfde0c4d05c6ca4ac475eb08e71b4
 +        if (this.isContainerOpen()) {
 +            throw new IllegalStateException("There is already another container open");
 +        }
++        final var requests = this.user() == null ? null : this.user().get(InventoryRequestTracker.class);
++        if (requests != null) {
++            requests.refreshDroppedStacks();
++        }
 +        final long generation = Math.incrementExact(this.lastContainerGeneration);
 +        this.clearNativeContainerActions();
 +        this.currentContainer = container;
@@ -15550,7 +15592,7 @@ index bfdd93188b16705ac77301b49175409387a51153..7fbbfde0c4d05c6ca4ac475eb08e71b4
      private void clearNativeContainerActions() {
          final var state = this.user() == null ? null : this.user().get(NativeContainerUiState.class);
          if (state != null) {
-@@ -226,15 +457,32 @@ public class InventoryTracker extends StoredObject {
+@@ -226,15 +461,32 @@ public class InventoryTracker extends StoredObject {
          }
      }
  
@@ -15589,7 +15631,7 @@ index bfdd93188b16705ac77301b49175409387a51153..7fbbfde0c4d05c6ca4ac475eb08e71b4
      }
  
      public Container getPendingCloseContainer() {
-@@ -264,8 +512,13 @@ public class InventoryTracker extends StoredObject {
+@@ -264,8 +516,13 @@ public class InventoryTracker extends StoredObject {
  
      private void forceCloseCurrentContainer() {
          this.markPendingClose(this.currentContainer);

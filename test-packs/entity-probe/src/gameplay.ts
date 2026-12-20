@@ -1228,6 +1228,32 @@ for (const [id, expected] of Object.entries({
   });
 }
 
+for (const [prefix, type] of [["drop", "minecraft:dirt"], ["drop-custom", "stackanvil:drop_probe"]]) {
+  for (const action of ["place", "transfer"]) {
+    define(prefix + "-" + action, "inventory", async (player) => {
+      await prepareArena(player);
+      blockAt(player.dimension, 0, 1, 2).setType("minecraft:stone");
+      const item = new ItemStack(type, 4);
+      item.nameTag = "Drop probe";
+      item.setLore(["Keep this lore"]);
+      inventory(player).setItem(0, item);
+      return {};
+    }, (player) => {
+      const dropped = player.dimension.getEntities({ type: "minecraft:item", location: position(), maxDistance: 6 })
+        .map(entity => entity.getComponent("minecraft:item")?.itemStack);
+      const intact = stack => stack?.typeId === type && stack.nameTag === "Drop probe" && stack.getLore()[0] === "Keep this lore";
+      const place = action === "place";
+      const stack = inventory(player).getItem(place ? 0 : 9);
+      const observed = { remaining: countItem(inventory(player), type), stack: stack?.amount, intact: intact(stack),
+        dropped: dropped.length, droppedCount: dropped[0]?.amount, droppedIntact: intact(dropped[0]),
+        placed: blockAt(player.dimension, 0, 1, 1).typeId === "minecraft:dirt" };
+      return { passed: observed.remaining === (place ? 2 : 3) && observed.stack === observed.remaining && observed.intact
+        && observed.dropped === 1 && observed.droppedCount === 1 && observed.droppedIntact && observed.placed === place,
+        observed, expected: "One intact drop and the named remainder after " + action };
+    });
+  }
+}
+
 async function prepareOffhandShield(player) {
   await prepareArena(player);
   const shield = new ItemStack("minecraft:shield");

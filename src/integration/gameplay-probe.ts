@@ -30,6 +30,10 @@ const gameplayCaseIds = [
   "drop-item",
   "drop-switch",
   "drop-repeat",
+  "drop-place",
+  "drop-custom-place",
+  "drop-transfer",
+  "drop-custom-transfer",
   "drop-remainder",
   "inventory-script-slot",
   "creative-select",
@@ -116,9 +120,7 @@ export function gameplayCasesForBackend(geyser: boolean): GameplayCaseId[] {
         .filter(
           (id) =>
             !id.startsWith("anvil-") &&
-            id !== "drop-switch" &&
-            id !== "drop-repeat" &&
-            id !== "drop-remainder" &&
+            (id === "drop-item" || !id.startsWith("drop-")) &&
             id !== "offhand-close-cursor" &&
             id !== "command-execute-completion" &&
             id !== "command-marker-completion" &&
@@ -1817,8 +1819,12 @@ async function driveGameplay(
       await uiKey(ui, "f");
       return;
     }
+    case "drop-transfer":
+    case "drop-custom-transfer":
     case "offhand-remove":
     case "offhand-close-cursor": {
+      const transfer = id === "drop-transfer" || id === "drop-custom-transfer";
+      if (transfer) await uiKey(ui, "q");
       await uiKey(ui, "e");
       try {
         const window = await javaWindow(ui);
@@ -1827,7 +1833,8 @@ async function driveGameplay(
           "The player inventory did not open.",
         );
         const click = nativePanelClick(ui, window);
-        await click(75, -13);
+        if (transfer) await click(3, 70);
+        else await click(75, -13);
         await Bun.sleep(350);
         await capture?.("cursor");
         if (id === "offhand-close-cursor") {
@@ -1851,6 +1858,12 @@ async function driveGameplay(
         "100:press:q",
         "140:release:q",
       ]);
+      return;
+    }
+    case "drop-place":
+    case "drop-custom-place": {
+      await uiKey(ui, "q");
+      await uiMouse(ui, "right");
       return;
     }
     case "drop-repeat": {
