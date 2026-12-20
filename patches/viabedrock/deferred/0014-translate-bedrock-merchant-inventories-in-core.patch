@@ -52,6 +52,12 @@ costs. Ignore only the ID-less, item-less tier-five progress placeholder
 with zero uses available, which some servers append to real offers.
 These representations otherwise invalidate the whole UpdateTrade packet.
 
+Close a chest immediately after dispatching a direct transfer when
+neither acceptance nor rejection needs a cursor return. On protocol
+2259 BDS 1.26.71.1 with ordered replies delayed 1250 ms, the next use
+arrived before the deferred close and the second chest stayed shut.
+Keep waiting for queued clicks, cursor changes and unfinished drags.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java b/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
 index 33663338b5947fe3555e230398e2ccfa828c629c..28358e73828cee88140f4376fa799ec66acf11f5 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
@@ -1442,19 +1448,21 @@ index 0000000000000000000000000000000000000000..3b810da2c7fc23927a0abf7ac131ff63
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
-index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5edbb44b74 100644
+index 094155b032b052c5403f11c2d82ffccdb5b4655b..1346fde695ab04b70350a8412d99c90a4b3889be 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
-@@ -28,6 +28,8 @@ import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectOpenHashMap;
+@@ -27,7 +27,10 @@ import com.viaversion.nbt.tag.IntTag;
+ import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectOpenHashMap;
  
  import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.api.model.container.ChestContainer;
  import net.raphimc.viabedrock.api.model.container.Container;
 +import net.raphimc.viabedrock.api.model.container.entity.MerchantContainer;
 +import net.raphimc.viabedrock.api.model.container.InputContainer;
  import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
  import net.raphimc.viabedrock.api.util.PacketFactory;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
-@@ -49,6 +51,7 @@ import net.raphimc.viabedrock.protocol.model.BedrockItem;
+@@ -49,6 +52,7 @@ import net.raphimc.viabedrock.protocol.model.BedrockItem;
  import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseContainerInfo;
  import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseInfo;
  import net.raphimc.viabedrock.protocol.model.inventory.ItemStackResponseSlotInfo;
@@ -1462,7 +1470,7 @@ index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5e
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  
  import java.util.ArrayDeque;
-@@ -81,7 +84,7 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -81,7 +85,7 @@ public class InventoryRequestTracker extends StoredObject {
      private CraftedItemSynchronization craftedItemSynchronization;
      private TransferBatch transferBatch;
      private Set<Container> batchChanges;
@@ -1471,7 +1479,7 @@ index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5e
      private MineBlockRequest mineBlockRequest;
      private PendingLegacyOffhand pendingLegacyOffhand;
      private PendingLegacyCursorPlacement pendingLegacyCursorPlacement;
-@@ -339,7 +342,7 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -339,7 +343,7 @@ public class InventoryRequestTracker extends StoredObject {
                                final byte button, final ContainerInput action) {
          final var click = new QueuedClick(this.user(), container, revision, slot, button, action);
          if (action == ContainerInput.QUICK_CRAFT && (button == 1 || button == 5)
@@ -1480,7 +1488,7 @@ index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5e
                  && container.supportsIncrementalDrag() && container.getItemInJavaSlot(slot) != null) {
              final long generation = this.user().get(InventoryTracker.class).currentContainerGeneration();
              if (this.queuedInteractions.peekLast() instanceof QueuedDragVisits visits
-@@ -398,7 +401,7 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -398,7 +402,7 @@ public class InventoryRequestTracker extends StoredObject {
      }
  
      void closeTemporaryInventoryIfIdle() {
@@ -1489,12 +1497,25 @@ index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5e
                  || this.isWaitingForInventoryOpen() || !this.queuedInteractions.isEmpty()) {
              return;
          }
-@@ -444,47 +447,63 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -444,47 +448,77 @@ public class InventoryRequestTracker extends StoredObject {
          });
      }
  
 -    /** Preserve only input received before this close, on the same native drag opening. */
 -    public boolean deferDragClose(final Container container, final Runnable close) {
++    private boolean canCloseAfterTransfer(final InventoryTracker inventory, final Container container) {
++        if (!(container instanceof ChestContainer) || container.hasIncrementalDrag() || !this.queuedInteractions.isEmpty()
++                || this.requests.size() != 1 || this.transferBatch != null || this.recovery.isActive()
++                || this.isWaitingForLegacyOffhand() || !inventory.getHudContainer().getItem(0).isEmpty()) {
++            return false;
++        }
++        final var request = this.requests.values().iterator().next();
++        // Both accepting and rolling back this transfer leave the cursor empty.
++        return request.hasPrediction() && request.hasCurrentMenu(inventory) && request.prevCursorContainer().getItem(0).isEmpty()
++                && !request.requestInfo().actions().isEmpty()
++                && request.requestInfo().actions().stream().allMatch(InventoryRequestTracker::ordinaryTransfer);
++    }
++
 +    /** Wait for the cursor to settle before returning it, and keep earlier drag visits on their original menu. */
 +    public boolean deferClose(final Container container, final Runnable close) {
          final var inventory = this.user().get(InventoryTracker.class);
@@ -1510,17 +1531,18 @@ index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5e
 -                || inventory.getCurrentContainer() != container
 -                || !this.hasPending() && this.queuedInteractions.isEmpty()) {
 +        if (container == null || inventory.getCurrentContainer() != container) {
-             return false;
-         }
--        this.deferredDragClose = new DeferredDragClose(container, inventory.currentContainerGeneration(), close);
++            return false;
++        }
 +        if (this.deferredClose != null && this.deferredClose.container() == container
 +                && this.deferredClose.generation() == inventory.currentContainerGeneration()) {
 +            return true;
 +        }
 +        final boolean pending = this.hasPending() || this.isWaitingForLegacyOffhand();
-+        if (!pending && this.queuedInteractions.isEmpty()) {
-+            return false;
-+        }
++        // The next use-on must not overtake the close of the previous chest.
++        if ((!pending && this.queuedInteractions.isEmpty()) || this.canCloseAfterTransfer(inventory, container)) {
+             return false;
+         }
+-        this.deferredDragClose = new DeferredDragClose(container, inventory.currentContainerGeneration(), close);
 +        // Input menus already serialize their own returns. Preserve their drag visits before beginClose clears clicks.
 +        if (!pending || container instanceof InputContainer) {
 +            final boolean queuedStart = container.supportsIncrementalDrag()
@@ -1574,7 +1596,7 @@ index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5e
      public boolean queueButtonClick(final Container container, final int button) {
          return this.queueInteraction(new QueuedButtonClick(container, button));
      }
-@@ -494,7 +513,7 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -494,7 +528,7 @@ public class InventoryRequestTracker extends StoredObject {
      }
  
      boolean queueInteraction(final QueuedInteraction interaction) {
@@ -1583,7 +1605,7 @@ index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5e
              return false;
          }
          if (this.recovery.isActive() || this.queuedInteractions.size() >= MAX_QUEUED_INTERACTIONS) {
-@@ -543,7 +562,7 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -543,7 +577,7 @@ public class InventoryRequestTracker extends StoredObject {
      }
  
      public void tick() {
@@ -1592,7 +1614,7 @@ index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5e
          if ((this.pendingLegacyOffhand != null
                  && System.nanoTime() - this.pendingLegacyOffhand.sentAtNanos()
                  >= RESPONSE_TIMEOUT_NANOS)
-@@ -727,16 +746,23 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -727,16 +761,23 @@ public class InventoryRequestTracker extends StoredObject {
              }
          }
  
@@ -1621,7 +1643,7 @@ index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5e
          for (Container container : changed) {
              PacketFactory.sendJavaContainerSetContent(this.user(), container);
          }
-@@ -775,10 +801,7 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -775,10 +816,7 @@ public class InventoryRequestTracker extends StoredObject {
              this.batchChanges = null;
          }
          inventory.getInventoryContainer().updateCraftingOutput();
@@ -1633,7 +1655,19 @@ index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5e
          for (final var container : changed) {
              PacketFactory.sendJavaContainerSetContent(this.user(), container);
          }
-@@ -1005,7 +1028,7 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -864,6 +902,11 @@ public class InventoryRequestTracker extends StoredObject {
+                 final int requestSlot = Byte.toUnsignedInt(slotInfo.slot());
+                 final Container container =
+                         tracker.getContainerFromName(containerInfo.containerName(), requestSlot);
++                // A closed chest no longer owns live slots. Still reconcile the player side of the transfer.
++                if (container == null && tracker.getPendingCloseContainer() instanceof ChestContainer chest
++                        && chest.ownsBedrockSlot(containerInfo.containerName(), requestSlot)) {
++                    continue;
++                }
+                 if (container != null && !request.acceptsResponse(tracker, container)) {
+                     continue;
+                 }
+@@ -1005,7 +1048,7 @@ public class InventoryRequestTracker extends StoredObject {
              final QueuedInteraction interaction = this.queuedInteractions.removeFirst();
              if (!interaction.isValid(tracker) || !interaction.apply()) {
                  this.clearQueuedInteractions();
@@ -1642,7 +1676,7 @@ index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5e
                  final Container current = tracker.getCurrentContainer();
                  PacketFactory.sendJavaContainerSetContent(this.user(),
                          current != null ? current : tracker.getInventoryContainer());
-@@ -1015,10 +1038,10 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -1015,10 +1058,10 @@ public class InventoryRequestTracker extends StoredObject {
                  this.queuedInteractions.addFirst(visits);
              }
          }
@@ -1655,7 +1689,7 @@ index 094155b032b052c5403f11c2d82ffccdb5b4655b..98fb5767f0311c80a90684687a8c6d5e
  
      private record MineBlockRequest(int requestId, int hotbarSlot, int stackNetworkId,
                                      long sentAtNanos) { }
-@@ -1202,6 +1225,22 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -1202,6 +1245,22 @@ public class InventoryRequestTracker extends StoredObject {
          }
      }
  
@@ -2383,7 +2417,7 @@ index 1d24bb47286b6d64e6b9443876780669350df476..ce6e582079fe5d5bdd0c1fbc95bac513
              assertSame(menu, fixture.inventory.getPendingCloseContainer());
              assertEquals(2, fixture.sent.size());
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/IncrementalInventoryDragTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/IncrementalInventoryDragTest.java
-index d89bfe2e7c827f50f3c541c40612c33cff2c6a8f..ad2b76bad063aaecbeb7cb5a1aef919be0ce1177 100644
+index d89bfe2e7c827f50f3c541c40612c33cff2c6a8f..191a40dbccd43016b28b5097b4e52c2afe43e41e 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/IncrementalInventoryDragTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/IncrementalInventoryDragTest.java
 @@ -323,6 +323,8 @@ class IncrementalInventoryDragTest {
@@ -2414,10 +2448,53 @@ index d89bfe2e7c827f50f3c541c40612c33cff2c6a8f..ad2b76bad063aaecbeb7cb5a1aef919b
              assertSame(f.menu, f.inventory.getPendingCloseContainer());
          }
      }
-@@ -410,6 +416,44 @@ class IncrementalInventoryDragTest {
+@@ -410,6 +416,87 @@ class IncrementalInventoryDragTest {
          }
      }
  
++    @Test
++    void closingAfterChestQuickMoveSendsCloseBeforeTheTransferReply() {
++        try (var f = new Fixture()) {
++            f.inventory.getInventoryContainer().setSelectedHotbarSlot(8);
++            f.source(12, 4);
++            assertTrue(f.menu.handleClick(0, (short) 12, (byte) 0, ContainerInput.QUICK_MOVE));
++            final var responses = f.responses();
++            InventoryPackets.handleContainerClose(f.user, f.menu);
++            f.packets.verify(() -> PacketFactory.sendBedrockContainerClose(f.user, f.menu.containerId(), ContainerType.NONE));
++            assertSame(f.menu, f.inventory.getPendingCloseContainer());
++
++            f.accept(responses);
++            final var received = f.inventory.getInventoryContainer().getItem(0);
++            assertEquals(4, received.amount());
++            assertEquals(100, received.netId());
++            assertTrue(f.inventory.getHudContainer().getItem(0).isEmpty());
++            assertSame(f.menu, f.inventory.getPendingCloseContainer());
++        }
++    }
++
++    @Test
++    void rejectedQuickMoveAfterReopenRestoresOnlyThePlayerInventory() {
++        try (var f = new Fixture()) {
++            f.inventory.getInventoryContainer().setSelectedHotbarSlot(8);
++            f.source(12, 4);
++            assertTrue(f.menu.handleClick(0, (short) 12, (byte) 0, ContainerInput.QUICK_MOVE));
++            assertEquals(4, f.inventory.getInventoryContainer().getItem(0).amount());
++            final int id = f.batch.getFirst().requestId();
++            InventoryPackets.handleContainerClose(f.user, f.menu);
++            assertSame(f.menu, f.inventory.getPendingCloseContainer());
++            f.inventory.setCurrentContainerClosed(false);
++            final var replacement = new ChestContainer(f.user, f.menu.containerId(), null, null, 27);
++            f.inventory.setCurrentContainer(replacement);
++            replacement.setItem(12, item(6, 301));
++            f.requests.handleResponse(new ItemStackResponseInfo(ItemStackNetResult.Error, id, List.of()));
++
++            assertTrue(f.inventory.getInventoryContainer().getItem(0).isEmpty());
++            assertSame(replacement, f.inventory.getCurrentContainer());
++            assertEquals(6, replacement.getItem(12).amount());
++            assertEquals(301, replacement.getItem(12).netId());
++        }
++    }
++
 +    @Test
 +    void closingDuringPickupReturnsTheConfirmedCursorStack() {
 +        try (var f = new Fixture()) {
@@ -2459,7 +2536,7 @@ index d89bfe2e7c827f50f3c541c40612c33cff2c6a8f..ad2b76bad063aaecbeb7cb5a1aef919b
      @Test
      void closeWaitsForEarlierDragVisitsAndRejectsNewInput() {
          try (var f = new Fixture()) {
-@@ -420,7 +464,7 @@ class IncrementalInventoryDragTest {
+@@ -420,7 +507,7 @@ class IncrementalInventoryDragTest {
              f.input(-999, 2);
              InventoryPackets.handleContainerClose(f.user, f.menu);
              InventoryPackets.handleContainerClose(f.user, f.menu);
@@ -2468,7 +2545,7 @@ index d89bfe2e7c827f50f3c541c40612c33cff2c6a8f..ad2b76bad063aaecbeb7cb5a1aef919b
              assertNull(f.inventory.getPendingCloseContainer());
              assertFalse(f.requests.queueClick(f.menu, 0, (short) 12, (byte) 1, ContainerInput.QUICK_CRAFT));
              f.accept();
-@@ -432,7 +476,7 @@ class IncrementalInventoryDragTest {
+@@ -432,7 +519,7 @@ class IncrementalInventoryDragTest {
              f.accept();
              f.counts(3, 3, 3, 0);
              assertSame(f.menu, f.inventory.getPendingCloseContainer());
@@ -2477,7 +2554,7 @@ index d89bfe2e7c827f50f3c541c40612c33cff2c6a8f..ad2b76bad063aaecbeb7cb5a1aef919b
              f.packets.verify(() -> PacketFactory.sendBedrockContainerClose(f.user, f.menu.containerId(), ContainerType.NONE), times(1));
          }
      }
-@@ -449,7 +493,7 @@ class IncrementalInventoryDragTest {
+@@ -449,7 +536,7 @@ class IncrementalInventoryDragTest {
              f.input(11, 1);
              f.input(-999, 2);
              InventoryPackets.handleContainerClose(f.user, f.menu);
@@ -2486,7 +2563,7 @@ index d89bfe2e7c827f50f3c541c40612c33cff2c6a8f..ad2b76bad063aaecbeb7cb5a1aef919b
              for (int index = 0; index < 4; index++) {
                  f.accept();
              }
-@@ -476,7 +520,7 @@ class IncrementalInventoryDragTest {
+@@ -476,7 +563,7 @@ class IncrementalInventoryDragTest {
              f.counts(9, 0, 0, 0);
              assertSame(f.menu, f.inventory.getPendingCloseContainer());
              assertFalse(f.requests.hasPending());
@@ -2495,7 +2572,7 @@ index d89bfe2e7c827f50f3c541c40612c33cff2c6a8f..ad2b76bad063aaecbeb7cb5a1aef919b
              assertEquals(2, f.sent.size());
          }
      }
-@@ -498,7 +542,7 @@ class IncrementalInventoryDragTest {
+@@ -498,7 +585,7 @@ class IncrementalInventoryDragTest {
              assertNull(f.inventory.getPendingCloseContainer());
              assertEquals(7, replacement.getItem(10).amount());
              assertEquals(300, replacement.getItem(10).netId());
