@@ -1,0 +1,267 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:07:34 +0100
+Subject: [PATCH] fix(login): validate pending jigsaw structure data
+
+Bedrock 1.26.70.3 sends packet 313 before StartGame even when the client declines terrain generation. Mojang protocol 2259 defines a network compound of behavior pack rules. The client handler at 0x1479f6450 replaces the pending value, and StartGame at 0x143ee5290 checks for it with MissingStructureData (148) before moving it into level setup.
+
+Accept the packet during configuration and play. Bound NBT decoding and check the four outer collections registered at 0x14b0da690. Discard stale rules on replacement and consume one set at join. Keep chunk generation on the server as negotiated. This does not evaluate nested world generation rules or open a jigsaw editor.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index 286a0cd26e5a0bc55625ede1d564d62e1eaa89e3..ec9ff49854e6c8d8b73603774701753c38b2d9b6 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -80,6 +80,7 @@ public class BedrockProtocol
+         ClientboundBedrockPackets.RESOURCE_PACK_DATA_INFO,
+         ClientboundBedrockPackets.RESOURCE_PACK_CHUNK_DATA,
+         ClientboundBedrockPackets.RESOURCE_PACK_STACK,
++        ClientboundBedrockPackets.JIGSAW_STRUCTURE_DATA,
+         ClientboundBedrockPackets.BIOME_DEFINITION_LIST,
+         ClientboundBedrockPackets.DIMENSION_DATA,
+         ClientboundBedrockPackets.AVAILABLE_COMMANDS,
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index 4d0ab88fd670b76c237904ab5a53878e6bfe4012..acfc885413caae8d26a3fc1c158698e2c41db06b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -18,10 +18,13 @@
+ package net.raphimc.viabedrock.protocol.packet;
+ 
+ import com.vdurmont.semver4j.Semver;
++import com.viaversion.nbt.limiter.TagLimiter;
+ import com.viaversion.nbt.tag.CompoundTag;
+ import com.viaversion.nbt.tag.IntArrayTag;
++import com.viaversion.nbt.tag.ListTag;
+ import com.viaversion.nbt.tag.Tag;
+ import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.StorableObject;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.GameProfile;
+ import com.viaversion.viaversion.api.minecraft.RegistryEntry;
+@@ -60,6 +63,7 @@ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
+ import net.raphimc.viabedrock.protocol.storage.*;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import net.raphimc.viabedrock.protocol.types.primitive.TagType;
+ 
+ import java.util.*;
+ import java.util.concurrent.CompletableFuture;
+@@ -72,6 +76,8 @@ import java.util.logging.Level;
+ 
+ public final class JoinPackets {
+ 
++    private static final TagType STRUCTURE_TAG = new TagType(() -> TagLimiter.create(8 << 20, 64));
++
+     @SuppressWarnings("checkstyle:UnusedPrivateField")
+     private static final PacketHandler BIOME_DEFINITION_LIST_HANDLER = wrapper -> {
+         if (wrapper.isCancelled()) {
+@@ -211,6 +217,7 @@ public final class JoinPackets {
+                 }
+             }
+         );
++        protocol.registerClientbound(ClientboundBedrockPackets.JIGSAW_STRUCTURE_DATA, null, JoinPackets::handleStructureData);
+         protocol.registerClientboundTransition(ClientboundBedrockPackets.START_GAME,
+             State.CONFIGURATION, (PacketHandler) wrapper -> {
+                 wrapper.cancel();
+@@ -223,6 +230,14 @@ public final class JoinPackets {
+                     wrapper.user().put(resourcePackStorage);
+                 }
+ 
++                // The native client consumes one pending rule set per world. We negotiate server-side chunk generation.
++                if (wrapper.user().remove(PendingStructures.class) == null) {
++                    final PacketWrapper disconnect = PacketWrapper.create(ClientboundConfigurationPackets26_4.DISCONNECT, wrapper.user());
++                    PacketFactory.writeJavaDisconnect(disconnect, resourcePackStorage.getTexts().get("disconnectionScreen.missingStructureData"));
++                    disconnect.send(BedrockProtocol.class);
++                    return;
++                }
++
+                 final long entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // entity unique id
+                 final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
+                 final GameType playerGameType = GameType.getByValue(wrapper.read(BedrockTypes.VAR_INT), GameType.Undefined); // player game type
+@@ -755,7 +770,25 @@ public final class JoinPackets {
+         return new DimensionDefinition(minimumY, heightRange, cloudHeight, renderClouds);
+     }
+ 
++    private static void handleStructureData(final PacketWrapper wrapper) {
++        wrapper.cancel();
++        // A failed replacement must not leave the previous packet available to START_GAME.
++        wrapper.user().remove(PendingStructures.class);
++        if (!(wrapper.read(STRUCTURE_TAG) instanceof CompoundTag rules)) {
++            return;
++        }
++        for (final String name : List.of("processors", "template_pools", "jigsaws", "structure_sets")) {
++            if (!(rules.get(name) instanceof ListTag<?> entries) || !entries.isEmpty() && entries.getElementType() != ListTag.class) {
++                return;
++            }
++        }
++        wrapper.user().put(new PendingStructures(rules));
++    }
++
+     private JoinPackets() {
+     }
+ 
++    record PendingStructures(CompoundTag rules) implements StorableObject {
++    }
++
+ }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/TagType.java b/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/TagType.java
+index 5aa45f084a19d502e07d35fcdfaa6e998c2cad8c..b667e6fb85a3187c04d17c74969992ee314034a8 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/TagType.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/types/primitive/TagType.java
+@@ -28,11 +28,19 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+ import java.io.IOException;
+ import java.io.UncheckedIOException;
++import java.util.function.Supplier;
+ 
+ public class TagType extends Type<Tag> {
+ 
++    private final Supplier<TagLimiter> limiter;
++
+     public TagType() {
++        this(TagLimiter::noop);
++    }
++
++    public TagType(final Supplier<TagLimiter> limiter) {
+         super(Tag.class);
++        this.limiter = limiter;
+     }
+ 
+     @Override
+@@ -44,7 +52,7 @@ public class TagType extends Type<Tag> {
+ 
+         try {
+             BedrockTypes.STRING.read(buffer);
+-            return TagRegistry.read(id, new NetworkByteBufInputStream(buffer), TagLimiter.noop(), 0);
++            return TagRegistry.read(id, new NetworkByteBufInputStream(buffer), this.limiter.get(), 0);
+         } catch (final IOException e) {
+             throw new UncheckedIOException(e);
+         }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/JigsawStructureDataTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/JigsawStructureDataTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b8e20c3239151c454b228831937d03b468b344a
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/JigsawStructureDataTest.java
+@@ -0,0 +1,123 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.ListTag;
++import com.viaversion.nbt.tag.StringTag;
++import com.viaversion.viaversion.api.Via;
++import com.viaversion.viaversion.api.ViaManager;
++import com.viaversion.viaversion.api.protocol.ProtocolManager;
++import com.viaversion.viaversion.api.protocol.packet.Direction;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.connection.UserConnectionImpl;
++import com.viaversion.viaversion.debug.DebugHandlerImpl;
++import com.viaversion.viaversion.exception.CancelException;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++
++import java.util.HexFormat;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class JigsawStructureDataTest {
++
++    private MockedStatic<Via> via;
++    private UserConnectionImpl user;
++    private BedrockProtocol protocol;
++
++    @BeforeEach
++    void configureConnection() {
++        this.via = mockStatic(Via.class);
++        final ViaManager manager = mock(ViaManager.class);
++        when(manager.getProtocolManager()).thenReturn(mock(ProtocolManager.class));
++        when(manager.debugHandler()).thenReturn(new DebugHandlerImpl());
++        this.via.when(Via::getManager).thenReturn(manager);
++        this.user = new UserConnectionImpl(null, true);
++        this.user.getProtocolInfo().setServerState(State.CONFIGURATION);
++        this.protocol = new BedrockProtocol();
++        JoinPackets.register(this.protocol);
++    }
++
++    @AfterEach
++    void closePlatform() {
++        this.via.close();
++    }
++
++    @Test
++    void emptyServerListsPrepareExactlyOneJoin() {
++        final ByteBuf buffer = Unpooled.wrappedBuffer(HexFormat.of().parseHex(
++                "0a0009076a6967736177730900090a70726f636573736f72730900090e7374727563747572655f736574730900090e74656d706c6174655f706f6f6c73090000"));
++        this.receive(buffer);
++        assertNotNull(this.user.remove(JoinPackets.PendingStructures.class));
++        assertNull(this.user.get(JoinPackets.PendingStructures.class));
++    }
++
++    @Test
++    void aMalformedReplacementInvalidatesThePreviousRulesUntilAnotherValidPacket() {
++        final CompoundTag rules = new CompoundTag();
++        rules.put("processors", new ListTag<>());
++        rules.put("jigsaws", new ListTag<>());
++        rules.put("structure_sets", new ListTag<>());
++        final ListTag<StringTag> pool = new ListTag<>();
++        pool.add(new StringTag("example:pool"));
++        final ListTag<ListTag<StringTag>> pools = new ListTag<>();
++        pools.add(pool);
++        rules.put("template_pools", pools);
++        this.send(rules);
++        assertEquals(pools, this.user.get(JoinPackets.PendingStructures.class).rules().get("template_pools"));
++
++        this.user.getProtocolInfo().setServerState(State.PLAY);
++        rules.put("template_pools", pool);
++        this.send(rules);
++        assertNull(this.user.get(JoinPackets.PendingStructures.class));
++        rules.remove("template_pools");
++        this.send(rules);
++        assertNull(this.user.get(JoinPackets.PendingStructures.class));
++        rules.put("template_pools", pools);
++        this.send(rules);
++        assertNotNull(this.user.get(JoinPackets.PendingStructures.class));
++    }
++
++    private void send(final CompoundTag rules) {
++        final ByteBuf buffer = Unpooled.buffer();
++        BedrockTypes.NETWORK_TAG.write(buffer, rules);
++        this.receive(buffer);
++    }
++
++    private void receive(final ByteBuf buffer) {
++        try {
++            final var wrapper = new PacketWrapperImpl(ClientboundBedrockPackets.JIGSAW_STRUCTURE_DATA, buffer, this.user);
++            assertThrows(CancelException.class, () -> this.protocol.transform(Direction.CLIENTBOUND, State.PLAY, wrapper));
++            assertTrue(wrapper.isCancelled());
++            assertFalse(buffer.isReadable());
++        } finally {
++            buffer.release();
++        }
++    }
++
++}
