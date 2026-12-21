@@ -5,14 +5,28 @@ Subject: [PATCH] feat(hud): render Bedrock status effect columns
 
 Share mob_effects_renderer between authored controls and the gameplay HUD. Respect Java GUI scale and server HUD restrictions. Preserve the Java preset and fall back before drawing if a sprite cannot load.
 
-Bedrock 1.26.70.3 HUD JSON assigns 75% height. REA at 0x14a517930 and 0x141c22340 shows ID order, ambient frames, the last 200 ticks of icon pulsing and classic column spacing. Use the settled layout at default insets. Entry animation and Pocket layout still need comparison.
+Bedrock 1.26.70.3 HUD JSON assigns 75% height. REA at 0x14a517930 and 0x141c22340 shows ID order, ambient frames, the last 200 ticks of icon pulsing and classic column spacing at default insets.
 
+Advance progress once per HUD tick across hosts. Native 0x147956a20 calls 0x141c221d0 before layout. Removed effects reserve their slot while progress decays. Rendering alone must not advance the animation. Pocket layout and exact native timing need comparison.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockHudVisibility.java b/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockHudVisibility.java
+index 0b05ccc5493f88c7a8c2300e71ab7d29b4d5ed2a..c591b7590980ba10e58a3359cf88d43c80628068 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockHudVisibility.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockHudVisibility.java
+@@ -46,6 +46,7 @@ public final class BedrockHudVisibility {
+ 
+     public static void clear() {
+         state = HudVisibilityState.DEFAULT;
++        BedrockMobEffects.clear();
+     }
+ 
+ }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockMobEffects.java b/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockMobEffects.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f8d9ae3a473fd40a7ea52515667fd1058c30e863
+index 0000000000000000000000000000000000000000..22df1866efc1d7b1bae931fc227f43f2e43df363
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockMobEffects.java
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,161 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -39,10 +53,14 @@ index 0000000000000000000000000000000000000000..f8d9ae3a473fd40a7ea52515667fd105
 +import java.util.ArrayList;
 +import java.util.Comparator;
 +import java.util.HashMap;
++import java.util.HashSet;
 +import java.util.Map;
++import java.util.Set;
++import java.util.TreeMap;
 +import net.minecraft.client.Minecraft;
 +import net.minecraft.client.gui.GuiGraphicsExtractor;
 +import net.minecraft.util.Mth;
++import net.minecraft.world.effect.MobEffectInstance;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.HudElement;
 +
@@ -77,6 +95,55 @@ index 0000000000000000000000000000000000000000..f8d9ae3a473fd40a7ea52515667fd105
 +        }
 +    }
 +
++    private static final Motion MOTION = new Motion();
++
++    private static Effect iconEffect(final MobEffectInstance instance) {
++        if (!instance.showIcon()) return null;
++        final var key = instance.getEffect().unwrapKey();
++        return key.isEmpty() ? null : Registry.EFFECTS.get(key.get().identifier().toString());
++    }
++
++    public static void tick() {
++        final var player = Minecraft.getInstance().player;
++        if (player == null) {
++            clear();
++            return;
++        }
++        if (player.getActiveEffects().isEmpty() && MOTION.progress.isEmpty()) return;
++        final var active = new HashSet<Integer>();
++        for (final var instance : player.getActiveEffects()) {
++            final var effect = iconEffect(instance);
++            if (effect != null && instance.getDuration() != 0) active.add(effect.id);
++        }
++        MOTION.tick(active);
++    }
++
++    public static void clear() {
++        MOTION.progress.clear();
++    }
++
++    // One controller per session. A removed icon stops drawing but keeps its slot until it slides out.
++    static final class Motion {
++        private final TreeMap<Integer, Float> progress = new TreeMap<>();
++
++        void tick(final Set<Integer> active) {
++            for (final int id : active) this.progress.putIfAbsent(id, 0F);
++            this.progress.replaceAll((id, value) -> {
++                final float step = (1F - value) * .2F;
++                return active.contains(id) ? Math.min(1F, value + (step + .05F)) : value - (step + .01F);
++            });
++            this.progress.values().removeIf(value -> value <= 0F);
++        }
++
++        int slot(final int id) {
++            return this.progress.containsKey(id) ? this.progress.headMap(id).size() : -1;
++        }
++
++        float offset(final int id, final int column) {
++            return 2 * ICON * (1F - this.progress.get(id)) * (column + 1);
++        }
++    }
++
 +    /** Return false before drawing if the gameplay HUD needs to keep the Java icons. */
 +    public static boolean draw(final GuiGraphicsExtractor graphics, final float left, final float width,
 +                               final float height, final float alpha) {
@@ -86,10 +153,7 @@ index 0000000000000000000000000000000000000000..f8d9ae3a473fd40a7ea52515667fd105
 +        final var images = BedrockLocatorBar.IMAGES;
 +        final var entries = new ArrayList<Entry>();
 +        for (final var instance : player.getActiveEffects()) {
-+            if (!instance.showIcon()) continue;
-+            final var key = instance.getEffect().unwrapKey();
-+            if (key.isEmpty()) continue;
-+            final var effect = Registry.EFFECTS.get(key.get().identifier().toString());
++            final var effect = iconEffect(instance);
 +            if (effect == null) continue;
 +            final var icon = images.image(effect.texture);
 +            if (icon == null) return false;
@@ -102,10 +166,12 @@ index 0000000000000000000000000000000000000000..f8d9ae3a473fd40a7ea52515667fd105
 +        entries.sort(Comparator.comparingInt(Entry::id));
 +        final int rows = ((int) height - 3 * CELL) / CELL;
 +        if (rows <= 0) return true;
-+        for (int i = 0; i < entries.size(); i++) {
-+            final var entry = entries.get(i);
++        for (final var entry : entries) {
++            final int i = MOTION.slot(entry.id);
++            if (i < 0) continue;
++            final int column = i / rows;
 +            // The classic renderer uses the control's right edge and the screen's safe top.
-+            final int x = (int) left + (int) width - 16 - ICON - i / rows * CELL;
++            final float x = (int) left + (int) width - 16 - ICON - column * CELL + MOTION.offset(entry.id, column);
 +            final int y = CELL + i % rows * CELL;
 +            (entry.ambient ? ambient : background).draw(graphics, x - 2, y - 2, CELL, CELL, color(alpha));
 +            entry.icon.draw(graphics, x, y, ICON, ICON, color(alpha * opacity(entry.duration, entry.ambient)));
@@ -123,7 +189,7 @@ index 0000000000000000000000000000000000000000..f8d9ae3a473fd40a7ea52515667fd105
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHudVisibility.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHudVisibility.java
-index a03183fcda5c5f087a30050a28a82cb011634722..84b7afb2aa404c97e671b7b44bc2db1ca10b90bd 100644
+index a03183fcda5c5f087a30050a28a82cb011634722..5a7900641a8f64399280ade3e051125ecca0198d 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHudVisibility.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHudVisibility.java
 @@ -27,6 +27,7 @@ import net.minecraft.client.gui.GuiPipeline;
@@ -134,9 +200,15 @@ index a03183fcda5c5f087a30050a28a82cb011634722..84b7afb2aa404c97e671b7b44bc2db1c
  import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
  import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
  import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
-@@ -101,8 +102,10 @@ public abstract class MixinBedrockHudVisibility {
+@@ -100,9 +101,16 @@ public abstract class MixinBedrockHudVisibility {
+         if (BedrockHudVisibility.hidden(HudElement.HorseHealth)) ci.cancel();
      }
  
++    @Inject(method = "tick()V", at = @At("TAIL"))
++    private void tickBedrockEffects(final CallbackInfo ci) {
++        if (BedrockInputPermissions.isBedrockConnection()) BedrockMobEffects.tick();
++    }
++
      @Inject(method = "extractEffects", at = @At("HEAD"), cancellable = true)
 -    private void hideEffects(final CallbackInfo ci) {
 -        if (BedrockHudVisibility.hidden(HudElement.StatusEffects)) ci.cancel();
@@ -218,10 +290,10 @@ index da44443a00b8de60134e2e7550481981061ad56c..c54bb8327d5646498af4ee0b5c16ea88
    "bedrock_settings.viafabricplus.native_actionbar": "Bedrock action bar",
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/hud/BedrockMobEffectsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/hud/BedrockMobEffectsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..58244e24ec2d838595946fc9133e7a6bd9847ddf
+index 0000000000000000000000000000000000000000..01b6cf24286ccf9887e92351a12923df5fa96115
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/hud/BedrockMobEffectsTest.java
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,59 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -245,11 +317,33 @@ index 0000000000000000000000000000000000000000..58244e24ec2d838595946fc9133e7a6b
 +
 +package com.viaversion.viafabricplus.bedrock.hud;
 +
++import java.util.Set;
 +import org.junit.jupiter.api.Test;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
 +
 +final class BedrockMobEffectsTest {
++    @Test
++    void reapplyingAnEffectReversesItsExitWithoutMovingTheNextIcon() {
++        final var motion = new BedrockMobEffects.Motion();
++        final var both = Set.of(17, 1);
++        motion.tick(both);
++        assertEquals(27F, motion.offset(1, 0));
++        assertEquals(54F, motion.offset(17, 1));
++        for (int tick = 1; tick < 8; tick++) motion.tick(both);
++        assertEquals(0F, motion.offset(1, 0));
++        motion.tick(Set.of(17));
++        assertEquals(1, motion.slot(17));
++        assertEquals(.36F, motion.offset(1, 0), .0001F);
++        motion.tick(both);
++        assertEquals(0F, motion.offset(1, 0));
++        for (int tick = 0; tick < 16; tick++) motion.tick(Set.of(17));
++        assertEquals(1, motion.slot(17));
++        motion.tick(Set.of(17));
++        assertEquals(-1, motion.slot(1));
++        assertEquals(0, motion.slot(17));
++    }
++
 +    @Test
 +    void shortEffectsPulseUnlessAmbientOrInfinite() {
 +        assertEquals(1F, BedrockMobEffects.opacity(200, false));
