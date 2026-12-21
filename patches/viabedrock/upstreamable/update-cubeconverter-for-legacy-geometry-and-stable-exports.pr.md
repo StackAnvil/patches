@@ -5,10 +5,10 @@ This bump also [reduces UV allocations](https://github.com/AlexProgrammerDE/Cube
 
 The new version also honors omitted cube pivots and bone defaults, inflates both faces of each cube and preserves rotations during multi-item export.
 
-Use the new owner’s JitPack group and pin [6a6782d7d3](https://github.com/AlexProgrammerDE/CubeConverter/commit/6a6782d7d3649c860ea5446ea9660ee576d6edaa). The `vv-json` module and `transitive = false` stay unchanged.
+Pin [CubeConverter 0ec6ee1038](https://github.com/AlexProgrammerDE/CubeConverter/commit/0ec6ee1038c5308afe98975ac5ed7cfd770c9d74) for inherited bone rotations in single-item exports. CubeCraft's lobby banners need the quarter turn on their parent bones. Keep transitive dependencies off for `vv-json` and declare JOML explicitly for the rotation math.
 
 ## Verification
 
-JitPack resolved the pin to the full merge commit. The standalone ViaBedrock build passed with the published module.
+The local StackAnvil build uses the pinned source. A Java-feel replay of CubeCraft showed the floating game signs with the matching alias fix. The previous pin left the signs edge-on.
 
 PR prepared with GPT-6.3 Astra in Codex.

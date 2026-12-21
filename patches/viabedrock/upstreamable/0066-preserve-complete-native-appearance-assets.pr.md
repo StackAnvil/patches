@@ -20,7 +20,9 @@ Actor conversion retains pairs reachable through declared render controllers.
 Equal stable query reads over equally sized arrays select corresponding geometry and texture entries.
 Independent and random selectors retain independent combinations. Unknown controllers and unsupported expressions retain the conservative fallback.
 The four captured OneBlockOnline furniture-preview actors each retain 720 pairs instead of 518,400.
-Reduced tests cover paired properties, independent queries, random expressions, and unresolved controllers.
+The Java display resolves each geometry and texture by its first alias. The exporter uses that same alias when several names point to one asset.
+Tests cover shared geometry, shared textures, paired properties, independent queries, random expressions, and unresolved controllers.
+A CubeCraft lobby replay on protocol 2259 confirmed that Java feel shows the game banners. The converted pack keeps all 13 texture choices for the shared geometry.
 A private conversion fixture processes all 867 captured actors within a 2 GiB heap.
 It emits 4,068 model selections. Each preview emits 719 models and reports one unresolved source pair from the captured packs.
 The rebuilt live retry loses NetherNet transport before conversion. Live admission and complete native actor appearance remain unverified.
