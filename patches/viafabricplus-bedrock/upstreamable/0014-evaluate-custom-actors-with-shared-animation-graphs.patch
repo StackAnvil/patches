@@ -33,6 +33,54 @@ index a2e3bc4a5bd814d15f49f615794b407893ed8d96..fe2b48898b956d5c01d289fd98fb1184
          PayloadTypeRegistry.clientboundPlay().register(NativeBlockIdentifiersPayload.TYPE, NativeBlockIdentifiersPayload.CODEC);
          ClientPlayConnectionEvents.INIT.register((listener, client) ->
              ClientPlayNetworking.registerReceiver(NativeBlockIdentifiersPayload.TYPE,
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
+index 63559694a1f2d7ee72d325eda8c77a14a2463d29..0c277ca1a3f2aa5c4780401e16512bcdf0f0954b 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
+@@ -125,6 +125,43 @@ public final class BedrockActorQueries {
+         final Map<String, Object> queries = HashMap.newHashMap(48);
+         // query.has_rider (0x142cb80d0) tests whether the actor carries passengers.
+         queries.put("has_rider", actor.isVehicle());
++        final Vec3 position = actor.position();
++        queries.put("position", (BedrockActorAnimation.Query) args -> switch (headIndex(args)) {
++            case 0 -> (float) position.x;
++            case 1 -> (float) position.y;
++            case 2 -> (float) position.z;
++            default -> 0F;
++        });
++        // Capture passenger order and angles before animation sampling moves to a worker.
++        final List<Entity> riders = actor.getPassengers();
++        if (riders.isEmpty()) {
++            queries.put("rider_head_x_rotation", 0F);
++            queries.put("rider_head_y_rotation", 0F);
++        } else {
++            final float[] pitches = new float[riders.size()], yaws = new float[riders.size()];
++            for (int i = 0; i < riders.size(); i++) {
++                final Entity rider = riders.get(i);
++                pitches[i] = Mth.rotLerp(partial, rider.xRotO, rider.getXRot());
++                yaws[i] = rider instanceof LivingEntity living ? Mth.rotLerp(partial, living.yHeadRotO, living.yHeadRot)
++                        : Mth.rotLerp(partial, rider.yRotO, rider.getYRot());
++            }
++            final boolean horse = equine(actor);
++            final float body = horse && actor instanceof LivingEntity living
++                    ? Mth.rotLerp(partial, living.yBodyRotO, living.yBodyRot) : 0F;
++            queries.put("rider_head_x_rotation", (BedrockActorAnimation.Query) args -> {
++                final int index = headIndex(args);
++                return index >= 0 && index < pitches.length ? pitches[index] : 0F;
++            });
++            queries.put("rider_head_y_rotation", (BedrockActorAnimation.Query) args -> {
++                if (args.size() != (horse ? 2 : 1) || !(args.getFirst() instanceof Number seat)) return 0F;
++                final int index = seat.intValue();
++                if (index < 0 || index >= yaws.length) return 0F;
++                if (!horse) return yaws[index];
++                if (!(args.getLast() instanceof Number limit)) return 0F;
++                final float clamp = Math.abs(limit.floatValue());
++                return Math.clamp(Mth.wrapDegrees(yaws[index] - body), -clamp, clamp);
++            });
++        }
+         // query.time_of_day (0x142cc8b80) is fmod(time + 6000, 24000) / 24000, so midnight is 0 and noon 0.5.
+         if (actor.level() != null) queries.put("time_of_day", (actor.level().getOverworldClockTime() + 6000L) % 24000L / 24000F);
+         // query.yaw_speed (Actor vtable +0x80, 0x142c300c0) is the wrapped per-tick body yaw change times 20, in degrees
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockActorSamples.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockActorSamples.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..717289ae3dc53122431bcabd1c308cc9bdc94c34
@@ -86,10 +134,10 @@ index 0000000000000000000000000000000000000000..717289ae3dc53122431bcabd1c308cc9
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorFrame.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorFrame.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4d2302ad1df244773a7724fa4fdeaaae7f09831b
+index 0000000000000000000000000000000000000000..068271da4497becc914733dfc0ee072e2a738761
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorFrame.java
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,81 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -128,8 +176,16 @@ index 0000000000000000000000000000000000000000..4d2302ad1df244773a7724fa4fdeaaae
 +        queries.put("body_y_rotation", this.bodyYaw);
 +        queries.put("life_time", this.seconds);
 +        // Target 1.26.60.5 query.distance_from_camera (0x142cbfd40) reads the render context's camera distance.
-+        queries.put("distance_from_camera", (float) Math.sqrt(this.cameraOffsetX * this.cameraOffsetX
-+            + this.cameraOffsetY * this.cameraOffsetY + this.cameraOffsetZ * this.cameraOffsetZ));
++        final float distance = (float) Math.sqrt(this.cameraOffsetX * this.cameraOffsetX
++            + this.cameraOffsetY * this.cameraOffsetY + this.cameraOffsetZ * this.cameraOffsetZ);
++        queries.put("distance_from_camera", distance);
++        queries.put("camera_distance_range_lerp", (BedrockActorAnimation.Query) args -> {
++            if (args.size() != 2 || !(args.getFirst() instanceof Number a) || !(args.getLast() instanceof Number b)) return 0F;
++            final float start = a.floatValue(), end = b.floatValue();
++            final float low = Math.min(start, end), high = Math.max(start, end);
++            final float fraction = distance <= low ? 0F : distance >= high ? 1F : (distance - low) / (high - low);
++            return start < end ? fraction : 1F - fraction;
++        });
 +        queries.put("rotation_to_camera", (BedrockActorAnimation.Query) args ->
 +                args.size() == 1 && args.getFirst() instanceof Number axis ? this.rotationToCamera(axis.intValue()) : 0F);
 +        if (actor == null) return new BedrockActorAnimation.Frame(queries, Map.of());
@@ -852,12 +908,58 @@ index bd4703d50536b476deb0ccc7277cf9982069cb79..29efdcb80a29476a9e2100f254d02862
      "features.render.MixinBedrockAvatarFrames",
      "features.render.MixinBedrockWalkingAnimation",
      "features.render.MixinBedrockFirstPersonVisibility",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java
+index 09f71a44c8054ef4c1cf6ce8b166ea8c22f7b31a..fc7994f7e377e2bd2418c8b81ac4a69fffa27738 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java
+@@ -68,6 +68,41 @@ final class BedrockActorQueriesTest {
+                 item.builtInRegistryHolder().bindComponents(DataComponentMap.EMPTY);
+     }
+ 
++    @Test
++    void bannerPhaseUsesTheAbsoluteActorPosition() {
++        final Entity actor = mock(Entity.class);
++        when(actor.position()).thenReturn(new Vec3(-12, 72, 15));
++        final var position = (BedrockActorAnimation.Query) BedrockActorQueries.actorMotion(actor, 1F).get("position");
++        assertEquals(-12F, position.evaluate(List.of(0)));
++        assertEquals(72F, position.evaluate(List.of(1)));
++        assertEquals(15F, position.evaluate(List.of(2)));
++        assertEquals(0F, position.evaluate(List.of(3)));
++    }
++
++    @Test
++    void mountSamplesTheRequestedPassengerBeforeTheWorkerRuns() {
++        final Entity mount = mock(Entity.class);
++        final var rider = mock(LivingEntity.class);
++        rider.yHeadRotO = 170;
++        rider.yHeadRot = -170;
++        when(rider.getXRot()).thenReturn(50F);
++        when(mount.getPassengers()).thenReturn(List.of(mock(Entity.class), rider));
++        final var queries = BedrockActorQueries.actorMotion(mount, .5F);
++        rider.yHeadRot = 0;
++        final var pitch = (BedrockActorAnimation.Query) queries.get("rider_head_x_rotation");
++        final var yaw = (BedrockActorAnimation.Query) queries.get("rider_head_y_rotation");
++        assertEquals(25F, pitch.evaluate(List.of(1)));
++        assertEquals(180F, yaw.evaluate(List.of(1)));
++        assertEquals(0F, yaw.evaluate(List.of(2)));
++        assertEquals(0F, pitch.evaluate(List.of(-1)));
++        final Horse horse = mock(Horse.class);
++        when(horse.getPassengers()).thenReturn(List.of(rider));
++        when(horse.getItemBySlot(any())).thenReturn(ItemStack.EMPTY);
++        horse.yBodyRot = 45;
++        final var horseYaw = (BedrockActorAnimation.Query) BedrockActorQueries.actorMotion(horse, 1F).get("rider_head_y_rotation");
++        assertEquals(-20F, horseYaw.evaluate(List.of(0, 20)));
++    }
++
+     @Test
+     void samplesHeadEquipmentWithoutRetainingStacksOrStaleCarrierValues() throws Exception {
+         final var actor = mock(LivingEntity.class);
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerEntityAnimationTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerEntityAnimationTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..48b97bee195b3a65e896ccaf1443f115fb351031
+index 0000000000000000000000000000000000000000..2bb3e083b61dfbf0709c6394a7dc2e9ada1833ee
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockServerEntityAnimationTest.java
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,264 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -894,6 +996,22 @@ index 0000000000000000000000000000000000000000..48b97bee195b3a65e896ccaf1443f115
 +import static org.junit.jupiter.api.Assertions.*;
 +
 +final class BedrockServerEntityAnimationTest {
++    @Test
++    void bannerScaleFollowsTheCameraRangeInBothDirections() throws Exception {
++        final var content = content();
++        content.putString("entity/actor.json", """
++            {"minecraft:client_entity":{"description":{"identifier":"fixture:actor","scripts":{
++              "scale":"1 - q.camera_distance_range_lerp(16, 40)"}}}}
++            """);
++        final var playback = BedrockActorAnimation.serverEntity(stack(content), "fixture:actor").playback();
++        for (int distance : new int[]{8, 16, 22, 40, 65}) {
++            playback.sample(distance, new BedrockActorFrame(distance, 0, 0, distance, 0).input(null));
++            final float scale = distance <= 16 ? 1F : distance == 22 ? .75F : 0F;
++            assertEquals(scale, playback.scale().x());
++            assertEquals(scale, playback.expression("q.camera_distance_range_lerp(40,16)", -1));
++        }
++    }
++
 +    @Test
 +    void preservesLegacyControllerOrderAndEvaluatesScriptVariablesAndWeightedEntries() throws Exception {
 +        final var content = content();

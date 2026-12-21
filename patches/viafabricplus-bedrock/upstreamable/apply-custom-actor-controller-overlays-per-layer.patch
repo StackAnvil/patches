@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:01:44 +0100
+Subject: [PATCH] feat(render): apply custom actor controller overlays per
+ layer
+
+Keep active render controller order in the sampled Molang scope so an overlay on a secondary geometry cannot tint the base layer. Carry the color in unused overlay coordinate space for the Bedrock shader, keeping ordinary Java overlay sampling intact. Bedrock 1.26.70.3 reads overlay_color and the bundled experience_orb material enables USE_OVERLAY.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
+index 5b82dc61b28b958472fe3401db64d3b26a9f231f..6e9d9e1f082734c0c9e7f159c89902e0842f23ed 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
+@@ -490,6 +490,8 @@ public final class BedrockActorAnimation {
+         }
+     }
+ 
++    public record Layer(String controller, String geometry) {}
++
+     public record Visibility(boolean specified, List<List<PartVisibility>> controllers) {
+         public static final Visibility UNSPECIFIED = new Visibility(false, List.of());
+ 
+@@ -780,6 +782,10 @@ public final class BedrockActorAnimation {
+             return BedrockActorAnimation.this.visibility.sample(this.molang);
+         }
+ 
++        public Visibility visibility(final List<Layer> layers) {
++            return BedrockActorAnimation.this.visibility.sample(this.molang, layers);
++        }
++
+         /** Resolves complete render-controller draws in this perspective's sampled variable scope. */
+         public BedrockPlayerControllers.Selection renderControllers(final BedrockPlayerControllers controllers) throws IOException {
+             return controllers.select(this.molang, true);
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorVisibility.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorVisibility.java
+index 0d7b18dfd6dabedc805d0d5e8b0b477955fd92a7..5ceca91369de46a5a9932cfbbac4d1bc6f0ba0c4 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorVisibility.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorVisibility.java
+@@ -107,7 +107,7 @@ final class BedrockActorVisibility {
+                                 List.copyOf(values));
+                     }
+                 }
+-                controllers.add(new Controller(expression(condition),
++                controllers.add(new Controller(name, expression(condition),
+                         definition.has("geometry") ? expression(definition.get("geometry")) : null,
+                         Map.copyOf(geometryArrays), List.copyOf(rules)));
+                 if (controllers.size() > 256) throw new IOException("Too many actor render controllers");
+@@ -127,6 +127,10 @@ final class BedrockActorVisibility {
+     }
+ 
+     BedrockActorAnimation.Visibility sample(final BedrockMolang molang) {
++        return this.sample(molang, null);
++    }
++
++    BedrockActorAnimation.Visibility sample(final BedrockMolang molang, final List<BedrockActorAnimation.Layer> layers) {
+         if (this.controllers.isEmpty()) return BedrockActorAnimation.Visibility.UNSPECIFIED;
+         molang.binding("geometry", this.geometries);
+         final String primary = this.geometries.get("default");
+@@ -139,8 +143,11 @@ final class BedrockActorVisibility {
+                         values.stream().map(value -> molang.value(value).getAsString()).toArray(String[]::new)));
+                 molang.binding("array", arrays);
+             }
+-            if (primary != null && controller.geometry != null
+-                    && !primary.equals(molang.value(controller.geometry).getAsString())) continue;
++            final String geometry = controller.geometry == null || (layers == null && primary == null)
++                    ? null : molang.value(controller.geometry).getAsString();
++            // The body visibility filter must not discard a secondary controller's overlay.
++            if (layers != null) layers.add(new BedrockActorAnimation.Layer(controller.name, geometry));
++            if (primary != null && geometry != null && !primary.equals(geometry)) continue;
+             final List<BedrockActorAnimation.PartVisibility> parts = new ArrayList<>();
+             for (final Rule rule : controller.rules)
+                 parts.add(new BedrockActorAnimation.PartVisibility(rule.pattern, molang.evaluate(rule.expression, 0) != 0));
+@@ -149,7 +156,7 @@ final class BedrockActorVisibility {
+         return new BedrockActorAnimation.Visibility(true, List.copyOf(selected));
+     }
+ 
+-    private record Controller(BedrockMolang.Program condition, BedrockMolang.Program geometry,
++    private record Controller(String name, BedrockMolang.Program condition, BedrockMolang.Program geometry,
+                               Map<String, List<BedrockMolang.Program>> geometryArrays, List<Rule> rules) {}
+     private record Rule(BedrockBonePattern pattern, BedrockMolang.Program expression) {}
+ }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java
+index 379e093c77c825be24b320615154b42c462b60eb..c49d8e26a115998c71a30b9a2a5338fc23b42860 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java
+@@ -113,6 +113,7 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
+             return;
+         }
+         state.models = List.of();
++        state.layers = List.of();
+         state.partialTick = partialTicks;
+         state.scale = 1F;
+         state.actor = null;
+@@ -187,7 +188,9 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
+         final boolean netherLighting
+     ) {
+         final List<RenderedModel> resolved = new ArrayList<>();
++        int layer = -1;
+         for (var evaluated : renderData.models()) {
++            layer++;
+             final BedrockGeometryModel geometry = packs.getModels().entityModels().get(evaluated.geometryValue());
+             if (geometry == null) {
+                 ViaFabricPlusBedrock.impl().logger().warn("Unresolved native entity geometry {} for {}", evaluated.geometryValue(), renderData.identifier());
+@@ -219,7 +222,7 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
+                     uv = null;
+                     type = RenderTypes.entityTranslucent(texture);
+                 }
+-                resolved.add(new RenderedModel(model, type, key, uv, evaluated.geometryValue()));
++                resolved.add(new RenderedModel(model, type, key, uv, evaluated.geometryValue(), layer));
+             }
+         }
+         return List.copyOf(resolved);
+@@ -252,6 +255,7 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
+             state.pose = sample.pose;
+             actor.pose = state.pose;
+             state.visibility = sample.visibility;
++            state.layers = sample.layers;
+             state.scriptScale = sample.scale;
+             final Vec3 origin = new Vec3(state.x, state.y, state.z);
+             for (final var sound : sounds) sound.play(this.effectPosition(actor, sound.locator(), origin, state.yaw));
+@@ -289,12 +293,39 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
+                 type = rendered.renderType;
+             }
+             // Draw render controllers in order: a later layer covers an earlier one at equal depth.
+-            nodes.order(order++).submitModel(rendered.model, state, poseStack, type, state.lightCoords, OverlayTexture.NO_OVERLAY, state.outlineColor);
++            nodes.order(order++).submitModel(rendered.model, state, poseStack, type, state.lightCoords, this.overlay(state, rendered), state.outlineColor);
+             poseStack.popPose();
+         }
+         super.submit(renderState, poseStack, nodes, camera);
+     }
+ 
++    private int overlay(final State state, final RenderedModel model) {
++        if (model.material == null || !model.material.material.overlay() || model.layer >= state.layers.size()) {
++            return OverlayTexture.NO_OVERLAY;
++        }
++        final var layer = state.layers.get(model.layer);
++        if (!model.geometry.equals(layer.geometry())) return OverlayTexture.NO_OVERLAY;
++        final var controller = this.currentPacks.getRenderControllers().get(layer.controller());
++        return controller == null ? OverlayTexture.NO_OVERLAY
++                : overlay(controller.colors().get("overlay_color"), state.playback.playback);
++    }
++
++    // UV1 normally indexes the 16x16 Java overlay. Its unused high bit marks an inline RGB8/A7
++    // value so animated controller colors can share a render type without changing draw order.
++    static int overlay(final BedrockRenderController.Color color, final BedrockActorAnimation.Playback playback) {
++        if (color == null) return OverlayTexture.NO_OVERLAY;
++        final int red = channel(color.red(), playback, 255);
++        final int green = channel(color.green(), playback, 255);
++        final int blue = channel(color.blue(), playback, 255);
++        final int alpha = channel(color.alpha(), playback, 127);
++        return alpha == 0 ? OverlayTexture.NO_OVERLAY : Integer.MIN_VALUE | alpha << 24 | blue << 16 | green << 8 | red;
++    }
++
++    private static int channel(final String expression, final BedrockActorAnimation.Playback playback, final int max) {
++        if (expression == null) return max;
++        return Math.round(Math.clamp(playback.expression(expression, 1F), 0F, 1F) * max);
++    }
++
+     /** Prepares an actor frame on the render thread. Its {@link Sample#run} only touches this actor's playback. */
+     private static Sample prepare(final State state, final CameraRenderState camera) {
+         final var input = new BedrockActorFrame(state.ageInTicks / 20F, state.yaw,
+@@ -347,6 +378,7 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
+         private final float time;
+         private final BedrockActorAnimation.Frame frame;
+         private final boolean eventsEnabled;
++        private final List<BedrockActorAnimation.Layer> layers = new ArrayList<>();
+         private final List<BedrockActorAnimation.SoundCue> sounds = new ArrayList<>();
+         private final List<BedrockActorAnimation.ParticleCue> particles = new ArrayList<>();
+         private Map<String, BedrockBoneAnimation.Transform> pose = Map.of();
+@@ -366,7 +398,7 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
+         public void run() {
+             try {
+                 this.pose = this.playback.sample(this.time, this.frame, this.eventsEnabled, this.sounds::add, this.particles::add);
+-                this.visibility = this.playback.visibility();
++                this.visibility = this.playback.visibility(this.layers);
+                 this.scale = this.playback.scale();
+             } catch (final RuntimeException error) {
+                 this.failure = error;
+@@ -430,6 +462,7 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
+ 
+     public static final class State extends EntityRenderState implements BedrockAnimatedEntityState {
+         private List<RenderedModel> models = List.of();
++        private List<BedrockActorAnimation.Layer> layers = List.of();
+         private Map<String, BedrockBoneAnimation.Transform> pose = Map.of();
+         private BedrockActorAnimation.Visibility visibility = BedrockActorAnimation.Visibility.UNSPECIFIED;
+         private Interaction actor;
+@@ -466,7 +499,7 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
+     private record MaterialKey(List<Identifier> textures, BedrockActorMaterialDefinitions.Material material, boolean ignoreLighting, float multiplier, boolean netherLighting, BedrockActorUvTransform uv) {
+     }
+ 
+-    private record RenderedModel(Model<EntityRenderState> model, RenderType renderType, MaterialKey material, BedrockActorUvAnimation uv, String geometry) {
++    private record RenderedModel(Model<EntityRenderState> model, RenderType renderType, MaterialKey material, BedrockActorUvAnimation uv, String geometry, int layer) {
+     }
+ 
+ }
+diff --git a/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_actor.vsh b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_actor.vsh
+index 51650bbaf46797917dec8cb929ce9a45a34c4cdd..e388bbab040d2be2a483f1ffe54683fc643ae504 100644
+--- a/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_actor.vsh
++++ b/src/main/resources/assets/viafabricplus-bedrock/shaders/core/bedrock_actor.vsh
+@@ -46,7 +46,12 @@ void main() {
+ #endif
+     sphericalVertexDistance = fog_spherical_distance(Position);
+     cylindricalVertexDistance = fog_cylindrical_distance(Position);
+-    overlayColor = texelFetch(Sampler1, UV1, 0);
++    if ((UV1.y & 32768) != 0) {
++        vec3 rgb = vec3(UV1.x & 255, (UV1.x >> 8) & 255, UV1.y & 255) / 255.0;
++        overlayColor = vec4(rgb, 1.0 - float((UV1.y >> 8) & 127) / 127.0);
++    } else {
++        overlayColor = texelFetch(Sampler1, UV1, 0);
++    }
+     // Native ENTITY shades world-space normals before the camera transform.
+     vec3 normal = normalize(Normal);
+     float verticalNormal = normal.y;
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRendererTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRendererTest.java
+index a4674ebee1afb4a034757ec78d6c8bbd1e9d7c7a..735c77d1adf8040a6166f69fc25c7e997a3403bc 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRendererTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRendererTest.java
+@@ -25,6 +25,13 @@ import com.mojang.blaze3d.vertex.PoseStack;
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockBoneAnimation;
+ import net.minecraft.client.renderer.entity.EntityRendererProvider;
+ import net.minecraft.client.renderer.entity.state.EntityRenderState;
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockActorAnimation;
++import java.util.ArrayList;
++import java.util.List;
++import net.minecraft.client.renderer.texture.OverlayTexture;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ import org.junit.jupiter.api.Test;
+ import org.joml.Vector3f;
+ 
+@@ -33,6 +40,38 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
+ 
+ final class BedrockEntityRendererTest {
+ 
++    @Test
++    void appliesAnimatedOverlayToTheSelectedSecondaryLayerOnly() throws Exception {
++        final var content = new InMemoryContent();
++        content.putString("manifest.json", """
++            {"format_version":2,"header":{"name":"overlay","uuid":"23cda812-032f-4999-9b78-c6129f12937c","version":[1,0,0]}}
++            """);
++        content.putString("entity/actor.json", """
++            {"minecraft:client_entity":{"description":{"identifier":"test:actor",
++             "geometry":{"default":"geometry.base","shine":"geometry.shine"},
++             "scripts":{"pre_animation":["v.amount = q.life_time;"]},
++             "render_controllers":["controller.render.base",{"controller.render.skip":"0"},"controller.render.shine"]}}}
++            """);
++        content.putString("render_controllers/actor.json", """
++            {"render_controllers":{"controller.render.base":{"geometry":"Geometry.default"},
++             "controller.render.skip":{"geometry":"Geometry.default"},
++             "controller.render.shine":{"geometry":"Geometry.shine","overlay_color":{"r":1,"g":0.5,"b":0,"a":"v.amount"}}}}
++            """);
++        final var packs = new ResourcePackStorage(List.of(new ResourcePack(content)));
++        final var playback = BedrockActorAnimation.serverEntity(packs, "test:actor").playback();
++        final var layers = new ArrayList<BedrockActorAnimation.Layer>();
++        playback.sample(0, new BedrockActorFrame(0, 0, 0, 0, 0).input(null));
++        playback.visibility(layers);
++        assertEquals(2, layers.size());
++        assertEquals("geometry.shine", layers.getLast().geometry());
++        final var shine = packs.getRenderControllers().get(layers.getLast().controller()).colors().get("overlay_color");
++        assertEquals(OverlayTexture.NO_OVERLAY, BedrockEntityRenderer.overlay(shine, playback));
++        playback.sample(.8F, new BedrockActorFrame(.8F, 0, 0, 0, 0).input(null));
++        assertEquals(0xe60080ff, BedrockEntityRenderer.overlay(shine, playback));
++        final var base = packs.getRenderControllers().get(layers.getFirst().controller());
++        assertEquals(OverlayTexture.NO_OVERLAY, BedrockEntityRenderer.overlay(base.colors().get("overlay_color"), playback));
++    }
++
+     @Test
+     void ignoresVanillaRenderStates() {
+         final var context = new EntityRendererProvider.Context(
