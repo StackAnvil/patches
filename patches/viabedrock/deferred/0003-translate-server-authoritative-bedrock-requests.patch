@@ -100,6 +100,11 @@ counter on Request. Acknowledge even a request that precedes Open or
 targets a different window. A retry while closing replies ServerRequested
 without changing the original cause used for duplicate opens.
 
+Bedrock 1.26.70.3 BindVirtualContainerScreen (0x14644e230) sends
+Closed/UiCreationFailed when no screen is created. Accept a negative
+presentation status only for the current virtual menu and sequence.
+Retain the cause for retries until the server confirms the close.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d47a641808b46baa318bfdcafb2c32e99bcd1fc9
@@ -3324,7 +3329,7 @@ index 0000000000000000000000000000000000000000..63eb82b2c63d80e6b9f61ea2054c5548
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/VirtualContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/VirtualContainer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ea7a4d5477acaf38a85632795b61930996e5ca2e
+index 0000000000000000000000000000000000000000..a418294bf2467515103edbccd68f1e1cc7ade326
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/VirtualContainer.java
 @@ -0,0 +1,54 @@
@@ -3371,8 +3376,8 @@ index 0000000000000000000000000000000000000000..ea7a4d5477acaf38a85632795b619309
 +        return this.session;
 +    }
 +
-+    public void acknowledgeServerClose() {
-+        this.closeCause = VirtualContainerCloseCause.ServerRequested;
++    public void sendClose(final VirtualContainerCloseCause cause) {
++        this.closeCause = cause;
 +        this.sendClose();
 +    }
 +
@@ -10390,10 +10395,10 @@ index 66e3b2c8930ec538ec0662ec5597f68fb239cf2b..259d3212fdee1a9304e216ff73d61bee
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..79d770ed459281b2dddf191eadbc09561205ec85
+index 0000000000000000000000000000000000000000..aa1c15df612a76be9f4a0748153b406d52b3d90c
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPackets.java
-@@ -0,0 +1,490 @@
+@@ -0,0 +1,510 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -10433,6 +10438,7 @@ index 0000000000000000000000000000000000000000..79d770ed459281b2dddf191eadbc0956
 +import net.raphimc.viabedrock.api.model.container.Container;
 +import net.raphimc.viabedrock.api.model.container.ContainerOpenContext;
 +import net.raphimc.viabedrock.api.model.container.HorseContainer;
++import net.raphimc.viabedrock.api.model.NativeContainerStatus;
 +import net.raphimc.viabedrock.api.model.container.VirtualContainer;
 +import net.raphimc.viabedrock.api.model.container.block.*;
 +import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
@@ -10524,6 +10530,25 @@ index 0000000000000000000000000000000000000000..79d770ed459281b2dddf191eadbc0956
 +        PacketFactory.sendJavaContainerSetContent(user, menu);
 +    }
 +
++    static void handleVirtualScreenStatus(final PacketWrapper wrapper) {
++        final NativeContainerStatus status;
++        try {
++            status = wrapper.read(NativeContainerStatus.TYPE);
++        } catch (final IllegalArgumentException | IndexOutOfBoundsException malformed) {
++            return;
++        }
++        final var inventory = wrapper.user().get(InventoryTracker.class);
++        final var state = wrapper.user().get(NativeContainerUiState.class);
++        if (!status.accepted() && inventory != null && state != null
++                && inventory.getCurrentContainer() instanceof VirtualContainer menu
++                && Byte.toUnsignedInt(menu.javaContainerId()) == status.menuId()
++                && state.matchesVirtualPresentation(status.menuId(), status.sequence())) {
++            // The frontend has no screen to close. Keep the session until Bedrock confirms it.
++            inventory.markPendingClose(menu);
++            menu.sendClose(VirtualContainerCloseCause.UiCreationFailed);
++        }
++    }
++
 +    static void handleVirtualClose(final PacketWrapper wrapper) {
 +        wrapper.cancel();
 +        final long session = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
@@ -10539,7 +10564,7 @@ index 0000000000000000000000000000000000000000..79d770ed459281b2dddf191eadbc0956
 +            if (inventory.getCurrentContainer() instanceof VirtualContainer menu && menu.session() == session) {
 +                inventory.markPendingClose(menu);
 +                PacketFactory.sendJavaContainerClose(wrapper.user(), Byte.toUnsignedInt(menu.javaContainerId()));
-+                menu.acknowledgeServerClose();
++                menu.sendClose(cause);
 +            } else {
 +                PacketFactory.sendBedrockVirtualContainerClose(wrapper.user(), session, cause);
 +            }
@@ -12692,7 +12717,7 @@ index 29a4c0bb5444a30d1638053c280fe4dde10db899..1353d3938a4e3cd22ba9d3b3e4b04c1d
  
          clientPlayer.createTeam();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
-index d43d9203d7d9ba4efbdf87dbfa75cdb80ff05561..d1c1534332a95b042715a736125bbccd89dc3279 100644
+index d43d9203d7d9ba4efbdf87dbfa75cdb80ff05561..402feb2d8a36fbfe9789d0d28ccb9d378f3e83d6 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
 @@ -17,21 +17,20 @@
@@ -12743,7 +12768,22 @@ index d43d9203d7d9ba4efbdf87dbfa75cdb80ff05561..d1c1534332a95b042715a736125bbccd
          if (channel.equals(CameraAimAssistActivation.Control.CHANNEL)) {
              if (wrapper.user().getProtocolInfo().getClientState() == State.PLAY) {
                  final var input = Unpooled.wrappedBuffer(wrapper.read(Types.REMAINING_BYTES));
-@@ -305,6 +315,9 @@ public final class MultiStatePackets {
+@@ -281,6 +291,14 @@ public final class MultiStatePackets {
+             }
+             return;
+         }
++        if (channel.equals(NativeContainerStatus.CHANNEL)) {
++            final var channels = wrapper.user().get(ChannelStorage.class);
++            if (wrapper.user().getProtocolInfo().getClientState() == State.PLAY
++                    && channels.hasChannel(channel) && channels.hasChannel(NativeContainerMessage.VIRTUAL_CHANNEL)) {
++                ContainerPackets.handleVirtualScreenStatus(wrapper);
++            }
++            return;
++        }
+         if (channel.equals(NativeContainerMessage.CURRENT_CHANNEL)) {
+             if (wrapper.user().getProtocolInfo().getClientState() == State.PLAY
+                     && wrapper.user().get(ChannelStorage.class).hasChannel(channel)
+@@ -305,6 +323,9 @@ public final class MultiStatePackets {
          if (channel.equals("minecraft:unregister")) {
              final List<String> channels = Arrays.asList(new String(wrapper.read(Types.SERVERBOUND_CUSTOM_PAYLOAD_DATA), StandardCharsets.UTF_8).split("\0"));
              wrapper.user().get(ChannelStorage.class).removeChannels(channels);
@@ -12753,7 +12793,7 @@ index d43d9203d7d9ba4efbdf87dbfa75cdb80ff05561..d1c1534332a95b042715a736125bbccd
              if (channels.contains(PlayerBlockUse.CHANNEL) || channels.contains(BlockUsePrediction.CHANNEL)
                      || channels.contains(BlockUsePrediction.AIR_CHANNEL)
                      || channels.contains(PlayerInputPermissions.CHANNEL)) {
-@@ -319,6 +332,10 @@ public final class MultiStatePackets {
+@@ -319,6 +340,10 @@ public final class MultiStatePackets {
              if (channels.contains(EmoteProvider.CHANNEL) || channels.contains(EmoteAction.Policy.CHANNEL)) {
                  EmoteProvider.refreshActionCapability(wrapper.user());
              }
@@ -12764,7 +12804,7 @@ index d43d9203d7d9ba4efbdf87dbfa75cdb80ff05561..d1c1534332a95b042715a736125bbccd
              if (channels.contains(PlayerInputPermissions.CHANNEL) && wrapper.user().has(PlayerInputStorage.class)) {
                  wrapper.user().get(PlayerInputStorage.class).withdrawRawInput();
              }
-@@ -431,7 +448,12 @@ public final class MultiStatePackets {
+@@ -431,7 +456,12 @@ public final class MultiStatePackets {
              if (channels.contains(EmoteProvider.CHANNEL) || channels.contains(EmoteAction.Policy.CHANNEL)) {
                  EmoteProvider.refreshActionCapability(wrapper.user());
              }
@@ -15957,6 +15997,21 @@ index bfdd93188b16705ac77301b49175409387a51153..746b04ee0d6e390ca6257cc567264464
      }
  
  }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeContainerUiState.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeContainerUiState.java
+index 22d458d7640ab0b163fd7cfd1bcbc2cd803d563a..0cd7fe8fafba1711e0e2d8f49fd9c3c769e78ed4 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeContainerUiState.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeContainerUiState.java
+@@ -97,6 +97,10 @@ public final class NativeContainerUiState implements StorableObject {
+         }
+     }
+ 
++    public boolean matchesVirtualPresentation(final int menuId, final long sequence) {
++        return this.kind == ContainerUi.Kind.VIRTUAL_CONTAINER && this.menuId == menuId && this.sequence == sequence;
++    }
++
+     public boolean handleAction(final NativeContainerAction action) {
+         if (this.actions == null || this.menuId != action.menuId() || this.sequence != action.sequence()) {
+             return false;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerInventoryScreenTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerInventoryScreenTracker.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..84b8b9b47c58aab4938e6fbaa040f180d19792d1
@@ -39066,10 +39121,10 @@ index 0000000000000000000000000000000000000000..401b27d852899aae8184de3d51d76bcb
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3462d770da0ce0cd9c6a665c93a23f8319599fe0
+index 0000000000000000000000000000000000000000..2878eb2edeb7328e3e5d470141b332f82a352923
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
-@@ -0,0 +1,697 @@
+@@ -0,0 +1,753 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -39091,6 +39146,7 @@ index 0000000000000000000000000000000000000000..3462d770da0ce0cd9c6a665c93a23f83
 +
 +import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.nbt.tag.StringTag;
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.minecraft.BlockPosition;
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
@@ -39098,6 +39154,7 @@ index 0000000000000000000000000000000000000000..3462d770da0ce0cd9c6a665c93a23f83
 +import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.libs.gson.JsonParser;
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.ByteBufUtil;
@@ -39107,7 +39164,10 @@ index 0000000000000000000000000000000000000000..3462d770da0ce0cd9c6a665c93a23f83
 +import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
 +import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSection;
 +import net.raphimc.viabedrock.api.chunk.section.BedrockChunkSectionImpl;
++import net.raphimc.viabedrock.api.model.NativeContainerMessage;
++import net.raphimc.viabedrock.api.model.NativeContainerStatus;
 +import net.raphimc.viabedrock.api.model.container.Container;
++import net.raphimc.viabedrock.api.resourcepack.ui.ContainerUi;
 +import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
 +import net.raphimc.viabedrock.api.model.entity.Entity;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
@@ -39131,6 +39191,7 @@ index 0000000000000000000000000000000000000000..3462d770da0ce0cd9c6a665c93a23f83
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
 +import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
 +import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++import net.raphimc.viabedrock.protocol.storage.NativeContainerUiState;
 +import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import net.raphimc.viabedrock.protocol.types.item.NetworkItemStackDescriptorType;
@@ -39482,6 +39543,43 @@ index 0000000000000000000000000000000000000000..3462d770da0ce0cd9c6a665c93a23f83
 +    }
 +
 +    @Test
++    void failedVirtualScreenWaitsForConfirmationAndCannotCloseReusedWindows() throws Exception {
++        try (var f = new Fixture()) {
++            final var info = mock(ProtocolInfo.class);
++            when(info.getClientState()).thenReturn(State.PLAY);
++            when(f.user.getProtocolInfo()).thenReturn(info);
++            final var state = new NativeContainerUiState();
++            f.storage.put(NativeContainerUiState.class, state);
++            final var ui = mock(ContainerUi.class);
++            when(ui.presents(ContainerUi.Kind.VIRTUAL_CONTAINER)).thenReturn(true);
++            final var title = new ContainerUi.Title("Choose", true);
++            f.virtualOpen(11, 9);
++            final Container first = f.inventory.getCurrentContainer();
++            final var message = state.prepareVirtual(1, 8, 9, title, ui);
++            final var failure = new NativeContainerStatus(8, message.sequence(), false);
++            f.screenStatus(failure);
++            assertSame(first, f.inventory.getCurrentContainer());
++            f.user.get(ChannelStorage.class).addChannels(List.of(NativeContainerStatus.CHANNEL, NativeContainerMessage.VIRTUAL_CHANNEL));
++            f.screenStatus(new NativeContainerStatus(8, message.sequence(), true));
++            f.screenStatus(new NativeContainerStatus(7, message.sequence(), false));
++            assertSame(first, f.inventory.getCurrentContainer());
++            f.screenStatus(failure);
++            f.screenStatus(failure);
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, 11, VirtualContainerCloseCause.UiCreationFailed));
++            assertSame(first, f.inventory.getPendingCloseContainer());
++            f.virtualOpen(11, 9);
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, 11, VirtualContainerCloseCause.UiCreationFailed), times(2));
++            f.virtualClose(11, 2, 0);
++            f.virtualOpen(12, 9);
++            final Container second = f.inventory.getCurrentContainer();
++            assertNotNull(second);
++            state.prepareVirtual(1, 8, 9, title, ui);
++            f.screenStatus(failure);
++            assertSame(second, f.inventory.getCurrentContainer());
++        }
++    }
++
++    @Test
 +    void closeBeforeOpenRetiresTheSessionWithoutClosingAnotherWindow() throws Exception {
 +        try (var f = new Fixture()) {
 +            f.virtualClose(12, 0, 2);
@@ -39681,6 +39779,19 @@ index 0000000000000000000000000000000000000000..3462d770da0ce0cd9c6a665c93a23f83
 +                    assertEquals(window, packet.get(Types.VAR_INT, 0));
 +                    assertEquals(BedrockProtocol.MAPPINGS.getJavaMenuId("generic_9x" + ((count + 8) / 9)), packet.get(Types.VAR_INT, 1));
 +                }
++            } finally {
++                input.release();
++            }
++        }
++
++        private void screenStatus(final NativeContainerStatus status) throws Exception {
++            final ByteBuf input = Unpooled.buffer();
++            try {
++                Types.STRING.write(input, NativeContainerStatus.CHANNEL);
++                NativeContainerStatus.TYPE.write(input, status);
++                final var packet = new PacketWrapperImpl(ServerboundPackets26_3.CUSTOM_PAYLOAD, input, this.user);
++                MultiStatePackets.CUSTOM_PAYLOAD_HANDLER.handle(packet);
++                assertTrue(packet.isCancelled());
 +            } finally {
 +                input.release();
 +            }
