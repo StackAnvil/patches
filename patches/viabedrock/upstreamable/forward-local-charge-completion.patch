@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 02:25:42 +0100
+Subject: [PATCH] feat(input): forward local charge completion
+
+Bedrock 1.26.70.3 sets a local player flag for event 74 at 0x1435b7773. The held input path at 0x1420e1ad6 checks the flag and clears the pending repeat. Forward the signal only to clients advertising support, with the local Java actor id to reject stale input.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/ItemUsePrediction.java b/src/main/java/net/raphimc/viabedrock/api/model/ItemUsePrediction.java
+index 0cc943943a8d13382f212194402c4640c74f3c04..a393f5f1e3ff8c93fca53a0d8d3f44c32ee65719 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/ItemUsePrediction.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/ItemUsePrediction.java
+@@ -26,6 +26,8 @@ import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ public record ItemUsePrediction(int sequence, boolean consumed) {
+ 
+     public static final String CHANNEL = "viabedrock:item_use_prediction";
++    /** Clientbound signal to stop repeating the current use. Carries the local Java entity id as a VarInt. */
++    public static final String CHARGE_FINISHED_CHANNEL = "viabedrock:charge_finished_v1";
+     public static final Type<ItemUsePrediction> TYPE = new Type<>(ItemUsePrediction.class) {
+         @Override
+         public ItemUsePrediction read(final ByteBuf buffer) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index cb8258e836b1cfaaed851c150f69fdddd68183da..bfc93c1a63ada9545922cdc3f48cf22ff4c1dc8b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -44,6 +44,7 @@ import net.raphimc.viabedrock.api.model.PlayerUpdateTiming;
+ import net.raphimc.viabedrock.api.model.RemotePlayerMovement;
+ import net.raphimc.viabedrock.api.model.MovementCorrectionTiming;
+ import net.raphimc.viabedrock.api.model.NativeAnimationMessage;
++import net.raphimc.viabedrock.api.model.ItemUsePrediction;
+ import net.raphimc.viabedrock.api.model.NativeKineticHit;
+ import net.raphimc.viabedrock.api.model.VehiclePredictionContext;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+@@ -755,6 +756,15 @@ public final class EntityPackets {
+                         livingEntity.sendAttribute("minecraft:health");
+                     }
+                 }
++                case FINISHED_CHARGING_ITEM -> {
++                    if (!(entity instanceof ClientPlayerEntity) || !channels.hasChannel(ItemUsePrediction.CHARGE_FINISHED_CHANNEL)) {
++                        wrapper.cancel();
++                        return;
++                    }
++                    wrapper.setPacketType(ClientboundPackets26_4.CUSTOM_PAYLOAD);
++                    wrapper.write(Types.STRING, ItemUsePrediction.CHARGE_FINISHED_CHANNEL);
++                    wrapper.write(Types.VAR_INT, entity.javaId());
++                }
+                 case GROUND_DUST -> WorldEffectPackets.writeGroundDust(wrapper, entity);
+                 case KINETIC_DAMAGE_DEALT -> {
+                     if (!(entity instanceof PlayerEntity) || !channels.hasChannel(NativeKineticHit.CHANNEL)
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/FinishedChargingTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/FinishedChargingTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1df414a094671221870f9f6a7bd0ef9c513c8013
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/FinishedChargingTest.java
+@@ -0,0 +1,80 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.ItemUsePrediction;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
++import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++class FinishedChargingTest {
++
++    @Test
++    void onlyTheLocalPlayerCanFinishTheCurrentInputOnSupportingClients() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var tracker = mock(EntityTracker.class);
++        final var channels = new ChannelStorage();
++        final var player = mock(ClientPlayerEntity.class);
++        when(player.javaId()).thenReturn(31);
++        when(tracker.getEntityByRid(8L)).thenReturn(mock(PlayerEntity.class));
++        when(tracker.getEntityByRid(7L)).thenReturn(player);
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        when(user.get(ChannelStorage.class)).thenReturn(channels);
++        final var protocol = new BedrockProtocol() {
++            PacketWrapperImpl finish(final int actor) throws Exception {
++                final var input = Unpooled.wrappedBuffer(new byte[]{(byte) actor, 74, 0, 0});
++                try {
++                    final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.ENTITY_EVENT, input, user);
++                    final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
++                    mapping.applyType(packet);
++                    mapping.handler().handle(packet);
++                    assertEquals(0, input.readableBytes());
++                    return packet;
++                } finally {
++                    input.release();
++                }
++            }
++        };
++        EntityPackets.register(protocol);
++        assertTrue(protocol.finish(7).isCancelled());
++        channels.addChannels(List.of(ItemUsePrediction.CHARGE_FINISHED_CHANNEL));
++        assertTrue(protocol.finish(8).isCancelled());
++        final var packet = protocol.finish(7);
++        assertEquals(ClientboundPackets26_4.CUSTOM_PAYLOAD, packet.getPacketType());
++        assertEquals(ItemUsePrediction.CHARGE_FINISHED_CHANNEL, packet.get(Types.STRING, 0));
++        assertEquals(31, packet.get(Types.VAR_INT, 0));
++    }
++
++}
