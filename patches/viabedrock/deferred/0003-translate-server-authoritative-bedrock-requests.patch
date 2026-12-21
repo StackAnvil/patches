@@ -89,6 +89,12 @@ until its own response or recovery instead of guessing which click failed.
 
 Forward the three protocol 2259 enchantment labels to the current native presentation. Keep recipe selection keyed by network ID.
 
+REA of protocol 2259 HandleVirtualContainerOpen at 0x1479eb210 checks
+window IDs 1 through 99 and the UTF-8 byte length before testing whether
+a screen is busy. Consume unsigned session IDs before validation. Ignore
+an active duplicate, repeat a pending close with its original cause and
+answer stale opens with UiCancelled so they cannot revive an old menu.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d47a641808b46baa318bfdcafb2c32e99bcd1fc9
@@ -3313,10 +3319,10 @@ index 0000000000000000000000000000000000000000..63eb82b2c63d80e6b9f61ea2054c5548
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/VirtualContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/VirtualContainer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3307474dcbd775a4429d28934462fb61b5eca416
+index 0000000000000000000000000000000000000000..ea7a4d5477acaf38a85632795b61930996e5ca2e
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/VirtualContainer.java
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,54 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -3348,6 +3354,7 @@ index 0000000000000000000000000000000000000000..3307474dcbd775a4429d28934462fb61
 +public final class VirtualContainer extends ChestContainer {
 +
 +    private final long session;
++    private VirtualContainerCloseCause closeCause = VirtualContainerCloseCause.UserClosed;
 +
 +    public VirtualContainer(final UserConnection user, final byte id, final TextComponent title, final int size, final long session) {
 +        super(user, id, ContainerType.VIRTUAL_CONTAINER, title, null, size,
@@ -3359,9 +3366,14 @@ index 0000000000000000000000000000000000000000..3307474dcbd775a4429d28934462fb61
 +        return this.session;
 +    }
 +
++    public void acknowledgeServerClose() {
++        this.closeCause = VirtualContainerCloseCause.ServerRequested;
++        this.sendClose();
++    }
++
 +    @Override
 +    public void sendClose() {
-+        PacketFactory.sendBedrockVirtualContainerClose(this.user, this.session, VirtualContainerCloseCause.UserClosed);
++        PacketFactory.sendBedrockVirtualContainerClose(this.user, this.session, this.closeCause);
 +    }
 +
 +}
@@ -10373,10 +10385,10 @@ index 66e3b2c8930ec538ec0662ec5597f68fb239cf2b..259d3212fdee1a9304e216ff73d61bee
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f2d00ce1c49755ee6be42742f45adaf4948590fd
+index 0000000000000000000000000000000000000000..386862ee9caf9e5702ccbfb21d357ae35c0cceca
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPackets.java
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,482 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -10433,6 +10445,7 @@ index 0000000000000000000000000000000000000000..f2d00ce1c49755ee6be42742f45adaf4
 +import net.raphimc.viabedrock.protocol.storage.*;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +
++import java.nio.charset.StandardCharsets;
 +import java.util.logging.Level;
 +
 +final class ContainerPackets {
@@ -10445,14 +10458,16 @@ index 0000000000000000000000000000000000000000..f2d00ce1c49755ee6be42742f45adaf4
 +        final byte id = wrapper.read(Types.BYTE);
 +        final long session = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
 +        final var inventory = user.get(InventoryTracker.class);
-+        if (session == 0 || inventory.getCurrentContainer() instanceof VirtualContainer active && active.session() == session
-+                || inventory.getPendingCloseContainer() instanceof VirtualContainer closing && closing.session() == session) {
++        if (!inventory.advanceVirtualSession(session)) {
 +            wrapper.cancel();
-+            return;
-+        }
-+        if (inventory.isAnyScreenOpen()) {
-+            wrapper.cancel();
-+            PacketFactory.sendBedrockVirtualContainerClose(user, session, VirtualContainerCloseCause.UserBusy);
++            if (session == 0 || inventory.getCurrentContainer() instanceof VirtualContainer active && active.session() == session) {
++                return;
++            }
++            if (inventory.getPendingCloseContainer() instanceof VirtualContainer closing && closing.session() == session) {
++                closing.sendClose();
++            } else {
++                PacketFactory.sendBedrockVirtualContainerClose(user, session, VirtualContainerCloseCause.UiCancelled);
++            }
 +            return;
 +        }
 +        final var items = user.get(ItemRewriter.class);
@@ -10463,13 +10478,20 @@ index 0000000000000000000000000000000000000000..f2d00ce1c49755ee6be42742f45adaf4
 +            return;
 +        }
 +
-+        final String title = wrapper.read(BedrockTypes.STRING);
++        final byte[] titleBytes = wrapper.read(BedrockTypes.BYTE_ARRAY);
 +        final int count = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
-+        if (count < 1 || count > 54 || title.codePointCount(0, title.length()) > 256) {
++        if (count < 1 || count > 54 || titleBytes.length > 256
++                || id < ContainerID.CONTAINER_ID_FIRST.getValue() || id >= ContainerID.CONTAINER_ID_LAST.getValue()) {
 +            wrapper.cancel();
 +            PacketFactory.sendBedrockVirtualContainerClose(user, session, VirtualContainerCloseCause.InvalidContents);
 +            return;
 +        }
++        if (inventory.isAnyScreenOpen()) {
++            wrapper.cancel();
++            PacketFactory.sendBedrockVirtualContainerClose(user, session, VirtualContainerCloseCause.UserBusy);
++            return;
++        }
++        final String title = new String(titleBytes, StandardCharsets.UTF_8);
 +        final BedrockItem[] contents = new BedrockItem[count];
 +        final var codec = items.newItemType();
 +        for (int slot = 0; slot < count; slot++) {
@@ -10507,7 +10529,7 @@ index 0000000000000000000000000000000000000000..f2d00ce1c49755ee6be42742f45adaf4
 +                && inventory.getCurrentContainer() instanceof VirtualContainer menu && menu.session() == session) {
 +            inventory.markPendingClose(menu);
 +            PacketFactory.sendJavaContainerClose(wrapper.user(), Byte.toUnsignedInt(menu.javaContainerId()));
-+            PacketFactory.sendBedrockVirtualContainerClose(wrapper.user(), session, cause);
++            menu.acknowledgeServerClose();
 +        } else if (kind == VirtualContainerCloseKind.Confirmed && cause == VirtualContainerCloseCause.Unknown
 +                && inventory.getPendingCloseContainer() instanceof VirtualContainer pending && pending.session() == session) {
 +            inventory.setCurrentContainerClosed(false);
@@ -15463,7 +15485,7 @@ index 0000000000000000000000000000000000000000..ef1ae8a9a18c1b346edaeba6c62ad0ed
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
-index bfdd93188b16705ac77301b49175409387a51153..5e4d98cee6cc51249cf1bea12acd6bc1d79b593f 100644
+index bfdd93188b16705ac77301b49175409387a51153..746b04ee0d6e390ca6257cc5672644646878589e 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryTracker.java
 @@ -27,10 +27,13 @@ import com.viaversion.viaversion.api.connection.UserConnection;
@@ -15488,7 +15510,7 @@ index bfdd93188b16705ac77301b49175409387a51153..5e4d98cee6cc51249cf1bea12acd6bc1
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ModalFormCancelReason;
  import net.raphimc.viabedrock.protocol.data.generated.bedrock.CustomItemTags;
  import net.raphimc.viabedrock.protocol.model.BedrockItem;
-@@ -54,19 +58,27 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+@@ -54,19 +58,28 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  import java.util.HashMap;
  import java.util.List;
  import java.util.Map;
@@ -15510,6 +15532,7 @@ index bfdd93188b16705ac77301b49175409387a51153..5e4d98cee6cc51249cf1bea12acd6bc1
      private Container currentContainer = null;
      private Container pendingCloseContainer = null;
 +    private long lastContainerGeneration;
++    private long latestVirtualSession;
 +    private long currentContainerGeneration;
 +    private long pendingCloseContainerGeneration;
 +    private ContainerOpenContext currentContainerOpenContext;
@@ -15517,7 +15540,7 @@ index bfdd93188b16705ac77301b49175409387a51153..5e4d98cee6cc51249cf1bea12acd6bc1
      private IntObjectPair<Form> currentForm = null;
      private List<Integer> currentFormTextLimits = List.of();
  
-@@ -79,7 +91,10 @@ public class InventoryTracker extends StoredObject {
+@@ -79,7 +92,10 @@ public class InventoryTracker extends StoredObject {
          return this.legacyRequestIdCounter;
      }
  
@@ -15529,7 +15552,7 @@ index bfdd93188b16705ac77301b49175409387a51153..5e4d98cee6cc51249cf1bea12acd6bc1
          if (containerId == this.inventoryContainer.containerId()) {
              return this.inventoryContainer;
          }
-@@ -92,10 +107,19 @@ public class InventoryTracker extends StoredObject {
+@@ -92,10 +108,19 @@ public class InventoryTracker extends StoredObject {
          if (containerId == this.hudContainer.containerId()) {
              return this.hudContainer;
          }
@@ -15552,7 +15575,7 @@ index bfdd93188b16705ac77301b49175409387a51153..5e4d98cee6cc51249cf1bea12acd6bc1
              } else {
                  return null;
              }
-@@ -106,13 +130,69 @@ public class InventoryTracker extends StoredObject {
+@@ -106,13 +131,69 @@ public class InventoryTracker extends StoredObject {
          return null;
      }
  
@@ -15623,7 +15646,7 @@ index bfdd93188b16705ac77301b49175409387a51153..5e4d98cee6cc51249cf1bea12acd6bc1
      public BundleContainer getDynamicContainer(final FullContainerName containerName) {
          return this.dynamicContainerRegistry.get(containerName);
      }
-@@ -121,29 +201,124 @@ public class InventoryTracker extends StoredObject {
+@@ -121,29 +202,133 @@ public class InventoryTracker extends StoredObject {
          this.dynamicContainerRegistry.remove(containerName);
      }
  
@@ -15636,6 +15659,15 @@ index bfdd93188b16705ac77301b49175409387a51153..5e4d98cee6cc51249cf1bea12acd6bc1
 +        }
 +        PacketFactory.sendJavaContainerClose(this.user(), Byte.toUnsignedInt(owner.javaContainerId()));
 +        InventoryPackets.handleContainerClose(this.user(), owner);
++    }
++
++    /** Opening attempts consume their connection-scoped session even if validation fails. */
++    public boolean advanceVirtualSession(final long session) {
++        if (Long.compareUnsigned(session, this.latestVirtualSession) <= 0) {
++            return false;
++        }
++        this.latestVirtualSession = session;
++        return true;
 +    }
 +
      public void markPendingClose(final Container container) {
@@ -15750,7 +15782,7 @@ index bfdd93188b16705ac77301b49175409387a51153..5e4d98cee6cc51249cf1bea12acd6bc1
          if (this.currentContainer != null) {
              this.forceCloseCurrentContainer();
          }
-@@ -153,36 +328,69 @@ public class InventoryTracker extends StoredObject {
+@@ -153,36 +338,69 @@ public class InventoryTracker extends StoredObject {
          if (this.currentForm == null) {
              throw new IllegalStateException("There is no form currently open");
          }
@@ -15826,7 +15858,7 @@ index bfdd93188b16705ac77301b49175409387a51153..5e4d98cee6cc51249cf1bea12acd6bc1
                  this.forceCloseCurrentContainer();
              }
          }
-@@ -219,6 +427,31 @@ public class InventoryTracker extends StoredObject {
+@@ -219,6 +437,31 @@ public class InventoryTracker extends StoredObject {
          return this.hudContainer;
      }
  
@@ -15858,7 +15890,7 @@ index bfdd93188b16705ac77301b49175409387a51153..5e4d98cee6cc51249cf1bea12acd6bc1
      private void clearNativeContainerActions() {
          final var state = this.user() == null ? null : this.user().get(NativeContainerUiState.class);
          if (state != null) {
-@@ -226,15 +459,32 @@ public class InventoryTracker extends StoredObject {
+@@ -226,15 +469,32 @@ public class InventoryTracker extends StoredObject {
          }
      }
  
@@ -15897,7 +15929,7 @@ index bfdd93188b16705ac77301b49175409387a51153..5e4d98cee6cc51249cf1bea12acd6bc1
      }
  
      public Container getPendingCloseContainer() {
-@@ -264,8 +514,12 @@ public class InventoryTracker extends StoredObject {
+@@ -264,8 +524,12 @@ public class InventoryTracker extends StoredObject {
  
      private void forceCloseCurrentContainer() {
          this.markPendingClose(this.currentContainer);
@@ -39021,10 +39053,10 @@ index 0000000000000000000000000000000000000000..401b27d852899aae8184de3d51d76bcb
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e5fc89a4f618f88cc4271836950c3da21f43462a
+index 0000000000000000000000000000000000000000..7f97ebe3756e589f73d51a1a3f33f39ce5be527a
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
-@@ -0,0 +1,620 @@
+@@ -0,0 +1,670 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -39437,6 +39469,51 @@ index 0000000000000000000000000000000000000000..e5fc89a4f618f88cc4271836950c3da2
 +    }
 +
 +    @Test
++    void virtualOpeningRejectsReservedWindowsAndOversizedUtf8TitlesBeforeBusyChecks() throws Exception {
++        try (var f = new Fixture()) {
++            f.virtualOpen(0, 1, 1, "Choose");
++            f.virtualOpen(100, 2, 1, "Choose");
++            f.virtualOpen(200, 3, 1, "Choose");
++            f.virtualOpen(1, 4, 1, "é".repeat(128) + "x");
++            assertFalse(f.inventory.isContainerOpen());
++            f.virtualOpen(99, 5, 1, "é".repeat(128));
++            final Container active = f.inventory.getCurrentContainer();
++            assertNotNull(active);
++            f.virtualOpen(100, 6, 1, "Choose");
++            assertSame(active, f.inventory.getCurrentContainer());
++            for (long session : new long[]{1, 2, 3, 4, 6}) {
++                f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, session, VirtualContainerCloseCause.InvalidContents));
++            }
++        }
++    }
++
++    @Test
++    void virtualSessionsAdvanceUnsignedEvenOnFailureAndRepeatPendingCloseCauses() throws Exception {
++        try (var f = new Fixture()) {
++            f.virtualOpen(Long.MAX_VALUE, 55);
++            f.virtualOpen(Long.MAX_VALUE, 1);
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, Long.MAX_VALUE, VirtualContainerCloseCause.UiCancelled));
++            assertFalse(f.inventory.isContainerOpen());
++            f.virtualOpen(Long.MIN_VALUE, 9);
++            final Container active = f.inventory.getCurrentContainer();
++            assertNotNull(active);
++            f.packets.clearInvocations();
++            f.virtualOpen(Long.MIN_VALUE, 1);
++            f.packets.verifyNoInteractions();
++            assertSame(active, f.inventory.getCurrentContainer());
++            f.virtualClose(Long.MIN_VALUE, 0, 2);
++            f.virtualOpen(Long.MIN_VALUE, 1);
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, Long.MIN_VALUE, VirtualContainerCloseCause.ServerRequested), times(2));
++            f.virtualClose(Long.MIN_VALUE, 2, 0);
++            f.virtualOpen(Long.MIN_VALUE, 1);
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, Long.MIN_VALUE, VirtualContainerCloseCause.UiCancelled));
++            assertFalse(f.inventory.isContainerOpen());
++            f.virtualOpen(-1L, 1);
++            assertNotNull(f.inventory.getCurrentContainer());
++        }
++    }
++
++    @Test
 +    void invalidVirtualCapacityDoesNotBlockTheNextOpening() throws Exception {
 +        try (var f = new Fixture()) {
 +            f.virtualOpen(7, 55);
@@ -39534,14 +39611,19 @@ index 0000000000000000000000000000000000000000..e5fc89a4f618f88cc4271836950c3da2
 +        }
 +
 +        private void virtualOpen(final long session, final int count) throws Exception {
++            this.virtualOpen(8, session, count, "Choose");
++        }
++
++        private void virtualOpen(final int window, final long session, final int count, final String title) throws Exception {
++            final Container previous = this.inventory.getCurrentContainer();
 +            this.storage.put(ResourcePackStorage.class, new ResourcePackStorage(List.of()));
 +            final var codec = new NetworkItemStackDescriptorType(0, true, NetworkItemStackFixtures.CONTEXT);
 +            when(this.user.get(ItemRewriter.class).newItemType()).thenReturn(codec);
 +            final ByteBuf input = Unpooled.buffer();
 +            try {
-+                input.writeByte(8);
++                input.writeByte(window);
 +                BedrockTypes.UNSIGNED_VAR_LONG.write(input, session);
-+                BedrockTypes.STRING.write(input, "Choose");
++                BedrockTypes.STRING.write(input, title);
 +                BedrockTypes.UNSIGNED_VAR_INT.write(input, count);
 +                final var stack = new BedrockItem(1);
 +                stack.setAmount(4);
@@ -39553,10 +39635,10 @@ index 0000000000000000000000000000000000000000..e5fc89a4f618f88cc4271836950c3da2
 +                doNothing().when(packet).send(BedrockProtocol.class);
 +                this.protocol.translate(packet);
 +                assertTrue(packet.isCancelled());
-+                if (this.inventory.getCurrentContainer() != null) {
++                if (this.inventory.getCurrentContainer() != previous) {
 +                    verify(packet).send(BedrockProtocol.class);
 +                    assertEquals(0, input.readableBytes());
-+                    assertEquals(8, packet.get(Types.VAR_INT, 0));
++                    assertEquals(window, packet.get(Types.VAR_INT, 0));
 +                    assertEquals(BedrockProtocol.MAPPINGS.getJavaMenuId("generic_9x" + ((count + 8) / 9)), packet.get(Types.VAR_INT, 1));
 +                }
 +            } finally {
