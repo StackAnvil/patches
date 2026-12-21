@@ -52,6 +52,8 @@ Pass the active container input mode to shared progress controls at validation a
 
 Share static inventory controls with other scene hosts while keeping live stacks host-specific. Bedrock 1.26.70.3 beacon, loom and crafting screens use packed item and block IDs. REA shows a signed high word and a separate 15-bit auxiliary value. Resolve negative block IDs through the legacy state table and draw previews in Java GUI coordinates.
 
+Preserve icon decorations on temporary previews. Bedrock 1.26.70.3 sets bit 15 for an ench list, packs custom colors as ARGB and reads the charged item as a registry ID above a byte of auxiliary data. Keep the current connection's projectile IDs separate from the saved item IDs in static controls.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 995186c0f3955ceb9388725c76cd70c046527ff6..e68ec2b81428e9e1d96ff407a288810dcddd2c38 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -7694,10 +7696,10 @@ index 0adb8406e43b5412ea90bd8692dd0baed6746d29..47f89d7033ae99be47ce71b4914b23e5
              }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiItem.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiItem.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9c08ad486370d5a01a230771af36048d5db2e610
+index 0000000000000000000000000000000000000000..bbbd56118323b282f61dc642d6b44cd807cdcec9
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiItem.java
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,140 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -7722,15 +7724,22 @@ index 0000000000000000000000000000000000000000..9c08ad486370d5a01a230771af36048d
 +package com.viaversion.viafabricplus.bedrock.screen.ui;
 +
 +import com.google.gson.JsonElement;
++import com.viaversion.viafabricplus.ViaFabricPlus;
 +import com.viaversion.viafabricplus.bedrock.injection.access.IBedrockGuiItemStyle;
 +import com.viaversion.viafabricplus.bedrock.screen.container.NativeInventoryItemStyle;
 +import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.core.component.DataComponents;
 +import net.minecraft.core.registries.BuiltInRegistries;
 +import net.minecraft.resources.Identifier;
 +import net.minecraft.world.item.ItemStack;
++import net.minecraft.world.item.ItemStackTemplate;
++import net.minecraft.world.item.Items;
++import net.minecraft.world.item.component.ChargedProjectiles;
++import net.minecraft.world.item.component.DyedItemColor;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
 +import net.raphimc.viabedrock.protocol.model.SavedItemStack;
++import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
 +
 +/** Static item controls can appear anywhere. Live stacks still belong to their host. */
 +public final class NativeUiItem {
@@ -7740,6 +7749,10 @@ index 0000000000000000000000000000000000000000..9c08ad486370d5a01a230771af36048d
 +
 +    static Integer packed(final JsonElement bound, final JsonElement bag) {
 +        final var value = bound != null ? bound : bag != null && bag.isJsonObject() ? bag.getAsJsonObject().get("#item_id_aux") : null;
++        return integer(value);
++    }
++
++    private static Integer integer(final JsonElement value) {
 +        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isNumber()) return null;
 +        try {
 +            return Integer.valueOf(value.getAsString());
@@ -7750,12 +7763,11 @@ index 0000000000000000000000000000000000000000..9c08ad486370d5a01a230771af36048d
 +
 +    static BedrockMappingData.JavaItemMapping mapping(final BedrockMappingData mappings, final int packed) {
 +        final int id = packed >> 16;
-+        // The high bit of the low word is a separate render flag.
++        // The high bit of the low word marks an enchantment list.
 +        final int auxiliary = packed & 0x7FFF;
 +        if (id > 255) {
 +            final String name = SavedItemStack.legacyIdentifier((short) id);
-+            final var variants = name == null ? null : mappings.getBedrockToJavaMetaItems().get(name);
-+            return variants == null ? null : variants.getOrDefault(auxiliary, variants.get(null));
++            return variant(mappings, name, auxiliary);
 +        }
 +
 +        // Block IDs above 255 use negative item IDs. Resolve state before choosing an item variant.
@@ -7772,13 +7784,47 @@ index 0000000000000000000000000000000000000000..9c08ad486370d5a01a230771af36048d
 +        return variants.values().stream().allMatch(first::equals) ? first : null;
 +    }
 +
++    private static BedrockMappingData.JavaItemMapping variant(final BedrockMappingData mappings, final String name, final int auxiliary) {
++        final var variants = name == null ? null : mappings.getBedrockToJavaMetaItems().get(name);
++        if (variants == null) return null;
++        final var exact = variants.get(auxiliary);
++        return exact != null ? exact : variants.get(null);
++    }
++
++    private static String projectileName(final int id) {
++        final var connection = ViaFabricPlus.api().userConnection();
++        final var rewriter = connection == null ? null : connection.get(ItemRewriter.class);
++        return rewriter == null ? null : rewriter.itemIdentifier(id);
++    }
++
++    private static ItemStack stack(final BedrockMappingData.JavaItemMapping mapping) {
++        return new ItemStack(BuiltInRegistries.ITEM.getValue(Identifier.parse(mapping.identifier())));
++    }
++
++    static ItemStack preview(final BedrockMappingData mappings, final int packed, final JsonElement bag) {
++        if (packed == -1 || packed == 0) return ItemStack.EMPTY;
++        final var mapping = mapping(mappings, packed);
++        if (mapping == null) throw new IllegalArgumentException("Unknown inventory_item_renderer ID " + (packed >> 16) + " aux " + (packed & 0x7FFF));
++        final var preview = stack(mapping);
++        if ((packed & 0x8000) != 0) preview.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
++        if (bag == null || !bag.isJsonObject()) return preview;
++        final var properties = bag.getAsJsonObject();
++        final Integer color = integer(properties.get("#item_custom_color"));
++        if (color != null && color != -1) preview.set(DataComponents.DYED_COLOR, new DyedItemColor(color & 0xFFFFFF));
++        final Integer charged = integer(properties.get("#charged_item"));
++        if (charged != null && charged > 0 && preview.is(Items.CROSSBOW)) {
++            // Bits 8..23 select the current registry entry. Bit 24 is independent of the item ID.
++            final var projectile = variant(mappings, projectileName((short) (charged >> 8)), charged & 0xFF);
++            if (projectile != null) preview.set(DataComponents.CHARGED_PROJECTILES, ChargedProjectiles.of(ItemStackTemplate.fromNonEmptyStack(stack(projectile))));
++        }
++        return preview;
++    }
++
 +    public static boolean drawAuthored(final GuiGraphicsExtractor graphics, final NativeUiLayout.Box box, final float alpha) {
 +        final Integer packed = packed(box.node().get("item_id_aux"), box.node().get("property_bag"));
 +        if (packed == null) return false;
-+        if (packed == -1 || packed == 0) return true;
-+        final var mapping = mapping(BedrockProtocol.MAPPINGS, packed);
-+        if (mapping == null) throw new IllegalArgumentException("Unknown inventory_item_renderer ID " + (packed >> 16) + " aux " + (packed & 0x7FFF));
-+        draw(graphics, box, new ItemStack(BuiltInRegistries.ITEM.getValue(Identifier.parse(mapping.identifier()))), alpha);
++        final var preview = preview(BedrockProtocol.MAPPINGS, packed, box.node().get("property_bag"));
++        if (!preview.isEmpty()) draw(graphics, box, preview, alpha);
 +        return true;
 +    }
 +
@@ -18427,10 +18473,10 @@ index 0000000000000000000000000000000000000000..7cbf7789169a63c57ba368b088fb7c3c
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiItemTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiItemTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..da9393b09939184d08e42476f038320b497aedd8
+index 0000000000000000000000000000000000000000..ac4e399c79935403ba364ddd6a9a549de67c8850
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiItemTest.java
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,81 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -18454,8 +18500,14 @@ index 0000000000000000000000000000000000000000..da9393b09939184d08e42476f038320b
 +
 +package com.viaversion.viafabricplus.bedrock.screen.ui;
 +
++import com.google.gson.JsonObject;
 +import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.viaversion.libs.fastutil.ints.Int2ObjectOpenHashMap;
++import net.minecraft.SharedConstants;
++import net.minecraft.core.component.DataComponentMap;
++import net.minecraft.core.component.DataComponents;
++import net.minecraft.server.Bootstrap;
++import net.minecraft.world.item.Items;
 +import net.raphimc.viabedrock.api.model.BedrockBlockState;
 +import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
 +import org.junit.jupiter.api.Test;
@@ -18463,10 +18515,34 @@ index 0000000000000000000000000000000000000000..da9393b09939184d08e42476f038320b
 +import java.util.Map;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
 +import static org.mockito.Mockito.mock;
 +import static org.mockito.Mockito.when;
 +
 +final class NativeUiItemTest {
++    @Test
++    void enchantedLeatherKeepsItsVariantAndDyeWithoutChangingTheNextPreview() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++        final var holder = Items.LEATHER_HELMET.builtInRegistryHolder();
++        if (!holder.areComponentsBound()) holder.bindComponents(DataComponentMap.EMPTY);
++        final var mappings = mock(BedrockMappingData.class);
++        final var item = new BedrockMappingData.JavaItemMapping(1, "minecraft:leather_helmet", null, null);
++        when(mappings.getBedrockToJavaMetaItems()).thenReturn(Map.of("minecraft:leather_helmet", Map.of(0, item)));
++        final var bag = new JsonObject();
++        bag.addProperty("#item_custom_color", 0xFF123456);
++        final var decorated = NativeUiItem.preview(mappings, 298 << 16 | 0x8000, bag);
++        assertTrue(decorated.hasFoil());
++        assertEquals(0x123456, decorated.get(DataComponents.DYED_COLOR).rgb());
++
++        bag.addProperty("#item_custom_color", -1);
++        final var plain = NativeUiItem.preview(mappings, 298 << 16, bag);
++        assertFalse(plain.hasFoil());
++        assertFalse(plain.has(DataComponents.DYED_COLOR));
++        assertTrue(NativeUiItem.preview(mappings, -1, bag).isEmpty());
++    }
++
 +    @Test
 +    void pocketLoomIconResolvesItsSignedIdThroughTheNamespacedBlockState() {
 +        final var mappings = mock(BedrockMappingData.class);
