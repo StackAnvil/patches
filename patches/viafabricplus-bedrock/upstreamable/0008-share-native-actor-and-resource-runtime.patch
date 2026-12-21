@@ -13,6 +13,8 @@ selection changes.
 
 The native actor snapshot distinguishes a lifetime from a reusable UUID. Keep roll, sneeze and heartbeat clocks across metadata updates within that lifetime. Use weak carrier identity so a replacement or disconnected world cannot inherit the prior actor's elapsed ticks.
 
+Render atlas.terrain particles against the shared block atlas. The 1.26.70.3 listener at 0x145d4a640 selects minecraft:block_destruct and binds the supporting block texture, tint, count and radius. Query lookup at 0x141921ef0 walks down from the actor. Resolve the block material lazily and never release the shared atlas with owned textures.
+
 diff --git a/.gitignore b/.gitignore
 index d845caa57c02a0321c45fd6ffd10c2e7f1ded60e..e1f9fb539aa782676017e3d5b8ed9fd089281a76 100644
 --- a/.gitignore
@@ -1302,7 +1304,7 @@ index 0000000000000000000000000000000000000000..9a5757713514395ac12190c08591346c
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a3d0f9e526b84470183f1659af2108531435de1
+index 0000000000000000000000000000000000000000..fa6d10ca1cf664370239e80bbe5aff56f827d406
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
 @@ -0,0 +1,514 @@
@@ -1368,6 +1370,7 @@ index 0000000000000000000000000000000000000000..5a3d0f9e526b84470183f1659af21085
 +import net.minecraft.world.entity.player.Player;
 +import net.minecraft.world.entity.boss.wither.WitherBoss;
 +import net.minecraft.world.phys.Vec3;
++import com.google.common.base.Suppliers;
 +import net.raphimc.viabedrock.api.model.NativeActorMessage;
 +import net.raphimc.viabedrock.api.model.NativeActorIntegerQueries;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
@@ -1476,13 +1479,12 @@ index 0000000000000000000000000000000000000000..5a3d0f9e526b84470183f1659af21085
 +            }
 +            queries.put("equipment_count", (float) equipped);
 +        }
-+        // query.surface_particle_texture_coordinate, query.surface_particle_texture_size (0x142cbb5d0) and
-+        // query.surface_particle_color (0x142cbb2d0) sample the terrain atlas under the actor for particles that use
-+        // atlas.terrain. Those particles have no atlas file to load here and never render, so the queries answer
-+        // native-shaped empty values and only keep the breeze and warden on native rendering.
-+        queries.put("surface_particle_texture_coordinate", BedrockMolangUv.ZERO);
-+        queries.put("surface_particle_texture_size", BedrockMolangUv.ZERO);
-+        queries.put("surface_particle_color", BedrockMolangColor.ZERO);
++        // A frame can outlive its actor. Resolve the common surface only if a pack asks for it.
++        final Vec3 feet = actor.position();
++        final var surface = Suppliers.memoize(() -> BedrockParticleSurface.sample(feet));
++        queries.put("surface_particle_texture_coordinate", (BedrockActorAnimation.Query) args -> surface.get().origin());
++        queries.put("surface_particle_texture_size", (BedrockActorAnimation.Query) args -> surface.get().size());
++        queries.put("surface_particle_color", (BedrockActorAnimation.Query) args -> surface.get().color());
 +        // query.body_x_rotation (0x142cb4470) interpolates the actor pitch with the delta wrapped to [-180, 180).
 +        queries.put("body_x_rotation", pitch);
 +        // query.time_stamp (0x142cb8120) is the level tick.
@@ -6275,10 +6277,10 @@ index 0000000000000000000000000000000000000000..69138d7bea24502ad1af9ec560f5f5f3
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d92d68f25c55dbd9acbe110a8ef68a6021ef2433
+index 0000000000000000000000000000000000000000..914911a4b016df69696a9ef8dda51940604d4a33
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticlePlayback.java
-@@ -0,0 +1,433 @@
+@@ -0,0 +1,454 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -6309,6 +6311,7 @@ index 0000000000000000000000000000000000000000..d92d68f25c55dbd9acbe110a8ef68a60
 +import com.viaversion.viafabricplus.bedrock.injection.mixin.features.particle.MixinBedrockParticleRenderType;
 +import net.minecraft.client.Camera;
 +import net.minecraft.client.Minecraft;
++import net.minecraft.client.renderer.texture.TextureAtlas;
 +import net.minecraft.client.multiplayer.ClientLevel;
 +import net.minecraft.util.LightCoordsUtil;
 +import net.minecraft.client.renderer.culling.Frustum;
@@ -6411,6 +6414,11 @@ index 0000000000000000000000000000000000000000..d92d68f25c55dbd9acbe110a8ef68a60
 +        try {
 +            final var sampledAttachment = attachment == null ? null : attachment.get();
 +            if (!valid(transform.origin()) || attachment != null && sampledAttachment == null) return false;
++            if ("atlas.terrain".equals(loaded.effect.texture) && "minecraft:block_destruct".equals(key.event)) {
++                final var surface = BedrockParticleSurface.support(minecraft.level, transform.origin());
++                if (surface == BedrockParticleSurface.EMPTY) return false;
++                surface.bind(environment);
++            }
 +            final Playing playing;
 +            if (manual == null) playing = created = create(key, loaded, environment, initialization, transform, attachment, depth, parent);
 +            else {
@@ -6497,6 +6505,17 @@ index 0000000000000000000000000000000000000000..d92d68f25c55dbd9acbe110a8ef68a60
 +            final var effect = BedrockParticleEffect.read(document);
 +            for (final String diagnostic : effect.diagnostics())
 +                ViaFabricPlusBedrock.impl().logger().warn("Bedrock particle {}: {}", key.event, diagnostic);
++            if (effect.renderable() && "atlas.terrain".equals(effect.texture)) {
++                Minecraft.getInstance().execute(() -> {
++                    try {
++                        if (generation != GENERATION.get()) throw new IOException("Particle resource load was cancelled");
++                        result.complete(rendered(effect, TextureAtlas.LOCATION_BLOCKS, 0));
++                    } catch (IOException | RuntimeException error) {
++                        result.completeExceptionally(error);
++                    }
++                });
++                return;
++            }
 +            final var decoded = BedrockParticleTexture.read(effect, key.resources);
 +            if (decoded.isEmpty()) {
 +                Minecraft.getInstance().execute(() -> {
@@ -6523,13 +6542,7 @@ index 0000000000000000000000000000000000000000..d92d68f25c55dbd9acbe110a8ef68a60
 +                final Identifier texture = Identifier.fromNamespaceAndPath("viafabricplus-bedrock", "particles/" + textureSequence++);
 +                try {
 +                    register(texture, image);
-+                    final var oit = BedrockParticleRenderTypes.oit(effect.material);
-+                    final var setup = RenderSetup.builder(stage -> stage == null || oit.isEmpty()
-+                        ? BedrockParticleRenderTypes.pipeline(effect.material) : oit.get().get(stage))
-+                            .withTexture("Sampler0", texture).useLightmap();
-+                    if (oit.isPresent()) setup.sortOnUpload();
-+                    final var type = MixinBedrockParticleRenderType.viaFabricPlusBedrock$create("bedrock_particle", setup.createRenderSetup());
-+                    result.complete(new Loaded(effect, Optional.of(new Rendering(texture, type, reserved))));
++                    result.complete(rendered(effect, texture, reserved));
 +                } catch (RuntimeException invalid) {
 +                    Minecraft.getInstance().getTextureManager().release(texture);
 +                    IMAGE_BYTES.addAndGet(-reserved);
@@ -6543,6 +6556,16 @@ index 0000000000000000000000000000000000000000..d92d68f25c55dbd9acbe110a8ef68a60
 +        }
 +    }
 +
++    private static Loaded rendered(final BedrockParticleEffect effect, final Identifier texture, final long bytes) {
++        final var oit = BedrockParticleRenderTypes.oit(effect.material);
++        final var setup = RenderSetup.builder(stage -> stage == null || oit.isEmpty()
++            ? BedrockParticleRenderTypes.pipeline(effect.material) : oit.get().get(stage))
++                .withTexture("Sampler0", texture).useLightmap();
++        if (oit.isPresent()) setup.sortOnUpload();
++        final var type = MixinBedrockParticleRenderType.viaFabricPlusBedrock$create("bedrock_particle", setup.createRenderSetup());
++        return new Loaded(effect, Optional.of(new Rendering(texture, type, bytes)));
++    }
++
 +    /** Releases textures and invalidates resource work before account or world state changes. */
 +    public static void stop() {
 +        BedrockServerResources.clear();
@@ -6553,7 +6576,7 @@ index 0000000000000000000000000000000000000000..d92d68f25c55dbd9acbe110a8ef68a60
 +                if (future.isCompletedExceptionally() || future.isCancelled()) continue;
 +                final var loaded = future.getNow(null);
 +                if (loaded != null) loaded.rendering.ifPresent(rendering -> {
-+                    minecraft.getTextureManager().release(rendering.texture);
++                    if (rendering.bytes != 0) minecraft.getTextureManager().release(rendering.texture);
 +                    IMAGE_BYTES.addAndGet(-rendering.bytes);
 +                });
 +            }
@@ -7024,6 +7047,85 @@ index 0000000000000000000000000000000000000000..9cffe22aec9b8468285779ae71209453
 +        }
 +        initialize.run();
 +        if (this.velocity) velocity.add(inherited);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleSurface.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleSurface.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..174291584f907ee064c6ba1754381aa887dc674c
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleSurface.java
+@@ -0,0 +1,73 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.multiplayer.ClientLevel;
++import net.minecraft.client.renderer.texture.TextureAtlasSprite;
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.phys.Vec3;
++import net.minecraft.world.level.block.state.BlockState;
++
++import java.util.Map;
++
++record BedrockParticleSurface(BedrockMolangUv origin, BedrockMolangUv size, BedrockMolangColor color) {
++    static final BedrockParticleSurface EMPTY = new BedrockParticleSurface(BedrockMolangUv.ZERO, BedrockMolangUv.ZERO, BedrockMolangColor.ZERO);
++
++    static BedrockParticleSurface sample(final Vec3 feet) {
++        final var level = Minecraft.getInstance().level;
++        if (level == null || feet == null) return EMPTY;
++        final var pos = BlockPos.containing(feet).mutable();
++        for (int depth = 0; depth < 10 && level.isInsideBuildHeight(pos); depth++) {
++            final var state = level.getBlockState(pos);
++            if (!state.isAir()) return sample(level, pos, state);
++            pos.move(0, -1, 0);
++        }
++        return EMPTY;
++    }
++
++    static BedrockParticleSurface support(final ClientLevel level, final Vec3 feet) {
++        final var pos = BlockPos.containing(feet.x, feet.y - 0.2F, feet.z);
++        final var state = level.getBlockState(pos);
++        return state.isAir() ? EMPTY : sample(level, pos, state);
++    }
++
++    private static BedrockParticleSurface sample(final ClientLevel level, final BlockPos pos, final BlockState state) {
++        final var client = Minecraft.getInstance();
++        final var sprite = client.getModelManager().getBlockStateModelSet().getParticleMaterial(state).sprite();
++        final var tints = client.getBlockColors().getTintSources(state);
++        final int tint = tints.isEmpty() ? -1 : tints.getFirst().colorAsTerrainParticle(state, level, pos);
++        return from(sprite, tint);
++    }
++
++    static BedrockParticleSurface from(final TextureAtlasSprite sprite, final int tint) {
++        return new BedrockParticleSurface(new BedrockMolangUv(sprite.getU0(), sprite.getV0()),
++                new BedrockMolangUv(sprite.getU1() - sprite.getU0(), sprite.getV1() - sprite.getV0()),
++                BedrockMolangColor.fromArgb(0xFF000000 | tint));
++    }
++
++    void bind(final BedrockMolang environment) {
++        environment.variables(Map.of("emitter_texture_coordinate.u", this.origin.u(), "emitter_texture_coordinate.v", this.origin.v(),
++                "emitter_texture_size.u", this.size.u(), "emitter_texture_size.v", this.size.v(),
++                "color.r", this.color.r(), "color.g", this.color.g(), "color.b", this.color.b(), "color.a", this.color.a()));
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTerrain.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleTerrain.java
@@ -11645,10 +11747,10 @@ index 0000000000000000000000000000000000000000..58edc5e93499e58889a748aef3c00c53
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9a5e796fd20a7c52f4cf13cd56abec707a1fc10e
+index 0000000000000000000000000000000000000000..a3a96e0e4194df3a67b59d2ca876f6ac9faa35fd
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueriesTest.java
-@@ -0,0 +1,504 @@
+@@ -0,0 +1,520 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -11673,6 +11775,7 @@ index 0000000000000000000000000000000000000000..9a5e796fd20a7c52f4cf13cd56abec70
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
 +import com.google.gson.JsonParser;
++import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 +import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
 +import java.util.Arrays;
 +import java.util.HashMap;
@@ -12140,6 +12243,21 @@ index 0000000000000000000000000000000000000000..9a5e796fd20a7c52f4cf13cd56abec70
 +        assertEquals(1F, BedrockActorQueries.actorState(warden, active).get("heartbeat_phase"));
 +        assertEquals(0F, BedrockActorQueries.actorState(warden, active).get("heartbeat_phase"));
 +        assertEquals(0F, BedrockActorQueries.actorState(warden, idle).get("heartbeat_phase"));
++    }
++
++    @Test
++    void terrainParticlesUseTheSelectedSpriteBoundsAndOpaqueBlockTint() throws Exception {
++        final var sprite = mock(TextureAtlasSprite.class);
++        when(sprite.getU0()).thenReturn(.25F);
++        when(sprite.getV0()).thenReturn(.5F);
++        when(sprite.getU1()).thenReturn(.375F);
++        when(sprite.getV1()).thenReturn(.5625F);
++        final var surface = BedrockParticleSurface.from(sprite, 0x00FF00);
++        final var environment = new BedrockMolang();
++        surface.bind(environment);
++        final var expression = BedrockMolang.Program.parse(JsonParser.parseString(
++                "\"v.emitter_texture_coordinate.u + v.emitter_texture_size.v + v.color.g + v.color.a\""), 0);
++        assertEquals(2.3125F, environment.evaluate(expression, 0));
 +    }
 +
 +    @Test

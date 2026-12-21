@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:56:31 +0100
+Subject: [PATCH] feat(actors): render ground dust on airborne descent
+
+Bedrock 1.26.70.3 event 38 at 0x141bc7d5c samples the supporting block and fall distance. Track descent across accepted motion updates and reset it on teleports and ground contact. Derive the debris count from the thresholds at 0x141bc7f97 and level conversion at 0x142b26800.
+
+Use the block_destruct variables from 0x145d4a640 and the v1.26.70.3 resource_pack/particles/block_destruct.json in Mojang/bedrock-samples. Keep a mapped Java block effect for clients without the emitter.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+index 941fa4beed6de400d0fc007ceaa195cd34175e64..8ae38b55d97d7cd6b85cd89b53bf5125b10247af 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+@@ -265,6 +265,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+         if (!this.preMove(newPosition, null, this.onGround, false)) {
+             return false;
+         }
++        this.trackFall(newPosition, this.onGround);
+         this.position = newPosition;
+         return true;
+     }
+@@ -275,6 +276,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+         if (!this.preMove(null, null, newOnGround)) {
+             return;
+         }
++        this.trackFall(null, newOnGround);
+ 
+         this.onGround = newOnGround;
+         this.horizontalCollision = (flags & MovePlayerFlag.HORIZONTAL_COLLISION.getBit()) != 0;
+@@ -288,6 +290,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+             return;
+         }
+ 
++        this.trackFall(newPosition, newOnGround);
+         this.position = newPosition;
+         this.onGround = newOnGround;
+         this.horizontalCollision = (flags & MovePlayerFlag.HORIZONTAL_COLLISION.getBit()) != 0;
+@@ -302,6 +305,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+             return;
+         }
+ 
++        this.trackFall(newPosition, newOnGround);
+         this.position = newPosition;
+         this.rotation = newRotation;
+         this.onGround = newOnGround;
+@@ -315,6 +319,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+         if (!this.preMove(null, newRotation, newOnGround)) {
+             return;
+         }
++        this.trackFall(null, newOnGround);
+ 
+         this.rotation = newRotation;
+         this.onGround = newOnGround;
+@@ -388,6 +393,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+     @Override
+     public void setPosition(final Position3f position) {
++        this.trackFall(null, true);
+         super.setPosition(position);
+         this.prevPosition = position;
+         final PlayerPredictionStorage predictions = this.user.get(PlayerPredictionStorage.class);
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+index ec90c2af03b5c800e25c36077a775ff1e56263e7..235fa25d9599385d49fa48d06ebfd34b285f9f58 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+@@ -124,6 +124,7 @@ public class Entity {
+      */
+     protected Position3f rotation = Position3f.ZERO;
+     protected boolean onGround;
++    private float fallDistance;
+     protected final Map<ActorDataIds, EntityData> entityData = new EnumMap<>(ActorDataIds.class);
+     private final UUID nativeLifetime = UUID.randomUUID();
+     private NativeActorMessage.Snapshot publishedNativeState;
+@@ -609,6 +610,7 @@ public class Entity {
+ 
+     /** Retain admitted network movement independently of ignored updates and live simulation. */
+     public void admitSpatialUpdate(final Position3f position, final short flags, final long interpolationTicks) {
++        this.trackFall(position, (flags & 3) != 0);
+         this.spatialAction = ActorSpatialCommand.Action.MOVE;
+         this.admittedPosition = position;
+         this.admittedMovementFlags = flags;
+@@ -689,6 +691,20 @@ public class Entity {
+         return MathUtil.byte2Float((byte) ((wrapped - 180F) / 360F * 256F));
+     }
+ 
++    /** Count only admitted airborne descent. Ground contact, upward travel and teleports end a fall. */
++    public final void trackFall(final Position3f next, final boolean reset) {
++        if (reset || this.position == null) {
++            this.fallDistance = 0F;
++        } else if (next != null) {
++            final float descent = this.position.y() - next.y();
++            this.fallDistance = descent > 0F && Float.isFinite(descent) ? this.fallDistance + descent : 0F;
++        }
++    }
++
++    public final float fallDistance() {
++        return this.fallDistance;
++    }
++
+     public boolean isOnGround() {
+         return this.onGround;
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 2543a5e0ce7773477987b4b7df6d2ba52d5b9152..cb8258e836b1cfaaed851c150f69fdddd68183da 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -755,6 +755,7 @@ public final class EntityPackets {
+                         livingEntity.sendAttribute("minecraft:health");
+                     }
+                 }
++                case GROUND_DUST -> WorldEffectPackets.writeGroundDust(wrapper, entity);
+                 case KINETIC_DAMAGE_DEALT -> {
+                     if (!(entity instanceof PlayerEntity) || !channels.hasChannel(NativeKineticHit.CHANNEL)
+                             || !NativeActorMessage.hasStateChannel(channels::hasChannel)) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
+index 5bfbcd96b6b9743c29ed34d655115a97d2b6f8ab..3200909aded1c8e74469e56a12f73f4978d14bf9 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
+@@ -234,6 +234,7 @@ public final class OtherPlayerPackets {
+                 return;
+             }
+ 
++            entity.trackFall(position, onGround || mode != PositionMode.Normal || ridingEntityRuntimeId != 0);
+             entity.setPosition(position);
+             entity.setRotation(rotation);
+             entity.setOnGround(onGround);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index 9d251af4bfb1002851c7f9f3432be3b5b6831627..989fc970d29666551a50f24eb1ac40b0aaff1ee9 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -824,6 +824,38 @@ public final class WorldEffectPackets {
+         });
+     }
+ 
++    static void writeGroundDust(final PacketWrapper wrapper, final Entity actor) {
++        final float distance = actor.fallDistance();
++        if (!(distance >= 3F)) {
++            wrapper.cancel();
++            return;
++        }
++        final Position3f feet = actor.javaPosition();
++        final ChunkTracker chunks = wrapper.user().get(ChunkTracker.class);
++        final int block = chunks.getBlockState(new BlockPosition(MathUtil.floor(feet.x()), MathUtil.floor(feet.y() - 0.2F), MathUtil.floor(feet.z())));
++        final Particle particle = terrainParticle(wrapper.user(), block);
++        if (particle == null) {
++            wrapper.cancel();
++            return;
++        }
++
++        // Actor events pass a radius-like intensity to the level, which converts it to the emitter count.
++        final int intensity = (int) (150F * Math.min(2.5F, 0.2F + (float) Math.ceil(distance - 3F) / 15F));
++        final float scale = (float) Math.pow(intensity, 0.33F);
++        final float count = Math.min(255F, (scale - 1F) * scale * scale);
++        wrapper.setPacketType(ClientboundPackets26_4.LEVEL_PARTICLES);
++        PacketFactory.writeJavaLevelParticles(wrapper, feet, new BedrockMappingData.JavaParticle(particle, 0F, 0F, 0F, 0F, (int) count));
++        if (NativeParticlePlaybackMessage.supports(wrapper.user())) {
++            final String variables = """
++                    [{"name":"variable.emitter_particles_count","value":{"type":"float","value":%s}},
++                     {"name":"variable.emitter_intensity","value":{"type":"float","value":%s}},
++                     {"name":"variable.velocity_scalar","value":{"type":"float","value":1}},
++                     {"name":"variable.emitter_radius","value":{"type":"float","value":0}}]""".formatted(count, (float) Math.cbrt(count));
++            final var effect = new SpawnParticleEffect(chunks.getDimension().ordinal(), SpawnParticleEffect.WORLD, feet, "minecraft:block_destruct", variables);
++            writeNativeParticle(wrapper, effect, feet, null, true);
++        }
++    }
++
+     static void writeCriticalHit(final PacketWrapper wrapper, final Entity actor, final boolean magic, final float data) {
+         // Java interprets a zero particle count as one directed particle. Bedrock truncates before emission.
+         final int count = (int) data;
+@@ -1038,18 +1070,26 @@ public final class WorldEffectPackets {
+      * block. Air spawns nothing, like the native helper.
+      */
+     private static void sendTerrainParticles(final UserConnection user, final int bedrockBlockState, final Position3f position, final int count) {
+-        if (bedrockBlockState == user.get(ChunkTracker.class).bedrockAirId()) {
++        final Particle particle = terrainParticle(user, bedrockBlockState);
++        if (particle == null) {
+             return;
+         }
++        // The native emitter spreads particles within a 0.5 block radius; Java samples Gaussian offsets instead.
++        PacketFactory.sendJavaLevelParticles(user, position, new BedrockMappingData.JavaParticle(particle, 0.25F, 0.25F, 0.25F, 0F, count));
++    }
++
++    private static Particle terrainParticle(final UserConnection user, final int bedrockBlockState) {
++        if (bedrockBlockState == user.get(ChunkTracker.class).bedrockAirId()) {
++            return null;
++        }
+         final int javaBlockState = user.get(BlockStateRewriter.class).javaId(bedrockBlockState);
+         if (javaBlockState == -1) {
+             ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Missing block state: " + bedrockBlockState);
+-            return;
++            return null;
+         }
+         final Particle particle = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:block"));
+         particle.add(Types.VAR_INT, javaBlockState); // block state
+-        // The native emitter spreads particles within a 0.5 block radius; Java samples Gaussian offsets instead.
+-        PacketFactory.sendJavaLevelParticles(user, position, new BedrockMappingData.JavaParticle(particle, 0.25F, 0.25F, 0.25F, 0F, count));
++        return particle;
+     }
+ 
+     /** The in-bed label's text key, in the native order: a lone player or a full bed count skips the night first. */
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/GroundDustTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/GroundDustTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..78d339f97b4398b8ed1c4a2a24d40954fd6e2b88
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/GroundDustTest.java
+@@ -0,0 +1,109 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.google.common.collect.HashBiMap;
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.MappingOverrides;
++import net.raphimc.viabedrock.api.model.NativeParticlePlaybackMessage;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.Dimension;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++class GroundDustTest {
++
++    @Test
++    void airborneDescentSelectsTheSupportingBlockAndIgnoresTeleportsAndAir() throws Exception {
++        Class.forName(StructuredDataKey.class.getName());
++        final var protocol = mock(BedrockProtocol.class);
++        EntityPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.ENTITY_EVENT), eq(ClientboundPackets26_4.ENTITY_EVENT), handler.capture());
++        final var user = mock(UserConnection.class);
++        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class));
++        final var tracker = new EntityTracker(user);
++        final var chunks = mock(ChunkTracker.class);
++        final var blocks = mock(BlockStateRewriter.class);
++        final var channels = new ChannelStorage();
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        when(user.get(ChunkTracker.class)).thenReturn(chunks);
++        when(user.get(BlockStateRewriter.class)).thenReturn(blocks);
++        when(user.get(ChannelStorage.class)).thenReturn(channels);
++        when(chunks.getDimension()).thenReturn(Dimension.OVERWORLD);
++        when(blocks.javaId(31)).thenReturn(10);
++        final var actor = tracker.addEntity(7, 7, "minecraft:cow", EntityTypes26_4.COW);
++        final var feet = new Position3f(-0.2F, 60, 2);
++        actor.setPosition(feet.add(0, 9, 0));
++        actor.admitSpatialUpdate(feet.add(0, 5, 0), (short) 2, 0);
++        actor.setPosition(feet.add(0, 5, 0));
++        assertTrue(dust(user, handler.getValue()).isCancelled());
++        actor.admitSpatialUpdate(feet, (short) 0, 0);
++        actor.setPosition(feet);
++        assertTrue(dust(user, handler.getValue()).isCancelled());
++        when(chunks.getBlockState(new BlockPosition(-1, 59, 2))).thenReturn(31);
++        try (var mappings = new MappingOverrides()) {
++            mappings.set("javaParticles", HashBiMap.create(Map.of("minecraft:block", 1)));
++            final var packet = dust(user, handler.getValue());
++            assertEquals(ClientboundPackets26_4.LEVEL_PARTICLES, packet.getPacketType());
++            assertEquals(34, packet.get(Types.VAR_INT, 0));
++            channels.addChannels(List.of(NativeParticlePlaybackMessage.CHANNEL));
++            final var message = dust(user, handler.getValue()).get(NativeParticlePlaybackMessage.TYPE, 0);
++            assertEquals(feet, message.origin());
++            assertEquals("minecraft:block_destruct", message.effect().identifier());
++            assertEquals(4, message.variables().entries().size());
++            assertTrue(message.fallback().length > 0);
++            actor.admitSpatialUpdate(feet, (short) 1, 0);
++            assertTrue(dust(user, handler.getValue()).isCancelled());
++        }
++    }
++
++    private static PacketWrapperImpl dust(final UserConnection user, final PacketHandler handler) throws Exception {
++        final var input = Unpooled.wrappedBuffer(new byte[]{7, 38, 0, 0});
++        try {
++            final var packet = new PacketWrapperImpl(ClientboundPackets26_4.ENTITY_EVENT, input, user);
++            handler.handle(packet);
++            assertFalse(input.isReadable());
++            return packet;
++        } finally {
++            input.release();
++        }
++    }
++
++}
