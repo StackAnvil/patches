@@ -5,12 +5,10 @@ This bump also [reduces UV allocations](https://github.com/AlexProgrammerDE/Cube
 
 The new version also honors omitted cube pivots and bone defaults, inflates both faces of each cube and preserves rotations during multi-item export.
 
-Pin [CubeConverter ee44d7b2f9](https://github.com/AlexProgrammerDE/CubeConverter/commit/ee44d7b2f99025d7228ba4ced3edbf4eb4214ee6) for inherited bone rotations in single-item exports. CubeCraft's lobby banners need the quarter turn on their parent bones. Keep transitive dependencies off for `vv-json` and declare JOML explicitly for the rotation math.
-
-[CubeConverter #28](https://github.com/AlexProgrammerDE/CubeConverter/pull/28) gives the renderer access to bone locators, polygon meshes and texture meshes. It also keeps the material on the correct face when a model mirrors a cube.
+[CubeConverter 3fc4098b7f](https://github.com/AlexProgrammerDE/CubeConverter/commit/3fc4098b7fb75205ee8cafcbb63a49009db81780) also resolves geometry parents across files, preserves item bindings and actor effects, and swaps the side strips of mirrored boxes. Keep transitive dependencies off for `vv-json` and declare JOML explicitly for rotation math.
 
 ## Verification
 
-The local StackAnvil build uses the pinned source. A Java-feel replay of CubeCraft showed the floating game signs with the matching alias fix. Earlier versions without inherited rotations left the signs edge-on.
+The StackAnvil build uses the pinned source. I compared Java exports of CubeCraft models from both pins. The Lucky Block character now uses the striped outer texture on its right sleeve. ViaBedrock tests cover a child that inherits geometry from a different pack and a string item binding that needs no condition.
 
 PR prepared with GPT-6.3 Astra in Codex.
