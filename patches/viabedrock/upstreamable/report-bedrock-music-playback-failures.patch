@@ -1,0 +1,336 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 07:53:08 +0100
+Subject: [PATCH] feat(audio): report Bedrock music playback failures
+
+Mojang protocol 2259 limits packet 365 to 28 entries and 65536 bytes per description. CloudburstMC/Protocol 94107b56 confirms the state travels as a lowercase name. Reject an invalid batch before it changes the jukebox queue.
+
+Bedrock 1.26.70.3 routes the list from 0x1479eb0a0 to 0x145c7fb50. Use its classification, replace the jukebox popup as in 0x145c80160, and group song descriptions in the order at 0x145c803e0. Use the active language table for all messages.
+
+Allow hosts to supply connectivity and streaming restrictions per player. Treat signed online audio as disabled on Java until a host provides that service.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/platform/ViaBedrockPlatform.java b/src/main/java/net/raphimc/viabedrock/platform/ViaBedrockPlatform.java
+index d8363c98370bd173d2160cb1a4f4a4c196410ecd..f80f3d4de54397287903c44715f8441c13b132df 100644
+--- a/src/main/java/net/raphimc/viabedrock/platform/ViaBedrockPlatform.java
++++ b/src/main/java/net/raphimc/viabedrock/platform/ViaBedrockPlatform.java
+@@ -18,6 +18,7 @@
+ package net.raphimc.viabedrock.platform;
+ 
+ import com.viaversion.viaversion.api.Via;
++import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.protocol.ProtocolManager;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.ViaBedrockConfig;
+@@ -49,6 +50,12 @@ public interface ViaBedrockPlatform {
+ 
+     Logger getLogger();
+ 
++    /** Hosts with online audio can supply the current playback restrictions for this connection. */
++    default MusicPlaybackRestrictions musicPlaybackRestrictions(final UserConnection user) {
++        // Java has no signed online audio service by default.
++        return new MusicPlaybackRestrictions(false, true, false);
++    }
++
+     File getDataFolder();
+ 
+     default File getDataCacheFolder() {
+@@ -63,4 +70,7 @@ public interface ViaBedrockPlatform {
+         return new File(this.getDataCacheFolder(), "blob_cache");
+     }
+ 
++    record MusicPlaybackRestrictions(boolean offline, boolean onlineAudioDisabled, boolean cellularDataDisabled) {
++    }
++
+ }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
+index c69566133d2a3ec0b96ace4a90ab73ad0b6af943..a050322a85419c087b3debe7fbd64fa299de58aa 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/ClientboundBedrockPackets.java
+@@ -195,6 +195,7 @@ public enum ClientboundBedrockPackets implements ClientboundPacketType {
+     RECORD_STARTED(MinecraftPacketIds.RecordStarted.getValue()),
+     STONECUTTER_SET_RECIPE(MinecraftPacketIds.ClientboundStonecutterSetRecipePacket.getValue()),
+     SET_PASSENGER_OF_BLOCK(MinecraftPacketIds.SetPassengerOfBlockPacket.getValue()),
++    MUSIC_PLAYBACK_FAILURE(MinecraftPacketIds.ClientboundMusicPlaybackFailure.getValue()),
+     PLAY_AUDIO_CONTENT(MinecraftPacketIds.ClientboundPlayAudioContent.getValue()),
+     UPDATE_SOUND_DATA(MinecraftPacketIds.ClientboundUpdateSoundDataPacket.getValue()),
+     CAMERA_AIM_ASSIST_ACTOR_PRIORITY(MinecraftPacketIds.CameraAimAssistActorPriority.getValue()),
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
+index 5e19adc175119119a44403989d45658e155133b2..4d8be30168a0d049111d8f01e24de12a89d07935 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
+@@ -183,6 +183,25 @@ public final class ChatPackets {
+         }
+     }
+ 
++    private static void handleMusicPlaybackFailure(final PacketWrapper wrapper) {
++        wrapper.cancel();
++        final UserConnection user = wrapper.user();
++        final var texts = user.get(ResourcePackStorage.class).getTexts();
++        final var messages = MusicPlaybackFailures.messages(wrapper.read(Types.REMAINING_BYTES), texts,
++                ViaBedrock.getPlatform().musicPlaybackRestrictions(user));
++        if (messages.isEmpty()) {
++            return;
++        }
++
++        user.get(JukeboxPopupQueue.class).reset();
++        final PacketWrapper popup = PacketWrapper.create(ClientboundPackets26_4.SYSTEM_CHAT, user);
++        writePopup(popup, texts.translate("disc.playbackFailed"), NativeHudInputs.Kind.JUKEBOX);
++        popup.send(BedrockProtocol.class);
++        for (final String message : messages) {
++            sendSystemChat(user, message);
++        }
++    }
++
+     public static void tickJukeboxPopups(final UserConnection user) {
+         final String next = user.get(JukeboxPopupQueue.class).tick();
+         if (next != null) {
+@@ -238,6 +257,7 @@ public final class ChatPackets {
+ 
+     public static void register(final BedrockProtocol protocol) {
+         protocol.registerClientbound(ClientboundBedrockPackets.GUI_DATA_PICK_ITEM, null, ChatPackets::handlePickedItem);
++        protocol.registerClientbound(ClientboundBedrockPackets.MUSIC_PLAYBACK_FAILURE, null, ChatPackets::handleMusicPlaybackFailure);
+         protocol.registerClientbound(ClientboundBedrockPackets.TEXT, ClientboundPackets26_4.SYSTEM_CHAT, ChatPackets::handleText);
+         protocol.registerClientbound(ClientboundBedrockPackets.COMMAND_OUTPUT, ClientboundPackets26_4.SYSTEM_CHAT, wrapper -> {
+             final CommandOriginData originData = wrapper.read(BedrockTypes.COMMAND_ORIGIN_DATA); // origin
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MusicPlaybackFailures.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MusicPlaybackFailures.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..544758c8a1806957993e276427e497a9ffd3c6e2
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MusicPlaybackFailures.java
+@@ -0,0 +1,121 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.resourcepack.definition.TextDefinitions;
++import net.raphimc.viabedrock.platform.ViaBedrockPlatform.MusicPlaybackRestrictions;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.MusicPlaybackState;
++
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.EnumMap;
++import java.util.List;
++import java.util.Locale;
++
++final class MusicPlaybackFailures {
++
++    // Native notification order is independent of the order of the failures in the packet.
++    private enum Reason {
++        OWNERSHIP("ownershipRequired"),
++        OFFLINE("offline"),
++        OWNERSHIP_OR_CONNECTIVITY("ownershipOrConnectivity"),
++        ONLINE_AUDIO_DISABLED("onlineAudioDisabled"),
++        CELLULAR_DATA_DISABLED("cellularDataDisabled");
++
++        private final String key;
++
++        Reason(final String key) {
++            this.key = "disc." + key + ".failedSong";
++        }
++    }
++
++    private MusicPlaybackFailures() {
++    }
++
++    static List<String> messages(final byte[] payload, final TextDefinitions texts, final MusicPlaybackRestrictions restrictions) {
++        final var groups = new EnumMap<Reason, List<String>>(Reason.class);
++        final ByteBuf input = Unpooled.wrappedBuffer(payload);
++        try {
++            final int count = length(input, 28);
++            for (int i = 0; i < count; i++) {
++                // Cereal carries the lowercase name here, not the underlying uint8 enum value.
++                final String name = string(input, 8);
++                final MusicPlaybackState state = MusicPlaybackState.getByName(name);
++                if (state == null || !state.name().toLowerCase(Locale.ROOT).equals(name)) {
++                    return List.of();
++                }
++                final String description = string(input, 65536);
++                final Reason reason = classify(state, restrictions);
++                if (reason != null) {
++                    groups.computeIfAbsent(reason, ignored -> new ArrayList<>()).add(description);
++                }
++            }
++            if (input.isReadable()) {
++                return List.of();
++            }
++        } catch (final IndexOutOfBoundsException | IllegalArgumentException malformed) {
++            return List.of();
++        } finally {
++            input.release();
++        }
++
++        final List<String> messages = new ArrayList<>(groups.size());
++        groups.forEach((reason, songs) -> messages.add(texts.translate(reason.key + (songs.size() == 1 ? "" : "s"), String.join(", ", songs))));
++        return messages;
++    }
++
++    private static Reason classify(final MusicPlaybackState state, final MusicPlaybackRestrictions restrictions) {
++        return switch (state) {
++            case Local -> null;
++            case NotFound -> restrictions.offline() ? Reason.OWNERSHIP_OR_CONNECTIVITY : Reason.OWNERSHIP;
++            case Pending -> restrictions.offline() ? Reason.OFFLINE : null;
++            case Online -> {
++                if (restrictions.onlineAudioDisabled()) {
++                    yield Reason.ONLINE_AUDIO_DISABLED;
++                }
++                if (restrictions.offline()) {
++                    yield Reason.OFFLINE;
++                }
++                yield restrictions.cellularDataDisabled() ? Reason.CELLULAR_DATA_DISABLED : null;
++            }
++        };
++    }
++
++    private static String string(final ByteBuf input, final int limit) {
++        return input.readCharSequence(length(input, limit), StandardCharsets.UTF_8).toString();
++    }
++
++    // All lengths in this payload fit in three unsigned VarInt bytes.
++    private static int length(final ByteBuf input, final int limit) {
++        int value = 0;
++        for (int shift = 0; shift <= 14; shift += 7) {
++            final int next = input.readUnsignedByte();
++            value |= (next & 127) << shift;
++            if (value > limit) {
++                throw new IllegalArgumentException("Invalid music playback failure length");
++            }
++            if (next < 128) {
++                return value;
++            }
++        }
++        throw new IllegalArgumentException("Oversized music playback failure length");
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MusicPlaybackFailuresTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MusicPlaybackFailuresTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b186625ff850800c16be70bd467f7e69edcc7f5c
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MusicPlaybackFailuresTest.java
+@@ -0,0 +1,109 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.api.resourcepack.definition.TextDefinitions;
++import net.raphimc.viabedrock.platform.ViaBedrockPlatform.MusicPlaybackRestrictions;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++
++import java.util.Arrays;
++import java.util.List;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class MusicPlaybackFailuresTest {
++
++    private final TextDefinitions texts;
++
++    MusicPlaybackFailuresTest() throws Exception {
++        final var pack = new InMemoryContent();
++        pack.putString("manifest.json", "{\"format_version\":2,\"header\":{\"uuid\":\"" + UUID.randomUUID()
++                + "\",\"version\":[1,0,0],\"name\":\"Music test\"}}");
++        pack.putString("texts/en_US.lang", """
++                disc.ownershipRequired.failedSongs=Ownership %s
++                disc.onlineAudioDisabled.failedSong=Disabled %s
++                disc.offline.failedSongs=Offline %s
++                disc.ownershipOrConnectivity.failedSong=Check %s
++                disc.cellularDataDisabled.failedSong=Cellular %s
++                """);
++        this.texts = new TextDefinitions(List.of(new ResourcePack(pack)));
++    }
++
++    @Test
++    void groupsByCauseInHudOrderAndKeepsServerOrderWithinEachMessage() {
++        final byte[] payload = failures("online", "A", "notfound", "B", "local", "C", "pending", "D", "notfound", "É");
++        assertEquals(List.of("Ownership B, É", "Disabled A"),
++                MusicPlaybackFailures.messages(payload, this.texts, new MusicPlaybackRestrictions(false, true, false)));
++    }
++
++    @Test
++    void connectivityChangesWhichFailuresNotifyPlayers() {
++        final byte[] payload = failures("pending", "A", "notfound", "B", "online", "C");
++        assertEquals(List.of("Offline A, C", "Check B"),
++                MusicPlaybackFailures.messages(payload, this.texts, new MusicPlaybackRestrictions(true, false, false)));
++        final byte[] available = failures("online", "One", "pending", "Two", "local", "Three");
++        assertTrue(MusicPlaybackFailures.messages(available, this.texts, new MusicPlaybackRestrictions(false, false, false)).isEmpty());
++        assertEquals(List.of("Cellular One"),
++                MusicPlaybackFailures.messages(available, this.texts, new MusicPlaybackRestrictions(false, false, true)));
++    }
++
++    @Test
++    void rejectsTheWholeBatchBeforeNotifyingForAnEarlierSong() {
++        final var settings = new MusicPlaybackRestrictions(false, true, false);
++        final byte[] valid = failures("online", "A", "online", "B");
++        for (final byte[] malformed : List.of(Arrays.copyOf(valid, valid.length - 1), Arrays.copyOf(valid, valid.length + 1),
++                failures("online", "A", "unknown", "B"), failures("online", "é".repeat(32769)))) {
++            assertTrue(MusicPlaybackFailures.messages(malformed, this.texts, settings).isEmpty());
++        }
++    }
++
++    @Test
++    void acceptsTwentyEightEntriesButRejectsTwentyNineEvenWhenTheyFit() {
++        final var settings = new MusicPlaybackRestrictions(false, true, false);
++        final String[] songs = new String[58];
++        for (int i = 0; i < songs.length; i += 2) {
++            songs[i] = "notfound";
++            songs[i + 1] = "A";
++        }
++        assertEquals(List.of("Ownership " + "A, ".repeat(27) + "A"),
++                MusicPlaybackFailures.messages(failures(Arrays.copyOf(songs, 56)), this.texts, settings));
++        assertTrue(MusicPlaybackFailures.messages(failures(songs), this.texts, settings).isEmpty());
++    }
++
++    private static byte[] failures(final String... fields) {
++        final var buffer = Unpooled.buffer();
++        try {
++            buffer.writeByte(fields.length / 2);
++            for (final String field : fields) {
++                BedrockTypes.STRING.write(buffer, field);
++            }
++            final byte[] result = new byte[buffer.readableBytes()];
++            buffer.readBytes(result);
++            return result;
++        } finally {
++            buffer.release();
++        }
++    }
++
++}
