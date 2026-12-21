@@ -3,31 +3,12 @@ From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Tue, 10 Nov 2026 11:33:01 +0100
 Subject: [PATCH] fix(hud): acknowledge Bedrock boss bar registration
 
-The Bedrock client replies to each boss bar Add and Remove with a
-serverbound BossEvent of type PlayerAdded or PlayerRemoved for the same
-actor. ViaBedrock cancelled these events without a reply. Galaxite uses
-the exchange as a load check when it switches a player into
-BlasterWars: it sends Add then Remove for the local player's unique ID
-about every 0.25 seconds, pins the player with MovePlayer corrections,
-withholds the game items, and kicks with "could not finish loading"
-after about 60 seconds.
+Servers such as Galaxite can withhold game items until the client registers a boss bar. The official 1.26.60 client answered the local player load probe with PlayerAdded and PlayerRemoved. Keep those request and reply bytes as regression cases.
 
-Evidence, Bedrock 1.26.60 (protocol 2225), official client through the
-StackAnvil recording relay on 2026-11-10: the client answered both the
-hub probe and the BlasterWars probe within 30 ms, received the
-Repeater within 23 seconds and stayed connected. Each reply copies the
-actor ID, name, filtered name and percent from the request and carries
-color BLUE (1) and overlay PROGRESS (0), although the request carried
-PINK (0). The regression test replays those exact request and reply
-bytes.
-
-The reply is sent only for Add and Remove of an actor the translator
-tracks. The captures cover requests that target the local player; the
-same reply for other boss actors follows the documented update types
-but has no native capture yet.
+The 1.26.70.3 handler checks the active ID list before replying. PlayerAdded copies both names and PlayerRemoved uses empty names. Both keep the constructor defaults of zero health, blue and progress. The original probes had zero health and could not distinguish a copy from this default.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-index 52fc8c847ebd126ef9c6c7d496545263365b9426..c4f790747ce72da07a739857946df6aa1b6e9dc6 100644
+index 52fc8c847ebd126ef9c6c7d496545263365b9426..e9bc2892c27b588667af77b93af0700a4418f0ae 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 @@ -52,6 +52,7 @@ import net.raphimc.viabedrock.api.resourcepack.ui.JsonUiProgram;
@@ -38,24 +19,19 @@ index 52fc8c847ebd126ef9c6c7d496545263365b9426..c4f790747ce72da07a739857946df6aa
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.IdentityDefinition_Type;
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.*;
  import net.raphimc.viabedrock.protocol.data.enums.java.ObjectiveAction;
-@@ -154,6 +155,25 @@ public final class HudPackets {
+@@ -154,6 +155,20 @@ public final class HudPackets {
          packet.send(BedrockProtocol.class);
      }
  
-+    /**
-+     * The Bedrock client answers each boss bar it adds or removes with PlayerAdded or PlayerRemoved for the same
-+     * actor. Servers can wait for these replies before finishing a load, and repeat the request until they arrive.
-+     * Native 1.26.60 replies echo the name, filtered name and percent and always carry BLUE and PROGRESS.
-+     */
-+    private static void acknowledgeBossEvent(final UserConnection user, final long bossEntityUniqueId, final BossEventUpdateType request,
-+                                     final String name, final String filteredName, final float healthPercent) {
++    /** Servers can wait for registration before completing a load. Only PlayerAdded copies the name pair. */
++    private static void acknowledgeBossEvent(final UserConnection user, final long bossEntityUniqueId, final BossEventUpdateType response,
++                                             final String name, final String filteredName) {
 +        final PacketWrapper reply = PacketWrapper.create(ServerboundBedrockPackets.BOSS_EVENT, user);
 +        reply.write(BedrockTypes.VAR_LONG, bossEntityUniqueId); // boss entity unique id
-+        reply.write(Types.BYTE, (byte) (request == BossEventUpdateType.Add
-+                ? BossEventUpdateType.PlayerAdded : BossEventUpdateType.PlayerRemoved).getValue()); // update type
++        reply.write(Types.BYTE, (byte) response.getValue());
 +        reply.write(BedrockTypes.STRING, name); // boss name
 +        reply.write(BedrockTypes.STRING, filteredName); // filtered boss name
-+        reply.write(BedrockTypes.FLOAT_LE, healthPercent); // health percent
++        reply.write(BedrockTypes.FLOAT_LE, 0F); // health percent
 +        reply.write(Types.BYTE, (byte) BossBarColor.BLUE.getValue()); // color
 +        reply.write(Types.BYTE, (byte) BossBarOverlay.PROGRESS.getValue()); // overlay
 +        reply.sendToServer(BedrockProtocol.class);
@@ -64,7 +40,7 @@ index 52fc8c847ebd126ef9c6c7d496545263365b9426..c4f790747ce72da07a739857946df6aa
      /**
       * Native boss bars are rows of the HUD's boss_bars collection. An accepted HUD can present a row through
       * its own controls and hide it from the native boss panel, so the Java bar follows that authored panel.
-@@ -535,7 +555,7 @@ public final class HudPackets {
+@@ -535,7 +550,7 @@ public final class HudPackets {
              }
  
              final String bossName = wrapper.read(BedrockTypes.STRING);
@@ -73,22 +49,27 @@ index 52fc8c847ebd126ef9c6c7d496545263365b9426..c4f790747ce72da07a739857946df6aa
              final float healthPercent = wrapper.read(BedrockTypes.FLOAT_LE);
              final int color = MathUtil.getOrFallback(wrapper.read(Types.BYTE), 0, 5, 0);
              final int overlay = wrapper.read(Types.BYTE);
-@@ -545,6 +565,9 @@ public final class HudPackets {
-             if (entity == null) {
-                 return;
-             }
-+            if (updateType == BossEventUpdateType.Add || updateType == BossEventUpdateType.Remove) {
-+                acknowledgeBossEvent(user, bossEntityUniqueId, updateType, bossName, filteredBossName, healthPercent);
-+            }
-             final NativeHudBossBars bossBars = user.get(NativeHudBossBars.class);
-             final NativeHudBossBars.Bar bar = bossBars.get(bossEntityUniqueId);
-             switch (updateType) {
+@@ -552,12 +567,14 @@ public final class HudPackets {
+                     if (!bossBars.add(bossEntityUniqueId, bossName, healthPercent, color, overlay)) {
+                         return;
+                     }
++                    acknowledgeBossEvent(user, bossEntityUniqueId, BossEventUpdateType.PlayerAdded, bossName, filteredBossName);
+                 }
+                 case Remove -> {
+                     if (bar == null) {
+                         return;
+                     }
+                     bossBars.remove(bossEntityUniqueId);
++                    acknowledgeBossEvent(user, bossEntityUniqueId, BossEventUpdateType.PlayerRemoved, "", "");
+                     if (entity.hasBossBar()) {
+                         entity.setHasBossBar(false);
+                         sendJavaBossEvent(user, entity, BossEventOperationType.REMOVE, null);
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BossEventAcknowledgementTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BossEventAcknowledgementTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a1ab3cc659367038de5a0e9c211815c0b56817c6
+index 0000000000000000000000000000000000000000..5cfb2e2f152d8300711745a1bed2298bf671edfd
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BossEventAcknowledgementTest.java
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,159 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -142,6 +123,21 @@ index 0000000000000000000000000000000000000000..a1ab3cc659367038de5a0e9c211815c0
 +    private static final String PLAYER_ADDED = "a899caa2b9d49581010103c2a77203c2a772000000000100";
 +    private static final String PLAYER_REMOVED = "a899caa2b9d4958101030000000000000100";
 +    private static final String UPDATE_PERCENT = "a899caa2b9d49581010400000000003f0000";
++
++    @Test
++    void acknowledgesOnlyRegistrationChangesAndKeepsReplyDefaults() throws Exception {
++        final var fixture = new Fixture(LOCAL_PLAYER);
++        // Distinct names, half health and a non-default style distinguish copied fields from defaults.
++        final String actor = "a899caa2b9d4958101";
++        final String data = "014101420000003f0301";
++        fixture.receive(actor + "02" + data);
++        fixture.receive(actor + "00" + data);
++        fixture.receive(ADD);
++        fixture.receive(actor + "02" + data);
++        fixture.receive(REMOVE);
++        fixture.receive(ADD);
++        assertEquals(List.of(actor + "0101410142000000000100", PLAYER_REMOVED, PLAYER_ADDED), fixture.sent);
++    }
 +
 +    @Test
 +    void answersAddAndRemoveWithTheNativeRegistrationReplies() throws Exception {

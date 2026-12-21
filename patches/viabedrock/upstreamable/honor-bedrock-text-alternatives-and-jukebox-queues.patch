@@ -15,6 +15,8 @@ string and passes the effect text unchanged to the ordinary popup.
 matching Java label without changing inventory selection. Keep the
 Java-only fallback free of duplicate action bar messages.
 
+The 1.26.70.3 SetTitle handler keeps a nonempty filtered message separate from the primary text. Only the primary string is a JSON text object for types 6 through 8. Use Java text filtering before either HUD path and omit message bodies from translation diagnostics.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
 index 09bcc0409d60fd08d1d8c6af97194846b9ab2aea..3380a908753185f7064504feaf15c5b280baf2b9 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
@@ -379,6 +381,43 @@ index 4d0d7fed2f9e92759fd2a510da586c6ad6e9ad71..a91cb5c9327e552a535714d08f55f14e
          protocol.registerClientbound(ClientboundBedrockPackets.COMMAND_OUTPUT, ClientboundPackets26_4.SYSTEM_CHAT, wrapper -> {
              final CommandOriginData originData = wrapper.read(BedrockTypes.COMMAND_ORIGIN_DATA); // origin
              final String rawType = wrapper.read(BedrockTypes.STRING); // type
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
+index 1e989299f7744c270be0121ae6c6cbc1ad6be3f5..98a91ea26f31b7776ece658e179e36c476731a04 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
+@@ -486,14 +486,15 @@ public final class HudPackets {
+             final int fadeOutTicks = wrapper.read(BedrockTypes.VAR_INT); // fade out ticks
+             wrapper.read(BedrockTypes.STRING); // xuid
+             wrapper.read(BedrockTypes.STRING); // platform online id
+-            wrapper.read(BedrockTypes.STRING); // filtered text
+-
+-            final Function<String, String> translator = wrapper.user().get(ResourcePackStorage.class).getTexts().lookup();
+-            final String originalText = text;
++            final String filtered = wrapper.read(BedrockTypes.STRING);
++            final ClientSettingsStorage settings = wrapper.user().get(ClientSettingsStorage.class);
+             try {
+-                if (type.getValue() >= SetTitlePacket_TitleType.TitleTextObject.getValue() && type.getValue() <= SetTitlePacket_TitleType.ActionbarTextObject.getValue()) {
++                // Even for text objects the alternate is already a display string.
++                if (!filtered.isEmpty() && settings != null && settings.textFiltering()) {
++                    text = filtered;
++                } else if (type == SetTitlePacket_TitleType.TitleTextObject || type == SetTitlePacket_TitleType.SubtitleTextObject || type == SetTitlePacket_TitleType.ActionbarTextObject) {
+                     final RootBedrockComponent rootComponent = BedrockComponentSerializer.deserialize(text);
+-                    TextUtil.setTranslator(rootComponent, translator);
++                    TextUtil.setTranslator(rootComponent, wrapper.user().get(ResourcePackStorage.class).getTexts().lookup());
+                     text = rootComponent.asString();
+                 }
+ 
+@@ -548,8 +549,8 @@ public final class HudPackets {
+                     }
+                     default -> throw new IllegalStateException("Unhandled SetTitlePacketPayload_TitleType: " + type);
+                 }
+-            } catch (final Throwable e) { // Bedrock client silently ignores errors
+-                ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Error while translating '" + originalText + "'", e);
++            } catch (final Exception e) {
++                ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Could not translate Bedrock title " + type + " (" + e.getClass().getSimpleName() + ")");
+                 wrapper.cancel();
+             }
+         });
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
 index 510a162bc63ccdc3360db79259dfe7be64be179a..5e68c49ef4dc53b3b35aec0b03f931f71b724371 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
@@ -680,3 +719,101 @@ index 0000000000000000000000000000000000000000..ac6154f4973fda4577d0f0daf001d1d8
 +    }
 +
 +}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/NativeHudPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/NativeHudPacketTest.java
+index 8984330beef8603ad7b1b1c56e6c28d457fd70c2..d6d27e41a6f890d4ed16d5c4af57874d2a90ee58 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/NativeHudPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/NativeHudPacketTest.java
+@@ -50,7 +50,9 @@ import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SetTitlePacket_TitleType;
++import net.raphimc.viabedrock.api.util.TextUtil;
+ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.ClientSettingsStorage;
+ import net.raphimc.viabedrock.protocol.storage.NativeHudChatState;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.CommandOutputType;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.CommandOriginType;
+@@ -68,6 +70,26 @@ import static org.mockito.Mockito.*;
+ 
+ final class NativeHudPacketTest {
+ 
++    @Test
++    void titleAlternativesArePlainTextAndEmptyAlternativesKeepTheOriginal() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var settings = mock(ClientSettingsStorage.class);
++        final var resources = mock(ResourcePackStorage.class, RETURNS_DEEP_STUBS);
++        doReturn(settings).when(user).get(ClientSettingsStorage.class);
++        doReturn(resources).when(user).get(ResourcePackStorage.class);
++        doReturn(new ChannelStorage()).when(user).get(ChannelStorage.class);
++        final var protocol = new TestProtocol();
++        final String object = """
++                {"rawtext":[{"text":"Original"}]}
++                """;
++        for (final var type : List.of(SetTitlePacket_TitleType.TitleTextObject, SetTitlePacket_TitleType.SubtitleTextObject, SetTitlePacket_TitleType.ActionbarTextObject)) {
++            when(settings.textFiltering()).thenReturn(true, false);
++            assertEquals(TextUtil.stringToNbt("Alternate"), translate(protocol, user, type, object, "Alternate").get(Types.TAG, 0));
++            assertEquals(TextUtil.stringToNbt("Original"), translate(protocol, user, type, object, "").get(Types.TAG, 0));
++            assertEquals(TextUtil.stringToNbt("Original"), translate(protocol, user, type, object, "Alternate").get(Types.TAG, 0));
++        }
++    }
++
+     @Test
+     void oversizedSidebarSnapshotsClearTheNativePresentationWithoutRejectingOrdinaryScores() {
+         final var user = mock(UserConnection.class, RETURNS_DEEP_STUBS);
+@@ -177,19 +199,28 @@ final class NativeHudPacketTest {
+             }
+             channels.removeChannels(List.of(NativeHudInputs.CHANNEL));
+             channels.addChannels(List.of(NativeHudInputs.Kind.ACTIONBAR.channel()));
+-            final var title = translate(protocol, user, SetTitlePacket_TitleType.Title, "Java title");
++            final var settings = mock(ClientSettingsStorage.class);
++            when(settings.textFiltering()).thenReturn(true);
++            storage.put(ClientSettingsStorage.class, settings);
++            final var title = translate(protocol, user, SetTitlePacket_TitleType.Title, "Java title", "Safe title");
++            assertEquals(TextUtil.stringToNbt("Safe title"), title.get(Types.TAG, 0));
+             assertFalse(title.isCancelled());
+             assertEquals(ClientboundPackets26_4.SET_TITLE_TEXT, title.getPacketType());
+             translate(protocol, user, SetTitlePacket_TitleType.Clear, "");
+             assertEquals(1, sent.size());
+             assertTrue(translate(protocol, user, SetTitlePacket_TitleType.Actionbar, "").isCancelled());
+             assertEquals(1, sent.size());
+-            assertTrue(translate(protocol, user, SetTitlePacket_TitleType.Actionbar, "Native").isCancelled());
++            assertTrue(translate(protocol, user, SetTitlePacket_TitleType.Actionbar, "Original", "Safe bar").isCancelled());
+             final var split = Unpooled.wrappedBuffer(sent.get(1));
+             try {
+                 assertEquals(ClientboundPackets26_4.CUSTOM_PAYLOAD.getId(), Types.VAR_INT.readPrimitive(split));
+                 assertEquals(NativeHudInputs.Kind.ACTIONBAR.channel(), Types.STRING.read(split));
+-                assertEquals(NativeHudInputs.Kind.ACTIONBAR, NativeHudInputs.TYPE.read(split).kind());
++                final var bar = NativeHudInputs.TYPE.read(split);
++                assertEquals(NativeHudInputs.Kind.ACTIONBAR, bar.kind());
++                final var message = bar.resolve(resources.getJsonUiProgram());
++                final var nodes = new ArrayList<JsonObject>();
++                collect(JsonParser.parseString(message.scene()).getAsJsonObject().getAsJsonObject("root"), nodes);
++                assertEquals(List.of("Safe bar"), nodes.stream().filter(n -> n.has("text")).map(n -> n.get("text").getAsString()).toList());
+             } finally {
+                 split.release();
+             }
+@@ -363,6 +394,11 @@ final class NativeHudPacketTest {
+ 
+     private static PacketWrapper translate(final TestProtocol protocol, final UserConnection user,
+                                            final SetTitlePacket_TitleType type, final String text) throws Exception {
++        return translate(protocol, user, type, text, "");
++    }
++
++    private static PacketWrapper translate(final TestProtocol protocol, final UserConnection user, final SetTitlePacket_TitleType type,
++                                           final String text, final String filtered) throws Exception {
+         final var input = Unpooled.buffer();
+         try {
+             BedrockTypes.VAR_INT.write(input, type.getValue());
+@@ -370,9 +406,9 @@ final class NativeHudPacketTest {
+             for (int i = 0; i < 3; i++) {
+                 BedrockTypes.VAR_INT.write(input, 0);
+             }
+-            for (int i = 0; i < 3; i++) {
+-                BedrockTypes.STRING.write(input, "");
+-            }
++            BedrockTypes.STRING.write(input, "sender");
++            BedrockTypes.STRING.write(input, "platform");
++            BedrockTypes.STRING.write(input, filtered);
+             final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.SET_TITLE, input, user);
+             final var mapping = protocol.mapping(packet);
+             mapping.applyType(packet);
