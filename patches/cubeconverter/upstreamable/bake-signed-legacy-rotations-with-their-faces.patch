@@ -1,0 +1,906 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 14:39:18 +0100
+Subject: [PATCH] feat(geometry): preserve bone assets and face bindings
+ through model export
+
+Read locators and both mesh types even on bones without cubes. Resolve indexed polygons and sequential mesh lists for mesh-aware clients. Compile the editable model as Bedrock geometry, preserving material names and signed UVs.
+
+Keep material bindings, UVs and rotation together when reflecting faces for Java or baking signed quarter turns in legacy modes. Use export copies so native clients can still apply the original mirror flags. Fold separate item display pivots into Java translations.
+
+diff --git a/src/main/java/org/cube/converter/converter/FormatConverter.java b/src/main/java/org/cube/converter/converter/FormatConverter.java
+index 1fc0d2f74d112504f19f6dc0bcfad3c51dae2782..b62f0825b88df43753f797a61b0daa1470c72080 100644
+--- a/src/main/java/org/cube/converter/converter/FormatConverter.java
++++ b/src/main/java/org/cube/converter/converter/FormatConverter.java
+@@ -20,7 +20,7 @@ public class FormatConverter {
+         final List<JavaItemModel> models = new ArrayList<>();
+ 
+         for (final Parent old : geometry.getParents()) {
+-            final Parent parent = old.clone();
++            final Parent parent = javaCopy(old);
+ 
+             final List<Pair<Position3V, Position3V>> rotations = new ArrayList<>();
+             final Set<Parent> visited = new HashSet<>();
+@@ -83,6 +83,7 @@ public class FormatConverter {
+                 newParent.getCubes().put(1, cube);
+                 model.getParents().add(newParent);
+ 
++                copyDisplay(geometry, model);
+                 models.add(model);
+             }
+         }
+@@ -110,7 +111,7 @@ public class FormatConverter {
+ 
+         final List<Parent> parents = new ArrayList<>();
+         for (final Parent old : geometry.getParents()) {
+-            final Parent parent = old.clone();
++            final Parent parent = javaCopy(old);
+             final Matrix4d pose = bonePose(old, bones);
+ 
+             for (Map.Entry<Integer, Cube> entry : parent.getCubes().entrySet()) {
+@@ -123,13 +124,7 @@ public class FormatConverter {
+                 cube.getPivot().setX(-cube.getPivot().getX());
+ 
+                 if (type != RotationType.POST_1_21_6 && type != RotationType.PRE_1_21_6 && type != RotationType.POST_1_21_11) {
+-                    RotationUtil.rotateBy90r180DegreesIfPossible(cube);
+-
+-                    boolean pre12160 = type == RotationType.HACKY_PRE_1_21_6;
+-                    if (!cube.isThereOneAngleOnly()) {
+-                        RotationUtil.priorityBestAngle(cube, pre12160);
+-                    }
+-                    RotationUtil.doHackyRotationIfPossible(cube, pre12160);
++                    RotationUtil.doHackyRotationIfPossible(cube, type == RotationType.HACKY_PRE_1_21_6);
+                 }
+ 
+                 if (type != RotationType.POST_1_21_11) {
+@@ -151,6 +146,7 @@ public class FormatConverter {
+ 
+         final JavaItemModel model = new JavaItemModel(textureMap, geometry.getTextureSize());
+         model.getParents().addAll(parents);
++        copyDisplay(geometry, model);
+ 
+         // Position and size round independently before the client adds them.
+         // Leave room for that last addition at the inclusive coordinate limit.
+@@ -158,6 +154,23 @@ public class FormatConverter {
+         return model;
+     }
+ 
++    private static void copyDisplay(final BedrockGeometryModel source, final JavaItemModel target) {
++        source.getItemDisplayTransforms().forEach((context, transform) -> {
++            switch (context) {
++                case "firstperson_righthand", "firstperson_lefthand", "thirdperson_righthand", "thirdperson_lefthand",
++                     "head", "gui", "ground", "fixed" -> target.getDisplay().add(context, transform.toJava());
++            }
++        });
++    }
++
++    private static Parent javaCopy(final Parent source) {
++        final Parent copy = source.clone();
++        for (final Cube cube : copy.getCubes().values()) {
++            if (cube.isMirror()) cube.getUvMap().mirrorPerFace();
++        }
++        return copy;
++    }
++
+     private static Matrix4d bonePose(Parent bone, final Map<String, Parent> bones) {
+         final Set<Parent> visited = new HashSet<>();
+         Matrix4d pose = null;
+diff --git a/src/main/java/org/cube/converter/model/element/BoneGeometry.java b/src/main/java/org/cube/converter/model/element/BoneGeometry.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..08ba893443002aa6e08950fc1227a2256d7dc351
+--- /dev/null
++++ b/src/main/java/org/cube/converter/model/element/BoneGeometry.java
+@@ -0,0 +1,108 @@
++package org.cube.converter.model.element;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import org.cube.converter.util.element.Position3V;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/** Non-cuboid geometry in the bone's authored model space. */
++public final class BoneGeometry {
++    public record Locator(Position3V offset, Position3V rotation, boolean ignoreInheritedScale) {}
++    public record Vertex(Position3V position, Position3V normal, float u, float v) {}
++    public record TextureMesh(String texture, Position3V position, Position3V rotation, Position3V scale,
++                              Position3V localPivot, boolean usePixelDepth) {}
++
++    private final JsonObject fields = new JsonObject();
++
++    public void read(JsonObject bone) {
++        for (String key : List.of("locators", "poly_mesh", "texture_meshes", "binding", "reset", "neverRender")) {
++            if (bone.has(key)) fields.add(key, bone.get(key).deepCopy());
++        }
++    }
++
++    public JsonObject toJson() {
++        return fields.deepCopy();
++    }
++
++    public Map<String, Locator> locators() {
++        final Map<String, Locator> result = new LinkedHashMap<>();
++        if (fields.get("locators") instanceof JsonObject locators) {
++            for (var entry : locators.entrySet()) {
++                final JsonElement value = entry.getValue();
++                if (value instanceof JsonArray offset) {
++                    result.put(entry.getKey(), new Locator(new Position3V(offset), Position3V.zero(), false));
++                } else if (value instanceof JsonObject locator) {
++                    result.put(entry.getKey(), new Locator(vector(locator, "offset"), vector(locator, "rotation"),
++                            locator.has("ignore_inherited_scale") && locator.get("ignore_inherited_scale").getAsBoolean()));
++                }
++            }
++        }
++        return result;
++    }
++
++    public List<TextureMesh> textureMeshes() {
++        final List<TextureMesh> result = new ArrayList<>();
++        if (fields.get("texture_meshes") instanceof JsonArray meshes) {
++            for (JsonElement element : meshes) {
++                final JsonObject mesh = element.getAsJsonObject();
++                final JsonElement scale = mesh.get("scale");
++                final float uniform = scale != null && scale.isJsonPrimitive() ? scale.getAsFloat() : 1;
++                result.add(new TextureMesh(mesh.get("texture").getAsString(), vector(mesh, "position"), vector(mesh, "rotation"),
++                        scale instanceof JsonArray values ? new Position3V(values) : new Position3V(uniform, uniform, uniform),
++                        vector(mesh, "local_pivot"), mesh.has("use_pixel_depth") && mesh.get("use_pixel_depth").getAsBoolean()));
++            }
++        }
++        return result;
++    }
++
++    private static Position3V vector(JsonObject object, String key) {
++        return new Position3V(object.getAsJsonArray(key));
++    }
++
++    /** Resolve independent position, normal and UV indices into triangles or quads with normalized UVs. */
++    public List<List<Vertex>> polygons(float width, float height) {
++        if (!(fields.get("poly_mesh") instanceof JsonObject mesh)) return List.of();
++        final boolean normalized = mesh.has("normalized_uvs") && mesh.get("normalized_uvs").getAsBoolean();
++        if (!normalized && (!(width > 0) || !(height > 0))) throw new IllegalArgumentException("Invalid mesh texture size");
++        final JsonElement polys = mesh.get("polys");
++        final List<List<Vertex>> result = new ArrayList<>();
++        if (polys instanceof JsonArray polygons) {
++            for (JsonElement polygon : polygons) {
++                final JsonArray corners = polygon.getAsJsonArray();
++                if (corners.size() != 3 && corners.size() != 4) throw new IllegalArgumentException("Expected a triangle or quad");
++                final List<Vertex> vertices = new ArrayList<>(corners.size());
++                for (JsonElement corner : corners) {
++                    final JsonArray indices = corner.getAsJsonArray();
++                    vertices.add(vertex(mesh, indices.get(0).getAsInt(), indices.get(1).getAsInt(), indices.get(2).getAsInt(),
++                            normalized ? 1 : width, normalized ? 1 : height));
++                }
++                result.add(vertices);
++            }
++        } else {
++            final int size = switch (polys.getAsString()) {
++                case "tri_list" -> 3;
++                case "quad_list" -> 4;
++                default -> throw new IllegalArgumentException("Unknown polygon layout " + polys);
++            };
++            final int count = mesh.getAsJsonArray("positions").size();
++            if (count % size != 0) throw new IllegalArgumentException("Incomplete polygon");
++            for (int i = 0; i < count; i++) {
++                if (i % size == 0) result.add(new ArrayList<>(size));
++                result.get(result.size() - 1).add(vertex(mesh, i, i, i, normalized ? 1 : width, normalized ? 1 : height));
++            }
++        }
++        return result;
++    }
++
++    private static Vertex vertex(JsonObject mesh, int position, int normal, int uv, float width, float height) {
++        final JsonArray coords = mesh.getAsJsonArray("uvs").get(uv).getAsJsonArray();
++        return new Vertex(new Position3V(mesh.getAsJsonArray("positions").get(position).getAsJsonArray()),
++                new Position3V(mesh.getAsJsonArray("normals").get(normal).getAsJsonArray()),
++                coords.get(0).getAsFloat() / width, coords.get(1).getAsFloat() / height);
++    }
++}
+diff --git a/src/main/java/org/cube/converter/model/element/ItemDisplayTransform.java b/src/main/java/org/cube/converter/model/element/ItemDisplayTransform.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c83ac53fa621fb32b4610e7a3257b2ab4f11a83
+--- /dev/null
++++ b/src/main/java/org/cube/converter/model/element/ItemDisplayTransform.java
+@@ -0,0 +1,48 @@
++package org.cube.converter.model.element;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++import org.cube.converter.util.element.Position3V;
++import org.joml.Matrix4f;
++import org.joml.Vector3f;
++
++public record ItemDisplayTransform(Position3V rotation, Position3V translation, Position3V scale,
++                                   Position3V rotationPivot, Position3V scalePivot) {
++    public static ItemDisplayTransform parse(JsonObject fields) {
++        final JsonArray scale = fields.getAsJsonArray("scale");
++        return new ItemDisplayTransform(new Position3V(fields.getAsJsonArray("rotation")),
++                new Position3V(fields.getAsJsonArray("translation")),
++                scale == null ? new Position3V(1, 1, 1) : new Position3V(scale),
++                new Position3V(fields.getAsJsonArray("rotation_pivot")),
++                new Position3V(fields.getAsJsonArray("scale_pivot")));
++    }
++
++    public JsonObject toBedrock() {
++        final JsonObject result = new JsonObject();
++        result.add("rotation", rotation.toJson());
++        result.add("translation", translation.toJson());
++        result.add("scale", scale.toJson());
++        result.add("rotation_pivot", rotationPivot.toJson());
++        result.add("scale_pivot", scalePivot.toJson());
++        return result;
++    }
++
++    public JsonObject toJava() {
++        // Java has no separate pivots. Fold their contribution into translation in model units.
++        final Vector3f offset = new Matrix4f()
++                .translation(translation.getX(), translation.getY(), translation.getZ())
++                .translate(rotationPivot.getX(), rotationPivot.getY(), rotationPivot.getZ())
++                .rotateXYZ((float) Math.toRadians(rotation.getX()), (float) Math.toRadians(rotation.getY()),
++                        (float) Math.toRadians(rotation.getZ()))
++                .translate(-rotationPivot.getX(), -rotationPivot.getY(), -rotationPivot.getZ())
++                .translate(scalePivot.getX(), scalePivot.getY(), scalePivot.getZ())
++                .scale(scale.getX(), scale.getY(), scale.getZ())
++                .translate(-scalePivot.getX(), -scalePivot.getY(), -scalePivot.getZ())
++                .getTranslation(new Vector3f());
++        final JsonObject result = new JsonObject();
++        result.add("rotation", rotation.toJson());
++        result.add("translation", new Position3V(offset.x, offset.y, offset.z).toJson());
++        result.add("scale", scale.toJson());
++        return result;
++    }
++}
+diff --git a/src/main/java/org/cube/converter/model/element/Parent.java b/src/main/java/org/cube/converter/model/element/Parent.java
+index 6c5461db13b60edbbf8e961a8a9102e36c274d13..7a5dce26c48ccd84cf827eeeff784836ebc196cc 100644
+--- a/src/main/java/org/cube/converter/model/element/Parent.java
++++ b/src/main/java/org/cube/converter/model/element/Parent.java
+@@ -18,6 +18,7 @@ public class Parent {
+     private final Position3V pivot;
+     private final Position3V rotation;
+ 
++    private final BoneGeometry geometry = new BoneGeometry();
+     private final Map<Integer, Cube> cubes = new LinkedHashMap<>();
+ 
+     @Override
+@@ -26,6 +27,7 @@ public class Parent {
+         for (final Map.Entry<Integer, Cube> entry : this.cubes.entrySet()) {
+             parent.cubes.put(entry.getKey(), entry.getValue().clone());
+         }
++        parent.geometry.read(geometry.toJson());
+         parent.setParent(this.parent);
+ 
+         return parent;
+diff --git a/src/main/java/org/cube/converter/model/impl/bedrock/BedrockGeometryModel.java b/src/main/java/org/cube/converter/model/impl/bedrock/BedrockGeometryModel.java
+index 792342de0d3edb430bde9e0fc06a201ee332c302..adbc9339de6a78307ef706c87f2d0f7d77c37ff6 100644
+--- a/src/main/java/org/cube/converter/model/impl/bedrock/BedrockGeometryModel.java
++++ b/src/main/java/org/cube/converter/model/impl/bedrock/BedrockGeometryModel.java
+@@ -2,7 +2,11 @@ package org.cube.converter.model.impl.bedrock;
+ 
+ import lombok.Getter;
+ 
++import com.google.gson.JsonArray;
+ import com.google.gson.JsonObject;
++import org.cube.converter.model.element.Cube;
++import org.cube.converter.model.element.ItemDisplayTransform;
++import org.cube.converter.model.element.Parent;
+ import org.cube.converter.converter.FormatConverter;
+ import org.cube.converter.converter.enums.RotationType;
+ import org.cube.converter.model.GeneralModel;
+@@ -11,13 +15,17 @@ import org.cube.converter.parser.bedrock.geometry.BedrockGeometryParser;
+ import org.cube.converter.util.GsonUtil;
+ import org.cube.converter.util.element.Direction;
+ import org.cube.converter.util.element.Position2V;
++import org.cube.converter.util.element.UVMap;
+ 
++import java.util.LinkedHashMap;
+ import java.util.List;
++import java.util.Locale;
+ import java.util.Map;
+ 
+ @Getter
+ public final class BedrockGeometryModel extends GeneralModel {
+     private final String identifier;
++    private final Map<String, ItemDisplayTransform> itemDisplayTransforms = new LinkedHashMap<>();
+ 
+     public BedrockGeometryModel(final String identifier, final Position2V textureSize) {
+         super(textureSize);
+@@ -26,7 +34,66 @@ public final class BedrockGeometryModel extends GeneralModel {
+ 
+     @Override
+     public JsonObject compile() {
+-        return null;
++        final JsonObject description = new JsonObject();
++        description.addProperty("identifier", identifier);
++        description.addProperty("texture_width", textureSize.getX());
++        description.addProperty("texture_height", textureSize.getY());
++        final JsonObject geometry = new JsonObject();
++        geometry.add("description", description);
++        if (!itemDisplayTransforms.isEmpty()) {
++            final JsonObject display = new JsonObject();
++            itemDisplayTransforms.forEach((key, transform) -> display.add(key, transform.toBedrock()));
++            geometry.add("item_display_transforms", display);
++        }
++        final JsonArray bones = new JsonArray();
++        for (Parent parent : parents) {
++            final JsonObject bone = parent.getGeometry().toJson();
++            bone.addProperty("name", parent.getName());
++            if (parent.getParent() != null && !parent.getParent().isEmpty()) bone.addProperty("parent", parent.getParent());
++            bone.add("pivot", parent.getPivot().toJson());
++            bone.add("rotation", parent.getRotation().toJson());
++            final JsonArray cubes = new JsonArray();
++            for (Cube cube : parent.getCubes().values()) cubes.add(compileCube(cube));
++            if (!cubes.isEmpty()) bone.add("cubes", cubes);
++            bones.add(bone);
++        }
++        geometry.add("bones", bones);
++        final JsonArray models = new JsonArray();
++        models.add(geometry);
++        final JsonObject result = new JsonObject();
++        result.addProperty("format_version", "1.21.0");
++        result.add("minecraft:geometry", models);
++        return result;
++    }
++
++    private static JsonObject compileCube(final Cube cube) {
++        final JsonObject element = new JsonObject();
++        element.add("origin", cube.getPosition().toJson());
++        element.add("size", cube.getSize().toJson());
++        element.add("rotation", cube.getRotation().toJson());
++        element.add("pivot", cube.getPivot().toJson());
++        element.addProperty("inflate", cube.getInflate());
++        element.addProperty("mirror", cube.isMirror());
++        final var map = cube.getUvMap();
++        // Preserve the box layout so a second export does not mirror expanded faces again.
++        if (map.getUvType() == UVMap.UVType.BOX && map.getUvMap().get(Direction.NORTH) != null) {
++            final Float[] north = map.getUvMap().get(Direction.NORTH);
++            final float depth = cube.getSize().getZ();
++            element.add("uv", new Position2V(north[cube.isMirror() ? 2 : 0] - depth, north[1] - depth).toJson());
++            return element;
++        }
++        final JsonObject faces = new JsonObject();
++        map.getUvMap().forEach((side, uv) -> {
++            if (uv == null) return;
++            final JsonObject face = new JsonObject();
++            face.add("uv", new Position2V(uv[0], uv[1]).toJson());
++            face.add("uv_size", new Position2V(uv[2] - uv[0], uv[3] - uv[1]).toJson());
++            if (map.getUvRotation().containsKey(side)) face.addProperty("uv_rotation", map.getUvRotation().get(side));
++            if (map.getMaterialInstances().containsKey(side)) face.addProperty("material_instance", map.getMaterialInstances().get(side));
++            faces.add(side.name().toLowerCase(Locale.ROOT), face);
++        });
++        element.add("uv", faces);
++        return element;
+     }
+ 
+     public JavaItemModel toJavaItemModel(Map<Direction, String> textureMap, RotationType type) {
+diff --git a/src/main/java/org/cube/converter/model/impl/java/JavaItemModel.java b/src/main/java/org/cube/converter/model/impl/java/JavaItemModel.java
+index afe080bba02fc55f18412882fb73b39f52e5f1ef..c7f937bad8ae7c6bd8003611f9a75274a886fcef 100644
+--- a/src/main/java/org/cube/converter/model/impl/java/JavaItemModel.java
++++ b/src/main/java/org/cube/converter/model/impl/java/JavaItemModel.java
+@@ -16,12 +16,16 @@ import org.cube.converter.util.minecraft.Transformation;
+ 
+ import java.util.EnumMap;
+ import java.util.Map;
++import java.util.LinkedHashMap;
+ 
+ @Getter
+ @Setter
+ public final class JavaItemModel extends GeneralModel {
+     private Transformation defaultTransformation;
++    private final JsonObject display = new JsonObject();
+     private final Map<Direction, String> textures = new EnumMap<>(Direction.class);
++    /** Optional texture bindings keyed by Bedrock material_instance. */
++    private final Map<String, String> materialTextures = new LinkedHashMap<>();
+     private float scale = 1;
+ 
+     public JavaItemModel(final Map<Direction, String> textures, final Position2V textureSize) {
+@@ -60,6 +64,7 @@ public final class JavaItemModel extends GeneralModel {
+         for (Map.Entry<Direction, String> direction : this.textures.entrySet()) {
+             textures.addProperty(direction.getKey().name(), direction.getValue());
+         }
++        materialTextures.forEach((material, texture) -> textures.addProperty("material_" + material, texture));
+         json.add("textures", textures);
+ 
+         final JsonArray elements = new JsonArray();
+@@ -101,6 +106,7 @@ public final class JavaItemModel extends GeneralModel {
+             groups.add(parent);
+         }
+ 
++        if (!display.isEmpty()) json.add("display", display.deepCopy());
+         json.add("elements", elements);
+         json.add("groups", groups);
+ 
+@@ -148,7 +154,9 @@ public final class JavaItemModel extends GeneralModel {
+             }
+ 
+             faceDirection.add("uv", array);
+-            faceDirection.addProperty("texture", "#" + entry.getKey().name());
++            final String material = element.getUvMap().getMaterialInstances().get(entry.getKey());
++            faceDirection.addProperty("texture", material != null && materialTextures.containsKey(material)
++                    ? "#material_" + material : "#" + entry.getKey().name());
+             Float uvRotation = element.getUvMap().getUvRotation().get(entry.getKey());
+             if (uvRotation != null) {
+                 faceDirection.addProperty("rotation", uvRotation);
+diff --git a/src/main/java/org/cube/converter/parser/bedrock/geometry/BedrockGeometryParser.java b/src/main/java/org/cube/converter/parser/bedrock/geometry/BedrockGeometryParser.java
+index dc4d76e349ad96f6a5c4bd06ab009774c7f376f6..5dbe3b77e905ab402eb8d8482eb1c1a402e3ce58 100644
+--- a/src/main/java/org/cube/converter/parser/bedrock/geometry/BedrockGeometryParser.java
++++ b/src/main/java/org/cube/converter/parser/bedrock/geometry/BedrockGeometryParser.java
+@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
+ import com.google.gson.JsonObject;
+ import org.cube.converter.model.element.Cube;
+ import org.cube.converter.model.element.Parent;
++import org.cube.converter.model.element.ItemDisplayTransform;
+ import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
+ import org.cube.converter.util.GsonUtil;
+ import org.cube.converter.util.element.Position2V;
+@@ -42,6 +43,13 @@ public class BedrockGeometryParser {
+                 if (geometry == null) {
+                     continue;
+                 }
++                if (object.get("item_display_transforms") instanceof JsonObject transforms) {
++                    for (var entry : transforms.entrySet()) {
++                        if (entry.getValue() instanceof JsonObject fields) {
++                            geometry.getItemDisplayTransforms().put(entry.getKey(), ItemDisplayTransform.parse(fields));
++                        }
++                    }
++                }
+                 geometries.add(geometry);
+             }
+         }
+@@ -104,6 +112,7 @@ public class BedrockGeometryParser {
+             // boneRotation.setY(-boneRotation.getY());
+ 
+             Parent bone = new Parent(name, parentPivot, boneRotation);
++            bone.getGeometry().read(boneObject);
+ 
+             if (boneObject.has("parent") && !boneObject.get("parent").isJsonNull()) {
+                 bone.setParent(boneObject.get("parent").getAsString());
+diff --git a/src/main/java/org/cube/converter/util/element/UVMap.java b/src/main/java/org/cube/converter/util/element/UVMap.java
+index 6a9cf4d77863b3c3642ac0dcb5e64834061fdaad..237a4f130190526ff7c5d39d06fe5171589406b2 100644
+--- a/src/main/java/org/cube/converter/util/element/UVMap.java
++++ b/src/main/java/org/cube/converter/util/element/UVMap.java
+@@ -17,10 +17,34 @@ public final class UVMap {
+     private final Map<Direction, Float[]> uvMap = new EnumMap<>(Direction.class);
+     private final Map<Direction, Float> uvRotation = new EnumMap<>(Direction.class);
+ 
++    private final Map<Direction, String> materialInstances = new EnumMap<>(Direction.class);
++
+     private UVMap(UVType uvType) {
+         this.uvType = uvType;
+     }
+ 
++    /** Reflect a Java export copy across X. Box UVs were mirrored during expansion. */
++    public void mirrorPerFace() {
++        if (uvType != UVType.PERFACE) return;
++        swapSides(uvMap);
++        swapSides(uvRotation);
++        swapSides(materialInstances);
++        uvMap.forEach((face, uv) -> {
++            if (uv == null) return;
++            final Float u = uv[0];
++            uv[0] = uv[2];
++            uv[2] = u;
++        });
++        uvRotation.replaceAll((face, rotation) -> (360 - rotation) % 360);
++    }
++
++    private static <T> void swapSides(final Map<Direction, T> faces) {
++        final T east = faces.remove(Direction.EAST);
++        final T west = faces.remove(Direction.WEST);
++        if (east != null) faces.put(Direction.WEST, east);
++        if (west != null) faces.put(Direction.EAST, west);
++    }
++
+     public void rotate(final Direction direction, final int roll) {
+         final Float[] uv = this.uvMap.get(direction);
+         if (uv == null) {
+@@ -52,6 +76,7 @@ public final class UVMap {
+             map.getUvMap().put(entry.getKey(), uv);
+         }
+ 
++        map.materialInstances.putAll(materialInstances);
+         map.getUvRotation().putAll(this.uvRotation);
+         return map;
+     }
+@@ -79,6 +104,9 @@ public final class UVMap {
+             if (!uv.has(name)) continue;
+             final JsonObject face = uv.getAsJsonObject(name);
+             map.uvMap.put(direction, getUVDirection(face, direction, size));
++            if (face.has("material_instance") && face.get("material_instance").isJsonPrimitive()) {
++                map.materialInstances.put(direction, face.get("material_instance").getAsString());
++            }
+             if (face.has("uv_rotation")) {
+                 map.uvRotation.put(direction, face.get("uv_rotation").getAsFloat());
+             }
+@@ -114,6 +142,7 @@ public final class UVMap {
+             map.getUvMap().put(entry.getKey(), new Float[] {entry.getValue()[0], entry.getValue()[1], entry.getValue()[2], entry.getValue()[3]});
+         }
+ 
++        map.materialInstances.putAll(materialInstances);
+         map.getUvRotation().putAll(this.uvRotation);
+ 
+         return map;
+diff --git a/src/main/java/org/cube/converter/util/legacy/RotationUtil.java b/src/main/java/org/cube/converter/util/legacy/RotationUtil.java
+index 9e4d551aa7f78ecbb2f8477806554b1a235aee78..b085ed188fc9045ea02af7cf1805a9fc42d0a5e3 100644
+--- a/src/main/java/org/cube/converter/util/legacy/RotationUtil.java
++++ b/src/main/java/org/cube/converter/util/legacy/RotationUtil.java
+@@ -1,95 +1,50 @@
+ package org.cube.converter.util.legacy;
+ 
+-import org.cube.converter.converter.FormatConverter;
++import org.cube.converter.util.element.UVMap;
+ import org.cube.converter.model.element.Cube;
+-import org.cube.converter.util.math.MathUtil;
+ import org.cube.converter.util.element.Direction;
+ import org.cube.converter.util.element.Position3V;
+ 
+-import java.util.List;
++import java.util.Map;
+ 
+ // Credit goes to BlockBench. https://github.com/JannisX11/blockbench
+ public class RotationUtil {
+     public static void rotateBy90r180DegreesIfPossible(final Cube cube) {
+-        if (cube.isThereOneAngleOnly()) {
+-            return;
+-        }
+-
++        // Bake quarter turns in Java X/Y/Z order. A later turn also moves
++        // the axis of any earlier residual rotation (R A = (R A R^-1) R).
+         final Position3V rotation = cube.getRotation();
+-
+-        if (MathUtil.closeEnoughAbs(rotation.getX(), 90)) {
+-            rotation.setX(0);
+-            roll(cube, rotation.getX(), 0);
+-        } else if (MathUtil.closeEnoughAbs(rotation.getX(), 180)) {
+-            rotation.setX(0);
+-            roll(cube, Math.signum(rotation.getX()) * 90, 0);
+-            roll(cube, Math.signum(rotation.getX()) * 90, 0);
+-        }
+-
+-        if (MathUtil.closeEnoughAbs(rotation.getY(), 90)) {
+-            rotation.setY(0);
+-            roll(cube, rotation.getY(), 1);
+-        } else if (MathUtil.closeEnoughAbs(rotation.getY(), 180)) {
+-            rotation.setY(0);
+-            roll(cube, Math.signum(rotation.getY()) * 90, 1);
+-            roll(cube, Math.signum(rotation.getY()) * 90, 1);
+-        }
+-
+-        if (MathUtil.closeEnoughAbs(rotation.getZ(), 90)) {
+-            rotation.setZ(0);
+-            roll(cube, rotation.getZ(), 1);
+-        } else if (MathUtil.closeEnoughAbs(rotation.getZ(), 180)) {
+-            rotation.setZ(0);
+-            roll(cube, Math.signum(rotation.getZ()) * 90, 2);
+-            roll(cube, Math.signum(rotation.getZ()) * 90, 2);
++        final float[] angles = {-rotation.getX(), -rotation.getY(), rotation.getZ()};
++        final float[] residual = new float[3];
++        for (int axis = 0; axis < 3; axis++) {
++            final float angle = angles[axis] % 360;
++            final int turns = (int) Math.rint(angle / 90);
++            for (int step = 0; step < Math.abs(turns); step++) {
++                roll(cube, turns > 0 ? 90 : -90, axis);
++                final int a = (axis + 1) % 3;
++                final int b = (axis + 2) % 3;
++                final float previous = residual[a];
++                residual[a] = turns > 0 ? -residual[b] : residual[b];
++                residual[b] = turns > 0 ? previous : -previous;
++            }
++            residual[axis] = angle - turns * 90;
+         }
++        // FormatConverter applies the Java signs once after axis selection.
++        rotation.set(-residual[0], -residual[1], residual[2]);
+     }
+ 
+     public static void priorityBestAngle(final Cube cube, boolean pre1_21_60) {
+-        float largestAxis = 0, axis = -1;
+-        final List<Float> axes = List.of(cube.getRotation().getX(), cube.getRotation().getY(), cube.getRotation().getZ());
+-        int index = 0;
+-        for (float angle : axes) {
+-            if (Math.abs(angle) > largestAxis && !(!MathUtil.canDoHacky(angle, pre1_21_60) || angle == 0)) {
+-                largestAxis = Math.abs(angle);
+-                axis = index;
+-            }
+-
+-            index++;
+-        }
+-
+-        if (axis != -1) {
+-            final Position3V rotation = cube.getRotation();
+-            rotation.setX(axis != 0 ? 0 : -rotation.getX());
+-            rotation.setY(axis != 1 ? 0 : -rotation.getY());
+-            rotation.setZ(axis != 2 ? 0 : rotation.getZ());
+-        } else {
+-            FormatConverter.convertTo1Axis(cube);
++        final Position3V rotation = cube.getRotation();
++        final float[] angles = rotation.toArray();
++        int best = 0;
++        for (int axis = 1; axis < 3; axis++) {
++            if (Math.abs(angles[axis]) > Math.abs(angles[best])) best = axis;
+         }
++        rotation.set(best == 0 ? angles[0] : 0, best == 1 ? angles[1] : 0, best == 2 ? angles[2] : 0);
+     }
+ 
+     public static void doHackyRotationIfPossible(final Cube cube, boolean pre1_21_60) {
+-        final Position3V rotation = cube.getRotation();
+-        // Since there only 1 angle now, this should be correct.
+-        float angle = rotation.getX() + rotation.getY() + rotation.getZ();
+-        if (!MathUtil.canDoHacky(angle, pre1_21_60) || angle == 0) {
+-            return;
+-        }
+-        if (pre1_21_60) {
+-            angle = MathUtil.toHackyAngle(angle);
+-        }
+-
+-        final int axis = cube.getAxisIndex();
+-
+-        if (angle < 0) {
+-            angle = 90 + angle;
+-            roll(cube, -90, axis);
+-        } else {
+-            angle = angle - 90;
+-            roll(cube, 90, axis);
+-        }
+-
+-        cube.getRotation().set(axis == 0 ? angle : 0, axis == 1 ? angle : 0, axis == 2 ? angle : 0);
++        rotateBy90r180DegreesIfPossible(cube);
++        priorityBestAngle(cube, pre1_21_60);
+     }
+ 
+     public static void roll(final Cube element, float angle, int axis) {
+@@ -129,31 +84,50 @@ public class RotationUtil {
+             element.getSize().set(new Position3V(size));
+             element.getPosition().set(new Position3V(from).asBedrockPosition(element.getSize()));
+ 
++            final UVMap uv = element.getUvMap();
+             switch (axis) {
+                 case 0 -> {
+-                    element.getUvMap().rotate(Direction.WEST, 1);
+-                    element.getUvMap().rotate(Direction.EAST, 3);
+-                    element.getUvMap().rotate(Direction.NORTH, 2);
+-                    element.getUvMap().rotate(Direction.DOWN, 2);
++                    uv.rotate(Direction.WEST, 1);
++                    uv.rotate(Direction.EAST, 3);
++                    uv.rotate(Direction.NORTH, 2);
++                    uv.rotate(Direction.DOWN, 2);
++                    cycle(uv, Direction.NORTH, Direction.UP, Direction.SOUTH, Direction.DOWN);
+                 }
+ 
+                 case 1 -> {
+-                    element.getUvMap().rotate(Direction.UP, 1);
+-                    element.getUvMap().rotate(Direction.DOWN, 3);
++                    uv.rotate(Direction.UP, 1);
++                    uv.rotate(Direction.DOWN, 3);
++                    cycle(uv, Direction.NORTH, Direction.EAST, Direction.SOUTH, Direction.WEST);
+                 }
+ 
+                 case 2 -> {
+-                    element.getUvMap().rotate(Direction.NORTH, 1);
+-                    element.getUvMap().rotate(Direction.SOUTH, 3);
+-                    element.getUvMap().rotate(Direction.UP, 3);
+-                    element.getUvMap().rotate(Direction.EAST, 3);
+-                    element.getUvMap().rotate(Direction.WEST, 3);
+-                    element.getUvMap().rotate(Direction.DOWN, 3);
++                    uv.rotate(Direction.NORTH, 1);
++                    uv.rotate(Direction.SOUTH, 3);
++                    uv.rotate(Direction.UP, 3);
++                    uv.rotate(Direction.EAST, 3);
++                    uv.rotate(Direction.WEST, 3);
++                    uv.rotate(Direction.DOWN, 3);
++                    cycle(uv, Direction.DOWN, Direction.EAST, Direction.UP, Direction.WEST);
+                 }
+             }
+         }
+     }
+ 
++    private static void cycle(final UVMap uv, final Direction a, final Direction b, final Direction c, final Direction d) {
++        cycle(uv.getMaterialInstances(), a, b, c, d);
++        cycle(uv.getUvMap(), a, b, c, d);
++        cycle(uv.getUvRotation(), a, b, c, d);
++    }
++
++    private static <T> void cycle(final Map<Direction, T> faces, final Direction a, final Direction b,
++                                  final Direction c, final Direction d) {
++        final T last = faces.remove(d);
++        if (faces.containsKey(c)) faces.put(d, faces.remove(c));
++        if (faces.containsKey(b)) faces.put(c, faces.remove(b));
++        if (faces.containsKey(a)) faces.put(b, faces.remove(a));
++        if (last != null) faces.put(a, last);
++    }
++
+     private static void rotateCoord(float[] array, int axis, float[] origin) {
+         Float a = null;
+         int b = -1;
+diff --git a/src/test/java/org/cube/converter/BoneGeometryTest.java b/src/test/java/org/cube/converter/BoneGeometryTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d614769812ec840a7900bd0d0465cd038ec6d92a
+--- /dev/null
++++ b/src/test/java/org/cube/converter/BoneGeometryTest.java
+@@ -0,0 +1,64 @@
++package org.cube.converter;
++
++import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
++import org.cube.converter.util.element.Direction;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class BoneGeometryTest {
++    @Test
++    void keepsLocatorFormsAndTextureMeshesOnBonesWithoutCubes() {
++        var model = BedrockGeometryModel.fromJson("""
++                {"minecraft:geometry":[{"bones":[{"name":"arm","locators":{
++                    "tip":[1,2,3],"grip":{"offset":[2,1,0],"rotation":[0,30,0],"ignore_inherited_scale":true}},
++                    "texture_meshes":[{"texture":"item","scale":2,"local_pivot":[1,0,0],"use_pixel_depth":true},
++                    {"texture":"other","scale":[3,4,5]}]}]}]}
++                """).get(0);
++        var bone = BedrockGeometryModel.fromJson(model.compile()).get(0).getParents().get(0).clone().getGeometry();
++        assertEquals(3F, bone.locators().get("tip").offset().getZ());
++        assertEquals(30F, bone.locators().get("grip").rotation().getY());
++        assertTrue(bone.locators().get("grip").ignoreInheritedScale());
++        assertEquals(2F, bone.textureMeshes().get(0).scale().getZ());
++        assertEquals(1F, bone.textureMeshes().get(0).localPivot().getX());
++        assertTrue(bone.textureMeshes().get(0).usePixelDepth());
++        assertEquals(4F, bone.textureMeshes().get(1).scale().getY());
++    }
++
++    @Test
++    void resolvesIndependentPolygonIndicesAndSequentialTriangles() {
++        for (String polys : new String[]{"[[[1,0,2],[0,2,1],[2,1,0]]]", "\"tri_list\""}) {
++            var model = BedrockGeometryModel.fromJson("""
++                    {"geometry.mesh":{"bones":[{"name":"mesh","poly_mesh":{
++                      "positions":[[0,0,0],[1,0,0],[1,1,0]],"normals":[[0,0,1],[0,0,1],[0,0,1]],
++                      "uvs":[[0,0],[8,0],[8,4]],"polys":%s}}]}}
++                    """.formatted(polys)).get(0);
++            var triangles = BedrockGeometryModel.fromJson(model.compile()).get(0).getParents().get(0)
++                    .getGeometry().polygons(16, 16);
++            assertEquals(3, triangles.get(0).size());
++            var first = triangles.get(0).get(0);
++            assertEquals(polys.startsWith("[") ? 1F : 0F, first.position().getX());
++            assertEquals(polys.startsWith("[") ? .25F : 0F, first.v());
++        }
++    }
++
++    @Test
++    void recompilesEditedGeometryWithBoxAndPerFaceMaterials() {
++        var model = BedrockGeometryModel.fromJson("""
++                {"minecraft:geometry":[{"description":{"identifier":"geometry.actor"},"bones":[
++                  {"name":"body","mirror":true,"cubes":[{"size":[2,4,6],"uv":[3,4]},
++                  {"size":[4,4,4],"inflate":1,"uv":{"up":{"uv":[8,2],"uv_size":[-4,2],
++                    "uv_rotation":90,"material_instance":"gold"}}}]}]}]}
++                """).get(0);
++        model.getParents().get(0).getPivot().setX(12);
++        var result = BedrockGeometryModel.fromJson(model.compile()).get(0);
++        assertEquals("geometry.actor", result.getIdentifier());
++        var bone = result.getParents().get(0);
++        assertEquals(12F, bone.getPivot().getX());
++        assertArrayEquals(new Float[]{11F,10F,9F,14F}, bone.getCubes().get(0).getUvMap().getUvMap().get(Direction.NORTH));
++        var face = bone.getCubes().get(1).getUvMap();
++        assertEquals("gold", face.getMaterialInstances().get(Direction.UP));
++        assertEquals(90F, face.getUvRotation().get(Direction.UP));
++        assertEquals(4F, face.getUvMap().get(Direction.UP)[2]);
++    }
++}
+diff --git a/src/test/java/org/cube/converter/FaceExportTest.java b/src/test/java/org/cube/converter/FaceExportTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2712f9e5fbe96230c0d10a798ac318a050795c11
+--- /dev/null
++++ b/src/test/java/org/cube/converter/FaceExportTest.java
+@@ -0,0 +1,39 @@
++package org.cube.converter;
++
++import org.cube.converter.converter.enums.RotationType;
++import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
++import org.cube.converter.util.element.Direction;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class FaceExportTest {
++    @Test
++    void mirrorsSparseFacesOnlyOnExportAndCarriesTheirMaterialAndRotation() {
++        var geometry = BedrockGeometryModel.fromJson("""
++                {"minecraft:geometry":[{"description":{"texture_width":16,"texture_height":16},
++                  "bones":[{"name":"b","mirror":true,"cubes":[
++                    {"size":[1,2,3],"uv":{"east":{"uv":[5,2],"uv_size":[-3,2],"uv_rotation":90,"material_instance":"trim"}}},
++                    {"size":[1,2,3],"mirror":false,"uv":{"east":{"uv":[5,2]}}}
++                  ]}]}]}
++                """).get(0);
++        var item = geometry.toJavaItemModel("base", RotationType.POST_1_21_11);
++        item.getMaterialTextures().put("trim", "test:gold");
++        var json = item.compile();
++        assertEquals("test:gold", json.getAsJsonObject("textures").get("material_trim").getAsString());
++        var elements = json.getAsJsonArray("elements");
++        var faces = elements.get(0).getAsJsonObject().getAsJsonObject("faces");
++        assertFalse(faces.has("east"));
++        var west = faces.getAsJsonObject("west");
++        assertEquals(2F, west.getAsJsonArray("uv").get(0).getAsFloat());
++        assertEquals(270, west.get("rotation").getAsInt());
++        assertEquals("#material_trim", west.get("texture").getAsString());
++        assertTrue(elements.get(1).getAsJsonObject().getAsJsonObject("faces").has("east"));
++        var separate = geometry.toJavaMultiItemModel("base").get(0);
++        assertEquals("#WEST", separate.compile().getAsJsonArray("elements").get(0).getAsJsonObject()
++                .getAsJsonObject("faces").getAsJsonObject("west").get("texture").getAsString());
++        var original = geometry.getParents().get(0).getCubes().get(0).getUvMap();
++        assertEquals("trim", original.toJavaPerfaceUV(16, 16).getMaterialInstances().get(Direction.EAST));
++        assertEquals(5F, original.getUvMap().get(Direction.EAST)[0]);
++    }
++}
+diff --git a/src/test/java/org/cube/converter/ItemDisplayTransformTest.java b/src/test/java/org/cube/converter/ItemDisplayTransformTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6993d5d67d381cab369d412aee9d69cb748071f
+--- /dev/null
++++ b/src/test/java/org/cube/converter/ItemDisplayTransformTest.java
+@@ -0,0 +1,28 @@
++package org.cube.converter;
++
++import org.cube.converter.converter.enums.RotationType;
++import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class ItemDisplayTransformTest {
++    @Test
++    void foldsSeparatePivotsIntoTranslationWithoutLosingBedrockOnlyContexts() {
++        var source = BedrockGeometryModel.fromJson("""
++                {"minecraft:geometry":[{"bones":[{"name":"b","cubes":[{"size":[1,2,3],"uv":[0,0]}]}],
++                 "item_display_transforms":{"gui":{"rotation":[0,0,90],"rotation_pivot":[1,0,0],
++                 "translation":[2,0,0],"scale":[2,1,1],"scale_pivot":[3,0,0]},
++                 "shelf":{"translation":[0,2,0]},"ground":{"translation":[0,1,0]}}}]}
++                """).get(0);
++        var geometry = BedrockGeometryModel.fromJson(source.compile()).get(0);
++        assertEquals(2F, geometry.getItemDisplayTransforms().get("shelf").translation().getY());
++        var display = geometry.toJavaItemModel("skin", RotationType.POST_1_21_11).compile().getAsJsonObject("display");
++        var translation = display.getAsJsonObject("gui").getAsJsonArray("translation");
++        assertEquals(3F, translation.get(0).getAsFloat(), .0001F);
++        assertEquals(-4F, translation.get(1).getAsFloat(), .0001F);
++        assertFalse(display.has("shelf"));
++        assertEquals(1F, display.getAsJsonObject("ground").getAsJsonArray("scale").get(1).getAsFloat());
++        assertEquals(display, geometry.toJavaMultiItemModel("skin").get(0).compile().get("display"));
++    }
++}
+diff --git a/src/test/java/org/cube/converter/LegacyRollTest.java b/src/test/java/org/cube/converter/LegacyRollTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..44ae1afff18ecd7a21447617ffa03031a9c1f2c3
+--- /dev/null
++++ b/src/test/java/org/cube/converter/LegacyRollTest.java
+@@ -0,0 +1,36 @@
++package org.cube.converter;
++
++import com.google.gson.JsonObject;
++import org.cube.converter.converter.enums.RotationType;
++import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class LegacyRollTest {
++    private JsonObject element(String rotation, RotationType mode) {
++        return BedrockGeometryModel.fromJson("""
++                {"minecraft:geometry":[{"bones":[{"name":"b","cubes":[{
++                  "size":[2,4,6],"rotation":[%s],"uv":{"north":{"uv":[0,0]},"east":{"uv":[2,3]}}
++                }]}]}]}
++                """.formatted(rotation)).get(0).toJavaItemModel("test", mode)
++                .compile().getAsJsonArray("elements").get(0).getAsJsonObject();
++    }
++
++    @Test
++    void bakesSignedTurnsAndMovesFacesWithTheBox() {
++        for (var mode : new RotationType[]{RotationType.HACKY_PRE_1_21_6, RotationType.HACKY_POST_1_21_6}) {
++            var tilted = element("90,22.5,0", mode);
++            assertEquals(-1F, tilted.getAsJsonArray("from").get(1).getAsFloat());
++            assertEquals(-22.5F, tilted.getAsJsonObject("rotation").get("angle").getAsFloat());
++            assertTrue(tilted.getAsJsonObject("faces").has("down"));
++            assertTrue(element("-90,0,0", mode).getAsJsonObject("faces").has("up"));
++            assertTrue(element("0,180,0", mode).getAsJsonObject("faces").has("south"));
++            assertTrue(element("0,90,0", mode).getAsJsonObject("faces").has("east"));
++            var rolled = element("22.5,0,90", mode);
++            assertTrue(rolled.getAsJsonObject("faces").has("up"));
++            assertEquals("y", rolled.getAsJsonObject("rotation").get("axis").getAsString());
++            assertEquals(-22.5F, rolled.getAsJsonObject("rotation").get("angle").getAsFloat());
++        }
++    }
++}
