@@ -132,7 +132,7 @@ public final class ReplaySelfTest {
 
     private static void requestPacing() {
         List<BlockPosition> offsets = List.of(new BlockPosition(-1, 0, 2), new BlockPosition(0, 1, 0));
-        byte[] reply = subchunkReply(0, offsets);
+        byte[] reply = subchunkReply(0, offsets, 16);
         byte[] snapshot = reply.clone();
         List<PacketJournal.Entry> scene = List.of(
                 new PacketJournal.Entry(true, 0, new byte[]{11, 0}),
@@ -148,7 +148,8 @@ public final class ReplaySelfTest {
         request(playback, 0, List.of(new BlockPosition(1, 0, 2))); // Wrong coordinate does not release it.
         require(!playback.advance(20, emitted::add) && emitted.size() == 1);
         request(playback, 0, offsets.subList(0, 1));
-        // A different client can omit an entry in the original client's batch.
+        require(!playback.advance(90, emitted::add) && emitted.size() == 1);
+        request(playback, 0, offsets.subList(1, 2));
         require(!playback.advance(100, emitted::add) && emitted.size() == 2);
         require(!playback.advance(109, emitted::add) && emitted.size() == 2);
         require(!playback.advance(110, emitted::add) && emitted.size() == 3);
@@ -161,8 +162,16 @@ public final class ReplaySelfTest {
         byte[] airReply = subchunkAirReply(0, offsets);
         ScenePlayback air = new ScenePlayback(List.of(new PacketJournal.Entry(true, 0, airReply)), 0, 0);
         List<byte[]> airOutput = new ArrayList<>();
-        require(air.advance(0, airOutput::add) && airOutput.size() == 1);
+        require(!air.advance(0, airOutput::add) && airOutput.isEmpty());
+        request(air, 0, offsets);
+        require(air.advance(1, airOutput::add) && airOutput.size() == 1);
         require(Arrays.equals(airReply, airOutput.getFirst()));
+
+        byte[] shortRow = subchunkReply(0, offsets, 15);
+        ScenePlayback malformed = new ScenePlayback(List.of(new PacketJournal.Entry(true, 0, shortRow)), 0, 0);
+        request(malformed, 0, offsets);
+        List<byte[]> forwarded = new ArrayList<>();
+        require(malformed.advance(0, forwarded::add) && Arrays.equals(shortRow, forwarded.getFirst()));
 
         ScenePlayback cold = new ScenePlayback(scene.subList(0, 3), 0, 0);
         List<byte[]> coldOutput = new ArrayList<>();
@@ -170,8 +179,14 @@ public final class ReplaySelfTest {
         long initialized = java.util.concurrent.TimeUnit.SECONDS.toNanos(20);
         require(!cold.advance(initialized, coldOutput::add) && coldOutput.size() == 1);
         request(cold, 0, offsets.subList(0, 1));
-        require(!cold.advance(initialized, coldOutput::add) && coldOutput.size() == 2);
-        require(cold.advance(initialized + 10, coldOutput::add) && coldOutput.size() == 3);
+        require(!cold.advance(initialized, coldOutput::add) && coldOutput.size() == 1);
+        long grace = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(100);
+        require(!cold.advance(initialized + grace, coldOutput::add) && coldOutput.size() == 2);
+        require(cold.advance(initialized + grace + 10, coldOutput::add) && coldOutput.size() == 3);
+
+        ScenePlayback omittedAir = new ScenePlayback(List.of(new PacketJournal.Entry(true, 0, airReply)), 0, 0);
+        require(!omittedAir.advance(0, ignored -> { }));
+        require(omittedAir.advance(grace, airOutput::add) && airOutput.size() == 2);
         for (int i = 0; i < coldOutput.size(); i++) require(Arrays.equals(scene.get(i).payload(), coldOutput.get(i)));
 
         ScenePlayback timeout = new ScenePlayback(scene, 0, 0);
@@ -219,7 +234,7 @@ public final class ReplaySelfTest {
         } finally { packet.release(); }
     }
 
-    private static byte[] subchunkReply(int dimension, List<BlockPosition> offsets) {
+    private static byte[] subchunkReply(int dimension, List<BlockPosition> offsets, int firstRowWidth) {
         ByteBuf packet = Unpooled.buffer();
         try {
             Types.VAR_INT.writePrimitive(packet, 174);
@@ -229,8 +244,11 @@ public final class ReplaySelfTest {
             for (var offset : offsets) {
                 BedrockTypes.SUB_CHUNK_OFFSET.write(packet, offset);
                 packet.writeByte(1).writeBoolean(true); BedrockTypes.BYTE_ARRAY.write(packet, new byte[]{1, 2, 3});
-                packet.writeByte(1).writeBoolean(true).writeZero(272); // heightmap
-                packet.writeByte(1).writeBoolean(true).writeZero(272); // render heightmap
+                for (int map = 0; map < 2; map++) {
+                    packet.writeByte(1).writeBoolean(true);
+                    packet.writeByte(firstRowWidth).writeZero(firstRowWidth);
+                    for (int row = 1; row < 16; row++) packet.writeByte(16).writeZero(16);
+                }
                 packet.writeBoolean(true).writeLongLE(42); // cached blob
             }
             return ReplayPackets.bytes(packet);

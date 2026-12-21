@@ -18,8 +18,9 @@ import java.util.function.Consumer;
 final class ScenePlayback {
     // Cold native clients can take more than 15 seconds to initialize their first matching requests.
     private static final long REQUEST_TIMEOUT = TimeUnit.SECONDS.toNanos(45);
+    private static final long BATCH_GRACE = TimeUnit.MILLISECONDS.toNanos(100);
     private record Position(int dimension, int x, int y, int z) { }
-    private record Frame(PacketJournal.Entry entry, Set<Position> subchunks) { }
+    private record Frame(PacketJournal.Entry entry, Set<Position> subchunks, Set<Position> nonAir) { }
     static final class RequestTimeout extends IllegalStateException {
         RequestTimeout() { super("Timed out waiting for matching local subchunk requests"); }
     }
@@ -28,12 +29,12 @@ final class ScenePlayback {
     private final Set<Position> requested = new HashSet<>();
     private final long started, origin;
     private int cursor;
-    private long delayed, waitingSince = -1, frozenTime;
+    private long delayed, waitingSince = -1, eligibleSince = -1, frozenTime;
 
     ScenePlayback(List<PacketJournal.Entry> scene, long now, long origin) {
         if (scene.isEmpty()) throw new IllegalArgumentException("Empty replay scene");
         frames = new ArrayList<>(scene.size());
-        for (var entry : scene) frames.add(new Frame(entry, entry.id() == 174 ? subchunks(entry.payload()) : Set.of()));
+        for (var entry : scene) frames.add(entry.id() == 174 ? subchunks(entry) : new Frame(entry, Set.of(), Set.of()));
         this.origin = origin;
         started = now;
     }
@@ -64,8 +65,8 @@ final class ScenePlayback {
 
     boolean advance(long now, Consumer<byte[]> output) {
         if (waitingSince >= 0) {
-            if (!canRelease(frames.get(cursor))) {
-                if (now - waitingSince >= REQUEST_TIMEOUT) throw new RequestTimeout();
+            if (!canRelease(frames.get(cursor), now)) {
+                if (eligibleSince < 0 && now - waitingSince >= REQUEST_TIMEOUT) throw new RequestTimeout();
                 return false;
             }
             delayed = now - started - frozenTime;
@@ -76,11 +77,12 @@ final class ScenePlayback {
             Frame frame = frames.get(cursor);
             long due = Math.max(0, frame.entry().nanos() - origin);
             if (due > elapsed) break;
-            if (!canRelease(frame)) {
+            if (!canRelease(frame, now)) {
                 waitingSince = now;
                 frozenTime = due;
                 return false;
             }
+            eligibleSince = -1;
             // The recording can contain replies to native retries. A Java client
             // can accept the first reply without repeating that request. Retain
             // request history for this world so duplicate replies keep their order.
@@ -92,10 +94,15 @@ final class ScenePlayback {
         return cursor == frames.size();
     }
 
-    private boolean canRelease(Frame frame) {
-        // Recorded batch boundaries belong to the recording client. Keep the whole
-        // payload unchanged when at least one reply answers this client's request.
-        return frame.subchunks().isEmpty() || frame.subchunks().stream().anyMatch(requested::contains);
+    private boolean canRelease(Frame frame, long now) {
+        if (requested.containsAll(frame.subchunks())) return true;
+        // A recorded batch can straddle two local request ticks. Give late requests time
+        // to arrive, but still permit clients to omit entries, including known air.
+        if (eligibleSince < 0) {
+            if (!frame.nonAir().isEmpty() && frame.nonAir().stream().noneMatch(requested::contains)) return false;
+            eligibleSince = now;
+        }
+        return now - eligibleSince >= BATCH_GRACE;
     }
 
     private static int count(ByteBuf body) {
@@ -104,8 +111,8 @@ final class ScenePlayback {
         return count;
     }
 
-    private static Set<Position> subchunks(byte[] payload) {
-        ByteBuf body = Unpooled.wrappedBuffer(payload);
+    private static Frame subchunks(PacketJournal.Entry entry) {
+        ByteBuf body = Unpooled.wrappedBuffer(entry.payload());
         try {
             Types.VAR_INT.readPrimitive(body);
             boolean cached = body.readBoolean();
@@ -113,26 +120,31 @@ final class ScenePlayback {
             int x = body.readIntLE(), y = body.readIntLE(), z = body.readIntLE();
             int count = count(body);
             Set<Position> positions = new HashSet<>();
+            Set<Position> nonAir = new HashSet<>();
             for (int i = 0; i < count; i++) {
                 BlockPosition offset = BedrockTypes.SUB_CHUNK_OFFSET.read(body);
                 int result = body.readUnsignedByte();
-                // Native can request known empty sections above Java's advertised
-                // request limit. These replies have no chunk body to gate on.
-                if (result != SubChunkPacketPayload_SubChunkRequestResult.SuccessAllAir.getValue()) {
-                    positions.add(new Position(dimension, Math.addExact(x, offset.x()), Math.addExact(y, offset.y()), Math.addExact(z, offset.z())));
-                }
+                Position position = new Position(dimension, Math.addExact(x, offset.x()), Math.addExact(y, offset.y()), Math.addExact(z, offset.z()));
+                positions.add(position);
+                if (result != SubChunkPacketPayload_SubChunkRequestResult.SuccessAllAir.getValue()) nonAir.add(position);
                 if (body.readBoolean()) BedrockTypes.BYTE_ARRAY.read(body);
-                body.readByte(); // heightmap type
-                if (body.readBoolean()) body.skipBytes(272);
-                body.readByte(); // render heightmap type
-                if (body.readBoolean()) body.skipBytes(272);
+                // Preserve malformed but readable rows for client-side recovery tests.
+                for (int map = 0; map < 2; map++) {
+                    body.readByte(); // height map type
+                    if (!body.readBoolean()) continue;
+                    for (int row = 0; row < 16; row++) {
+                        int width = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(body);
+                        if (width < 0 || width > body.readableBytes()) throw new IllegalArgumentException("Invalid height map row length");
+                        body.skipBytes(width);
+                    }
+                }
                 if (body.readBoolean()) {
                     if (!cached) throw new IllegalArgumentException("Subchunk blob while caching is disabled");
                     body.readLongLE();
                 }
             }
             if (body.isReadable()) throw new IllegalArgumentException("Unexpected subchunk reply fields");
-            return Set.copyOf(positions);
+            return new Frame(entry, Set.copyOf(positions), Set.copyOf(nonAir));
         } finally { body.release(); }
     }
 }
