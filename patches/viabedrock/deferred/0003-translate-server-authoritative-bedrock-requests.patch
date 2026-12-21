@@ -95,6 +95,11 @@ a screen is busy. Consume unsigned session IDs before validation. Ignore
 an active duplicate, repeat a pending close with its original cause and
 answer stale opens with UiCancelled so they cannot revive an old menu.
 
+HandleVirtualContainerClose at 0x1479ebbe0 also advances the session
+counter on Request. Acknowledge even a request that precedes Open or
+targets a different window. A retry while closing replies ServerRequested
+without changing the original cause used for duplicate opens.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerInventoryScreenClose.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d47a641808b46baa318bfdcafb2c32e99bcd1fc9
@@ -10385,10 +10390,10 @@ index 66e3b2c8930ec538ec0662ec5597f68fb239cf2b..259d3212fdee1a9304e216ff73d61bee
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..386862ee9caf9e5702ccbfb21d357ae35c0cceca
+index 0000000000000000000000000000000000000000..79d770ed459281b2dddf191eadbc09561205ec85
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPackets.java
-@@ -0,0 +1,482 @@
+@@ -0,0 +1,490 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -10525,11 +10530,19 @@ index 0000000000000000000000000000000000000000..386862ee9caf9e5702ccbfb21d357ae3
 +        final var kind = VirtualContainerCloseKind.getByValue(wrapper.read(Types.BYTE));
 +        final var cause = VirtualContainerCloseCause.getByValue(wrapper.read(Types.BYTE));
 +        final var inventory = wrapper.user().get(InventoryTracker.class);
-+        if (kind == VirtualContainerCloseKind.Request && cause == VirtualContainerCloseCause.ServerRequested
-+                && inventory.getCurrentContainer() instanceof VirtualContainer menu && menu.session() == session) {
-+            inventory.markPendingClose(menu);
-+            PacketFactory.sendJavaContainerClose(wrapper.user(), Byte.toUnsignedInt(menu.javaContainerId()));
-+            menu.acknowledgeServerClose();
++        if (session == 0) {
++            return;
++        }
++        if (kind == VirtualContainerCloseKind.Request && cause == VirtualContainerCloseCause.ServerRequested) {
++            // A request can arrive before Open. Retire that session without disturbing a different window.
++            inventory.advanceVirtualSession(session);
++            if (inventory.getCurrentContainer() instanceof VirtualContainer menu && menu.session() == session) {
++                inventory.markPendingClose(menu);
++                PacketFactory.sendJavaContainerClose(wrapper.user(), Byte.toUnsignedInt(menu.javaContainerId()));
++                menu.acknowledgeServerClose();
++            } else {
++                PacketFactory.sendBedrockVirtualContainerClose(wrapper.user(), session, cause);
++            }
 +        } else if (kind == VirtualContainerCloseKind.Confirmed && cause == VirtualContainerCloseCause.Unknown
 +                && inventory.getPendingCloseContainer() instanceof VirtualContainer pending && pending.session() == session) {
 +            inventory.setCurrentContainerClosed(false);
@@ -39053,10 +39066,10 @@ index 0000000000000000000000000000000000000000..401b27d852899aae8184de3d51d76bcb
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7f97ebe3756e589f73d51a1a3f33f39ce5be527a
+index 0000000000000000000000000000000000000000..3462d770da0ce0cd9c6a665c93a23f8319599fe0
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ContainerLifecyclePacketTest.java
-@@ -0,0 +1,670 @@
+@@ -0,0 +1,697 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -39464,6 +39477,33 @@ index 0000000000000000000000000000000000000000..7f97ebe3756e589f73d51a1a3f33f39c
 +            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, 13, VirtualContainerCloseCause.UserClosed));
 +            assertSame(second, f.inventory.getPendingCloseContainer());
 +            f.virtualClose(13, 2, 0);
++            assertFalse(f.inventory.isContainerOpen());
++        }
++    }
++
++    @Test
++    void closeBeforeOpenRetiresTheSessionWithoutClosingAnotherWindow() throws Exception {
++        try (var f = new Fixture()) {
++            f.virtualClose(12, 0, 2);
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, 12, VirtualContainerCloseCause.ServerRequested));
++            f.virtualOpen(12, 9);
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, 12, VirtualContainerCloseCause.UiCancelled));
++            assertFalse(f.inventory.isContainerOpen());
++
++            f.virtualOpen(13, 9);
++            final Container active = f.inventory.getCurrentContainer();
++            assertNotNull(active);
++            f.virtualClose(14, 0, 2);
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, 14, VirtualContainerCloseCause.ServerRequested));
++            assertSame(active, f.inventory.getCurrentContainer());
++            InventoryPackets.handleContainerClose(f.user, active);
++            f.virtualClose(13, 0, 2);
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, 13, VirtualContainerCloseCause.ServerRequested));
++            f.virtualOpen(13, 9);
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, 13, VirtualContainerCloseCause.UserClosed), times(2));
++            f.virtualClose(13, 2, 0);
++            f.virtualOpen(14, 9);
++            f.packets.verify(() -> PacketFactory.sendBedrockVirtualContainerClose(f.user, 14, VirtualContainerCloseCause.UiCancelled));
 +            assertFalse(f.inventory.isContainerOpen());
 +        }
 +    }
