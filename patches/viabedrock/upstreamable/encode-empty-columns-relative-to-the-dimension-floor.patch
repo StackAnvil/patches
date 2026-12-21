@@ -1,0 +1,135 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:16:16 +0100
+Subject: [PATCH] fix(chunks): encode empty columns relative to the dimension
+ floor
+
+Java heightmaps measure the first free position from the bottom of the dimension. Packing the absolute minimum Y of -64 into nine bits produced 448 in a 384-block world. Leave empty and nonblocking columns at zero and derive the packing width from the translated sections.
+
+Protocol 2259 SubChunkHeightmapData carries separate signed, section-local values. Keep Java world surface and motion blocking tied to their translated block predicates.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+index f79dd2696d671ffeeac37b52781cc2005f5d4bc9..f198f817b267cca978b9541b059bf58cca543b9f 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+@@ -1603,11 +1603,15 @@ public class ChunkTracker extends StoredObject {
+             }
+         }
+ 
+-        final IntSet motionBlockingBlockStates = BedrockProtocol.MAPPINGS.getJavaHeightMapBlockStates().get("motion_blocking");
++        writeHeightmaps(remappedChunk, BedrockProtocol.MAPPINGS.getJavaHeightMapBlockStates().get("motion_blocking"));
++        return remappedChunk;
++    }
++
++    static void writeHeightmaps(final Chunk remappedChunk, final IntSet motionBlockingBlockStates) {
++        // Java stores the first free position relative to the dimension floor. Empty columns stay at zero.
++        final ChunkSection[] remappedSections = remappedChunk.getSections();
+         final int[] worldSurface = new int[16 * 16];
+         final int[] motionBlocking = new int[16 * 16];
+-        Arrays.fill(worldSurface, Integer.MIN_VALUE);
+-        Arrays.fill(motionBlocking, Integer.MIN_VALUE);
+         for (int x = 0; x < 16; x++) {
+             for (int z = 0; z < 16; z++) {
+                 final int index = (z << 4) + x;
+@@ -1623,31 +1627,22 @@ public class ChunkTracker extends StoredObject {
+                         if (blockState != ProtocolConstants.JAVA_AIR_ID) {
+                             final int value = (idx << 4) + y + 1;
+ 
+-                            if (worldSurface[index] == Integer.MIN_VALUE) {
++                            if (worldSurface[index] == 0) {
+                                 worldSurface[index] = value;
+                             }
+-                            if (motionBlocking[index] == Integer.MIN_VALUE && motionBlockingBlockStates.contains(blockState)) {
++                            if (motionBlockingBlockStates.contains(blockState)) {
+                                 motionBlocking[index] = value;
+                                 break FIND_Y;
+                             }
+                         }
+                     }
+                 }
+-
+-                if (worldSurface[index] == Integer.MIN_VALUE) {
+-                    worldSurface[index] = this.minY;
+-                }
+-                if (motionBlocking[index] == Integer.MIN_VALUE) {
+-                    motionBlocking[index] = this.minY;
+-                }
+             }
+         }
+ 
+-        final int bitsPerEntry = MathUtil.ceilLog2(this.worldHeight + 1);
++        final int bitsPerEntry = MathUtil.ceilLog2((remappedSections.length << 4) + 1);
+         remappedChunk.heightmaps()[0] = new Heightmap(HeightmapType.WORLD_SURFACE.ordinal(), CompactArrayUtil.createCompactArrayWithPadding(bitsPerEntry, worldSurface.length, i -> worldSurface[i]));
+         remappedChunk.heightmaps()[1] = new Heightmap(HeightmapType.MOTION_BLOCKING.ordinal(), CompactArrayUtil.createCompactArrayWithPadding(bitsPerEntry, motionBlocking.length, i -> motionBlocking[i]));
+-
+-        return remappedChunk;
+     }
+ 
+     private void resolvePersistentIds(final BedrockChunkSection bedrockSection) {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkHeightmapTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkHeightmapTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9504dad5462d038615ed99e47ca779e885f39ab1
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkHeightmapTest.java
+@@ -0,0 +1,61 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.minecraft.chunks.Chunk1_21_5;
++import com.viaversion.viaversion.api.minecraft.chunks.ChunkSection;
++import com.viaversion.viaversion.api.minecraft.chunks.ChunkSectionImpl;
++import com.viaversion.viaversion.api.minecraft.chunks.Heightmap;
++import com.viaversion.viaversion.api.minecraft.chunks.PaletteType;
++import com.viaversion.viaversion.libs.fastutil.ints.IntOpenHashSet;
++import net.raphimc.viabedrock.protocol.data.enums.java.generated.HeightmapType;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++final class ChunkHeightmapTest {
++
++    @Test
++    void emptyAndNonBlockingColumnsStayAtTheFloorBesideFullHeightColumns() {
++        final ChunkSection[] sections = new ChunkSection[24];
++        for (int i = 0; i < sections.length; i++) {
++            sections[i] = new ChunkSectionImpl(false);
++            sections[i].palette(PaletteType.BLOCKS).addId(0);
++        }
++        final var chunk = new Chunk1_21_5(0, 0, sections, new Heightmap[2], new ArrayList<>());
++        final var top = sections[23].palette(PaletteType.BLOCKS);
++        top.setIdAt(1, 15, 0, 1);
++        top.setIdAt(2, 15, 0, 2);
++        top.setIdAt(3, 15, 0, 2);
++        sections[0].palette(PaletteType.BLOCKS).setIdAt(3, 0, 0, 1);
++
++        ChunkTracker.writeHeightmaps(chunk, new IntOpenHashSet(new int[]{1}));
++
++        for (final Heightmap map : chunk.heightmaps()) {
++            final boolean surface = map.type() == HeightmapType.WORLD_SURFACE.ordinal();
++            final long word = map.data()[0];
++            assertEquals(0, word & 511);
++            assertEquals(384, (word >>> 9) & 511);
++            assertEquals(surface ? 384 : 0, (word >>> 18) & 511);
++            assertEquals(surface ? 384 : 1, (word >>> 27) & 511);
++        }
++    }
++
++}
