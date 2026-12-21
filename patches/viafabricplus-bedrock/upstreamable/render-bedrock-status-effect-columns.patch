@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:46:30 +0100
+Subject: [PATCH] feat(hud): render Bedrock status effect columns
+
+Share mob_effects_renderer between authored controls and the gameplay HUD. Respect Java GUI scale and server HUD restrictions. Preserve the Java preset and fall back before drawing if a sprite cannot load.
+
+Bedrock 1.26.70.3 HUD JSON assigns 75% height. REA at 0x14a517930 and 0x141c22340 shows ID order, ambient frames, the last 200 ticks of icon pulsing and classic column spacing. Use the settled layout at default insets. Entry animation and Pocket layout still need comparison.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockMobEffects.java b/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockMobEffects.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f8d9ae3a473fd40a7ea52515667fd1058c30e863
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/hud/BedrockMobEffects.java
+@@ -0,0 +1,109 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.hud;
++
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.Map;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.util.Mth;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.HudElement;
++
++/** Classic effect columns shared by the gameplay HUD and authored controls. */
++public final class BedrockMobEffects {
++    public static final String RENDERER = "mob_effects_renderer";
++    private static final String BACKGROUND = "textures/ui/hud_mob_effect_background";
++    private static final String AMBIENT = "textures/ui/hud_mob_ambient_effect_background";
++    private static final int ICON = 18;
++    private static final int CELL = ICON + 4;
++
++    private BedrockMobEffects() {}
++
++    private record Effect(int id, String texture) {}
++    private record Entry(int id, LocatorBarImages.Image icon, boolean ambient, int duration) {}
++
++    private static final class Registry {
++        static final Map<String, Effect> EFFECTS = effects();
++
++        private static Map<String, Effect> effects() {
++            final Map<String, Effect> result = new HashMap<>();
++            final var mappings = BedrockProtocol.MAPPINGS;
++            for (final var entry : mappings.getBedrockEffects().entrySet()) {
++                final String name = entry.getKey();
++                final String java = mappings.getBedrockToJavaEffects().get(name);
++                // Both poison variants translate to the same Java effect. Only poison has an icon.
++                if (java == null || name.equals("minecraft:fatal_poison") || name.equals("minecraft:instant_health")
++                        || name.equals("minecraft:instant_damage") || name.equals("minecraft:saturation")) continue;
++                result.put(java, new Effect(entry.getValue(), "textures/ui/" + name.substring(name.indexOf(':') + 1) + "_effect"));
++            }
++            return Map.copyOf(result);
++        }
++    }
++
++    /** Return false before drawing if the gameplay HUD needs to keep the Java icons. */
++    public static boolean draw(final GuiGraphicsExtractor graphics, final float left, final float width,
++                               final float height, final float alpha) {
++        if (BedrockHudVisibility.hidden(HudElement.StatusEffects)) return true;
++        final var player = Minecraft.getInstance().player;
++        if (player == null || player.getActiveEffects().isEmpty()) return false;
++        final var images = BedrockLocatorBar.IMAGES;
++        final var entries = new ArrayList<Entry>();
++        for (final var instance : player.getActiveEffects()) {
++            if (!instance.showIcon()) continue;
++            final var key = instance.getEffect().unwrapKey();
++            if (key.isEmpty()) continue;
++            final var effect = Registry.EFFECTS.get(key.get().identifier().toString());
++            if (effect == null) continue;
++            final var icon = images.image(effect.texture);
++            if (icon == null) return false;
++            entries.add(new Entry(effect.id, icon, instance.isAmbient(), instance.getDuration()));
++        }
++        if (entries.isEmpty()) return false;
++        final var background = images.image(BACKGROUND);
++        final var ambient = images.image(AMBIENT);
++        if (background == null || ambient == null) return false;
++        entries.sort(Comparator.comparingInt(Entry::id));
++        final int rows = ((int) height - 3 * CELL) / CELL;
++        if (rows <= 0) return true;
++        for (int i = 0; i < entries.size(); i++) {
++            final var entry = entries.get(i);
++            // The classic renderer uses the control's right edge and the screen's safe top.
++            final int x = (int) left + (int) width - 16 - ICON - i / rows * CELL;
++            final int y = CELL + i % rows * CELL;
++            (entry.ambient ? ambient : background).draw(graphics, x - 2, y - 2, CELL, CELL, color(alpha));
++            entry.icon.draw(graphics, x, y, ICON, ICON, color(alpha * opacity(entry.duration, entry.ambient)));
++        }
++        return true;
++    }
++
++    private static int color(final float alpha) {
++        return 0xFFFFFF | Math.round(255 * Math.clamp(alpha, 0F, 1F)) << 24;
++    }
++
++    static float opacity(final int ticks, final boolean ambient) {
++        if (ambient || ticks == -1 || ticks >= 200) return 1F;
++        return .5F + .25F * Mth.cos(ticks * (float) Math.PI / 5F);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHudVisibility.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHudVisibility.java
+index a03183fcda5c5f087a30050a28a82cb011634722..84b7afb2aa404c97e671b7b44bc2db1ca10b90bd 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHudVisibility.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHudVisibility.java
+@@ -27,6 +27,7 @@ import net.minecraft.client.gui.GuiPipeline;
+ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+ import com.viaversion.viafabricplus.bedrock.hud.BedrockHotbar;
++import com.viaversion.viafabricplus.bedrock.hud.BedrockMobEffects;
+ import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
+ import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
+ import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+@@ -101,8 +102,10 @@ public abstract class MixinBedrockHudVisibility {
+     }
+ 
+     @Inject(method = "extractEffects", at = @At("HEAD"), cancellable = true)
+-    private void hideEffects(final CallbackInfo ci) {
+-        if (BedrockHudVisibility.hidden(HudElement.StatusEffects)) ci.cancel();
++    private void hideEffects(final GuiGraphicsExtractor graphics, final CallbackInfo ci) {
++        if (BedrockHudVisibility.hidden(HudElement.StatusEffects)
++                || BedrockInputPermissions.isBedrockConnection() && FeelFeature.NATIVE_STATUS_EFFECTS.enabled()
++                && BedrockMobEffects.draw(graphics, 0, graphics.guiWidth(), graphics.guiHeight() * .75F, 1F)) ci.cancel();
+     }
+ 
+     @Inject(method = "extractSelectedItemName", at = @At("HEAD"), cancellable = true)
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/settings/ActionListEntry.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/settings/ActionListEntry.java
+index ab953c834b41343f47bd7468b9981d423f7b4640..05a22b0f7fdaad08d6a146fba53fb5fa78590d5e 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/settings/ActionListEntry.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/impl/settings/ActionListEntry.java
+@@ -53,7 +53,7 @@ public final class ActionListEntry extends VFPListEntry {
+                     ? Component.translatable("bedrock_settings.viafabricplus.feel_pending", state) : state;
+         }, () -> toggle.setActive(!toggle.isActive()));
+         final boolean fallback = switch (feature) {
+-            case NATIVE_HOTBAR, NATIVE_TITLES, NATIVE_ACTIONBAR, NATIVE_CHAT, NATIVE_SIDEBAR,
++            case NATIVE_HOTBAR, NATIVE_STATUS_EFFECTS, NATIVE_TITLES, NATIVE_ACTIONBAR, NATIVE_CHAT, NATIVE_SIDEBAR,
+                     NATIVE_DEATH_SCREEN, NATIVE_INVENTORY_SCREENS, NATIVE_WORLD_ACTORS, NATIVE_FOG -> true;
+             default -> false;
+         };
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
+index f9c5e2521f7c522837bdde394becacba94fc1041..58370a936f3ab54028df3bf9e4279478385a20c4 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
+@@ -30,6 +30,7 @@ import java.util.Collections;
+ import java.util.List;
+ import java.util.Set;
+ import java.util.Map;
++import com.viaversion.viafabricplus.bedrock.hud.BedrockMobEffects;
+ import net.minecraft.client.Minecraft;
+ import net.minecraft.client.gui.Font;
+ import net.minecraft.client.gui.GuiPipeline;
+@@ -67,7 +68,7 @@ public final class NativeUiRenderer implements NativeUiLayout.Metrics {
+         return renderer.equals(NativeUiProgress.RENDERER) || renderer.equals(HOTBAR_RENDERER) || renderer.equals(HOTBAR_SLOTS_RENDERER) || renderer.equals(HOTBAR_COOLDOWN_RENDERER)
+             || renderer.equals(JUMP_RENDERER) || renderer.equals(DASH_RENDERER)
+             || renderer.equals(HEART_RENDERER) || renderer.equals(MOUNT_HEART_RENDERER)
+-            || renderer.equals(HUNGER_RENDERER) || renderer.equals(BUBBLES_RENDERER)
++            || renderer.equals(HUNGER_RENDERER) || renderer.equals(BUBBLES_RENDERER) || renderer.equals(BedrockMobEffects.RENDERER)
+             || renderer.equals(ARMOR_RENDERER) || renderer.equals(GRADIENT_RENDERER);
+     }
+ 
+@@ -161,6 +162,10 @@ public final class NativeUiRenderer implements NativeUiLayout.Metrics {
+                     .draw(graphics, draw.box(), draw.alpha());
+                 case HUNGER_RENDERER -> this.hunger.computeIfAbsent(node, ignored -> new NativeUiHunger())
+                     .draw(graphics, draw.box(), draw.alpha());
++                case BedrockMobEffects.RENDERER -> {
++                    final var bounds = draw.box().bounds();
++                    BedrockMobEffects.draw(graphics, bounds.x(), bounds.width(), bounds.height(), draw.alpha());
++                }
+                 case BUBBLES_RENDERER -> bubbles(graphics, draw.box(), draw.alpha());
+                 case ARMOR_RENDERER -> armor(graphics, draw.box(), draw.alpha());
+             }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelFeature.java b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelFeature.java
+index 92dbaa9bccc7b31f2f5567c8765b7eaf9ae74f30..cd4bb95bbf141f1ca372ca1b5551a5c03df0ee73 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelFeature.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/settings/base/FeelFeature.java
+@@ -33,6 +33,7 @@ import net.minecraft.client.multiplayer.ClientPacketListener;
+ /** A receiver advertises its channel to ViaBedrock. Keep the corresponding renderer in sync until disconnect. */
+ public enum FeelFeature {
+     NATIVE_HOTBAR(false),
++    NATIVE_STATUS_EFFECTS(false),
+     NATIVE_LOCATOR,
+     NATIVE_TITLES,
+     NATIVE_ACTIONBAR,
+diff --git a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+index da44443a00b8de60134e2e7550481981061ad56c..c54bb8327d5646498af4ee0b5c16ea8879762c34 100644
+--- a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
++++ b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+@@ -25,6 +25,7 @@
+   "bedrock_settings.viafabricplus.dressing_room": "Dressing Room",
+   "bedrock_settings.viafabricplus.dressing_room.open": "Open",
+   "bedrock_settings.viafabricplus.native_hotbar": "Bedrock hotbar",
++  "bedrock_settings.viafabricplus.native_status_effects": "Bedrock status effect icons",
+   "bedrock_settings.viafabricplus.native_locator": "Bedrock locator bar",
+   "bedrock_settings.viafabricplus.native_titles": "Bedrock titles and subtitles",
+   "bedrock_settings.viafabricplus.native_actionbar": "Bedrock action bar",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/hud/BedrockMobEffectsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/hud/BedrockMobEffectsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..58244e24ec2d838595946fc9133e7a6bd9847ddf
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/hud/BedrockMobEffectsTest.java
+@@ -0,0 +1,37 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.hud;
++
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++final class BedrockMobEffectsTest {
++    @Test
++    void shortEffectsPulseUnlessAmbientOrInfinite() {
++        assertEquals(1F, BedrockMobEffects.opacity(200, false));
++        assertEquals(.25F, BedrockMobEffects.opacity(195, false), .0001F);
++        assertEquals(.75F, BedrockMobEffects.opacity(190, false), .0001F);
++        assertEquals(1F, BedrockMobEffects.opacity(195, true));
++        assertEquals(1F, BedrockMobEffects.opacity(-1, false));
++    }
++}
