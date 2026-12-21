@@ -102,9 +102,9 @@ All licensed assets, skin data, journals, and images remain private.
 ## Classic poly_mesh skins
 
 Classic skin packs, including popular 4D packs, can build every bone from legacy `poly_mesh` buffers with no cubes.
-CubeConverter reads only cubes, so these players rendered without a body for the wearer and for observers.
-Received classic geometry now goes through the pack importer's normalizer, and the renderer receives the selected model's validated meshes.
-Geometry that the normalizer rejects keeps the cube-only model.
+The pack importer resolves inherited geometry and checks the mesh buffers. If the checks fail, the renderer draws only the cubes.
+CubeConverter resolves the vertex indices and converts pixel coordinates to texture coordinates.
+The renderer limits the face count, applies the bone pivot and flips the vertical texture coordinate.
 
 `BedrockClassicMeshTest` covers pixel UV conversion with the bottom mesh origin and the fallback for an out-of-range index.
 A private 4D pack with 2,652 mesh faces on six cube-less limbs imports and builds a player model.
