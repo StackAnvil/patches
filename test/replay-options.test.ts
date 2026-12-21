@@ -8,7 +8,7 @@ test("accepts the documented recording and replay options", () => {
     ["--client", "native", "--native-ice-address", "192.168.1.20", "--account", "/a/bedrock.json"],
     ["--client", "proxy", "--transport-only", "--shaders", "--gui-scale", "2"],
     ["--allow-hive", "--allow-transfers", "--native-manual-connect", "--native-home", "/b"],
-    ["--modpack", "--software-rendering"],
+    ["--modpack", "--software-rendering", "--in-band-packs"],
     ["--client", "native", "--latency-ms", "75", "--loss-percent", "10"],
     [],
   ])

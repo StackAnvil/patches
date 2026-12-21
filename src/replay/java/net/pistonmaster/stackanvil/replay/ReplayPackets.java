@@ -6,6 +6,7 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 
 import java.io.IOException;
 import java.nio.file.*;
+import java.util.Map;
 import java.util.UUID;
 
 public final class ReplayPackets {
@@ -13,6 +14,10 @@ public final class ReplayPackets {
 
     /** Serve flattened, decrypted selected pack content from loopback, never the original CDN. */
     public static byte[] resourceInfo(byte[] packet, Path packs, int httpPort) throws IOException {
+        return resourceInfo(packet, packs, httpPort, null);
+    }
+
+    static byte[] resourceInfo(byte[] packet, Path packs, int httpPort, Map<String, ReplayPack> inBand) throws IOException {
         ByteBuf input = Unpooled.wrappedBuffer(packet);
         ByteBuf output = Unpooled.buffer();
         try {
@@ -38,7 +43,13 @@ public final class ReplayPackets {
                 BedrockTypes.STRING.write(output, "");
                 output.writeBytes(input, 3);
                 BedrockTypes.STRING.read(input); // CDN
-                BedrockTypes.STRING.write(output, "http://127.0.0.1:" + httpPort + "/" + file.getFileName());
+                if (inBand == null) {
+                    BedrockTypes.STRING.write(output, "http://127.0.0.1:" + httpPort + "/" + file.getFileName());
+                } else {
+                    String key = id + "_" + version;
+                    inBand.put(key, new ReplayPack(key, file));
+                    BedrockTypes.STRING.write(output, "");
+                }
             }
             if (input.isReadable()) throw new IOException("Unexpected resource pack info fields");
             return bytes(output);

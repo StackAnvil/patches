@@ -13,6 +13,7 @@ const valueOptions = new Set([
 const flagOptions = new Set([
   "--allow-hive",
   "--allow-transfers",
+  "--in-band-packs",
   "--modpack",
   "--native-manual-connect",
   "--profile",

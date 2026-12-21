@@ -10,6 +10,7 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 
 import java.awt.image.BufferedImage;
 import java.nio.file.*;
+import java.security.MessageDigest;
 import java.util.*;
 
 /** Checks binary replay boundaries and offline resource negotiation without any live service. */
@@ -56,6 +57,7 @@ public final class ReplaySelfTest {
                 require(BedrockTypes.BYTE_ARRAY.read(local).length == 0 && BedrockTypes.STRING.read(local).isEmpty() && BedrockTypes.STRING.read(local).isEmpty());
                 require(local.readBoolean()); local.skipBytes(2);
                 require(BedrockTypes.STRING.read(local).equals("http://127.0.0.1:54321/" + id + "_" + version + ".mcpack") && !local.isReadable());
+                inBandDownload(ReplayPackets.bytes(info), directory, id + "_" + version);
                 Files.delete(directory.resolve(id + "_" + version + ".mcpack"));
                 try { ReplayPackets.resourceInfo(ReplayPackets.bytes(info), directory, 54321); throw new AssertionError("Accepted missing pack"); }
                 catch (java.io.IOException expected) { }
@@ -71,6 +73,35 @@ public final class ReplaySelfTest {
                 for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
             }
         }
+    }
+
+    private static void inBandDownload(byte[] info, Path directory, String key) throws Exception {
+        byte[] archive = new byte[32771];
+        new Random(42).nextBytes(archive);
+        Files.write(directory.resolve(key + ".mcpack"), archive);
+        Map<String, ReplayPack> packs = new HashMap<>();
+        byte[] local = ReplayPackets.resourceInfo(info, directory, 0, packs);
+        require(local[local.length - 1] == 0 && packs.size() == 1);
+        ReplayPack pack = packs.get(key);
+        ByteBuf descriptor = pack.descriptor();
+        try {
+            require(Types.VAR_INT.readPrimitive(descriptor) == 82 && BedrockTypes.STRING.read(descriptor).equals(key));
+            require(descriptor.readIntLE() == 32768 && descriptor.readIntLE() == 2 && descriptor.readLongLE() == archive.length);
+            require(Arrays.equals(BedrockTypes.BYTE_ARRAY.read(descriptor), MessageDigest.getInstance("SHA-256").digest(archive)));
+            require(!descriptor.readBoolean() && descriptor.readUnsignedByte() == 6 && !descriptor.isReadable());
+        } finally { descriptor.release(); }
+        for (int index : new int[]{1, 0, 1}) {
+            ByteBuf chunk = pack.chunk(index);
+            try {
+                require(Types.VAR_INT.readPrimitive(chunk) == 83 && BedrockTypes.STRING.read(chunk).equals(key));
+                int offset = index * 32768;
+                require(chunk.readIntLE() == index && chunk.readLongLE() == offset);
+                require(Arrays.equals(BedrockTypes.BYTE_ARRAY.read(chunk), Arrays.copyOfRange(archive, offset, Math.min(offset + 32768, archive.length))));
+                require(!chunk.isReadable());
+            } finally { chunk.release(); }
+        }
+        try { pack.chunk(2).release(); throw new AssertionError("Accepted past-end pack chunk"); }
+        catch (java.io.IOException expected) { }
     }
 
     private static void packetHeaders(Path directory) throws Exception {

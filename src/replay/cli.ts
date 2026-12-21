@@ -820,6 +820,7 @@ Fixture replay defaults to at least the journal timeline plus 60 seconds for req
 An explicit fixture replay timeout must cover the journal timeline and is capped at 1200 seconds.
 Java replay options: --gui-scale 1..4 --software-rendering --profile. Virtual display and zero audio remain enabled.
 --profile records client.jfr at 1280x720 with vsync off and maxFps set to 260.
+--in-band-packs sends replay archives through game packets instead of loopback HTTP.
 --pack-cache DIR seeds the add-on's disk pack cache from DIR and saves it back after the run, to measure a rejoin.
 Live add-on and native recordings accept --allow-transfers to save each connection separately.
 Live native recordings accept --native-ice-address <local-ip> for a specific host interface.
@@ -883,6 +884,9 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
       "Run bun run server-replay --help for recording, replay, and form-fixture usage.",
     );
   requireSessionOptions(args);
+  const inBandPacks = args.includes("--in-band-packs");
+  if (inBandPacks && mode !== "replay")
+    throw new Error("--in-band-packs requires a replay session.");
   const option = (name: string) => {
     const at = args.indexOf(name);
     return at === -1 ? undefined : args[at + 1];
@@ -1060,6 +1064,7 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
           "net.pistonmaster.stackanvil.replay.ReplayServer",
           recording,
           String(replayPort),
+          ...(inBandPacks ? ["--in-band-packs"] : []),
         ],
         directory,
         log,

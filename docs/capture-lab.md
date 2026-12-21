@@ -335,7 +335,10 @@ The plan contains:
 
 Pack filenames and manifest identities must agree. Replacements must retain the recorded pack version.
 For declared decrypted exports, the fixture updates advertised UUIDs and archive lengths, then removes original encryption and CDN fields.
-ReplayServer serves these archives through its owned loopback HTTP endpoint.
+ReplayServer serves these archives over loopback HTTP by default.
+Add `--in-band-packs` to `bun run server-replay replay <directory>` to test downloads over the game connection.
+This mode clears the CDN URL, advertises the local archive hash and serves 32 KiB chunks through packets 82 to 84.
+Use a fresh client cache to exercise the download. A pack larger than 3,276,800 bytes requires more than 100 requests.
 Unreplaced fixture metadata remains intact until the normal replay handshake supplies local delivery details.
 
 1. Run the default read-only preview:
