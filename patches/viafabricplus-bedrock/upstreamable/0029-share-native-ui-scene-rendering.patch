@@ -28,6 +28,8 @@ Draw horse jump and dash bars in authored scenes. Bedrock 1.26.70.3 checks Progr
 
 Render collection-bound hotbar slots and cooldowns. In Bedrock 1.26.70.3 the index reader at 0x14e640a00 defaults to -1. The classic strip uses nine 20 by 22 images even with zero authored width. Read the current stack each frame and match the 16-wide, truncated 17-unit cooldown fill at 0x14e640ba0.
 
+Share the progress bar renderer across scene hosts. Bedrock 1.26.70.3 at 0x14a538d78 preserves the normal visibility binding for storage and uses touch visibility for durability or InputMode Touch (2259 value 2). Quantize the fill and shadow in the active viewport.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index a290a4090c3f424f5c117b71f3ba21388b97b7de..596d507fdf2050dfe576fea7412335a3832ca78d 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -5464,12 +5466,121 @@ index 0000000000000000000000000000000000000000..3246a2e0a65fac453baa44bfdf694442
 +    public record Rotation(float pitch, float yaw, float bodyYaw, float previousBodyYaw,
 +                           float headYaw, float previousHeadYaw) {}
 +}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiProgress.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiProgress.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f32e22b4e664e04dc94b8f02760189fc1bc0a709
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiProgress.java
+@@ -0,0 +1,103 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen.ui;
++
++import com.google.gson.JsonObject;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/** Pack progress, storage and durability bars use the same device-pixel grid. */
++public final class NativeUiProgress {
++    public static final String RENDERER = "progress_bar_renderer";
++
++    private NativeUiProgress() {}
++
++    public static void validate(final NativeUiLayout.Box box, final boolean touch) {
++        quads(box, 1, 1, touch);
++    }
++
++    public static void draw(final GuiGraphicsExtractor graphics, final NativeUiLayout.Box box, final float alpha,
++                            final float scale, final boolean touch) {
++        for (final var quad : quads(box, alpha, scale, touch)) {
++            final var bounds = quad.bounds();
++            if (bounds.width() <= 0 || bounds.height() <= 0) continue;
++            graphics.pose().pushMatrix();
++            try {
++                graphics.pose().translate(bounds.x(), bounds.y());
++                graphics.pose().scale(bounds.width(), bounds.height());
++                graphics.fill(0, 0, 1, 1, quad.color().argb(1));
++            } finally {
++                graphics.pose().popMatrix();
++            }
++        }
++    }
++
++    static List<Quad> quads(final NativeUiLayout.Box box, final float alpha, final float scale, final boolean touch) {
++        final var node = box.node();
++        final JsonObject bag = node.has("property_bag") ? node.get("property_bag").getAsJsonObject() : null;
++        final boolean storage = flag(bag, "is_storage_bar"), durability = flag(bag, "is_durability");
++        if (!node.flag(!storage && (durability || touch) ? "touch_progress_bar_visible" : "progress_bar_visible", false)) return List.of();
++        final float total = node.number("progress_bar_total_amount", 0), current = node.number("progress_bar_current_amount", 0);
++        if (!Float.isFinite(scale) || scale <= 0 || total <= 0 || current < 0)
++            throw new IllegalArgumentException("Unsupported native progress input");
++        final float fraction = Math.min(current / total, 1);
++        final boolean shadow = flag(bag, "drop_shadow");
++        final float x = box.bounds().x(), y = box.bounds().y();
++        final float width = box.bounds().width() + (shadow ? 1 : 0);
++        final float height = box.bounds().height() + (shadow ? 1 : 0);
++        final float left = quantize(x, scale), top = quantize(y, scale);
++        final float right = quantize(x + width, scale), bottom = quantize(y + height, scale);
++        final List<Quad> result = new ArrayList<>();
++        if (shadow) result.add(quad(left, top, right, bottom, new NativeUiColor(0, 0, 0, alpha)));
++        final NativeUiColor background = durability ? new NativeUiColor(0, 0, 0, alpha) : color(node, "secondary_color", .3F, .3F, .3F, alpha);
++        result.add(quad(left, top, right - (shadow ? 1 : 0), bottom - (shadow ? 1 : 0), background));
++        float end = quantize(x + fraction * width, scale);
++        if (shadow && right - end < 1) end = right - 1;
++        if (flag(bag, "round_value")) end = x + (float) Math.floor(width * fraction);
++        if (storage) end = x + Math.min(width, (float) Math.floor((width - 1) * fraction + 1));
++        final NativeUiColor fill = durability ? new NativeUiColor(Math.min(1, 2 - 2 * fraction), Math.min(1, 2 * fraction), 0, alpha)
++            : storage && fraction == 1 && node.has("full_storage_color") ? color(node, "full_storage_color", 1, .4F, .4F, alpha)
++                : color(node, "primary_color", 0, 1, 0, alpha);
++        result.add(quad(left, top, end, bottom - (shadow ? 1 : 0), fill));
++        return List.copyOf(result);
++    }
++
++    private static boolean flag(final JsonObject bag, final String name) {
++        if (bag == null) return false;
++        final var value = bag.get(name);
++        return value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isBoolean() && value.getAsBoolean();
++    }
++
++    private static float quantize(final float value, final float scale) { return (int) (value * scale) / scale; }
++    private static Quad quad(final float x, final float y, final float right, final float bottom, final NativeUiColor color) {
++        return new Quad(new NativeUiLayout.Rect(x, y, right - x, bottom - y), color);
++    }
++    private static NativeUiColor color(final NativeUiScene.Node node, final String name, final float red, final float green,
++            final float blue, final float alpha) {
++        return new NativeUiColor(NativeUiLayout.vector(node, name, 0, red), NativeUiLayout.vector(node, name, 1, green),
++            NativeUiLayout.vector(node, name, 2, blue), alpha);
++    }
++
++    record Quad(NativeUiLayout.Rect bounds, NativeUiColor color) {}
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e9e9867837b3b54a7336a36d0347b393712cb80d
+index 0000000000000000000000000000000000000000..4a2106576959c59cbf9dea21edf80824df00e07f
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
-@@ -0,0 +1,389 @@
+@@ -0,0 +1,390 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -5536,7 +5647,7 @@ index 0000000000000000000000000000000000000000..e9e9867837b3b54a7336a36d0347b393
 +    private static final Identifier ARMOR_EMPTY = Identifier.withDefaultNamespace("hud/armor_empty");
 +
 +    static boolean shared(final String renderer) {
-+        return renderer.equals(HOTBAR_RENDERER) || renderer.equals(HOTBAR_SLOTS_RENDERER) || renderer.equals(HOTBAR_COOLDOWN_RENDERER)
++        return renderer.equals(NativeUiProgress.RENDERER) || renderer.equals(HOTBAR_RENDERER) || renderer.equals(HOTBAR_SLOTS_RENDERER) || renderer.equals(HOTBAR_COOLDOWN_RENDERER)
 +            || renderer.equals(JUMP_RENDERER) || renderer.equals(DASH_RENDERER)
 +            || renderer.equals(HEART_RENDERER) || renderer.equals(MOUNT_HEART_RENDERER)
 +            || renderer.equals(HUNGER_RENDERER) || renderer.equals(BUBBLES_RENDERER)
@@ -5619,6 +5730,7 @@ index 0000000000000000000000000000000000000000..e9e9867837b3b54a7336a36d0347b393
 +        else if (node.type().equals("label")) this.label(graphics, draw.box(), draw.alpha());
 +        else if (node.type().equals("custom")) {
 +            switch (node.string("renderer", "")) {
++                case NativeUiProgress.RENDERER -> NativeUiProgress.draw(graphics, draw.box(), draw.alpha(), NativeUiViewport.current().scale(), false);
 +                case HOTBAR_RENDERER -> NativeUiHotbar.slot(graphics, draw.box(), draw.alpha(), this.images);
 +                case HOTBAR_SLOTS_RENDERER -> NativeUiHotbar.slots(graphics, draw.box(), draw.alpha(), this.images);
 +                case HOTBAR_COOLDOWN_RENDERER -> NativeUiHotbar.cooldown(graphics, draw.box(), draw.alpha());
@@ -13670,6 +13782,145 @@ index 0000000000000000000000000000000000000000..c8cc0a62e89e37c38331d0631f3ee06e
 +        bag.addProperty("#look_at_cursor", look);
 +        properties.add("property_bag", bag);
 +        return properties;
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiProgressTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiProgressTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e0600c6d652bc11a2fadabcaa5a9963c2c2b5a0
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiProgressTest.java
+@@ -0,0 +1,133 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen.ui;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import java.util.List;
++import java.util.Set;
++import org.junit.jupiter.api.Test;
++import static org.junit.jupiter.api.Assertions.*;
++
++final class NativeUiProgressTest {
++    @Test
++    void quantizesDeviceEndpointsAndUsesAuthoredFlagsForShadowAndRounding() {
++        final var box = bar(false, false, false, 3);
++        final var scaled = NativeUiProgress.quads(box, 1, 1.5F, false);
++        assertEquals(2, scaled.size());
++        assertEquals(3.333334F, scaled.getLast().bounds().width(), .0001F);
++        assertEquals(.666668F, scaled.getLast().bounds().height(), .0001F);
++        box.node().properties().getAsJsonObject("property_bag").addProperty("round_value", true);
++        assertEquals(3, NativeUiProgress.quads(box, 1, 1.5F, false).getLast().bounds().width());
++        box.node().properties().getAsJsonObject("property_bag").addProperty("drop_shadow", true);
++        final var shadow = NativeUiProgress.quads(box, 1, 1, false);
++        assertEquals(3, shadow.size());
++        assertEquals(13, shadow.getFirst().bounds().width());
++        assertEquals(2, shadow.getFirst().bounds().height());
++        assertEquals(12, shadow.get(1).bounds().width());
++    }
++
++    @Test
++    void usesDurabilityHueAndStorageMinimumWhileRejectingInvalidVisibleInputs() {
++        final var durability = bar(true, false, false, 7.5F);
++        final var fill = NativeUiProgress.quads(durability, .8F, 1, false).getLast();
++        assertEquals(.5F, fill.color().red());
++        assertEquals(1, fill.color().green());
++        assertEquals(.8F, fill.color().alpha());
++        assertEquals(9, fill.bounds().width());
++        final var storage = bar(false, true, true, 0);
++        assertEquals(1, NativeUiProgress.quads(storage, 1, 1, false).getLast().bounds().width());
++        storage.node().properties().addProperty("progress_bar_total_amount", 0);
++        assertThrows(IllegalArgumentException.class, () -> NativeUiProgress.quads(storage, 1, 1, false));
++        storage.node().properties().addProperty("progress_bar_visible", false);
++        assertTrue(NativeUiProgress.quads(storage, 1, 1, false).isEmpty());
++    }
++
++    @Test
++    void fullStoragePreservesAuthoredPrimaryAndShadowBoundsBeforeOverrides() {
++        final var plain = bar(false, false, true, 10);
++        assertEquals(12, NativeUiProgress.quads(plain, 1, 1, false).getLast().bounds().width());
++        plain.node().properties().getAsJsonObject("property_bag").addProperty("round_value", true);
++        assertEquals(13, NativeUiProgress.quads(plain, 1, 1, false).getLast().bounds().width());
++        final var storage = bar(false, true, true, 10);
++        storage.node().properties().add("primary_color", JsonParser.parseString("[.2,.4,.6,.1]"));
++        final var primary = NativeUiProgress.quads(storage, .7F, 1, false).getLast();
++        assertEquals(13, primary.bounds().width());
++        assertEquals(.2F, primary.color().red());
++        assertEquals(.6F, primary.color().blue());
++        assertEquals(.7F, primary.color().alpha());
++        storage.node().properties().add("full_storage_color", JsonParser.parseString("[.9,.8,.3,.2]"));
++        final var full = NativeUiProgress.quads(storage, .7F, 1, false).getLast().color();
++        assertEquals(.9F, full.red());
++        assertEquals(.7F, full.alpha());
++    }
++
++    @Test
++    void nestedProgressTracksVisibilityAndAmountsWhenTheSameFormUpdates() {
++        final var root = NativeUiScene.parse("""
++            {"format":2,"root":{"type":"panel","children":[
++              {"type":"custom","renderer":"progress_bar_renderer","progress_bar_visible":true,
++               "progress_bar_current_amount":1,"progress_bar_total_amount":4,"primary_color":[1,0,0]}]}}
++            """, Set.of()).root();
++        final var node = root.children().getFirst();
++        final var rect = new NativeUiLayout.Rect(0, 0, 11, 3);
++        final var box = new NativeUiLayout.Box(node, rect, rect, null, null, 0, List.of());
++        assertEquals(2, NativeUiProgress.quads(box, 1, 1, false).getLast().bounds().width());
++        final var fill = NativeUiProgress.quads(box, 1, 2, false).getLast();
++        assertEquals(2.5F, fill.bounds().width());
++        assertEquals(0xFFFF0000, fill.color().argb(1));
++        node.set("progress_bar_current_amount", 5);
++        assertEquals(11, NativeUiProgress.quads(box, 1, 2, false).getLast().bounds().width());
++        node.set("progress_bar_visible", false);
++        assertTrue(NativeUiProgress.quads(box, 1, 2, false).isEmpty());
++    }
++
++    @Test
++    void touchUsesItsOwnVisibilityExceptForStorage() {
++        final var hold = bar(false, false, false, 5);
++        hold.node().set("progress_bar_visible", false);
++        assertTrue(NativeUiProgress.quads(hold, 1, 1, false).isEmpty());
++        assertEquals(6, NativeUiProgress.quads(hold, 1, 1, true).getLast().bounds().width());
++        final var storage = bar(false, true, true, 5);
++        storage.node().set("touch_progress_bar_visible", false);
++        assertEquals(7, NativeUiProgress.quads(storage, 1, 1, true).getLast().bounds().width());
++        final var tool = bar(true, false, false, 5);
++        tool.node().set("touch_progress_bar_visible", false);
++        assertTrue(NativeUiProgress.quads(tool, 1, 1, false).isEmpty());
++    }
++
++    private static NativeUiLayout.Box bar(final boolean durability, final boolean storage, final boolean shadow, final float current) {
++        final var props = new JsonObject();
++        props.addProperty("touch_progress_bar_visible", true);
++        props.addProperty("progress_bar_visible", true);
++        props.addProperty("progress_bar_current_amount", current);
++        props.addProperty("progress_bar_total_amount", 10);
++        final var bag = new JsonObject();
++        bag.addProperty("is_durability", durability);
++        bag.addProperty("is_storage_bar", storage);
++        bag.addProperty("drop_shadow", shadow);
++        props.add("property_bag", bag);
++        final var node = new NativeUiScene.Node("progress", "custom", props, List.of(), Integer.MIN_VALUE);
++        final var rect = new NativeUiLayout.Rect(10, 20, 12, 1);
++        return new NativeUiLayout.Box(node, rect, rect, new NativeUiLayout.Size(12, 1), rect, 0, List.of());
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRendererTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRendererTest.java
