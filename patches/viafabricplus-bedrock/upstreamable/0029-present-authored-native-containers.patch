@@ -79,6 +79,16 @@ so recycled rows start fresh. In Bedrock 1.26.70.3 the corner updates
 at 0x14a53bdd0 invalidate sections via 0x14a5415b0 without resetting
 the view angles.
 
+Share the Java preview resource limits across one frame. A rank
+fixture with six small controls lost every preview after the fourth.
+Charge each target by area with a minimum for renderer overhead and
+reuse its texture identity on the next frame. Bound world work even
+when a control resolves to empty space. These are Java safeguards.
+
+Bedrock 1.26.70.3 visits sections intersecting the ordered corners
+(0x141720050, 0x14a541730). Check each intersecting chunk once and
+read only its requested cells without loading missing neighbors.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 995186c0f3955ceb9388725c76cd70c046527ff6..e68ec2b81428e9e1d96ff407a288810dcddd2c38 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -7227,10 +7237,10 @@ index 0000000000000000000000000000000000000000..a528b7afd5c5065585093c542e22dad1
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeStructurePreview.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeStructurePreview.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..562c6f105a0110a8ae609ccc9758cf3d67cf297a
+index 0000000000000000000000000000000000000000..78659778b90ce4be100511c88ef4dbd243cebd39
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeStructurePreview.java
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,330 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -7291,11 +7301,14 @@ index 0000000000000000000000000000000000000000..562c6f105a0110a8ae609ccc9758cf3d
 +/** Draws an authored structure from the client world without requesting chunks or changing the level. */
 +public final class NativeStructurePreview {
 +    static final String RENDERER = "3d_structure_renderer";
-+    // Pack controls can cover the entire screen and request arbitrary world regions.
-+    private static final int MAX_BLOCKS = 4096;
-+    private static final int MAX_ENTITIES = 64;
-+    private final Object[] pictures = {new Object(), new Object(), new Object(), new Object()};
++    // Share the previous four full-screen targets' worst-case cost across all previews.
++    private static final int FRAME_VOLUME = 4 * 4096;
++    private static final int FRAME_ACTORS = 4 * 64;
++    private final List<Object> pictures = new ArrayList<>();
 +    private int used;
++    private int volume;
++    private int actors;
++    private long pixels;
 +
 +    private static final float INITIAL_YAW = 95F;
 +    private static final float INITIAL_PITCH = 10F;
@@ -7409,9 +7422,12 @@ index 0000000000000000000000000000000000000000..562c6f105a0110a8ae609ccc9758cf3d
 +
 +    void beginFrame() {
 +        this.used = 0;
++        this.volume = 0;
++        this.actors = 0;
++        this.pixels = 0;
 +    }
 +
-+    record Region(AABB bounds, boolean blocks, boolean entities, boolean players) {
++    record Region(AABB bounds, int volume, boolean blocks, boolean entities, boolean players) {
 +        static Region read(final JsonElement properties) {
 +            if (properties == null || !properties.isJsonObject()) return null;
 +            final var bag = properties.getAsJsonObject();
@@ -7421,8 +7437,8 @@ index 0000000000000000000000000000000000000000..562c6f105a0110a8ae609ccc9758cf3d
 +            // The upper corner is the far face of the region, not another block to include.
 +            final var bounds = new AABB(from.getX(), from.getY(), from.getZ(), to.getX(), to.getY(), to.getZ());
 +            final double volume = bounds.getXsize() * bounds.getYsize() * bounds.getZsize();
-+            if (volume < 1 || volume > MAX_BLOCKS) return null;
-+            return new Region(bounds, !flag(bag, "#remove_blocks"), flag(bag, "#include_entities"), flag(bag, "#include_players"));
++            if (volume < 1 || volume > FRAME_VOLUME) return null;
++            return new Region(bounds, (int) volume, !flag(bag, "#remove_blocks"), flag(bag, "#include_entities"), flag(bag, "#include_players"));
 +        }
 +
 +        private static boolean flag(final JsonObject bag, final String key) {
@@ -7479,7 +7495,7 @@ index 0000000000000000000000000000000000000000..562c6f105a0110a8ae609ccc9758cf3d
 +        }
 +    }
 +
-+    static Frame extract(final Minecraft client, final Region region, final Object picture, final float alpha, final float delta) {
++    Frame extract(final Minecraft client, final Region region, final Object picture, final float alpha, final float delta) {
 +        final var level = client.level;
 +        final var bounds = region.bounds;
 +        final var frame = new Frame(picture, bounds.getCenter(), alpha);
@@ -7488,21 +7504,30 @@ index 0000000000000000000000000000000000000000..562c6f105a0110a8ae609ccc9758cf3d
 +            final var resolver = new BlockModelResolver(client.getModelManager());
 +            final var context = BlockDisplayContext.create();
 +            final var models = new HashMap<BlockState, BlockModelRenderState>();
-+            for (final var pos : BlockPos.betweenClosed(BlockPos.containing(bounds.minX, bounds.minY, bounds.minZ),
-+                    BlockPos.containing(bounds.maxX - 1, bounds.maxY - 1, bounds.maxZ - 1))) {
-+                if (!level.isInsideBuildHeight(pos) || !level.getChunkSource().hasChunk(
-+                        SectionPos.blockToSectionCoord(pos.getX()), SectionPos.blockToSectionCoord(pos.getZ()))) continue;
-+                final var state = level.getBlockState(pos);
-+                if (state.isAir()) continue;
-+                final var model = models.computeIfAbsent(state, key -> {
-+                    final var result = new BlockModelRenderState();
-+                    resolver.update(result, key, context);
-+                    return result;
-+                });
-+                if (!model.isEmpty()) frame.blocks.add(new Block(pos.immutable(), model));
++            final var lower = BlockPos.containing(bounds.minX, bounds.minY, bounds.minZ);
++            final var upper = BlockPos.containing(bounds.maxX - 1, bounds.maxY - 1, bounds.maxZ - 1);
++            for (int x = SectionPos.blockToSectionCoord(lower.getX()); x <= SectionPos.blockToSectionCoord(upper.getX()); x++) {
++                for (int z = SectionPos.blockToSectionCoord(lower.getZ()); z <= SectionPos.blockToSectionCoord(upper.getZ()); z++) {
++                    if (!level.getChunkSource().hasChunk(x, z)) continue;
++                    final int startX = SectionPos.sectionToBlockCoord(x);
++                    final int startZ = SectionPos.sectionToBlockCoord(z);
++                    for (final var pos : BlockPos.betweenClosed(
++                            Math.max(lower.getX(), startX), lower.getY(), Math.max(lower.getZ(), startZ),
++                            Math.min(upper.getX(), startX + 15), upper.getY(), Math.min(upper.getZ(), startZ + 15))) {
++                        if (!level.isInsideBuildHeight(pos)) continue;
++                        final var state = level.getBlockState(pos);
++                        if (state.isAir()) continue;
++                        final var model = models.computeIfAbsent(state, key -> {
++                            final var result = new BlockModelRenderState();
++                            resolver.update(result, key, context);
++                            return result;
++                        });
++                        if (!model.isEmpty()) frame.blocks.add(new Block(pos.immutable(), model));
++                    }
++                }
 +            }
 +        }
-+        if (region.entities) {
++        if (region.entities && this.actors < FRAME_ACTORS) {
 +            for (final var entity : level.getEntities((Entity) null, bounds)) {
 +                if ((entity instanceof Player && !region.players) || entity.isInvisible() || entity.isRemoved()) continue;
 +                final var actor = client.getEntityRenderDispatcher().extractEntity(entity, delta);
@@ -7512,7 +7537,7 @@ index 0000000000000000000000000000000000000000..562c6f105a0110a8ae609ccc9758cf3d
 +                actor.shadowPieces.clear();
 +                actor.lightCoords = LightCoordsUtil.FULL_BRIGHT;
 +                frame.actors.add(actor);
-+                if (frame.actors.size() >= MAX_ENTITIES) break;
++                if (++this.actors == FRAME_ACTORS) break;
 +            }
 +        }
 +        return frame;
@@ -7520,9 +7545,8 @@ index 0000000000000000000000000000000000000000..562c6f105a0110a8ae609ccc9758cf3d
 +
 +    void draw(final Minecraft client, final GuiGraphicsExtractor graphics, final NativeUiLayout.Box box,
 +              final float alpha, final float delta) {
-+        if (this.used == this.pictures.length) return;
 +        final var region = Region.read(box.node().properties().get("property_bag"));
-+        if (region == null) return;
++        if (region == null || this.volume + region.volume > FRAME_VOLUME) return;
 +        // Keep the authored zoom even when a large stage needs a smaller render target.
 +        final var bounds = box.bounds();
 +        final float side = Math.min(bounds.width(), bounds.height());
@@ -7533,8 +7557,16 @@ index 0000000000000000000000000000000000000000..562c6f105a0110a8ae609ccc9758cf3d
 +        final int top = Math.round(bounds.y() + (bounds.height() - height) / 2);
 +        final var visible = new NativeUiLayout.Rect(left, top, width, height).intersect(box.clip());
 +        if (visible.width() <= 0 || visible.height() <= 0) return;
-+        final var frame = extract(client, region, this.pictures[this.used++], alpha, delta);
++        // Each picture also owns a renderer and a depth target, even for one-pixel controls.
++        final long screen = (long) graphics.guiWidth() * graphics.guiHeight();
++        final long cost = Math.max((long) width * height, Math.ceilDiv(screen, 16L));
++        if (this.pixels + cost > 4 * screen) return;
++        this.volume += region.volume;
++        if (this.used == this.pictures.size()) this.pictures.add(new Object());
++        final var frame = this.extract(client, region, this.pictures.get(this.used), alpha, delta);
 +        if (frame.blocks.isEmpty() && frame.actors.isEmpty()) return;
++        this.pixels += cost;
++        this.used++;
 +        final float scale = 0.95F * side / (float) region.bounds.getMaxPosition().distanceTo(region.bounds.getMinPosition());
 +        graphics.entity(frame, scale, new Vector3f(), this.rotation(box.node()), null, left, top, left + width, top + height);
 +    }
@@ -18293,10 +18325,10 @@ index 0000000000000000000000000000000000000000..3294d2798e1b806469743d7ac26bd48f
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeStructurePreviewTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeStructurePreviewTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ceef4bba9d2513f5fce6d7ce0a18c61d6d5fd6fe
+index 0000000000000000000000000000000000000000..c4e2ce2c5813579a85e7703c4ec0f681deb2a418
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeStructurePreviewTest.java
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,258 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -18458,6 +18490,39 @@ index 0000000000000000000000000000000000000000..ceef4bba9d2513f5fce6d7ce0a18c61d
 +    }
 +
 +    @Test
++    void thumbnailsKeepSeparatePicturesAndTheNextFrameCanReuseThem() {
++        final var client = mock(Minecraft.class);
++        client.level = mock(ClientLevel.class);
++        final var dispatcher = mock(EntityRenderDispatcher.class);
++        when(client.getEntityRenderDispatcher()).thenReturn(dispatcher);
++        final var entity = mock(Entity.class);
++        when(client.level.getEntities((Entity) null, new AABB(0, 0, 0, 1, 1, 1))).thenReturn(List.of(entity));
++        when(dispatcher.extractEntity(entity, 0)).thenReturn(new EntityRenderState());
++        final var node = NativeUiScene.parse("""
++                {"format":1,"root":{"type":"custom","renderer":"3d_structure_renderer","property_bag":{
++                 "#bottom_left_block":[0,0,0],"#top_right_block":[1,1,1],"#include_entities":true,"#remove_blocks":true}}}
++                """, Set.of(NativeStructurePreview.RENDERER)).root();
++        final var graphics = mock(GuiGraphicsExtractor.class);
++        when(graphics.guiWidth()).thenReturn(320);
++        when(graphics.guiHeight()).thenReturn(320);
++        final var screen = new NativeUiLayout.Rect(0, 0, 320, 320);
++        final var stage = new NativeUiLayout.Box(node, screen, screen, null, null, 0, List.of());
++        final var previews = new NativeStructurePreview();
++        for (int i = 0; i < 6; i++) {
++            final var bounds = new NativeUiLayout.Rect(i * 48, 0, 48, 48);
++            previews.draw(client, graphics, new NativeUiLayout.Box(node, bounds, screen, null, null, 0, List.of()), 1, 0);
++        }
++        for (int i = 0; i < 4; i++) previews.draw(client, graphics, stage, 1, 0);
++        previews.beginFrame();
++        previews.draw(client, graphics, stage, 1, 0);
++        final var frames = ArgumentCaptor.forClass(NativeStructurePreview.Frame.class);
++        verify(graphics, times(10)).entity(frames.capture(), anyFloat(), any(), any(), isNull(), anyInt(), anyInt(), anyInt(), anyInt());
++        final var pictures = frames.getAllValues().stream().map(frame -> frame.picture).toList();
++        assertEquals(9, pictures.subList(0, 9).stream().distinct().count());
++        assertSame(pictures.getFirst(), pictures.getLast());
++    }
++
++    @Test
 +    void excludesTheUpperFaceAndNeverReadsAnUnloadedNeighbor() {
 +        final var client = mock(Minecraft.class);
 +        client.level = mock(ClientLevel.class);
@@ -18471,7 +18536,7 @@ index 0000000000000000000000000000000000000000..ceef4bba9d2513f5fce6d7ce0a18c61d
 +                """));
 +        try (final var resolver = mockConstruction(BlockModelResolver.class);
 +             final var models = mockConstruction(BlockModelRenderState.class)) {
-+            final var frame = NativeStructurePreview.extract(client, region, new Object(), 1, 0);
++            final var frame = new NativeStructurePreview().extract(client, region, new Object(), 1, 0);
 +            final var pose = new PoseStack();
 +            final var collector = mock(SubmitNodeCollector.class);
 +            final var positions = new ArrayList<Vector3f>();
@@ -18484,7 +18549,28 @@ index 0000000000000000000000000000000000000000..ceef4bba9d2513f5fce6d7ce0a18c61d
 +            assertEquals(List.of(new Vector3f(-1.5F, -.5F, -.5F), new Vector3f(-.5F, -.5F, -.5F)), positions);
 +            verify(client.level, times(2)).getBlockState(any(BlockPos.class));
 +            verify(chunks).hasChunk(0, 0);
-+            verify(chunks, times(3)).hasChunk(anyInt(), anyInt());
++            verify(chunks).hasChunk(-1, 0);
++        }
++    }
++
++    @Test
++    void largeRegionReadsOnlyTheLoadedSliceAcrossAChunkBoundary() {
++        final var client = mock(Minecraft.class);
++        client.level = mock(ClientLevel.class);
++        final var chunks = mock(ClientChunkCache.class);
++        when(client.level.getChunkSource()).thenReturn(chunks);
++        when(chunks.hasChunk(1, 0)).thenReturn(true);
++        when(client.level.isInsideBuildHeight(any(BlockPos.class))).thenReturn(true);
++        when(client.level.getBlockState(any(BlockPos.class))).thenReturn(Blocks.AIR.defaultBlockState());
++        final var region = NativeStructurePreview.Region.read(JsonParser.parseString("""
++                {"#bottom_left_block":[0,0,0],"#top_right_block":[17,16,16]}
++                """));
++        try (final var resolver = mockConstruction(BlockModelResolver.class)) {
++            new NativeStructurePreview().extract(client, region, new Object(), 1, 0);
++            verify(client.level, times(256)).getBlockState(argThat(pos -> pos.getX() == 16));
++            verify(client.level, never()).getBlockState(argThat(pos -> pos.getX() < 16));
++            verify(chunks).hasChunk(0, 0);
++            verify(chunks).hasChunk(1, 0);
 +        }
 +    }
 +
