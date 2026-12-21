@@ -18,6 +18,14 @@ the validation and any needed rebuild.
 
 Co-authored-by: Miles Tech Studios <291174896+milesalexg-tech@users.noreply.github.com>
 
+Bound the in-band request queue per download. The Bedrock 1.26.70.3
+client computes the number of ranges from file and chunk sizes
+(0x14112a570), then requests up to 100 indices (0x14317d480).
+Its receive path at 0x14314af70 queues out-of-order data and refills
+through 0x14314c970. Advance the Java request window only after a
+successful copy. A second pack has its own window. This avoids
+sending every request at once on the network event loop.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
 index 89df23f991887d225db8929f35ed7812eeaf5902..546509c5b196f1c27892bef1d09f01afe16407c8 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
@@ -921,7 +929,7 @@ index 0000000000000000000000000000000000000000..4f5e40b14192cd5cfdec12a31dea0c13
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
-index 48d2b9d4c02f180928e9fb9a761a38de5a7c25e1..67eb5efe0be7fac5324bdef42926007b149a8ff8 100644
+index 48d2b9d4c02f180928e9fb9a761a38de5a7c25e1..7ae069bee5525a2f1fd934ac2fcca98c8b30b5a7 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
 @@ -19,13 +19,13 @@ package net.raphimc.viabedrock.protocol.packet;
@@ -1183,7 +1191,17 @@ index 48d2b9d4c02f180928e9fb9a761a38de5a7c25e1..67eb5efe0be7fac5324bdef42926007b
              final String key = wrapper.read(BedrockTypes.STRING); // resource name
              final long chunkSize = wrapper.read(BedrockTypes.UNSIGNED_INT_LE); // chunk size
              wrapper.read(BedrockTypes.UNSIGNED_INT_LE); // number of chunks (Ignored by the Bedrock client)
-@@ -180,6 +196,10 @@ public final class ResourcePackPackets {
+@@ -171,15 +187,14 @@ public final class ResourcePackPackets {
+             final PackType type = PackType.getByValue(wrapper.read(Types.UNSIGNED_BYTE), PackType.Invalid); // pack type
+ 
+             final ResourcePackDownloadTracker.Download download = wrapper.user().get(ResourcePackDownloadTracker.class).add(key, size, chunkSize, hash, premium, type);
+-            for (long chunk = 0; chunk < download.receivedChunks().length; chunk++) {
+-                final PacketWrapper resourcePackChunkRequest = wrapper.create(ServerboundBedrockPackets.RESOURCE_PACK_CHUNK_REQUEST);
+-                resourcePackChunkRequest.write(BedrockTypes.STRING, key); // resource name
+-                resourcePackChunkRequest.write(BedrockTypes.UNSIGNED_INT_LE, chunk); // chunk
+-                resourcePackChunkRequest.sendToServer(BedrockProtocol.class);
+-            }
++            requestChunks(wrapper, key, download);
          });
          protocol.registerClientbound(ClientboundBedrockPackets.RESOURCE_PACK_CHUNK_DATA, null, wrapper -> {
              wrapper.cancel();
@@ -1194,13 +1212,12 @@ index 48d2b9d4c02f180928e9fb9a761a38de5a7c25e1..67eb5efe0be7fac5324bdef42926007b
              final String key = wrapper.read(BedrockTypes.STRING); // resource name
              final long chunk = wrapper.read(BedrockTypes.UNSIGNED_INT_LE); // chunk id
              wrapper.read(BedrockTypes.UNSIGNED_LONG_LE); // byte offset
-@@ -187,26 +207,31 @@ public final class ResourcePackPackets {
+@@ -187,26 +202,33 @@ public final class ResourcePackPackets {
  
              final ResourcePackDownloadTracker downloadTracker = wrapper.user().get(ResourcePackDownloadTracker.class);
              final ResourcePackDownloadTracker.Download download = downloadTracker.get(key);
 -            if (download != null) {
-+            if (download != null && !download.isComplete()) {
-                 ViaBedrock.getPlatform().getLogger().log(Level.INFO, "Downloading resource pack chunk " + chunk + "/" + download.chunkSize() + " for " + key);
+-                ViaBedrock.getPlatform().getLogger().log(Level.INFO, "Downloading resource pack chunk " + chunk + "/" + download.chunkSize() + " for " + key);
 -                final ResourcePack resourcePack = download.processDataChunk(chunk, data);
 -                if (resourcePack != null) {
 -                    downloadTracker.remove(key);
@@ -1210,8 +1227,12 @@ index 48d2b9d4c02f180928e9fb9a761a38de5a7c25e1..67eb5efe0be7fac5324bdef42926007b
 -                            loadStateTracker.addRemoteResourcePack(resourcePack);
 -                        }
 -                    }
++            if (download != null && !download.isComplete()) {
++                ViaBedrock.getPlatform().getLogger().log(Level.INFO, "Downloading resource pack chunk " + (chunk + 1) + "/" + download.receivedChunks().length + " for " + key);
 +                if (download.acceptDataChunk(chunk, data)) {
 +                    finishDownload(wrapper.user(), downloadTracker, key, download);
++                } else {
++                    requestChunks(wrapper, key, download);
                  }
              } else {
                  ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received RESOURCE_PACK_CHUNK_DATA for unknown pack: " + key);
@@ -1237,7 +1258,7 @@ index 48d2b9d4c02f180928e9fb9a761a38de5a7c25e1..67eb5efe0be7fac5324bdef42926007b
              switch (action) {
                  case SUCCESSFULLY_LOADED -> {
                      final ResourcePackStorage resourcePackStorage = wrapper.user().get(ResourcePackStorage.class);
-@@ -215,37 +240,134 @@ public final class ResourcePackPackets {
+@@ -215,37 +237,144 @@ public final class ResourcePackPackets {
                      }
                      ResourcePackClientResponse.write(wrapper, ResourcePackResponse.ResourcePackStackFinished);
                  }
@@ -1267,6 +1288,16 @@ index 48d2b9d4c02f180928e9fb9a761a38de5a7c25e1..67eb5efe0be7fac5324bdef42926007b
 +                default -> throw new IllegalStateException("Unhandled ResourcePackAction: " + action);
 +            }
 +        });
++    }
++
++    private static void requestChunks(final PacketWrapper wrapper, final String key, final ResourcePackDownloadTracker.Download download) {
++        int chunk;
++        while ((chunk = download.nextChunkRequest()) >= 0) {
++            final PacketWrapper request = wrapper.create(ServerboundBedrockPackets.RESOURCE_PACK_CHUNK_REQUEST);
++            request.write(BedrockTypes.STRING, key); // resource name
++            request.write(BedrockTypes.UNSIGNED_INT_LE, (long) chunk); // chunk
++            request.sendToServer(BedrockProtocol.class);
++        }
 +    }
 +
 +    private static void finishDownload(final UserConnection user, final ResourcePackDownloadTracker downloadTracker,
@@ -1709,10 +1740,10 @@ index 0000000000000000000000000000000000000000..1278c96f69a76a54ab807a5f1feee7ed
 +/** Correlates Java acknowledgements with the complete converted stack currently advertised. */
 +public record JavaResourcePackRequest(UUID id) implements StorableObject { }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
-index 199d10fd283cc7edebe7dd58ccb9b33f3a2be1d0..62030195fdb659bd6dc25b2306c7714ddc99542e 100644
+index 199d10fd283cc7edebe7dd58ccb9b33f3a2be1d0..e7e13ad370e528e277bc298bfbed41e088e1391d 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
-@@ -45,45 +45,97 @@ public class ResourcePackDownloadTracker implements StorableObject {
+@@ -45,45 +45,116 @@ public class ResourcePackDownloadTracker implements StorableObject {
          this.downloads.remove(key);
      }
  
@@ -1721,6 +1752,8 @@ index 199d10fd283cc7edebe7dd58ccb9b33f3a2be1d0..62030195fdb659bd6dc25b2306c7714d
 +    public static final class Download {
  
 -        public ResourcePack processDataChunk(final long chunk, final byte[] data) {
++        private static final int MAX_PENDING_REQUESTS = 100;
++
 +        private final byte[] hash;
 +        private final boolean premium;
 +        private final PackType type;
@@ -1728,6 +1761,8 @@ index 199d10fd283cc7edebe7dd58ccb9b33f3a2be1d0..62030195fdb659bd6dc25b2306c7714d
 +        private final boolean[] receivedChunks;
 +        private final byte[] data;
 +        private int remainingChunks;
++        private int nextRequest;
++        private int pendingRequests;
 +
 +        public Download(final byte[] hash, final boolean premium, final PackType type, final long chunkSize, final boolean[] receivedChunks, final byte[] data) {
 +            this.hash = hash;
@@ -1741,6 +1776,18 @@ index 199d10fd283cc7edebe7dd58ccb9b33f3a2be1d0..62030195fdb659bd6dc25b2306c7714d
 +                    this.remainingChunks++;
 +                }
 +            }
++        }
++
++        /** Returns the next index to send, or -1 until another request can be issued. */
++        public int nextChunkRequest() {
++            while (this.pendingRequests < MAX_PENDING_REQUESTS && this.nextRequest < this.receivedChunks.length) {
++                final int index = this.nextRequest++;
++                if (!this.receivedChunks[index]) {
++                    this.pendingRequests++;
++                    return index;
++                }
++            }
++            return -1;
 +        }
 +
 +        /** Copies one chunk without hashing or inflating the complete archive. */
@@ -1773,20 +1820,22 @@ index 199d10fd283cc7edebe7dd58ccb9b33f3a2be1d0..62030195fdb659bd6dc25b2306c7714d
 -                }
 -            } else {
 -                return null;
--            }
 +            this.receivedChunks[index] = true;
++            if (index < this.nextRequest) {
++                this.pendingRequests--;
+             }
 +            return --this.remainingChunks == 0;
++        }
++
++        /** Retained for integrations using synchronous decoding; packet handlers use acceptDataChunk. */
++        public ResourcePack processDataChunk(final long chunk, final byte[] data) {
++            return this.acceptDataChunk(chunk, data) ? this.verifyAndParse() : null;
          }
  
 -        private boolean hasReceivedAllChunks() {
 -            for (boolean receivedChunk : this.receivedChunks) {
 -                if (!receivedChunk) {
 -                    return false;
-+        /** Retained for integrations using synchronous decoding; packet handlers use acceptDataChunk. */
-+        public ResourcePack processDataChunk(final long chunk, final byte[] data) {
-+            return this.acceptDataChunk(chunk, data) ? this.verifyAndParse() : null;
-+        }
-+
 +        public ResourcePack verifyAndParse() {
 +            if (!this.isComplete()) {
 +                throw new IllegalStateException("Resource pack data is incomplete");
@@ -3558,10 +3607,10 @@ index 0000000000000000000000000000000000000000..43adaf85609519c3370d9f4314a2af66
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..937a5d6ab517a9aec8b1da1d215045746b06cd35
+index 0000000000000000000000000000000000000000..92ae240c68a19df3a974dbf02395083741b98dc3
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,151 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -3596,6 +3645,29 @@ index 0000000000000000000000000000000000000000..937a5d6ab517a9aec8b1da1d21504574
 +import static org.junit.jupiter.api.Assertions.*;
 +
 +class ResourcePackDownloadTrackerTest {
++
++    @Test
++    void largeDownloadsRefillOneRequestPerAcceptedChunkEvenWhenRepliesArriveOutOfOrder() {
++        final var tracker = new ResourcePackDownloadTracker();
++        final var large = tracker.add("large", 203, 2, new byte[32], false, PackType.Resources);
++        final var small = tracker.add("small", 2, 2, new byte[32], false, PackType.Resources);
++        for (int i = 0; i < 100; i++) {
++            assertEquals(i, large.nextChunkRequest());
++        }
++        assertEquals(-1, large.nextChunkRequest());
++        assertEquals(0, small.nextChunkRequest());
++        assertEquals(-1, small.nextChunkRequest());
++
++        assertFalse(large.acceptDataChunk(99, new byte[2]));
++        assertEquals(100, large.nextChunkRequest());
++        assertEquals(-1, large.nextChunkRequest());
++        assertThrows(IllegalStateException.class, () -> large.acceptDataChunk(99, new byte[2]));
++        assertEquals(-1, large.nextChunkRequest());
++        assertFalse(large.acceptDataChunk(0, new byte[2]));
++        assertEquals(101, large.nextChunkRequest());
++        assertFalse(large.acceptDataChunk(101, new byte[1]));
++        assertEquals(-1, large.nextChunkRequest());
++    }
 +
 +    @Test
 +    void assemblesOrderedReversedAndShuffledChunksAndOnlyCompletesOnce() throws Exception {
