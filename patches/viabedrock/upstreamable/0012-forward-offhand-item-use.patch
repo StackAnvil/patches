@@ -28,6 +28,8 @@ three HandSlot.Offhand Ice Ball transactions spawned projectiles and
 consumed the offhand stack. Allow instant throws that use this form.
 Keep ordinary worlds and actions requiring hotbar prediction unchanged.
 
+The 1.26.70.3 Animate receiver at 0x143ef399d checks the mob category and tests world experiment bit five for hand one before dispatching Swing. Apply the same offhand_parity gate to incoming swings. Drop invalid hands rather than inventing a main-hand animation. The critical effect branches do not use this gate.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 index e90de6627acc638fb6e1823173273e54cc840b3b..210423969dae985a1cff4262c4d251a358f9e00b 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
@@ -64,6 +66,31 @@ index e3d3e27ce065407de2b12970cffc36d6386976d1..8a31c3b885b6c1acaf736c5647623889
                  }
                  return;
              }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 5080cab65ef514fbd2c5d0d8272307450af8afba..63d6d6164abf83e1ce0f8d5827b4483f52a3c152 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -626,7 +626,7 @@ public final class EntityPackets {
+             final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
+             wrapper.read(BedrockTypes.FLOAT_LE); // data
+             wrapper.read(BedrockTypes.OPTIONAL_STRING); // swing source
+-            final HandSlot hand = HandSlot.getByValue(wrapper.read(Types.BYTE), HandSlot.Mainhand); // hand
++            final HandSlot hand = HandSlot.getByValue(wrapper.read(Types.UNSIGNED_BYTE));
+ 
+             final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByRid(entityRuntimeId);
+             if (entity == null) {
+@@ -638,6 +638,11 @@ public final class EntityPackets {
+             switch (action) {
+                 case NoAction -> wrapper.cancel();
+                 case Swing -> {
++                    if (!(entity instanceof LivingEntity) || hand == null
++                            || hand == HandSlot.Offhand && !wrapper.user().get(GameSessionStorage.class).isOffhandParity()) {
++                        wrapper.cancel();
++                        return;
++                    }
+                     wrapper.setPacketType(ClientboundPackets26_4.SWING_ANIMATION);
+                     wrapper.write(Types.VAR_INT, hand.getValue()); // hand
+                     wrapper.write(SwingAnimation.TYPE, DEFAULT_SWING_ANIMATION);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 index 340dc49158f7d8e624b149a2c8c6d815531ce279..f6cc4dec7156b55cb90d0a3f5deb8b8a17232ea5 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
@@ -261,3 +288,99 @@ index b86fa99038a86c90e14fe881abe15a2659ecdfb3..ea40a76116dabfbee218c08074520a37
      public boolean isInventoryServerAuthoritative() {
          return this.inventoryServerAuthoritative;
      }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..381a622461e9d2bfd4d477ea383040621969adff
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java
+@@ -0,0 +1,90 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.api.model.entity.LivingEntity;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class SwingPacketTest {
++
++    @Test
++    void offhandSwingsRequireParityAndNeverFallBackToTheMainHand() throws Exception {
++        Class.forName(StructuredDataKey.class.getName());
++        final var protocol = mock(BedrockProtocol.class);
++        EntityPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.ANIMATE), eq(ClientboundPackets26_4.ANIMATE), handler.capture());
++        final var user = mock(UserConnection.class);
++        final var session = mock(GameSessionStorage.class);
++        final var tracker = mock(EntityTracker.class);
++        final var actor = mock(LivingEntity.class);
++        when(user.get(GameSessionStorage.class)).thenReturn(session);
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        when(tracker.getEntityByRid(7)).thenReturn(actor);
++        when(actor.javaId()).thenReturn(41);
++
++        assertTrue(swing(handler.getValue(), user, 1, "interact").isCancelled());
++        final var main = swing(handler.getValue(), user, 0, null);
++        assertFalse(main.isCancelled());
++        assertEquals(0, main.get(Types.VAR_INT, 1));
++
++        when(session.isOffhandParity()).thenReturn(true);
++        final var offhand = swing(handler.getValue(), user, 1, "interact");
++        assertFalse(offhand.isCancelled());
++        assertEquals(ClientboundPackets26_4.SWING_ANIMATION, offhand.getPacketType());
++        assertEquals(41, offhand.get(Types.VAR_INT, 0));
++        assertEquals(1, offhand.get(Types.VAR_INT, 1));
++        assertTrue(swing(handler.getValue(), user, 2, null).isCancelled());
++        when(tracker.getEntityByRid(7)).thenReturn(mock(Entity.class));
++        assertTrue(swing(handler.getValue(), user, 0, null).isCancelled());
++    }
++
++    private static PacketWrapperImpl swing(final PacketHandler handler, final UserConnection user, final int hand,
++                                           final String source) throws Exception {
++        final var input = Unpooled.buffer();
++        try {
++            input.writeByte(1).writeByte(7).writeFloatLE(0F);
++            BedrockTypes.OPTIONAL_STRING.write(input, source);
++            input.writeByte(hand);
++            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.ANIMATE, input, user);
++            handler.handle(packet);
++            assertFalse(input.isReadable());
++            return packet;
++        } finally {
++            input.release();
++        }
++    }
++
++}
