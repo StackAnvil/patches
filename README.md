@@ -31,7 +31,7 @@ The full build applies every group in that order. Our upstream PR branch starts 
 | --------------------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
 | ViaBedrock            | [ViaVersionAddons/ViaBedrock](https://github.com/ViaVersionAddons/ViaBedrock)                       | [`series.json`](patches/viabedrock/series.json)            |
 | viafabricplus-bedrock | [ViaVersionAddons/viafabricplus-bedrock](https://github.com/ViaVersionAddons/viafabricplus-bedrock) | [`series.json`](patches/viafabricplus-bedrock/series.json) |
-| CubeConverter         | [oryxel1/CubeConverter](https://github.com/oryxel1/CubeConverter/tree/vv-json)                      | [`series.json`](patches/cubeconverter/series.json)         |
+| CubeConverter         | [AlexProgrammerDE/CubeConverter](https://github.com/AlexProgrammerDE/CubeConverter)                 | [`series.json`](patches/cubeconverter/series.json)         |
 | ViaProxy              | [ViaVersion/ViaProxy](https://github.com/ViaVersion/ViaProxy)                                       | [`series.json`](patches/viaproxy/series.json)              |
 
 ## Try a stack

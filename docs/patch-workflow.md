@@ -158,7 +158,7 @@ Use the same `--patch` option with `pr build` and `pr assign`. If a selected pat
 | ViaBedrock            | `RaphiMC` (RK_01), `Exterminate5573`         |
 | viafabricplus-bedrock | `RaphiMC`, `Exterminate5573`, `florianreuth` |
 | ViaProxy              | `RaphiMC` (RK_01)                            |
-| CubeConverter         | `oryxel1`                                    |
+| CubeConverter         | None                                         |
 
 Draft PRs receive assignees. Review requests wait until the PR is ready; then run `bun run pr assign <project>` or `bun run pr sync <project>`. Add `--patch <file>` to target a standalone PR. Assignment needs upstream triage or write access. Review requests need upstream write access. The command reports actions it could not complete, so an upstream maintainer can finish them.
 

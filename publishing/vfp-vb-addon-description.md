@@ -34,6 +34,6 @@ Some Bedrock behavior remains experimental. Test this build before you rely on i
 
 ## Source and credits
 
-See the [StackAnvil source and patch series](https://github.com/StackAnvil/patches) for the changes in this build. This fork builds on the work of [Florian Reuth and ViaFabricPlus Bedrock contributors](https://github.com/ViaVersionAddons/viafabricplus-bedrock), [ViaBedrock contributors](https://github.com/ViaVersionAddons/ViaBedrock), [ViaFabricPlus contributors](https://github.com/ViaVersion/ViaFabricPlus), and [CubeConverter contributors](https://github.com/oryxel1/CubeConverter).
+See the [StackAnvil source and patch series](https://github.com/StackAnvil/patches) for the changes in this build. This fork builds on the work of [Florian Reuth and ViaFabricPlus Bedrock contributors](https://github.com/ViaVersionAddons/viafabricplus-bedrock), [ViaBedrock contributors](https://github.com/ViaVersionAddons/ViaBedrock), [ViaFabricPlus contributors](https://github.com/ViaVersion/ViaFabricPlus), and [CubeConverter contributors](https://github.com/AlexProgrammerDE/CubeConverter).
 
 ViaFabricPlus Bedrock is licensed under GPLv3. The project page text was drafted with AI assistance. The icon was hand-drawn in GIMP by the StackAnvil maintainer.

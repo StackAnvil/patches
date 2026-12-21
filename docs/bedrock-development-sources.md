@@ -290,7 +290,7 @@ These sources describe game content and conversion data. They do not establish n
 | [PMMP BedrockData](https://github.com/pmmp/BedrockData)                                                                                    | Compare generated game data; check its age before use.                         |
 | [Bedrock block upgrade schema](https://github.com/opencollab-incubator/BedrockBlockUpgradeSchema)                                          | Handle old block states and world data.                                        |
 | [Bedrock item upgrade schema](https://github.com/opencollab-incubator/BedrockItemUpgradeSchema)                                            | Handle old saved item data.                                                    |
-| [CubeConverter](https://github.com/oryxel1/CubeConverter)                                                                                  | Check resource-pack geometry conversion used by the StackAnvil build.          |
+| [CubeConverter](https://github.com/AlexProgrammerDE/CubeConverter)                                                                         | Check resource-pack geometry conversion used by the StackAnvil build.          |
 
 ## Reproduce behavior
 

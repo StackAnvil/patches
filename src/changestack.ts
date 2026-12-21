@@ -10,7 +10,7 @@ import { gitCommand, scratchEnvironment } from "./process.ts";
 const projects = {
   viabedrock: "ViaVersionAddons/ViaBedrock",
   "viafabricplus-bedrock": "ViaVersionAddons/viafabricplus-bedrock",
-  cubeconverter: "oryxel1/CubeConverter",
+  cubeconverter: "AlexProgrammerDE/CubeConverter",
   viaproxy: "ViaVersion/ViaProxy",
   viafabricplus: "ViaVersion/ViaFabricPlus",
 };
