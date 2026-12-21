@@ -8,15 +8,115 @@ Protocol 2259 PlayerListPacketPayload allows 1000 entries. The Cereal variant or
 
 Validate the batch before publishing updates. Apply removals, game mode resets and skin changes in order, then send one final profile per remaining UUID. Retire only old completion names that nobody still uses. This keeps the Java tab list and Bedrock actor lookup in agreement when a player rejoins in the same packet.
 
+Refresh all objectives after the final roster update for each actor. Reset old names before sending replacement scores so a name swap cannot erase a newly added row. Notify the authored sidebar only when a visible name changed.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardObjective.java b/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardObjective.java
+index 774522b9abd2e992ff550290a755d0011d23cc5b..caff86328d0e2552ac2c62447ae6ef399e35942e 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardObjective.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardObjective.java
+@@ -28,7 +28,9 @@ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.IdentityDefinition_Type;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ObjectiveSortOrder;
+ 
++import java.util.ArrayList;
+ import java.util.Map;
++import java.util.Set;
+ import java.util.List;
+ import java.util.Comparator;
+ import net.raphimc.viabedrock.api.resourcepack.ui.ScoreboardUi;
+@@ -88,21 +90,34 @@ public class ScoreboardObjective {
+         while (iterator.hasNext()) {
+             final var current = iterator.next();
+             if (current.getLongKey() != scoreId && current.getValue().isSameTarget(entry)) {
+-                this.removeEntry0(user, current.getValue());
++                this.removeEntry0(user, current.getValue().javaName());
+                 iterator.remove();
+                 return;
+             }
+         }
+     }
+ 
+-    public ScoreboardEntry getEntryForPlayer(final long entityUniqueId) {
+-        for (ScoreboardEntry value : this.entries.values()) {
+-            if (value.entityUniqueId() != null && value.type() == IdentityDefinition_Type.Player && entityUniqueId == value.entityUniqueId()) {
+-                return value;
++    public boolean refreshPlayers(final UserConnection user, final Set<Long> actorIds) {
++        return this.refreshEntries(user, this.entries.values().stream()
++                .filter(entry -> entry.type() == IdentityDefinition_Type.Player && actorIds.contains(entry.entityUniqueId()))
++                .toList());
++    }
++
++    public boolean refreshEntries(final UserConnection user, final List<ScoreboardEntry> entries) {
++        final List<ScoreboardEntry> changed = new ArrayList<>();
++        for (final ScoreboardEntry entry : entries) {
++            final String previous = entry.javaName();
++            entry.updateJavaName(user);
++            if (!previous.equals(entry.javaName())) {
++                this.removeEntry0(user, previous);
++                changed.add(entry);
+             }
+         }
+-
+-        return null;
++        // Clear all former owners first so swapped names cannot remove a new score.
++        for (final ScoreboardEntry entry : changed) {
++            this.updateEntry0(user, entry);
++        }
++        return !changed.isEmpty();
+     }
+ 
+     public void addEntry(final UserConnection user, final long scoreboardId, final ScoreboardEntry entry) {
+@@ -111,29 +126,12 @@ public class ScoreboardObjective {
+         this.updateEntry0(user, entry);
+     }
+ 
+-    public void updateEntry(final UserConnection user, final ScoreboardEntry entry) {
+-        this.removeEntry0(user, entry);
+-        entry.updateJavaName(user);
+-        this.updateEntry0(user, entry);
+-    }
+-
+-    public void refreshEntries(final UserConnection user, final List<ScoreboardEntry> changed) {
+-        // Clear all former owners first so swapped names cannot remove a new score.
+-        for (final ScoreboardEntry entry : changed) {
+-            this.removeEntry0(user, entry);
+-        }
+-        for (final ScoreboardEntry entry : changed) {
+-            entry.updateJavaName(user);
+-            this.updateEntry0(user, entry);
+-        }
+-    }
+-
+     public void updateEntryInPlace(final UserConnection user, final ScoreboardEntry entry) {
+         this.updateEntry0(user, entry);
+     }
+ 
+     public void removeEntry(final UserConnection user, final long scoreboardId) {
+-        this.removeEntry0(user, this.entries.remove(scoreboardId));
++        this.removeEntry0(user, this.entries.remove(scoreboardId).javaName());
+     }
+ 
+     private void updateEntry0(final UserConnection user, final ScoreboardEntry entry) {
+@@ -156,9 +154,9 @@ public class ScoreboardObjective {
+         }
+     }
+ 
+-    private void removeEntry0(final UserConnection user, final ScoreboardEntry entry) {
++    private void removeEntry0(final UserConnection user, final String name) {
+         final PacketWrapper resetScore = PacketWrapper.create(ClientboundPackets26_4.RESET_SCORE, user);
+-        resetScore.write(Types.STRING, entry.javaName()); // player name
++        resetScore.write(Types.STRING, name); // player name
+         resetScore.write(Types.OPTIONAL_STRING, this.name); // objective name
+         resetScore.send(BedrockProtocol.class);
+     }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-index bcafc423e6cacb8b7618af761f16c00883f3b066..727cb4b4aeb2edb9723879d95efcc828596ee4e2 100644
+index 19d2329a526a844941012c65c54848be5de771cb..59775f2d8f54f17f874808801b3bf037809bf943 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-@@ -28,8 +28,11 @@ import com.viaversion.viaversion.api.type.Types;
- import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+@@ -29,8 +29,10 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets
  import com.viaversion.viaversion.util.Pair;
  import java.util.ArrayList;
-+import java.util.LinkedHashMap;
+ import java.util.LinkedHashMap;
 +import java.util.LinkedHashSet;
  import java.util.List;
  import java.util.Map;
@@ -24,21 +124,7 @@ index bcafc423e6cacb8b7618af761f16c00883f3b066..727cb4b4aeb2edb9723879d95efcc828
  import java.util.UUID;
  import java.util.function.Function;
  import java.util.logging.Level;
-@@ -358,6 +361,13 @@ public final class HudPackets {
-         }
-     }
- 
-+    private static void refreshPlayerScore(final UserConnection user, final ScoreboardTracker scoreboardTracker, final long actorId) {
-+        final Pair<ScoreboardObjective, ScoreboardEntry> entry = scoreboardTracker.getEntryForPlayer(actorId);
-+        if (entry != null) {
-+            entry.key().updateEntry(user, entry.value());
-+        }
-+    }
-+
-     public static void register(final BedrockProtocol protocol) {
-         protocol.registerClientbound(ClientboundBedrockPackets.ON_SCREEN_TEXTURE_ANIMATION, ClientboundPackets26_4.CUSTOM_PAYLOAD, wrapper -> {
-             final long effectId = wrapper.read(BedrockTypes.UNSIGNED_INT_LE);
-@@ -383,82 +393,90 @@ public final class HudPackets {
+@@ -384,82 +386,97 @@ public final class HudPackets {
  
              wrapper.cancel();
  
@@ -134,6 +220,7 @@ index bcafc423e6cacb8b7618af761f16c00883f3b066..727cb4b4aeb2edb9723879d95efcc828
 +            final Map<UUID, GameProfile> profiles = new LinkedHashMap<>();
 +            final Set<UUID> removals = new LinkedHashSet<>();
 +            final Set<String> removedNames = new LinkedHashSet<>();
++            final Set<Long> changedActors = new LinkedHashSet<>();
 +            for (final PlayerListChange change : changes) {
 +                final UUID uuid = change.uuid();
 +                final boolean alreadyAdded = profiles.containsKey(uuid);
@@ -147,7 +234,7 @@ index bcafc423e6cacb8b7618af761f16c00883f3b066..727cb4b4aeb2edb9723879d95efcc828
 +                    previous = playerListStorage.addPlayer(uuid, change.actorId(), change.profile().name());
 +                    profiles.put(uuid, change.profile());
 +                    Via.getManager().getProviders().get(SkinProvider.class).setSkin(wrapper.user(), uuid, change.skin());
-+                    refreshPlayerScore(wrapper.user(), scoreboardTracker, change.actorId());
++                    changedActors.add(change.actorId());
 +                }
 +                if (previous != null) {
 +                    removals.add(uuid);
@@ -158,7 +245,7 @@ index bcafc423e6cacb8b7618af761f16c00883f3b066..727cb4b4aeb2edb9723879d95efcc828
 -                        final UUID uuid = wrapper.read(BedrockTypes.UUID); // uuid
 -                        uuidsToRemove.add(uuid);
 +                    if (change.profile() == null || previous.key() != change.actorId()) {
-+                        refreshPlayerScore(wrapper.user(), scoreboardTracker, previous.key());
++                        changedActors.add(previous.key());
                      }
 -                    default -> throw new IllegalStateException("Unhandled PlayerListPacketType: " + action);
                  }
@@ -166,6 +253,12 @@ index bcafc423e6cacb8b7618af761f16c00883f3b066..727cb4b4aeb2edb9723879d95efcc828
  
 -            uuidsToRemoveSafe.addAll(uuidsToRemove); // TODO: This might be a little jank
 -            if (!uuidsToRemoveSafe.isEmpty()) {
++            for (final ScoreboardObjective objective : scoreboardTracker.objectives()) {
++                if (objective.refreshPlayers(wrapper.user(), changedActors) && objective == scoreboardTracker.sidebar()) {
++                    sidebarChanged(wrapper.user());
++                }
++            }
++
 +            if (!removals.isEmpty()) {
                  final PacketWrapper infoRemovePacket = PacketWrapper.create(ClientboundPackets26_4.PLAYER_INFO_REMOVE, wrapper.user());
 -                infoRemovePacket.write(Types.UUID_ARRAY, uuidsToRemoveSafe.toArray(new UUID[0])); // uuids
@@ -195,7 +288,7 @@ index bcafc423e6cacb8b7618af761f16c00883f3b066..727cb4b4aeb2edb9723879d95efcc828
                  }
              }
  
-@@ -468,7 +486,7 @@ public final class HudPackets {
+@@ -469,7 +486,7 @@ public final class HudPackets {
                  final PacketWrapper infoAddPacket = PacketWrapper.create(ClientboundPackets26_4.PLAYER_INFO_UPDATE, wrapper.user());
                  infoAddPacket.write(Types.PROFILE_ACTIONS_ENUM1_21_4, BitSets.create(8, PlayerInfoUpdateAction.ADD_PLAYER, PlayerInfoUpdateAction.UPDATE_GAME_MODE, PlayerInfoUpdateAction.UPDATE_LISTED, PlayerInfoUpdateAction.UPDATE_DISPLAY_NAME)); // actions
                  infoAddPacket.write(Types.VAR_INT, profiles.size()); // length
@@ -204,7 +297,7 @@ index bcafc423e6cacb8b7618af761f16c00883f3b066..727cb4b4aeb2edb9723879d95efcc828
                      infoAddPacket.write(Types.UUID, profile.id()); // uuid
                      infoAddPacket.write(Types.STRING, StringUtil.encodeUuid(profile.id())); // username
                      infoAddPacket.write(Types.PROFILE_PROPERTY_ARRAY, profile.properties()); // properties
-@@ -480,7 +498,7 @@ public final class HudPackets {
+@@ -481,7 +498,7 @@ public final class HudPackets {
                  infoAddPacket.send(BedrockProtocol.class);
  
                  final List<String> names = new ArrayList<>();
@@ -213,7 +306,7 @@ index bcafc423e6cacb8b7618af761f16c00883f3b066..727cb4b4aeb2edb9723879d95efcc828
                      names.add(profile.name());
                  }
  
-@@ -847,4 +865,7 @@ public final class HudPackets {
+@@ -855,4 +872,7 @@ public final class HudPackets {
      private HudPackets() {
      }
  
@@ -246,6 +339,26 @@ index e0da8572243af4b2b77374dcda3bed20e408c254..7b728930be662328bb42dbe259982107
      public boolean containsPlayer(final UUID uuid) {
          return this.playerList.containsKey(uuid);
      }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ScoreboardTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ScoreboardTracker.java
+index a58a11ac0490fae0d5956986b7924ee259efa1d6..c0831d4a7aa43e7c91310988be5ccb7a029140d6 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ScoreboardTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ScoreboardTracker.java
+@@ -78,15 +78,4 @@ public class ScoreboardTracker implements StorableObject {
+         return null;
+     }
+ 
+-    public Pair<ScoreboardObjective, ScoreboardEntry> getEntryForPlayer(final long entityUniqueId) {
+-        for (ScoreboardObjective objective : this.objectives.values()) {
+-            final ScoreboardEntry entry = objective.getEntryForPlayer(entityUniqueId);
+-            if (entry != null) {
+-                return new Pair<>(objective, entry);
+-            }
+-        }
+-
+-        return null;
+-    }
+-
+ }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
 index 43f4097b6a98b36075534ab64a59de469f8100fc..f6e0ffabaa4f2aaa4cb08c2db61ee6d923783de5 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
@@ -399,3 +512,38 @@ index 43f4097b6a98b36075534ab64a59de469f8100fc..f6e0ffabaa4f2aaa4cb08c2db61ee6d9
                          Types.BOOLEAN.read(input);
                          Types.OPTIONAL_TAG.read(input);
                      }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ScoreboardIdentityPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ScoreboardIdentityPacketTest.java
+index 1c19d6dfd44ff2bf375c57ca22830c20e7318bf3..f77b1302025ada7c4cab949a1e8bbb03b5c7f9b9 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/ScoreboardIdentityPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ScoreboardIdentityPacketTest.java
+@@ -31,6 +31,7 @@ import net.raphimc.viabedrock.protocol.storage.PlayerListStorage;
+ import net.raphimc.viabedrock.protocol.storage.ScoreboardTracker;
+ import org.junit.jupiter.api.Test;
+ 
++import java.util.Set;
+ import java.util.UUID;
+ 
+ import static org.junit.jupiter.api.Assertions.*;
+@@ -45,7 +46,8 @@ class ScoreboardIdentityPacketTest {
+         final var players = new PlayerListStorage();
+         when(user.get(ScoreboardTracker.class)).thenReturn(tracker);
+         when(user.get(PlayerListStorage.class)).thenReturn(players);
+-        players.addPlayer(UUID.randomUUID(), 11, "Alex");
++        final UUID alex = UUID.randomUUID();
++        players.addPlayer(alex, 11, "Alex");
+         players.addPlayer(UUID.randomUUID(), 12, "Lee");
+         final var first = new ScoreboardObjective("first", ObjectiveSortOrder.Descending);
+         final var second = new ScoreboardObjective("second", ObjectiveSortOrder.Descending);
+@@ -71,6 +73,12 @@ class ScoreboardIdentityPacketTest {
+             assertThrows(IllegalArgumentException.class, () -> identities(user, 0, 1, 14, 1, 1));
+             assertThrows(IllegalArgumentException.class, () -> identities(user, 0, 1, 14, 0));
+             assertEquals("Alex", first.getEntry(7).javaName());
++            players.addPlayer(alex, 11, "Renamed");
++            for (final var objective : tracker.objectives()) {
++                assertTrue(objective.refreshPlayers(user, Set.of(11L)));
++                assertEquals("Renamed", objective.getEntry(7).javaName());
++                assertFalse(objective.refreshPlayers(user, Set.of(11L)));
++            }
+             identities(user, 1, 2, 14, 0, 16, 0);
+             assertEquals("old", first.getEntry(7).javaName());
+             assertEquals("replacement", second.getEntry(7).javaName());
