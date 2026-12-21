@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 10:31:08 +0100
+Subject: [PATCH] feat(entities): reply to server swings for the local player
+
+The 1.26.70.3 Animate receiver at 0x143ef38f0 dispatches the source
+or zero and the selected hand. Only the local implementation at
+0x1435adf30 sends a new Animate with zero data, a present source
+and the selected hand. Keep the existing offhand experiment check.
+Never reflect unrecognized source strings to the server.
+
+Track both input and server swings. Bedrock starts at tick -1 and
+increments before comparing with the active hand duration at
+0x143782b20. Check half the previous hand duration on a restart,
+including the registered swing duration and the effect precedence
+at 0x14377efd0. This needs the item component reader and local
+player tick path independently of offhand input support.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+index 8ae38b55d97d7cd6b85cd89b53bf5125b10247af..a11b7e693a634bbb673d1e4ec4527f879e6117d5 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+@@ -52,6 +52,8 @@ import net.raphimc.viabedrock.api.model.FlightMovementContext;
+ import net.raphimc.viabedrock.api.model.LastDeathLocation;
+ import net.raphimc.viabedrock.api.model.NativeBlockGeometry;
+ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+@@ -122,6 +124,8 @@ public class ClientPlayerEntity extends PlayerEntity {
+     private GameType gameType;
+     private GameMode javaGameMode;
+     private boolean cancelNextSwingPacket;
++    private HandSlot swingingHand;
++    private int swingTicks;
+     private boolean flightLegacyFriction;
+     private BlockBreakingInfo blockBreakingInfo;
+     private long hoveredActorRuntimeId;
+@@ -167,6 +171,9 @@ public class ClientPlayerEntity extends PlayerEntity {
+     @Override
+     public void tick() {
+         super.tick();
++        if (this.swingingHand != null && ++this.swingTicks >= this.swingDuration()) {
++            this.swingingHand = null;
++        }
+ 
+         this.prevPosition = this.position;
+         this.prevOnGround = this.onGround;
+@@ -255,7 +262,32 @@ public class ClientPlayerEntity extends PlayerEntity {
+         playerAction.sendToServer(BedrockProtocol.class);
+     }
+ 
++    private int swingDuration() {
++        final InventoryTracker inventory = this.user.get(InventoryTracker.class);
++        final var held = this.swingingHand == HandSlot.Offhand ? inventory.getOffhandContainer().getItem(0)
++                : inventory.getInventoryContainer().getSelectedHotbarItem();
++        final int base = this.user.get(ItemRewriter.class).swingDuration(held);
++        final int speed = Math.max(this.effectLevel("minecraft:haste"), this.effectLevel("minecraft:conduit_power"));
++        return speed > 0 ? base - speed : base + 2 * this.effectLevel("minecraft:mining_fatigue");
++    }
++
++    private int effectLevel(final String identifier) {
++        final var effect = this.effects.get(identifier);
++        return effect == null ? 0 : effect.amplifier() + 1;
++    }
++
++    /** The previous hand sets the restart threshold, even if the new swing switches hands. */
++    public boolean startSwing(final HandSlot hand) {
++        if (this.swingingHand != null && this.swingTicks >= 0 && this.swingTicks < this.swingDuration() / 2) {
++            return false;
++        }
++        this.swingingHand = hand;
++        this.swingTicks = -1;
++        return true;
++    }
++
+     public void sendSwingPacketToServer() {
++        this.startSwing(HandSlot.Mainhand);
+         ActorSwingPacketFactory.sendSwing(this.user, this.runtimeId, ActorSwingSource.Attack, HandSlot.Mainhand);
+     }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 03c4b567fbb80a930532351e6ef61c2c9186833a..66e3b2c8930ec538ec0662ec5597f68fb239cf2b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -1073,6 +1073,7 @@ public final class ClientPlayerPackets {
+                 return;
+             }
+ 
++            clientPlayer.startSwing(HandSlot.Mainhand);
+             ActorSwingPacketFactory.writeSwing(wrapper, clientPlayer.runtimeId(), ActorSwingSource.Attack, HandSlot.Mainhand);
+ 
+             if (clientPlayer.blockBreakingInfo() != null) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 33f4aa304faee8095d39af9c84defe00cf3457d2..cffbdabc1a4447a17f0cd3b043b4550db9abbec6 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -58,6 +58,7 @@ import net.raphimc.viabedrock.api.resourcepack.definition.EntityDefinitions;
+ import net.raphimc.viabedrock.api.util.MathUtil;
+ import net.raphimc.viabedrock.api.util.PacketFactory;
+ import net.raphimc.viabedrock.api.util.RegistryUtil;
++import net.raphimc.viabedrock.protocol.ActorSwingPacketFactory;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.PlayerActionPacketFactory;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+@@ -927,7 +928,7 @@ public final class EntityPackets {
+             final AnimatePacketPayload_Action action = AnimatePacketPayload_Action.getByValue(wrapper.read(Types.UNSIGNED_BYTE), AnimatePacketPayload_Action.NoAction); // action
+             final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
+             final float data = wrapper.read(BedrockTypes.FLOAT_LE);
+-            wrapper.read(BedrockTypes.OPTIONAL_STRING); // swing source
++            final String source = wrapper.read(BedrockTypes.OPTIONAL_STRING); // swing source
+             final HandSlot hand = HandSlot.getByValue(wrapper.read(Types.UNSIGNED_BYTE));
+ 
+             final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByRid(entityRuntimeId);
+@@ -950,6 +951,16 @@ public final class EntityPackets {
+                         wrapper.cancel();
+                         return;
+                     }
++                    if (entity instanceof ClientPlayerEntity player) {
++                        if (!player.startSwing(hand)) {
++                            wrapper.cancel();
++                            return;
++                        }
++                        final ActorSwingSource cause = source == null ? ActorSwingSource.None : ActorSwingSource.getByName(source);
++                        if (cause != null) {
++                            ActorSwingPacketFactory.sendSwing(wrapper.user(), entityRuntimeId, cause, hand);
++                        }
++                    }
+                     wrapper.setPacketType(ClientboundPackets26_4.SWING_ANIMATION);
+                     wrapper.write(Types.VAR_INT, hand.getValue()); // hand
+                     wrapper.write(SwingAnimation.TYPE, DEFAULT_SWING_ANIMATION);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
+index 9438f8ebb625b802ac18671f350c77d53795a934..01f581d48da9f14f85033248b218f2769d75f386 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
+@@ -189,6 +189,7 @@ public final class InteractionPackets {
+         }
+ 
+         if (blockUse.held() && use.successful()) {
++            clientPlayer.startSwing(hand);
+             ActorSwingPacketFactory.sendSwing(user, clientPlayer.runtimeId(), use.swingSource(), hand);
+         }
+         final BlockPlacementPrediction prediction = blockPlacementPrediction(inventoryTracker,
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+index c54b85294ae5259aa795d81b57f95a195fa88b78..ddc1ccaa1e3b30bbbc86b4eacbb68702a98385d4 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+@@ -580,6 +580,14 @@ public class ItemRewriter extends StoredObject {
+         return this.items;
+     }
+ 
++    public int swingDuration(final BedrockItem item) {
++        if (item == null || item.isEmpty()) {
++            return 6;
++        }
++        final Integer duration = this.animationData.getOrDefault(this.itemIdentifier(item), ItemAnimationData.EMPTY).swingDurationTicks();
++        return duration != null ? duration : 6;
++    }
++
+     public String itemIdentifier(final int id) {
+         return this.registry.identifier(id);
+     }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java
+index 381a622461e9d2bfd4d477ea383040621969adff..8ffda33cc2b85e4595b5a674ecd4d9cb3f1547c0 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SwingPacketTest.java
+@@ -24,7 +24,15 @@ import com.viaversion.viaversion.api.type.Types;
+ import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.protocol.ActorSwingPacketFactory;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ActorSwingSource;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.HandSlot;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.model.EntityEffect;
++import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
+ import net.raphimc.viabedrock.api.model.entity.LivingEntity;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+@@ -34,6 +42,8 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import org.junit.jupiter.api.Test;
+ import org.mockito.ArgumentCaptor;
+ 
++import java.util.UUID;
++
+ import static org.junit.jupiter.api.Assertions.*;
+ import static org.mockito.Mockito.*;
+ 
+@@ -71,6 +81,45 @@ final class SwingPacketTest {
+         assertTrue(swing(handler.getValue(), user, 0, null).isCancelled());
+     }
+ 
++    @Test
++    void localRepliesKeepTheSourceAndOnlyRestartAfterHalfThePreviousHandsDuration() throws Exception {
++        Class.forName(StructuredDataKey.class.getName());
++        final var protocol = mock(BedrockProtocol.class);
++        EntityPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.ANIMATE), eq(ClientboundPackets26_4.ANIMATE), handler.capture());
++        final var user = mock(UserConnection.class);
++        final var tracker = mock(EntityTracker.class);
++        final var session = mock(GameSessionStorage.class);
++        final var inventory = mock(InventoryTracker.class, RETURNS_DEEP_STUBS);
++        final var items = mock(ItemRewriter.class);
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        when(user.get(GameSessionStorage.class)).thenReturn(session);
++        when(user.get(InventoryTracker.class)).thenReturn(inventory);
++        when(user.get(ItemRewriter.class)).thenReturn(items);
++        when(items.swingDuration(inventory.getOffhandContainer().getItem(0))).thenReturn(10);
++        final var player = new ClientPlayerEntity(user, 7, UUID.randomUUID(), new PlayerAbilities(1, (byte) 0, (byte) 0));
++        when(tracker.getEntityByRid(7)).thenReturn(player);
++        final var haste = new EntityEffect("minecraft:haste", 1, 200, false, false);
++        player.effects().put(haste.identifier(), haste);
++        try (var replies = mockStatic(ActorSwingPacketFactory.class)) {
++            assertTrue(swing(handler.getValue(), user, 1, "interact").isCancelled());
++            when(session.isOffhandParity()).thenReturn(true);
++            assertFalse(swing(handler.getValue(), user, 1, "interact").isCancelled());
++            replies.verify(() -> ActorSwingPacketFactory.sendSwing(user, 7, ActorSwingSource.Interact, HandSlot.Offhand));
++            for (int tick = 0; tick < 4; tick++) {
++                player.tick();
++                assertTrue(swing(handler.getValue(), user, 0, "attack").isCancelled());
++            }
++            player.tick();
++            assertFalse(swing(handler.getValue(), user, 0, null).isCancelled());
++            replies.verify(() -> ActorSwingPacketFactory.sendSwing(user, 7, ActorSwingSource.None, HandSlot.Mainhand));
++            when(tracker.getEntityByRid(7)).thenReturn(mock(LivingEntity.class));
++            assertFalse(swing(handler.getValue(), user, 0, "attack").isCancelled());
++            replies.verifyNoMoreInteractions();
++        }
++    }
++
+     private static PacketWrapperImpl swing(final PacketHandler handler, final UserConnection user, final int hand,
+                                            final String source) throws Exception {
+         final var input = Unpooled.buffer();
