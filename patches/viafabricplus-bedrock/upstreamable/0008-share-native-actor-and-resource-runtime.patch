@@ -111,12 +111,72 @@ index f0ddab2edef4b4ea9db1cc522d4e83279f65a48a..169473fde51d3efec26270e180b4e151
          this.settings = new BedrockSettings();
          this.account = new BedrockAccount(ViaFabricPlus.api().path().resolve("bedrock.json"));
          this.appearances = new BedrockAppearanceStore(ViaFabricPlus.api().path().resolve("bedrock-appearances"));
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/AnimationInput.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/AnimationInput.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..efead915aa21d4d98dfbc6e553a49237829d96a9
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/AnimationInput.java
+@@ -0,0 +1,54 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.appearance;
++
++import com.google.gson.JsonElement;
++import com.google.gson.JsonPrimitive;
++import com.viaversion.viaversion.libs.gson.JsonParser;
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import org.cube.converter.animation.Expression;
++
++import java.io.IOException;
++
++/** Cross the Minecraft and ViaVersion Gson boundary only when loading a resource. */
++final class AnimationInput {
++    private AnimationInput() {}
++
++    static JsonObject document(final JsonElement source) throws IOException {
++        checkDepth(source, 32);
++        return JsonParser.parseString(source.toString()).getAsJsonObject();
++    }
++
++    private static void checkDepth(final JsonElement value, final int remaining) throws IOException {
++        if (remaining < 0) throw new IOException("Animation nesting exceeds limit");
++        if (value.isJsonObject()) {
++            for (final var entry : value.getAsJsonObject().entrySet()) checkDepth(entry.getValue(), remaining - 1);
++        } else if (value.isJsonArray()) {
++            for (final var child : value.getAsJsonArray()) checkDepth(child, remaining - 1);
++        }
++    }
++
++    static BedrockMolang.Program compile(final Expression value) throws IOException {
++        if (value instanceof Expression.Constant constant) return new BedrockMolang.Program(constant.value(), null);
++        return BedrockMolang.Program.parse(new JsonPrimitive(((Expression.Script) value).source()), 0);
++    }
++}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..282000f67638cc565bb2dcd7f1c57e53c758b608
+index 0000000000000000000000000000000000000000..e60b0a603dbb096d29364b127be8667dce43a045
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorAnimation.java
-@@ -0,0 +1,1186 @@
+@@ -0,0 +1,1142 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -160,7 +220,9 @@ index 0000000000000000000000000000000000000000..282000f67638cc565bb2dcd7f1c57e53
 +import java.util.Locale;
 +import java.util.Map;
 +import java.util.Set;
-+import java.util.TreeMap;
++import org.cube.converter.animation.AnimationController;
++import org.cube.converter.animation.AnimationEvents;
++import org.cube.converter.animation.Expression;
 +import java.util.WeakHashMap;
 +import java.util.function.Consumer;
 +import java.util.function.Supplier;
@@ -1094,10 +1156,10 @@ index 0000000000000000000000000000000000000000..282000f67638cc565bb2dcd7f1c57e53
 +
 +    private record Point(float input, float output) {}
 +
-+    private record Variable(BedrockMolang.Program input, List<Point> curve) {
++    private record Variable(BedrockMolang.Program input, AnimationController.Variable definition) {
 +        float sample(final BedrockMolang molang) {
 +            final float value = molang.evaluate(this.input, 0);
-+            return this.curve.isEmpty() ? value : BedrockActorAnimation.curve(this.curve, value);
++            return definition.remap(value);
 +        }
 +    }
 +
@@ -1158,78 +1220,42 @@ index 0000000000000000000000000000000000000000..282000f67638cc565bb2dcd7f1c57e53
 +            boolean deferredEntry) {
 +        static Controller read(final JsonObject definition, final boolean deferredEntry)
 +                throws IOException {
-+            final Map<String, State> states = new LinkedHashMap<>();
-+            final JsonObject source = definition.getAsJsonObject("states");
-+            if (source == null || source.isEmpty() || source.size() > 128)
-+                throw new IOException("Invalid actor controller state count");
-+            for (final var entry : source.entrySet()) {
-+                final JsonObject state = entry.getValue().getAsJsonObject();
-+                final List<Transition> transitions = new ArrayList<>();
-+                if (state.has("transitions"))
-+                    for (final JsonElement transition : state.getAsJsonArray("transitions")) {
-+                        if (transition.getAsJsonObject().size() != 1)
-+                            throw new IOException("Invalid actor controller transition");
-+                        final var target =
-+                                transition.getAsJsonObject().entrySet().iterator().next();
-+                        if (!source.has(target.getKey()))
-+                            throw new IOException(
-+                                    "The actor controller transition target is missing");
-+                        transitions.add(
-+                                new Transition(
-+                                        target.getKey(),
-+                                        BedrockMolang.Program.parse(target.getValue(), 0), target.getValue().getAsString()));
++            try {
++                final var source = AnimationInput.document(definition);
++                final var controller = AnimationController.read(source, 128, 256);
++                final Map<String, State> states = new LinkedHashMap<>();
++                final Set<String> names = new HashSet<>();
++                for (final var entry : controller.states().entrySet()) {
++                    final var state = entry.getValue();
++                    final var events = AnimationEvents.read(source.getAsJsonObject("states")
++                            .getAsJsonObject(entry.getKey()), true, 4096, 600);
++                    final List<Reference> animations = new ArrayList<>();
++                    for (final var ref : state.animations())
++                        animations.add(new Reference(ref.name(), AnimationInput.compile(ref.weight())));
++                    final List<Transition> transitions = new ArrayList<>();
++                    for (final var next : state.transitions()) {
++                        final var condition = next.condition();
++                        final String text = condition instanceof Expression.Script script ? script.source()
++                                : Float.toString(((Expression.Constant) condition).value());
++                        transitions.add(new Transition(next.target(), AnimationInput.compile(condition), text));
 +                    }
-+                final Map<String, Variable> variables = new LinkedHashMap<>();
-+                if (state.has("variables"))
-+                    for (final var variable : state.getAsJsonObject("variables").entrySet()) {
-+                        final JsonObject data = variable.getValue().getAsJsonObject();
-+                        final List<Point> curve = new ArrayList<>();
-+                        if (data.has("remap_curve"))
-+                            for (final var point : data.getAsJsonObject("remap_curve").entrySet()) {
-+                                final float input = Float.parseFloat(point.getKey()),
-+                                        output = point.getValue().getAsFloat();
-+                                if (!Float.isFinite(input) || !Float.isFinite(output))
-+                                    throw new IOException("Invalid actor variable curve");
-+                                curve.add(new Point(input, output));
-+                            }
-+                        curve.sort(Comparator.comparingDouble(Point::input));
-+                        for (int index = 1; index < curve.size(); index++)
-+                            if (curve.get(index).input == curve.get(index - 1).input)
-+                                throw new IOException("Duplicate actor variable curve point");
-+                        variables.put(
-+                                variable.getKey(),
-+                                new Variable(
-+                                        BedrockMolang.Program.parse(data.get("input"), 0),
-+                                        List.copyOf(curve)));
++                    final Map<String, Variable> variables = new LinkedHashMap<>();
++                    for (final var variable : state.variables().entrySet()) {
++                        final var data = variable.getValue();
++                        variables.put(variable.getKey(), new Variable(AnimationInput.compile(data.input()), data));
 +                    }
-+                states.put(
-+                        entry.getKey(),
-+                        new State(
-+                                references(state.get("animations")),
-+                                List.copyOf(transitions),
-+                                programs(state.get("on_entry")),
-+                                programs(state.get("on_exit")),
-+                                BedrockAnimationSound.entries(state.get("sound_effects")),
-+                                BedrockAnimationParticle.entries(state.get("particle_effects")),
-+                                Collections.unmodifiableMap(variables),
-+                                blend(state.get("blend_transition")),
-+                                state.has("blend_via_shortest_path")
-+                                        && state.get("blend_via_shortest_path").getAsBoolean()));
++                    names.addAll(variables.keySet());
++                    final float duration = state.blend();
++                    if (duration > 600) throw new IOException("Invalid actor transition duration");
++                    states.put(entry.getKey(), new State(List.copyOf(animations), List.copyOf(transitions),
++                            scriptLines(state.entry()), scriptLines(state.exit()), BedrockAnimationSound.from(events),
++                            BedrockAnimationParticle.from(events), Collections.unmodifiableMap(variables),
++                            duration == 0 ? List.of() : List.of(new Point(0, 1), new Point(duration, 0)), state.shortestPath()));
++                }
++                return new Controller(controller.initial(), Map.copyOf(states), Set.copyOf(names), deferredEntry);
++            } catch (RuntimeException invalid) {
++                throw new IOException("Invalid animation controller", invalid);
 +            }
-+            final String declared =
-+                    definition.has("initial_state")
-+                            ? definition.get("initial_state").getAsString()
-+                            : "default";
-+            if (states.isEmpty())
-+                throw new IOException("The actor controller has no states");
-+            // Native falls back to state 0, the alphabetically first state name, when the initial state does not
-+            // exist: Dedicated Server 1.26.66.1 logs "state absent not found - defaulting to using state 0".
-+            // The Hive's Murder Mystery bux_store controller declares neither initial_state nor a default state.
-+            final String initial = states.containsKey(declared) ? declared : new TreeMap<>(states).firstKey();
-+            final Set<String> variables = new HashSet<>();
-+            states.values().forEach(state -> variables.addAll(state.variables.keySet()));
-+            return new Controller(
-+                    initial, Map.copyOf(states), Set.copyOf(variables), deferredEntry);
 +        }
 +    }
 +
@@ -1250,16 +1276,6 @@ index 0000000000000000000000000000000000000000..282000f67638cc565bb2dcd7f1c57e53
 +            if (comparison == 0) comparison = Integer.compare(value, threshold[index]);
 +        }
 +        return comparison >= 0;
-+    }
-+
-+    private static List<Point> blend(final JsonElement definition) throws IOException {
-+        if (definition == null) return List.of();
-+        if (!definition.isJsonPrimitive() || !definition.getAsJsonPrimitive().isNumber())
-+            throw new IOException("Invalid actor transition blend");
-+        final float duration = definition.getAsFloat();
-+        if (!Float.isFinite(duration) || duration < 0 || duration > 600)
-+            throw new IOException("Invalid actor transition duration");
-+        return duration == 0 ? List.of() : List.of(new Point(0, 1), new Point(duration, 0));
 +    }
 +
 +    private static Map<String, String> checkedAliases(final Map<String, String> aliases, final String kind)
@@ -2044,10 +2060,10 @@ index 0000000000000000000000000000000000000000..0d7b18dfd6dabedc805d0d5e8b0b4779
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAnimationParticle.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAnimationParticle.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..27643d91e3f2766006343dce676c3c334dce3919
+index 0000000000000000000000000000000000000000..d1b059d52a850993bac7084705d37d936c7de268
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAnimationParticle.java
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,49 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -2071,11 +2087,10 @@ index 0000000000000000000000000000000000000000..27643d91e3f2766006343dce676c3c33
 +
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
-+import com.google.gson.JsonElement;
++import org.cube.converter.animation.AnimationEvents;
++import java.util.List;
 +import java.io.IOException;
 +import java.util.ArrayList;
-+import java.util.Comparator;
-+import java.util.List;
 +
 +/** Particle declarations in stable timeline or controller entry order. */
 +public record BedrockAnimationParticle(float time, String effect, String locator, boolean attached,
@@ -2090,56 +2105,20 @@ index 0000000000000000000000000000000000000000..27643d91e3f2766006343dce676c3c33
 +        public BedrockAnimationParticle declaration() { return this.declaration; }
 +    }
 +
-+    static List<BedrockAnimationParticle> timeline(final JsonElement declared) throws IOException {
-+        if (declared == null) return List.of();
-+        if (!declared.isJsonObject() || declared.getAsJsonObject().size() > 4096)
-+            throw new IOException("Invalid animation particle timeline");
++    static List<BedrockAnimationParticle> from(final AnimationEvents events) throws IOException {
 +        final List<BedrockAnimationParticle> result = new ArrayList<>();
-+        try {
-+            for (final var entry : declared.getAsJsonObject().entrySet()) {
-+                final float time = Float.parseFloat(entry.getKey());
-+                if (!Float.isFinite(time) || time < 0 || time > 600) throw new IOException("Invalid particle event time");
-+                if (entry.getValue().isJsonArray()) {
-+                    for (final var value : entry.getValue().getAsJsonArray()) add(result, time, value);
-+                } else add(result, time, entry.getValue());
-+            }
-+            result.sort(Comparator.comparingDouble(BedrockAnimationParticle::time));
-+            return List.copyOf(result);
-+        } catch (RuntimeException invalid) { throw new IOException("Invalid animation particle declaration", invalid); }
-+    }
-+
-+    static List<BedrockAnimationParticle> entries(final JsonElement declared) throws IOException {
-+        if (declared == null) return List.of();
-+        if (!declared.isJsonArray() || declared.getAsJsonArray().size() > 4096)
-+            throw new IOException("Invalid controller particle list");
-+        final List<BedrockAnimationParticle> result = new ArrayList<>();
-+        try {
-+            for (final var value : declared.getAsJsonArray()) add(result, 0, value);
-+            return List.copyOf(result);
-+        } catch (RuntimeException invalid) { throw new IOException("Invalid controller particle declaration", invalid); }
-+    }
-+
-+    private static void add(final List<BedrockAnimationParticle> result, final float time, final JsonElement value) throws IOException {
-+        if (!value.isJsonObject() || result.size() >= 4096) throw new IOException("Invalid animation particle entry");
-+        final var object = value.getAsJsonObject();
-+        result.add(new BedrockAnimationParticle(time, name(object.get("effect")), name(object.get("locator")),
-+                !object.has("bind_to_actor") || object.get("bind_to_actor").getAsBoolean(),
-+                BedrockMolang.Program.parse(object.get("pre_effect_script"), 0)));
-+    }
-+
-+    private static String name(final JsonElement value) throws IOException {
-+        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) return "";
-+        final String name = value.getAsString();
-+        if (name.length() > 512 || name.indexOf('\0') >= 0) throw new IOException("Invalid particle event name");
-+        return name;
++        for (final var particle : events.particles())
++            result.add(new BedrockAnimationParticle(particle.time(), particle.effect(), particle.locator(),
++                    particle.attached(), AnimationInput.compile(particle.initialization())));
++        return List.copyOf(result);
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAnimationSound.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAnimationSound.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e834bb344ef2b7a5802e42957f04defa962e4d1c
+index 0000000000000000000000000000000000000000..4640c66c1d2e3273181a2d92f8ffd0e95119da02
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAnimationSound.java
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,33 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -2163,64 +2142,14 @@ index 0000000000000000000000000000000000000000..e834bb344ef2b7a5802e42957f04defa
 +
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
-+import com.google.gson.JsonElement;
-+import com.google.gson.JsonObject;
-+
-+import java.io.IOException;
-+import java.util.ArrayList;
-+import java.util.Comparator;
++import org.cube.converter.animation.AnimationEvents;
 +import java.util.List;
 +
 +/** Alias and locator declarations in timeline or controller entry order. */
 +public record BedrockAnimationSound(float time, String effect, String locator) {
-+    static List<BedrockAnimationSound> read(final JsonElement declared) throws IOException {
-+        if (declared == null) return List.of();
-+        if (!declared.isJsonObject() || declared.getAsJsonObject().size() > 4096)
-+            throw new IOException("Invalid animation sound timeline");
-+        final List<BedrockAnimationSound> entries = new ArrayList<>();
-+        try {
-+            for (final var entry : declared.getAsJsonObject().entrySet()) {
-+                final float time = Float.parseFloat(entry.getKey());
-+                if (!Float.isFinite(time) || time < 0 || time > 600)
-+                    throw new IOException("Invalid animation sound time");
-+                final var value = entry.getValue();
-+                if (value.isJsonArray()) {
-+                    for (final JsonElement sound : value.getAsJsonArray()) add(entries, time, sound);
-+                } else add(entries, time, value);
-+            }
-+        } catch (RuntimeException invalid) {
-+            throw new IOException("Invalid animation sound declaration", invalid);
-+        }
-+        entries.sort(Comparator.comparingDouble(BedrockAnimationSound::time));
-+        return List.copyOf(entries);
-+    }
-+
-+    static List<BedrockAnimationSound> entries(final JsonElement declared) throws IOException {
-+        if (declared == null) return List.of();
-+        if (!declared.isJsonArray() || declared.getAsJsonArray().size() > 4096)
-+            throw new IOException("Invalid controller sound list");
-+        final List<BedrockAnimationSound> entries = new ArrayList<>();
-+        try {
-+            for (final JsonElement value : declared.getAsJsonArray()) add(entries, 0, value);
-+        } catch (RuntimeException invalid) {
-+            throw new IOException("Invalid controller sound declaration", invalid);
-+        }
-+        return List.copyOf(entries);
-+    }
-+
-+    private static void add(final List<BedrockAnimationSound> entries, final float time, final JsonElement value)
-+            throws IOException {
-+        if (!value.isJsonObject() || entries.size() >= 4096)
-+            throw new IOException("Invalid animation sound entry");
-+        final JsonObject object = value.getAsJsonObject();
-+        entries.add(new BedrockAnimationSound(time, name(object.get("effect")), name(object.get("locator"))));
-+    }
-+
-+    private static String name(final JsonElement value) throws IOException {
-+        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()) return "";
-+        final String name = value.getAsString();
-+        if (name.length() > 512 || name.indexOf('\0') >= 0) throw new IOException("Invalid animation sound name");
-+        return name;
++    static List<BedrockAnimationSound> from(final AnimationEvents events) {
++        return events.sounds().stream().map(sound ->
++                new BedrockAnimationSound(sound.time(), sound.effect(), sound.locator())).toList();
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAppearanceStore.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAppearanceStore.java
@@ -2238,10 +2167,10 @@ index 99a11146aa814992931a0b5e9d6d05df7f3b53dd..ecb558c3ea26685434e48dc156e75b31
                  List.of(), List.of(), false, "False", "");
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBoneAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBoneAnimation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7f476237c2495494ffda4d805cee946d502dad20
+index 0000000000000000000000000000000000000000..50920108781bcaa68fc1965a027801b32edb00ac
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBoneAnimation.java
-@@ -0,0 +1,624 @@
+@@ -0,0 +1,431 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -2265,15 +2194,19 @@ index 0000000000000000000000000000000000000000..7f476237c2495494ffda4d805cee946d
 +
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
-+import com.google.gson.JsonElement;
++import com.google.gson.JsonPrimitive;
++import org.cube.converter.animation.AnimationClip;
++import org.cube.converter.animation.AnimationTiming;
++import org.cube.converter.animation.BoneTrack;
++import org.cube.converter.animation.ChannelSampler;
++import org.cube.converter.animation.Expression;
 +import com.google.gson.JsonObject;
 +
 +import java.io.IOException;
-+import org.joml.Matrix3f;
 +import org.joml.Vector3f;
 +import java.util.ArrayList;
 +import java.util.Collections;
-+import java.util.Comparator;
++import java.util.HashMap;
 +import java.util.HashSet;
 +import java.util.LinkedHashMap;
 +import java.util.List;
@@ -2344,95 +2277,33 @@ index 0000000000000000000000000000000000000000..7f476237c2495494ffda4d805cee946d
 +
 +    public static BedrockBoneAnimation parse(final JsonObject animation) throws IOException {
 +        try {
-+            final JsonObject definitions = animation.has("bones")
-+                    ? animation.getAsJsonObject("bones") : new JsonObject();
-+            if (definitions.size() > 256)
-+                throw new IOException("Invalid animation bone count");
++            final var clip = AnimationClip.read(AnimationInput.document(animation), 256, 4096, 4096, 600);
++            final var timing = clip.timing();
++            final float length = timing.duration() == null && clip.length() == 0 ? 1 : clip.length();
++            if (length <= 0) throw new IOException("Invalid animation length");
 +            final Map<String, Bone> bones = new LinkedHashMap<>();
-+            final List<TimelineEntry> timeline = TimelineEntry.parse(animation.get("timeline"));
-+            final List<BedrockAnimationSound> sounds = BedrockAnimationSound.read(animation.get("sound_effects"));
-+            final var particles = BedrockAnimationParticle.timeline(animation.get("particle_effects"));
-+            float end = Math.max(
-+                    timeline.isEmpty() ? 0 : timeline.getLast().time,
-+                    sounds.isEmpty() ? 0 : sounds.getLast().time());
-+            end = Math.max(end, particles.isEmpty() ? 0 : particles.getLast().time());
-+            for (final var entry : definitions.entrySet()) {
-+                final JsonObject definition = entry.getValue().getAsJsonObject();
-+                final JsonObject relative = definition.getAsJsonObject("relative_to");
-+                if (relative != null
-+                        && (relative.size() != 1
-+                                || !relative.has("rotation")
-+                                || !"entity".equals(relative.get("rotation").getAsString())))
-+                    throw new IOException("Invalid animation rotation space");
-+                final Channel position = Channel.parse(definition.get("position"), ZERO);
-+                final Channel rotation = Channel.parse(definition.get("rotation"), ZERO);
-+                final Channel scale = Channel.parse(definition.get("scale"), ONE);
-+                bones.put(entry.getKey(), new Bone(position, rotation, scale, relative != null));
-+                end =
-+                        Math.max(
-+                                end,
-+                                Math.max(position.end(), Math.max(rotation.end(), scale.end())));
++            for (final var entry : clip.bones().entrySet()) {
++                final var bone = entry.getValue();
++                bones.put(entry.getKey(), new Bone(new Channel(bone.position()), new Channel(bone.rotation()),
++                        new Channel(bone.scale()), bone.entityRelative()));
 +            }
-+            final float length =
-+                    animation.has("animation_length")
-+                            ? animation.get("animation_length").getAsFloat()
-+                            : (end > 0 ? end : 1);
-+            if (!Float.isFinite(length) || length <= 0 || length > 600)
-+                throw new IOException("Invalid animation length");
-+            final JsonElement looping = animation.get("loop");
-+            final boolean hold =
-+                    looping != null && "hold_on_last_frame".equals(looping.getAsString());
-+            final boolean loop = looping != null && !hold && looping.getAsBoolean();
-+            return new BedrockBoneAnimation(
-+                    length,
-+                    loop,
-+                    hold,
-+                    animation.has("override_previous_animation")
-+                            && animation.get("override_previous_animation").getAsBoolean(),
-+                    Map.copyOf(bones),
-+                    BedrockMolang.Program.parse(animation.get("blend_weight"), 1),
-+                    animation.has("anim_time_update")
-+                            ? BedrockMolang.Program.parse(animation.get("anim_time_update"), 0)
-+                            : null,
-+                    BedrockMolang.Program.parse(animation.get("start_delay"), 0),
-+                    BedrockMolang.Program.parse(animation.get("loop_delay"), 0),
-+                    timeline,
-+                    sounds, particles);
++            final List<TimelineEntry> timeline = new ArrayList<>();
++            for (final var script : clip.events().scripts())
++                TimelineEntry.add(timeline, script.time(), new JsonPrimitive(script.source()));
++            return new BedrockBoneAnimation(length, timing.loop() == AnimationTiming.Loop.REPEAT,
++                    timing.loop() == AnimationTiming.Loop.HOLD, timing.overridePrevious(), Map.copyOf(bones),
++                    AnimationInput.compile(timing.weight()),
++                    timing.timeUpdate() == null ? null : AnimationInput.compile(timing.timeUpdate()),
++                    AnimationInput.compile(timing.startDelay()), AnimationInput.compile(timing.loopDelay()),
++                    List.copyOf(timeline), BedrockAnimationSound.from(clip.events()), BedrockAnimationParticle.from(clip.events()));
 +        } catch (RuntimeException e) {
 +            throw new IOException("Invalid Bedrock bone animation", e);
 +        }
 +    }
 +
 +    private record TimelineEntry(float time, BedrockMolang.Program script) {
-+        private static List<TimelineEntry> parse(final JsonElement json) throws IOException {
-+            if (json == null) return List.of();
-+            if (!json.isJsonObject() || json.getAsJsonObject().size() > 4096)
-+                throw new IOException("Invalid animation timeline");
-+            final List<TimelineEntry> entries = new ArrayList<>();
-+            for (final var entry : json.getAsJsonObject().entrySet()) {
-+                final float time = Float.parseFloat(entry.getKey());
-+                if (!Float.isFinite(time) || time < 0 || time > 600)
-+                    throw new IOException("Invalid animation event time");
-+                final JsonElement value = entry.getValue();
-+                if (value.isJsonArray()) {
-+                    for (final JsonElement script : value.getAsJsonArray())
-+                        add(entries, time, script);
-+                } else add(entries, time, value);
-+            }
-+            // The target normalizes entries with a stable sort, including equal numeric keys.
-+            entries.sort(Comparator.comparingDouble(TimelineEntry::time));
-+            return List.copyOf(entries);
-+        }
-+
-+        private static void add(
-+                final List<TimelineEntry> entries, final float time, final JsonElement script)
++        private static void add(final List<TimelineEntry> entries, final float time, final JsonPrimitive script)
 +                throws IOException {
-+            if (entries.size() >= 4096)
-+                throw new IOException("Too many animation timeline scripts");
-+            if (script.isJsonObject())
-+                throw new IOException("This animation needs named actor event playback");
-+            if (!script.isJsonPrimitive() || !script.getAsJsonPrimitive().isString())
-+                throw new IOException("Invalid animation timeline script");
 +            final BedrockMolang.Program program;
 +            try {
 +                program = BedrockMolang.Program.parse(script, 0);
@@ -2689,180 +2560,45 @@ index 0000000000000000000000000000000000000000..7f476237c2495494ffda4d805cee946d
 +            return next.blend(this, fraction);
 +        }
 +
-+        private Vector catmull(
-+                final Vector before, final Vector next, final Vector after, final float t) {
-+            return new Vector(
-+                    catmull(before.x, this.x, next.x, after.x, t),
-+                    catmull(before.y, this.y, next.y, after.y, t),
-+                    catmull(before.z, this.z, next.z, after.z, t));
-+        }
-+
-+        private static float catmull(
-+                final float a, final float b, final float c, final float d, final float t) {
-+            return 0.5F
-+                    * ((2 * b)
-+                            + (-a + c) * t
-+                            + (2 * a - 5 * b + 4 * c - d) * t * t
-+                            + (-a + 3 * b - 3 * c + d) * t * t * t);
-+        }
 +    }
 +
 +    private record Bone(Channel position, Channel rotation, Channel scale, boolean entityRelativeRotation) {}
 +
-+    /** One axis of a rotation list such as [{"y": a}, {"x": b}], applied in order. */
-+    private record Step(char axis, BedrockMolang.Program angle) {}
++    private static final class Channel {
++        private final BoneTrack.Channel track;
++        private final Map<Expression, BedrockMolang.Program> programs = new HashMap<>();
 +
-+    private record Components(
-+            BedrockMolang.Program x,
-+            BedrockMolang.Program y,
-+            BedrockMolang.Program z,
-+            Vector fallback,
-+            List<Step> steps) {
-+        private Components(final BedrockMolang.Program x, final BedrockMolang.Program y, final BedrockMolang.Program z,
-+                           final Vector fallback) {
-+            this(x, y, z, fallback, null);
++        private Channel(final BoneTrack.Channel track) throws IOException {
++            this.track = track;
++            for (final var frame : track.frames()) {
++                compile(frame.pre());
++                if (frame.pre() != frame.post()) compile(frame.post());
++            }
 +        }
 +
-+        private static Components parse(final JsonElement json, final Vector fallback)
-+                throws IOException {
-+            if (json == null) return new Components(null, null, null, fallback);
-+            if (json.isJsonArray() && !json.getAsJsonArray().isEmpty() && json.getAsJsonArray().get(0).isJsonObject()) {
-+                // The vanilla squid rotates its body as a list of single-axis rotations, each applied after the previous
-+                // one, like Java's SquidRenderer rotations.
-+                final List<Step> steps = new ArrayList<>();
-+                for (final var element : json.getAsJsonArray()) {
-+                    if (!element.isJsonObject() || element.getAsJsonObject().size() != 1)
-+                        throw new IOException("Invalid animation rotation step");
-+                    final var entry = element.getAsJsonObject().entrySet().iterator().next();
-+                    final char axis = entry.getKey().length() == 1 ? entry.getKey().charAt(0) : '?';
-+                    if (axis != 'x' && axis != 'y' && axis != 'z') throw new IOException("Invalid animation rotation axis");
-+                    steps.add(new Step(axis, BedrockMolang.Program.parse(entry.getValue(), 0)));
-+                }
-+                return new Components(null, null, null, fallback, List.copyOf(steps));
++        private void compile(final BoneTrack.Value value) throws IOException {
++            if (value instanceof BoneTrack.Components vector) {
++                compile(vector.x());
++                compile(vector.y());
++                compile(vector.z());
++            } else if (value instanceof BoneTrack.Rotations rotations) {
++                for (final var step : rotations.steps()) compile(step.angle());
 +            }
-+            if (json.isJsonArray()) {
-+                final var values = json.getAsJsonArray();
-+                if (values.size() != 1 && values.size() != 3)
-+                    throw new IOException("Invalid animation vector");
-+                return new Components(
-+                        BedrockMolang.Program.parse(values.get(0), fallback.x),
-+                        BedrockMolang.Program.parse(
-+                                values.get(values.size() == 1 ? 0 : 1), fallback.y),
-+                        BedrockMolang.Program.parse(
-+                                values.get(values.size() == 1 ? 0 : 2), fallback.z),
-+                        fallback);
-+            }
-+            final var scalar = BedrockMolang.Program.parse(json, fallback.x);
-+            return new Components(scalar, scalar, scalar, fallback);
 +        }
 +
-+        private Vector evaluate(final BedrockMolang molang, final Vector current) {
-+            if (this.steps != null) {
-+                final Matrix3f rotation = new Matrix3f();
-+                for (final Step step : this.steps) {
-+                    final float degrees = molang.evaluate(step.angle, switch (step.axis) {
-+                        case 'x' -> current.x; case 'y' -> current.y; default -> current.z;
-+                    });
-+                    final float radians = (float) Math.toRadians(degrees);
-+                    switch (step.axis) {
-+                        case 'x' -> rotation.rotateX(radians);
-+                        case 'y' -> rotation.rotateY(radians);
-+                        default -> rotation.rotateZ(radians);
-+                    }
-+                }
-+                // Bones apply rotations as Z, then Y, then X, so the composed rotation becomes those Euler angles.
-+                final Vector3f euler = rotation.getEulerAnglesZYX(new Vector3f());
-+                return new Vector((float) Math.toDegrees(euler.x), (float) Math.toDegrees(euler.y), (float) Math.toDegrees(euler.z));
-+            }
-+            return new Vector(
-+                    this.x == null ? this.fallback.x : molang.evaluate(this.x, current.x),
-+                    this.y == null ? this.fallback.y : molang.evaluate(this.y, current.y),
-+                    this.z == null ? this.fallback.z : molang.evaluate(this.z, current.z));
-+        }
-+    }
-+
-+    private record Keyframe(float time, Components pre, Components post, boolean catmull) {}
-+
-+    private record Channel(List<Keyframe> keyframes) {
-+        private static Channel parse(final JsonElement json, final Vector fallback)
-+                throws IOException {
-+            if (json == null || !json.isJsonObject()) {
-+                final Components value = Components.parse(json, fallback);
-+                return new Channel(List.of(new Keyframe(0, value, value, false)));
-+            }
-+            final List<Keyframe> frames = new ArrayList<>();
-+            for (final var entry : json.getAsJsonObject().entrySet()) {
-+                final float time = Float.parseFloat(entry.getKey());
-+                if (!Float.isFinite(time) || time < 0 || time > 600)
-+                    throw new IOException("Invalid animation key time");
-+                Components pre, post;
-+                boolean catmull = false;
-+                if (entry.getValue().isJsonObject()) {
-+                    final JsonObject frame = entry.getValue().getAsJsonObject();
-+                    if (!frame.has("pre") && !frame.has("post"))
-+                        throw new IOException("Empty animation keyframe");
-+                    pre =
-+                            Components.parse(
-+                                    frame.has("pre") ? frame.get("pre") : frame.get("post"),
-+                                    fallback);
-+                    post =
-+                            Components.parse(
-+                                    frame.has("post") ? frame.get("post") : frame.get("pre"),
-+                                    fallback);
-+                    final String mode =
-+                            frame.has("lerp_mode")
-+                                    ? frame.get("lerp_mode").getAsString()
-+                                    : "linear";
-+                    if (!mode.equals("linear") && !mode.equals("catmullrom"))
-+                        throw new IOException("Unknown animation interpolation");
-+                    catmull = mode.equals("catmullrom");
-+                } else pre = post = Components.parse(entry.getValue(), fallback);
-+                frames.add(new Keyframe(time, pre, post, catmull));
-+            }
-+            if (frames.isEmpty() || frames.size() > 4096)
-+                throw new IOException("Invalid animation keyframe count");
-+            frames.sort(Comparator.comparingDouble(Keyframe::time));
-+            for (int index = 1; index < frames.size(); index++) {
-+                if (frames.get(index).time == frames.get(index - 1).time)
-+                    throw new IOException("Duplicate animation key time");
-+            }
-+            return new Channel(List.copyOf(frames));
-+        }
-+
-+        private float end() {
-+            return this.keyframes.getLast().time;
++        private void compile(final Expression value) throws IOException {
++            if (value instanceof Expression.Script && !programs.containsKey(value))
++                programs.put(value, AnimationInput.compile(value));
 +        }
 +
 +        private Vector sample(final float time, final BedrockMolang molang, final Vector current) {
-+            if (time < this.keyframes.getFirst().time) {
-+                molang.keyFrameLerpTime(0F);
-+                return this.keyframes.getFirst().pre.evaluate(molang, current);
-+            }
-+            // Search sorted times so dense native emotes do not scan every keyframe per frame.
-+            int low = 0, high = this.keyframes.size();
-+            while (low < high) {
-+                final int middle = (low + high) >>> 1;
-+                if (this.keyframes.get(middle).time <= time) low = middle + 1;
-+                else high = middle;
-+            }
-+            final int previousIndex = low - 1;
-+            final Keyframe previous = this.keyframes.get(previousIndex);
-+            final Keyframe next = low == this.keyframes.size() ? null : this.keyframes.get(low);
-+            // Keyframe expressions read the segment's interpolation fraction as query.key_frame_lerp_time.
-+            final float fraction = next == null ? 0F : (time - previous.time) / (next.time - previous.time);
-+            molang.keyFrameLerpTime(fraction);
-+            final Vector value = previous.post.evaluate(molang, current);
-+            if (next == null || time == previous.time) return value;
-+            final Vector nextValue = next.pre.evaluate(molang, current);
-+            if (!previous.catmull && !next.catmull) return value.interpolate(nextValue, fraction);
-+            final Vector before =
-+                    this.keyframes.get(Math.max(0, previousIndex - 1)).post.evaluate(molang, current);
-+            final Vector after =
-+                    this.keyframes
-+                            .get(Math.min(this.keyframes.size() - 1, low + 1))
-+                            .pre
-+                            .evaluate(molang, current);
-+            return value.catmull(before, nextValue, after, fraction);
++            final var result = ChannelSampler.sample(track, time, new Vector3f(current.x, current.y, current.z),
++                    (expression, component, fraction) -> {
++                        molang.keyFrameLerpTime(fraction);
++                        return expression instanceof Expression.Constant constant ? constant.value()
++                                : molang.evaluate(programs.get(expression), component);
++                    });
++            return new Vector(result.x, result.y, result.z);
 +        }
 +    }
 +}
@@ -3557,7 +3293,7 @@ index 0000000000000000000000000000000000000000..4d80c5c401962b6c64162b97713805a5
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0412eca3dec797e9543ef662edd4cf2254c31450
+index 0000000000000000000000000000000000000000..14822c85987e5fff538451df5d071aa715d7ef20
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockMolang.java
 @@ -0,0 +1,468 @@
@@ -3647,7 +3383,7 @@ index 0000000000000000000000000000000000000000..0412eca3dec797e9543ef662edd4cf22
 +    private static final Object NO_QUERY = new Object();
 +    private final BedrockMolangVariables variables = new BedrockMolangVariables();
 +    private float time, elapsed, delta;
-+    /** Target query.key_frame_lerp_time (0x142cbfb40) reads the keyframe interpolation time the animation sets. */
++    /** Expose the current segment fraction to keyframe expressions. */
 +    private float keyFrameLerpTime;
 +    private MoLangEngine.Evaluation evaluation;
 +    // Particles evaluate a billboard group every frame, and a new group evaluator copied the scope each time.
@@ -12897,10 +12633,10 @@ index 0000000000000000000000000000000000000000..ef9dfd2afe05d2a7615499ad094c03cd
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAnimationParticleTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAnimationParticleTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f675f1c411cc33a9517a66e2f36008d840beb354
+index 0000000000000000000000000000000000000000..cbcdfbd5c7994787cdc372c19a3d5c8ad1cd0cef
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAnimationParticleTest.java
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,131 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -12929,6 +12665,7 @@ index 0000000000000000000000000000000000000000..f675f1c411cc33a9517a66e2f36008d8
 +import com.google.gson.JsonArray;
 +import com.google.gson.JsonObject;
 +import com.google.gson.JsonParser;
++import org.cube.converter.animation.AnimationEvents;
 +import org.junit.jupiter.api.Test;
 +
 +import java.io.IOException;
@@ -12986,11 +12723,15 @@ index 0000000000000000000000000000000000000000..f675f1c411cc33a9517a66e2f36008d8
 +        assertEquals(3.5F, BedrockBoneAnimation.parse(definition).length());
 +        for (final float time : new float[] {-1, Float.NaN, Float.POSITIVE_INFINITY, 601}) {
 +            final var events = new JsonObject(); events.add(Float.toString(time), new JsonObject());
-+            assertThrows(IOException.class, () -> BedrockAnimationParticle.timeline(events));
++            final var animation = new JsonObject();
++            animation.add("particle_effects", events);
++            assertThrows(IOException.class, () -> BedrockBoneAnimation.parse(animation));
 +        }
 +        final var entries = new JsonArray();
 +        for (int index = 0; index < 4097; index++) entries.add(new JsonObject());
-+        assertThrows(IOException.class, () -> BedrockAnimationParticle.entries(entries));
++        final var state = new JsonObject();
++        state.add("particle_effects", entries);
++        assertThrows(IllegalArgumentException.class, () -> AnimationEvents.read(AnimationInput.document(state), true, 4096, 600));
 +    }
 +
 +    @Test
@@ -13029,10 +12770,10 @@ index 0000000000000000000000000000000000000000..f675f1c411cc33a9517a66e2f36008d8
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAnimationSoundTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAnimationSoundTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a11929bf025047942d4e9e02bf2d33e399c088e
+index 0000000000000000000000000000000000000000..bbfbba636941dede435f3578e5fe2048f08fdafb
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockAnimationSoundTest.java
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,171 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -13061,6 +12802,7 @@ index 0000000000000000000000000000000000000000..5a11929bf025047942d4e9e02bf2d33e
 +import com.google.gson.JsonArray;
 +import com.google.gson.JsonObject;
 +import com.google.gson.JsonParser;
++import org.cube.converter.animation.AnimationEvents;
 +import org.junit.jupiter.api.Test;
 +import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 +
@@ -13080,19 +12822,22 @@ index 0000000000000000000000000000000000000000..5a11929bf025047942d4e9e02bf2d33e
 +            sound.addProperty("effect", Integer.toString(index));
 +            effects.add((index % 2 == 0 ? "0.5" : "0.25") + "0".repeat(index), sound);
 +        }
-+        final var events = BedrockAnimationSound.read(effects);
++        final var animation = new JsonObject();
++        animation.add("sound_effects", effects);
++        final var events = BedrockAnimationSound.from(AnimationEvents.read(AnimationInput.document(animation), false, 4096, 600));
 +        assertEquals(List.of(1, 3, 5, 0, 2, 4), events.stream().map(sound -> Integer.parseInt(sound.effect())).toList());
 +        assertThrows(UnsupportedOperationException.class, () -> events.clear());
 +        final JsonObject invalid = new JsonObject();
++        animation.add("sound_effects", invalid);
 +        for (final float time : new float[] {-1, Float.NaN, Float.POSITIVE_INFINITY, 601}) {
 +            invalid.add(Float.toString(time), new JsonObject());
-+            assertThrows(IOException.class, () -> BedrockAnimationSound.read(invalid));
++            assertThrows(IOException.class, () -> BedrockBoneAnimation.parse(animation));
 +            invalid.remove(Float.toString(time));
 +        }
 +        final JsonArray excessive = new JsonArray();
 +        for (int index = 0; index < 4097; index++) excessive.add(new JsonObject());
 +        invalid.add("0", excessive);
-+        assertThrows(IOException.class, () -> BedrockAnimationSound.read(invalid));
++        assertThrows(IOException.class, () -> BedrockBoneAnimation.parse(animation));
 +    }
 +
 +    @Test
@@ -13202,10 +12947,10 @@ index 0000000000000000000000000000000000000000..5a11929bf025047942d4e9e02bf2d33e
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBoneAnimationTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBoneAnimationTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..329beb6ed8e6dc61f92d1678e5a82ad2e3beee76
+index 0000000000000000000000000000000000000000..2b8b6f992a866a8e0ac1347e7a574b0f5a5e315f
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBoneAnimationTest.java
-@@ -0,0 +1,522 @@
+@@ -0,0 +1,532 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -13248,6 +12993,16 @@ index 0000000000000000000000000000000000000000..329beb6ed8e6dc61f92d1678e5a82ad2
 +final class BedrockBoneAnimationTest {
 +    private static BedrockBoneAnimation animation(final String json) throws IOException {
 +        return BedrockBoneAnimation.parse(JsonParser.parseString(json).getAsJsonObject());
++    }
++
++    @Test
++    void compiledChannelsUseActorQueriesOnBothSidesOfAJump() throws Exception {
++        final var playback = animation("""
++                {"animation_length":2,"bones":{"head":{"position":{
++                  "0":0,"1":{"pre":"q.speed","post":"q.speed * 3"}}}}}
++                """).playback();
++        assertEquals(2F, playback.sample(.5F, Map.of("speed", 4F)).get("head").position().x());
++        assertEquals(15F, playback.sample(1F, Map.of("speed", 5F)).get("head").position().x());
 +    }
 +
 +    @Test
