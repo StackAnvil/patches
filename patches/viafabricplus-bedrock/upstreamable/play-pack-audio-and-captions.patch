@@ -5,12 +5,16 @@ Subject: [PATCH] feat(audio): play pack audio and captions
 
 Decode audio streams and apply volume envelopes and caption settings during playback.
 
+Honor Start Delay Seconds in Mojang protocol 2259 PlaySoundPacketPayload. The 1.26.70.3 reader at 0x1479eab29 copies the optional delay independently of playback position. An absent delay starts on readiness, but explicit zero starts the timeline on receipt.
+
+Reserve decoded bytes while waiting and allocate the channel at the deadline. Account for elapsed PCM frames, loops and controls before first playback. Cancel pending starts on handle replacement, stop and teardown.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fbf1a47f0420c1e5ed57be5946369c44a8ff5711
+index 0000000000000000000000000000000000000000..cdadbcd7de13623fa2436fa48603e7c514c1e836
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockPcmStream.java
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,97 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -60,6 +64,17 @@ index 0000000000000000000000000000000000000000..fbf1a47f0420c1e5ed57be5946369c44
 +        this.loops = loops;
 +        this.end = loops == -1 ? Long.MAX_VALUE : (loops + 1L) * this.frameCount;
 +        this.cursor = this.processed = Math.min(this.frameCount, (long) (offset * format.getSampleRate()));
++    }
++
++    /** Advance an explicitly scheduled sound before the first OpenAL buffer is filled. */
++    void catchUp(final double seconds) {
++        final long frames = (long) (seconds * this.format.getSampleRate());
++        this.cursor += Math.clamp(frames, 0L, this.end - this.cursor);
++        this.processed = this.cursor;
++    }
++
++    boolean finished() {
++        return this.cursor == this.end;
 +    }
 +
 +    @Override public AudioFormat getFormat() { return this.format; }
@@ -420,10 +435,10 @@ index 0000000000000000000000000000000000000000..97b0b884c90454276a35364d99403410
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbbaf98b6bb
+index 0000000000000000000000000000000000000000..2090b7d4c2f5804e28a7cbae6074e07d9c6ebb3b
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlayback.java
-@@ -0,0 +1,461 @@
+@@ -0,0 +1,582 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -479,7 +494,10 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +import java.util.concurrent.ConcurrentHashMap;
 +import java.util.concurrent.ExecutorService;
 +import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledFuture;
++import java.util.concurrent.ScheduledThreadPoolExecutor;
 +import java.util.concurrent.ThreadLocalRandom;
++import java.util.concurrent.TimeUnit;
 +import java.util.concurrent.atomic.AtomicInteger;
 +import java.util.concurrent.atomic.AtomicLong;
 +
@@ -494,6 +512,13 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +    private static final Map<SoundEngine, State> STATES = new ConcurrentHashMap<>();
 +    private static final ExecutorService DECODER = Executors.newSingleThreadExecutor(
 +            Thread.ofPlatform().daemon().name("Bedrock sound decoder").factory());
++
++    private static final ScheduledThreadPoolExecutor STARTS = new ScheduledThreadPoolExecutor(1,
++            Thread.ofPlatform().daemon().name("Bedrock scheduled sounds").factory());
++
++    static {
++        STARTS.setRemoveOnCancelPolicy(true);
++    }
 +
 +    private BedrockSoundPlayback() {}
 +
@@ -529,7 +554,7 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +        if (request != null) {
 +            final Vec3 listener = engine.getListenerTransform().position();
 +            if (!request.play.sound().passesListenerRange((float) listener.x, (float) listener.y, (float) listener.z)) return;
-+            BedrockSoundCaptions.accept(request.play, engine.getListenerTransform());
++            if (request.play.sound().startDelay() == null) BedrockSoundCaptions.accept(request.play, engine.getListenerTransform());
 +        }
 +        final State state = STATES.computeIfAbsent(engine, _ -> new State());
 +        if (state.abandoned) return;
@@ -546,9 +571,10 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +                final int size = sound.audio().pcm().length;
 +                // Reserve before queuing onto the client: decoded requests count toward the cap too.
 +                if (state.bytes.addAndGet(size) > MAX_ACTIVE_PCM_BYTES) { state.bytes.addAndGet(-size); cancel(state, request); return; }
-+                minecraft.execute(() -> {
++                final Runnable allocate = () -> minecraft.execute(() -> {
 +                    if (!current(state, generation, animationGeneration, request) || !access.viaFabricPlusBedrock$isLoaded()) {
 +                        state.bytes.addAndGet(-size);
++                        cancel(state, request);
 +                        return;
 +                    }
 +                    final ChannelAccess channels = access.viaFabricPlusBedrock$channels();
@@ -576,6 +602,8 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +                                });
 +                            });
 +                });
++                if (request == null) allocate.run();
++                else request.schedule(state, size, allocate);
 +            } catch (Exception error) {
 +                cancel(state, request);
 +                ViaFabricPlusBedrock.impl().logger().warn("Could not load Bedrock animation sound {}", event, error);
@@ -587,6 +615,11 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +
 +    public static void accept(final SoundPlaybackMessage message) {
 +        if (message instanceof SoundPlaybackMessage.Play play) {
++            final Float delay = play.sound().startDelay();
++            if (delay != null && (!Float.isFinite(delay) || delay < 0 || delay * 1_000_000_000D >= Long.MAX_VALUE)) {
++                ViaFabricPlusBedrock.impl().logger().warn("Invalid server sound start delay");
++                return;
++            }
 +            final var position = play.sound().positionEighths();
 +            play(play.sound().name(), new Vec3(position.x() / 8D, position.y() / 8D, position.z() / 8D),
 +                    () -> BedrockServerSounds.resolve(play), new ServerRequest(play));
@@ -599,7 +632,7 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +                    if (request.cancelled) return;
 +                    if (request.handle == null) {
 +                        if (request.commands.size() >= 256) cancel(state, request);
-+                        else request.commands.addLast(update.event());
++                        else request.enqueue(update.event(), System.nanoTime());
 +                    } else request.handle.execute(channel -> {
 +                        if (!request.cancelled) apply(state, request, channel, update.event());
 +                    });
@@ -623,7 +656,7 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +
 +    private static void cancel(final State state, final ServerRequest request) {
 +        if (request == null) return;
-+        request.cancelled = true;
++        request.cancelStart(state);
 +        state.requests.remove(request);
 +        if (request.play.sound().serverHandle() != null) state.handles.remove(request.play.sound().serverHandle(), request);
 +        if (request.handle != null) request.handle.execute(Channel::stop);
@@ -663,17 +696,106 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +    static final class ServerRequest {
 +        private final SoundPlaybackMessage.Play play;
 +        private final BedrockSoundEnvelope envelope;
-+        private final ArrayDeque<SoundUpdate.Event> commands = new ArrayDeque<>();
++        private final ArrayDeque<Command> commands = new ArrayDeque<>();
 +        private volatile boolean cancelled, paused;
 +        private long musicGeneration;
 +        private volatile ChannelAccess.ChannelHandle handle;
 +        private volatile BedrockBuiltinAssets.Contents.ResolvedSound sound;
 +        private Voice voice;
-+        private BedrockPcmStream stream;
++        BedrockPcmStream stream;
++
++        private record Command(SoundUpdate.Event event, long time) {}
++
++        private final long deadline;
++        private ScheduledFuture<?> pendingStart;
++        private int reservedBytes;
 +
 +        ServerRequest(final SoundPlaybackMessage.Play play) {
++            this(play, System.nanoTime());
++        }
++
++        ServerRequest(final SoundPlaybackMessage.Play play, final long now) {
 +            this.play = play;
 +            this.envelope = new BedrockSoundEnvelope(play.sound().volume());
++            final Float delay = play.sound().startDelay();
++            this.deadline = delay == null ? now : now + (long) (delay * 1_000_000_000D);
++        }
++
++        // Decode immediately, but reserve a channel only once the timeline starts. The timer
++        // and cancellation transfer ownership of the PCM reservation under the same lock.
++        synchronized void schedule(final State state, final int size, final Runnable allocate) {
++            final long wait = this.deadline - System.nanoTime();
++            if (this.cancelled || state.abandoned) {
++                state.bytes.addAndGet(-size);
++            } else if (wait <= 0) {
++                allocate.run();
++            } else if (state.waiting.incrementAndGet() > 256) {
++                state.waiting.decrementAndGet();
++                state.bytes.addAndGet(-size);
++                cancel(state, this);
++            } else {
++                this.reservedBytes = size;
++                this.pendingStart = STARTS.schedule(() -> {
++                    synchronized (this) {
++                        if (this.pendingStart == null) return;
++                        this.pendingStart = null;
++                        state.waiting.decrementAndGet();
++                    }
++                    allocate.run();
++                }, wait, TimeUnit.NANOSECONDS);
++            }
++        }
++
++        private synchronized void cancelStart(final State state) {
++            this.cancelled = true;
++            if (this.pendingStart == null) return;
++            this.pendingStart.cancel(false);
++            this.pendingStart = null;
++            state.waiting.decrementAndGet();
++            state.bytes.addAndGet(-this.reservedBytes);
++        }
++
++        void enqueue(final SoundUpdate.Event event, final long now) {
++            this.commands.addLast(new Command(event, now));
++        }
++
++        /** A missing delay starts the clock on readiness. Even an explicit zero starts it on receipt. */
++        float prepare(final byte[] pcm, final AudioFormat format, final BedrockSoundEvent.Selection selection, final long now) {
++            final var sound = this.play.sound();
++            this.stream = new BedrockPcmStream(pcm, format, sound.loopCount(),
++                    sound.playbackPosition() == null ? 0 : sound.playbackPosition());
++            long last = sound.startDelay() == null ? now : this.deadline;
++            double elapsed = 0;
++            float pitch = selection.pitch();
++            while (!this.commands.isEmpty()) {
++                final Command command = this.commands.removeFirst();
++                if (command.time - last > 0) {
++                    if (!this.paused) elapsed += (command.time - last) * (double) pitch / 1_000_000_000D;
++                    last = command.time;
++                }
++                final SoundUpdate.Event event = command.event;
++                if (event instanceof SoundUpdate.Pause) this.paused = true;
++                else if (event instanceof SoundUpdate.Resume) this.paused = false;
++                else if (event instanceof SoundUpdate.Pitch change && Float.isFinite(change.pitch()) && change.pitch() > 0) {
++                    pitch = change.pitch() * selection.sample().pitch();
++                } else if (event instanceof SoundUpdate.Seek seek && valid(seek.seconds())) {
++                    this.stream.catchUp(elapsed);
++                    if (this.stream.finished()) break;
++                    this.stream = new BedrockPcmStream(pcm, format, this.stream.remainingLoops(0), seek.seconds());
++                    elapsed = 0;
++                } else if (event instanceof SoundUpdate.Volume volume && valid(volume.volume())) {
++                    this.envelope.set(volume.volume());
++                } else if (event instanceof SoundUpdate.Fade fade && valid(fade.duration()) && valid(fade.targetVolume())) {
++                    this.envelope.fade(fade.duration(), fade.targetVolume(), last);
++                }
++            }
++            if (!this.paused && now - last > 0) elapsed += (now - last) * (double) pitch / 1_000_000_000D;
++            this.stream.catchUp(elapsed);
++            return pitch;
++        }
++
++        private static boolean valid(final float value) {
++            return Float.isFinite(value) && value >= 0;
 +        }
 +    }
 +
@@ -693,9 +815,25 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +        SoundBuffer buffer = null;
 +        try {
 +            if (request != null) {
-+                request.stream = new BedrockPcmStream(audio.pcm(), format, request.play.sound().loopCount(),
-+                        request.play.sound().playbackPosition() == null ? 0 : request.play.sound().playbackPosition());
++                synchronized (request) {
++                    final float pitch = request.prepare(audio.pcm(), format, selection, System.nanoTime());
++                    if (request.cancelled || request.stream.finished()) {
++                        cancel(state, request);
++                        ((IBedrockChannelAccess) engine.viaFabricPlusBedrock$channels()).viaFabricPlusBedrock$release(
++                                handle, () -> state.bytes.addAndGet(-audio.pcm().length));
++                        return;
++                    }
++                    request.handle = handle;
++                    channel.setPitch(pitch);
++                }
 +                channel.attachBufferStream(request.stream);
++                if (request.play.sound().startDelay() != null) {
++                    final var minecraft = Minecraft.getInstance();
++                    minecraft.execute(() -> {
++                        if (!request.cancelled) BedrockSoundCaptions.accept(request.play,
++                                ((MixinBedrockSoundManager) minecraft.getSoundManager()).viaFabricPlusBedrock$engine().getListenerTransform());
++                    });
++                }
 +            } else if (selection.sample().stream()) {
 +                channel.attachBufferStream(new PcmStream(audio.pcm(), format));
 +            } else {
@@ -704,7 +842,7 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +                buffer = new SoundBuffer(pcm, format);
 +                channel.attachStaticBuffer(buffer);
 +            }
-+            channel.setPitch(selection.pitch());
++            if (request == null) channel.setPitch(selection.pitch());
 +            channel.setLooping(false);
 +            channel.setRelative(!selection.positional());
 +            channel.setSelfPosition(selection.positional() ? position : Vec3.ZERO);
@@ -720,16 +858,13 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +            } else channel.disableAttenuation();
 +            final Voice voice = new Voice(buffer, audio.pcm().length, category, selection.volume(), source, request);
 +            state.voices.put(handle, voice);
-+            channel.play();
-+            if (request != null) {
-+                synchronized (request) {
-+                    request.voice = voice;
-+                    request.handle = handle;
-+                    if (request.cancelled) channel.stop();
-+                    else while (!request.commands.isEmpty()) apply(state, request, channel, request.commands.removeFirst());
-+                }
-+            }
++            if (request != null) request.voice = voice;
 +            volume(channel, voice, engine);
++            if (request != null && request.cancelled) {
++                channel.stop();
++                return;
++            }
++            channel.play();
 +            if (state.paused && !state.pauseExceptions.contains(category) || request != null && request.paused) channel.pause();
 +        } catch (RuntimeException error) {
 +            state.voices.remove(handle);
@@ -793,7 +928,7 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +        final State state = STATES.computeIfAbsent(engine, _ -> new State());
 +        state.abandoned = true;
 +        state.generation.incrementAndGet();
-+        state.requests.forEach(request -> request.cancelled = true);
++        state.requests.forEach(request -> request.cancelStart(state));
 +        state.requests.clear();
 +        state.handles.clear();
 +        BedrockServerResources.clear();
@@ -827,6 +962,7 @@ index 0000000000000000000000000000000000000000..4e55cfeba58eb68567e3537a89c6abbb
 +
 +    static final class State {
 +        private final AtomicLong generation = new AtomicLong(), animationGeneration = new AtomicLong(), musicStops = new AtomicLong(), bytes = new AtomicLong();
++        private final AtomicInteger waiting = new AtomicInteger();
 +        private final Set<ServerRequest> requests = ConcurrentHashMap.newKeySet();
 +        private final Map<Long, ServerRequest> handles = new ConcurrentHashMap<>();
 +        private final AtomicInteger pending = new AtomicInteger();
@@ -1331,10 +1467,10 @@ index 0000000000000000000000000000000000000000..d9142da00fd2a7be6163d736524d116d
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..20c33a2644d068e0cd01ad0123c2ae11ce7a8ca6
+index 0000000000000000000000000000000000000000..f76a628f5c2093fe9f6e6c2a83695de88305945a
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockSoundPlaybackTest.java
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,156 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1365,16 +1501,88 @@ index 0000000000000000000000000000000000000000..20c33a2644d068e0cd01ad0123c2ae11
 +import net.minecraft.sounds.SoundSource;
 +import net.raphimc.viabedrock.api.model.SoundPlaybackMessage;
 +import net.raphimc.viabedrock.protocol.model.PlaySound;
++import net.raphimc.viabedrock.protocol.model.SoundUpdate;
 +import org.junit.jupiter.api.Test;
 +import org.mockito.ArgumentCaptor;
 +
++import javax.sound.sampled.AudioFormat;
 +import java.util.List;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.TimeUnit;
 +
++import static org.junit.jupiter.api.Assertions.assertEquals;
 +import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNull;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
 +import static org.mockito.Mockito.*;
 +
 +final class BedrockSoundPlaybackTest {
++
++    private static final AudioFormat FORMAT = new AudioFormat(8, 16, 1, true, false);
++    private static final byte[] PCM = {1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0};
++    private static final BedrockSoundEvent.Selection SELECTION = new BedrockSoundEvent.Selection(
++            new BedrockSoundEvent.Sample("effect", 1, 1, 1, false, false, true, true), 1, 1, false);
++
++    @Test
++    void omittedDelayStartsWhenReadyButZeroAndPositiveDelaysCatchUpAcrossLoops() {
++        final var ready = scheduled(null, 0);
++        ready.prepare(PCM, FORMAT, SELECTION, 1_500_000_000L);
++        assertEquals(2, ready.stream.read(2).get());
++        final var immediate = scheduled(0F, 0);
++        immediate.prepare(PCM, FORMAT, SELECTION, 2_000_000_000L);
++        assertNull(immediate.stream.read(2));
++        final var looped = scheduled(.25F, 0);
++        looped.prepare(PCM, FORMAT, SELECTION, 1_500_000_000L);
++        assertEquals(4, looped.stream.read(2).get());
++        assertEquals(0, looped.stream.remainingLoops(0));
++        assertEquals(8, looped.stream.read(100).remaining());
++    }
++
++    @Test
++    void lateDecodeUsesThePitchPauseAndSeekInEffectAtEachPointOnTheTimeline() {
++        final var request = scheduled(.25F, 0);
++        request.enqueue(new SoundUpdate.Pitch(2), 125_000_000L);
++        request.enqueue(new SoundUpdate.Pause(), 750_000_000L);
++        request.enqueue(new SoundUpdate.Seek(.25F), 875_000_000L);
++        request.enqueue(new SoundUpdate.Resume(), 1_125_000_000L);
++        assertEquals(2, request.prepare(PCM, FORMAT, SELECTION, 1_375_000_000L));
++        assertEquals(7, request.stream.read(2).get());
++        assertEquals(2, request.stream.read(100).remaining());
++    }
++
++    @Test
++    void replacingAHandleAndStoppingByNameCancelScheduledChannelAllocation() {
++        final var state = new BedrockSoundPlayback.State();
++        final Runnable allocate = mock(Runnable.class);
++        final var first = scheduled(60F, System.nanoTime());
++        state.register(first);
++        first.schedule(state, 0, allocate);
++        final var next = scheduled(60F, System.nanoTime());
++        state.register(next);
++        next.schedule(state, 0, allocate);
++        assertFalse(BedrockSoundPlayback.current(state, 0, 0, first));
++        assertTrue(BedrockSoundPlayback.current(state, 0, 0, next));
++        state.stop(new SoundPlaybackMessage.Stop("effect", false, false));
++        assertFalse(BedrockSoundPlayback.current(state, 0, 0, next));
++        verifyNoInteractions(allocate);
++    }
++
++    @Test
++    void scheduledSoundDoesNotOccupyAChannelBeforeItsDeadline() throws InterruptedException {
++        final var state = new BedrockSoundPlayback.State();
++        final long start = System.nanoTime();
++        final var request = scheduled(.125F, start);
++        final var ready = new CountDownLatch(1);
++        state.register(request);
++        request.schedule(state, 0, ready::countDown);
++        assertTrue(ready.await(5, TimeUnit.SECONDS));
++        assertTrue(System.nanoTime() - start >= 125_000_000L);
++    }
++
++    private static BedrockSoundPlayback.ServerRequest scheduled(final Float delay, final long now) {
++        final var sound = new PlaySound("effect", new BlockPosition(0, 0, 0), 1, 1, 1, true, 7L, .125F, delay, null);
++        return new BedrockSoundPlayback.ServerRequest(new SoundPlaybackMessage.Play(sound, "", SoundSource.MASTER.ordinal()), now);
++    }
 +
 +    @Test
 +    void musicStopCoversPackMusicBeforeAndAfterDecodeWithoutStoppingEffects() {
