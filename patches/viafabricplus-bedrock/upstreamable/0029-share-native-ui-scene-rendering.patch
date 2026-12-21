@@ -20,6 +20,10 @@ Draw hunger backgrounds and overlays from the local food data and effect 17. Bed
 
 Draw hunger backgrounds and overlays from the local food data and effect 17. Bedrock 1.26.70.3 uses the same right-to-left offsets as air bubbles. REA 0x14e657330 splits hunger into full and half icons and shakes the row every 3 * food + 1 updates at zero saturation. The draw path at 0x14e656b50 selects the effect textures.
 
+Render horse_heart_renderer from the current living mount. Bedrock 1.26.70.3 at 0x14a51bb70 caps health at 80, halves the maximum with an integer shift, fills ten slots from the right and offsets the classic row for air and Creative. Keep damage history separate across mount changes and use the six sprites from 0x14a51c920.
+
+Use accepted UI images for mount hearts. Java has no atlas sprites for the two Bedrock horse damage overlays.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index a290a4090c3f424f5c117b71f3ba21388b97b7de..596d507fdf2050dfe576fea7412335a3832ca78d 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -4242,10 +4246,10 @@ index 0000000000000000000000000000000000000000..498dd12321cd3deb8f87d3e734abe08d
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiHearts.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiHearts.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ff59a83428d4cc96f64700e1218531e186082c66
+index 0000000000000000000000000000000000000000..37e4283be30ea46f9701d8f0e4b36c0b9aa96f53
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiHearts.java
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,210 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -4270,19 +4274,30 @@ index 0000000000000000000000000000000000000000..ff59a83428d4cc96f64700e1218531e1
 +package com.viaversion.viafabricplus.bedrock.screen.ui;
 +
 +import com.viaversion.viafabricplus.bedrock.hud.BedrockHudVisibility;
++import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
 +import net.minecraft.client.Minecraft;
 +import net.minecraft.client.gui.GuiGraphicsExtractor;
 +import net.minecraft.client.gui.GuiPipeline;
 +import net.minecraft.resources.Identifier;
 +import net.minecraft.util.Util;
 +import net.minecraft.world.effect.MobEffects;
++import net.minecraft.world.entity.LivingEntity;
 +import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
++import net.raphimc.viabedrock.api.resourcepack.ui.JsonUiProgram;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.HudElement;
 +
 +/** Health changes flash against the last stable value, independently for each control. */
 +final class NativeUiHearts {
 +    private static final Identifier EMPTY = sprite("container");
 +    private static final Identifier BLINK = sprite("container_blinking");
++    private static final String MOUNT_EMPTY = JsonUiProgram.textureId("textures/ui/heart_background.png");
++    private static final String MOUNT_BLINK = JsonUiProgram.textureId("textures/ui/heart_blink.png");
++    private static final String MOUNT_FULL = JsonUiProgram.textureId("textures/ui/horse_heart.png");
++    private static final String MOUNT_HALF = JsonUiProgram.textureId("textures/ui/horse_heart_half.png");
++    private static final String MOUNT_FLASH = JsonUiProgram.textureId("textures/ui/horse_heart_flash.png");
++    private static final String MOUNT_FLASH_HALF = JsonUiProgram.textureId("textures/ui/horse_heart_flash_half.png");
++    private int vehicleId;
 +    private int previous = -1;
 +    private int stable;
 +    private long changed;
@@ -4300,15 +4315,65 @@ index 0000000000000000000000000000000000000000..ff59a83428d4cc96f64700e1218531e1
 +        final Sprites health = style.sprites(hardcore);
 +        final Sprites absorption = (style == Style.WITHER ? style : Style.ABSORPTION).sprites(hardcore);
 +        if (BedrockHudVisibility.hidden(HudElement.Health)) return;
++        paint(graphics, box, alpha, tick, frame, health, absorption, null, 0);
++    }
++
++    void drawMount(final GuiGraphicsExtractor graphics, final NativeUiLayout.Box box, final float alpha, final NativeUiImages images) {
++        final var client = Minecraft.getInstance();
++        final var player = client.player;
++        if (player == null || client.gameMode == null || !(player.getVehicle() instanceof LivingEntity mount)) {
++            this.previous = -1;
++            return;
++        }
++        final var actor = BedrockActorState.state(player.getUUID());
++        final var data = actor == null ? null : actor.numericMetadata();
++        final boolean lowAir = data != null && data.get(ActorDataIds.AIR_SUPPLY_MAX) instanceof Short max
++            && (data.get(ActorDataIds.AIR_SUPPLY) instanceof Short air ? air : 0) < max;
++        final long tick = Util.getMillis() / 50;
++        final var frame = updateMount(mount.getId(), mount.tickCount, tick, mount.getMaxHealth(), mount.getHealth(),
++            mount.hasEffect(MobEffects.REGENERATION));
++        // Classic HUD anchors the row above hunger, leaving room for bubbles when air is depleted.
++        final int offset = client.gameMode.getPlayerMode().isCreative() ? 16 : lowAir ? -10 : 0;
++        paint(graphics, box, alpha, tick, frame, null, null, images, offset);
++    }
++
++    Frame updateMount(final int id, final int age, final long tick, final float maxHealth, final float current, final boolean regenerating) {
++        final int maximum = points(maxHealth);
++        final int health = Math.min(points(current), maximum);
++        if (this.previous < 0 || this.vehicleId != id) {
++            this.vehicleId = id;
++            this.stable = health;
++            this.flashUntil = age;
++        } else if (health < this.previous) {
++            this.stable = this.previous;
++            this.flashUntil = (long) age + 20;
++        }
++        this.previous = health;
++        final long remaining = this.flashUntil - age;
++        return new Frame(maximum / 2, true, health, 0, Math.min(maximum, this.stable),
++            remaining >= 10 && remaining / 3 % 2 == 1, regenerating ? (int) tick % (maximum + 5) : -1);
++    }
++
++    private static void paint(final GuiGraphicsExtractor graphics, final NativeUiLayout.Box box, final float alpha,
++                              final long tick, final Frame frame, final Sprites health, final Sprites absorption,
++                              final NativeUiImages images, final int offset) {
 +        final int color = NativeUiColor.WHITE.argb(alpha);
 +        final var random = frame.health() <= 4 ? new XoroshiroRandomSource((long) (int) tick * 0x4c627L) : null;
 +        graphics.pose().pushMatrix();
 +        try {
-+            graphics.pose().translate(box.bounds().x(), box.bounds().y());
++            graphics.pose().translate(box.bounds().x(), box.bounds().y() + offset);
 +            // Bedrock consumes the seeded shake offsets from the last slot back to the first.
 +            for (int i = frame.slots() - 1; i >= 0; i--) {
-+                final int x = i % 10 * 8;
++                final int x = frame.x(i);
 +                final int y = frame.y(i) + (random == null ? 0 : (random.nextInt() >>> 31) - 1);
++                if (frame.mounted()) {
++                    mountIcon(graphics, images, frame.flash() ? MOUNT_BLINK : MOUNT_EMPTY, x, y, color);
++                    final int old = frame.stable() - i * 2;
++                    if (frame.flash() && old > 0) mountIcon(graphics, images, old == 1 ? MOUNT_FLASH_HALF : MOUNT_FLASH, x, y, color);
++                    final int points = frame.health() - i * 2;
++                    if (points > 0) mountIcon(graphics, images, points == 1 ? MOUNT_HALF : MOUNT_FULL, x, y, color);
++                    continue;
++                }
 +                graphics.blitSprite(GuiPipeline.TEXTURED, frame.flash() ? BLINK : EMPTY, x, y, 9, 9, color);
 +                if (i >= frame.baseSlots()) {
 +                    absorption.draw(graphics, frame.absorption() - (i - frame.baseSlots()) * 2, false, x, y, color);
@@ -4320,6 +4385,12 @@ index 0000000000000000000000000000000000000000..ff59a83428d4cc96f64700e1218531e1
 +        } finally {
 +            graphics.pose().popMatrix();
 +        }
++    }
++
++    private static void mountIcon(final GuiGraphicsExtractor graphics, final NativeUiImages images, final String texture,
++                                  final int x, final int y, final int color) {
++        final var image = images.image(texture);
++        graphics.innerBlit(GuiPipeline.TEXTURED, image.id(), x, x + 9, y, y + 9, 0, 1, 0, 1, color);
 +    }
 +
 +    Frame update(final long tick, final float maxHealth, final float current, final float extra, final boolean regenerating) {
@@ -4336,7 +4407,7 @@ index 0000000000000000000000000000000000000000..ff59a83428d4cc96f64700e1218531e1
 +        }
 +        this.previous = health;
 +        final long remaining = this.flashUntil - tick;
-+        return new Frame((maximum + 1) / 2, health, points(extra), Math.min(maximum, this.stable),
++        return new Frame((maximum + 1) / 2, false, health, points(extra), Math.min(maximum, this.stable),
 +            remaining > 0 && remaining / 3 % 2 == 1, regenerating ? (int) tick % (maximum + 5) : -1);
 +    }
 +
@@ -4344,8 +4415,12 @@ index 0000000000000000000000000000000000000000..ff59a83428d4cc96f64700e1218531e1
 +        return Math.clamp((int) Math.ceil(value), 0, 80);
 +    }
 +
-+    record Frame(int baseSlots, int health, int absorption, int stable, boolean flash, int regenerationSlot) {
++    record Frame(int baseSlots, boolean mounted, int health, int absorption, int stable, boolean flash, int regenerationSlot) {
 +        int slots() { return this.baseSlots + (this.absorption + 1) / 2; }
++        int x(final int index) {
++            final int x = index % 10 * 8;
++            return mounted ? -8 - x : x;
++        }
 +        int y(final int index) { return -10 * (index / 10) + (index == this.regenerationSlot ? 2 : 0); }
 +    }
 +
@@ -5286,10 +5361,10 @@ index 0000000000000000000000000000000000000000..3246a2e0a65fac453baa44bfdf694442
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9366d2b2860a09c47c20aa3bc7d71cfa86603e24
+index 0000000000000000000000000000000000000000..7a2e31470cdc7fe0fc542e0b6ba7e4c8badfaa1e
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,367 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -5338,6 +5413,7 @@ index 0000000000000000000000000000000000000000..9366d2b2860a09c47c20aa3bc7d71cfa
 +public final class NativeUiRenderer implements NativeUiLayout.Metrics {
 +    /** Bedrock's two-color fill, used by vanilla screen backgrounds and The Hive's form panels. */
 +    public static final String GRADIENT_RENDERER = "gradient_renderer";
++    private static final String MOUNT_HEART_RENDERER = "horse_heart_renderer";
 +    private static final String HEART_RENDERER = "heart_renderer";
 +    private static final String HUNGER_RENDERER = "hunger_renderer";
 +    private static final String BUBBLES_RENDERER = "bubbles_renderer";
@@ -5350,7 +5426,8 @@ index 0000000000000000000000000000000000000000..9366d2b2860a09c47c20aa3bc7d71cfa
 +    private static final Identifier ARMOR_EMPTY = Identifier.withDefaultNamespace("hud/armor_empty");
 +
 +    static boolean shared(final String renderer) {
-+        return renderer.equals(HEART_RENDERER) || renderer.equals(HUNGER_RENDERER) || renderer.equals(BUBBLES_RENDERER)
++        return renderer.equals(HEART_RENDERER) || renderer.equals(MOUNT_HEART_RENDERER)
++            || renderer.equals(HUNGER_RENDERER) || renderer.equals(BUBBLES_RENDERER)
 +            || renderer.equals(ARMOR_RENDERER) || renderer.equals(GRADIENT_RENDERER);
 +    }
 +
@@ -5421,6 +5498,8 @@ index 0000000000000000000000000000000000000000..9366d2b2860a09c47c20aa3bc7d71cfa
 +        else if (node.type().equals("custom")) {
 +            switch (node.string("renderer", "")) {
 +                case GRADIENT_RENDERER -> gradient(graphics, draw.box(), draw.alpha());
++                case MOUNT_HEART_RENDERER -> this.hearts.computeIfAbsent(node, ignored -> new NativeUiHearts())
++                    .drawMount(graphics, draw.box(), draw.alpha(), this.images);
 +                case HEART_RENDERER -> this.hearts.computeIfAbsent(node, ignored -> new NativeUiHearts())
 +                    .draw(graphics, draw.box(), draw.alpha());
 +                case HUNGER_RENDERER -> this.hunger.computeIfAbsent(node, ignored -> new NativeUiHunger())
@@ -10697,10 +10776,10 @@ index 0000000000000000000000000000000000000000..fc0ebac6cfba3e617c0593c18565458e
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiHeartsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiHeartsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..61cadc93918c500e9cbd96dd5326c49a00f9ee6c
+index 0000000000000000000000000000000000000000..e6cbd53e7ff0c30ba2e327a64a3c42b467a0c687
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiHeartsTest.java
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,81 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -10744,6 +10823,25 @@ index 0000000000000000000000000000000000000000..61cadc93918c500e9cbd96dd5326c49a
 +        assertEquals(0, row.y(9));
 +        assertEquals(-10, row.y(10));
 +        assertEquals(80, hearts.update(1, 200, 200, 200, false).slots());
++    }
++
++    @Test
++    void mountHealthWrapsFromTheRightAndNeverCarriesDamageAcrossVehicles() {
++        final var hearts = new NativeUiHearts();
++        final var row = hearts.updateMount(7, 10, 0, 25, 23, false);
++        assertEquals(12, row.slots());
++        assertEquals(-80, row.x(9));
++        assertEquals(-8, row.x(10));
++        assertEquals(-10, row.y(10));
++        hearts.updateMount(7, 11, 1, 25, 9, false);
++        final var damage = hearts.updateMount(7, 14, 4, 25, 9, false);
++        assertTrue(damage.flash());
++        assertEquals(23, damage.stable());
++        assertFalse(hearts.updateMount(7, 22, 12, 25, 9, false).flash());
++        final var next = hearts.updateMount(8, 1, 13, 100, 4, true);
++        assertFalse(next.flash());
++        assertEquals(4, next.stable());
++        assertEquals(40, next.slots());
 +    }
 +
 +    @Test
