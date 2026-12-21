@@ -1,14 +1,8 @@
 <!-- full-pr-body -->
-CubeConverter 1.3.2 lets a body’s bind pose rotate its child bones, which makes the legs of legacy llama models stick out sideways. [CubeConverter #11](https://github.com/AlexProgrammerDE/CubeConverter/pull/11) keeps the rotation on the body’s own cubes.
+[CubeConverter 1.4.1](https://github.com/AlexProgrammerDE/CubeConverter/releases/tag/1.4.1) fixes inherited bone rotations, mirrored UVs and missing texture mesh exports. Use the tagged `vv-json` module under the new repository owner.
 
-This bump also [reduces UV allocations](https://github.com/AlexProgrammerDE/CubeConverter/pull/12) and stabilizes [cube names](https://github.com/AlexProgrammerDE/CubeConverter/pull/13), [face and texture order](https://github.com/AlexProgrammerDE/CubeConverter/pull/14), and [cube insertion order](https://github.com/AlexProgrammerDE/CubeConverter/pull/15) during export.
+Keep transitive dependencies enabled so CubeConverter supplies JOML 1.10.9. ViaBedrock keeps its existing compile-only dependency on ViaVersion Common.
 
-The new version also honors omitted cube pivots and bone defaults, inflates both faces of each cube and preserves rotations during multi-item export.
+The upstream Java 25 build and Checkstyle passed with the published JitPack artifact. Gradle resolved JOML on both classpaths and ViaVersion Common 5.13.2 only on the compile classpath. A separate export check preserved a 45° bone rotation.
 
-[CubeConverter 3fc4098b7f](https://github.com/AlexProgrammerDE/CubeConverter/commit/3fc4098b7fb75205ee8cafcbb63a49009db81780) also resolves geometry parents across files, preserves item bindings and actor effects, and swaps the side strips of mirrored boxes. Keep transitive dependencies off for `vv-json` and declare JOML explicitly for rotation math.
-
-## Verification
-
-The StackAnvil build uses the pinned source. I compared Java exports of CubeCraft models from both pins. The Lucky Block character now uses the striped outer texture on its right sleeve. ViaBedrock tests cover a child that inherits geometry from a different pack and a string item binding that needs no condition.
-
-PR prepared with GPT-6.3 Astra in Codex.
+Created with GPT-6.3 Astra in Codex.
