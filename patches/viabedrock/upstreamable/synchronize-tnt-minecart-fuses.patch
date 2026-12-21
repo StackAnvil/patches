@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:10:24 +0100
+Subject: [PATCH] feat(entities): synchronize TNT minecart fuses
+
+Bedrock 1.26.70.3 dispatches actor event 31 through 0x1451d9960 to 0x1451d9140. The normal cause selects minecraft:on_prime, which enables the four-second minecraft:primed_tnt fuse. The renderer reads integer field 55 at 0x145f4a2d5.
+
+Start the fuse only once and accept authoritative corrections. Count down on the client between snapshots, including while the cart is off screen. Keep the server-side view current for later metadata changes and capability replay.
+
+https://github.com/Mojang/bedrock-samples/blob/v1.26.70.3/behavior_pack/entities/tnt_minecart.json
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeActorStates.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorStates.java
+index ebc0a5970354b3439096cc17c1b7f6d06755978f..9a4fe991599dcbe222ffd808af67062e8f96a79d 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/NativeActorStates.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeActorStates.java
+@@ -17,6 +17,7 @@
+  */
+ package net.raphimc.viabedrock.api.model;
+ 
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ 
+ import java.util.HashMap;
+@@ -34,6 +35,7 @@ public final class NativeActorStates {
+     private final Map<UUID, NativeShieldBlockingState> blocking = new HashMap<>();
+     private final Map<UUID, NativeActorBoundsMessage> bounds = new HashMap<>();
+     private final Map<UUID, NativeMovementSources> movement = new HashMap<>();
++    private final Map<UUID, Long> minecartFuseEnds = new HashMap<>();
+     private long tick;
+     private final Map<UUID, NativeAnimationControllers> animations = new HashMap<>();
+ 
+@@ -63,6 +65,12 @@ public final class NativeActorStates {
+             } else {
+                 this.blocking.remove(uuid);
+             }
++            final int fuse = minecartFuse(snapshot);
++            if (fuse < 0) {
++                this.minecartFuseEnds.remove(uuid);
++            } else if (previous == null || !snapshot.lifetime().equals(previous.lifetime()) || fuse != minecartFuse(previous)) {
++                this.minecartFuseEnds.put(uuid, this.tick + fuse);
++            }
+             final UUID previousUuid = this.runtimeIds.put(snapshot.runtimeId(), uuid);
+             if (previousUuid != null && !previousUuid.equals(uuid)) {
+                 this.retire(previousUuid);
+@@ -82,6 +90,7 @@ public final class NativeActorStates {
+     }
+ 
+     private void retire(final UUID uuid) {
++        this.minecartFuseEnds.remove(uuid);
+         final var actor = this.actors.remove(uuid);
+         if (actor != null) {
+             this.runtimeIds.remove(actor.runtimeId(), uuid);
+@@ -156,6 +165,18 @@ public final class NativeActorStates {
+         return this.actors.get(this.runtimeIds.get(runtimeId));
+     }
+ 
++    private static int minecartFuse(final NativeActorMessage.Snapshot snapshot) {
++        if (!"minecraft:tnt_minecart".equals(snapshot.identifier()) || snapshot.integerMetadata() == null) {
++            return -1;
++        }
++        return snapshot.integerMetadata().getOrDefault(ActorDataIds.FUSE_TIME, -1);
++    }
++
++    public int minecartFuse(final UUID uuid) {
++        final Long end = this.minecartFuseEnds.get(uuid);
++        return end == null ? -1 : (int) Math.max(0L, end - this.tick);
++    }
++
+     public void tick() {
+         this.tick++;
+         for (var entry : this.blocking.entrySet()) {
+@@ -171,6 +192,7 @@ public final class NativeActorStates {
+     }
+ 
+     public void clear() {
++        this.minecartFuseEnds.clear();
+         this.actors.clear();
+         this.runtimeIds.clear();
+         this.uniqueIds.clear();
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/MinecartEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/MinecartEntity.java
+index 93311f0050f0bff9c3188acab243f81f29eea2bc..f2b5ec61e43bdf3f6250a8d377b454797e3da74b 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/MinecartEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/MinecartEntity.java
+@@ -19,6 +19,10 @@ package net.raphimc.viabedrock.api.model.entity;
+ 
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
++import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
+ 
+ import java.util.UUID;
+ 
+@@ -30,6 +34,32 @@ public final class MinecartEntity extends Entity {
+         super(user, uniqueId, runtimeId, type, javaId, javaUuid, javaType);
+     }
+ 
++    public void prime() {
++        if (!"minecraft:tnt_minecart".equals(this.type()) || this.entityFlags().contains(ActorFlags.IGNITED)) {
++            return;
++        }
++        final EntityData fuse = this.entityData().get(ActorDataIds.FUSE_TIME);
++        if (fuse != null && fuse.<Integer>value() >= 0) {
++            return;
++        }
++        // Vanilla minecraft:on_prime activates minecraft:primed_tnt for four seconds.
++        this.entityData().put(ActorDataIds.FUSE_TIME, new EntityData(ActorDataIds.FUSE_TIME.getValue(), EntityDataTypesBedrock.INT, 80));
++        this.sendNativeActorSnapshot();
++    }
++
++    @Override
++    public void tick() {
++        super.tick();
++        if (!"minecraft:tnt_minecart".equals(this.type())) {
++            return;
++        }
++        final EntityData fuse = this.entityData().get(ActorDataIds.FUSE_TIME);
++        // Keep late joins and other metadata updates current without sending a snapshot every tick.
++        if (fuse != null && fuse.<Integer>value() > 0) {
++            fuse.setValue(fuse.<Integer>value() - 1);
++        }
++    }
++
+     @Override
+     public float eyeOffset() {
+         return 0.35F;
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 56c541afffecf7d3dc166dd06e6f064e71802fdf..3c72675e747287c01baf0b0abec41a33855772f0 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -48,6 +48,7 @@ import net.raphimc.viabedrock.api.model.VehiclePredictionContext;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.CustomEntity;
+ import net.raphimc.viabedrock.api.model.entity.DroppedItemEntity;
++import net.raphimc.viabedrock.api.model.entity.MinecartEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.api.model.entity.LivingEntity;
+ import net.raphimc.viabedrock.api.resourcepack.definition.EntityDefinitions;
+@@ -752,6 +753,12 @@ public final class EntityPackets {
+                         livingEntity.sendAttribute("minecraft:health");
+                     }
+                 }
++                case PRIME_TNTCART -> {
++                    wrapper.cancel();
++                    if (entity instanceof MinecartEntity minecart) {
++                        minecart.prime();
++                    }
++                }
+                 case UPDATE_STACK_SIZE -> {
+                     final var stack = entity instanceof DroppedItemEntity dropped ? dropped.updateStackSize(data) : null;
+                     if (stack == null) {
+diff --git a/src/main/resources/assets/viabedrock/data/bedrock/entity_data_types.json b/src/main/resources/assets/viabedrock/data/bedrock/entity_data_types.json
+index a4b6b19e6fa9bffe3474ee997754236252408464..e2073f6a84ad6c6450362db3160af5971cdbe319 100644
+--- a/src/main/resources/assets/viabedrock/data/bedrock/entity_data_types.json
++++ b/src/main/resources/assets/viabedrock/data/bedrock/entity_data_types.json
+@@ -54,7 +54,7 @@
+   "AERIAL_ATTACK": null,
+   "RESERVED_053": null,
+   "RESERVED_054": null,
+-  "FUSE_TIME": null,
++  "FUSE_TIME": "Int",
+   "RESERVED_056": null,
+   "SEAT_LOCK_PASSENGER_ROTATION": null,
+   "SEAT_LOCK_PASSENGER_ROTATION_DEGREES": null,
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/MinecartEntityTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/MinecartEntityTest.java
+index 3c690ba679b2423200a17b281851c8d2728c69aa..bc1f4e3b5c31101f59aff9af7a1f9f31faaf0718 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/model/entity/MinecartEntityTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/MinecartEntityTest.java
+@@ -19,7 +19,12 @@ package net.raphimc.viabedrock.api.model.entity;
+ 
+ import com.viaversion.viaversion.api.connection.UserConnection;
+ import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import net.raphimc.viabedrock.api.model.NativeActorMessage;
++import net.raphimc.viabedrock.api.model.NativeActorStates;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import org.junit.jupiter.api.Test;
+ 
+@@ -28,6 +33,32 @@ import static org.mockito.Mockito.mock;
+ 
+ class MinecartEntityTest {
+ 
++    @Test
++    void repeatedPrimingAndSnapshotReplayDoNotRestartTheFuse() {
++        final EntityTracker tracker = new EntityTracker(mock(UserConnection.class));
++        final MinecartEntity cart = (MinecartEntity) tracker.addEntity(1, 1, "minecraft:tnt_minecart", EntityTypes26_4.TNT_MINECART);
++        final var states = new NativeActorStates();
++        cart.prime();
++        final var primed = cart.nativeActorSnapshot();
++        states.apply(primed, null);
++        assertEquals(80, states.minecartFuse(cart.javaUuid()));
++        cart.tick();
++        states.tick();
++        states.apply(primed, null);
++        assertEquals(79, states.minecartFuse(cart.javaUuid()));
++        cart.prime();
++        states.apply(cart.nativeActorSnapshot(), null);
++        assertEquals(79, states.minecartFuse(cart.javaUuid()));
++
++        cart.entityData().put(ActorDataIds.FUSE_TIME, new EntityData(55, EntityDataTypesBedrock.INT, 3));
++        cart.prime();
++        states.apply(cart.nativeActorSnapshot(), null);
++        states.tick();
++        assertEquals(2, states.minecartFuse(cart.javaUuid()));
++        states.apply(new NativeActorMessage.Remove(cart.javaUuid(), primed.lifetime(), false), null);
++        assertEquals(-1, states.minecartFuse(cart.javaUuid()));
++    }
++
+     @Test
+     void minecartsStandOnTheFloorBelowTheirBedrockPosition() {
+         final EntityTracker tracker = new EntityTracker(mock(UserConnection.class));

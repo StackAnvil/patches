@@ -18,6 +18,8 @@ Prerequisites:
 
 ## Validation and remaining limits
 
+`BedrockMinecartLoadTest` checks the load center and fuse expansion. A protocol 2259 Java replay used a chest cart with captured display fields and synthetic TNT and hopper carts. The hopper switched to a custom block, changed height, restored the hopper, then reused the saved height. The TNT load flashed and grew, then returned to normal on a fuse reset. Compare slopes, timing and audio on the native client.
+
 Regression coverage includes `BedrockCatAnimationTest`, `BedrockEntityResourcesTest`, `BedrockWorldActorAppearanceTest`, `BedrockActorOcclusionTest`.
 
 Current/older/current cat controls verify selected resources. Exact head timing, shadows, natural resting poses, sleeping lookup, and complete native animal appearance remain open.
