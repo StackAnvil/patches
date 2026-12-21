@@ -1088,6 +1088,7 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
           : resolve(
               option("--account") ?? process.env["STACKANVIL_BEDROCK_ACCOUNT"] ?? accountDefault,
             );
+      const iceAddress = nativeOffline?.iceAddress ?? nativeIceAddress;
       child = service(
         "java",
         [
@@ -1100,7 +1101,7 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
           destination.slice(0, separator),
           destination.slice(separator + 1),
           account,
-          ...(nativeIceAddress ? ["--ice-address", nativeIceAddress] : []),
+          ...(iceAddress ? ["--ice-address", iceAddress] : []),
           ...(allowTransfers ? ["--allow-transfers"] : []),
           ...(latency > 0 ? ["--latency-ms", String(latency)] : []),
           ...(loss > 0 ? ["--loss-percent", String(loss)] : []),

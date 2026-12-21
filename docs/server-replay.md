@@ -167,8 +167,22 @@ The shader replay requires an Iris activation message for the pinned pack.
 Missing Bedrock pipeline overrides and shader compilation errors fail rendering verification, even after a complete scene replay.
 The standard transport checks still apply.
 
-For an official-client reference, run the complete CLI inside a Linux network
-namespace with only loopback routes and cleared capabilities:
+For an official-client reference, use a private Linux network namespace with no external routes.
+Bedrock 1.26.70.3 needs a non-loopback address for the NetherNet UDP connection.
+Inside the namespace, configure a dummy interface before you drop capabilities.
+The interface has no peer. Its single address stays local to the namespace.
+
+```bash
+ip link set lo up
+ip link add stackice0 type dummy
+sysctl -qw net.ipv6.conf.stackice0.disable_ipv6=1
+ip addr add 10.77.0.1/32 dev stackice0
+ip link set stackice0 up
+```
+
+Clear all capabilities before you run the CLI. The relay detects the dummy interface
+and uses it for WebRTC. Keep the server entry on `127.0.0.1` for HTTP signaling.
+Without the dummy interface, the relay uses loopback only.
 
 ```bash
 bun run server-replay replay .stackanvil/replay/<recording> --client native --native-manual-connect --seconds 240

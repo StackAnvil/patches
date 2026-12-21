@@ -1,9 +1,15 @@
 package net.pistonmaster.stackanvil.replay;
 
+import com.viaversion.viaversion.api.type.Types;
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.EventLoopGroup;
 import net.raphimc.viabedrock.api.util.CryptUtil;
+import net.raphimc.viabedrock.netty.CompressionCodec;
 import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PacketCompressionAlgorithm;
+import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SctpRecoveryProfile;
 import org.cloudburstmc.netty.channel.nethernet.NetherNetChannelFactory;
 import org.cloudburstmc.netty.channel.nethernet.config.NetherChannelOption;
 import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetHTTPServerSignaling;
@@ -22,6 +28,16 @@ import java.util.List;
 /** Transport setup for local recorders and replay servers. */
 final class LocalBedrockServer {
     private LocalBedrockServer() {}
+
+    static void sendNetworkSettings(ChannelHandlerContext ctx) {
+        ByteBuf settings = ctx.alloc().buffer();
+        Types.VAR_INT.writePrimitive(settings, 143);
+        settings.writeShortLE(0).writeShortLE(PacketCompressionAlgorithm.ZLib.getValue());
+        settings.writeBoolean(false).writeByte(0).writeFloatLE(0);
+        settings.writeByte(SctpRecoveryProfile.Default.getValue());
+        ctx.writeAndFlush(settings);
+        ctx.pipeline().addBefore("batch", "compression", new CompressionCodec(PacketCompressionAlgorithm.ZLib, 0));
+    }
 
     static ServerBootstrap bootstrap(EventLoopGroup loops, String name,
                                      boolean offline, InetAddress iceAddress) throws Exception {

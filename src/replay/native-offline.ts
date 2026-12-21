@@ -1,7 +1,15 @@
 import { readFile, readlink } from "node:fs/promises";
 
+import { isRecord } from "../guards.ts";
+import { execFileAsync as execute } from "../process.ts";
+
+// A dummy link gives native WebRTC a host candidate without a physical peer.
+const iceDevice = "stackice0";
+const iceAddress = "10.77.0.1";
+
 export interface NativeOfflineState {
   devices: string;
+  iceLink?: unknown;
   ipv4Routes: string;
   ipv6Routes: string;
   status: string;
@@ -9,12 +17,13 @@ export interface NativeOfflineState {
 }
 
 export interface NativeOfflineProof {
+  iceAddress?: string;
   namespace: string;
 }
 
 function refuse(reason: string): never {
   throw new Error(
-    `Native replay requires a loopback-only network namespace with all capabilities cleared: ${reason}`,
+    `Native replay requires an isolated network namespace with all capabilities cleared: ${reason}`,
   );
 }
 
@@ -28,8 +37,30 @@ export function verifyNativeOfflineState(state: NativeOfflineState): NativeOffli
       refuse("network interface metadata is malformed");
     return name.trim();
   });
-  if (interfaces.length !== 1 || interfaces[0] !== "lo")
+  const hasIce = interfaces.includes(iceDevice);
+  if (!interfaces.includes("lo") || interfaces.length !== (hasIce ? 2 : 1))
     refuse("an external network interface is present");
+
+  if (hasIce) {
+    const link = state.iceLink;
+    if (
+      !isRecord(link) ||
+      link["ifname"] !== iceDevice ||
+      !isRecord(link["linkinfo"]) ||
+      link["linkinfo"]["info_kind"] !== "dummy"
+    )
+      refuse("the ICE interface must be a dummy link");
+    const addresses = link["addr_info"];
+    if (
+      !Array.isArray(addresses) ||
+      addresses.length !== 1 ||
+      !isRecord(addresses[0]) ||
+      addresses[0]["family"] !== "inet" ||
+      addresses[0]["local"] !== iceAddress ||
+      addresses[0]["prefixlen"] !== 32
+    )
+      refuse("the ICE interface must have only its private IPv4 host address");
+  }
 
   const ipv4 = state.ipv4Routes.trim().split(/\r?\n/u);
   if (!/^Iface\s+Destination\s+Gateway\s+Flags\s+/u.test(ipv4[0] ?? ""))
@@ -85,7 +116,7 @@ export function verifyNativeOfflineState(state: NativeOfflineState): NativeOffli
   }
   if (!/^net:\[\d+\]$/u.test(state.namespace))
     refuse("the process network namespace cannot be identified");
-  return { namespace: state.namespace };
+  return { namespace: state.namespace, ...(hasIce ? { iceAddress } : {}) };
 }
 
 export async function requireNativeOfflineReplay(): Promise<NativeOfflineProof> {
@@ -97,7 +128,13 @@ export async function requireNativeOfflineReplay(): Promise<NativeOfflineProof> 
     readFile("/proc/self/status", "utf8"),
     readlink("/proc/self/ns/net"),
   ]);
-  return verifyNativeOfflineState({ devices, ipv4Routes, ipv6Routes, status, namespace });
+  let iceLink: unknown;
+  if (devices.includes(`${iceDevice}:`)) {
+    const { stdout } = await execute("ip", ["-j", "-d", "addr", "show", "dev", iceDevice]);
+    const links: unknown = JSON.parse(stdout);
+    if (Array.isArray(links) && links.length === 1) iceLink = links[0] as unknown;
+  }
+  return verifyNativeOfflineState({ iceLink, devices, ipv4Routes, ipv6Routes, status, namespace });
 }
 
 /** Check explicitly owned backend and Wine processes before permitting Join. */

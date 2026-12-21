@@ -114,7 +114,13 @@ public final class NativeCaptureSelfTest {
                                         }
                                     }
                                     @Override protected void channelRead0(ChannelHandlerContext ctx, ByteBuf packet) {
-                                        response.complete(Types.VAR_INT.readPrimitive(packet));
+                                        int id = Types.VAR_INT.readPrimitive(packet);
+                                        // Protocol 2259 requires a recovery profile after the throttle fields.
+                                        if (packet.readableBytes() != 11 || packet.getUnsignedByte(packet.writerIndex() - 1) != 0) {
+                                            response.completeExceptionally(new AssertionError("Expected the default SCTP recovery profile"));
+                                        } else {
+                                            response.complete(id);
+                                        }
                                     }
                                     @Override public void exceptionCaught(ChannelHandlerContext ctx, Throwable error) {
                                         response.completeExceptionally(error);

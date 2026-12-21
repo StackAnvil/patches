@@ -7,7 +7,6 @@ import io.netty.channel.*;
 import io.netty.channel.nio.NioIoHandler;
 import net.raphimc.viabedrock.netty.*;
 import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
-import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PacketCompressionAlgorithm;
 import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 
 import java.net.InetSocketAddress;
@@ -61,11 +60,7 @@ public final class ReplayServer {
                                     int id = Types.VAR_INT.readPrimitive(input);
                                     if (phase == 0 && id == 193) {
                                         if (input.readInt() != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) { ctx.close(); return; }
-                                        ByteBuf settings = ctx.alloc().buffer();
-                                        Types.VAR_INT.writePrimitive(settings, 143);
-                                        settings.writeShortLE(0).writeShortLE(0).writeBoolean(false).writeByte(0).writeFloatLE(0);
-                                        ctx.writeAndFlush(settings);
-                                        ctx.pipeline().addBefore("batch", "compression", new CompressionCodec(PacketCompressionAlgorithm.ZLib, 0));
+                                        LocalBedrockServer.sendNetworkSettings(ctx);
                                         phase = 1;
                                     } else if (phase == 1 && id == 1) {
                                         // Offline loopback session: no recorded JWT or encryption keys.

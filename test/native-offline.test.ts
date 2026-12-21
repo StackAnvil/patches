@@ -23,6 +23,22 @@ describe("native replay isolation", () => {
     expect(verifyNativeOfflineState(state)).toBeDefined();
   });
 
+  test("selects only the isolated dummy host for native WebRTC", () => {
+    const state = isolated();
+    state.devices += " stackice0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";
+    const host = { family: "inet", local: "10.77.0.1", prefixlen: 32 };
+    const iceLink = { ifname: "stackice0", linkinfo: { info_kind: "dummy" }, addr_info: [host] };
+    expect(verifyNativeOfflineState({ ...state, iceLink }).iceAddress).toBe(host.local);
+    for (const invalid of [
+      undefined,
+      { ...iceLink, linkinfo: { info_kind: "veth" } },
+      { ...iceLink, addr_info: [{ ...host, prefixlen: 24 }] },
+      { ...iceLink, addr_info: [host, { ...host, local: "10.77.0.2" }] },
+    ]) expect(() => verifyNativeOfflineState({ ...state, iceLink: invalid })).toThrow();
+    state.ipv4Routes += "stackice0 00000000 00000000 0001 0 0 0 00000000 0 0 0\n";
+    expect(() => verifyNativeOfflineState({ ...state, iceLink })).toThrow();
+  });
+
   test("rejects external interfaces even without a default route", () => {
     const state = isolated();
     state.devices += " veth0: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n";

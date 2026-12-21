@@ -249,11 +249,7 @@ public final class NativeCaptureProxy {
                 journal = new PacketJournal(connection.resolve("packets.sbr"), ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
                 readiness = new RecordingReadiness(connection);
                 packs = new NativeCapturePacks(connection);
-                ByteBuf settings = ctx.alloc().buffer();
-                Types.VAR_INT.writePrimitive(settings, 143);
-                settings.writeShortLE(0).writeShortLE(0).writeBoolean(false).writeByte(0).writeFloatLE(0);
-                ctx.writeAndFlush(settings);
-                ctx.pipeline().addBefore("batch", "compression", new CompressionCodec(PacketCompressionAlgorithm.ZLib, 0));
+                LocalBedrockServer.sendNetworkSettings(ctx);
                 phase = 1;
             } else if (phase == 1 && id == 1) {
                 if (view.readInt() != ProtocolConstants.BEDROCK_PROTOCOL_VERSION) throw new IllegalArgumentException("Invalid native login version");
