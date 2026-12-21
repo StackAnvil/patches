@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:39:09 +0100
+Subject: [PATCH] feat(entities): use registered base actors for custom spawn
+ fallbacks
+
+Bedrock 1.26.70.3 reads id and bid in 0x144081680. Packet 119 updates the factory at 0x144077ea0, skips existing identifiers and resolves the base constructor at 0x14406ee50. The AddActor factory at 0x1440734a0 returns an empty result for unregistered identifiers.
+
+Retain the original identifier for actor state. Prefer the authored model when loaded and use the registered base when Java lacks it. CubeCraft advertises both boat and creeper bases. Preserve the existing generic fallback for pack-only definitions and keep player spawns on their profile-aware path.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 1b2d781dadb550d9b8c8bc894abb7b49cdc6d7d2..33f4aa304faee8095d39af9c84defe00cf3457d2 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -229,13 +229,15 @@ public final class EntityPackets {
+             } else if (gameSession.getAvailableEntityIdentifiers().contains(type)) {
+                 final ResourcePackStorage resourcePackStorage = wrapper.user().get(ResourcePackStorage.class);
+                 final EntityDefinitions.EntityDefinition entityDefinition = resourcePackStorage.getEntities().get(type);
+-                if (entityDefinition != null) {
+-                    if (resourcePackStorage.isLoadedOnJavaClient()) {
+-                        entity = new CustomEntity(wrapper.user(), entityUniqueId, entityRuntimeId, type, entityTracker.getNextJavaEntityId(), entityDefinition);
+-                        entityTracker.addEntity(entity);
+-                    } else {
+-                        entity = entityTracker.addEntity(entityUniqueId, entityRuntimeId, type, EntityTypes26_4.PIG);
+-                    }
++                final EntityTypes26_4 baseType = gameSession.getEntityBaseType(type);
++                if (entityDefinition != null && resourcePackStorage.isLoadedOnJavaClient()) {
++                    entity = new CustomEntity(wrapper.user(), entityUniqueId, entityRuntimeId, type, entityTracker.getNextJavaEntityId(), entityDefinition);
++                    entityTracker.addEntity(entity);
++                } else if (baseType != null) {
++                    // Keep the advertised identifier for actor state, properties and animations.
++                    entity = entityTracker.addEntity(entityUniqueId, entityRuntimeId, type, baseType);
++                } else if (entityDefinition != null) {
++                    entity = entityTracker.addEntity(entityUniqueId, entityRuntimeId, type, EntityTypes26_4.PIG);
+                 } else {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Missing bedrock entity type: " + type);
+                     wrapper.cancel();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index a984d5f45c78593ca06548084ccf6f07cc403b35..04d56281de2776dc0d39b0618d97b50ad47190ab 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -472,12 +472,7 @@ public final class JoinPackets {
+                 wrapper.cancel();
+                 final GameSessionStorage gameSession = wrapper.user().get(GameSessionStorage.class);
+                 final CompoundTag entityIdentifiers = (CompoundTag) wrapper.read(BedrockTypes.NETWORK_TAG); // entity identifiers
+-                for (CompoundTag entityIdentifier : entityIdentifiers.getListTag("idlist", CompoundTag.class)) {
+-                    final String identifier = entityIdentifier.getString("id");
+-                    if (identifier != null) {
+-                        gameSession.addEntityIdentifier(identifier);
+-                    }
+-                }
++                gameSession.addEntityIdentifiers(entityIdentifiers);
+             }
+         );
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+index 0e79c6a6e6e3a8deeef89c0314f995209ede8466..44c7922cf250d10ebfc9120d95026531bf21cc4e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+@@ -21,6 +21,8 @@ import com.vdurmont.semver4j.Semver;
+ import com.viaversion.nbt.tag.CompoundTag;
+ import com.viaversion.viaversion.api.connection.StoredObject;
+ import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
++import com.viaversion.viaversion.util.Key;
+ import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.model.DimensionDefinition;
+@@ -43,6 +45,7 @@ public class GameSessionStorage extends StoredObject {
+     private CompoundTag bedrockBiomeDefinitions = BedrockProtocol.MAPPINGS.getBedrockBiomeDefinitions();
+     private final Map<String, DimensionDefinition> bedrockDimensionDefinitions = new HashMap<>();
+     private final Set<String> availableEntityIdentifiers = new HashSet<>(BedrockProtocol.MAPPINGS.getBedrockEntities().keySet());
++    private final Map<String, EntityTypes26_4> entityBaseTypes = new HashMap<>();
+     private Semver bedrockVanillaVersion;
+     private BaseGameVersion bedrockBaseGameVersion = BaseGameVersion.INVALID;
+     private boolean flatGenerator;
+@@ -108,8 +111,30 @@ public class GameSessionStorage extends StoredObject {
+         return this.availableEntityIdentifiers;
+     }
+ 
+-    public void addEntityIdentifier(final String entityIdentifier) {
+-        this.availableEntityIdentifiers.add(entityIdentifier);
++    public void addEntityIdentifiers(final CompoundTag identifiers) {
++        for (final CompoundTag entry : identifiers.getListTag("idlist", CompoundTag.class)) {
++            final String name = entry.getString("id", "");
++            if (name.isEmpty()) {
++                continue;
++            }
++            final String identifier = Key.namespaced(name);
++            // The native actor factory skips names it already knows, including built-in actors.
++            if (!this.availableEntityIdentifiers.add(identifier)) {
++                continue;
++            }
++            final String base = entry.getString("bid", "");
++            if (!base.isEmpty()) {
++                final EntityTypes26_4 type = BedrockProtocol.MAPPINGS.getBedrockToJavaEntities().get(Key.namespaced(base));
++                // A player requires a profile and the separate AddPlayer path.
++                if (type != null && type != EntityTypes26_4.PLAYER) {
++                    this.entityBaseTypes.put(identifier, type);
++                }
++            }
++        }
++    }
++
++    public EntityTypes26_4 getEntityBaseType(final String identifier) {
++        return this.entityBaseTypes.get(identifier);
+     }
+ 
+     public BaseGameVersion getBedrockBaseGameVersion() {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ActorIdentifierTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ActorIdentifierTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..af53359bc0297d7ca44cc319c2eebb13eb1d8aa2
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ActorIdentifierTest.java
+@@ -0,0 +1,72 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.google.common.collect.HashBiMap;
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.ListTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
++import net.raphimc.viabedrock.MappingOverrides;
++import org.junit.jupiter.api.Test;
++
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.mock;
++
++final class ActorIdentifierTest {
++
++    @Test
++    void firstRegistrationSelectsTheBaseWithoutReplacingBuiltinsOrLeakingBetweenWorlds() throws Exception {
++        try (var mappings = new MappingOverrides()) {
++            mappings.set("bedrockEntities", HashBiMap.create(Map.of("minecraft:boat", 90, "minecraft:creeper", 33)));
++            mappings.set("bedrockToJavaEntities", Map.of("minecraft:boat", EntityTypes26_4.OAK_BOAT,
++                    "minecraft:creeper", EntityTypes26_4.CREEPER, "minecraft:player", EntityTypes26_4.PLAYER));
++            final var session = new GameSessionStorage(mock(UserConnection.class));
++            session.addEntityIdentifiers(identifiers("test:ride", "minecraft:boat"));
++            session.addEntityIdentifiers(identifiers("test:ride", "minecraft:creeper"));
++            session.addEntityIdentifiers(identifiers("minecraft:boat", "minecraft:creeper"));
++            session.addEntityIdentifiers(identifiers("test:mob", "minecraft:creeper"));
++            session.addEntityIdentifiers(identifiers("test:unmapped", "test:missing"));
++            session.addEntityIdentifiers(identifiers("test:profile", "minecraft:player"));
++
++            assertEquals(EntityTypes26_4.OAK_BOAT, session.getEntityBaseType("test:ride"));
++            assertEquals(EntityTypes26_4.CREEPER, session.getEntityBaseType("test:mob"));
++            assertNull(session.getEntityBaseType("minecraft:boat"));
++            assertTrue(session.getAvailableEntityIdentifiers().contains("test:unmapped"));
++            assertNull(session.getEntityBaseType("test:unmapped"));
++            assertNull(session.getEntityBaseType("test:profile"));
++            assertNull(new GameSessionStorage(mock(UserConnection.class)).getEntityBaseType("test:ride"));
++        }
++    }
++
++    private static CompoundTag identifiers(final String id, final String base) {
++        final CompoundTag actor = new CompoundTag();
++        actor.putString("id", id);
++        actor.putString("bid", base);
++        final var list = new ListTag<>(CompoundTag.class);
++        list.add(actor);
++        final CompoundTag identifiers = new CompoundTag();
++        identifiers.put("idlist", list);
++        return identifiers;
++    }
++
++}
