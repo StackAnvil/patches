@@ -178,11 +178,14 @@ export async function waitForGameplayScene(
     sceneMilliseconds: number;
     interrupted: () => Promise<SceneInterruption | undefined>;
     onReady: () => void;
+    nativePacks?: { directory: string; onProgress: (files: number) => void };
   },
   clock = sceneClock,
 ): Promise<SceneInterruption | "not-ready" | "complete"> {
   let sceneReady = false;
   let until = clock.now() + scene.setupMilliseconds;
+  let nextPackCheck = clock.now() + 10_000;
+  let extracted = 0;
   for (;;) {
     const interruption = await scene.interrupted();
     if (interruption) return interruption;
@@ -194,6 +197,24 @@ export async function waitForGameplayScene(
       scene.onReady();
     }
     if (now >= until) return sceneReady ? "complete" : "not-ready";
+    // Bedrock can spend minutes extracting files without sending another packet.
+    if (!sceneReady && scene.nativePacks && now >= nextPackCheck) {
+      nextPackCheck = now + 10_000;
+      let files: number;
+      try {
+        const cache = new Bun.Glob("**/*");
+        files = (
+          await Array.fromAsync(cache.scan({ cwd: scene.nativePacks.directory, onlyFiles: true }))
+        ).length;
+      } catch {
+        // The cache may not exist yet. Progress reporting must not interrupt a replay.
+        files = 0;
+      }
+      if (files > extracted) {
+        extracted = files;
+        scene.nativePacks.onProgress(files);
+      }
+    }
     await clock.sleep(Num.clamp(until - clock.now(), { minimum: 0, maximum: 500 }));
   }
 }
@@ -631,7 +652,7 @@ async function launchNative(
   nativeHome?: string,
   manualConnect = false,
   offline?: NativeOfflineProof,
-): Promise<{ pid: number; log: string }> {
+): Promise<{ pid: number; log: string; packDirectory: string }> {
   const isolated = await displayEnv(true);
   if (!isolated) throw new Error("Native recording requires the lab's private display.");
   const source = resolve(
@@ -654,8 +675,8 @@ async function launchNative(
     replayPrefix ?? join(runtime, "compatdata/pfx"),
     "drive_c/users/steamuser/AppData/Local/Temp/Minecraft Bedrock/minecraftpe",
   );
-  for (const name of ["packcache/resource", "ResPackDownloads"]) {
-    const cache = join(temporary, name);
+  const packDirectory = join(temporary, "packcache/resource");
+  for (const cache of [packDirectory, join(temporary, "ResPackDownloads")]) {
     if (!existsSync(cache)) continue;
     if (!(await realpath(cache)).startsWith(`${await realpath(replayPrefix ?? runtime)}/`))
       throw new Error("The native server pack cache escapes the private profile.");
@@ -710,7 +731,7 @@ async function launchNative(
     ]);
   if (manualConnect) {
     print(`Native client is waiting for verified manual connection to 127.0.0.1:${bind}.`);
-    return { pid: child.pid, log };
+    return { pid: child.pid, log, packDirectory };
   }
   const trusted = await joinNativeServer(
     {
@@ -736,7 +757,7 @@ async function launchNative(
     { name: nativeRecordingServerName, address: "127.0.0.1", port: bind },
   );
   if (!trusted) print("The native client did not ask to trust the loopback server.");
-  return { pid: child.pid, log };
+  return { pid: child.pid, log, packDirectory };
 }
 
 async function stopAll(directory: string, gamePid?: number): Promise<void> {
@@ -1118,7 +1139,7 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
             ? (process.env["STACKANVIL_BEDROCK_ACCOUNT"] ?? accountDefault)
             : undefined))
         : undefined;
-    const game =
+    const game: { pid: number; log: string; packDirectory?: string } =
       client === "native"
         ? await launchNative(
             directory,
@@ -1146,6 +1167,14 @@ Live add-on and native recordings accept --latency-ms 1..1000 to delay each dire
     let javaPointerPlaced = client === "native";
     sceneResult = await waitForGameplayScene({
       directory,
+      ...(game.packDirectory && {
+        nativePacks: {
+          directory: game.packDirectory,
+          onProgress: (files: number) => {
+            print(`Bedrock has extracted ${files} resource pack files. Waiting for gameplay.`);
+          },
+        },
+      }),
       setupMilliseconds: client === "native" ? 300_000 : 1_200_000,
       sceneMilliseconds: seconds * 1000,
       onReady: () => {

@@ -131,3 +131,40 @@ test("accepts a readiness marker written during the final setup poll", async () 
     await rm(directory, { recursive: true });
   }
 });
+
+test("native pack progress reports new files only during setup and preserves the gameplay window", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "stackanvil-pack-progress-"));
+  const cache = join(directory, "packcache");
+  const progress: number[] = [];
+  let now = 0;
+  try {
+    const result = await waitForGameplayScene(
+      {
+        directory,
+        setupMilliseconds: 60_000,
+        sceneMilliseconds: 20_000,
+        interrupted: async () => undefined,
+        nativePacks: { directory: cache, onProgress: (files) => { progress.push(files); } },
+        onReady: () => { expect(now).toBe(45_000); },
+      },
+      {
+        now: () => now,
+        sleep: async (milliseconds) => {
+          now += milliseconds;
+          if (now === 15_000) {
+            await mkdir(join(cache, "pack"), { recursive: true });
+            await writeFile(join(cache, "pack/manifest.json"), "{}");
+          }
+          if (now === 35_000) await writeFile(join(cache, "pack/icon.png"), "");
+          if (now === 45_000) await writeFile(join(directory, "gameplay-ready"), "");
+          if (now === 46_000) await writeFile(join(cache, "late"), "");
+        },
+      },
+    );
+    expect(result).toBe("complete");
+    expect(progress).toEqual([1, 2]);
+    expect(now).toBe(65_000);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
