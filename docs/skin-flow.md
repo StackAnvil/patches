@@ -19,6 +19,11 @@ Compare geometry as JSON values because the server can change numeric formatting
 An immediate local preview is not confirmation of synchronization.
 Replacement, timeout, disconnect, or capability withdrawal retires a pending request.
 
+A server can disable personas and custom skins separately. Trusted classic skins are exempt from the custom skin restriction.
+If a restricted upload receives a default skin with an empty identifier and no image for the local player, Java ends the request as unconfirmed.
+A player list refresh can repeat an old default, so only a PlayerSkin packet can trigger this response.
+The protocol has no request ID for skin updates. A delayed default for the same player can overlap a later restricted upload.
+
 ## Resource and animation ownership
 
 Select vanilla resources for the world's base-game version before applying server overrides.
