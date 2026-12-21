@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:32:56 +0100
+Subject: [PATCH] feat(actors): forward kinetic weapon hits
+
+Bedrock 1.26.70.3 dispatches event 80 at 0x143784815. It sign-extends the target ID and records the hit against the attacker at 0x144105f80. The player query at 0x14302a210 uses the latest recorded hit.
+
+Send the signed target and the attacker runtime ID and lifetime to clients that support both actor snapshots and kinetic feedback. Keep transient hits out of snapshot replay.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeKineticHit.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeKineticHit.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d608b9b61ba09ebe0ced52745a1b2d794e6bc831
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeKineticHit.java
+@@ -0,0 +1,56 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++import java.util.Objects;
++import java.util.UUID;
++
++/** A kinetic hit belongs to one attacker lifetime. Bedrock sign-extends the event data to identify the target. */
++public record NativeKineticHit(long runtimeId, UUID lifetime, int target) {
++
++    public static final String CHANNEL = "viabedrock:kinetic_hit_v1";
++    public static final Type<NativeKineticHit> TYPE = new Type<>(NativeKineticHit.class) {
++        @Override
++        public NativeKineticHit read(final ByteBuf buffer) {
++            if (buffer.readableBytes() > 34 || Types.VAR_INT.readPrimitive(buffer) != 1
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION || buffer.readableBytes() != 28) {
++                throw new IllegalArgumentException("Invalid kinetic hit");
++            }
++            return new NativeKineticHit(buffer.readLong(), Types.UUID.read(buffer), buffer.readInt());
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final NativeKineticHit hit) {
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            buffer.writeLong(hit.runtimeId);
++            Types.UUID.write(buffer, hit.lifetime);
++            buffer.writeInt(hit.target);
++        }
++    };
++
++    public NativeKineticHit {
++        Objects.requireNonNull(lifetime);
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 0228430fd82cbbf3942c09f08f12b96e45cb21dd..2543a5e0ce7773477987b4b7df6d2ba52d5b9152 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -44,8 +44,10 @@ import net.raphimc.viabedrock.api.model.PlayerUpdateTiming;
+ import net.raphimc.viabedrock.api.model.RemotePlayerMovement;
+ import net.raphimc.viabedrock.api.model.MovementCorrectionTiming;
+ import net.raphimc.viabedrock.api.model.NativeAnimationMessage;
++import net.raphimc.viabedrock.api.model.NativeKineticHit;
+ import net.raphimc.viabedrock.api.model.VehiclePredictionContext;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
++import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.CustomEntity;
+ import net.raphimc.viabedrock.api.model.entity.DroppedItemEntity;
+ import net.raphimc.viabedrock.api.model.entity.MinecartEntity;
+@@ -753,6 +755,16 @@ public final class EntityPackets {
+                         livingEntity.sendAttribute("minecraft:health");
+                     }
+                 }
++                case KINETIC_DAMAGE_DEALT -> {
++                    if (!(entity instanceof PlayerEntity) || !channels.hasChannel(NativeKineticHit.CHANNEL)
++                            || !NativeActorMessage.hasStateChannel(channels::hasChannel)) {
++                        wrapper.cancel();
++                        return;
++                    }
++                    wrapper.setPacketType(ClientboundPackets26_4.CUSTOM_PAYLOAD);
++                    wrapper.write(Types.STRING, NativeKineticHit.CHANNEL);
++                    wrapper.write(NativeKineticHit.TYPE, new NativeKineticHit(entityRuntimeId, entity.nativeLifetime(), data));
++                }
+                 case ACTOR_GROW_UP -> {
+                     final EntityData horns = entity.entityData().get(ActorDataIds.GOAT_HORN_COUNT);
+                     // Bedrock initializes goats with both horns and restores them on growth.
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/KineticHitTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/KineticHitTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..16ae3bbd2a4d9a4cf06741ce5ccf5dab9c7bfc01
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/KineticHitTest.java
+@@ -0,0 +1,87 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.NativeActorMessage;
++import net.raphimc.viabedrock.api.model.NativeKineticHit;
++import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++class KineticHitTest {
++
++    @Test
++    void forwardsSignedTargetsOnlyWhenTheClientCanResolveTheAttacker() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var tracker = mock(EntityTracker.class);
++        final var channels = new ChannelStorage();
++        final var player = mock(PlayerEntity.class);
++        final UUID lifetime = UUID.randomUUID();
++        when(player.nativeLifetime()).thenReturn(lifetime);
++        when(tracker.getEntityByRid(7L)).thenReturn(player);
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        when(user.get(ChannelStorage.class)).thenReturn(channels);
++        final var protocol = new BedrockProtocol() {
++            PacketWrapperImpl hit() throws Exception {
++                final var input = Unpooled.wrappedBuffer(new byte[]{7, 80, 83, 0});
++                try {
++                    final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.ENTITY_EVENT, input, user);
++                    final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
++                    mapping.applyType(packet);
++                    mapping.handler().handle(packet);
++                    assertEquals(0, input.readableBytes());
++                    return packet;
++                } finally {
++                    input.release();
++                }
++            }
++        };
++        EntityPackets.register(protocol);
++        channels.addChannels(List.of(NativeKineticHit.CHANNEL));
++        assertTrue(protocol.hit().isCancelled());
++        channels.addChannels(List.of(NativeActorMessage.DATA_CHANNEL));
++        final var packet = protocol.hit();
++        assertEquals(ClientboundPackets26_4.CUSTOM_PAYLOAD, packet.getPacketType());
++        assertEquals(NativeKineticHit.CHANNEL, packet.get(Types.STRING, 0));
++        final var payload = Unpooled.buffer();
++        try {
++            NativeKineticHit.TYPE.write(payload, packet.get(NativeKineticHit.TYPE, 0));
++            assertEquals(new NativeKineticHit(7, lifetime, -42), NativeKineticHit.TYPE.read(payload));
++        } finally {
++            payload.release();
++        }
++    }
++
++}

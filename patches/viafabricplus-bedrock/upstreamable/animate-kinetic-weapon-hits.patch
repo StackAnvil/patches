@@ -1,0 +1,286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:37:00 +0100
+Subject: [PATCH] feat(actors): animate kinetic weapon hits
+
+Bedrock 1.26.70.3 binds query.ticks_since_last_kinetic_weapon_hit at 0x14193599b. The player query returns the age of the latest hit across targets or -1 without an active hit. The spear controller plays animation.spear.hit for ages zero to five.
+
+Match actor lifetime and the active kinetic item before recording feedback. Compare player and use ticks so a new charge cannot inherit the last hit, even when the previous charge ended off screen. Keep the Java clock fallback for actors without Bedrock state.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index 0e1d06a08014d6bd261a1109973d608a5cec5cde..5df144107a7febdfbf2273ec39674fcc37a6e5ee 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -63,6 +63,7 @@ import com.viaversion.viafabricplus.bedrock.render.NativeFishingEventPayload;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockFishingFeedback;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockProjectileOwners;
+ import com.viaversion.viafabricplus.bedrock.render.NativeAnimationPayload;
++import com.viaversion.viafabricplus.bedrock.render.NativeKineticHitPayload;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
+ import com.viaversion.viafabricplus.bedrock.render.CustomEntityRenderStore;
+ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+@@ -262,6 +263,10 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+         ClientPlayConnectionEvents.INIT.register((listener, client) ->
+             ClientPlayNetworking.registerReceiver(ActorSpatialPayload.TYPE,
+                 (payload, context) -> BedrockActorState.accept(listener.getConnection(), payload.message())));
++        PayloadTypeRegistry.clientboundPlay().register(NativeKineticHitPayload.TYPE, NativeKineticHitPayload.CODEC);
++        ClientPlayConnectionEvents.INIT.register((listener, client) ->
++            ClientPlayNetworking.registerReceiver(NativeKineticHitPayload.TYPE,
++                (payload, context) -> BedrockActorState.accept(listener.getConnection(), payload.message())));
+         OptionalPayload.register(NativeAnimationPayload.TYPE, NativeAnimationPayload.CODEC,
+                 NativeAnimationPayload.class, FeelFeature.NATIVE_ANIMATIONS::enabled);
+         FeelFeature.NATIVE_ANIMATIONS.onInit((listener, client) ->
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
+index 8ab55835ce7ae7c989326cb22004448e862ae884..0c985f993d34ab3ebc45c32d49277a65bcde9aec 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockActorQueries.java
+@@ -142,10 +142,12 @@ public final class BedrockActorQueries {
+             // client never sees it on remote actors.
+             queries.put("is_jumping", false);
+         }
+-        // query.ticks_since_last_kinetic_weapon_hit (0x143f6b410) answers -1 for actors other than players. For a player it
+-        // is the whole ticks since the latest kinetic weapon hit (0x1437d9ed0), or -1 before the first hit.
+-        queries.put("ticks_since_last_kinetic_weapon_hit", actor instanceof Player player && actor.level() != null
+-                ? kineticHitTicks(player.lastKineticHitFeedbackTime, actor.level().getGameTime()) : -1F);
++        float hitAge = -1F;
++        if (actor instanceof Player player && actor.level() != null) {
++            hitAge = BedrockActorState.state(player.getUUID()) != null ? BedrockActorState.kineticHitAge(player)
++                    : kineticHitTicks(player.lastKineticHitFeedbackTime, actor.level().getGameTime());
++        }
++        queries.put("ticks_since_last_kinetic_weapon_hit", hitAge);
+         // query.vertical_speed (0x142cb3b80) is the actor's per-tick vertical position change in blocks per second.
+         queries.put("vertical_speed", (float) positionDelta(actor).y * 20F);
+         final float pitch = Mth.rotLerp(partial, actor.xRotO, actor.getXRot());
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java
+index feca34f3dc4f958f39f6228a154875c032d212bf..9ebd02c1f4edce94b5f91493ec0ce749e3940f9b 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java
+@@ -24,7 +24,11 @@ package com.viaversion.viafabricplus.bedrock.render;
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockEntityResources;
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockMolangColor;
+ import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalReplayContext;
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockItemMetadata;
+ import net.minecraft.client.Minecraft;
++import net.minecraft.core.component.DataComponents;
++import net.minecraft.world.entity.player.Player;
++import net.raphimc.viabedrock.api.model.NativeKineticHit;
+ import net.minecraft.network.Connection;
+ import net.raphimc.viabedrock.api.model.NativeActorMessage;
+ import net.raphimc.viabedrock.api.model.ActorSpatialCommand;
+@@ -37,12 +41,15 @@ import net.raphimc.viabedrock.api.model.NativeAnimationControllers;
+ import net.raphimc.viabedrock.api.model.NativeAnimationMessage;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ 
++import java.util.Map;
+ import java.util.UUID;
++import java.util.WeakHashMap;
+ import java.util.function.Consumer;
+ 
+ /** Native actor inputs received on the current Minecraft connection's client thread. */
+ public final class BedrockActorState {
+     private static final NativeActorStates ACTORS = new NativeActorStates();
++    private static final Map<Player, KineticHit> KINETIC_HITS = new WeakHashMap<>();
+     private static volatile long generation;
+     private static boolean uniqueIdsAvailable;
+ 
+@@ -88,6 +95,39 @@ public final class BedrockActorState {
+ 
+     public static NativeActorBoundsMessage bounds(final UUID uuid) { return ACTORS.bounds(uuid); }
+ 
++    public static void accept(final Connection connection, final NativeKineticHit message) {
++        accept(connection, localPlayer -> {
++            final var actor = ACTORS.getByRuntimeId(message.runtimeId());
++            final var level = Minecraft.getInstance().level;
++            if (actor == null || level == null) return;
++            final var player = level.getPlayerByUUID(actor.localPlayer() ? localPlayer : actor.uuid());
++            if (player != null) recordHit(player, message);
++        });
++    }
++
++    static void recordHit(final Player player, final NativeKineticHit message) {
++        final var actor = ACTORS.get(player.getUUID());
++        if (actor == null || actor.runtimeId() != message.runtimeId() || !actor.lifetime().equals(message.lifetime())
++                || !player.isUsingItem() || BedrockItemMetadata.get(player.getUseItem().get(DataComponents.CUSTOM_DATA))
++                .animation().kineticWeapon() == null) return;
++        // The controller needs the newest hit across all targets in this use of the weapon.
++        KINETIC_HITS.put(player, new KineticHit(message.lifetime(), player.tickCount, player.getTicksUsingItem()));
++    }
++
++    public static float kineticHitAge(final Player player) {
++        final var hit = KINETIC_HITS.get(player);
++        if (hit == null) return -1F;
++        final int age = player.tickCount - hit.tick();
++        if (!hit.lifetime().equals(liveLifetime(player.getUUID())) || !player.isUsingItem()
++                || player.getTicksUsingItem() - hit.useTicks() != age) {
++            KINETIC_HITS.remove(player);
++            return -1F;
++        }
++        return age;
++    }
++
++    private record KineticHit(UUID lifetime, int tick, int useTicks) {}
++
+     public static void accept(final Connection connection, final NativeAnimationMessage message) {
+         accept(connection, localPlayer -> ACTORS.apply(message, localPlayer));
+     }
+@@ -168,6 +208,7 @@ public final class BedrockActorState {
+     public static void clear() {
+         generation++;
+         ACTORS.clear();
++        KINETIC_HITS.clear();
+         uniqueIdsAvailable = false;
+     }
+ }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/NativeKineticHitPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/NativeKineticHitPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e19e40ca86ccc5595f39dde7f9bd6e60ab6c1a8
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/NativeKineticHitPayload.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.render;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.NativeKineticHit;
++
++public record NativeKineticHitPayload(NativeKineticHit message) implements CustomPacketPayload {
++    public static final Type<NativeKineticHitPayload> TYPE = new Type<>(Identifier.parse(NativeKineticHit.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, NativeKineticHitPayload> CODEC = CustomPacketPayload.codec(
++            (payload, buffer) -> NativeKineticHit.TYPE.write(buffer, payload.message),
++            buffer -> new NativeKineticHitPayload(NativeKineticHit.TYPE.read(buffer)));
++
++    @Override
++    public Type<NativeKineticHitPayload> type() {
++        return TYPE;
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockKineticHitTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockKineticHitTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..edc86b31902404cc8ddfb8b06111d6727fdd772f
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockKineticHitTest.java
+@@ -0,0 +1,101 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockActorQueries;
++import net.minecraft.SharedConstants;
++import net.minecraft.core.component.DataComponents;
++import net.minecraft.nbt.CompoundTag;
++import net.minecraft.server.Bootstrap;
++import net.minecraft.world.entity.player.Player;
++import net.minecraft.world.item.ItemStack;
++import net.minecraft.world.item.component.CustomData;
++import net.minecraft.world.level.Level;
++import net.raphimc.viabedrock.api.model.NativeActorMessage;
++import net.raphimc.viabedrock.api.model.NativeKineticHit;
++import net.raphimc.viabedrock.protocol.rewriter.ItemDataRewriter;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import java.util.Map;
++import java.util.Set;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++class BedrockKineticHitTest {
++    @BeforeAll
++    static void bootstrap() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++    }
++
++    @AfterEach
++    void clear() {
++        BedrockActorState.clear();
++    }
++
++    @Test
++    void spearControllerSeesTheLatestHitOnlyDuringTheSameUseAndLifetime() {
++        final var player = mock(Player.class);
++        final var uuid = UUID.randomUUID();
++        final var lifetime = UUID.randomUUID();
++        final var item = mock(ItemStack.class);
++        final var animation = new CompoundTag();
++        animation.put("kinetic_weapon", new CompoundTag());
++        final var tag = new CompoundTag();
++        tag.put(ItemDataRewriter.BEDROCK_ANIMATION_TAG, animation);
++        when(item.get(DataComponents.CUSTOM_DATA)).thenReturn(CustomData.of(tag));
++        when(player.getUseItem()).thenReturn(item);
++        when(player.getUUID()).thenReturn(uuid);
++        when(player.level()).thenReturn(mock(Level.class));
++        when(player.isUsingItem()).thenReturn(true);
++        when(player.getTicksUsingItem()).thenReturn(10);
++        BedrockActorState.apply(new NativeActorMessage.Snapshot(uuid, lifetime, false, 7,
++                "minecraft:player", "", 1, Set.of(), 0, 0, null, Map.of(), null, null, Map.of(), null), null);
++
++        BedrockActorState.recordHit(player, new NativeKineticHit(7, UUID.randomUUID(), 1));
++        assertEquals(-1F, age(player));
++        BedrockActorState.recordHit(player, new NativeKineticHit(7, lifetime, 1));
++        assertEquals(0F, age(player));
++        player.tickCount += 5;
++        when(player.getTicksUsingItem()).thenReturn(15);
++        assertEquals(5F, age(player));
++        player.tickCount++;
++        when(player.getTicksUsingItem()).thenReturn(16);
++        assertEquals(6F, age(player));
++        BedrockActorState.recordHit(player, new NativeKineticHit(7, lifetime, 2));
++        assertEquals(0F, age(player));
++        when(player.getTicksUsingItem()).thenReturn(1);
++        assertEquals(-1F, age(player));
++        when(player.isUsingItem()).thenReturn(false);
++        BedrockActorState.recordHit(player, new NativeKineticHit(7, lifetime, 2));
++        assertEquals(-1F, age(player));
++    }
++
++    private static Object age(final Player player) {
++        return BedrockActorQueries.actorMotion(player, 0).get("ticks_since_last_kinetic_weapon_hit");
++    }
++}
