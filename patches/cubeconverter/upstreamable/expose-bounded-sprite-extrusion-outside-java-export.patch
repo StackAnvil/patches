@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:00:20 +0100
+Subject: [PATCH] feat(mesh): expose bounded sprite extrusion outside Java
+ export
+
+Share texel centers, model positions and depth calculations with renderers. Let callers choose the omitted depth flag while preserving the existing cutout fallback.
+
+diff --git a/core/src/main/java/org/cube/converter/model/element/BoneGeometry.java b/core/src/main/java/org/cube/converter/model/element/BoneGeometry.java
+index 51c8aa30ae84cc84254674cd2a2649173c1df50d..a28109295d545cf96e4722192c0cc89debe0a99d 100644
+--- a/core/src/main/java/org/cube/converter/model/element/BoneGeometry.java
++++ b/core/src/main/java/org/cube/converter/model/element/BoneGeometry.java
+@@ -51,12 +51,16 @@ public final class BoneGeometry {
+     }
+ 
+     public List<TextureMesh> textureMeshes() {
++        return textureMeshes(false);
++    }
++
++    public List<TextureMesh> textureMeshes(boolean defaultPixelDepth) {
+         final List<TextureMesh> result = new ArrayList<>();
+         if (fields.get("texture_meshes") instanceof JsonArray meshes) {
+             for (JsonElement element : meshes) {
+                 if (element.isJsonPrimitive() && element.getAsJsonPrimitive().isString()) {
+                     result.add(new TextureMesh(element.getAsString(), Position3V.zero(), Position3V.zero(),
+-                            new Position3V(1, 1, 1), Position3V.zero(), false));
++                            new Position3V(1, 1, 1), Position3V.zero(), defaultPixelDepth));
+                     continue;
+                 }
+                 final JsonObject mesh = element.getAsJsonObject();
+@@ -64,7 +68,7 @@ public final class BoneGeometry {
+                 final float uniform = scale != null && scale.isJsonPrimitive() ? scale.getAsFloat() : 1;
+                 result.add(new TextureMesh(mesh.get("texture").getAsString(), vector(mesh, "position"), vector(mesh, "rotation"),
+                         scale instanceof JsonArray values ? new Position3V(values) : new Position3V(uniform, uniform, uniform),
+-                        vector(mesh, "local_pivot"), mesh.has("use_pixel_depth") && mesh.get("use_pixel_depth").getAsBoolean()));
++                        vector(mesh, "local_pivot"), mesh.has("use_pixel_depth") ? mesh.get("use_pixel_depth").getAsBoolean() : defaultPixelDepth));
+             }
+         }
+         return result;
+diff --git a/core/src/main/java/org/cube/converter/model/element/TextureMeshExtruder.java b/core/src/main/java/org/cube/converter/model/element/TextureMeshExtruder.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd434ffbcc4d092d7be0304602e6119d34d263bc
+--- /dev/null
++++ b/core/src/main/java/org/cube/converter/model/element/TextureMeshExtruder.java
+@@ -0,0 +1,46 @@
++package org.cube.converter.model.element;
++
++import org.cube.converter.model.element.BoneGeometry.TextureMesh;
++import org.cube.converter.util.element.Position3V;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.function.IntBinaryOperator;
++
++/** Emits model-space boxes before rotation, with texel centers in atlas pixels. */
++public final class TextureMeshExtruder {
++    private TextureMeshExtruder() {}
++
++    public record Voxel(Position3V origin, Position3V size, float u, float v) {}
++
++    /** Alpha is unsigned (0..255). The limit applies to visible voxels across this call. */
++    public static List<Voxel> extrude(TextureMesh mesh, float width, float height, int columns, int rows,
++                                      IntBinaryOperator alpha, int limit) {
++        if (columns <= 0 || rows <= 0 || limit < 0 || !(width > 0 && height > 0))
++            throw new IllegalArgumentException("Invalid sprite dimensions or limit");
++        float dx = width / columns;
++        float dz = height / rows;
++        float depth = Math.max(dx, dz) * (mesh.usePixelDepth() ? Math.max(columns, rows) / 16F : 1F);
++        var size = mesh.scale().multiply(dx, depth, dz);
++        var origin = mesh.position().subtract(mesh.localPivot());
++        check(size);
++        check(origin);
++        check(mesh.rotation());
++        var result = new ArrayList<Voxel>();
++        for (int z = 0; z < rows; z++) {
++            for (int x = 0; x < columns; x++) {
++                if (alpha.applyAsInt(x, z) < 2) continue;
++                if (result.size() >= limit) throw new IllegalArgumentException("Too many texture mesh voxels");
++                var position = origin.add(x * size.getX(), 0, z * size.getZ());
++                check(position);
++                result.add(new Voxel(position, size.clone(), (x + .5F) * dx, (z + .5F) * dz));
++            }
++        }
++        return result;
++    }
++
++    private static void check(Position3V vector) {
++        if (!Float.isFinite(vector.getX()) || !Float.isFinite(vector.getY()) || !Float.isFinite(vector.getZ()))
++            throw new IllegalArgumentException("Non-finite texture mesh transform");
++    }
++}
+diff --git a/core/src/test/java/org/cube/converter/model/element/TextureMeshExtruderTest.java b/core/src/test/java/org/cube/converter/model/element/TextureMeshExtruderTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f7a0e1d47d420047727ce951c30ffb57230a84f
+--- /dev/null
++++ b/core/src/test/java/org/cube/converter/model/element/TextureMeshExtruderTest.java
+@@ -0,0 +1,27 @@
++package org.cube.converter.model.element;
++
++import com.google.gson.JsonParser;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class TextureMeshExtruderTest {
++    @Test
++    void stringMeshesUseCallerDepthAndOnlyVisibleTexelsConsumeTheBudget() {
++        var bone = new BoneGeometry();
++        bone.read(JsonParser.parseString("""
++                {"texture_meshes":["item",{"texture":"item","use_pixel_depth":false}]}
++                """).getAsJsonObject());
++        var mesh = bone.textureMeshes(true).get(0);
++        assertFalse(bone.textureMeshes().get(0).usePixelDepth());
++        assertFalse(bone.textureMeshes(true).get(1).usePixelDepth());
++        var voxel = TextureMeshExtruder.extrude(mesh, 16, 16, 32, 16,
++                (x, y) -> x == 3 && y == 2 ? 2 : 1, 1).get(0);
++        assertArrayEquals(new float[]{1.5F, 0, 2}, voxel.origin().toArray());
++        assertArrayEquals(new float[]{.5F, 2, 1}, voxel.size().toArray());
++        assertEquals(1.75F, voxel.u());
++        assertEquals(2.5F, voxel.v());
++        assertThrows(IllegalArgumentException.class, () ->
++                TextureMeshExtruder.extrude(mesh, 16, 16, 2, 1, (x, y) -> 255, 1));
++    }
++}
+diff --git a/src/main/java/org/cube/converter/converter/TextureMeshExporter.java b/src/main/java/org/cube/converter/converter/TextureMeshExporter.java
+index cfcf880ef96f03a3d67a5f08438e52ab1543828f..6852c1b38a5049dbe5ed0796a3a50c35144bbd4a 100644
+--- a/src/main/java/org/cube/converter/converter/TextureMeshExporter.java
++++ b/src/main/java/org/cube/converter/converter/TextureMeshExporter.java
+@@ -4,6 +4,7 @@ import com.google.gson.JsonObject;
+ import org.cube.converter.model.element.BoneGeometry.TextureMesh;
+ import org.cube.converter.model.element.Cube;
+ import org.cube.converter.model.element.Parent;
++import org.cube.converter.model.element.TextureMeshExtruder;
+ import org.cube.converter.model.impl.bedrock.BedrockGeometryModel;
+ import org.cube.converter.util.element.Direction;
+ import org.cube.converter.util.element.Position3V;
+@@ -16,35 +17,31 @@ final class TextureMeshExporter {
+         int index = parent.getCubes().size();
+         for (TextureMesh mesh : parent.getGeometry().textureMeshes()) {
+             var sprite = geometry.getTextureMeshSprites().get(mesh.texture());
+-            float dx = sprite == null ? width : width / sprite.width();
+-            float dz = sprite == null ? height : height / sprite.height();
+-            float pixel = sprite == null ? 1 : Math.max(dx, dz);
+-            float resolution = sprite == null ? Math.max(width, height) : Math.max(sprite.width(), sprite.height());
+-            float depth = pixel * (mesh.usePixelDepth() ? resolution / 16 : 1);
+-            Position3V size = mesh.scale().multiply(dx, depth, dz);
+-            Position3V origin = mesh.position().subtract(mesh.localPivot());
+-            int columns = sprite == null ? 1 : sprite.width();
+-            int rows = sprite == null ? 1 : sprite.height();
+-            for (int z = 0; z < rows; z++) {
+-                for (int x = 0; x < columns; x++) {
+-                    if (sprite != null && sprite.alpha().applyAsInt(x, z) < 2) continue;
+-                    UVMap map = UVMap.fromPerfaceUV(new JsonObject());
+-                    if (sprite == null) {
+-                        map.getUvMap().put(Direction.UP, new Float[]{width, 0F, 0F, height});
+-                        map.getUvMap().put(Direction.DOWN, new Float[]{width, height, 0F, 0F});
+-                    } else {
+-                        float u = (x + 0.5F) * dx;
+-                        float v = (z + 0.5F) * dz;
+-                        for (Direction side : Direction.values()) map.getUvMap().put(side, new Float[]{u, v, u, v});
+-                    }
+-                    map.getUvMap().keySet().forEach(side -> map.getMaterialInstances().put(side, mesh.texture()));
+-                    Position3V position = origin.add(x * size.getX(), 0, z * size.getZ());
+-                    Cube cube = new Cube(mesh.position().clone(), position, size.clone(), mesh.rotation().clone(), false, map);
+-                    cube.setParent(parent.getName());
+-                    while (parent.getCubes().containsKey(index)) index++;
+-                    parent.getCubes().put(index++, cube);
+-                }
++            if (sprite == null) {
++                UVMap map = UVMap.fromPerfaceUV(new JsonObject());
++                map.getUvMap().put(Direction.UP, new Float[]{width, 0F, 0F, height});
++                map.getUvMap().put(Direction.DOWN, new Float[]{width, height, 0F, 0F});
++                float depth = mesh.usePixelDepth() ? Math.max(width, height) / 16F : 1F;
++                index = append(parent, index, mesh, mesh.position().subtract(mesh.localPivot()),
++                        mesh.scale().multiply(width, depth, height), map);
++                continue;
++            }
++            for (var voxel : TextureMeshExtruder.extrude(mesh, width, height, sprite.width(), sprite.height(),
++                    sprite.alpha(), Integer.MAX_VALUE)) {
++                UVMap map = UVMap.fromPerfaceUV(new JsonObject());
++                for (Direction side : Direction.values())
++                    map.getUvMap().put(side, new Float[]{voxel.u(), voxel.v(), voxel.u(), voxel.v()});
++                index = append(parent, index, mesh, voxel.origin(), voxel.size(), map);
+             }
+         }
+     }
++
++    private static int append(Parent parent, int index, TextureMesh mesh, Position3V position, Position3V size, UVMap map) {
++        map.getUvMap().keySet().forEach(side -> map.getMaterialInstances().put(side, mesh.texture()));
++        Cube cube = new Cube(mesh.position().clone(), position, size, mesh.rotation().clone(), false, map);
++        cube.setParent(parent.getName());
++        while (parent.getCubes().containsKey(index)) index++;
++        parent.getCubes().put(index, cube);
++        return index + 1;
++    }
+ }

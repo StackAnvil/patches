@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 23:58:47 +0100
+Subject: [PATCH] feat(mesh): validate and join indexed polygons across texture
+ atlases
+
+Bound mesh expansion before allocating faces. Normalize each source against its own atlas and offset position, normal and UV indices independently.
+
+diff --git a/core/src/main/java/org/cube/converter/model/element/BoneGeometry.java b/core/src/main/java/org/cube/converter/model/element/BoneGeometry.java
+index 353aafc091a0adf8be70e78576e139e68e76fb46..51c8aa30ae84cc84254674cd2a2649173c1df50d 100644
+--- a/core/src/main/java/org/cube/converter/model/element/BoneGeometry.java
++++ b/core/src/main/java/org/cube/converter/model/element/BoneGeometry.java
+@@ -76,43 +76,11 @@ public final class BoneGeometry {
+ 
+     /** Resolve independent position, normal and UV indices into triangles or quads with normalized UVs. */
+     public List<List<Vertex>> polygons(float width, float height) {
+-        if (!(fields.get("poly_mesh") instanceof JsonObject mesh)) return List.of();
+-        final boolean normalized = mesh.has("normalized_uvs") && mesh.get("normalized_uvs").getAsBoolean();
+-        if (!normalized && (!(width > 0) || !(height > 0))) throw new IllegalArgumentException("Invalid mesh texture size");
+-        final JsonElement polys = mesh.get("polys");
+-        final List<List<Vertex>> result = new ArrayList<>();
+-        if (polys instanceof JsonArray polygons) {
+-            for (JsonElement polygon : polygons) {
+-                final JsonArray corners = polygon.getAsJsonArray();
+-                if (corners.size() != 3 && corners.size() != 4) throw new IllegalArgumentException("Expected a triangle or quad");
+-                final List<Vertex> vertices = new ArrayList<>(corners.size());
+-                for (JsonElement corner : corners) {
+-                    final JsonArray indices = corner.getAsJsonArray();
+-                    vertices.add(vertex(mesh, indices.get(0).getAsInt(), indices.get(1).getAsInt(), indices.get(2).getAsInt(),
+-                            normalized ? 1 : width, normalized ? 1 : height));
+-                }
+-                result.add(vertices);
+-            }
+-        } else {
+-            final int size = switch (polys.getAsString()) {
+-                case "tri_list" -> 3;
+-                case "quad_list" -> 4;
+-                default -> throw new IllegalArgumentException("Unknown polygon layout " + polys);
+-            };
+-            final int count = mesh.getAsJsonArray("positions").size();
+-            if (count % size != 0) throw new IllegalArgumentException("Incomplete polygon");
+-            for (int i = 0; i < count; i++) {
+-                if (i % size == 0) result.add(new ArrayList<>(size));
+-                result.get(result.size() - 1).add(vertex(mesh, i, i, i, normalized ? 1 : width, normalized ? 1 : height));
+-            }
+-        }
+-        return result;
++        return polygons(width, height, Integer.MAX_VALUE, Integer.MAX_VALUE);
+     }
+ 
+-    private static Vertex vertex(JsonObject mesh, int position, int normal, int uv, float width, float height) {
+-        final JsonArray coords = mesh.getAsJsonArray("uvs").get(uv).getAsJsonArray();
+-        return new Vertex(new Position3V(mesh.getAsJsonArray("positions").get(position).getAsJsonArray()),
+-                new Position3V(mesh.getAsJsonArray("normals").get(normal).getAsJsonArray()),
+-                coords.get(0).getAsFloat() / width, coords.get(1).getAsFloat() / height);
++    public List<List<Vertex>> polygons(float width, float height, int maxVertices, int maxFaces) {
++        if (!(fields.get("poly_mesh") instanceof JsonObject source)) return List.of();
++        return PolygonMesh.read(source, width, height, maxVertices, maxFaces).polygons();
+     }
+ }
+diff --git a/core/src/main/java/org/cube/converter/model/element/PolygonMesh.java b/core/src/main/java/org/cube/converter/model/element/PolygonMesh.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..60001b7ef44ca98542ff354e3da60256ae03bfd9
+--- /dev/null
++++ b/core/src/main/java/org/cube/converter/model/element/PolygonMesh.java
+@@ -0,0 +1,148 @@
++package org.cube.converter.model.element;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonPrimitive;
++
++import org.cube.converter.model.element.BoneGeometry.Vertex;
++import org.cube.converter.util.element.Position3V;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/** A validated indexed mesh with normalized UVs and independent attribute buffers. */
++public final class PolygonMesh {
++    private static final List<String> FIELDS = List.of("positions", "normals", "uvs");
++    private final JsonObject data;
++
++    private PolygonMesh(JsonObject data) {
++        this.data = data;
++    }
++
++    public static PolygonMesh read(JsonObject source, float width, float height, int maxVertices, int maxFaces) {
++        boolean normalized = source.has("normalized_uvs") && source.get("normalized_uvs").getAsBoolean();
++        if (!normalized && (!(width > 0 && height > 0) || !Float.isFinite(width) || !Float.isFinite(height)))
++            throw new IllegalArgumentException("Invalid mesh texture size");
++        int[] counts = new int[3];
++        for (int i = 0; i < 3; i++) {
++            if (!(source.get(FIELDS.get(i)) instanceof JsonArray values) || values.size() > maxVertices)
++                throw new IllegalArgumentException("Missing or oversized " + FIELDS.get(i));
++            counts[i] = values.size();
++        }
++        JsonElement layout = source.get("polys");
++        int stride = 0;
++        if (layout instanceof JsonArray faces) {
++            if (faces.size() > maxFaces) throw new IllegalArgumentException("Too many faces");
++        } else {
++            if (!(layout instanceof JsonPrimitive name)) throw new IllegalArgumentException("Missing polygon layout");
++            stride = switch (name.getAsString()) {
++                case "tri_list" -> 3;
++                case "quad_list" -> 4;
++                default -> throw new IllegalArgumentException("Unknown polygon layout");
++            };
++            if (counts[0] != counts[1] || counts[0] != counts[2] || counts[0] % stride != 0 || counts[0] / stride > maxFaces)
++                throw new IllegalArgumentException("Invalid polygon list");
++        }
++        var result = new JsonObject();
++        result.addProperty("normalized_uvs", true);
++        for (String field : FIELDS) {
++            var buffer = new JsonArray();
++            boolean uv = field.equals("uvs");
++            for (var entry : source.getAsJsonArray(field)) {
++                if (!(entry instanceof JsonArray vector) || vector.size() != (uv ? 2 : 3))
++                    throw new IllegalArgumentException("Invalid " + field);
++                var copy = new JsonArray();
++                for (int i = 0; i < vector.size(); i++) {
++                    double value = number(vector.get(i));
++                    if (uv && !normalized) value /= i == 0 ? width : height;
++                    if (!Float.isFinite((float) value)) throw new IllegalArgumentException("Non-finite " + field);
++                    copy.add(value);
++                }
++                buffer.add(copy);
++            }
++            result.add(field, buffer);
++        }
++        var polygons = new JsonArray();
++        if (layout instanceof JsonArray faces) {
++            for (var entry : faces) {
++                if (!(entry instanceof JsonArray face) || (face.size() != 3 && face.size() != 4))
++                    throw new IllegalArgumentException("Expected a triangle or quad");
++                for (var corner : face) {
++                    if (!(corner instanceof JsonArray indices) || indices.size() != 3)
++                        throw new IllegalArgumentException("Expected three indices");
++                    for (int i = 0; i < 3; i++) {
++                        double index = number(indices.get(i));
++                        if (index != (int) index || index < 0 || index >= counts[i])
++                            throw new IllegalArgumentException("Invalid " + FIELDS.get(i) + " index");
++                    }
++                }
++                polygons.add(face.deepCopy());
++            }
++        } else {
++            for (int i = 0; i < counts[0]; i += stride) {
++                var face = new JsonArray();
++                for (int v = i; v < i + stride; v++) {
++                    var indices = new JsonArray();
++                    for (int axis = 0; axis < 3; axis++) indices.add(v);
++                    face.add(indices);
++                }
++                polygons.add(face);
++            }
++        }
++        result.add("polys", polygons);
++        return new PolygonMesh(result);
++    }
++
++    private static double number(JsonElement value) {
++        if (value instanceof JsonPrimitive scalar && scalar.isNumber()) return scalar.getAsDouble();
++        throw new IllegalArgumentException("Expected a number");
++    }
++
++    public PolygonMesh join(PolygonMesh other, int maxVertices, int maxFaces) {
++        var offsets = new int[3];
++        for (int i = 0; i < 3; i++) {
++            String field = FIELDS.get(i);
++            offsets[i] = data.getAsJsonArray(field).size();
++            if ((long) offsets[i] + other.data.getAsJsonArray(field).size() > maxVertices)
++                throw new IllegalArgumentException("Too many vertices");
++        }
++        if ((long) data.getAsJsonArray("polys").size() + other.data.getAsJsonArray("polys").size() > maxFaces)
++            throw new IllegalArgumentException("Too many faces");
++        var result = toJson();
++        for (String field : FIELDS) result.getAsJsonArray(field).addAll(other.data.getAsJsonArray(field).deepCopy());
++        for (var element : other.data.getAsJsonArray("polys")) {
++            var face = element.getAsJsonArray().deepCopy();
++            for (var corner : face) {
++                var indices = corner.getAsJsonArray();
++                for (int i = 0; i < 3; i++) indices.set(i, new JsonPrimitive(indices.get(i).getAsInt() + offsets[i]));
++            }
++            result.getAsJsonArray("polys").add(face);
++        }
++        return new PolygonMesh(result);
++    }
++
++    public JsonObject toJson() {
++        return data.deepCopy();
++    }
++
++    public List<List<Vertex>> polygons() {
++        final List<List<Vertex>> result = new ArrayList<>();
++        for (var polygon : data.getAsJsonArray("polys")) {
++            var vertices = new ArrayList<Vertex>();
++            for (var corner : polygon.getAsJsonArray()) {
++                var indices = corner.getAsJsonArray();
++                vertices.add(vertex(data, indices.get(0).getAsInt(), indices.get(1).getAsInt(), indices.get(2).getAsInt()));
++            }
++            result.add(vertices);
++        }
++        return result;
++    }
++
++    private static Vertex vertex(JsonObject mesh, int position, int normal, int uv) {
++        final JsonArray coords = mesh.getAsJsonArray("uvs").get(uv).getAsJsonArray();
++        return new Vertex(new Position3V(mesh.getAsJsonArray("positions").get(position).getAsJsonArray()),
++                new Position3V(mesh.getAsJsonArray("normals").get(normal).getAsJsonArray()),
++                coords.get(0).getAsFloat(), coords.get(1).getAsFloat());
++    }
++}
+diff --git a/core/src/test/java/org/cube/converter/model/element/PolygonMeshTest.java b/core/src/test/java/org/cube/converter/model/element/PolygonMeshTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8a39badade933f4b4168a019ef5dfc7831241b5
+--- /dev/null
++++ b/core/src/test/java/org/cube/converter/model/element/PolygonMeshTest.java
+@@ -0,0 +1,26 @@
++package org.cube.converter.model.element;
++
++import com.google.gson.JsonParser;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class PolygonMeshTest {
++    @Test
++    void joinsDifferentAtlasesWithoutExpandingSharedNormals() {
++        var source = JsonParser.parseString("""
++                {"positions":[[0,0,0],[1,0,0],[1,1,0]],"normals":[[0,0,1]],"uvs":[[4,2],[0,0]],
++                 "polys":[[[0,0,0],[1,0,1],[2,0,0]]]}
++                """).getAsJsonObject();
++        var a = PolygonMesh.read(source, 4, 2, 3, 1);
++        var b = PolygonMesh.read(source, 8, 8, 3, 1);
++        var joined = a.join(b, 6, 2).toJson();
++        assertEquals("[3,1,2]", joined.getAsJsonArray("polys").get(1).getAsJsonArray().get(0).toString());
++        assertEquals(.25, joined.getAsJsonArray("uvs").get(2).getAsJsonArray().get(1).getAsDouble());
++        assertThrows(IllegalArgumentException.class, () -> a.join(b, 5, 2));
++        assertThrows(IllegalArgumentException.class, () -> PolygonMesh.read(source, 4, 2, 3, 0));
++        source.getAsJsonArray("normals").remove(0);
++        assertThrows(IllegalArgumentException.class, () -> PolygonMesh.read(source, 4, 2, 3, 1));
++        assertEquals(1, a.toJson().getAsJsonArray("normals").size());
++    }
++}
