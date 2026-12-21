@@ -17,6 +17,12 @@ Java-only fallback free of duplicate action bar messages.
 
 The 1.26.70.3 SetTitle handler keeps a nonempty filtered message separate from the primary text. Only the primary string is a JSON text object for types 6 through 8. Use Java text filtering before either HUD path and omit message bodies from translation diagnostics.
 
+For protocol 2259 Disconnect, the client at 0x143ee2890 passes the
+message variant to 0x144353b70. Use Java text filtering as the local
+policy and fall back to the original when the alternate is empty.
+An absent variant returns empty. Send a valid empty component because
+a null tag makes the Java disconnect decoder fail.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
 index 09bcc0409d60fd08d1d8c6af97194846b9ab2aea..3380a908753185f7064504feaf15c5b280baf2b9 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
@@ -418,6 +424,27 @@ index 1e989299f7744c270be0121ae6c6cbc1ad6be3f5..98a91ea26f31b7776ece658e179e36c4
                  wrapper.cancel();
              }
          });
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
+index d43d9203d7d9ba4efbdf87dbfa75cdb80ff05561..3fef0098bdd963b3a51a6c7c5e5efedd98c03809 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
+@@ -116,11 +116,13 @@ public final class MultiStatePackets {
+             final TextDefinitions translations = new TextDefinitions(List.of(
+                     BedrockProtocol.MAPPINGS.getBedrockResourcePacks().get(DataValues.VANILLA_RESOURCE_PACK_KEY)));
+             final String rawMessage = wrapper.read(BedrockTypes.STRING); // message
+-            wrapper.read(BedrockTypes.STRING); // filtered message
+-            final String translatedMessage = translations.translate(rawMessage);
++            final String filtered = wrapper.read(BedrockTypes.STRING);
++            final ClientSettingsStorage settings = wrapper.user().get(ClientSettingsStorage.class);
++            final boolean useFiltered = !filtered.isEmpty() && settings != null && settings.textFiltering();
++            final String translatedMessage = translations.translate(useFiltered ? filtered : rawMessage);
+             PacketFactory.writeJavaDisconnect(wrapper, translatedMessage + " §r(Reason: " + disconnectReason + ")");
+         } else {
+-            PacketFactory.writeJavaDisconnect(wrapper, null);
++            PacketFactory.writeJavaDisconnect(wrapper, "");
+         }
+     };
+ 
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
 index 510a162bc63ccdc3360db79259dfe7be64be179a..5e68c49ef4dc53b3b35aec0b03f931f71b724371 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/UnhandledPackets.java
@@ -522,10 +549,10 @@ index 3595979cd8ced9fdd6e9d94ca9498e8fca2ebff8..a837702fc2619d1344a858b617084eda
              }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BedrockTextTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BedrockTextTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ac6154f4973fda4577d0f0daf001d1d8fb52b269
+index 0000000000000000000000000000000000000000..b6133a71d67d4ad38a8b89e7759a9de549422b48
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BedrockTextTest.java
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,220 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -545,6 +572,7 @@ index 0000000000000000000000000000000000000000..ac6154f4973fda4577d0f0daf001d1d8
 + */
 +package net.raphimc.viabedrock.protocol.packet;
 +
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.protocol.packet.State;
@@ -592,6 +620,31 @@ index 0000000000000000000000000000000000000000..ac6154f4973fda4577d0f0daf001d1d8
 +        assertEquals(TextUtil.stringToNbt("Safe value"), this.send(2, TextPacketType.translate, "original", "key", true, "value").get(Types.TAG, 0));
 +        assertEquals(TextUtil.stringToNbt("original"), this.send(0, TextPacketType.systemMessage, "original", "alternate", false).get(Types.TAG, 0));
 +        assertEquals(TextUtil.stringToNbt(""), this.send(0, TextPacketType.raw, "original", "", false).get(Types.TAG, 0));
++    }
++
++    @Test
++    void disconnectWithoutMessagesWritesEmptyComponentsInEveryState() throws Exception {
++        final var info = mock(ProtocolInfo.class);
++        when(this.user.getProtocolInfo()).thenReturn(info);
++        for (final State state : List.of(State.LOGIN, State.CONFIGURATION, State.PLAY)) {
++            when(info.getServerState()).thenReturn(state);
++            final var input = Unpooled.buffer();
++            try {
++                BedrockTypes.VAR_INT.write(input, 68); // Shutdown
++                BedrockTypes.UNSIGNED_VAR_INT.write(input, 1); // No messages
++                final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.DISCONNECT, input, this.user);
++                this.protocol.mapping(packet).handler().handle(packet);
++                assertFalse(input.isReadable());
++                assertEquals(state, packet.getPacketType().state());
++                if (state == State.LOGIN) {
++                    assertEquals(TextUtil.stringToGson(""), packet.get(Types.COMPONENT, 0));
++                } else {
++                    assertEquals(TextUtil.stringToNbt(""), packet.get(Types.TAG, 0));
++                }
++            } finally {
++                input.release();
++            }
++        }
 +    }
 +
 +    @Test
@@ -710,6 +763,7 @@ index 0000000000000000000000000000000000000000..ac6154f4973fda4577d0f0daf001d1d8
 +
 +        private TestProtocol() {
 +            ChatPackets.register(this);
++            MultiStatePackets.register(this);
 +        }
 +
 +        private PacketMapping mapping(final PacketWrapper packet) {
