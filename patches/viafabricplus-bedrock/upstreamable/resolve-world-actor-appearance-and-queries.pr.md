@@ -4,4 +4,4 @@ Compare queries for two actors with different poses and equipment. Switch the ac
 
 ## Local regression coverage
 
-`BedrockCatAnimationTest`, `BedrockItemTexturesTest`
+`BedrockCatAnimationTest`, `BedrockItemTexturesTest`, `GoatHornVisibilityTest`
