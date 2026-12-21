@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 05:05:44 +0100
+Subject: [PATCH] feat(social): open requested Bedrock player profiles
+
+The 1.26.70.3 ShowProfile handler at 0x1479f0380 forwards a player XUID to the platform service. Connect the negotiated ViaBedrock payload to the existing Xbox profile and relationship screen.
+
+Ask before performing an authenticated lookup for a server-supplied ID. Keep the current menu and unsaved input intact. Ignore late replies if the player leaves the server, closes the request or switches accounts.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index 5df144107a7febdfbf2273ec39674fcc37a6e5ee..ed90b02d7569cefb99543ba66635fb25cfd28646 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -135,6 +135,7 @@ import com.viaversion.viafabricplus.bedrock.resourcepack.ViaFabricPlusResourcePa
+ import org.apache.logging.log4j.LogManager;
+ import org.apache.logging.log4j.Logger;
+ import com.viaversion.viafabricplus.bedrock.screen.BedrockCommandBlockScreen;
++import com.viaversion.viafabricplus.bedrock.screen.BedrockProfileRequestScreen;
+ import com.viaversion.viafabricplus.bedrock.screen.BlockEditorOpenPayload;
+ import com.viaversion.viafabricplus.bedrock.screen.CommandBlockEditPayload;
+ import com.viaversion.viafabricplus.bedrock.screen.StructureBlockSettingsPayload;
+@@ -294,6 +295,7 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+         PayloadTypeRegistry.serverboundPlay().register(CommandMinecartEditPayload.TYPE, CommandMinecartEditPayload.CODEC);
+         PayloadTypeRegistry.serverboundPlay().register(StructureBlockSettingsPayload.TYPE, StructureBlockSettingsPayload.CODEC);
+         BedrockCommandBlockScreen.register();
++        BedrockProfileRequestScreen.register();
+         BlockEditorOpenPayload.register();
+         PayloadTypeRegistry.serverboundPlay().register(PlayerPredictionPayload.TYPE, PlayerPredictionPayload.CODEC);
+         PayloadTypeRegistry.serverboundPlay().register(PlayerMiningInputPayload.TYPE, PlayerMiningInputPayload.CODEC);
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockProfileRequestScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockProfileRequestScreen.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f22fa17dbcae3450925047c5d2a9f7ec5d1341bd
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/BedrockProfileRequestScreen.java
+@@ -0,0 +1,130 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.screen;
++
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import com.viaversion.viafabricplus.bedrock.features.friends.BedrockSocialService;
++import com.viaversion.viafabricplus.bedrock.features.friends.BedrockXboxError;
++import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import com.viaversion.viafabricplus.bedrock.screen.impl.friends.BedrockFriendProfileScreen;
++import com.viaversion.viafabricplus.screen.base.VFPScreen;
++import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
++import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
++import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.client.gui.components.Button;
++import net.minecraft.client.gui.screens.Screen;
++import net.minecraft.client.multiplayer.ClientPacketListener;
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.chat.CommonComponents;
++import net.minecraft.network.chat.Component;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.protocol.packet.OtherPlayerPackets;
++import org.jspecify.annotations.NonNull;
++
++/** Keep server requests separate from user-initiated Xbox lookups. */
++public final class BedrockProfileRequestScreen extends Screen {
++    private final ClientPacketListener owner;
++    private final String xuid;
++    private Button lookup;
++    private boolean loading;
++    private int delay = 10;
++
++    private BedrockProfileRequestScreen(final ClientPacketListener owner, final long xuid) {
++        super(Component.translatable("bedrock_profile.viafabricplus.xbox_profile"));
++        this.owner = owner;
++        this.xuid = Long.toUnsignedString(xuid);
++    }
++
++    public static void register() {
++        PayloadTypeRegistry.clientboundPlay().register(Request.TYPE, Request.CODEC);
++        ClientPlayConnectionEvents.INIT.register((listener, client) ->
++            ClientPlayNetworking.registerReceiver(Request.TYPE, (payload, context) -> client.execute(() -> {
++                if (payload.xuid() != 0 && client.getConnection() == listener && client.level != null
++                        && BedrockInputPermissions.isBedrockConnection() && client.gui.screen() == null) {
++                    client.gui.setScreen(new BedrockProfileRequestScreen(listener, payload.xuid()));
++                }
++            })));
++    }
++
++    @Override
++    protected void init() {
++        final int y = this.height / 2 + 24;
++        final int width = Math.min(140, (this.width - 30) / 2);
++        this.lookup = this.addRenderableWidget(Button.builder(Component.translatable("bedrock_profile.viafabricplus.lookup"),
++            _ -> this.lookup()).bounds(this.width / 2 - width - 3, y, width, 20).build());
++        this.lookup.active = false;
++        this.addRenderableWidget(Button.builder(CommonComponents.GUI_CANCEL, _ -> this.onClose())
++            .bounds(this.width / 2 + 3, y, width, 20).build());
++    }
++
++    @Override
++    public void tick() {
++        if (this.delay > 0) this.delay--;
++        this.lookup.active = this.delay == 0 && !this.loading && ViaFabricPlusBedrock.impl().account().get() != null;
++    }
++
++    @Override
++    public void extractRenderState(final @NonNull GuiGraphicsExtractor graphics) {
++        super.extractRenderState(graphics);
++        final int center = this.width / 2;
++        graphics.centeredText(this.font, this.title, center, this.height / 2 - 42, -1);
++        graphics.centeredText(this.font, Component.translatable("bedrock_profile.viafabricplus.player_id", this.xuid),
++            center, this.height / 2 - 20, -1);
++        final String key = this.loading ? "loading" : ViaFabricPlusBedrock.impl().account().get() == null ? "sign_in" : "request";
++        graphics.centeredText(this.font, Component.translatable("bedrock_profile.viafabricplus." + key),
++            center, this.height / 2 - 4, -1);
++    }
++
++    private void lookup() {
++        final var account = ViaFabricPlusBedrock.impl().account().get();
++        if (account == null || this.loading || this.minecraft.getConnection() != this.owner) return;
++        this.loading = true;
++        this.lookup.active = false;
++        account.getXboxUserProfile().getUpToDateAsync().thenCombineAsync(BedrockSocialService.profile(account, this.xuid),
++            (local, profile) -> {
++                final boolean self = this.xuid.equals(local.getId());
++                final Component relationship = Component.translatable(self
++                    ? "bedrock_friends.viafabricplus.profile_self" : "bedrock_friends.viafabricplus.profile_not_friend");
++                return new BedrockFriendProfileScreen(profile, relationship, self, profile.friend());
++            }, this.minecraft).whenCompleteAsync((screen, error) -> {
++                if (this.minecraft.getConnection() != this.owner || this.minecraft.gui.screen() != this) return;
++                this.loading = false;
++                if (ViaFabricPlusBedrock.impl().account().get() != account) return;
++                if (error != null) VFPScreen.showToast(BedrockXboxError.describe(error));
++                else screen.open(null);
++            }, this.minecraft);
++    }
++
++    private record Request(long xuid) implements CustomPacketPayload {
++        private static final Type<Request> TYPE = new Type<>(Identifier.parse(OtherPlayerPackets.SHOW_PROFILE_CHANNEL));
++        private static final StreamCodec<RegistryFriendlyByteBuf, Request> CODEC = CustomPacketPayload.codec(
++            (payload, buffer) -> buffer.writeLong(payload.xuid()), buffer -> new Request(buffer.readLong()));
++
++        @Override
++        public Type<Request> type() {
++            return TYPE;
++        }
++    }
++}
+diff --git a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+index cf16060f56497f22d596fbf1f612837711de7fb4..da44443a00b8de60134e2e7550481981061ad56c 100644
+--- a/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
++++ b/src/main/resources/assets/viafabricplus-bedrock/lang/en_us.json
+@@ -412,6 +412,11 @@
+   "bedrock_profile.viafabricplus.remove_favorite": "Unfavorite",
+   "bedrock_profile.viafabricplus.favorited": "Added %s to favorites.",
+   "bedrock_profile.viafabricplus.unfavorited": "Removed %s from favorites.",
++  "bedrock_profile.viafabricplus.request": "This server wants to show an Xbox profile.",
++  "bedrock_profile.viafabricplus.player_id": "Xbox ID %s",
++  "bedrock_profile.viafabricplus.lookup": "View profile",
++  "bedrock_profile.viafabricplus.loading": "Loading Xbox profile…",
++  "bedrock_profile.viafabricplus.sign_in": "Sign in to Bedrock to view this profile.",
+   "bedrock_profile.viafabricplus.xbox_profile": "Xbox profile",
+   "bedrock_party.viafabricplus.make_private": "Make invite only",
+   "bedrock_party.viafabricplus.make_open": "Make open",
