@@ -4,4 +4,4 @@ Rotate the camera separately from the player's body. Compare the interaction rot
 
 ## Local regression coverage
 
-`BedrockTrigonometryTest`, `CompletedFramePositionTest`
+`CameraRotationTest`, `CompletedFramePositionTest`
