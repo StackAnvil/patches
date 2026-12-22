@@ -4,4 +4,4 @@ Use CubeConverter’s bounded evaluator for custom entity scripts and render con
 
 ## Verification
 
-Run the ViaBedrock entity tests for material selection and property queries. CubeConverter owns the evaluator and compiler tests. Before submitting upstream, replace the JitPack snapshot with the release that includes both modules.
+Run the ViaBedrock entity tests for material selection and property queries. CubeConverter owns the evaluator and compiler tests.
