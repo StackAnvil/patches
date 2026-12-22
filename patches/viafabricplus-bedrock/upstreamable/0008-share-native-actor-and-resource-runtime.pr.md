@@ -30,6 +30,8 @@ The native pipeline provider reports outbound readiness only while the Java enco
 
 ## Validation and remaining limits
 
+Bedrock 1.26.70.3 reads a single collision event or the full array. Its collision reader clamps the radius to 0 through 0.5. The event reader uses 2 as the default and minimum speed. See the REA notes for `ReadParticleMotionCollision` and `ReadParticleCollisionEvent`. The add-on still controls how many events it dispatches per update.
+
 Regression coverage includes `BedrockActorAnimationTest`, `BedrockActorQueriesTest`, `BedrockActorRenderSelectionTest`, `BedrockActorScaleTest`, and `BedrockActorPickingStateTest`.
 
 Native player hierarchies retain their authored crouch anchor instead of receiving Java's additional two-pixel render offset. Animated and visibility-only native trees share this rule. Passenger offsets, scale, and the Java fallback remain intact.

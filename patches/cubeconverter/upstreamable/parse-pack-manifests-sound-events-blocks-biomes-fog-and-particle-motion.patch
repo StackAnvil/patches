@@ -1,0 +1,833 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 21:24:55 +0100
+Subject: [PATCH] feat(resources): parse pack manifests, sound events, blocks,
+ biomes, fog and particle motion
+
+Share resource readers across both Gson distributions. Preserve authored keys, interactive sound choices and MoLang expressions so hosts can apply their own resource ordering and playback rules.
+
+Follow the 1.26.70.3 collision reader for radius and minimum event speed. Test these bounds and resource references against Mojang samples from 1.21.80 and 1.26.70.
+
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleComponents.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleComponents.java
+index 1734f53355ef47c3fed9b1322ca93484fde34ef5..e4cba53bcade2675f5dba3454756ef73a6f72b2e 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleComponents.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleComponents.java
+@@ -32,6 +32,124 @@ import java.util.Locale;
+ 
+ /** Views of authored components. Expressions stay in the source tree until bound to a MoLang host. */
+ public record ParticleComponents(JsonObject components) {
++    public enum RateKind { INSTANT, STEADY, MANUAL }
++    public record Rate(RateKind kind, JsonElement count, JsonElement spawnRate, JsonElement maximum) {}
++    public record Initialization(JsonElement creation, JsonElement update, JsonElement render) {}
++    public record Spin(JsonElement rotation, JsonElement rotationRate) {}
++    public record Dynamic(JsonElement acceleration, JsonElement drag, JsonElement rotationAcceleration,
++                          JsonElement rotationDrag) {}
++    public record Parametric(JsonElement position, JsonElement direction, JsonElement rotation) {
++        public static Parametric read(JsonObject value) {
++            return new Parametric(value.get("relative_position"), value.get("direction"), value.get("rotation"));
++        }
++    }
++    public record Plane(float a, float b, float c, float d) {}
++    public record Trigger(String event, float minimumSpeed) {}
++    public record Collision(JsonElement enabled, float drag, float restitution, float radius,
++                            boolean expireOnContact, List<Trigger> events) {
++        public static Collision read(JsonObject value) {
++            var events = new ArrayList<Trigger>();
++            var declared = value.get("events");
++            if (declared instanceof JsonArray array) {
++                for (var event : array) events.add(trigger(event.getAsJsonObject()));
++            } else if (declared != null) {
++                events.add(trigger(declared.getAsJsonObject()));
++            }
++            var expire = value.get("expire_on_contact");
++            if (expire != null && (!expire.isJsonPrimitive() || !expire.getAsJsonPrimitive().isBoolean()))
++                throw new IllegalArgumentException("Invalid particle contact expiration");
++            return new Collision(value.get("enabled"), number(value, "collision_drag", 0),
++                    number(value, "coefficient_of_restitution", 0),
++                    Math.max(0, Math.min(.5F, number(value, "collision_radius", 0))),
++                    expire != null && expire.getAsBoolean(), List.copyOf(events));
++        }
++
++        private static Trigger trigger(JsonObject value) {
++            var name = value.get("event");
++            if (name == null || !name.isJsonPrimitive() || !name.getAsJsonPrimitive().isString())
++                throw new IllegalArgumentException("Missing collision event name");
++            return new Trigger(name.getAsString(), Math.max(2, number(value, "min_speed", 2)));
++        }
++
++        private static float number(JsonObject value, String field, float fallback) {
++            if (!value.has(field)) return fallback;
++            float number = value.get(field).getAsFloat();
++            if (!Float.isFinite(number)) throw new IllegalArgumentException("Invalid " + field);
++            return number;
++        }
++    }
++
++    /** Preserve declaration order when an effect supplies multiple rate components. */
++    public List<Rate> rates() {
++        var result = new ArrayList<Rate>();
++        for (var entry : components.entrySet()) {
++            switch (entry.getKey()) {
++                case "minecraft:emitter_rate_instant" ->
++                        result.add(new Rate(RateKind.INSTANT, entry.getValue().getAsJsonObject().get("num_particles"), null, null));
++                case "minecraft:emitter_rate_steady" -> {
++                    var value = entry.getValue().getAsJsonObject();
++                    result.add(new Rate(RateKind.STEADY, null, value.get("spawn_rate"), value.get("max_particles")));
++                }
++                case "minecraft:emitter_rate_manual" ->
++                        result.add(new Rate(RateKind.MANUAL, null, null, entry.getValue().getAsJsonObject().get("max_particles")));
++            }
++        }
++        return List.copyOf(result);
++    }
++
++    public Initialization emitterInitialization() { return initialization("minecraft:emitter_initialization"); }
++    public Initialization particleInitialization() { return initialization("minecraft:particle_initialization"); }
++
++    private Initialization initialization(String key) {
++        var value = components.getAsJsonObject(key);
++        return value == null ? new Initialization(null, null, null) : new Initialization(value.get("creation_expression"),
++                value.get("per_update_expression"), value.get("per_render_expression"));
++    }
++
++    public JsonElement initialSpeed() { return components.get("minecraft:particle_initial_speed"); }
++
++    public Spin spin() {
++        var value = components.getAsJsonObject("minecraft:particle_initial_spin");
++        return value == null ? new Spin(null, null) : new Spin(value.get("rotation"), value.get("rotation_rate"));
++    }
++
++    public Dynamic dynamic() {
++        var value = components.getAsJsonObject("minecraft:particle_motion_dynamic");
++        return value == null ? null : new Dynamic(value.get("linear_acceleration"), value.get("linear_drag_coefficient"),
++                value.get("rotation_acceleration"), value.get("rotation_drag_coefficient"));
++    }
++
++    public Parametric parametric() {
++        var value = components.getAsJsonObject("minecraft:particle_motion_parametric");
++        return value == null ? null : Parametric.read(value);
++    }
++
++    public Collision collision() {
++        var value = components.getAsJsonObject("minecraft:particle_motion_collision");
++        return value == null ? null : Collision.read(value);
++    }
++
++    public Plane killPlane() {
++        var plane = components.getAsJsonArray("minecraft:particle_kill_plane");
++        if (plane == null) return null;
++        if (plane.size() != 4) throw new IllegalArgumentException("Expected four plane coefficients");
++        return new Plane(plane.get(0).getAsFloat(), plane.get(1).getAsFloat(), plane.get(2).getAsFloat(), plane.get(3).getAsFloat());
++    }
++
++    public List<String> expireInBlocks() { return blocks("minecraft:particle_expire_if_in_blocks"); }
++    public List<String> expireOutsideBlocks() { return blocks("minecraft:particle_expire_if_not_in_blocks"); }
++
++    private List<String> blocks(String key) {
++        if (!components.has(key)) return List.of();
++        var result = new ArrayList<String>();
++        for (var block : components.getAsJsonArray(key)) {
++            if (!block.isJsonPrimitive() || !block.getAsJsonPrimitive().isString())
++                throw new IllegalArgumentException("Invalid particle expiration block");
++            result.add(block.getAsString());
++        }
++        return List.copyOf(result);
++    }
++
+     public enum ShapeKind { POINT, CUSTOM, BOX, SPHERE, DISC, ENTITY_AABB }
+     public enum Direction { CUSTOM, INWARDS, OUTWARDS }
+     public enum Duration { ONCE, LOOPING, DEFAULT }
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleEvents.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleEvents.java
+index 682691392467ceafc3148c571254dd595940895b..ee42e78b53e6fca444b77508a71088c13aedf81a 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleEvents.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleEvents.java
+@@ -63,6 +63,10 @@ public final class ParticleEvents {
+         }
+     }
+ 
++    public static Map<String, Event> read(JsonObject definitions) {
++        return read(definitions, Integer.MAX_VALUE, Integer.MAX_VALUE);
++    }
++
+     public static Map<String, Event> read(JsonObject definitions, int maxDepth, int maxNodes) {
+         var result = new LinkedHashMap<String, Event>();
+         var reader = new Reader(maxNodes);
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/BlockEntry.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/BlockEntry.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..6b2d6b0b14a382bba1605e0c01c61b175649d678
+--- /dev/null
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/BlockEntry.java
+@@ -0,0 +1,51 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.pistonmaster.cubeconverter.resource;
++
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++
++import java.util.Collections;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.function.Function;
++
++import static net.pistonmaster.cubeconverter.resource.Fields.*;
++
++/** blocks.json keeps names as authored. A single value applies to all faces. */
++public record BlockEntry(String sound, Map<String, String> textures, Map<String, String> carriedTextures,
++                              Map<String, Boolean> isotropic, Float ambientOcclusionExponent, JsonObject source) {
++    public static Map<String, BlockEntry> read(JsonObject document) {
++        var blocks = new LinkedHashMap<String, BlockEntry>();
++        document.entrySet().forEach(entry -> {
++            if (entry.getKey().equals("format_version")) return;
++            var block = entry.getValue().getAsJsonObject();
++            blocks.put(entry.getKey(), new BlockEntry(text(block, "sound"),
++                    faces(block.get("textures"), JsonElement::getAsString),
++                    faces(block.get("carried_textures"), JsonElement::getAsString),
++                    faces(block.get("isotropic"), JsonElement::getAsBoolean),
++                    number(block, "ambient_occlusion_exponent"), block));
++        });
++        return Collections.unmodifiableMap(blocks);
++    }
++
++    private static <T> Map<String, T> faces(JsonElement value, Function<JsonElement, T> decode) {
++        if (value == null) return Map.of();
++        return value.isJsonObject() ? map(value.getAsJsonObject(), decode) : Map.of("*", decode.apply(value));
++    }
++}
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientBiome.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientBiome.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3d1c7bac00fa168b8383423f9bfc0b97ce2c8e1a
+--- /dev/null
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientBiome.java
+@@ -0,0 +1,53 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.pistonmaster.cubeconverter.resource;
++
++import com.google.gson.JsonObject;
++
++import java.util.Map;
++
++import static net.pistonmaster.cubeconverter.resource.Fields.*;
++
++/** Authored client biome. Version selection and legacy pack layering belong to the caller. */
++public record ClientBiome(String identifier, JsonObject components) {
++    public static ClientBiome read(JsonObject document) {
++        var biome = document.getAsJsonObject("minecraft:client_biome");
++        return new ClientBiome(biome.getAsJsonObject("description").get("identifier").getAsString(),
++                object(biome, "components"));
++    }
++
++    public String fogIdentifier() { return text(object(components, "minecraft:fog_appearance"), "fog_identifier"); }
++    public String skyColor() { return text(object(components, "minecraft:sky_color"), "sky_color"); }
++    public String waterColor() { return text(object(components, "minecraft:water_appearance"), "surface_color"); }
++    public Float waterOpacity() { return number(object(components, "minecraft:water_appearance"), "surface_opacity"); }
++
++    public record Legacy(JsonObject source) {
++        public String fogIdentifier() { return text(source, "fog_identifier"); }
++        public String fogColor() { return text(source, "fog_color"); }
++        public String waterFogColor() { return text(source, "water_fog_color"); }
++        public Float waterFogDistance() { return number(source, "water_fog_distance"); }
++        public String waterColor() { return text(source, "water_surface_color"); }
++        public Float waterTransparency() { return number(source, "water_surface_transparency"); }
++        public boolean inheritFog() { return source.has("inherit_from_prior_fog") && source.get("inherit_from_prior_fog").getAsBoolean(); }
++        public boolean removePriorFog() { return source.has("remove_all_prior_fog") && source.get("remove_all_prior_fog").getAsBoolean(); }
++    }
++
++    public static Map<String, Legacy> legacy(JsonObject document) {
++        return map(document.getAsJsonObject("biomes"), v -> new Legacy(v.getAsJsonObject()));
++    }
++}
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/Fields.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/Fields.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9ce79a3ad972e14ea4be9e0e7d72ca6c06f8c96
+--- /dev/null
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/Fields.java
+@@ -0,0 +1,34 @@
++package net.pistonmaster.cubeconverter.resource;
++
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++
++import java.util.Collections;
++import java.util.LinkedHashMap;
++import java.util.Map;
++import java.util.function.Function;
++
++final class Fields {
++    private Fields() {}
++
++    static JsonObject object(JsonObject parent, String key) {
++        return parent.has(key) ? parent.getAsJsonObject(key) : new JsonObject();
++    }
++
++    static String text(JsonObject parent, String key) {
++        return parent.has(key) ? parent.get(key).getAsString() : null;
++    }
++
++    static Float number(JsonObject parent, String key) {
++        if (!parent.has(key)) return null;
++        float value = parent.get(key).getAsFloat();
++        if (!Float.isFinite(value)) throw new IllegalArgumentException("Invalid " + key);
++        return value;
++    }
++
++    static <T> Map<String, T> map(JsonObject source, Function<JsonElement, T> read) {
++        var result = new LinkedHashMap<String, T>();
++        source.entrySet().forEach(entry -> result.put(entry.getKey(), read.apply(entry.getValue())));
++        return Collections.unmodifiableMap(result);
++    }
++}
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/FogSettings.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/FogSettings.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fba4e046179379306b8991b053a1848b1c7d037
+--- /dev/null
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/FogSettings.java
+@@ -0,0 +1,64 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.pistonmaster.cubeconverter.resource;
++
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++
++import java.util.Map;
++
++import static net.pistonmaster.cubeconverter.resource.Fields.*;
++
++/** Distance entries can supply just a color. Absent properties stay absent for pack inheritance. */
++public record FogSettings(String identifier, Map<String, Distance> distances, Map<String, Density> density,
++                          Map<String, Medium> media) {
++    public record Distance(String color, Float start, Float end, String type, Transition transition) {}
++    public record Transition(Distance initial, float minimumPercent, float midSeconds, float midPercent, float maxSeconds) {}
++    public record Density(Float maxDensity, Float zeroDensityHeight, Float maxDensityHeight, Boolean uniform) {}
++    public record Medium(JsonElement scattering, JsonElement absorption) {}
++
++    public static FogSettings read(JsonObject document) {
++        return settings(document.getAsJsonObject("minecraft:fog_settings"));
++    }
++
++    public static FogSettings settings(JsonObject fog) {
++        var volumetric = object(fog, "volumetric");
++        return new FogSettings(fog.getAsJsonObject("description").get("identifier").getAsString(),
++                map(object(fog, "distance"), v -> distance(v.getAsJsonObject(), true)),
++                map(object(volumetric, "density"), v -> {
++                    var d = v.getAsJsonObject();
++                    return new Density(number(d, "max_density"), number(d, "zero_density_height"),
++                            number(d, "max_density_height"), d.has("uniform") ? d.get("uniform").getAsBoolean() : null);
++                }), map(object(volumetric, "media_coefficients"), v -> {
++                    var m = v.getAsJsonObject();
++                    return new Medium(m.get("scattering"), m.get("absorption"));
++                }));
++    }
++
++    private static Distance distance(JsonObject value, boolean allowTransition) {
++        Transition transition = null;
++        if (allowTransition && value.has("transition_fog")) {
++            var t = value.getAsJsonObject("transition_fog");
++            if (t.has("init_fog") && t.has("min_percent") && t.has("mid_seconds") && t.has("mid_percent") && t.has("max_seconds"))
++                transition = new Transition(distance(t.getAsJsonObject("init_fog"), false), number(t, "min_percent"),
++                        number(t, "mid_seconds"), number(t, "mid_percent"), number(t, "max_seconds"));
++        }
++        return new Distance(text(value, "fog_color"), number(value, "fog_start"), number(value, "fog_end"),
++                text(value, "render_distance_type"), transition);
++    }
++}
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/PackManifestReader.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/PackManifestReader.java
+index a8dce3720683298455f95909f85cc15a64f7e7e6..479895e18d2ae6e0328d307ef7424fd96f2d1e0d 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/PackManifestReader.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/PackManifestReader.java
+@@ -7,12 +7,78 @@ import net.pistonmaster.cubeconverter.resource.PackManifest.Id;
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.LinkedHashMap;
++import java.util.List;
+ import java.util.Map;
++import java.util.StringJoiner;
+ import java.util.UUID;
++import java.util.function.Function;
++
++import static net.pistonmaster.cubeconverter.resource.Fields.*;
+ 
+ public final class PackManifestReader {
+     private PackManifestReader() {}
+ 
++    public record Module(String type, Id id, String description, String language, String entry) {}
++    public record ScriptDependency(String moduleName, String version) {}
++    public record Subpack(String folder, String name, Integer memoryTier) {}
++    public record Metadata(List<String> authors, String license, String url, String productType,
++                           Map<String, List<String>> generatedWith) {}
++
++    /** A view of the original document. Optional sections are read only when requested. */
++    public record Document(JsonObject source) {
++        public PackManifest graph() { return read(source); }
++        public int formatVersion() { return source.get("format_version").getAsInt(); }
++        public JsonObject header() { return source.getAsJsonObject("header"); }
++        public String name() { return text(header(), "name"); }
++        public String description() { return text(header(), "description"); }
++        public String packScope() { return text(header(), "pack_scope"); }
++        public Boolean allowRandomSeed() { return flag(header(), "allow_random_seed"); }
++        public Boolean lockTemplateOptions() { return flag(header(), "lock_template_options"); }
++        public String minimumEngineVersion() { return engineVersion(header().get("min_engine_version")); }
++        public String baseGameVersion() { return engineVersion(header().get("base_game_version")); }
++        public List<String> capabilities() { return strings(source, "capabilities"); }
++
++        public List<Module> modules() {
++            return entries(source, "modules", m -> new Module(text(m, "type"), id(m),
++                    text(m, "description"), text(m, "language"), text(m, "entry")));
++        }
++
++        public List<ScriptDependency> scripts() {
++            var scripts = new ArrayList<ScriptDependency>();
++            if (source.has("dependencies")) for (var entry : source.getAsJsonArray("dependencies")) {
++                var value = entry.getAsJsonObject();
++                if (value.has("module_name")) scripts.add(new ScriptDependency(text(value, "module_name"), version(value.get("version"))));
++            }
++            return List.copyOf(scripts);
++        }
++
++        public List<Subpack> subpacks() {
++            return entries(source, "subpacks", s -> new Subpack(text(s, "folder_name"), text(s, "name"),
++                    s.has("memory_tier") ? s.get("memory_tier").getAsInt() : null));
++        }
++
++        public Metadata metadata() {
++            var data = object(source, "metadata");
++            var tools = map(object(data, "generated_with"), v -> v.getAsJsonArray().asList().stream()
++                    .map(JsonElement::getAsString).toList());
++            return new Metadata(strings(data, "authors"), text(data, "license"), text(data, "url"),
++                    text(data, "product_type"), tools);
++        }
++    }
++
++    private static Boolean flag(JsonObject source, String field) {
++        return source.has(field) ? source.get(field).getAsBoolean() : null;
++    }
++
++    private static List<String> strings(JsonObject source, String field) {
++        return source.has(field) ? source.getAsJsonArray(field).asList().stream().map(JsonElement::getAsString).toList() : List.of();
++    }
++
++    private static <T> List<T> entries(JsonObject source, String field, Function<JsonObject, T> decode) {
++        if (!source.has(field)) return List.of();
++        return source.getAsJsonArray(field).asList().stream().map(JsonElement::getAsJsonObject).map(decode).toList();
++    }
++
+     /** Script module dependencies belong to the script host, not the pack graph. */
+     public static PackManifest read(JsonObject manifest) {
+         var dependencies = new ArrayList<Id>();
+@@ -37,12 +103,30 @@ public final class PackManifestReader {
+ 
+     private static Id id(JsonObject object) {
+         var uuid = UUID.fromString(object.get("uuid").getAsString());
+-        var value = object.get("version");
++        return new Id(uuid, version(object.get("version")));
++    }
++
++    private static String version(JsonElement value) {
++        if (value.isJsonObject()) {
++            var v = value.getAsJsonObject();
++            String version = part(v.get("major")) + "." + part(v.get("minor")) + "." + part(v.get("patch"));
++            if (v.has("preRelease")) version += "-" + text(v, "preRelease");
++            if (v.has("buildMeta")) version += "+" + text(v, "buildMeta");
++            return version;
++        }
+         if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isString())
+-            return new Id(uuid, value.getAsString());
++            return value.getAsString();
+         var parts = value.getAsJsonArray();
+         if (parts.size() != 3) throw new IllegalArgumentException("Expected three version numbers");
+-        return new Id(uuid, part(parts.get(0)) + "." + part(parts.get(1)) + "." + part(parts.get(2)));
++        return engineVersion(value);
++    }
++
++    private static String engineVersion(JsonElement value) {
++        if (value == null) return null;
++        if (!value.isJsonArray()) return version(value);
++        var result = new StringJoiner(".");
++        for (var item : value.getAsJsonArray()) result.add(Integer.toString(part(item)));
++        return result.toString();
+     }
+ 
+     private static int part(JsonElement value) {
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/SoundEvents.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/SoundEvents.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b52ab34238e9b198d54f5bbb66c874366381d1b
+--- /dev/null
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/SoundEvents.java
+@@ -0,0 +1,94 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.pistonmaster.cubeconverter.resource;
++
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++
++import java.util.Collections;
++import java.util.LinkedHashMap;
++import java.util.Map;
++
++import static net.pistonmaster.cubeconverter.resource.Fields.*;
++
++/** sounds.json. Interactive events retain per-surface alternatives and explicit silence. */
++public record SoundEvents(Map<String, Sound> individual, Map<String, Sound> named, Groups regular, Groups interactive) {
++    public record Range(float min, float max) {}
++    public record Sound(String name, Range volume, Range pitch) {
++        public static Sound read(JsonElement value) {
++            return sound(value, new JsonObject());
++        }
++    }
++    public record Event(Sound fallback, Map<String, Sound> surfaces) {
++        public Sound select(String surface) {
++            return surface == null ? fallback : surfaces.getOrDefault(surface, fallback);
++        }
++    }
++    public record Groups(Map<String, Event> defaults, Map<String, Map<String, Event>> entities,
++                         Map<String, Map<String, Event>> blocks) {}
++
++    public static SoundEvents read(JsonObject root) {
++        return new SoundEvents(map(object(object(root, "individual_event_sounds"), "events"), Sound::read),
++                map(object(object(root, "individual_named_sounds"), "sounds"), Sound::read),
++                groups(root, false), groups(object(root, "interactive_sounds"), true));
++    }
++
++    private static Groups groups(JsonObject root, boolean interactive) {
++        var entities = object(root, "entity_sounds");
++        var defaults = object(entities, "defaults");
++        return new Groups(events(defaults, interactive), map(object(entities, "entities"), v -> {
++            var entity = v.getAsJsonObject().deepCopy();
++            inherit(entity, defaults);
++            return events(entity, interactive);
++        }), map(object(root, "block_sounds"), v -> events(v.getAsJsonObject(), false)));
++    }
++
++    private static void inherit(JsonObject target, JsonObject defaults) {
++        for (var entry : defaults.entrySet()) {
++            var current = target.get(entry.getKey());
++            if (current == null) target.add(entry.getKey(), entry.getValue());
++            else if (current instanceof JsonObject child && entry.getValue() instanceof JsonObject parent)
++                inherit(child, parent);
++        }
++    }
++
++    private static Map<String, Event> events(JsonObject group, boolean interactive) {
++        return map(object(group, "events"), value -> {
++            if (interactive && value instanceof JsonObject choices && !choices.has("sound")) {
++                var surfaces = new LinkedHashMap<>(map(choices, v -> sound(v, group)));
++                return new Event(surfaces.remove("default"), Collections.unmodifiableMap(surfaces));
++            }
++            return new Event(sound(value, group), Map.of());
++        });
++    }
++
++    private static Sound sound(JsonElement value, JsonObject group) {
++        var entry = value.isJsonObject() ? value.getAsJsonObject() : new JsonObject();
++        String name = value.isJsonPrimitive() ? value.getAsString() : text(entry, "sound");
++        return new Sound(name, range(entry.has("volume") ? entry.get("volume") : group.get("volume")),
++                range(entry.has("pitch") ? entry.get("pitch") : group.get("pitch")));
++    }
++
++    private static Range range(JsonElement value) {
++        if (value == null) return new Range(1, 1);
++        if (!value.isJsonArray()) return new Range(value.getAsFloat(), value.getAsFloat());
++        var values = value.getAsJsonArray();
++        if (values.size() != 2) throw new IllegalArgumentException("Expected a sound range");
++        return new Range(values.get(0).getAsFloat(), values.get(1).getAsFloat());
++    }
++}
+diff --git a/resources/src/main/java/net/pistonmaster/cubeconverter/resource/PackManifest.java b/resources/src/main/java/net/pistonmaster/cubeconverter/resource/PackManifest.java
+index a4d2288d8d52df69574170ffcdd14db6616c8571..927099073af6c7ddf38912a2059f8b325ec07688 100644
+--- a/resources/src/main/java/net/pistonmaster/cubeconverter/resource/PackManifest.java
++++ b/resources/src/main/java/net/pistonmaster/cubeconverter/resource/PackManifest.java
+@@ -1,10 +1,11 @@
+ package net.pistonmaster.cubeconverter.resource;
+ 
++import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.HashMap;
++import java.util.Iterator;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+-import java.util.Map;
+ import java.util.Objects;
+ import java.util.UUID;
+ 
+@@ -29,19 +30,26 @@ public record PackManifest(Id id, List<Id> dependencies) {
+                 throw new IllegalArgumentException("Duplicate active pack " + pack.id.uuid);
+         var result = new ArrayList<Id>();
+         var visited = new HashMap<Id, Boolean>();
+-        for (var pack : packs) visit(pack.id, index, visited, result, 0);
++        record Frame(Id id, Iterator<Id> dependencies) {}
++        var path = new ArrayDeque<Frame>();
++        for (var pack : packs) {
++            if (visited.putIfAbsent(pack.id, false) != null) continue;
++            path.push(new Frame(pack.id, pack.dependencies.iterator()));
++            while (!path.isEmpty()) {
++                var current = path.peek();
++                if (!current.dependencies.hasNext()) {
++                    visited.put(current.id, true);
++                    result.add(path.pop().id);
++                    continue;
++                }
++                var id = current.dependencies.next();
++                var dependency = index.get(id);
++                if (dependency == null) throw new IllegalArgumentException("Missing dependency " + id);
++                var done = visited.putIfAbsent(id, false);
++                if (Boolean.FALSE.equals(done)) throw new IllegalArgumentException("Cyclic dependency " + id);
++                if (done == null) path.push(new Frame(id, dependency.dependencies.iterator()));
++            }
++        }
+         return List.copyOf(result);
+     }
+-
+-    private static void visit(Id id, Map<Id, PackManifest> index, Map<Id, Boolean> visited, List<Id> result, int depth) {
+-        if (depth >= 256) throw new IllegalArgumentException("Excessive dependency depth");
+-        var pack = index.get(id);
+-        if (pack == null) throw new IllegalArgumentException("Missing dependency " + id);
+-        var done = visited.putIfAbsent(id, false);
+-        if (Boolean.TRUE.equals(done)) return;
+-        if (done != null) throw new IllegalArgumentException("Cyclic dependency " + id);
+-        for (var dependency : pack.dependencies) visit(dependency, index, visited, result, depth + 1);
+-        visited.put(id, true);
+-        result.add(id);
+-    }
+ }
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/resource/PackDocumentsTest.java b/src/test/java/net/pistonmaster/cubeconverter/resource/PackDocumentsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9fd10e36aa7b40817ee032c3ea283d60e1ba3e54
+--- /dev/null
++++ b/src/test/java/net/pistonmaster/cubeconverter/resource/PackDocumentsTest.java
+@@ -0,0 +1,141 @@
++package net.pistonmaster.cubeconverter.resource;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import net.pistonmaster.cubeconverter.particle.ParticleComponents;
++import net.pistonmaster.cubeconverter.particle.ParticleDefinition;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++
++import java.io.IOException;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class PackDocumentsTest {
++    private static JsonObject json(String value) {
++        return JsonParser.parseString(value).getAsJsonObject();
++    }
++
++    @Test void modulesDoNotBecomePackDependencies() {
++        var manifest = new PackManifestReader.Document(json("""
++                {"format_version":3,"header":{"name":"pack","uuid":"00000000-0000-0000-0000-000000000001",
++                "version":{"major":1,"minor":2,"patch":3,"preRelease":"rc","buildMeta":"4"},"min_engine_version":"1.26.70"},
++                "modules":[{"type":"script","language":"javascript","entry":"scripts/main.js",
++                  "uuid":"00000000-0000-0000-0000-000000000002","version":"1.0.0"}],
++                "dependencies":[{"module_name":"@minecraft/server","version":"2.0.0"}],
++                "capabilities":["raytraced"],"metadata":{"generated_with":{"editor":["1.0"]}}}
++                """));
++        assertTrue(manifest.graph().dependencies().isEmpty());
++        assertEquals("1.2.3-rc+4", manifest.graph().id().version());
++        assertEquals("scripts/main.js", manifest.modules().get(0).entry());
++        assertEquals("@minecraft/server", manifest.scripts().get(0).moduleName());
++        assertEquals(List.of("raytraced"), manifest.capabilities());
++        assertEquals(List.of("1.0"), manifest.metadata().generatedWith().get("editor"));
++        assertEquals("1.26.70", manifest.minimumEngineVersion());
++    }
++
++    @Test void soundDefaultsAndSurfacesDoNotMutateThePack() {
++        var input = json("""
++                {"interactive_sounds":{"entity_sounds":{"defaults":{"pitch":[0.8,1.2],"events":{"step":{"default":"walk"}}},
++                  "entities":{"horse":{"volume":0.4,"events":{"step":{"wood":{"sound":"clop","volume":0.7},"ice":""}}}}}},
++                 "individual_named_sounds":{"sounds":{"rain":"weather.rain"}}}
++                """);
++        var before = input.deepCopy();
++        var sounds = SoundEvents.read(input);
++        var step = sounds.interactive().entities().get("horse").get("step");
++        assertEquals("walk", step.select("stone").name());
++        assertEquals(.4F, step.select("stone").volume().min());
++        assertEquals(.7F, step.select("wood").volume().max());
++        assertEquals(.8F, step.select("wood").pitch().min());
++        assertEquals("", step.select("ice").name());
++        assertEquals("weather.rain", sounds.named().get("rain").name());
++        assertEquals(before, input);
++    }
++
++    @Test void collisionUsesClientBoundsAndKeepsLongEventLists() {
++        var value = json("""
++                {"collision_radius":9,"collision_drag":40000,"events":{"event":"bounce","min_speed":0.2}}
++                """);
++        var single = ParticleComponents.Collision.read(value);
++        assertEquals(.5F, single.radius());
++        assertEquals(40000, single.drag());
++        assertEquals(2, single.events().get(0).minimumSpeed());
++        var events = new JsonArray();
++        for (int i = 0; i < 300; i++) events.add(json("{\"event\":\"hit\",\"min_speed\":" + i + "}"));
++        value.add("events", events);
++        assertEquals(299, ParticleComponents.Collision.read(value).events().get(299).minimumSpeed());
++    }
++
++    @Test void motionKeepsExpressionsAndRateOrder() {
++        var components = new ParticleComponents(json("""
++                {"minecraft:emitter_rate_steady":{"spawn_rate":"v.rate","max_particles":2000},
++                 "minecraft:emitter_rate_instant":{"num_particles":17},
++                 "minecraft:particle_motion_parametric":{"relative_position":[0,"v.height",0]},
++                 "minecraft:particle_kill_plane":[0,1,0,-1],"minecraft:particle_expire_if_in_blocks":["water"]}
++                """));
++        assertEquals("v.rate", components.rates().get(0).spawnRate().getAsString());
++        assertEquals(17, components.rates().get(1).count().getAsInt());
++        assertEquals("v.height", components.parametric().position().getAsJsonArray().get(1).getAsString());
++        assertEquals(-1, components.killPlane().d());
++        assertEquals(List.of("water"), components.expireInBlocks());
++    }
++
++    @Test void partialFogAndFaceVariantsSurviveParsing() {
++        var fog = FogSettings.settings(json("""
++                {"description":{"identifier":"demo:fog"},"distance":{"air":{"fog_color":"#abcdef"}},
++                 "volumetric":{"density":{"water":{"max_density":0.75}},"media_coefficients":{"air":{"scattering":[1,0,0]}}}}
++                """));
++        assertNull(fog.distances().get("air").end());
++        assertEquals(.75F, fog.density().get("water").maxDensity());
++        assertEquals(1, fog.media().get("air").scattering().getAsJsonArray().get(0).getAsInt());
++        var block = BlockEntry.read(json("""
++                {"format_version":[1,1,0],"demo:log":{"textures":"bark","carried_textures":{"up":"end"},"isotropic":{"up":true}}}
++                """)).get("demo:log");
++        assertEquals("bark", block.textures().get("*"));
++        assertEquals("end", block.carriedTextures().get("up"));
++        assertTrue(block.isotropic().get("up"));
++    }
++
++    private static JsonObject sample(Path root, String file) throws IOException {
++        return json(Files.readString(root.resolve(file)));
++    }
++
++    // Point BEDROCK_SAMPLES at a local Mojang/bedrock-samples checkout (v1.21.80.3 or v1.26.70.3).
++    @Test @EnabledIfEnvironmentVariable(named = "BEDROCK_SAMPLES", matches = ".+")
++    void vanillaDocumentsMatchTheirPublishedSchemas() throws IOException {
++        var root = Path.of(System.getenv("BEDROCK_SAMPLES"));
++        var pack = root.resolve("resource_pack");
++        var schemas = root.resolve("metadata/json_schemas/client");
++        var manifest = new PackManifestReader.Document(sample(pack, "manifest.json"));
++        assertEquals("resources", manifest.modules().get(0).type());
++        boolean legacy = manifest.minimumEngineVersion().equals("1.21.80");
++        var collision = sample(schemas, legacy ? "1.21.0/Particle Motion Collision.json"
++                : "particles/1.26.70/particle_motion_collision.json");
++        var radius = collision.getAsJsonObject("properties").getAsJsonObject("collision_radius");
++        for (String bound : List.of("minimum", "maximum")) {
++            var input = new JsonObject();
++            input.addProperty("collision_radius", bound.equals("minimum") ? -1 : 1);
++            assertEquals(radius.get(bound).getAsFloat(), ParticleComponents.Collision.read(input).radius());
++        }
++        var smoke = ParticleDefinition.read(sample(pack, "particles/campfire_smoke.json")).parsedComponents();
++        assertEquals(.25F, smoke.collision().radius());
++        assertEquals(3, smoke.dynamic().acceleration().getAsJsonArray().size());
++        var biomeDoc = sample(pack, "biomes/plains.client_biome.json");
++        var biome = ClientBiome.read(biomeDoc);
++        var version = biomeDoc.get("format_version").getAsString();
++        var schema = sample(schemas, (legacy ? version + "/biome" : "biome/" + version) + "/Client Biome Components.json");
++        assertTrue(schema.getAsJsonObject("properties").keySet().containsAll(biome.components().keySet()));
++        var fog = FogSettings.read(sample(pack, "fogs/plains_fog_setting.json"));
++        assertEquals(fog.identifier(), biome.fogIdentifier());
++        assertEquals(fog.identifier(), ClientBiome.legacy(sample(pack, "biomes_client.json")).get(biome.identifier()).fogIdentifier());
++        assertEquals(.01F, fog.distances().get("water").transition().initial().end());
++        assertEquals("door_upper", BlockEntry.read(sample(pack, "blocks.json")).get("acacia_door").textures().get("side"));
++        var sounds = SoundEvents.read(sample(pack, "sounds.json"));
++        assertEquals("mob.horse.wood", sounds.interactive().entities().get("donkey").get("step").select("wood").name());
++        assertEquals("dig.stone", sounds.regular().blocks().get("stone").get("break").fallback().name());
++    }
++}
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/resource/PackManifestTest.java b/src/test/java/net/pistonmaster/cubeconverter/resource/PackManifestTest.java
+index a307dbbbde246f6dddc865d66a6b570194c7d68d..828eb7a2709fc815a169fd4889159154f60302fa 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/resource/PackManifestTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/resource/PackManifestTest.java
+@@ -3,12 +3,27 @@ package net.pistonmaster.cubeconverter.resource;
+ import com.google.gson.JsonParser;
+ import org.junit.jupiter.api.Test;
+ 
++import java.util.ArrayList;
+ import java.util.List;
+ import java.util.UUID;
+ 
+ import static org.junit.jupiter.api.Assertions.*;
+ 
+ class PackManifestTest {
++    @Test void ordersLongDependencyChainsWithoutARecursionLimit() {
++        var packs = new ArrayList<PackManifest>();
++        List<PackManifest.Id> dependencies = List.of();
++        for (int i = 0; i < 512; i++) {
++            var id = new PackManifest.Id(new UUID(0, i), "1.0.0");
++            packs.add(0, new PackManifest(id, dependencies));
++            dependencies = List.of(id);
++        }
++        var order = PackManifest.order(packs);
++        assertEquals(512, order.size());
++        assertEquals(packs.get(511).id(), order.get(0));
++        assertEquals(packs.get(0).id(), order.get(511));
++    }
++
+     @Test void resolvesExactPackVersionsBeforeDependentsAndIgnoresScriptModules() {
+         var child = PackManifestReader.read(JsonParser.parseString("""
+                 {"header":{"uuid":"00000000-0000-0000-0000-000000000002","version":[1,0,0]},
