@@ -1,0 +1,1242 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:23:42 +0100
+Subject: [PATCH] feat(resources): resolve pack references and read classic
+ skin packs
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Link actors, items, block faces, biomes and sound events to their definitions after pack selection. Read language files and classic skin metadata without requiring an archive or a game client.
+
+Carry positional state across sound samples. Resolve geometry chains iteratively and evaluate controller layers in the caller’s MoLang scope so overlays keep separate visibility rules.
+
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/controller/RenderVisibility.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/controller/RenderVisibility.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..79d3d5134f271079e398d117674e604232b3ae2f
+--- /dev/null
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/controller/RenderVisibility.java
+@@ -0,0 +1,134 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package net.pistonmaster.cubeconverter.parser.bedrock.controller;
++
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++import net.pistonmaster.cubeconverter.data.bedrock.controller.BedrockRenderController;
++import net.pistonmaster.cubeconverter.render.RenderArrays;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.function.Function;
++
++/** Compiled actor render references in declaration order. The host owns the MoLang scope. */
++public final class RenderVisibility<P, B> {
++    @FunctionalInterface
++    public interface Compiler<P, E extends Exception> {
++        P compile(String expression) throws E;
++    }
++
++    public interface Scope<P> {
++        void bind(String name, Map<String, ?> values);
++        boolean test(P program);
++        String value(P program);
++    }
++
++    public record Part<B>(B pattern, boolean visible) {}
++    public record Layer<B>(String controller, String geometry, boolean body, List<Part<B>> parts) {}
++    private record Rule<P, B>(B pattern, P expression) {}
++    private record Controller<P, B>(String name, P condition, P geometry, Map<String, List<String>> arrays,
++                                    Map<String, P> programs, List<Rule<P, B>> rules) {}
++
++    private final Map<String, String> geometries;
++    private final List<Controller<P, B>> controllers;
++
++    private RenderVisibility(Map<String, String> geometries, List<Controller<P, B>> controllers) {
++        this.geometries = Map.copyOf(geometries);
++        this.controllers = List.copyOf(controllers);
++    }
++
++    public static <P, B, E extends Exception> RenderVisibility<P, B> read(
++            JsonObject description, Function<String, JsonObject> lookup, Compiler<P, E> compiler,
++            Function<String, B> pattern) throws E {
++        var geometries = new LinkedHashMap<String, String>();
++        if (description.get("geometry") instanceof JsonObject aliases)
++            aliases.entrySet().forEach(entry -> geometries.put(entry.getKey(), entry.getValue().getAsString()));
++        var controllers = new ArrayList<Controller<P, B>>();
++        if (description.has("render_controllers")) for (var reference : description.getAsJsonArray("render_controllers")) {
++            String name;
++            JsonElement condition = null;
++            if (reference.isJsonPrimitive() && reference.getAsJsonPrimitive().isString()) {
++                name = reference.getAsString();
++            } else {
++                var object = reference.getAsJsonObject();
++                if (object.size() != 1) throw new IllegalArgumentException("Invalid render controller reference");
++                var entry = object.entrySet().iterator().next();
++                name = entry.getKey();
++                condition = entry.getValue();
++            }
++            var definition = lookup.apply(name);
++            if (definition == null) continue;
++            var arrays = new LinkedHashMap<String, List<String>>();
++            var programs = new LinkedHashMap<String, P>();
++            if (definition.get("arrays") instanceof JsonObject bindings) {
++                for (var array : BedrockRenderController.Array.parse(bindings.getAsJsonObject("geometries"))) {
++                    arrays.put(RenderArrays.key(array.name()), array.values());
++                    for (String source : array.values())
++                        if (!programs.containsKey(source)) programs.put(source, compiler.compile(source));
++                }
++            }
++            var rules = new ArrayList<Rule<P, B>>();
++            if (definition.has("part_visibility")) for (var group : definition.getAsJsonArray("part_visibility")) {
++                for (var entry : group.getAsJsonObject().entrySet())
++                    rules.add(new Rule<>(pattern.apply(entry.getKey()), compiler.compile(expression(entry.getValue()))));
++            }
++            controllers.add(new Controller<>(name, compiler.compile(expression(condition)),
++                    definition.has("geometry") ? compiler.compile(expression(definition.get("geometry"))) : null,
++                    arrays, programs, rules));
++        }
++        return new RenderVisibility<>(geometries, controllers);
++    }
++
++    private static String expression(JsonElement value) {
++        if (value == null || value.isJsonNull()) return "1";
++        var primitive = value.getAsJsonPrimitive();
++        return primitive.isBoolean() ? (primitive.getAsBoolean() ? "1" : "0") : primitive.getAsString();
++    }
++
++    public boolean isEmpty() { return controllers.isEmpty(); }
++    private String primary() { return geometries.get("default"); }
++
++    /** Keep secondary layers for renderers without applying their masks to the primary body. */
++    public List<Layer<B>> sample(Scope<P> scope, boolean includeLayers) {
++        scope.bind("geometry", geometries);
++        var selected = new ArrayList<Layer<B>>();
++        for (var controller : controllers) {
++            scope.bind("array", Map.of());
++            if (!scope.test(controller.condition)) continue;
++            if (!controller.arrays.isEmpty()) {
++                scope.bind("array", RenderArrays.resolve(controller.arrays, source -> scope.value(controller.programs.get(source))));
++            }
++            String geometry = controller.geometry == null || (!includeLayers && primary() == null)
++                    ? null : scope.value(controller.geometry);
++            var parts = new ArrayList<Part<B>>();
++            boolean body = primary() == null || geometry == null || primary().equals(geometry);
++            if (body) {
++                for (var rule : controller.rules) parts.add(new Part<>(rule.pattern, scope.test(rule.expression)));
++            }
++            selected.add(new Layer<>(controller.name, geometry, body, List.copyOf(parts)));
++        }
++        return List.copyOf(selected);
++    }
++}
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/LegacyGeometry.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/LegacyGeometry.java
+index 65e99312724d8eca2417fdddf2b078d7abe7e35d..ac16f2b3b3ba16ff7eb1577f53e1a6d9867d371c 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/LegacyGeometry.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/LegacyGeometry.java
+@@ -1,9 +1,32 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
+ package net.pistonmaster.cubeconverter.parser.bedrock.geometry;
+ 
+ import com.google.gson.JsonArray;
+ import com.google.gson.JsonObject;
++import com.google.gson.JsonPrimitive;
+ import net.pistonmaster.cubeconverter.model.element.PolygonMesh;
+ 
++import java.util.ArrayDeque;
+ import java.util.HashSet;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+@@ -41,7 +64,7 @@ public final class LegacyGeometry {
+     private final Limits limits;
+ 
+     LegacyGeometry(JsonObject document, Function<String, JsonObject> lookup) {
+-        this(document, lookup, new Limits(64, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE));
++        this(document, lookup, new Limits(Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE));
+     }
+ 
+     private LegacyGeometry(JsonObject document, Function<String, JsonObject> lookup, Limits limits) {
+@@ -102,19 +125,29 @@ public final class LegacyGeometry {
+     }
+ 
+     private JsonObject resolve(String name, Map<String, Definition> scope, Set<String> chain) {
+-        if (chain.size() >= limits.depth() || !chain.add(name)) throw new IllegalArgumentException("Invalid geometry chain at " + name);
+-        Definition definition = scope.get(name);
+-        if (definition == null) definition = modernDefinition(document, name, null);
+-        if (definition == null) {
+-            JsonObject external = lookup.apply(name);
+-            if (external == null) throw new MissingParent(name);
+-            // Library siblings belong to this chain only. They must not shadow another lookup.
+-            scope = new LinkedHashMap<>(scope);
+-            index(external).forEach(scope::putIfAbsent);
+-            definition = modernDefinition(external, name, scope.get(name));
+-            if (definition == null) throw new MissingParent(name);
++        var path = new ArrayDeque<Definition>();
++        while (name != null) {
++            if (path.size() >= limits.depth() || !chain.add(name))
++                throw new IllegalArgumentException("Invalid geometry chain at " + name);
++            Definition definition = scope.get(name);
++            if (definition == null) definition = modernDefinition(document, name, null);
++            if (definition == null) {
++                JsonObject external = lookup.apply(name);
++                if (external == null) throw new MissingParent(name);
++                if (scope == definitions) scope = new LinkedHashMap<>(scope);
++                index(external).forEach(scope::putIfAbsent);
++                definition = modernDefinition(external, name, scope.get(name));
++                if (definition == null) throw new MissingParent(name);
++            }
++            path.push(definition);
++            name = definition.parent();
+         }
+-        JsonObject parent = definition.parent() == null ? new JsonObject() : resolve(definition.parent(), scope, chain);
++        JsonObject parent = new JsonObject();
++        while (!path.isEmpty()) parent = merge(parent, path.pop());
++        return parent;
++    }
++
++    private JsonObject merge(JsonObject parent, Definition definition) {
+         JsonObject merged = new JsonObject();
+         parent.entrySet().forEach(entry -> {
+             if (!entry.getKey().equals("bones")) merged.add(entry.getKey(), entry.getValue().deepCopy());
+@@ -194,4 +227,52 @@ public final class LegacyGeometry {
+     private static float dimension(JsonObject model, String key) {
+         return model.has(key) && model.get(key).getAsFloat() > 0 ? model.get(key).getAsFloat() : 64;
+     }
++
++    /** Resolve a classic skin to a single model with modern description and explicit cube defaults. */
++    public static JsonObject resolveSkin(JsonObject document, String identifier, Function<String, JsonObject> lookup) {
++        var resolver = new LegacyGeometry(document, lookup);
++        var selected = resolver.resolve(identifier, resolver.definitions, new HashSet<>());
++        for (final String dimension : new String[] {"texturewidth", "textureheight"}) {
++            if (!selected.has(dimension)) selected.addProperty(dimension, 64);
++        }
++        final JsonObject description = new JsonObject();
++        description.addProperty("identifier", identifier);
++        description.add("texture_width", selected.remove("texturewidth"));
++        description.add("texture_height", selected.remove("textureheight"));
++        for (final String field :
++                new String[] {
++                    "visible_bounds_width", "visible_bounds_height", "visible_bounds_offset"
++                }) {
++            if (selected.has(field)) description.add(field, selected.remove(field));
++        }
++        selected.add("description", description);
++        normalizeLegacyBones(selected.getAsJsonArray("bones"));
++        return selected;
++    }
++
++    private static void normalizeLegacyBones(final JsonArray bones) {
++        for (final var element : bones) {
++            final JsonObject bone = element.getAsJsonObject();
++            bone.addProperty("name", boneKey(bone.get("name").getAsString()));
++            if (bone.has("parent") && !bone.get("parent").isJsonNull())
++                bone.addProperty("parent", boneKey(bone.get("parent").getAsString()));
++            applyCubeDefaults(bone);
++            if (bone.get("neverRender") instanceof JsonPrimitive flag && flag.getAsBoolean()) {
++                bone.add("cubes", new JsonArray());
++                bone.remove("poly_mesh");
++            }
++        }
++    }
++
++    private static void applyCubeDefaults(final JsonObject bone) {
++        if (!bone.has("cubes")) return;
++        for (final var cubeElement : bone.getAsJsonArray("cubes")) {
++            final JsonObject cube = cubeElement.getAsJsonObject();
++            for (final String field : new String[] {"mirror", "inflate"}) {
++                if (!cube.has(field) && bone.has(field))
++                    cube.add(field, bone.get(field).deepCopy());
++            }
++        }
++    }
++
+ }
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/BlockEntry.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/BlockEntry.java
+index 6b2d6b0b14a382bba1605e0c01c61b175649d678..9151f29faaf10e7ff4b67e0aa9fdbb3ccdabb577 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/BlockEntry.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/BlockEntry.java
+@@ -34,16 +34,19 @@ public record BlockEntry(String sound, Map<String, String> textures, Map<String,
+         var blocks = new LinkedHashMap<String, BlockEntry>();
+         document.entrySet().forEach(entry -> {
+             if (entry.getKey().equals("format_version")) return;
+-            var block = entry.getValue().getAsJsonObject();
+-            blocks.put(entry.getKey(), new BlockEntry(text(block, "sound"),
+-                    faces(block.get("textures"), JsonElement::getAsString),
+-                    faces(block.get("carried_textures"), JsonElement::getAsString),
+-                    faces(block.get("isotropic"), JsonElement::getAsBoolean),
+-                    number(block, "ambient_occlusion_exponent"), block));
++            blocks.put(entry.getKey(), readEntry(entry.getValue().getAsJsonObject()));
+         });
+         return Collections.unmodifiableMap(blocks);
+     }
+ 
++    public static BlockEntry readEntry(JsonObject block) {
++        return new BlockEntry(text(block, "sound"),
++                faces(block.get("textures"), JsonElement::getAsString),
++                faces(block.get("carried_textures"), JsonElement::getAsString),
++                faces(block.get("isotropic"), JsonElement::getAsBoolean),
++                number(block, "ambient_occlusion_exponent"), block);
++    }
++
+     private static <T> Map<String, T> faces(JsonElement value, Function<JsonElement, T> decode) {
+         if (value == null) return Map.of();
+         return value.isJsonObject() ? map(value.getAsJsonObject(), decode) : Map.of("*", decode.apply(value));
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientItem.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientItem.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce0de00eab10448d1a0e282f74b5ab8321531a3d
+--- /dev/null
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientItem.java
+@@ -0,0 +1,75 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.pistonmaster.cubeconverter.resource;
++
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++
++import java.util.LinkedHashMap;
++import java.util.Map;
++
++import static net.pistonmaster.cubeconverter.resource.Fields.*;
++
++/** Client item properties. Keep every authored icon variant for resource lookup. */
++public record ClientItem(String identifier, Map<String, String> icons, String displayName,
++                             boolean handEquipped, Cooldown cooldown, UseModifiers useModifiers) {
++    public record Cooldown(String category, float duration) {}
++    public record UseModifiers(float movementModifier, boolean emitVibrations, Float useDuration) {}
++
++    public ClientItem {
++        icons = Map.copyOf(icons);
++    }
++
++    public String icon() {
++        return icons.get("default");
++    }
++
++    public static ClientItem read(JsonObject document) {
++        var item = document.getAsJsonObject("minecraft:item");
++        var components = object(item, "components");
++        var cooldown = components.getAsJsonObject("minecraft:cooldown");
++        var modifiers = components.getAsJsonObject("minecraft:use_modifiers");
++        return new ClientItem(item.getAsJsonObject("description").get("identifier").getAsString(),
++                icons(components.get("minecraft:icon")), stringValue(components.get("minecraft:display_name")),
++                Boolean.parseBoolean(stringValue(components.get("minecraft:hand_equipped"))),
++                cooldown == null ? null : new Cooldown(text(cooldown, "category"), number(cooldown, "duration")),
++                modifiers == null ? null : new UseModifiers(
++                        modifiers.has("movement_modifier") ? number(modifiers, "movement_modifier") : 1,
++                        !modifiers.has("emit_vibrations") || modifiers.get("emit_vibrations").getAsBoolean(),
++                        number(modifiers, "use_duration")));
++    }
++
++    public static Map<String, String> icons(JsonElement component) {
++        if (component instanceof JsonObject icon) {
++            if (icon.get("textures") instanceof JsonObject textures) {
++                var result = new LinkedHashMap<String, String>();
++                textures.entrySet().forEach(entry -> {
++                    if (entry.getValue().isJsonPrimitive()) result.put(entry.getKey(), entry.getValue().getAsString());
++                });
++                return Map.copyOf(result);
++            }
++            component = icon.get("texture");
++        }
++        return component != null && component.isJsonPrimitive() ? Map.of("default", component.getAsString()) : Map.of();
++    }
++
++    public static String stringValue(JsonElement component) {
++        if (component instanceof JsonObject object) component = object.get("value");
++        return component != null && component.isJsonPrimitive() ? component.getAsString() : null;
++    }
++}
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ResourceLibrary.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ResourceLibrary.java
+index f07f7fba2425cae652c9be654edc858587d3ad67..afd038734bb28d58b4eacead972914d744c60fe4 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ResourceLibrary.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ResourceLibrary.java
+@@ -3,12 +3,17 @@ package net.pistonmaster.cubeconverter.resource;
+ import com.google.gson.JsonArray;
+ import com.google.gson.JsonObject;
+ import net.pistonmaster.cubeconverter.model.impl.bedrock.BedrockGeometryModel;
++import net.pistonmaster.cubeconverter.parser.bedrock.controller.RenderVisibility;
+ import net.pistonmaster.cubeconverter.parser.bedrock.geometry.BedrockGeometryParser;
++import net.pistonmaster.cubeconverter.parser.bedrock.geometry.LegacyGeometry;
+ 
++import java.util.Collections;
+ import java.util.HashMap;
++import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Optional;
++import java.util.function.Function;
+ 
+ /** An isolated snapshot of parsed resource documents. Callers own file access and decoding. */
+ public final class ResourceLibrary {
+@@ -24,8 +29,54 @@ public final class ResourceLibrary {
+         }
+     }
+ 
++    /** Decode one catalog without assigning a pack priority or copying its values. */
++    public static Map<String, JsonObject> soundDefinitions(JsonObject document) {
++        var entries = document.has("sound_definitions") ? document.getAsJsonObject("sound_definitions") : document;
++        var sounds = new LinkedHashMap<String, JsonObject>();
++        entries.entrySet().forEach(entry -> {
++            if (!entry.getKey().equals("format_version"))
++                sounds.put(entry.getKey(), entry.getValue() instanceof JsonObject value ? value : new JsonObject());
++        });
++        return Collections.unmodifiableMap(sounds);
++    }
++
++    /** Single-definition documents retain format_version for the typed readers. */
++    public static String identifier(JsonObject document, String section) {
++        return identifier(document.getAsJsonObject(section));
++    }
++
+     private void index(Definition file) {
+         var json = file.value;
++        for (String section : List.of("minecraft:item", "minecraft:client_biome", "minecraft:fog_settings",
++                "minecraft:block_culling_rules", "particle_effect")) {
++            if (json.get(section) instanceof JsonObject value) put(file, section, identifier(value), json);
++        }
++        if (json.has("sound_definitions") || file.path.equals("sounds/sound_definitions.json")) {
++            soundDefinitions(json).forEach((key, value) -> put(file, "sound_definitions", key, value));
++            return;
++        }
++        switch (file.path) {
++            case "blocks.json" -> {
++                json.entrySet().forEach(entry -> {
++                    if (!entry.getKey().equals("format_version") && entry.getValue() instanceof JsonObject block)
++                        put(file, "blocks", entry.getKey(), block);
++                });
++                return;
++            }
++            case "biomes_client.json" -> {
++                if (json.get("biomes") instanceof JsonObject biomes)
++                    biomes.entrySet().forEach(entry -> put(file, "biomes", entry.getKey(), entry.getValue().getAsJsonObject()));
++                return;
++            }
++            case "textures/item_texture.json", "textures/terrain_texture.json" -> {
++                put(file, "atlas", file.path.equals("textures/item_texture.json") ? "items" : "terrain", json);
++                return;
++            }
++            case "sounds.json", "skins.json", "manifest.json" -> {
++                put(file, "document", file.path, json);
++                return;
++            }
++        }
+         for (String section : List.of("animations", "animation_controllers", "render_controllers")) {
+             if (json.get(section) instanceof JsonObject definitions)
+                 definitions.entrySet().forEach(entry -> put(file, section, entry.getKey(), entry.getValue().getAsJsonObject()));
+@@ -67,6 +118,69 @@ public final class ResourceLibrary {
+         return entry == null ? Optional.empty() : Optional.of(new Definition(entry.pack, entry.path, entry.value.deepCopy()));
+     }
+ 
++    public Optional<ClientItem> item(String identifier) {
++        return find("minecraft:item", identifier).map(entry -> ClientItem.read(entry.value));
++    }
++
++    public Optional<TextureAtlas.Tile> itemIcon(String identifier, String variant) {
++        return item(identifier).flatMap(item -> tile("items", item.icons().getOrDefault(variant, item.icon())));
++    }
++
++    public Optional<TextureAtlas.Tile> blockTexture(String identifier, String face) {
++        return find("blocks", identifier).flatMap(entry -> {
++            var textures = BlockEntry.readEntry(entry.value).textures();
++            String side = face.equals("up") || face.equals("down") ? null : textures.get("side");
++            return tile("terrain", textures.getOrDefault(face, side == null ? textures.get("*") : side));
++        });
++    }
++
++    private Optional<TextureAtlas.Tile> tile(String atlas, String key) {
++        if (key == null) return Optional.empty();
++        var entry = index.get(new Key("atlas", atlas));
++        if (entry == null) return Optional.empty();
++        var data = entry.value.getAsJsonObject("texture_data");
++        if (data == null || !(data.get(key) instanceof JsonObject tile)) return Optional.empty();
++        return Optional.ofNullable(TextureAtlas.readTile(tile));
++    }
++
++    public Optional<FogSettings> biomeFog(String identifier) {
++        return find("minecraft:client_biome", identifier).map(entry -> ClientBiome.read(entry.value).fogIdentifier())
++                .or(() -> find("biomes", identifier).map(entry -> new ClientBiome.Legacy(entry.value).fogIdentifier()))
++                .flatMap(name -> find("minecraft:fog_settings", name)).map(entry -> FogSettings.read(entry.value));
++    }
++
++    public Optional<SoundDefinition> sound(String name) {
++        return find("sound_definitions", name).map(entry -> SoundDefinition.read(entry.value));
++    }
++
++    public Optional<SoundDefinition> namedSound(String name) {
++        return find("document", "sounds.json").map(entry -> SoundEvents.read(entry.value).named().get(name))
++                .map(SoundEvents.Sound::name).flatMap(this::sound);
++    }
++
++    public Optional<SkinPack> skins(Map<String, String> translations) {
++        return find("document", "skins.json").map(entry -> SkinPack.read(entry.value, translations));
++    }
++
++    public Optional<JsonObject> skinGeometry(SkinPack.Skin skin) {
++        var source = document(skin.geometry());
++        return source == null ? Optional.empty() : Optional.of(LegacyGeometry.resolveSkin(source, skin.geometry(), this::document));
++    }
++
++    public <P, B, E extends Exception> Optional<RenderVisibility<P, B>> actorVisibility(
++            String identifier, RenderVisibility.Compiler<P, E> compiler, Function<String, B> pattern) throws E {
++        var actor = index.get(new Key("minecraft:client_entity", identifier));
++        if (actor == null) return Optional.empty();
++        return Optional.of(RenderVisibility.read(actor.value.getAsJsonObject("description"),
++                name -> find("render_controllers", name).map(Definition::value).orElse(null), compiler, pattern));
++    }
++
++    public Optional<BedrockGeometryModel> actorGeometry(String identifier, String alias) {
++        return find("minecraft:client_entity", identifier).map(entry -> entry.value.getAsJsonObject("description"))
++                .map(description -> description.getAsJsonObject("geometry")).map(geometry -> Fields.text(geometry, alias))
++                .flatMap(this::geometry);
++    }
++
+     private JsonObject document(String name) {
+         var entry = index.get(new Key("geometry", name));
+         return entry == null ? null : entry.value.deepCopy();
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/SkinPack.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/SkinPack.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..88a3ffc4dcb830f674d429e1c018319d41d88535
+--- /dev/null
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/SkinPack.java
+@@ -0,0 +1,80 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package net.pistonmaster.cubeconverter.resource;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
++
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++
++/** Classic skin metadata. File access and entitlement decisions belong to the host. */
++public record SkinPack(String localizationName, String name, List<Skin> skins) {
++    public record Skin(int index, String localizationName, String name, String texture, String geometry,
++                       String cape, String type, JsonObject source) {
++        public boolean standardGeometry() {
++            return geometry.equals("geometry.humanoid.custom") || geometry.equals("geometry.humanoid.customSlim");
++        }
++
++        public boolean slim() {
++            return geometry.endsWith("customSlim");
++        }
++    }
++
++    public SkinPack {
++        skins = List.copyOf(skins);
++    }
++
++    public static boolean matches(JsonObject manifest) {
++        if (!(manifest.get("modules") instanceof JsonArray modules)) return false;
++        for (var module : modules)
++            if (module instanceof JsonObject value && "skin_pack".equals(string(value, "type"))) return true;
++        return false;
++    }
++
++    public static SkinPack read(JsonObject document, Map<String, String> translations) {
++        String key = string(document, "localization_name");
++        var skins = new ArrayList<Skin>();
++        var entries = document.getAsJsonArray("skins");
++        for (int i = 0; i < entries.size(); i++) {
++            if (!(entries.get(i) instanceof JsonObject skin)) continue;
++            String id = string(skin, "localization_name");
++            String name = translate(translations, "skin." + key + "." + id, id);
++            String texture = string(skin, "texture");
++            String cape = string(skin, "cape");
++            cape = cape.getBytes(StandardCharsets.UTF_8).length >= 1024 ? "" : cape.substring(Math.max(cape.lastIndexOf('/'), cape.lastIndexOf('\\')) + 1);
++            skins.add(new Skin(i, id, name.isBlank() ? texture : name, texture, string(skin, "geometry"),
++                    cape, string(skin, "type"), skin));
++        }
++        return new SkinPack(key, translate(translations, "skinpack." + key, key), skins);
++    }
++
++    private static String translate(Map<String, String> names, String key, String fallback) {
++        return names.getOrDefault(LanguageFile.key(key), names.getOrDefault(key, fallback));
++    }
++
++    private static String string(JsonObject object, String key) {
++        return object.has(key) && object.get(key).isJsonPrimitive() ? object.get(key).getAsString() : "";
++    }
++}
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/SoundDefinition.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/SoundDefinition.java
+index 386531981ab0588a9c48b6d544dd1ea967d1789b..80e316e53c3f467c59b6103fe329fe909de64ef5 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/SoundDefinition.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/SoundDefinition.java
+@@ -26,45 +26,131 @@ import com.google.gson.JsonObject;
+ 
+ import java.util.ArrayList;
+ import java.util.List;
++import java.util.Map;
+ import java.util.function.IntUnaryOperator;
+ import java.util.function.ToIntFunction;
+ 
+-/** One sound_definitions.json entry. Playback and category defaults belong to the host. */
++/** One sound_definitions.json entry with the effective positional flag of each sample. */
+ public record SoundDefinition(String category, String subtitle, Float minDistance, Float maxDistance,
+-                              List<Sample> samples) {
+-    public record Sample(String name, float volume, float pitch, int weight, boolean stream, Boolean positional) {}
++                              List<Sample> samples, boolean legacyMaxDistance) {
++    public record Sample(String name, float volume, float pitch, int weight, boolean stream, Boolean positional,
++                         boolean interruptible, boolean concurrent) {
++        public Sample(String name, float volume, float pitch, int weight, boolean stream, Boolean positional) {
++            this(name, volume, pitch, weight, stream, positional, true, true);
++        }
++    }
++
++    public SoundDefinition(String category, String subtitle, Float minDistance, Float maxDistance, List<Sample> samples) {
++        this(category, subtitle, minDistance, maxDistance, samples, false);
++    }
+ 
+     public SoundDefinition {
+         samples = List.copyOf(samples);
+     }
+ 
+-    public static SoundDefinition read(JsonObject entry) {
+-        var samples = new ArrayList<Sample>();
+-        if (entry.has("sounds")) for (var value : entry.getAsJsonArray("sounds")) {
++    public static SoundDefinition read(JsonObject definition) {
++        final String category = string(definition.get("category"));
++        boolean positional = !asciiEquals(category, "music") && !asciiEquals(category, "ui");
++        final List<Sample> samples = new ArrayList<>();
++        for (final JsonElement value : sampleValues(definition.get("sounds"))) {
+             if (value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()) {
+-                samples.add(new Sample(value.getAsString(), 1, 1, 1, false, null));
+-            } else {
+-                var object = value.getAsJsonObject();
+-                int weight = object.has("weight") ? object.get("weight").getAsBigDecimal().intValueExact() : 1;
+-                if (weight < 0) throw new IllegalArgumentException("Negative sound weight");
+-                samples.add(new Sample(object.get("name").getAsString(), number(object.get("volume"), 1F),
+-                        number(object.get("pitch"), 1F), weight, object.has("stream") && object.get("stream").getAsBoolean(),
+-                        object.has("is3D") ? object.get("is3D").getAsBoolean() : null));
++                samples.add(new Sample(string(value), 1, 1, 1, false, positional, false, false));
++            } else if (value.isJsonObject()) {
++                final JsonObject sample = value.getAsJsonObject();
++                // The native reader carries each object's is3D value into the next sample.
++                positional = bool(sample.get("is3D"), positional);
++                samples.add(new Sample(
++                        string(sample.get("name")),
++                        scalar(sample.get("volume"), 1),
++                        scalar(sample.get("pitch"), 1),
++                        integer(sample.get("weight"), 1),
++                        bool(sample.get("stream"), false),
++                        positional,
++                        bool(sample.get("interruptible"), true),
++                        bool(sample.get("allow_concurrent_streaming"), true)));
+             }
++            // Native skips null, numeric, boolean and nested array values.
+         }
+-        return new SoundDefinition(text(entry, "category"), text(entry, "subtitle"),
+-                number(entry.get("min_distance"), null), number(entry.get("max_distance"), null), samples);
++        return new SoundDefinition(definition.has("category") ? category : null,
++                definition.has("subtitle") ? string(definition.get("subtitle")) : null,
++                definition.has("min_distance") ? scalar(definition.get("min_distance"), 0) : null,
++                definition.has("max_distance") ? scalar(definition.get("max_distance"), 0) : null,
++                samples, bool(definition.get("__use_legacy_max_distance"), false));
+     }
+ 
+-    private static String text(JsonObject object, String field) {
+-        return object.has(field) ? object.get(field).getAsString() : null;
++    /**
++     * The 1.26.60.5 reader walks {@code sounds} with its JSON value iterator. Arrays yield their
++     * elements, objects yield member values in byte-ordered key order, and scalars yield nothing.
++     */
++    private static List<JsonElement> sampleValues(final JsonElement declared) {
++        if (declared == null) return List.of();
++        if (declared.isJsonArray()) {
++            return declared.getAsJsonArray().asList();
++        }
++        if (!declared.isJsonObject()) return List.of();
++        final var members = new ArrayList<>(declared.getAsJsonObject().entrySet());
++        members.sort(Map.Entry.comparingByKey(SoundDefinition::compareKeys));
++        return members.stream().map(Map.Entry::getValue).toList();
+     }
+ 
+-    private static Float number(JsonElement element, Float fallback) {
+-        if (element == null) return fallback;
+-        float value = element.getAsFloat();
+-        if (!Float.isFinite(value)) throw new IllegalArgumentException("Non-finite sound parameter");
+-        return value;
++    // UTF-8 byte order is Unicode code point order. UTF-16 puts surrogate pairs before U+E000.
++    private static int compareKeys(String left, String right) {
++        int i = 0;
++        while (i < left.length() && i < right.length()) {
++            int a = left.codePointAt(i);
++            int b = right.codePointAt(i);
++            if (a != b) return Integer.compare(a, b);
++            i += Character.charCount(a);
++        }
++        return Integer.compare(left.length(), right.length());
++    }
++
++    private static String string(final JsonElement value) {
++        if (value == null || !value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString())
++            return "";
++        return value.getAsString();
++    }
++
++    private static float scalar(final JsonElement value, final float fallback) {
++        if (value == null || value.isJsonNull()) return fallback;
++        if (!value.isJsonPrimitive()) return 0;
++        final var primitive = value.getAsJsonPrimitive();
++        if (primitive.isBoolean()) return primitive.getAsBoolean() ? 1 : 0;
++        if (!primitive.isNumber()) return 0;
++        final float number = primitive.getAsFloat();
++        if (!Float.isFinite(number)) throw new IllegalArgumentException("Non-finite Bedrock sound parameter");
++        return number;
++    }
++
++    private static int integer(final JsonElement value, final int fallback) {
++        if (value == null || value.isJsonNull()) return fallback;
++        if (!value.isJsonPrimitive()) return 0;
++        final var primitive = value.getAsJsonPrimitive();
++        if (primitive.isBoolean()) return primitive.getAsBoolean() ? 1 : 0;
++        if (!primitive.isNumber()) return 0;
++        final double number = primitive.getAsDouble();
++        if (!Double.isFinite(number) || number < Integer.MIN_VALUE || number > Integer.MAX_VALUE)
++            throw new IllegalArgumentException("Bedrock sound weight exceeds the limit");
++        return (int) number;
++    }
++
++    private static boolean bool(final JsonElement value, final boolean fallback) {
++        if (value == null || value.isJsonNull()) return fallback;
++        if (value.isJsonArray()) return !value.getAsJsonArray().isEmpty();
++        if (value.isJsonObject()) return !value.getAsJsonObject().isEmpty();
++        final var primitive = value.getAsJsonPrimitive();
++        if (primitive.isBoolean()) return primitive.getAsBoolean();
++        if (primitive.isNumber()) return primitive.getAsDouble() != 0;
++        return !primitive.getAsString().isEmpty();
++    }
++
++    private static boolean asciiEquals(final String value, final String lower) {
++        if (value.length() != lower.length()) return false;
++        for (int index = 0; index < value.length(); index++) {
++            final char c = value.charAt(index);
++            if ((c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c) != lower.charAt(index)) return false;
++        }
++        return true;
+     }
+ 
+     public Sample select(IntUnaryOperator random) {
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/TextureAtlas.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/TextureAtlas.java
+index 09cbf475aabce434e9bb7e053e80f69d34ef7eb1..47d5169211073c4a2ce07a2fe564d4565407ac4a 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/TextureAtlas.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/TextureAtlas.java
+@@ -57,17 +57,22 @@ public record TextureAtlas(String name, Map<String, Tile> tiles) {
+         var data = document.getAsJsonObject("texture_data");
+         if (data != null) data.entrySet().forEach(entry -> {
+             if (!entry.getValue().isJsonObject()) return;
+-            var textures = entry.getValue().getAsJsonObject().get("textures");
+-            if (textures == null) return;
+-            var variants = new ArrayList<List<Variation>>();
+-            if (textures.isJsonArray()) {
+-                for (var texture : textures.getAsJsonArray()) variants.add(choices(texture));
+-            } else variants.add(choices(textures));
+-            tiles.put(entry.getKey(), new Tile(textures.isJsonArray(), variants));
++            var tile = readTile(entry.getValue().getAsJsonObject());
++            if (tile != null) tiles.put(entry.getKey(), tile);
+         });
+         return new TextureAtlas(document.has("texture_name") ? document.get("texture_name").getAsString() : null, tiles);
+     }
+ 
++    public static Tile readTile(JsonObject entry) {
++        var textures = entry.get("textures");
++        if (textures == null) return null;
++        var variants = new ArrayList<List<Variation>>();
++        if (textures.isJsonArray()) {
++            for (var texture : textures.getAsJsonArray()) variants.add(choices(texture));
++        } else variants.add(choices(textures));
++        return new Tile(textures.isJsonArray(), variants);
++    }
++
+     private static List<Variation> choices(JsonElement texture) {
+         var result = new ArrayList<Variation>();
+         if (texture instanceof JsonObject object && object.get("variations") instanceof JsonArray values) {
+diff --git a/render/src/main/java/net/pistonmaster/cubeconverter/render/RenderArrays.java b/render/src/main/java/net/pistonmaster/cubeconverter/render/RenderArrays.java
+index 064a77d5230345069dfb9ad895ac975834c8d45f..97a01082d24966f55bf1fda5635fec61d646f82f 100644
+--- a/render/src/main/java/net/pistonmaster/cubeconverter/render/RenderArrays.java
++++ b/render/src/main/java/net/pistonmaster/cubeconverter/render/RenderArrays.java
+@@ -1,5 +1,6 @@
+ package net.pistonmaster.cubeconverter.render;
+ 
++import java.util.ArrayDeque;
+ import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.HashMap;
+@@ -22,7 +23,7 @@ public final class RenderArrays {
+         var arrays = new LinkedHashMap<String, String[]>();
+         if (!definitions.isEmpty()) {
+             var resolver = new ArrayResolver<>(definitions, names);
+-            for (var key : definitions.keySet()) arrays.put(key, resolver.resolve(key, 0));
++            for (var key : definitions.keySet()) arrays.put(key, resolver.resolve(key));
+         }
+         return arrays;
+     }
+@@ -45,31 +46,50 @@ public final class RenderArrays {
+             for (String key : definitions.keySet()) keys.put(key.toLowerCase(Locale.ROOT), key);
+         }
+ 
+-        String[] resolve(String name, int depth) throws E {
+-            if (resolved.containsKey(name)) {
+-                var values = resolved.get(name);
+-                if (values == null) throw new IllegalArgumentException("Cyclic render array " + name);
+-                return values;
++        private static final class Frame {
++            final String name;
++            final List<String> values = new ArrayList<>();
++            int next;
++
++            Frame(String name) {
++                this.name = name;
+             }
+-            if (depth >= 64) throw new IllegalArgumentException("Excessive render array nesting");
++        }
++
++        String[] resolve(String name) throws E {
++            if (resolved.containsKey(name)) return resolved.get(name);
++            var stack = new ArrayDeque<Frame>();
++            stack.push(new Frame(name));
+             resolved.put(name, null);
+-            var result = new ArrayList<String>();
+-            for (String source : definitions.get(name)) {
++            while (!stack.isEmpty()) {
++                var frame = stack.peek();
++                var sources = definitions.get(frame.name);
++                if (frame.next == sources.size()) {
++                    resolved.put(frame.name, frame.values.toArray(String[]::new));
++                    stack.pop();
++                    continue;
++                }
++                String source = sources.get(frame.next);
+                 String token = source.trim();
+                 String target = token.regionMatches(true, 0, "array.", 0, 6)
+                         ? keys.get(token.substring(6).toLowerCase(Locale.ROOT)) : null;
+                 if (target == null) {
+-                    result.add(names.evaluate(source));
++                    frame.values.add(names.evaluate(source));
++                } else if (!resolved.containsKey(target)) {
++                    // Resume at the same reference once its values are available.
++                    resolved.put(target, null);
++                    stack.push(new Frame(target));
++                    continue;
+                 } else {
+-                    var nested = resolve(target, depth + 1);
++                    var nested = resolved.get(target);
++                    if (nested == null) throw new IllegalArgumentException("Cyclic render array " + target);
+                     remaining -= nested.length;
+                     if (remaining < 0) throw new IllegalArgumentException("Excessive render array expansion");
+-                    Collections.addAll(result, nested);
++                    Collections.addAll(frame.values, nested);
+                 }
++                frame.next++;
+             }
+-            var values = result.toArray(String[]::new);
+-            resolved.put(name, values);
+-            return values;
++            return resolved.get(name);
+         }
+     }
+ }
+diff --git a/resources/src/main/java/net/pistonmaster/cubeconverter/resource/LanguageFile.java b/resources/src/main/java/net/pistonmaster/cubeconverter/resource/LanguageFile.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bf2154d6eb9b1d0f3a091b9f9f6caadef0fa0f7
+--- /dev/null
++++ b/resources/src/main/java/net/pistonmaster/cubeconverter/resource/LanguageFile.java
+@@ -0,0 +1,157 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.pistonmaster.cubeconverter.resource;
++
++import java.io.ByteArrayOutputStream;
++import java.nio.ByteBuffer;
++import java.nio.CharBuffer;
++import java.nio.charset.StandardCharsets;
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++
++/** Byte-oriented Bedrock language-file parsing, before text display conversion. */
++public final class LanguageFile {
++
++    private LanguageFile() { }
++
++    public static Result parse(final byte[] input) {
++        return parse(input, Set.of(), Set.of(), new byte[0]);
++    }
++
++    public static Result parse(final byte[] input, final Set<String> excluded, final Set<String> included, final byte[] prefix) {
++        final var translations = new HashMap<String, String>();
++        final var missingSeparators = new ArrayList<MissingSeparator>();
++        final var key = new ByteArrayOutputStream();
++        final var value = new ByteArrayOutputStream();
++        State state = State.KEY_START;
++        int line = 1;
++        boolean special = false;
++        final int start = input.length >= 3 && input[0] == (byte) 0xEF && input[1] == (byte) 0xBB && input[2] == (byte) 0xBF ? 3 : 0;
++        int index = start;
++        while (index <= input.length) {
++            final int character = index == input.length ? 0 : Byte.toUnsignedInt(input[index]);
++            index++;
++            if (character == '\r') {
++                continue;
++            }
++            if (character == '\n' || character == 0) {
++                if (state == State.KEY) {
++                    missingSeparators.add(new MissingSeparator(line, character == '\n'));
++                }
++                if (key.size() != 0 && value.size() != 0) {
++                    final byte[] keyBytes = key.toByteArray();
++                    final String keyName = decode(keyBytes);
++                    if (!excluded.contains(keyName) && (included.isEmpty() || included.contains(keyName))) {
++                        final byte[] prefixed = new byte[Math.addExact(prefix.length, keyBytes.length)];
++                        System.arraycopy(prefix, 0, prefixed, 0, prefix.length);
++                        System.arraycopy(keyBytes, 0, prefixed, prefix.length, keyBytes.length);
++                        translations.put(decode(prefixed), decode(value.toByteArray()));
++                    }
++                }
++                key.reset();
++                value.reset();
++                state = State.KEY_START;
++                if (character == '\n') {
++                    line++;
++                }
++                continue;
++            }
++            switch (state) {
++                case KEY_START -> {
++                    if (character == '\t' || character == ' ') {
++                        continue;
++                    }
++                    if (character == '#' && index < input.length && input[index] == '#') {
++                        state = State.COMMENT;
++                        index++;
++                    } else {
++                        key.write(lowercase(character));
++                        state = State.KEY;
++                    }
++                }
++                case KEY -> {
++                    if (character == '=') {
++                        state = State.VALUE;
++                    } else {
++                        key.write(lowercase(character));
++                    }
++                }
++                case VALUE -> {
++                    if (character == '\t' || character == '#' && index < input.length && input[index] == '#') {
++                        state = State.COMMENT;
++                    } else if (character == '\\' && index < input.length) {
++                        final int next = Byte.toUnsignedInt(input[index]);
++                        if (next == 'n' || next == '\\') {
++                            value.write(next == 'n' ? '\n' : '\\');
++                            index++;
++                        } else {
++                            value.write(character);
++                        }
++                    } else {
++                        special |= character == '~';
++                        value.write(character);
++                    }
++                }
++                case COMMENT -> { }
++            }
++        }
++        return new Result(Map.copyOf(translations), special, List.copyOf(missingSeparators));
++    }
++
++    private static String decode(final byte[] bytes) {
++        final var input = ByteBuffer.wrap(bytes);
++        final var output = CharBuffer.allocate(bytes.length);
++        final var decoder = StandardCharsets.UTF_8.newDecoder();
++        while (true) {
++            final var result = decoder.decode(input, output, true);
++            if (result.isUnderflow()) {
++                decoder.flush(output);
++                output.flip();
++                return output.toString();
++            }
++            if (!result.isMalformed()) {
++                throw new IllegalStateException("Unexpected UTF-8 decoder result: " + result);
++            }
++            for (int index = 0; index < result.length(); index++) {
++                output.put((char) (0xDC00 | (input.get() & 0xFF)));
++            }
++        }
++    }
++
++    public static String key(String name) {
++        char[] chars = name.toCharArray();
++        for (int i = 0; i < chars.length; i++) chars[i] = (char) lowercase(chars[i]);
++        return new String(chars);
++    }
++
++    private static int lowercase(final int character) {
++        return character >= 'A' && character <= 'Z' ? character + 'a' - 'A' : character;
++    }
++
++    private enum State {
++        KEY_START, KEY, VALUE, COMMENT
++    }
++
++    public record MissingSeparator(int line, boolean newline) { }
++
++    public record Result(Map<String, String> translations, boolean special, List<MissingSeparator> missingSeparators) { }
++
++}
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceResolutionTest.java b/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceResolutionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..045c849d56b9746431a3b5e0d09f3b39e5a71bed
+--- /dev/null
++++ b/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceResolutionTest.java
+@@ -0,0 +1,157 @@
++package net.pistonmaster.cubeconverter.resource;
++
++import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
++import net.pistonmaster.cubeconverter.parser.bedrock.controller.RenderVisibility;
++import net.pistonmaster.cubeconverter.parser.bedrock.geometry.LegacyGeometry;
++import net.pistonmaster.cubeconverter.render.RenderArrays;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
++
++import java.io.IOException;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.HashMap;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class ResourceResolutionTest {
++    private static JsonObject json(String value) {
++        return JsonParser.parseString(value).getAsJsonObject();
++    }
++
++    private static ResourceLibrary library(Map<String, JsonObject> files) {
++        var manifest = new PackManifest(new PackManifest.Id(new UUID(0, 1), "1.0.0"), List.of());
++        return new ResourceLibrary(List.of(new ResourceLibrary.Pack(manifest, files)));
++    }
++
++    @Test void followsItemAndBlockTextureAliases() {
++        var library = library(Map.of(
++                "items/tool.json", json("""
++                    {"minecraft:item":{"description":{"identifier":"demo:tool"},"components":{
++                      "minecraft:icon":{"textures":{"default":"tool","dyed":"red"}},
++                      "minecraft:display_name":{"value":"item.tool"},"minecraft:hand_equipped":true,
++                      "minecraft:use_modifiers":{"use_duration":2},"minecraft:cooldown":{"category":"tools","duration":3}}}}
++                    """),
++                "textures/item_texture.json", json("""
++                    {"texture_data":{"tool":{"textures":"items/tool"},"red":{"textures":"items/red"}}}
++                    """),
++                "blocks.json", json("""
++                    {"demo:box":{"textures":{"side":"wood","up":"lid"}}}
++                    """),
++                "textures/terrain_texture.json", json("""
++                    {"texture_data":{"wood":{"textures":"blocks/wood"}}}
++                    """)));
++        var item = library.item("demo:tool").orElseThrow();
++        assertTrue(item.handEquipped());
++        assertEquals("item.tool", item.displayName());
++        assertEquals(new ClientItem.UseModifiers(1, true, 2F), item.useModifiers());
++        assertEquals(new ClientItem.Cooldown("tools", 3), item.cooldown());
++        assertEquals("items/red", library.itemIcon("demo:tool", "dyed").orElseThrow().choices(0).get(0).path());
++        assertEquals("blocks/wood", library.blockTexture("demo:box", "north").orElseThrow().choices(0).get(0).path());
++        assertTrue(library.blockTexture("demo:box", "up").isEmpty());
++    }
++
++    @Test void resolvesNamedSoundsAndCarriesPositionalStateInMemberOrder() {
++        var library = library(Map.of("sounds.json", json("""
++                {"individual_named_sounds":{"sounds":{"click":{"sound":"demo"}}}}
++                """), "sounds/sound_definitions.json", json("""
++                {"demo":{"category":"UI","__use_legacy_max_distance":true,
++                  "sounds":{"\uD800\uDC00":"second","\uE000":{"name":"first","is3D":true,"stream":true,
++                    "allow_concurrent_streaming":false,"interruptible":false}}}}
++                """)));
++        var sound = library.namedSound("click").orElseThrow();
++        assertTrue(sound.legacyMaxDistance());
++        assertEquals(new SoundDefinition.Sample("first", 1, 1, 1, true, true, false, false), sound.samples().get(0));
++        assertTrue(sound.select(bound -> 1).positional());
++    }
++
++    @Test void preservesSkinIndicesAndUsesLanguageKeysAndCapeBasenames() {
++        var language = LanguageFile.parse(("\ufeffskinpack.Demo=Demo Pack\ninvalid\nskin.Demo.One=Alex\t## note\n")
++                .getBytes(StandardCharsets.UTF_8));
++        assertEquals(1, language.missingSeparators().size());
++        var pack = library(Map.of("skins.json", json("""
++                {"localization_name":"Demo","skins":[null,{"localization_name":"One","texture":"skin.png",
++                 "geometry":"geometry.humanoid.customSlim","cape":"folder/cape.png"}]}
++                """))).skins(language.translations()).orElseThrow();
++        assertEquals("Demo Pack", pack.name());
++        var skin = pack.skins().get(0);
++        assertEquals(1, skin.index());
++        assertEquals("Alex", skin.name());
++        assertEquals("cape.png", skin.cape());
++        assertTrue(skin.slim());
++    }
++
++    @Test void resolvesDeepSkinInheritanceAndKeepsExplicitCubeOverrides() {
++        var document = new JsonObject();
++        for (int i = 0; i < 128; i++) document.add("geometry." + i + ":geometry." + (i + 1), new JsonObject());
++        document.add("geometry.128", json("""
++                {"bones":[{"name":"Head","mirror":true,"inflate":2,"cubes":[{"mirror":false}]}]}
++                """));
++        var model = LegacyGeometry.resolveSkin(document, "geometry.0", name -> null);
++        var cube = model.getAsJsonArray("bones").get(0).getAsJsonObject().getAsJsonArray("cubes").get(0).getAsJsonObject();
++        assertFalse(cube.get("mirror").getAsBoolean());
++        assertEquals(2, cube.get("inflate").getAsInt());
++        document.remove("geometry.128");
++        document.add("geometry.128:geometry.0", new JsonObject());
++        assertThrows(IllegalArgumentException.class, () -> LegacyGeometry.resolveSkin(document, "geometry.0", name -> null));
++    }
++
++    @Test void followsDeepArrayAliasesAndRejectsCycles() {
++        var arrays = new LinkedHashMap<String, List<String>>();
++        for (int i = 0; i < 128; i++) arrays.put("a" + i, List.of("Array.A" + (i + 1)));
++        arrays.put("a128", List.of("geometry.body"));
++        assertArrayEquals(new String[]{"geometry.body"}, RenderArrays.resolve(arrays, value -> value).get("a0"));
++        arrays.put("a128", List.of("array.a0"));
++        assertThrows(IllegalArgumentException.class, () -> RenderArrays.resolve(arrays, value -> value));
++    }
++
++    @Test void keepsOverlaysSeparateAndSkipsDisabledControllers() {
++        var actor = json("""
++                {"geometry":{"default":"body"},"render_controllers":["main",{"disabled":false},"effect"]}
++                """);
++        var visibility = RenderVisibility.read(actor, name -> name.equals("main") ? json("""
++                {"geometry":"pick","arrays":{"geometries":{"Array.parts":["body"]}},"part_visibility":[{"arm":false}]}
++                """) : json("""
++                {"geometry":"overlay","part_visibility":[{"*":false}]}
++                """), source -> source, pattern -> pattern);
++        var layers = visibility.sample(new RenderVisibility.Scope<>() {
++            Map<String, ?> arrays;
++            public void bind(String name, Map<String, ?> values) { if (name.equals("array")) arrays = values; }
++            public boolean test(String program) { return !program.equals("0"); }
++            public String value(String program) {
++                return program.equals("pick") ? ((String[]) arrays.get("parts"))[0] : program;
++            }
++        }, true);
++        assertEquals(List.of(new RenderVisibility.Layer<>("main", "body", true, List.of(new RenderVisibility.Part<>("arm", false))),
++                new RenderVisibility.Layer<>("effect", "overlay", false, List.of())), layers);
++    }
++
++    @Test
++    @EnabledIfEnvironmentVariable(named = "BEDROCK_SAMPLES", matches = ".+")
++    void resolvesVanillaActorSoundAndItemResources() throws IOException {
++        var pack = Path.of(System.getenv("BEDROCK_SAMPLES"), "resource_pack");
++        var files = new HashMap<String, JsonObject>();
++        for (String file : List.of("entity/creeper.entity.json", "render_controllers/creeper.render_controllers.json",
++                "models/entity/creeper.geo.json", "biomes/plains.client_biome.json", "fogs/plains_fog_setting.json",
++                "textures/item_texture.json", "sounds/sound_definitions.json"))
++            files.put(file, json(Files.readString(pack.resolve(file))));
++        files.put("items/apple.json", json("""
++                {"minecraft:item":{"description":{"identifier":"minecraft:apple"},"components":{"minecraft:icon":"apple"}}}
++                """));
++        var library = library(files);
++        var plains = ClientBiome.read(files.get("biomes/plains.client_biome.json"));
++        assertEquals(.01F, library.biomeFog(plains.identifier()).orElseThrow().distances().get("water").transition().initial().end());
++        assertFalse(library.actorGeometry("minecraft:creeper", "default").orElseThrow().bones().isEmpty());
++        assertFalse(library.actorVisibility("minecraft:creeper", source -> source, pattern -> pattern).orElseThrow().isEmpty());
++        assertFalse(library.sound("dig.stone").orElseThrow().samples().isEmpty());
++        assertEquals("textures/items/apple", library.itemIcon("minecraft:apple", "default").orElseThrow().choices(0).get(0).path());
++        var language = LanguageFile.parse(Files.readAllBytes(pack.resolve("texts/en_US.lang")));
++        assertEquals("Apple", language.translations().get("item.apple.name"));
++    }
++}
