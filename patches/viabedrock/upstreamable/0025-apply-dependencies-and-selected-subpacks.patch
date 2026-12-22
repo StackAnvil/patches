@@ -8,11 +8,19 @@ Resolve pack order from manifest dependencies while preserving server precedence
 
 A server can name a subpack that the pack manifest does not declare. Select the root pack and log a warning instead of failing the stack. The Hive does this for every pack: a native 1.26.60.5 capture (protocol 2225) shows its ResourcePacksInfo subpack field holding each pack's own header name, for example 'HiveDR' for e50e60aa-3c1c-3562-abb0-b741b2eeed07 0.0.1, and none of its 23 pack manifests declares a subpack. The native client joins these servers, so it has no variant to apply and loads the root pack.
 
+Use CubeConverter for declared variants, selected file precedence and read-through lookup. Keep content mutation and the fallback for unknown server selections in ViaBedrock.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
-index fe198f01a9ee9cb88de95d2a5de30af00ed84900..f9183e2ba187d62d77aa7dd570b3a0bbb2931e22 100644
+index fe198f01a9ee9cb88de95d2a5de30af00ed84900..f4ab35a96fd2adbe9502ee982c6e32ed7eac1486 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
-@@ -22,6 +22,7 @@ import com.viaversion.viaversion.libs.gson.JsonElement;
+@@ -17,11 +17,13 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack;
+ 
++import net.pistonmaster.cubeconverter.resource.PackManifestReader;
+ import com.viaversion.viaversion.libs.gson.JsonArray;
+ import com.viaversion.viaversion.libs.gson.JsonElement;
  import com.viaversion.viaversion.libs.gson.JsonObject;
  import net.raphimc.viabedrock.ViaBedrock;
  import net.raphimc.viabedrock.api.resourcepack.content.Content;
@@ -20,7 +28,7 @@ index fe198f01a9ee9cb88de95d2a5de30af00ed84900..f9183e2ba187d62d77aa7dd570b3a0bb
  import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
  
  import javax.crypto.Cipher;
-@@ -38,8 +39,6 @@ import java.util.logging.Level;
+@@ -38,8 +40,6 @@ import java.util.logging.Level;
  import java.util.stream.Collectors;
  import java.util.stream.StreamSupport;
  
@@ -29,7 +37,7 @@ index fe198f01a9ee9cb88de95d2a5de30af00ed84900..f9183e2ba187d62d77aa7dd570b3a0bb
  public class ResourcePack {
  
      private static final byte[] CONTENTS_JSON_ENCRYPTION_VERSION = new byte[]{(byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00};
-@@ -49,6 +48,8 @@ public class ResourcePack {
+@@ -49,6 +49,8 @@ public class ResourcePack {
      private final Key key;
      private final String name;
      private final Content content;
@@ -38,7 +46,7 @@ index fe198f01a9ee9cb88de95d2a5de30af00ed84900..f9183e2ba187d62d77aa7dd570b3a0bb
  
      public ResourcePack(Content content) {
          try {
-@@ -69,14 +70,11 @@ public class ResourcePack {
+@@ -69,14 +71,11 @@ public class ResourcePack {
              }
              final JsonObject headerObj = manifestJson.getAsJsonObject("header");
              final UUID id = UUID.fromString(headerObj.get("uuid").getAsString());
@@ -52,11 +60,11 @@ index fe198f01a9ee9cb88de95d2a5de30af00ed84900..f9183e2ba187d62d77aa7dd570b3a0bb
              this.key = new Key(id, version);
              this.name = headerObj.get("name").getAsString();
 +            this.dependencies = parseDependencies(manifestJson);
-+            this.subpacks = parseSubpacks(manifestJson);
++            this.subpacks = PackManifestReader.subpacks(manifestJson);
              /*if (formatVersion >= 2) { // Technically needed, but not feasible to implement currently
               *     final Semver minEngineVersion;
               *     if (formatVersion >= 3) {
-@@ -94,6 +92,70 @@ public class ResourcePack {
+@@ -94,6 +93,60 @@ public class ResourcePack {
          }
      }
  
@@ -77,16 +85,6 @@ index fe198f01a9ee9cb88de95d2a5de30af00ed84900..f9183e2ba187d62d77aa7dd570b3a0bb
 +            .filter(dependency -> dependency.has("uuid") && dependency.has("version")) // Script module dependencies have no UUID.
 +            .map(dependency -> new Key(UUID.fromString(dependency.get("uuid").getAsString()), versionString(dependency.get("version"))))
 +            .toList();
-+    }
-+
-+    private static Set<String> parseSubpacks(final JsonObject manifestJson) {
-+        if (!manifestJson.has("subpacks")) {
-+            return Set.of();
-+        }
-+        return StreamSupport.stream(manifestJson.getAsJsonArray("subpacks").spliterator(), false)
-+            .map(JsonElement::getAsJsonObject)
-+            .map(subpack -> subpack.get("folder_name").getAsString())
-+            .collect(Collectors.toUnmodifiableSet());
 +    }
 +
 +    private static String versionString(final JsonElement version) {
@@ -127,7 +125,7 @@ index fe198f01a9ee9cb88de95d2a5de30af00ed84900..f9183e2ba187d62d77aa7dd570b3a0bb
      public void decryptContent(final byte[] contentKey, final String expectedContentId) {
          try {
              if (!this.content.contains("contents.json")) {
-@@ -185,6 +247,10 @@ public class ResourcePack {
+@@ -185,6 +238,10 @@ public class ResourcePack {
          return this.content;
      }
  
@@ -235,10 +233,10 @@ index 1646f50519264cb1c408f045500b541241a087be..f8805725d6d3e57b7d625fe74a57088a
      public LazyImage getImage(final String path) {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/SubpackContent.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/SubpackContent.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..26031077e6a3a90e9b08f703eb2558a479ec733a
+index 0000000000000000000000000000000000000000..ea29f438113e2e65d2867d2e1ffee09a398d9538
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/SubpackContent.java
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,97 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -258,6 +256,7 @@ index 0000000000000000000000000000000000000000..26031077e6a3a90e9b08f703eb2558a4
 + */
 +package net.raphimc.viabedrock.api.resourcepack.content;
 +
++import net.pistonmaster.cubeconverter.resource.PackLayout;
 +import java.util.ArrayList;
 +import java.util.LinkedHashSet;
 +import java.util.List;
@@ -270,12 +269,12 @@ index 0000000000000000000000000000000000000000..26031077e6a3a90e9b08f703eb2558a4
 +    private static final String SUBPACKS_PATH = "subpacks/";
 +
 +    private final Content source;
-+    private final String selectedPrefix;
++    private final PackLayout layout;
 +    private final Map<String, byte[]> changes = new ConcurrentHashMap<>();
 +
 +    public SubpackContent(final Content source, final String selectedSubpack) {
 +        this.source = source;
-+        this.selectedPrefix = selectedSubpack.isEmpty() ? null : SUBPACKS_PATH + selectedSubpack + '/';
++        this.layout = new PackLayout(selectedSubpack);
 +    }
 +
 +    @Override
@@ -287,17 +286,15 @@ index 0000000000000000000000000000000000000000..26031077e6a3a90e9b08f703eb2558a4
 +
 +    @Override
 +    public List<String> getFilesDeep(final String path, final String extension) {
-+        final LinkedHashSet<String> files = new LinkedHashSet<>();
-+        for (String file : this.source.getFilesDeep(path, extension)) {
-+            if (!file.startsWith(SUBPACKS_PATH)) {
-+                files.add(file);
-+            }
++        if (path.startsWith(SUBPACKS_PATH)) {
++            return List.of();
 +        }
-+        if (this.selectedPrefix != null) {
-+            for (String file : this.source.getFilesDeep(this.selectedPrefix + path, extension)) {
-+                files.add(file.substring(this.selectedPrefix.length()));
-+            }
++        final List<String> paths = new ArrayList<>(this.source.getFilesDeep(path, extension));
++        if (!this.layout.folder().isEmpty() && !path.isEmpty()) {
++            paths.addAll(this.source.getFilesDeep(this.layout.physicalPath(path), extension));
 +        }
++        final LinkedHashSet<String> files = new LinkedHashSet<>(this.layout.files(paths).keySet());
++        files.removeIf(file -> !file.startsWith(path));
 +        for (String file : this.changes.keySet()) {
 +            if (file.startsWith(path) && file.endsWith(extension)) {
 +                files.add(file);
@@ -311,7 +308,7 @@ index 0000000000000000000000000000000000000000..26031077e6a3a90e9b08f703eb2558a4
 +        if (path.startsWith(SUBPACKS_PATH)) {
 +            return false;
 +        }
-+        return this.changes.containsKey(path) || this.selectedPrefix != null && this.source.contains(this.selectedPrefix + path) || this.source.contains(path);
++        return this.changes.containsKey(path) || this.layout.get(path, file -> this.source.contains(file) ? Boolean.TRUE : null) != null;
 +    }
 +
 +    @Override
@@ -323,13 +320,7 @@ index 0000000000000000000000000000000000000000..26031077e6a3a90e9b08f703eb2558a4
 +        if (changed != null) {
 +            return changed;
 +        }
-+        if (this.selectedPrefix != null) {
-+            final byte[] selected = this.source.get(this.selectedPrefix + path);
-+            if (selected != null) {
-+                return selected;
-+            }
-+        }
-+        return this.source.get(path);
++        return this.layout.get(path, this.source::get);
 +    }
 +
 +    @Override
@@ -465,10 +456,10 @@ index ecf081edbb6b8a89ca57402e6871347dcde8e652..d3dc43159e886b7003d7f34288a59c40
                  this.packStackTopToBottom.add(BedrockProtocol.MAPPINGS.getBedrockVanillaResourcePacks().get(i));
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackStackTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackStackTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..accb511688c3705aea10d8ec06601db5e784525f
+index 0000000000000000000000000000000000000000..f540ce30df96062c52f9033ef21859eec7e25cbc
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackStackTest.java
-@@ -0,0 +1,126 @@
+@@ -0,0 +1,128 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -554,6 +545,8 @@ index 0000000000000000000000000000000000000000..accb511688c3705aea10d8ec06601db5
 +        assertArrayEquals("large".getBytes(StandardCharsets.UTF_8), selected.content().get("textures/root.png"));
 +        assertArrayEquals("unchanged".getBytes(StandardCharsets.UTF_8), selected.content().get("textures/unchanged.png"));
 +        assertTrue(selected.content().getFilesDeep("textures/", ".png").contains("textures/extra.png"));
++        assertTrue(selected.content().getFilesDeep("subpacks/", ".png").isEmpty());
++        assertTrue(selected.content().getFilesDeep("s", ".png").isEmpty());
 +        assertFalse(selected.content().getFilesDeep("", "").stream().anyMatch(path -> path.startsWith("subpacks/")));
 +        assertArrayEquals("root".getBytes(StandardCharsets.UTF_8), source.content().get("textures/root.png"));
 +        final ResourcePack noSubpack = source.selectSubpack("");
