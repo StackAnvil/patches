@@ -11,7 +11,7 @@
 //! command.
 #![no_main]
 
-use capture_wayland::fuzzing::{Button, Command, input_request};
+use capture_wayland::fuzzing::{Button, Command, TimelineInput, input_request};
 use capture_wayland_fuzz::ChunkedReader;
 use libfuzzer_sys::arbitrary::{Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
@@ -39,6 +39,7 @@ const NAMES: &[&str] = &[
     "double-key",
     "key-hold",
     "drag",
+    "timeline",
     "help",
     "",
 ];
@@ -97,6 +98,10 @@ const TOKENS: &[&str] = &[
     " 1",
     "hello world",
     "1.2-3",
+    "0:press:left",
+    "50:press:a",
+    "70:release:a",
+    "120:release:left",
     "\u{e9}",
     "/tmp/out.ppm",
 ];
@@ -380,6 +385,37 @@ fn check(command: &Command) {
             ];
             for point in points {
                 args.extend([point.x.to_string(), point.y.to_string()]);
+            }
+            args
+        }
+        Command::Timeline { window, events } => {
+            assert!(
+                (1..=32).contains(&events.len()),
+                "timeline event count out of range"
+            );
+            let mut previous = 0;
+            let mut args = vec!["timeline".into(), id(window)];
+            for event in events {
+                assert!(
+                    event.at <= 10000 && event.at >= previous,
+                    "timeline event out of order or range"
+                );
+                previous = event.at;
+                let action = if event.press { "press" } else { "release" };
+                let target = match &event.input {
+                    TimelineInput::Button(pressed) => button(*pressed),
+                    TimelineInput::Key(name) => {
+                        assert!(
+                            !name.is_empty()
+                                && name
+                                    .bytes()
+                                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'),
+                            "accepted timeline key {name:?}"
+                        );
+                        name.clone()
+                    }
+                };
+                args.push(format!("{}:{action}:{target}", event.at));
             }
             args
         }

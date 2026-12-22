@@ -180,7 +180,7 @@ pub mod fuzzing {
     use serde_json::Value;
 
     use crate::Result;
-    pub use crate::command::{Button, Command, Point};
+    pub use crate::command::{Button, Command, Point, TimelineInput};
 
     /// A Sway window with the fields that `windows` reads from the tree.
     #[derive(Clone, Debug, PartialEq, Eq)]
