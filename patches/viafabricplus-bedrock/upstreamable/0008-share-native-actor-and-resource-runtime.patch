@@ -15,7 +15,7 @@ The native actor snapshot distinguishes a lifetime from a reusable UUID. Keep ro
 
 Render atlas.terrain particles against the shared block atlas. The 1.26.70.3 listener at 0x145d4a640 selects minecraft:block_destruct and binds the supporting block texture, tint, count and radius. Query lookup at 0x141921ef0 walks down from the actor. Resolve the block material lazily and never release the shared atlas with owned textures.
 
-Use CubeConverter for pose composition, tick windows and curve evaluation. Keep renderer queries, variable handles and sound and particle dispatch in the game runtime.
+Use CubeConverter for pose composition and authored curve evaluation. Keep resource budgets and native playback timing in the add-on. The client reevaluates loop_delay after completion even between wraps, unlike the authored animation schema.
 
 diff --git a/.gitignore b/.gitignore
 index d845caa57c02a0321c45fd6ffd10c2e7f1ded60e..e1f9fb539aa782676017e3d5b8ed9fd089281a76 100644
@@ -2079,10 +2079,10 @@ index 99a11146aa814992931a0b5e9d6d05df7f3b53dd..ecb558c3ea26685434e48dc156e75b31
                  List.of(), List.of(), false, "False", "");
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBoneAnimation.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBoneAnimation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..7ce74c27bdc95e25171f05c0acf9fc2efa9ee07b
+index 0000000000000000000000000000000000000000..7a85342b5386a85847f505c209ee237279505102
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockBoneAnimation.java
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,412 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -2107,7 +2107,6 @@ index 0000000000000000000000000000000000000000..7ce74c27bdc95e25171f05c0acf9fc2e
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
 +import net.pistonmaster.cubeconverter.animation.BonePose;
-+import net.pistonmaster.cubeconverter.animation.ClipClock;
 +import com.google.gson.JsonPrimitive;
 +import org.cube.converter.animation.AnimationClip;
 +import org.cube.converter.animation.AnimationTiming;
@@ -2284,11 +2283,15 @@ index 0000000000000000000000000000000000000000..7ce74c27bdc95e25171f05c0acf9fc2e
 +        });
 +    }
 +
++    // Preserve the client delay boundaries captured by BedrockBoneAnimationTest.
++    // Its persistent completion flag changes when loop_delay runs after the first wrap.
 +    public final class Playback {
 +        private final BedrockMolang molang;
 +        private float previousElapsed = Float.NaN;
-+        private final ClipClock playback = new ClipClock(length, holdLastFrame
-+                ? AnimationTiming.Loop.HOLD : loop ? AnimationTiming.Loop.REPEAT : AnimationTiming.Loop.ONCE);
++        private float clock;
++        private float previousEventTime = -1;
++        private float delay = Float.NaN;
++        private boolean completed;
 +        private Map<String, Transform> pose = Map.of();
 +
 +        private Playback(final BedrockMolang molang) {
@@ -2297,12 +2300,12 @@ index 0000000000000000000000000000000000000000..7ce74c27bdc95e25171f05c0acf9fc2e
 +
 +        /** Whether this playback has reached its end at least once, including a loop. */
 +        public boolean completed() {
-+            return this.playback.completed();
++            return this.completed;
 +        }
 +
 +        /** A stopped track contributes no pose; held tracks retain their final frame. */
 +        public boolean stopped() {
-+            return this.playback.stopped();
++            return !loop && !holdLastFrame && this.clock > length;
 +        }
 +
 +        public Map<String, Transform> sample(final float elapsed, final Map<String, ?> queries) {
@@ -2345,22 +2348,43 @@ index 0000000000000000000000000000000000000000..7ce74c27bdc95e25171f05c0acf9fc2e
 +            final float time = Math.max(0, elapsed);
 +            if (time < this.previousElapsed) {
 +                this.previousElapsed = Float.NaN;
-+                this.playback.reset();
++                this.clock = 0;
++                this.previousEventTime = -1;
++                this.delay = Float.NaN;
++                this.completed = false;
 +            }
 +            if (time == this.previousElapsed) return this.pose;
-+            final float delta = Float.isNaN(this.previousElapsed) ? time : time - this.previousElapsed;
++            float delta = Float.isNaN(this.previousElapsed) ? time : time - this.previousElapsed;
 +            this.previousElapsed = time;
 +            this.pose = Map.of();
-+            this.molang.queries(queries, this.playback.time(), time, delta);
++            this.molang.queries(queries, this.clock, time, delta);
 +            final float weight = Math.clamp(this.molang.evaluate(blendWeight, 1), 0, 1);
 +            if (weight < Math.ulp(1F)) return this.pose;
-+            final var events = this.playback.tick(delta, () -> this.molang.evaluate(startDelay, 0),
-+                    (previous, activeDelta) -> {
-+                        this.molang.queries(queries, previous, time, activeDelta);
-+                        return this.molang.evaluate(timeUpdate, previous + activeDelta);
-+                    }, () -> this.molang.evaluate(loopDelay, 0));
-+            if (events == null) return this.pose;
-+            this.molang.queries(queries, this.playback.time(), time, events.delta());
++            if (Float.isNaN(this.delay))
++                this.delay = Math.max(0, this.molang.evaluate(startDelay, 0));
++            if (this.delay > 0) {
++                this.delay -= delta;
++                // The target player retains the full delta when delay reaches exactly zero.
++                if (this.delay < 0) delta = -this.delay;
++            }
++            if (this.delay > 0) return this.pose;
++            this.molang.queries(queries, this.clock, time, delta);
++            this.clock = this.molang.evaluate(timeUpdate, this.clock + delta);
++            if (this.clock >= length) {
++                this.completed = true;
++                this.delay = 0;
++            }
++            if (holdLastFrame) this.clock = Math.min(this.clock, length);
++            else if (loop && this.completed) {
++                // The native completion flag persists, so this runs on every later active update.
++                this.delay = Math.max(0, this.molang.evaluate(loopDelay, 0));
++                if (this.clock > length) {
++                    this.previousEventTime = -1;
++                    this.clock %= length;
++                }
++            }
++            if (this.stopped()) return this.pose;
++            this.molang.queries(queries, this.clock, time, delta);
 +            final Map<String, Transform> result = new LinkedHashMap<>();
 +            bones.forEach(
 +                    (name, bone) -> {
@@ -2373,13 +2397,13 @@ index 0000000000000000000000000000000000000000..7ce74c27bdc95e25171f05c0acf9fc2e
 +                                name,
 +                                new Transform(
 +                                        bone.position()
-+                                                .sample(this.playback.time(), this.molang, current.position())
++                                                .sample(this.clock, this.molang, current.position())
 +                                                .blend(ZERO, weight),
 +                                        bone.rotation()
-+                                                .sample(this.playback.time(), this.molang, current.rotation())
++                                                .sample(this.clock, this.molang, current.rotation())
 +                                                .blend(ZERO, weight),
 +                                        bone.scale()
-+                                                .sample(this.playback.time(), this.molang, current.scale())
++                                                .sample(this.clock, this.molang, current.scale())
 +                                                .blend(ONE, weight),
 +                                        bone.entityRelativeRotation));
 +                    });
@@ -2387,16 +2411,17 @@ index 0000000000000000000000000000000000000000..7ce74c27bdc95e25171f05c0acf9fc2e
 +            if (eventsEnabled) {
 +                if (particleOutput != null)
 +                    for (final BedrockAnimationParticle particle : particles)
-+                        if (events.contains(particle.time()))
++                        if (this.previousEventTime < particle.time() && particle.time() <= this.clock)
 +                            particleOutput.accept(new BedrockAnimationParticle.Cue(particle, this.molang.copy()));
 +                if (soundOutput != null)
 +                    for (final BedrockAnimationSound sound : sounds)
-+                        if (events.contains(sound.time()))
++                        if (this.previousEventTime < sound.time() && sound.time() <= this.clock)
 +                            soundOutput.accept(sound);
 +                for (final TimelineEntry entry : timeline)
-+                    if (events.contains(entry.time))
++                    if (this.previousEventTime < entry.time && entry.time <= this.clock)
 +                        this.molang.evaluate(entry.script, 0);
 +            }
++            this.previousEventTime = this.clock;
 +            return this.pose;
 +        }
 +    }
@@ -4252,10 +4277,10 @@ index 0000000000000000000000000000000000000000..75dceffa7b84ee205b307e8fe0d1eaa9
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleCurves.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleCurves.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..af3ab93e5b05d2d98b7716a5d213b3c2d3b36cb6
+index 0000000000000000000000000000000000000000..4256e8590b3b6e13e8fe585e59c1eed8dcf1ef21
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleCurves.java
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,63 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -4287,7 +4312,22 @@ index 0000000000000000000000000000000000000000..af3ab93e5b05d2d98b7716a5d213b3c2
 +import java.io.IOException;
 +
 +record BedrockParticleCurves(ParticleCurves<BedrockMolang> curves) {
++    // Limit untrusted pack work before copying expressions into the shaded JSON tree.
++    private static final int MAX_CURVES = 128;
++    private static final int MAX_NODES = 256;
++
 +    static BedrockParticleCurves read(final JsonElement value) throws IOException {
++        if (value != null && value.isJsonObject()) {
++            final var curves = value.getAsJsonObject();
++            if (curves.size() > MAX_CURVES) throw new IOException("Too many particle curves");
++            for (final var entry : curves.entrySet()) {
++                if (!entry.getValue().isJsonObject()) throw new IOException("Invalid particle curve");
++                final var nodes = entry.getValue().getAsJsonObject().get("nodes");
++                if (nodes != null && (nodes.isJsonArray() && nodes.getAsJsonArray().size() > MAX_NODES
++                        || nodes.isJsonObject() && nodes.getAsJsonObject().size() > MAX_NODES))
++                    throw new IOException("Too many particle curve nodes");
++            }
++        }
 +        return new BedrockParticleCurves(ParticleCurves.<BedrockMolang>read(
 +                value == null ? null : GsonTrees.toViaVersion(value),
 +                (source, fallback) -> {
@@ -16991,10 +17031,10 @@ index 0000000000000000000000000000000000000000..2bd7cb1e27dbd40cf37916e897b03428
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleCurvesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleCurvesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..31133e9a962e804e3383f48caf851f7cc5614337
+index 0000000000000000000000000000000000000000..8d2a2cf2deaa429cad22a3726c484cf77f25ba88
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockParticleCurvesTest.java
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,156 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -17034,6 +17074,16 @@ index 0000000000000000000000000000000000000000..31133e9a962e804e3383f48caf851f7c
 +import java.util.Random;
 +
 +final class BedrockParticleCurvesTest {
++    @Test
++    void rejectsOversizedCurvesBeforeCompilingPackScripts() {
++        final var definition = json("""
++                {"variable.size":{"type":"linear","nodes":[],"input":0}}
++                """);
++        final var nodes = definition.getAsJsonObject("variable.size").getAsJsonArray("nodes");
++        for (int i = 0; i <= 256; i++) nodes.add(i);
++        assertThrows(IOException.class, () -> BedrockParticleCurves.read(definition));
++    }
++
 +    @Test
 +    @EnabledIfEnvironmentVariable(named = "STACKANVIL_PARTICLE_REFERENCE", matches = ".+")
 +    void matchesCurvesExecutedFromTheTargetClient() throws Exception {
