@@ -7,18 +7,20 @@ Resolve arrays before evaluating ordered material and texture bindings. Leave GP
 
 diff --git a/src/main/java/org/cube/converter/data/bedrock/controller/RenderEvaluation.java b/src/main/java/org/cube/converter/data/bedrock/controller/RenderEvaluation.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..25bf0cb0e63a359f9df7af64f6e1660a29bf854e
+index 0000000000000000000000000000000000000000..b0895e911e792e52ff7c4944d7a709cca433e12a
 --- /dev/null
 +++ b/src/main/java/org/cube/converter/data/bedrock/controller/RenderEvaluation.java
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,113 @@
 +package org.cube.converter.data.bedrock.controller;
 +
 +import org.cube.converter.animation.Molang;
 +
 +import java.util.ArrayList;
 +import java.util.Collections;
++import java.util.HashMap;
 +import java.util.LinkedHashMap;
 +import java.util.List;
++import java.util.Locale;
 +import java.util.Map;
 +import java.util.function.Consumer;
 +
@@ -38,14 +40,14 @@ index 0000000000000000000000000000000000000000..25bf0cb0e63a359f9df7af64f6e1660a
 +
 +    public static <E extends Exception> Selection select(BedrockRenderController controller, Names<E> names,
 +                                                         Consumer<Map<String, String[]>> bind) throws E {
-+        var arrays = new LinkedHashMap<String, String[]>();
++        var definitions = new LinkedHashMap<String, List<String>>();
 +        for (var group : List.of(controller.geometries(), controller.textures(), controller.materials())) {
-+            for (var array : group) {
-+                var values = new String[array.values().size()];
-+                for (int i = 0; i < values.length; i++) values[i] = names.evaluate(array.values().get(i));
-+                var key = array.name();
-+                arrays.put(key.regionMatches(true, 0, "array.", 0, 6) ? key.substring(6) : key, values);
-+            }
++            for (var array : group) definitions.put(key(array.name()), array.values());
++        }
++        var arrays = new LinkedHashMap<String, String[]>();
++        if (!definitions.isEmpty()) {
++            var resolver = new ArrayResolver<>(definitions, names);
++            for (var key : definitions.keySet()) arrays.put(key, resolver.resolve(key, 0));
 +        }
 +        bind.accept(arrays);
 +        String geometry = names.evaluate(controller.geometryExpression());
@@ -55,6 +57,52 @@ index 0000000000000000000000000000000000000000..25bf0cb0e63a359f9df7af64f6e1660a
 +            materials.put(assignment.pattern(), names.evaluate(assignment.expression()));
 +        }
 +        return new Selection(geometry, Collections.unmodifiableMap(materials));
++    }
++
++    private static String key(String name) {
++        return name.regionMatches(true, 0, "array.", 0, 6) ? name.substring(6) : name;
++    }
++
++    private static final class ArrayResolver<E extends Exception> {
++        private final Map<String, List<String>> definitions;
++        private final Map<String, String> keys = new HashMap<>();
++        private final Map<String, String[]> resolved = new HashMap<>();
++        private final Names<E> names;
++        // Bound extra slots copied through references, including repeated doubling.
++        private int remaining = 65536;
++
++        ArrayResolver(Map<String, List<String>> definitions, Names<E> names) {
++            this.definitions = definitions;
++            this.names = names;
++            for (String key : definitions.keySet()) keys.put(key.toLowerCase(Locale.ROOT), key);
++        }
++
++        String[] resolve(String name, int depth) throws E {
++            if (resolved.containsKey(name)) {
++                var values = resolved.get(name);
++                if (values == null) throw new IllegalArgumentException("Cyclic render array " + name);
++                return values;
++            }
++            if (depth >= 64) throw new IllegalArgumentException("Excessive render array nesting");
++            resolved.put(name, null);
++            var result = new ArrayList<String>();
++            for (String source : definitions.get(name)) {
++                String token = source.trim();
++                String target = token.regionMatches(true, 0, "array.", 0, 6)
++                        ? keys.get(token.substring(6).toLowerCase(Locale.ROOT)) : null;
++                if (target == null) {
++                    result.add(names.evaluate(source));
++                } else {
++                    var nested = resolve(target, depth + 1);
++                    remaining -= nested.length;
++                    if (remaining < 0) throw new IllegalArgumentException("Excessive render array expansion");
++                    Collections.addAll(result, nested);
++                }
++            }
++            var values = result.toArray(String[]::new);
++            resolved.put(name, values);
++            return values;
++        }
 +    }
 +
 +    public static <E extends Exception> List<String> textures(BedrockRenderController controller, Names<E> names) throws E {
@@ -78,12 +126,14 @@ index 0000000000000000000000000000000000000000..25bf0cb0e63a359f9df7af64f6e1660a
 +}
 diff --git a/src/test/java/org/cube/converter/RenderEvaluationTest.java b/src/test/java/org/cube/converter/RenderEvaluationTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4ae033d39f223f33ac6c3bd08fe4fa92995dee35
+index 0000000000000000000000000000000000000000..7bf73b1827acda113e29937df00635ef3d779ae8
 --- /dev/null
 +++ b/src/test/java/org/cube/converter/RenderEvaluationTest.java
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,80 @@
 +package org.cube.converter;
 +
++import com.google.gson.JsonArray;
++import com.google.gson.JsonObject;
 +import org.cube.converter.data.bedrock.controller.RenderEvaluation;
 +import org.cube.converter.parser.bedrock.controller.BedrockControllerParser;
 +import org.junit.jupiter.api.Test;
@@ -94,6 +144,55 @@ index 0000000000000000000000000000000000000000..4ae033d39f223f33ac6c3bd08fe4fa92
 +import static org.junit.jupiter.api.Assertions.*;
 +
 +class RenderEvaluationTest {
++    @Test void expandsNestedForwardReferencesBeforeBindingAndEvaluatesEachLeafOnce() {
++        var controller = BedrockControllerParser.parse("""
++                {"render_controllers":{"controller.render.test":{"geometry":"Geometry.body",
++                "arrays":{"textures":{"Array.all":["Array.BASE","Texture.c","array.base"],
++                "Array.base":["Texture.a","Texture.b"]}},"textures":["Array.all[1]"]}}}
++                """).get(0);
++        var arrays = new HashMap<String, String[]>();
++        var calls = new HashMap<String, Integer>();
++        RenderEvaluation.select(controller, source -> {
++            calls.merge(source, 1, Integer::sum);
++            return source;
++        }, arrays::putAll);
++        assertArrayEquals(new String[]{"Texture.a", "Texture.b", "Texture.c", "Texture.a", "Texture.b"}, arrays.get("all"));
++        assertEquals(1, calls.get("Texture.b"));
++        assertFalse(calls.containsKey("Array.BASE"));
++    }
++
++    @Test void boundsExpansionOfRepeatedReferences() {
++        var document = new JsonObject();
++        var arrays = new JsonObject();
++        var controller = new JsonObject();
++        var controllers = new JsonObject();
++        document.add("render_controllers", controllers);
++        controllers.add("controller.render.test", controller);
++        controller.add("arrays", arrays);
++        var textures = new JsonObject();
++        arrays.add("textures", textures);
++        String previous = "Texture.a";
++        for (int i = 0; i < 20; i++) {
++            var values = new JsonArray();
++            values.add(previous);
++            values.add(previous);
++            previous = "array.level" + i;
++            textures.add(previous, values);
++        }
++        var parsed = BedrockControllerParser.parse(document).get(0);
++        assertThrows(IllegalArgumentException.class, () -> RenderEvaluation.select(parsed,
++                source -> source, values -> fail("Partial array bindings")));
++    }
++
++    @Test void rejectsCyclesBeforePublishingArrays() {
++        var controller = BedrockControllerParser.parse("""
++                {"render_controllers":{"controller.render.test":{"arrays":{"textures":{
++                "array.a":["array.b"],"array.b":["array.a"]}}}}}
++                """).get(0);
++        assertThrows(IllegalArgumentException.class, () -> RenderEvaluation.select(controller,
++                source -> source, arrays -> fail("Partial array bindings")));
++    }
++
 +    @Test void bindsArraysBeforeSelectionAndKeepsLastMaterialInOrder() {
 +        var controller = BedrockControllerParser.parse("""
 +                {"render_controllers":{"controller.render.test":{"geometry":"Geometry.body",
