@@ -394,6 +394,12 @@ const runGradle = Effect.fn("runGradle")(function* (
       ...versionArgs,
       ...assetArguments,
       ...tasks,
+      ...(id === "cubeconverter" && existsSync(join(dir, "molang", "build.gradle"))
+        ? [
+            ":molang:publishMavenPublicationToStackAnvilRepository",
+            ":molang-modern:publishMavenPublicationToStackAnvilRepository",
+          ]
+        : []),
     ],
     dir,
     environment,
