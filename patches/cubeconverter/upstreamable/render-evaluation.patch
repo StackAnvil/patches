@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 01:17:45 +0100
+Subject: [PATCH] feat(render): evaluate controller arrays and surface bindings
+
+Resolve arrays before evaluating ordered material and texture bindings. Leave GPU and resource policy to the renderer.
+
+diff --git a/src/main/java/org/cube/converter/data/bedrock/controller/RenderEvaluation.java b/src/main/java/org/cube/converter/data/bedrock/controller/RenderEvaluation.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..25bf0cb0e63a359f9df7af64f6e1660a29bf854e
+--- /dev/null
++++ b/src/main/java/org/cube/converter/data/bedrock/controller/RenderEvaluation.java
+@@ -0,0 +1,65 @@
++package org.cube.converter.data.bedrock.controller;
++
++import org.cube.converter.animation.Molang;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.function.Consumer;
++
++/** Evaluate resource names and numeric rules in the host's current actor scope. */
++public final class RenderEvaluation {
++    private RenderEvaluation() {}
++
++    @FunctionalInterface
++    public interface Names<E extends Exception> {
++        String evaluate(String source) throws E;
++    }
++
++    public record Selection(String geometry, Map<String, String> materials) {}
++    public record Visibility(String pattern, boolean visible) {}
++    public record Surface(Selection selection, List<String> textures, List<Visibility> visibility,
++                          float offsetU, float offsetV, float scaleU, float scaleV, float light) {}
++
++    public static <E extends Exception> Selection select(BedrockRenderController controller, Names<E> names,
++                                                         Consumer<Map<String, String[]>> bind) throws E {
++        var arrays = new LinkedHashMap<String, String[]>();
++        for (var group : List.of(controller.geometries(), controller.textures(), controller.materials())) {
++            for (var array : group) {
++                var values = new String[array.values().size()];
++                for (int i = 0; i < values.length; i++) values[i] = names.evaluate(array.values().get(i));
++                var key = array.name();
++                arrays.put(key.regionMatches(true, 0, "array.", 0, 6) ? key.substring(6) : key, values);
++            }
++        }
++        bind.accept(arrays);
++        String geometry = names.evaluate(controller.geometryExpression());
++        var materials = new LinkedHashMap<String, String>();
++        for (var assignment : controller.materialAssignments()) {
++            materials.remove(assignment.pattern());
++            materials.put(assignment.pattern(), names.evaluate(assignment.expression()));
++        }
++        return new Selection(geometry, Collections.unmodifiableMap(materials));
++    }
++
++    public static <E extends Exception> List<String> textures(BedrockRenderController controller, Names<E> names) throws E {
++        var result = new ArrayList<String>();
++        for (var expression : controller.textureExpressions()) result.add(names.evaluate(expression));
++        return List.copyOf(result);
++    }
++
++    public static <E extends Exception> Surface evaluate(BedrockRenderController controller, Names<E> names,
++            Consumer<Map<String, String[]>> bind, Molang.Numbers<E> numbers) throws E {
++        var selection = select(controller, names, bind);
++        var uv = controller.uvAnimation();
++        float u = numbers.evaluate(uv.offsetU()), v = numbers.evaluate(uv.offsetV());
++        float width = numbers.evaluate(uv.scaleU()), height = numbers.evaluate(uv.scaleV());
++        var rules = new ArrayList<Visibility>();
++        for (var rule : controller.partVisibility())
++            rules.add(new Visibility(rule.pattern(), numbers.evaluate(rule.expression()) != 0));
++        float light = numbers.evaluate(controller.lightColorMultiplierExpression());
++        return new Surface(selection, textures(controller, names), List.copyOf(rules), u, v, width, height, light);
++    }
++}
+diff --git a/src/test/java/org/cube/converter/RenderEvaluationTest.java b/src/test/java/org/cube/converter/RenderEvaluationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ae033d39f223f33ac6c3bd08fe4fa92995dee35
+--- /dev/null
++++ b/src/test/java/org/cube/converter/RenderEvaluationTest.java
+@@ -0,0 +1,29 @@
++package org.cube.converter;
++
++import org.cube.converter.data.bedrock.controller.RenderEvaluation;
++import org.cube.converter.parser.bedrock.controller.BedrockControllerParser;
++import org.junit.jupiter.api.Test;
++
++import java.util.HashMap;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class RenderEvaluationTest {
++    @Test void bindsArraysBeforeSelectionAndKeepsLastMaterialInOrder() {
++        var controller = BedrockControllerParser.parse("""
++                {"render_controllers":{"controller.render.test":{"geometry":"Geometry.body",
++                "arrays":{"textures":{"Array.skin":["Texture.a","Texture.b"]}},
++                "materials":[{"*":"Material.a"},{"head":"Material.b"},{"*":"Material.c"}],
++                "textures":["Array.skin[1]","Texture.a"],"part_visibility":[{"hat":"0"}]}}}
++                """).get(0);
++        var arrays = new HashMap<String, String[]>();
++        var result = RenderEvaluation.evaluate(controller, key -> key.equals("Array.skin[1]")
++                ? arrays.get("skin")[1] : key, arrays::putAll, Float::parseFloat);
++        assertEquals(List.of("Texture.b", "Texture.a"), result.textures());
++        assertEquals(List.of("head", "*"), List.copyOf(result.selection().materials().keySet()));
++        assertEquals("Material.c", result.selection().materials().get("*"));
++        assertFalse(result.visibility().get(0).visible());
++        assertEquals(1, result.scaleU());
++    }
++}
