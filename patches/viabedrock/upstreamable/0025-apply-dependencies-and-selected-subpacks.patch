@@ -8,29 +8,27 @@ Resolve pack order from manifest dependencies while preserving server precedence
 
 A server can name a subpack that the pack manifest does not declare. Select the root pack and log a warning instead of failing the stack. The Hive does this for every pack: a native 1.26.60.5 capture (protocol 2225) shows its ResourcePacksInfo subpack field holding each pack's own header name, for example 'HiveDR' for e50e60aa-3c1c-3562-abb0-b741b2eeed07 0.0.1, and none of its 23 pack manifests declares a subpack. The native client joins these servers, so it has no variant to apply and loads the root pack.
 
-Use CubeConverter for declared variants, selected file precedence and read-through lookup. Keep content mutation and the fallback for unknown server selections in ViaBedrock.
+Use CubeConverter to open wrapped manifests and expose copy-on-write views. Preserve all physical variants for export and leave unknown server selection policy in ViaBedrock.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
-index dedeeaddaaef96193fb5bc742b90d7ff13f74064..3aaef47a5bbe9fa01adc538b70738db9dae72a5b 100644
+index dedeeaddaaef96193fb5bc742b90d7ff13f74064..ca2b42d47601ef6537e4ab01a37f59454e82c091 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
-@@ -17,12 +17,15 @@
+@@ -17,12 +17,12 @@
   */
  package net.raphimc.viabedrock.api.resourcepack;
  
-+import net.pistonmaster.cubeconverter.resource.PackLayout;
-+import net.pistonmaster.cubeconverter.resource.PackManifestReader;
++import net.pistonmaster.cubeconverter.resource.BedrockResourcePack;
  import com.viaversion.viaversion.libs.gson.JsonArray;
  import com.viaversion.viaversion.libs.gson.JsonElement;
  import com.viaversion.viaversion.libs.gson.JsonObject;
  import net.raphimc.viabedrock.ViaBedrock;
  import net.raphimc.viabedrock.api.resourcepack.content.Content;
- import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
-+import net.raphimc.viabedrock.api.resourcepack.content.SubpackContent;
+-import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
  import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
  
  import javax.crypto.Cipher;
-@@ -36,11 +39,7 @@ import java.util.List;
+@@ -36,11 +36,7 @@ import java.util.List;
  import java.util.Set;
  import java.util.UUID;
  import java.util.logging.Level;
@@ -42,37 +40,26 @@ index dedeeaddaaef96193fb5bc742b90d7ff13f74064..3aaef47a5bbe9fa01adc538b70738db9
  public class ResourcePack {
  
      private static final byte[] CONTENTS_JSON_ENCRYPTION_VERSION = new byte[]{(byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00};
-@@ -50,6 +49,8 @@ public class ResourcePack {
+@@ -50,6 +46,8 @@ public class ResourcePack {
      private final Key key;
      private final String name;
      private final Content content;
 +    private final List<Key> dependencies;
-+    private final Set<String> subpacks;
++    private final BedrockResourcePack<byte[]> pack;
  
      public ResourcePack(Content content) {
          try {
-@@ -61,58 +62,56 @@ public class ResourcePack {
+@@ -60,59 +58,40 @@ public class ResourcePack {
+                     content = new ZipContent(content.get(files.get(0)));
                  }
              }
-             if (!content.contains("manifest.json") && !content.contains("pack_manifest.json")) {
+-            if (!content.contains("manifest.json") && !content.contains("pack_manifest.json")) {
 -                content = unwrapPackDirectory(content);
-+                final String manifest = PackLayout.manifest(content.getFilesDeep("", ""));
-+                if (manifest != null) {
-+                    final String prefix = manifest.substring(0, manifest.lastIndexOf('/') + 1);
-+                    final Content root = new InMemoryContent();
-+                    for (String file : content.getFilesDeep(prefix, "")) {
-+                        root.put(file.substring(prefix.length()), content.get(file));
-+                    }
-+                    content = root;
-+                }
-+            }
-+            if (!content.contains("manifest.json") && !content.contains("pack_manifest.json")) {
-+                throw new IllegalStateException("Missing manifest.json");
-             }
-             final JsonObject manifestJson = content.contains("manifest.json") ? content.getJson("manifest.json") : content.getJson("pack_manifest.json");
+-            }
+-            final JsonObject manifestJson = content.contains("manifest.json") ? content.getJson("manifest.json") : content.getJson("pack_manifest.json");
 -            final int formatVersion = manifestJson.get("format_version").getAsInt();
-+            final var manifest = PackManifestReader.DOCUMENT.decode(manifestJson);
-+            final int formatVersion = manifest.formatVersion();
++            this.pack = BedrockResourcePack.open(content, Content::decodeJson);
++            final int formatVersion = this.pack.manifest().formatVersion();
              if (formatVersion < 1 || formatVersion > 3) {
                  throw new IllegalStateException("Unsupported format version: " + formatVersion);
              }
@@ -97,12 +84,11 @@ index dedeeaddaaef96193fb5bc742b90d7ff13f74064..3aaef47a5bbe9fa01adc538b70738db9
 -             *         throw new RuntimeException("Resource pack requires a newer game version: " + minEngineVersion + " > " + ProtocolConstants.BEDROCK_VERSION_NAME);
 -             *     }
 -             * }*/
-+            final var graph = manifest.graph();
-+            this.key = new Key(graph.id().uuid(), graph.id().version());
-+            this.name = manifest.name();
-+            this.dependencies = graph.dependencies().stream().map(id -> new Key(id.uuid(), id.version())).toList();
-+            this.subpacks = PackManifestReader.subpacks(manifestJson).keySet();
-             this.content = content;
+-            this.content = content;
++            this.key = new Key(this.pack.id().uuid(), this.pack.id().version());
++            this.name = this.pack.manifest().name();
++            this.dependencies = this.pack.dependencies().stream().map(id -> new Key(id.uuid(), id.version())).toList();
++            this.content = Content.of(this.pack.files());
          } catch (final Throwable e) {
              throw new RuntimeException("Failed to parse resource pack", e);
          }
@@ -122,7 +108,7 @@ index dedeeaddaaef96193fb5bc742b90d7ff13f74064..3aaef47a5bbe9fa01adc538b70738db9
 +        this.key = source.key;
 +        this.name = source.name;
 +        this.dependencies = source.dependencies;
-+        this.subpacks = source.subpacks;
++        this.pack = source.pack;
 +        this.content = content;
 +    }
  
@@ -135,20 +121,20 @@ index dedeeaddaaef96193fb5bc742b90d7ff13f74064..3aaef47a5bbe9fa01adc538b70738db9
 -        return pack;
 +    /** The empty name selects the root pack. Other names must match a manifest subpack's folder_name. */
 +    public boolean hasSubpack(final String subpackName) {
-+        return subpackName.isEmpty() || this.subpacks.contains(subpackName);
++        return this.pack.hasSubpack(subpackName);
 +    }
 +
 +    public boolean hasSubpacks() {
-+        return !this.subpacks.isEmpty();
++        return !this.pack.subpacks().isEmpty();
 +    }
 +
 +    /** A name the manifest does not declare selects the root pack, so a server's stale selection cannot block the join. */
 +    public ResourcePack selectSubpack(final String subpackName) {
-+        return new ResourcePack(this, new SubpackContent(this.content, this.hasSubpack(subpackName) ? subpackName : ""));
++        return new ResourcePack(this, Content.of(this.pack.select(this.hasSubpack(subpackName) ? subpackName : "")));
      }
  
      public void decryptContent(final byte[] contentKey, final String expectedContentId) {
-@@ -206,6 +205,10 @@ public class ResourcePack {
+@@ -206,6 +185,10 @@ public class ResourcePack {
          return this.content;
      }
  
@@ -241,10 +227,113 @@ index 0000000000000000000000000000000000000000..6d24866c079eaa0cab9b5a3958cbd85a
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
-index 1646f50519264cb1c408f045500b541241a087be..f8805725d6d3e57b7d625fe74a57088a240ce763 100644
+index 1646f50519264cb1c408f045500b541241a087be..c2ddbc3e481a0c9602d845071a21f9eccef65930 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
-@@ -141,7 +141,8 @@ public abstract class Content {
+@@ -17,6 +17,7 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.content;
+ 
++import net.pistonmaster.cubeconverter.resource.PackFiles;
+ import com.viaversion.viaversion.libs.gson.JsonObject;
+ import com.viaversion.viaversion.util.GsonUtil;
+ import net.raphimc.viabedrock.api.util.JsonUtil;
+@@ -38,15 +39,45 @@ import java.util.*;
+ import java.util.concurrent.ConcurrentHashMap;
+ import java.util.stream.Collectors;
+ 
+-public abstract class Content {
++public class Content implements PackFiles<byte[]> {
+ 
+     private final Set<String> storedZipEntries = new HashSet<>();
+ 
+     private final Map<String, Map<String, String>> langCache = new ConcurrentHashMap<>();
+ 
+-    public abstract List<String> getFilesShallow(final String path, final String extension);
++    private final PackFiles<byte[]> files;
+ 
+-    public abstract List<String> getFilesDeep(final String path, final String extension);
++    public Content(final PackFiles<byte[]> files) {
++        this.files = files;
++    }
++
++    public static Content of(final PackFiles<byte[]> files) {
++        return files instanceof Content content ? content : new Content(files);
++    }
++
++    @Override
++    public Content source() {
++        final PackFiles<byte[]> source = this.files.source();
++        return source == this.files ? this : of(source);
++    }
++
++    @Override
++    public String selectedSubpack() {
++        return this.files.selectedSubpack();
++    }
++
++    @Override
++    public List<String> files() {
++        return this.files.files();
++    }
++
++    public List<String> getFilesShallow(final String path, final String extension) {
++        return this.files.shallowFiles(path, extension);
++    }
++
++    public List<String> getFilesDeep(final String path, final String extension) {
++        return this.files.files(path, extension);
++    }
+ 
+     public String getFullPath(final String shortNamePath, final String... extensions) {
+         if (this.contains(shortNamePath)) {
+@@ -61,10 +92,17 @@ public abstract class Content {
+         return null;
+     }
+ 
+-    public abstract boolean contains(final String path);
++    @Override
++    public boolean contains(final String path) {
++        return this.files.contains(path);
++    }
+ 
+-    public abstract byte[] get(final String path);
++    @Override
++    public byte[] get(final String path) {
++        return this.files.get(path);
++    }
+ 
++    @Override
+     public final boolean put(final String path, final byte[] data) {
+         final boolean replaced = this.putBytes(path, data);
+         this.storedZipEntries.remove(path);
+@@ -82,7 +120,9 @@ public abstract class Content {
+         return this.storedZipEntries.contains(path);
+     }
+ 
+-    protected abstract boolean putBytes(final String path, final byte[] data);
++    protected boolean putBytes(final String path, final byte[] data) {
++        return this.files.put(path, data);
++    }
+ 
+     public String getString(final String path) {
+         final byte[] bytes = this.get(path);
+@@ -129,6 +169,14 @@ public abstract class Content {
+             return null;
+         }
+ 
++        return decodeJson(string);
++    }
++
++    public static JsonObject decodeJson(final byte[] bytes) {
++        return decodeJson(new String(bytes, StandardCharsets.UTF_8));
++    }
++
++    private static JsonObject decodeJson(final String string) {
+         return GsonUtil.getGson().fromJson(string.trim(), JsonObject.class);
+     }
+ 
+@@ -141,7 +189,8 @@ public abstract class Content {
      }
  
      public LazyImage getShortnameImage(final String path) {
@@ -254,109 +343,215 @@ index 1646f50519264cb1c408f045500b541241a087be..f8805725d6d3e57b7d625fe74a57088a
      }
  
      public LazyImage getImage(final String path) {
-diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/SubpackContent.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/SubpackContent.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..ea29f438113e2e65d2867d2e1ffee09a398d9538
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/SubpackContent.java
-@@ -0,0 +1,97 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.resourcepack.content;
-+
-+import net.pistonmaster.cubeconverter.resource.PackLayout;
-+import java.util.ArrayList;
-+import java.util.LinkedHashSet;
-+import java.util.List;
-+import java.util.Map;
-+import java.util.concurrent.ConcurrentHashMap;
-+
-+/** A read-through view of the root pack with one selected subpack overlaid on top. */
-+public final class SubpackContent extends Content {
-+
-+    private static final String SUBPACKS_PATH = "subpacks/";
-+
-+    private final Content source;
-+    private final PackLayout layout;
-+    private final Map<String, byte[]> changes = new ConcurrentHashMap<>();
-+
-+    public SubpackContent(final Content source, final String selectedSubpack) {
-+        this.source = source;
-+        this.layout = new PackLayout(selectedSubpack);
-+    }
-+
-+    @Override
-+    public List<String> getFilesShallow(final String path, final String extension) {
-+        return this.getFilesDeep(path, extension).stream()
-+            .filter(file -> !file.substring(path.length()).contains("/"))
-+            .toList();
-+    }
-+
-+    @Override
-+    public List<String> getFilesDeep(final String path, final String extension) {
-+        if (path.startsWith(SUBPACKS_PATH)) {
-+            return List.of();
-+        }
-+        final List<String> paths = new ArrayList<>(this.source.getFilesDeep(path, extension));
-+        if (!this.layout.folder().isEmpty() && !path.isEmpty()) {
-+            paths.addAll(this.source.getFilesDeep(this.layout.physicalPath(path), extension));
-+        }
-+        final LinkedHashSet<String> files = new LinkedHashSet<>(this.layout.files(paths).keySet());
-+        files.removeIf(file -> !file.startsWith(path));
-+        for (String file : this.changes.keySet()) {
-+            if (file.startsWith(path) && file.endsWith(extension)) {
-+                files.add(file);
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/DirectoryContent.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/DirectoryContent.java
+index 64ecfcb050cfa8c6d8290b287e6860be7f130b2d..49e29183bc8f682dd020fa23c51f05d7574636e4 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/DirectoryContent.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/DirectoryContent.java
+@@ -17,100 +17,80 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.content;
+ 
++import net.pistonmaster.cubeconverter.resource.PackFiles;
+ import java.io.IOException;
+ import java.io.UncheckedIOException;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.util.List;
+-import java.util.stream.Collectors;
+ 
+ public class DirectoryContent extends Content {
+ 
+-    private final Path dir;
+-
+     public DirectoryContent(final Path dir) {
+-        this.dir = dir;
++        super(new DirectoryFiles(dir));
+     }
+ 
+-    @Override
+-    public List<String> getFilesShallow(final String path, final String extension) {
+-        final Path resolvedPath = this.resolvePath(this.dir, Path.of(path));
+-        if (!Files.exists(resolvedPath)) {
+-            return List.of();
+-        }
+-        try {
+-            return Files.list(resolvedPath)
+-                .filter(Files::isRegularFile)
+-                .map(this.dir::relativize)
+-                .map(Path::toString)
+-                .map(s -> s.replace('\\', '/'))
+-                .filter(file -> !file.contains("/") && file.endsWith(extension))
+-                .collect(Collectors.toList());
+-        } catch (final IOException e) {
+-            throw new UncheckedIOException(e);
+-        }
+-    }
++    private record DirectoryFiles(Path dir) implements PackFiles<byte[]> {
+ 
+-    @Override
+-    public List<String> getFilesDeep(final String path, final String extension) {
+-        final Path resolvedPath = this.resolvePath(this.dir, Path.of(path));
+-        if (!Files.exists(resolvedPath)) {
+-            return List.of();
++        @Override
++        public List<String> files() {
++            if (!Files.exists(this.dir)) {
++                return List.of();
 +            }
-+        }
-+        return new ArrayList<>(files);
-+    }
++            try (var paths = Files.walk(this.dir)) {
++                return paths
++                    .filter(Files::isRegularFile)
++                    .map(this.dir::relativize)
++                    .map(Path::toString)
++                    .map(s -> s.replace('\\', '/'))
++                    .toList();
++            } catch (final IOException e) {
++                throw new UncheckedIOException(e);
++            }
+         }
+-        try {
+-            return Files.walk(resolvedPath)
+-                .filter(Files::isRegularFile)
+-                .map(this.dir::relativize)
+-                .map(Path::toString)
+-                .map(s -> s.replace('\\', '/'))
+-                .filter(file -> file.endsWith(extension))
+-                .collect(Collectors.toList());
+-        } catch (final IOException e) {
+-            throw new UncheckedIOException(e);
+-        }
+-    }
+ 
+-    @Override
+-    public boolean contains(final String path) {
+-        return Files.exists(this.resolvePath(this.dir, Path.of(path)));
+-    }
+-
+-    @Override
+-    public byte[] get(final String path) {
+-        final Path resolvedPath = this.resolvePath(this.dir, Path.of(path));
+-        if (!Files.exists(resolvedPath)) {
+-            return null;
+-        }
+-        try {
+-            return Files.readAllBytes(resolvedPath);
+-        } catch (final IOException e) {
+-            throw new UncheckedIOException(e);
++        @Override
++        public boolean contains(final String path) {
++            return Files.isRegularFile(this.resolvePath(this.dir, Path.of(path)));
+         }
+-    }
+ 
+-    @Override
+-    protected boolean putBytes(final String path, final byte[] data) {
+-        final boolean exists = this.contains(path);
+-        try {
+-            Files.write(this.resolvePath(this.dir, Path.of(path)), data);
+-        } catch (final IOException e) {
+-            throw new UncheckedIOException(e);
++        @Override
++        public byte[] get(final String path) {
++            final Path resolvedPath = this.resolvePath(this.dir, Path.of(path));
++            if (!Files.exists(resolvedPath)) {
++                return null;
++            }
++            try {
++                return Files.readAllBytes(resolvedPath);
++            } catch (final IOException e) {
++                throw new UncheckedIOException(e);
++            }
+         }
+-        return exists;
+-    }
+ 
+-    private Path resolvePath(final Path basePath, final Path userPath) {
+-        if (!basePath.isAbsolute()) {
+-            throw new IllegalArgumentException("Base path must be absolute");
+-        }
+-        if (userPath.isAbsolute()) {
+-            throw new IllegalArgumentException("User path must be relative");
++        @Override
++        public boolean put(final String path, final byte[] data) {
++            final boolean exists = this.contains(path);
++            try {
++                Files.write(this.resolvePath(this.dir, Path.of(path)), data);
++            } catch (final IOException e) {
++                throw new UncheckedIOException(e);
++            }
++            return exists;
+         }
+-        final Path resolvedPath = basePath.resolve(userPath).normalize();
+-        if (!resolvedPath.startsWith(basePath)) {
+-            throw new IllegalArgumentException("Path traversal attempt: " + userPath);
 +
-+    @Override
-+    public boolean contains(final String path) {
-+        if (path.startsWith(SUBPACKS_PATH)) {
-+            return false;
-+        }
-+        return this.changes.containsKey(path) || this.layout.get(path, file -> this.source.contains(file) ? Boolean.TRUE : null) != null;
-+    }
-+
-+    @Override
-+    public byte[] get(final String path) {
-+        if (path.startsWith(SUBPACKS_PATH)) {
-+            return null;
-+        }
-+        final byte[] changed = this.changes.get(path);
-+        if (changed != null) {
-+            return changed;
-+        }
-+        return this.layout.get(path, this.source::get);
-+    }
-+
-+    @Override
-+    protected boolean putBytes(final String path, final byte[] data) {
-+        if (path.startsWith(SUBPACKS_PATH)) {
-+            throw new IllegalArgumentException("Cannot write to a subpack path through the selected pack view: " + path);
-+        }
-+        final boolean existed = this.contains(path);
-+        this.changes.put(path, data);
-+        return existed;
-+    }
-+
-+}
++        private Path resolvePath(final Path basePath, final Path userPath) {
++            if (!basePath.isAbsolute()) {
++                throw new IllegalArgumentException("Base path must be absolute");
++            }
++            if (userPath.isAbsolute()) {
++                throw new IllegalArgumentException("User path must be relative");
++            }
++            final Path resolvedPath = basePath.resolve(userPath).normalize();
++            if (!resolvedPath.startsWith(basePath)) {
++                throw new IllegalArgumentException("Path traversal attempt: " + userPath);
++            }
++            return resolvedPath;
+         }
+-        return resolvedPath;
+     }
+ 
+ }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/InMemoryContent.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/InMemoryContent.java
+index ffedf05212feba361c7de811ee4fcb6d58877ffa..b118763ba45bfbd1af998bcef1f2d67ff092de22 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/InMemoryContent.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/InMemoryContent.java
+@@ -17,38 +17,21 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.content;
+ 
++import net.pistonmaster.cubeconverter.resource.PackFiles;
+ import java.util.HashMap;
+-import java.util.List;
+ import java.util.Map;
+-import java.util.stream.Collectors;
+ 
+ public class InMemoryContent extends Content {
+ 
+-    protected final Map<String, byte[]> content = new HashMap<>();
++    protected final Map<String, byte[]> content;
+ 
+-    @Override
+-    public List<String> getFilesShallow(final String path, final String extension) {
+-        return this.content.keySet().stream().filter(file -> file.startsWith(path) && !file.substring(path.length()).contains("/") && file.endsWith(extension)).collect(Collectors.toList());
++    public InMemoryContent() {
++        this(new HashMap<>());
+     }
+ 
+-    @Override
+-    public List<String> getFilesDeep(final String path, final String extension) {
+-        return this.content.keySet().stream().filter(file -> file.startsWith(path) && file.endsWith(extension)).collect(Collectors.toList());
+-    }
+-
+-    @Override
+-    public boolean contains(final String path) {
+-        return this.content.containsKey(path);
+-    }
+-
+-    @Override
+-    public byte[] get(final String path) {
+-        return this.content.get(path);
+-    }
+-
+-    @Override
+-    protected boolean putBytes(final String path, final byte[] data) {
+-        return this.content.put(path, data) != null;
++    private InMemoryContent(final Map<String, byte[]> content) {
++        super(PackFiles.of(content));
++        this.content = content;
+     }
+ 
+     public int size() {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
 index 7ae069bee5525a2f1fd934ac2fcca98c8b30b5a7..a9963cca76cc3690dd74b1e0b262b9ed779d0848 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
@@ -479,10 +674,10 @@ index ecf081edbb6b8a89ca57402e6871347dcde8e652..d3dc43159e886b7003d7f34288a59c40
                  this.packStackTopToBottom.add(BedrockProtocol.MAPPINGS.getBedrockVanillaResourcePacks().get(i));
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackStackTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackStackTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f540ce30df96062c52f9033ef21859eec7e25cbc
+index 0000000000000000000000000000000000000000..41cd66617f0c71ce63581643ce4775d88b3b5908
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackStackTest.java
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,156 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -502,12 +697,16 @@ index 0000000000000000000000000000000000000000..f540ce30df96062c52f9033ef21859ee
 + */
 +package net.raphimc.viabedrock.api.resourcepack;
 +
++import net.raphimc.viabedrock.api.resourcepack.content.Content;
 +import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
-+import net.raphimc.viabedrock.api.resourcepack.content.SubpackContent;
++import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
 +import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
 +
-+import java.nio.charset.StandardCharsets;
 +import java.awt.image.BufferedImage;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
 +import java.util.List;
 +import java.util.UUID;
 +
@@ -578,6 +777,30 @@ index 0000000000000000000000000000000000000000..f540ce30df96062c52f9033ef21859ee
 +    }
 +
 +    @Test
++    void wrappedClientMcpackPreservesOtherVariantsWhenExportingEdits(@TempDir final Path directory) throws Exception {
++        final InMemoryContent archive = new InMemoryContent();
++        archive.putString("client/manifest.json", """
++                {"format_version":2,"header":{"name":"client","uuid":"%s","version":[1,0,0]},
++                 "modules":[{"type":"resources","uuid":"%s","version":[1,0,0]}],
++                 "subpacks":[{"folder_name":"high"},{"folder_name":"low"}]}
++                """.formatted(UUID.randomUUID(), UUID.randomUUID()));
++        archive.putString("client/textures/shared.txt", "base");
++        archive.putString("client/subpacks/high/textures/detail.txt", "original");
++        archive.putString("client/subpacks/low/textures/detail.txt", "low");
++        final Path file = Files.write(directory.resolve("client.mcpack"), archive.toZip());
++        final ResourcePack pack = new ResourcePack(new ZipContent(Files.readAllBytes(file)));
++        final Content selected = pack.selectSubpack("high").content();
++        assertEquals("base", selected.getString("textures/shared.txt"));
++        assertEquals("original", selected.getString("textures/detail.txt"));
++        selected.putString("textures/detail.txt", "edited");
++
++        final ResourcePack exported = new ResourcePack(new ZipContent(selected.source().toZip()));
++        assertEquals("edited", exported.selectSubpack("high").content().getString("textures/detail.txt"));
++        assertEquals("low", exported.selectSubpack("low").content().getString("textures/detail.txt"));
++        assertEquals("original", pack.selectSubpack("high").content().getString("textures/detail.txt"));
++    }
++
++    @Test
 +    void unknownServerSubpackSelectsRootPackInsteadOfFailing() {
 +        final InMemoryContent content = new InMemoryContent();
 +        content.putString("manifest.json", "{\"format_version\":2,\"header\":{\"uuid\":\"" + UUID.randomUUID() + "\",\"version\":[0,0,1],\"name\":\"test\"},\"subpacks\":[{\"folder_name\":\"low\",\"name\":\"Low\"}]}");
@@ -593,7 +816,7 @@ index 0000000000000000000000000000000000000000..f540ce30df96062c52f9033ef21859ee
 +
 +    @Test
 +    void missingTextureInSubpackFallsThroughToLowerPack() {
-+        final SubpackContent upper = new SubpackContent(new InMemoryContent(), "selected");
++        final Content upper = Content.of(new InMemoryContent().select("selected"));
 +        final InMemoryContent lower = new InMemoryContent();
 +        lower.putPngImage("textures/shared.png", new BufferedImage(2, 3, BufferedImage.TYPE_INT_ARGB));
 +
