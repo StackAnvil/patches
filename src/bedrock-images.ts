@@ -41,8 +41,12 @@ export async function builtinImageBundle(
       /^library\/(vanilla(?:_base|_\d+\.\d+(?:\.\d+)?)?)\/(textures\/.+)$/u.exec(path) ?? [];
     if (pack === undefined || texture === undefined) continue;
     if (
-      !/\.(png|jpg|tga)$/u.test(texture) &&
-      !["textures/item_texture.json", "textures/terrain_texture.json"].includes(texture)
+      !/\.(png|jpe?g|tga)$/u.test(texture) &&
+      ![
+        "textures/item_texture.json",
+        "textures/terrain_texture.json",
+        "textures/flipbook_textures.json",
+      ].includes(texture)
     )
       continue;
     if (
@@ -103,7 +107,7 @@ export async function builtinImageBundle(
 }
 
 /** Change this when `builtinImageBundle` writes different bytes for the same source. */
-const imageBundleFormat = "stored-zip-xz-2";
+const imageBundleFormat = "stored-zip-xz-3";
 
 /**
  * Derive image-only resources from the same verified licensed source used by the add-on. Encoding

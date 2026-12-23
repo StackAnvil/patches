@@ -36,7 +36,7 @@ export function verifyBuiltinUiContents(bytes: Buffer): void {
   }
   if (!entries.get("textures/blocks/missing_tile.png")?.().length)
     throw new Error("Bundled Bedrock missing block texture is missing");
-  if (![...entries.keys()].some((path) => /^textures\/ui\/.+\.(png|jpg|tga)$/u.test(path))) {
+  if (![...entries.keys()].some((path) => /^textures\/ui\/.+\.(png|jpe?g|tga)$/u.test(path))) {
     throw new Error("Bundled Bedrock UI textures are missing");
   }
   const metadata = entries.get("font/font_metadata.json")?.();

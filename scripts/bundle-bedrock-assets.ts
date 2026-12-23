@@ -232,7 +232,7 @@ export async function bundleBedrockAssets(game: string, version: string, destina
           path === "manifest.json" ||
           path === "sounds.json" ||
           (libraryDirectories.has(logical.split("/")[0] ?? "") &&
-            (archived || /\.(json|material|lang|fsb|ogg|wav|png|jpg|tga)$/u.test(path)))
+            (archived || /\.(json|material|lang|fsb|ogg|wav|png|jpe?g|tga)$/u.test(path)))
         )
       )
         continue;
@@ -248,7 +248,7 @@ export async function bundleBedrockAssets(game: string, version: string, destina
         if (!validPath(key)) throw new Error("Invalid Bedrock asset path");
         // UI definitions and font data have their own required, independently verified core bundle.
         // Ignore archive placeholders and unsupported source formats rather than publish empty assets.
-        if (pack !== "persona" && !/\.(json|material|lang|fsb|ogg|wav|png|jpg|tga)$/u.test(name))
+        if (pack !== "persona" && !/\.(json|material|lang|fsb|ogg|wav|png|jpe?g|tga)$/u.test(name))
           continue;
         if (sourceBytes.length === 0) continue;
         // Native materials allow comments and trailing commas; Gson's object reader does not.

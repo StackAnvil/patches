@@ -41,6 +41,8 @@ test("retains native bytes, path casing and numeric image overlay order without 
   const files = new Map<string, Uint8Array>([
     ["library/vanilla_1.16.100/textures/items/Test.tga", new Uint8Array([30, 40])],
     ["library/vanilla_base/textures/items/Test.png", new Uint8Array([10, 20])],
+    ["library/vanilla/textures/flipbook_textures.json", Buffer.from("[]")],
+    ["library/vanilla/textures/blocks/tile.jpeg", new Uint8Array([0xff, 0xd8, 0xff])],
     ["library/vanilla/textures/item_texture.json", Buffer.from('{"texture_data":{}}')],
     ["library/vanilla_1.16/textures/items/Test.png", new Uint8Array([20, 30])],
     ["library/vanilla/entity/player.entity.json", Buffer.from("{}")],
@@ -48,7 +50,7 @@ test("retains native bytes, path casing and numeric image overlay order without 
   const entries = await archiveEntries(await builtinImageBundle(files, "1.26.51.1"));
   const manifest = JSON.parse(entries.get("manifest.json")!().toString("utf8"));
   expect(manifest.packs).toEqual(["vanilla", "vanilla_base", "vanilla_1.16", "vanilla_1.16.100"]);
-  expect(entries.size).toBe(5);
+  expect(entries.size).toBe(7);
   for (const file of manifest.files) {
     const original = Buffer.from(files.get(file.path)!);
     expect(entries.get(file.path)!()).toEqual(original);

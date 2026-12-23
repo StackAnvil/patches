@@ -31,7 +31,7 @@ export async function planBedrockUi(game: string, version: string, output: strin
     { path: "ui", formats: /\.json$/u, limit: 1024 * 1024, required: true },
     {
       path: "textures/ui",
-      formats: /\.(png|jpg|tga|json)$/u,
+      formats: /\.(png|jpe?g|tga|json)$/u,
       limit: 16 * 1024 * 1024,
       required: true,
     },
