@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 11:21:31 +0100
+Subject: [PATCH] fix(resource-packs): load wrapped resource packs
+
+Galaxite serves ZIPs with a single manifest below a directory. Resolve assets relative to that directory, including after opening a single ZIP from a CDN. Prefer an explicit root manifest and reject multiple candidates instead of selecting a pack by entry order.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
+index fe198f01a9ee9cb88de95d2a5de30af00ed84900..dedeeaddaaef96193fb5bc742b90d7ff13f74064 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
+@@ -22,6 +22,7 @@ import com.viaversion.viaversion.libs.gson.JsonElement;
+ import com.viaversion.viaversion.libs.gson.JsonObject;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.resourcepack.content.Content;
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
+ import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
+ 
+ import javax.crypto.Cipher;
+@@ -60,7 +61,7 @@ public class ResourcePack {
+                 }
+             }
+             if (!content.contains("manifest.json") && !content.contains("pack_manifest.json")) {
+-                throw new IllegalStateException("Missing manifest.json");
++                content = unwrapPackDirectory(content);
+             }
+             final JsonObject manifestJson = content.contains("manifest.json") ? content.getJson("manifest.json") : content.getJson("pack_manifest.json");
+             final int formatVersion = manifestJson.get("format_version").getAsInt();
+@@ -94,6 +95,26 @@ public class ResourcePack {
+         }
+     }
+ 
++    private static Content unwrapPackDirectory(final Content content) {
++        final List<String> manifests = content.getFilesDeep("", "manifest.json").stream()
++                .filter(path -> path.endsWith("/manifest.json") || path.endsWith("/pack_manifest.json"))
++                .toList();
++        if (manifests.isEmpty()) {
++            throw new IllegalStateException("Missing manifest.json");
++        }
++        if (manifests.size() > 1) {
++            throw new IllegalStateException("Multiple resource pack manifests without a root manifest");
++        }
++
++        final String manifest = manifests.get(0);
++        final String prefix = manifest.substring(0, manifest.lastIndexOf('/') + 1);
++        final Content pack = new InMemoryContent();
++        for (String path : content.getFilesDeep(prefix, "")) {
++            pack.put(path.substring(prefix.length()), content.get(path));
++        }
++        return pack;
++    }
++
+     public void decryptContent(final byte[] contentKey, final String expectedContentId) {
+         try {
+             if (!this.content.contains("contents.json")) {
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/WrappedResourcePackTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/WrappedResourcePackTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2fe249c9f9b59e8d4bf947714028645c4b30a35
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/WrappedResourcePackTest.java
+@@ -0,0 +1,76 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.resourcepack;
++
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
++import org.junit.jupiter.api.Test;
++
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class WrappedResourcePackTest {
++
++    @Test
++    void archiveWithOnePackDirectoryPreservesRelativeAssets() throws Exception {
++        final UUID id = UUID.randomUUID();
++        final InMemoryContent content = new InMemoryContent();
++        content.putString("skull_resource_pack/manifest.json", manifest(id));
++        content.put("skull_resource_pack/textures/blocks/skull.png", new byte[]{1, 2, 3});
++        content.put("skull_resource_pack/subpacks/high/textures/skull.png", new byte[]{4, 5});
++        content.put("outside.txt", new byte[]{9});
++
++        final ZipContent source = new ZipContent(content.toZip());
++        final ResourcePack pack = new ResourcePack(source);
++        assertEquals(id, pack.id());
++        assertArrayEquals(new byte[]{1, 2, 3}, pack.content().get("textures/blocks/skull.png"));
++        assertArrayEquals(new byte[]{4, 5}, pack.content().get("subpacks/high/textures/skull.png"));
++        assertFalse(pack.content().contains("outside.txt"));
++        assertTrue(source.contains("skull_resource_pack/manifest.json"));
++    }
++
++    @Test
++    void archiveWithMultiplePacksRequiresAnExplicitRootManifest() throws Exception {
++        final InMemoryContent content = new InMemoryContent();
++        content.putString("first/manifest.json", manifest(UUID.randomUUID()));
++        content.putString("second/manifest.json", manifest(UUID.randomUUID()));
++        assertThrows(RuntimeException.class, () -> new ResourcePack(new ZipContent(content.toZip())));
++
++        final UUID root = UUID.randomUUID();
++        content.putString("manifest.json", manifest(root));
++        assertEquals(root, new ResourcePack(new ZipContent(content.toZip())).id());
++    }
++
++    @Test
++    void singleZipCanContainWrappedLegacyManifest() throws Exception {
++        final UUID id = UUID.randomUUID();
++        final InMemoryContent inner = new InMemoryContent();
++        inner.putString("download/pack/pack_manifest.json", manifest(id));
++        final InMemoryContent outer = new InMemoryContent();
++        outer.put("pack.zip", inner.toZip());
++        assertEquals(id, new ResourcePack(outer).id());
++    }
++
++    private static String manifest(final UUID id) {
++        return """
++                {"format_version":2,"header":{"uuid":"%s","name":"wrapped","version":[1,0,0]}}
++                """.formatted(id);
++    }
++
++}

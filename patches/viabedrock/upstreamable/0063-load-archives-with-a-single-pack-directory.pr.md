@@ -1,9 +1,3 @@
-Minehut's Bedrock endpoint sends a Geyser skull pack with its manifest and assets inside `skull_resource_pack/`. The download passes its advertised SHA-256 check, but ViaBedrock rejects the archive before world join.
-
-Normalize a single manifest directory before parsing the pack. Preserve asset and subpack paths, prefer an explicit root manifest, and reject ambiguous archives containing multiple nested packs.
-
-Validation: targeted archive and subpack tests cover relative asset preservation, unchanged source content, root precedence, and ambiguity rejection. The raw server archive remains a private fixture.
-
 Enchanted exposes another archive layout: stored ZIP entries with data descriptors.
 The downloaded archive has 73 entries, including 58 files, and passes its CRC checks.
 Java's streaming reader rejects it before resource negotiation can finish.
@@ -14,7 +8,7 @@ Read each entry only up to its declared size, so a forged size cannot inflate a 
 [Apache's ZIP guide](https://commons.apache.org/proper/commons-compress/zip) explains why a seekable reader handles these descriptors reliably.
 Reject archives whose declared entries expand beyond 1 GiB before inflating any entry.
 
-Use one GET per pack and count decoded ZIP bytes against the same 1 GiB connection limit as game-protocol downloads. Release the reservation if the download or pack parser fails.
+Request identity encoding with one GET per pack. CubeCraft serves plain ZIP bytes with the aws-chunked label. Count ZIP bytes against the same 1 GiB connection limit as game-protocol downloads. Release the reservation if the download or pack parser fails.
 
 The regression includes a stored entry whose payload is another ZIP, with embedded header and descriptor signatures.
 It also rejects changed payload bytes.
