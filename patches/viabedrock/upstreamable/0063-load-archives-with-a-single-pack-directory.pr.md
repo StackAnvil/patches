@@ -13,16 +13,17 @@ Keep physical entry order, normalized paths, entry sizes, and CRC checks.
 Read each entry only up to its declared size, so a forged size cannot inflate a small archive until the heap runs out.
 [Apache's ZIP guide](https://commons.apache.org/proper/commons-compress/zip) explains why a seekable reader handles these descriptors reliably.
 Reject archives whose declared entries expand beyond 1 GiB before inflating any entry.
-Count every pack of a connection, from the game protocol or HTTP, against a shared 1 GiB download budget before allocating it.
-Read an HTTP response only up to the length that its HEAD request reported.
-Request the archive without gzip or deflate coding, because `HttpURLConnection` does not decode them and a compressed CDN response previously failed and fell back to the game protocol.
+Download each pack with one GET request. The server can omit Content-Length or reject HEAD requests.
+Decode gzip and deflate responses before opening the ZIP. Pass uncompressed responses through unchanged.
+Count the decoded ZIP bytes against the same 1 GiB limit as packs from the game protocol.
+If the download or pack parser fails, release those bytes before the game protocol retries the pack.
 The largest recorded server pack is a 65 MB archive, so these limits stay far above real packs.
 
 The regression includes a stored entry whose payload is another ZIP, with embedded header and descriptor signatures.
 It also rejects changed payload bytes.
-Further regressions cover the expanded archive limit, the shared download budget, a chunked HTTP response longer than expected and a server that compresses accepted responses.
+Tests cover the expanded archive limit, chunked responses, compressed responses, unsupported or malformed encodings and failed downloads that share a budget with other packs.
 The private server archive reproduces the original exception and loads all 58 files with the new reader.
-All four projects build successfully, with 2,133 passing tests and 152 optional skips.
+A fresh Galaxite join with an empty cache loaded all 21 packs and reached gameplay without a game-protocol retry.
 A fresh live Enchanted run loads the pack and reaches its authored hub UI.
 The UI still has presentation problems, but its response button initiates a server transfer.
 The archive fix does not establish UI or destination-world parity.
