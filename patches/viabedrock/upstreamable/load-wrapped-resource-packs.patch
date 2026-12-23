@@ -6,22 +6,25 @@ Subject: [PATCH] feat(resource-packs): use CubeConverter for Bedrock resource
 
 Galaxite delivered 21 packs with a directory above the manifest. Resolve the pack root, preserve the complete decrypted source and apply the negotiated subpack before conversion. Fall back to the base files for stale choices and order dependencies within the server stack.
 
-Read typed resources from CubeConverter 2.4.0 instead of keeping parallel registries. Select compatible client entities before merging descriptions. Bedrock 1.26.51.1 probes showed that omitted script roots survive a higher layer while individual aliases can change. Keep Java output, network item overrides and pack transport here.
+Read typed resources from CubeConverter instead of keeping parallel registries. Select compatible client entities before merging descriptions. Bedrock 1.26.51.1 probes showed that omitted script roots survive a higher layer while individual aliases can change. Keep Java output, network item overrides and pack transport here.
 
 Share sound events, language layers, texture selection and actor controller evaluation. Use one pack identity for negotiation, downloads and resource lookup. Only load sound catalogs when a caller requests them.
 
+Use the optional pack I/O module to read ZIP entries, decode contents.json with the supplied pack key and write the complete source. Keep download, cache and missing-file policy in ViaBedrock.
+
 diff --git a/build.gradle b/build.gradle
-index afc301b46d1e2a42076f4ae7feff5ad9c04bde3d..5b64d7cba342eff7e2683277017fcc1b96735242 100644
+index dce17a0588b3a87b813b478f83a61ccba47265f2..4b49a1a65ece45b5e5ceaad3e817e59395a8717c 100644
 --- a/build.gradle
 +++ b/build.gradle
-@@ -112,8 +112,8 @@ dependencies {
+@@ -112,8 +112,9 @@ dependencies {
      api "com.vdurmont:semver4j:3.1.0"
      api "com.mojang:brigadier:1.3.10"
      api "at.yawk.lz4:lz4-java:1.16.0"
 -    api "com.github.AlexProgrammerDE.CubeConverter:vv-json:2.1.4"
 -    api "com.github.AlexProgrammerDE.CubeConverter:molang:2.1.4"
-+    api "com.github.AlexProgrammerDE.CubeConverter:vv-json:2.4.0"
-+    api "com.github.AlexProgrammerDE.CubeConverter:molang:2.4.0"
++    api "com.github.AlexProgrammerDE.CubeConverter:vv-json:a10f588a8d"
++    api "com.github.AlexProgrammerDE.CubeConverter:vv-pack-io:a10f588a8d"
++    api "com.github.AlexProgrammerDE.CubeConverter:molang:a10f588a8d"
  
      toolImplementation "org.jsoup:jsoup:1.24.1"
      toolImplementation "org.ow2.asm:asm-tree:9.11.1"
@@ -194,28 +197,33 @@ index 135af2c5f266e9834cd26005657c5472ce80180c..6686ff3accfadac991f96e2c421cf143
  
          ItemDisplayEntity(final int javaId) {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
-index fe198f01a9ee9cb88de95d2a5de30af00ed84900..3eb97b6051278bdf05e4d0395dffdf199b73452b 100644
+index fe198f01a9ee9cb88de95d2a5de30af00ed84900..2b582a97133dbd76c262bf519001425e972a3e74 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
-@@ -20,6 +20,8 @@ package net.raphimc.viabedrock.api.resourcepack;
- import com.viaversion.viaversion.libs.gson.JsonArray;
- import com.viaversion.viaversion.libs.gson.JsonElement;
- import com.viaversion.viaversion.libs.gson.JsonObject;
+@@ -17,189 +17,102 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack;
+ 
+-import com.viaversion.viaversion.libs.gson.JsonArray;
+-import com.viaversion.viaversion.libs.gson.JsonElement;
+-import com.viaversion.viaversion.libs.gson.JsonObject;
++import net.pistonmaster.cubeconverter.io.BedrockPackIO;
 +import net.pistonmaster.cubeconverter.resource.BedrockResourcePack;
 +import net.pistonmaster.cubeconverter.resource.PackManifest;
  import net.raphimc.viabedrock.ViaBedrock;
  import net.raphimc.viabedrock.api.resourcepack.content.Content;
  import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
-@@ -27,6 +29,7 @@ import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
- import javax.crypto.Cipher;
- import javax.crypto.spec.IvParameterSpec;
- import javax.crypto.spec.SecretKeySpec;
-+
- import java.io.ByteArrayInputStream;
- import java.io.DataInputStream;
- import java.nio.charset.StandardCharsets;
-@@ -35,65 +38,60 @@ import java.util.List;
- import java.util.Set;
+ 
+-import javax.crypto.Cipher;
+-import javax.crypto.spec.IvParameterSpec;
+-import javax.crypto.spec.SecretKeySpec;
+-import java.io.ByteArrayInputStream;
+-import java.io.DataInputStream;
+-import java.nio.charset.StandardCharsets;
+-import java.util.Arrays;
++import java.io.IOException;
+ import java.util.List;
+-import java.util.Set;
  import java.util.UUID;
  import java.util.logging.Level;
 -import java.util.stream.Collectors;
@@ -225,10 +233,10 @@ index fe198f01a9ee9cb88de95d2a5de30af00ed84900..3eb97b6051278bdf05e4d0395dffdf19
 -// TODO: subpack handling
  public class ResourcePack {
  
-     private static final byte[] CONTENTS_JSON_ENCRYPTION_VERSION = new byte[]{(byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00};
-     private static final byte[] CONTENTS_JSON_ENCRYPTION_MAGIC = new byte[]{(byte) 0xFC, (byte) 0xB9, (byte) 0xCF, (byte) 0x9B};
-     private static final Set<String> UNENCRYPTED_FILES = Set.of("manifest.json", "pack_manifest.json", "pack_icon.png", "pack_icon.jpg", "README.txt");
- 
+-    private static final byte[] CONTENTS_JSON_ENCRYPTION_VERSION = new byte[]{(byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00};
+-    private static final byte[] CONTENTS_JSON_ENCRYPTION_MAGIC = new byte[]{(byte) 0xFC, (byte) 0xB9, (byte) 0xCF, (byte) 0x9B};
+-    private static final Set<String> UNENCRYPTED_FILES = Set.of("manifest.json", "pack_manifest.json", "pack_icon.png", "pack_icon.jpg", "README.txt");
+-
 -    private final Key key;
 -    private final String name;
      private final Content content;
@@ -309,9 +317,78 @@ index fe198f01a9ee9cb88de95d2a5de30af00ed84900..3eb97b6051278bdf05e4d0395dffdf19
 +
      public void decryptContent(final byte[] contentKey, final String expectedContentId) {
          try {
-             if (!this.content.contains("contents.json")) {
-@@ -165,41 +163,28 @@ public class ResourcePack {
+-            if (!this.content.contains("contents.json")) {
+-                throw new IllegalStateException("Missing contents.json");
+-            }
+-            final DataInputStream contents = new DataInputStream(new ByteArrayInputStream(this.content.get("contents.json")));
+-            contents.mark(256);
+-            final byte[] version = contents.readNBytes(4); // version
+-            if (!Arrays.equals(version, CONTENTS_JSON_ENCRYPTION_VERSION)) {
+-                throw new IllegalStateException("contents.json version mismatch: " + Arrays.toString(version) + " != " + Arrays.toString(CONTENTS_JSON_ENCRYPTION_VERSION));
+-            }
+-            final byte[] magic = contents.readNBytes(4); // magic
+-            if (!Arrays.equals(magic, CONTENTS_JSON_ENCRYPTION_MAGIC)) {
+-                throw new IllegalStateException("contents.json magic mismatch: " + Arrays.toString(magic) + " != " + Arrays.toString(CONTENTS_JSON_ENCRYPTION_MAGIC));
+-            }
+-            contents.skipNBytes(8); // ?
+-            final String contentId = new String(contents.readNBytes(contents.readUnsignedByte()), StandardCharsets.UTF_8); // content id
+-            if (!contentId.equalsIgnoreCase(expectedContentId)) {
+-                throw new IllegalStateException("contents.json content id mismatch: " + contentId + " != " + expectedContentId);
+-            }
+-            contents.reset();
+-            contents.skipNBytes(256); // header
+-            final Cipher aesCfb8 = Cipher.getInstance("AES/CFB8/NoPadding");
+-            aesCfb8.init(Cipher.DECRYPT_MODE, new SecretKeySpec(contentKey, "AES"), new IvParameterSpec(Arrays.copyOfRange(contentKey, 0, 16)));
+-            this.content.put("contents.json", aesCfb8.doFinal(contents.readAllBytes())); // encrypted contents.json
+-
+-            final JsonObject contentsJson = this.content.getJson("contents.json");
+-            final JsonArray contentArray = contentsJson.getAsJsonArray("content");
+-            for (JsonElement element : contentArray) {
+-                final JsonObject contentItem = element.getAsJsonObject();
+-                if (!contentItem.has("key") || contentItem.get("key").isJsonNull()) {
+-                    continue;
+-                }
+-                final String path = contentItem.get("path").getAsString();
+-                if (!this.content.contains(path)) {
+-                    ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Missing resource pack file: " + path);
+-                    continue;
+-                }
+-                if (UNENCRYPTED_FILES.contains(path)) {
+-                    continue;
+-                }
+-
+-                final byte[] key = contentItem.get("key").getAsString().getBytes(StandardCharsets.ISO_8859_1);
+-                aesCfb8.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(Arrays.copyOfRange(key, 0, 16)));
+-                this.content.put(path, aesCfb8.doFinal(this.content.get(path)));
+-            }
+-        } catch (final Throwable e) {
+-            throw new RuntimeException("Failed to decrypt content", e);
++            BedrockPackIO.decrypt(this.content, contentKey, expectedContentId,
++                    path -> ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Missing resource pack file: " + path));
++        } catch (final IOException e) {
++            throw new IllegalStateException("Failed to decrypt content", e);
          }
+     }
+ 
+     public boolean isContentEncrypted() {
+-        try {
+-            if (!this.content.contains("contents.json")) {
+-                return false;
+-            }
+-            final DataInputStream contents = new DataInputStream(new ByteArrayInputStream(this.content.get("contents.json")));
+-            final byte[] version = contents.readNBytes(4); // version
+-            if (!Arrays.equals(version, CONTENTS_JSON_ENCRYPTION_VERSION)) {
+-                return false;
+-            }
+-            final byte[] magic = contents.readNBytes(4); // magic
+-            if (!Arrays.equals(magic, CONTENTS_JSON_ENCRYPTION_MAGIC)) {
+-                return false;
+-            }
+-            return true;
+-        } catch (final Throwable e) {
+-            return false;
+-        }
++        return BedrockPackIO.encrypted(this.content);
      }
  
 -    public Key key() {
@@ -360,13 +437,14 @@ index fe198f01a9ee9cb88de95d2a5de30af00ed84900..3eb97b6051278bdf05e4d0395dffdf19
  
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
-index 622e99d2e97a8c62883d5333a26fd368ae333bfe..60c25704733a8d586506c4e32a22b536484a222d 100644
+index 622e99d2e97a8c62883d5333a26fd368ae333bfe..7848e025c82d2b80d2e5a848b9499013466c9c35 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
-@@ -19,9 +19,13 @@ package net.raphimc.viabedrock.api.resourcepack.content;
+@@ -19,9 +19,14 @@ package net.raphimc.viabedrock.api.resourcepack.content;
  
  import com.viaversion.viaversion.libs.gson.JsonObject;
  import com.viaversion.viaversion.util.GsonUtil;
++import net.pistonmaster.cubeconverter.io.BedrockPackIO;
 +import net.pistonmaster.cubeconverter.resource.LanguageFile;
 +import net.pistonmaster.cubeconverter.resource.PackFiles;
 +import net.pistonmaster.cubeconverter.resource.TgaTexture;
@@ -377,15 +455,15 @@ index 622e99d2e97a8c62883d5333a26fd368ae333bfe..60c25704733a8d586506c4e32a22b536
  import java.awt.image.BufferedImage;
  import java.io.ByteArrayInputStream;
  import java.io.ByteArrayOutputStream;
-@@ -29,37 +33,56 @@ import java.io.IOException;
+@@ -29,37 +34,53 @@ import java.io.IOException;
  import java.io.UncheckedIOException;
  import java.nio.charset.StandardCharsets;
  import java.util.*;
 -import java.util.stream.Collectors;
+-import java.util.zip.Deflater;
+-import java.util.zip.ZipEntry;
+-import java.util.zip.ZipOutputStream;
 +import java.util.concurrent.ConcurrentHashMap;
- import java.util.zip.Deflater;
- import java.util.zip.ZipEntry;
- import java.util.zip.ZipOutputStream;
  
 -public abstract class Content {
 +public class Content implements PackFiles<byte[]> {
@@ -453,7 +531,7 @@ index 622e99d2e97a8c62883d5333a26fd368ae333bfe..60c25704733a8d586506c4e32a22b536
  
      public String getString(final String path) {
          final byte[] bytes = this.get(path);
-@@ -74,29 +97,10 @@ public abstract class Content {
+@@ -74,29 +95,10 @@ public abstract class Content {
          return this.put(path, string.getBytes(StandardCharsets.UTF_8));
      }
  
@@ -486,7 +564,7 @@ index 622e99d2e97a8c62883d5333a26fd368ae333bfe..60c25704733a8d586506c4e32a22b536
          });
      }
  
-@@ -106,6 +110,14 @@ public abstract class Content {
+@@ -106,6 +108,14 @@ public abstract class Content {
              return null;
          }
  
@@ -501,7 +579,7 @@ index 622e99d2e97a8c62883d5333a26fd368ae333bfe..60c25704733a8d586506c4e32a22b536
          return GsonUtil.getGson().fromJson(string.trim(), JsonObject.class);
      }
  
-@@ -118,7 +130,8 @@ public abstract class Content {
+@@ -118,7 +128,8 @@ public abstract class Content {
      }
  
      public LazyImage getShortnameImage(final String path) {
@@ -511,7 +589,7 @@ index 622e99d2e97a8c62883d5333a26fd368ae333bfe..60c25704733a8d586506c4e32a22b536
      }
  
      public LazyImage getImage(final String path) {
-@@ -129,11 +142,11 @@ public abstract class Content {
+@@ -129,11 +140,11 @@ public abstract class Content {
  
          final boolean isPng = bytes.length > 8 && bytes[0] == (byte) 0x89 && bytes[1] == (byte) 0x50 && bytes[2] == (byte) 0x4E && bytes[3] == (byte) 0x47 && bytes[4] == (byte) 0x0D && bytes[5] == (byte) 0x0A && bytes[6] == (byte) 0x1A && bytes[7] == (byte) 0x0A;
          final boolean isJpg = bytes.length > 2 && bytes[0] == (byte) 0xFF && bytes[1] == (byte) 0xD8 && bytes[2] == (byte) 0xFF;
@@ -525,7 +603,7 @@ index 622e99d2e97a8c62883d5333a26fd368ae333bfe..60c25704733a8d586506c4e32a22b536
      }
  
      public boolean putPngImage(final String path, final LazyImage image) {
-@@ -151,7 +164,7 @@ public abstract class Content {
+@@ -151,7 +162,7 @@ public abstract class Content {
      }
  
      public void putAll(final Content content) {
@@ -534,16 +612,27 @@ index 622e99d2e97a8c62883d5333a26fd368ae333bfe..60c25704733a8d586506c4e32a22b536
              this.copyFrom(content, path, path);
          }
      }
-@@ -164,7 +177,7 @@ public abstract class Content {
-         final ByteArrayOutputStream baos = new ByteArrayOutputStream(4 * 1024 * 1024);
-         final ZipOutputStream zipOutputStream = new ZipOutputStream(baos);
-         zipOutputStream.setLevel(Deflater.BEST_SPEED);
+@@ -161,18 +172,7 @@ public abstract class Content {
+     }
+ 
+     public byte[] toZip() throws IOException {
+-        final ByteArrayOutputStream baos = new ByteArrayOutputStream(4 * 1024 * 1024);
+-        final ZipOutputStream zipOutputStream = new ZipOutputStream(baos);
+-        zipOutputStream.setLevel(Deflater.BEST_SPEED);
 -        for (String path : this.getFilesDeep("", "")) {
-+        for (String path : this.files()) {
-             final ZipEntry entry = new ZipEntry(path);
-             entry.setTime(0L);
-             zipOutputStream.putNextEntry(entry);
-@@ -189,7 +202,13 @@ public abstract class Content {
+-            final ZipEntry entry = new ZipEntry(path);
+-            entry.setTime(0L);
+-            zipOutputStream.putNextEntry(entry);
+-            zipOutputStream.write(this.get(path));
+-            zipOutputStream.closeEntry();
+-        }
+-        zipOutputStream.close();
+-        return baos.toByteArray();
++        return BedrockPackIO.write(this);
+     }
+ 
+     public static class LazyImage {
+@@ -189,7 +189,13 @@ public abstract class Content {
          public BufferedImage getImage() {
              if (this.image == null) {
                  try {
@@ -770,24 +859,32 @@ index 7717839d7f178e75d1506edcb9f09433d211b7b4..0e28851328ddf40ac27787ba7f6f0fd8
  
      public int size() {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java
-index 4264b66bc87997e443e3ac7dc426ce4d962e6d43..93b0e0d6d82e36ec3fd6e5fe8ea69894c3c056fa 100644
+index 4264b66bc87997e443e3ac7dc426ce4d962e6d43..7c6afbcc08fbba94909b5f13ad4acd2ed6ebc763 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java
-@@ -17,6 +17,8 @@
+@@ -17,19 +17,17 @@
   */
  package net.raphimc.viabedrock.api.resourcepack.content;
  
-+import net.pistonmaster.cubeconverter.resource.PackLayout;
+-import java.io.ByteArrayInputStream;
++import net.pistonmaster.cubeconverter.io.PackArchive;
 +
- import java.io.ByteArrayInputStream;
  import java.io.IOException;
- import java.util.zip.ZipEntry;
-@@ -29,7 +31,7 @@ public class ZipContent extends InMemoryContent {
-         ZipEntry zipEntry;
-         while ((zipEntry = zipInputStream.getNextEntry()) != null) {
-             if (!zipEntry.isDirectory()) {
+-import java.util.zip.ZipEntry;
+-import java.util.zip.ZipInputStream;
+ 
+ public class ZipContent extends InMemoryContent {
+ 
+     public ZipContent(final byte[] zipData) throws IOException {
+-        final ZipInputStream zipInputStream = new ZipInputStream(new ByteArrayInputStream(zipData));
+-        ZipEntry zipEntry;
+-        while ((zipEntry = zipInputStream.getNextEntry()) != null) {
+-            if (!zipEntry.isDirectory()) {
 -                this.content.put(zipEntry.getName(), zipInputStream.readAllBytes());
-+                this.content.put(PackLayout.normalize(zipEntry.getName()), zipInputStream.readAllBytes());
++        try (var archive = new PackArchive(zipData)) {
++            final var files = archive.materialize();
++            for (final String path : files.files()) {
++                this.content.put(path, files.get(path));
              }
          }
      }

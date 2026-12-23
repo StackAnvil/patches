@@ -52,37 +52,13 @@ index 9133b647bbf6e02830cd79f862693c49790dd4df..25a0bbf361fbb9ad9f152e91c21e88ce
  
      public JsonObject getSortedJson(final String path) {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java
-index 219b1cfc0b140f9db66fee6cf25b8481b9e0380a..9a1f93635480f11aea56d056a72e7e8d72dac584 100644
+index 42a616d2eb8976261193b2289bbfec931b35aa4c..1976200f5987edab7a935543d6d7bddd138de863 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java
-@@ -18,29 +18,64 @@
- package net.raphimc.viabedrock.api.resourcepack.content;
- 
- import net.pistonmaster.cubeconverter.resource.PackLayout;
--
--import java.io.ByteArrayInputStream;
- import java.io.IOException;
- import java.security.MessageDigest;
- import java.security.NoSuchAlgorithmException;
-+import java.util.ArrayList;
- import java.util.Arrays;
-+import java.util.Collections;
- import java.util.HashMap;
-+import java.util.List;
- import java.util.Map;
--import java.util.zip.ZipEntry;
--import java.util.zip.ZipInputStream;
-+import java.util.zip.CRC32;
-+import java.util.zip.CheckedInputStream;
-+import java.util.zip.ZipException;
-+import org.apache.commons.compress.archivers.zip.ZipArchiveEntry;
-+import org.apache.commons.compress.archivers.zip.ZipFile;
-+import org.apache.commons.compress.utils.SeekableInMemoryByteChannel;
+@@ -28,12 +28,18 @@ import java.util.Map;
  
  public class ZipContent extends InMemoryContent {
  
-+    private static final int MAX_ENTRY_BYTES = Integer.MAX_VALUE - 8;
-+    // Far above the largest recorded server pack, whose converted archive is about 110 MB.
 +    private static final long MAX_EXPANDED_BYTES = 1L << 30;
 +
      private final byte[] sourceZip;
@@ -94,41 +70,11 @@ index 219b1cfc0b140f9db66fee6cf25b8481b9e0380a..9a1f93635480f11aea56d056a72e7e8d
 +
 +    ZipContent(final byte[] zipData, final long maxExpandedBytes) throws IOException {
          this.sourceZip = zipData.clone();
--        try (ZipInputStream zipInputStream = new ZipInputStream(new ByteArrayInputStream(this.sourceZip))) {
--            ZipEntry zipEntry;
--            while ((zipEntry = zipInputStream.getNextEntry()) != null) {
--                if (!zipEntry.isDirectory()) {
--                    this.content.put(PackLayout.normalize(zipEntry.getName()), zipInputStream.readAllBytes());
-+        try (var channel = new SeekableInMemoryByteChannel(this.sourceZip);
-+             var archive = ZipFile.builder().setSeekableByteChannel(channel).get()) {
-+            // Check every declared size before inflating, so many honest but huge entries cannot exhaust the heap either.
-+            final List<ZipArchiveEntry> files = new ArrayList<>();
-+            long expandedBytes = 0;
-+            for (final ZipArchiveEntry zipEntry : Collections.list(archive.getEntriesInPhysicalOrder())) {
-+                if (zipEntry.isDirectory()) {
-+                    continue;
-+                }
-+                if (zipEntry.getSize() < 0 || zipEntry.getSize() > MAX_ENTRY_BYTES) {
-+                    throw new ZipException("ZIP entry size is unknown or exceeds the array limit");
-+                }
-+                expandedBytes += zipEntry.getSize();
-+                if (expandedBytes > maxExpandedBytes) {
-+                    throw new ZipException("ZIP entries expand beyond the archive size limit");
-+                }
-+                files.add(zipEntry);
-+            }
-+            for (final ZipArchiveEntry zipEntry : files) {
-+                final String path = PackLayout.normalize(zipEntry.getName());
-+                try (var input = new CheckedInputStream(archive.getInputStream(zipEntry), new CRC32())) {
-+                    // Inflate at most one byte past the declared size, so a forged size cannot exhaust the heap.
-+                    final byte[] data = input.readNBytes((int) zipEntry.getSize() + 1);
-+                    if (data.length != zipEntry.getSize() || input.getChecksum().getValue() != zipEntry.getCrc()) {
-+                        throw new ZipException("ZIP entry size or checksum does not match its central directory");
-+                    }
-+                    this.content.put(path, data);
-                 }
-             }
-         }
+-        try (var archive = new PackArchive(zipData)) {
++        try (var archive = new PackArchive(zipData, maxExpandedBytes)) {
+             final var files = archive.materialize();
+             for (final String path : files.files()) {
+                 this.content.put(path, files.get(path));
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java
 index 001e7eaf96874faa181603bf4b5761b9591be321..6905a4e46794b341c37d3908baf38b0f55e1be72 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java
