@@ -1,7 +1,7 @@
 <!-- full-pr-body -->
 On a Galaxite lobby join, all 21 packs had a directory above the manifest. ViaBedrock looked only at the archive root and rejected every pack. It also read the server’s subpack choice without using it during conversion.
 
-This uses [CubeConverter at a10f588](https://github.com/AlexProgrammerDE/CubeConverter/commit/a10f588a8d8833f672dbf1817ec51aba0f4e0a48) to find the pack root, overlay the selected subpack and order dependencies. A root manifest wins. If there is no root manifest, exactly one nested manifest must exist. An unknown subpack falls back to the base files. Missing dependencies outside the server stack are ignored, and cycles are rejected.
+This uses [CubeConverter 2.5.0](https://github.com/AlexProgrammerDE/CubeConverter/releases/tag/2.5.0) to find the pack root, overlay the selected subpack and order dependencies. A root manifest wins. If there is no root manifest, exactly one nested manifest must exist. An unknown subpack falls back to the base files. Missing dependencies outside the server stack are ignored, and cycles are rejected.
 
 CubeConverter’s optional `vv-pack-io` module reads the ZIP central directory, validates entry sizes and checksums, and decrypts files listed in `contents.json` with the server-supplied key and content ID. ViaBedrock still downloads the archive, reports missing files and caches the complete pack before selecting a variant.
 
@@ -11,6 +11,6 @@ This removes ten definition classes and their storage getters. Callers use `Reso
 
 CubeConverter also merges translations, resolves textures in pack priority order and evaluates actor render conditions and arrays. ViaBedrock supplies the entity queries, applies network item overrides and builds the Java assets.
 
-I built the production diff against upstream main using the pinned JitPack artifacts. I ran regression tests separately in StackAnvil and tested synthetic encrypted packs in CubeConverter with both Gson variants. Fixtures cover wrapped ZIPs, ambiguous manifests, client `.mcpack` edits, subpack fallback, dependency order, versioned entity overrides, sound playback and model selection. I haven't repeated the live Galaxite join with this revision.
+I built the production diff against upstream main using the 2.5.0 JitPack artifacts. I ran regression tests separately in StackAnvil and tested synthetic encrypted packs in CubeConverter with both Gson variants. Fixtures cover wrapped ZIPs, ambiguous manifests, client `.mcpack` edits, subpack fallback, dependency order, versioned entity overrides, sound playback and model selection. I haven't repeated the live Galaxite join with this revision.
 
 Created with GPT-6.3 Astra in Codex.
