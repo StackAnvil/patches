@@ -41,107 +41,90 @@ Regressions report no image for an invalid deflate block and for a
 stream that ends before the last row.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
-index 7848e025c82d2b80d2e5a848b9499013466c9c35..359a84960cb71606c1276d7ba590bb17b505fd3a 100644
+index 2c7435d3580c46b1987a32b42eab6497e80495e6..ae3cfbbe5431fca73b286b369df08676e14ac195 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
-@@ -26,6 +26,9 @@ import net.pistonmaster.cubeconverter.resource.TgaTexture;
+@@ -23,6 +23,7 @@ import net.pistonmaster.cubeconverter.image.PackImage;
+ import net.pistonmaster.cubeconverter.io.BedrockPackIO;
+ import net.pistonmaster.cubeconverter.resource.LanguageFile;
+ import net.pistonmaster.cubeconverter.resource.PackFiles;
++import net.pistonmaster.cubeconverter.resource.TgaTexture;
  import net.raphimc.viabedrock.api.util.JsonUtil;
  
- import javax.imageio.ImageIO;
-+import javax.imageio.ImageReader;
-+import javax.imageio.stream.MemoryCacheImageInputStream;
-+import javax.imageio.stream.MemoryCacheImageOutputStream;
- 
  import java.awt.image.BufferedImage;
- import java.io.ByteArrayInputStream;
-@@ -153,8 +156,8 @@ public class Content implements PackFiles<byte[]> {
+@@ -166,18 +167,47 @@ public class Content implements PackFiles<byte[]> {
  
-     public boolean putPngImage(final String path, final BufferedImage image) {
-         final ByteArrayOutputStream baos = new ByteArrayOutputStream();
--        try {
--            ImageIO.write(image, "png", baos);
-+        try (var output = new MemoryCacheImageOutputStream(baos)) {
-+            ImageIO.write(image, "png", output);
-         } catch (final IOException e) {
-             throw new UncheckedIOException(e);
-         }
-@@ -180,29 +183,62 @@ public class Content implements PackFiles<byte[]> {
-         private final byte[] bytes;
-         private final String format;
-         private BufferedImage image;
+     public static class LazyImage {
+ 
+-        private final PackImage image;
++        private final byte[] bytes;
++        private final String format;
++        private BufferedImage image;
 +        private boolean undecodable;
  
          public LazyImage(final byte[] bytes, final String format) {
-             this.bytes = bytes;
-             this.format = format;
+-            this.image = new PackImage(bytes, format, Runtime.getRuntime().maxMemory() / Integer.BYTES);
++            this.bytes = bytes;
++            this.format = format;
          }
  
 +        /** Returns null when no reader supports the format or the image data cannot be decoded. */
          public BufferedImage getImage() {
--            if (this.image == null) {
+-            try {
+-                return this.image.image();
+-            } catch (final IOException e) {
+-                throw new UncheckedIOException(e);
 +            if (this.image == null && !this.undecodable) {
-                 try {
-                     if ("tga".equals(this.format)) {
-                         final TgaTexture texture = TgaTexture.read(this.bytes, Runtime.getRuntime().maxMemory() / Integer.BYTES);
-                         this.image = new BufferedImage(texture.width(), texture.height(), BufferedImage.TYPE_INT_ARGB);
-                         this.image.setRGB(0, 0, texture.width(), texture.height(), texture.argb(), 0, texture.width());
-                     } else {
--                        this.image = ImageIO.read(new ByteArrayInputStream(this.bytes));
-+                        this.image = decode(this.bytes);
-                     }
-                 } catch (final IOException e) {
--                    throw new RuntimeException(e);
++                try {
++                    if ("tga".equals(this.format)) {
++                        final TgaTexture texture = TgaTexture.read(this.bytes, Runtime.getRuntime().maxMemory() / Integer.BYTES);
++                        this.image = new BufferedImage(texture.width(), texture.height(), BufferedImage.TYPE_INT_ARGB);
++                        this.image.setRGB(0, 0, texture.width(), texture.height(), texture.argb(), 0, texture.width());
++                    } else {
++                        this.image = this.decode(this.bytes);
++                    }
++                } catch (final IOException e) {
 +                    // Bedrock's libpng and Java's stb_image ignore a bad zlib checksum after the last row; ImageIO does not.
 +                    final byte[] repaired = PngZlibChecksum.repair(this.bytes);
 +                    try {
 +                        if (repaired == null) {
 +                            throw e;
 +                        }
-+                        this.image = decode(repaired);
++                        this.image = this.decode(repaired);
 +                    } catch (final IOException unreadable) {
 +                        // libpng also rejects image data that ends early or is corrupt. Bedrock then shows the
 +                        // texture as missing and keeps the rest of the pack, so report no image instead of failing.
 +                        this.undecodable = true;
 +                    }
-                 }
++                }
              }
-             return this.image;
-         }
- 
-+        private static BufferedImage decode(final byte[] bytes) throws IOException {
-+            try (var input = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
-+                final Iterator<ImageReader> readers = ImageIO.getImageReaders(input);
-+                if (!readers.hasNext()) {
-+                    return null;
-+                }
-+                final ImageReader reader = readers.next();
-+                try {
-+                    reader.setInput(input, true, true);
-+                    // A few compressed bytes can declare dimensions that need gigabytes once decoded.
-+                    final int width = reader.getWidth(0);
-+                    final int height = reader.getHeight(0);
-+                    ImageDecodingLimit.require(width, height);
-+                    return reader.read(0);
-+                } finally {
-+                    reader.dispose();
-+                }
-+            }
++            return this.image;
 +        }
 +
-         public byte[] getPngBytes() {
-             return this.getPngBytes(false);
++        private BufferedImage decode(final byte[] bytes) throws IOException {
++            return new PackImage(bytes, this.format, ImageDecodingLimit.maxPixels(Runtime.getRuntime().maxMemory())).image();
          }
-@@ -213,8 +249,8 @@ public class Content implements PackFiles<byte[]> {
-             } else {
-                 final BufferedImage image = this.getImage();
-                 final ByteArrayOutputStream baos = new ByteArrayOutputStream();
--                try {
--                    ImageIO.write(image, "png", baos);
-+                try (var output = new MemoryCacheImageOutputStream(baos)) {
-+                    ImageIO.write(image, "png", output);
-                 } catch (final IOException e) {
-                     throw new RuntimeException(e);
-                 }
+ 
+         public byte[] getPngBytes() {
+@@ -185,10 +215,14 @@ public class Content implements PackFiles<byte[]> {
+         }
+ 
+         public byte[] getPngBytes(final boolean forceWrite) {
+-            try {
+-                return this.image.png(forceWrite);
+-            } catch (final IOException e) {
+-                throw new UncheckedIOException(e);
++            if (this.format.equals("png") && !forceWrite) {
++                return this.bytes;
++            } else {
++                try {
++                    return PackImage.png(this.getImage());
++                } catch (final IOException e) {
++                    throw new UncheckedIOException(e);
++                }
+             }
+         }
+ 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ImageDecodingLimit.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ImageDecodingLimit.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..be4422dc8419e1abb22620562ee501dba2c50659

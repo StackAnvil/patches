@@ -400,6 +400,9 @@ const runGradle = Effect.fn("runGradle")(function* (
             ":molang-modern:publishMavenPublicationToStackAnvilRepository",
           ]
         : []),
+      ...(id === "cubeconverter" && existsSync(join(dir, "image-io", "build.gradle"))
+        ? [":image-io:publishMavenPublicationToStackAnvilRepository"]
+        : []),
       ...(id === "cubeconverter" && existsSync(join(dir, "vv-pack-io", "build.gradle"))
         ? [
             ":vv-pack-io:publishMavenPublicationToStackAnvilRepository",
