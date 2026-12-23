@@ -6,6 +6,8 @@ Resolve custom block properties and ordered permutations after StartGame, includ
 
 ## Design constraints
 
+Bedrock 1.26.70.3 reads `atlas_index` and `atlas_tile_variant` independently, with zero as the default for each. The vanilla firefly bush uses index 1 without a variant. Keep the two selectors separate and fall back to the indexed still if the strip is missing or invalid.
+
 Resolve ordered permutations and preserve original native block identities. Assign deterministic Java carriers only for representable states. Keep physical properties, culling, lighting, and supplemental-pack admission with their authoritative owner.
 
 Resolve physical collision separately from visual compilation and Java pack acceptance. Native base-factory registrations retain collision planes, transforms, random offsets, and default friction. Known native classes keep their own providers. Missing physical data remains distinct from an empty shape.

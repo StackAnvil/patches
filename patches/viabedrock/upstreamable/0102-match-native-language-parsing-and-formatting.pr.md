@@ -2,7 +2,7 @@
 
 The text path previously used a generic language parser and formatter.
 It lost native key folding, raw byte identity, whitespace, and argument semantics.
-This patch uses the native byte parser, lookup cache, and formatter in resource text and early disconnect messages.
+ViaBedrock uses CubeConverter’s byte parser and formatter for resource text and early disconnect messages. ViaBedrock retains the language lookup cache.
 A file replacement invalidates its parsed cache. Existing text snapshots retain their own tables.
 
 The existing accepted English source policy stays in effect.
