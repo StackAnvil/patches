@@ -13,6 +13,22 @@ The entity and attachable exporters ask CubeConverter for the geometry and textu
 
 CubeConverter also merges translations, resolves textures in pack priority order and evaluates actor render conditions and arrays. ViaBedrock supplies the entity queries, applies network item overrides and builds the Java assets.
 
-I built the previous production diff against upstream main using the 2.6.1 JitPack artifacts. I ran regression tests separately in StackAnvil and tested synthetic encrypted packs in CubeConverter with both Gson variants. Fixtures cover wrapped ZIPs, ambiguous manifests, client `.mcpack` edits, subpack fallback, dependency order, versioned entity overrides, sound playback and model selection. I haven't repeated the live Galaxite join with this revision.
+## Verification
+
+I built ViaBedrock with the published 2.6.2 JitPack artifacts. For both builds I used the same [upstream Bedrock add-on](https://github.com/ViaVersionAddons/viafabricplus-bedrock/tree/12606c82813f8e12152c760d5ae6ccad31ea5c60) with only the dependency configuration changed. I started each join with an empty pack cache and accepted the server packs.
+
+**Galaxite** · Main reported `Missing manifest.json` for all 21 packs and was still joining after a minute. With this change, ViaBedrock cached all 21 packs and reached the lobby on two separate joins. The logo and game signs appeared both times.
+
+| Before | After |
+| --- | --- |
+| ![Main still shows Joining world after accepting the Galaxite packs](https://github.com/user-attachments/assets/2013af12-8705-4bcf-944b-d09f9dba5d42) | ![Galaxite lobby with the logo and game signs after accepting the packs](https://github.com/user-attachments/assets/334be4a2-b6fc-40f6-99fd-03b0c4becfc9) |
+
+**CubeCraft** · Both builds loaded the packs. The game signs, snowman and character models looked consistent in this view.
+
+| Before | After |
+| --- | --- |
+| ![CubeCraft on main with the EggWars and Bed Wars signs and lobby models](https://github.com/user-attachments/assets/53ebfe2b-2189-48e9-b1c7-1803579cc206) | ![The same CubeCraft signs and models with CubeConverter 2.6.2](https://github.com/user-attachments/assets/44391583-953e-4d88-9610-a44e36b0e4b8) |
+
+I ran the regression tests separately in StackAnvil and checked synthetic encrypted packs in CubeConverter with both Gson variants. Fixtures cover wrapped archives, ambiguous manifests, client `.mcpack` edits, subpack fallback, dependency order, versioned entity overrides, sound playback and model selection.
 
 Created with GPT-6.3 Astra in Codex.
