@@ -14,6 +14,8 @@ Read each entry only up to its declared size, so a forged size cannot inflate a 
 [Apache's ZIP guide](https://commons.apache.org/proper/commons-compress/zip) explains why a seekable reader handles these descriptors reliably.
 Reject archives whose declared entries expand beyond 1 GiB before inflating any entry.
 
+Use one GET per pack and count decoded ZIP bytes against the same 1 GiB connection limit as game-protocol downloads. Release the reservation if the download or pack parser fails.
+
 The regression includes a stored entry whose payload is another ZIP, with embedded header and descriptor signatures.
 It also rejects changed payload bytes.
 The tests also cover the expanded archive limit.

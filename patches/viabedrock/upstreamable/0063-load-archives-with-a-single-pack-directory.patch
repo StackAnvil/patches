@@ -16,6 +16,8 @@ Use the same pack reader for JSON documents loaded from byte arrays.
 
 Delegate separator normalization and wrapped manifest selection to CubeConverter. Keep archive integrity checks and expansion limits at the ZIP boundary.
 
+Use a single GET in StackAnvil and count decoded bytes against the shared 1 GiB download budget. Release failed reservations before the game protocol retries.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
 index c4c0abb1730e9cd1127dcff849d4bf3feefceac0..3aaef47a5bbe9fa01adc538b70738db9dae72a5b 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
@@ -169,6 +171,164 @@ index 44de0670585ffff0d8a0e4cbd27e208f80fbe26e..3fe92e52808b97ed51845c50fce3b40d
                  }
              }
          }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java
+index 899c5c50bdbf7036632bd61dba8f3e4e53d04c56..86fd646d21bd4b5c5bc961d416d9a0018d838079 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloader.java
+@@ -17,11 +17,13 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.http;
+ 
++import java.io.ByteArrayOutputStream;
+ import java.io.IOException;
+ import java.io.InputStream;
+ import java.net.HttpURLConnection;
+ import java.net.URL;
+ import java.util.Locale;
++import java.util.function.IntConsumer;
+ import java.util.zip.GZIPInputStream;
+ import java.util.zip.InflaterInputStream;
+ 
+@@ -35,25 +37,24 @@ public class BedrockPackDownloader {
+         this.url = url;
+     }
+ 
+-    public int getContentLength() throws IOException {
++    /** Charge decoded archive bytes before retaining them. HTTP Content-Length describes the encoded body. */
++    public byte[] download(final IntConsumer reserve) throws IOException {
+         final HttpURLConnection connection = this.createConnection();
+-        connection.setRequestMethod("HEAD");
+-        connection.connect();
+-        this.checkResponseCode(connection);
+-        if (connection.getContentLength() < 0) {
+-            throw new IOException("Content-Length is not set");
+-        }
+-        return connection.getContentLength();
+-    }
+-
+-    public byte[] download() throws IOException {
+-        final HttpURLConnection connection = this.createConnection();
+-        connection.setRequestMethod("GET");
+-        connection.connect();
+-        this.checkResponseCode(connection);
+-        try (InputStream body = connection.getInputStream();
+-             InputStream archive = decode(body, connection.getContentEncoding())) {
+-            return archive.readAllBytes();
++        try {
++            this.checkResponseCode(connection);
++            try (InputStream body = connection.getInputStream();
++                 InputStream archive = decode(body, connection.getContentEncoding())) {
++                final ByteArrayOutputStream data = new ByteArrayOutputStream();
++                final byte[] buffer = new byte[16384];
++                int count;
++                while ((count = archive.read(buffer)) != -1) {
++                    reserve.accept(count);
++                    data.write(buffer, 0, count);
++                }
++                return data.toByteArray();
++            }
++        } finally {
++            connection.disconnect();
+         }
+     }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
+index e7e13ad370e528e277bc298bfbed41e088e1391d..000a52b6799d8d5b1976f095eaaac3608e458737 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTracker.java
+@@ -29,14 +29,48 @@ import java.util.Map;
+ 
+ public class ResourcePackDownloadTracker implements StorableObject {
+ 
++    // Far above the largest recorded server pack archive, about 65 MB.
++    private static final long MAX_DOWNLOADED_BYTES = 1L << 30;
++
+     private final Map<String, Download> downloads = new HashMap<>();
++    private final long maxDownloadedBytes;
++    private long downloadedBytes;
++
++    public ResourcePackDownloadTracker() {
++        this(MAX_DOWNLOADED_BYTES);
++    }
++
++    ResourcePackDownloadTracker(final long maxDownloadedBytes) {
++        this.maxDownloadedBytes = maxDownloadedBytes;
++    }
+ 
++    /** Allocates a server-declared pack only while every pack of the connection stays within the download budget. */
+     public Download add(final String key, final long size, final long chunkSize, final byte[] hash, final boolean premium, final PackType type) {
++        if (chunkSize <= 0) {
++            throw new IllegalStateException("Invalid resource pack chunk size");
++        }
++        final Download replaced = this.downloads.remove(key);
++        if (replaced != null) {
++            this.release(replaced.data.length);
++        }
++        this.reserve(size);
+         final Download download = new Download(hash, premium, type, chunkSize, new boolean[Math.toIntExact((long) Math.ceil((double) size / chunkSize))], new byte[Math.toIntExact(size)]);
+         this.downloads.put(key, download);
+         return download;
+     }
+ 
++    /** Counts pack bytes that this connection keeps, including packs downloaded over HTTP. */
++    public synchronized void reserve(final long bytes) {
++        if (bytes < 0 || bytes > this.maxDownloadedBytes - this.downloadedBytes) {
++            throw new IllegalStateException("Resource packs exceed the download limit of " + this.maxDownloadedBytes + " bytes");
++        }
++        this.downloadedBytes += bytes;
++    }
++
++    public synchronized void release(final long bytes) {
++        this.downloadedBytes -= bytes;
++    }
++
+     public Download get(final String key) {
+         return this.downloads.get(key);
+     }
+@@ -159,4 +193,24 @@ public class ResourcePackDownloadTracker implements StorableObject {
+ 
+     }
+ 
++    /** Return a failed HTTP attempt's budget before the game protocol retries the pack. */
++    public final class HttpReservation implements AutoCloseable {
++        private long bytes;
++
++        public void reserve(final int count) {
++            ResourcePackDownloadTracker.this.reserve(count);
++            this.bytes += count;
++        }
++
++        public void commit() {
++            this.bytes = 0;
++        }
++
++        @Override
++        public void close() {
++            ResourcePackDownloadTracker.this.release(this.bytes);
++            this.bytes = 0;
++        }
++    }
++
+ }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
+index e14a4e5f56cb57fd11a65983d52a6404defc1d21..24a8ddd1882fa3664ea5b800efcf092b4588ff58 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackLoadStateTracker.java
+@@ -132,8 +132,12 @@ public class ResourcePackLoadStateTracker extends StoredObject {
+                 asyncTasks.add(() -> {
+                     try {
+                         final BedrockPackDownloader downloader = new BedrockPackDownloader(info.httpUrl());
+-                        downloader.getContentLength(); // Check if the pack is available before downloading
+-                        this.addRemoteResourcePack(new ResourcePack(new ZipContent(downloader.download())));
++                        final ResourcePackDownloadTracker downloads = this.user().get(ResourcePackDownloadTracker.class);
++                        try (var reservation = downloads.new HttpReservation()) {
++                            final byte[] data = downloader.download(reservation::reserve);
++                            this.addRemoteResourcePack(new ResourcePack(new ZipContent(data)));
++                            reservation.commit();
++                        }
+                     } catch (final Throwable e) {
+                         if (!(e.getCause() instanceof InterruptedException)) {
+                             ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to download resource pack: " + info.key(), e);
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackArchiveTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackArchiveTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..a0f95de58acc6589bb504630ad1543337f8b4b4c
@@ -440,3 +600,83 @@ index 0000000000000000000000000000000000000000..c99ae886f3816acde759d1b2da665d18
 +    }
 +
 +}
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloaderTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloaderTest.java
+index 26d108234f3b274447c7b0e5713e9633a84cd201..51c9a330b18ba0a33e5163dfd6319f945f55d2ac 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloaderTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/BedrockPackDownloaderTest.java
+@@ -35,7 +35,7 @@ class BedrockPackDownloaderTest {
+ 
+     @ParameterizedTest
+     @ValueSource(strings = {"", "identity", "GZip", "deflate"})
+-    void returnsTheOriginalArchiveForEachSupportedEncoding(final String encoding) throws Exception {
++    void chargesDecodedBytesFromOneGetEvenWithoutContentLength(final String encoding) throws Exception {
+         final byte[] archive = new byte[50000];
+         archive[0] = 'P';
+         archive[1] = 'K';
+@@ -67,7 +67,9 @@ class BedrockPackDownloaderTest {
+         server.start();
+         try {
+             final var downloader = new BedrockPackDownloader(URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/pack.zip").toURL());
+-            assertArrayEquals(archive, downloader.download());
++            final AtomicInteger charged = new AtomicInteger();
++            assertArrayEquals(archive, downloader.download(charged::addAndGet));
++            assertEquals(archive.length, charged.get());
+             assertEquals(1, requests.get());
+         } finally {
+             server.stop(0);
+@@ -88,7 +90,7 @@ class BedrockPackDownloaderTest {
+         server.start();
+         try {
+             final var downloader = new BedrockPackDownloader(URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/pack.zip").toURL());
+-            assertThrows(IOException.class, downloader::download);
++            assertThrows(IOException.class, () -> downloader.download(bytes -> fail("Invalid body was retained")));
+         } finally {
+             server.stop(0);
+         }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
+index 92ae240c68a19df3a974dbf02395083741b98dc3..1457a37cd1910059e85d9cd66895b3d86d9efadf 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ResourcePackDownloadTrackerTest.java
+@@ -33,6 +33,21 @@ import static org.junit.jupiter.api.Assertions.*;
+ 
+ class ResourcePackDownloadTrackerTest {
+ 
++    @Test
++    void failedHttpDownloadReleasesOnlyItsOwnBytesForTheProtocolRetry() {
++        final var tracker = new ResourcePackDownloadTracker(10);
++        try (var first = tracker.new HttpReservation()) {
++            first.reserve(4);
++            first.commit();
++        }
++        try (var second = tracker.new HttpReservation()) {
++            second.reserve(5);
++            assertThrows(IllegalStateException.class, () -> second.reserve(2));
++        }
++        tracker.add("retry", 6, 2, new byte[32], false, PackType.Resources);
++        assertThrows(IllegalStateException.class, () -> tracker.reserve(1));
++    }
++
+     @Test
+     void largeDownloadsRefillOneRequestPerAcceptedChunkEvenWhenRepliesArriveOutOfOrder() {
+         final var tracker = new ResourcePackDownloadTracker();
+@@ -136,6 +151,20 @@ class ResourcePackDownloadTrackerTest {
+         assertArrayEquals(new byte[]{1, 2, 3}, download.processDataChunk(0, archive).content().get("payload"));
+     }
+ 
++    @Test
++    void packsOfOneConnectionShareTheDownloadLimitBeforeAllocating() {
++        final var tracker = new ResourcePackDownloadTracker(100);
++        tracker.add("first", 60, 10, new byte[32], false, PackType.Resources);
++        assertThrows(IllegalStateException.class, () -> tracker.add("second", 41, 10, new byte[32], false, PackType.Resources));
++        assertNull(tracker.get("second"));
++        // A repeated data info replaces the earlier allocation instead of adding to it.
++        tracker.add("first", 60, 10, new byte[32], false, PackType.Resources);
++        tracker.reserve(40);
++        assertThrows(IllegalStateException.class, () -> tracker.reserve(1));
++        assertThrows(IllegalStateException.class, () -> tracker.add("negative", -1, 10, new byte[32], false, PackType.Resources));
++        assertThrows(IllegalStateException.class, () -> tracker.add("empty", 0, 0, new byte[32], false, PackType.Resources));
++    }
++
+     private static byte[] archive() throws Exception {
+         final InMemoryContent content = new InMemoryContent();
+         content.putString("manifest.json", "{\"format_version\":3,\"header\":{\"uuid\":\"" + UUID.randomUUID()
