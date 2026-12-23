@@ -15,7 +15,7 @@ Prerequisites:
 
 - viabedrock/0015-transport-native-resources-and-sound-commands.patch: Carry the selected world version through the existing native resource archive and converted-pack transport.
 
-- viabedrock/0025-apply-dependencies-and-selected-subpacks.patch: Select world-versioned vanilla resources while retaining the negotiated server dependency/subpack stack.
+- viabedrock/load-wrapped-resource-packs.patch: Select world-versioned vanilla resources while retaining the negotiated server dependency/subpack stack.
 
 ## Validation and remaining limits
 

@@ -1,58 +1,1376 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 11:21:31 +0100
-Subject: [PATCH] fix(resource-packs): load wrapped resource packs
+Subject: [PATCH] feat(resource-packs): use CubeConverter for Bedrock resource
+ packs
 
-Galaxite serves ZIPs with a single manifest below a directory. Resolve assets relative to that directory, including after opening a single ZIP from a CDN. Prefer an explicit root manifest and reject multiple candidates instead of selecting a pack by entry order.
+Galaxite delivered 21 packs with a directory above the manifest. Open the selected root once and keep the raw archive available for decryption and storage. Apply the server's subpack only after decryption, falling back to base files for undeclared choices. Resolve dependencies before building either lookup order, tolerating dependencies outside the server stack.
 
+Use CubeConverter 2.2.0 for definition decoding, language files and TGA pixels. Select the compatible client entity per pack before merging descriptions, so an override can retain lower animation aliases. Keep protocol state, Java images and resource conversion in ViaBedrock.
+
+diff --git a/build.gradle b/build.gradle
+index afc301b46d1e2a42076f4ae7feff5ad9c04bde3d..c594c893bc02136da39f99b96b2848528f814b1d 100644
+--- a/build.gradle
++++ b/build.gradle
+@@ -112,8 +112,8 @@ dependencies {
+     api "com.vdurmont:semver4j:3.1.0"
+     api "com.mojang:brigadier:1.3.10"
+     api "at.yawk.lz4:lz4-java:1.16.0"
+-    api "com.github.AlexProgrammerDE.CubeConverter:vv-json:2.1.4"
+-    api "com.github.AlexProgrammerDE.CubeConverter:molang:2.1.4"
++    api "com.github.AlexProgrammerDE.CubeConverter:vv-json:2.2.0"
++    api "com.github.AlexProgrammerDE.CubeConverter:molang:2.2.0"
+ 
+     toolImplementation "org.jsoup:jsoup:1.24.1"
+     toolImplementation "org.ow2.asm:asm-tree:9.11.1"
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
-index fe198f01a9ee9cb88de95d2a5de30af00ed84900..dedeeaddaaef96193fb5bc742b90d7ff13f74064 100644
+index fe198f01a9ee9cb88de95d2a5de30af00ed84900..f88bb14adbc57fa609b07098bdc2ba38593bba14 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ResourcePack.java
-@@ -22,6 +22,7 @@ import com.viaversion.viaversion.libs.gson.JsonElement;
+@@ -20,6 +20,8 @@ package net.raphimc.viabedrock.api.resourcepack;
+ import com.viaversion.viaversion.libs.gson.JsonArray;
+ import com.viaversion.viaversion.libs.gson.JsonElement;
  import com.viaversion.viaversion.libs.gson.JsonObject;
++import net.pistonmaster.cubeconverter.resource.BedrockResourcePack;
++import net.pistonmaster.cubeconverter.resource.PackManifest;
  import net.raphimc.viabedrock.ViaBedrock;
  import net.raphimc.viabedrock.api.resourcepack.content.Content;
-+import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
  import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
- 
+@@ -27,6 +29,7 @@ import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
  import javax.crypto.Cipher;
-@@ -60,7 +61,7 @@ public class ResourcePack {
+ import javax.crypto.spec.IvParameterSpec;
+ import javax.crypto.spec.SecretKeySpec;
++
+ import java.io.ByteArrayInputStream;
+ import java.io.DataInputStream;
+ import java.nio.charset.StandardCharsets;
+@@ -35,11 +38,7 @@ import java.util.List;
+ import java.util.Set;
+ import java.util.UUID;
+ import java.util.logging.Level;
+-import java.util.stream.Collectors;
+-import java.util.stream.StreamSupport;
+ 
+-// TODO: dependencies handling
+-// TODO: subpack handling
+ public class ResourcePack {
+ 
+     private static final byte[] CONTENTS_JSON_ENCRYPTION_VERSION = new byte[]{(byte) 0x00, (byte) 0x00, (byte) 0x00, (byte) 0x00};
+@@ -49,51 +48,56 @@ public class ResourcePack {
+     private final Key key;
+     private final String name;
+     private final Content content;
++    private final BedrockResourcePack<byte[]> pack;
+ 
+     public ResourcePack(Content content) {
+         try {
+-            if (!content.contains("manifest.json") && !content.contains("pack_manifest.json")) {
++            if (!hasRootManifest(content)) {
+                 // CDN packs are allowed to contain a single .zip file at the root
+                 final List<String> files = content.getFilesDeep("", "");
+                 if (files.size() == 1 && files.get(0).endsWith(".zip")) {
+                     content = new ZipContent(content.get(files.get(0)));
                  }
              }
-             if (!content.contains("manifest.json") && !content.contains("pack_manifest.json")) {
+-            if (!content.contains("manifest.json") && !content.contains("pack_manifest.json")) {
 -                throw new IllegalStateException("Missing manifest.json");
-+                content = unwrapPackDirectory(content);
+-            }
+-            final JsonObject manifestJson = content.contains("manifest.json") ? content.getJson("manifest.json") : content.getJson("pack_manifest.json");
+-            final int formatVersion = manifestJson.get("format_version").getAsInt();
++            this.pack = BedrockResourcePack.open(content, Content::decodeJson);
++            final int formatVersion = this.pack.manifest().formatVersion();
+             if (formatVersion < 1 || formatVersion > 3) {
+                 throw new IllegalStateException("Unsupported format version: " + formatVersion);
              }
-             final JsonObject manifestJson = content.contains("manifest.json") ? content.getJson("manifest.json") : content.getJson("pack_manifest.json");
-             final int formatVersion = manifestJson.get("format_version").getAsInt();
-@@ -94,6 +95,26 @@ public class ResourcePack {
+-            final JsonObject headerObj = manifestJson.getAsJsonObject("header");
+-            final UUID id = UUID.fromString(headerObj.get("uuid").getAsString());
+-            final String version;
+-            if (formatVersion >= 3) {
+-                version = headerObj.get("version").getAsString();
+-            } else {
+-                version = StreamSupport.stream(headerObj.getAsJsonArray("version").spliterator(), false).map(JsonElement::getAsString).collect(Collectors.joining("."));
+-            }
+-            this.key = new Key(id, version);
+-            this.name = headerObj.get("name").getAsString();
+-            /*if (formatVersion >= 2) { // Technically needed, but not feasible to implement currently
+-             *     final Semver minEngineVersion;
+-             *     if (formatVersion >= 3) {
+-             *         minEngineVersion = new Semver(headerObj.get("min_engine_version").getAsString());
+-             *     } else {
+-             *         minEngineVersion = new Semver(StreamSupport.stream(headerObj.getAsJsonArray("min_engine_version").spliterator(), false).map(JsonElement::getAsString).collect(Collectors.joining(".")));
+-             *     }
+-             *     if (minEngineVersion.isGreaterThan(ProtocolConstants.BEDROCK_VERSION_NAME)) {
+-             *         throw new RuntimeException("Resource pack requires a newer game version: " + minEngineVersion + " > " + ProtocolConstants.BEDROCK_VERSION_NAME);
+-             *     }
+-             * }*/
+-            this.content = content;
++            this.key = new Key(this.pack.id().uuid(), this.pack.id().version());
++            this.name = this.pack.manifest().name();
++            // Preserve a caller's existing selection and storage behavior when no directory needs stripping.
++            this.content = hasRootManifest(content) ? content : Content.of(this.pack.files());
+         } catch (final Throwable e) {
+             throw new RuntimeException("Failed to parse resource pack", e);
          }
      }
  
-+    private static Content unwrapPackDirectory(final Content content) {
-+        final List<String> manifests = content.getFilesDeep("", "manifest.json").stream()
-+                .filter(path -> path.endsWith("/manifest.json") || path.endsWith("/pack_manifest.json"))
-+                .toList();
-+        if (manifests.isEmpty()) {
-+            throw new IllegalStateException("Missing manifest.json");
-+        }
-+        if (manifests.size() > 1) {
-+            throw new IllegalStateException("Multiple resource pack manifests without a root manifest");
-+        }
++    private ResourcePack(final ResourcePack source, final Content content) {
++        this.key = source.key;
++        this.name = source.name;
++        this.pack = source.pack;
++        this.content = content;
++    }
 +
-+        final String manifest = manifests.get(0);
-+        final String prefix = manifest.substring(0, manifest.lastIndexOf('/') + 1);
-+        final Content pack = new InMemoryContent();
-+        for (String path : content.getFilesDeep(prefix, "")) {
-+            pack.put(path.substring(prefix.length()), content.get(path));
-+        }
-+        return pack;
++    private static boolean hasRootManifest(final Content content) {
++        return content.contains("manifest.json") || content.contains("pack_manifest.json");
++    }
++
++    /** The empty name selects the root pack. Other names must match a manifest subpack's folder_name. */
++    public boolean hasSubpack(final String subpackName) {
++        return this.pack.hasSubpack(subpackName);
++    }
++
++    public boolean hasSubpacks() {
++        return !this.pack.subpacks().isEmpty();
++    }
++
++    /** A name the manifest does not declare selects the root pack, so a server's stale selection cannot block the join. */
++    public ResourcePack selectSubpack(final String subpackName) {
++        return new ResourcePack(this, Content.of(this.pack.select(this.hasSubpack(subpackName) ? subpackName : "")));
 +    }
 +
      public void decryptContent(final byte[] contentKey, final String expectedContentId) {
          try {
              if (!this.content.contains("contents.json")) {
+@@ -185,6 +189,10 @@ public class ResourcePack {
+         return this.content;
+     }
+ 
++    public PackManifest manifest() {
++        return this.pack.graph();
++    }
++
+     public record Key(UUID id, String version) {
+ 
+         public static Key fromString(final String s) {
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
+index 622e99d2e97a8c62883d5333a26fd368ae333bfe..a0ef9f5569547eda2fc7f091fbc7e3490d716e4b 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/Content.java
+@@ -19,9 +19,13 @@ package net.raphimc.viabedrock.api.resourcepack.content;
+ 
+ import com.viaversion.viaversion.libs.gson.JsonObject;
+ import com.viaversion.viaversion.util.GsonUtil;
++import net.pistonmaster.cubeconverter.resource.LanguageFile;
++import net.pistonmaster.cubeconverter.resource.PackFiles;
++import net.pistonmaster.cubeconverter.resource.TgaTexture;
+ import net.raphimc.viabedrock.api.util.JsonUtil;
+ 
+ import javax.imageio.ImageIO;
++
+ import java.awt.image.BufferedImage;
+ import java.io.ByteArrayInputStream;
+ import java.io.ByteArrayOutputStream;
+@@ -29,18 +33,48 @@ import java.io.IOException;
+ import java.io.UncheckedIOException;
+ import java.nio.charset.StandardCharsets;
+ import java.util.*;
+-import java.util.stream.Collectors;
++import java.util.concurrent.ConcurrentHashMap;
+ import java.util.zip.Deflater;
+ import java.util.zip.ZipEntry;
+ import java.util.zip.ZipOutputStream;
+ 
+-public abstract class Content {
++public class Content implements PackFiles<byte[]> {
++
++    private final Map<String, Map<String, String>> langCache = new ConcurrentHashMap<>();
++
++    private final PackFiles<byte[]> files;
+ 
+-    private final Map<String, Map<String, String>> langCache = new HashMap<>();
++    public Content(final PackFiles<byte[]> files) {
++        this.files = files;
++    }
+ 
+-    public abstract List<String> getFilesShallow(final String path, final String extension);
++    public static Content of(final PackFiles<byte[]> files) {
++        return files instanceof Content content ? content : new Content(files);
++    }
+ 
+-    public abstract List<String> getFilesDeep(final String path, final String extension);
++    @Override
++    public Content source() {
++        final PackFiles<byte[]> source = this.files.source();
++        return source == this.files ? this : of(source);
++    }
++
++    @Override
++    public String selectedSubpack() {
++        return this.files.selectedSubpack();
++    }
++
++    @Override
++    public List<String> files() {
++        return this.files.files();
++    }
++
++    public List<String> getFilesShallow(final String path, final String extension) {
++        return this.files.shallowFiles(path, extension);
++    }
++
++    public List<String> getFilesDeep(final String path, final String extension) {
++        return this.files.files(path, extension);
++    }
+ 
+     public String getFullPath(final String shortNamePath, final String... extensions) {
+         if (this.contains(shortNamePath)) {
+@@ -55,11 +89,21 @@ public abstract class Content {
+         return null;
+     }
+ 
+-    public abstract boolean contains(final String path);
++    @Override
++    public boolean contains(final String path) {
++        return this.files.contains(path);
++    }
+ 
+-    public abstract byte[] get(final String path);
++    @Override
++    public byte[] get(final String path) {
++        return this.files.get(path);
++    }
+ 
+-    public abstract boolean put(final String path, final byte[] data);
++    @Override
++    public boolean put(final String path, final byte[] data) {
++        this.langCache.remove(path);
++        return this.files.put(path, data);
++    }
+ 
+     public String getString(final String path) {
+         final byte[] bytes = this.get(path);
+@@ -88,15 +132,9 @@ public abstract class Content {
+     }
+ 
+     public Map<String, String> getLang(final String path) {
+-        return this.langCache.computeIfAbsent(path, k -> {
+-            final List<String> lines = this.getLines(k);
+-            return Collections.unmodifiableMap(lines.stream()
+-                .filter(line -> !line.startsWith("##"))
+-                .filter(line -> line.contains("="))
+-                .map(line -> line.contains("##") ? line.substring(0, line.indexOf("##")) : line)
+-                .map(String::trim)
+-                .map(line -> line.split("=", 2))
+-                .collect(Collectors.toMap(parts -> parts[0], parts -> parts[1], (o, n) -> n)));
++        return this.langCache.computeIfAbsent(path, key -> {
++            final byte[] input = this.get(key);
++            return input == null ? Map.of() : LanguageFile.parse(input).translations();
+         });
+     }
+ 
+@@ -106,6 +144,14 @@ public abstract class Content {
+             return null;
+         }
+ 
++        return decodeJson(string);
++    }
++
++    public static JsonObject decodeJson(final byte[] bytes) {
++        return decodeJson(new String(bytes, StandardCharsets.UTF_8));
++    }
++
++    private static JsonObject decodeJson(final String string) {
+         return GsonUtil.getGson().fromJson(string.trim(), JsonObject.class);
+     }
+ 
+@@ -118,7 +164,8 @@ public abstract class Content {
+     }
+ 
+     public LazyImage getShortnameImage(final String path) {
+-        return this.getImage(this.getFullPath(path, "png", "jpg"));
++        final String fullPath = this.getFullPath(path, "png", "jpg", "tga");
++        return fullPath == null ? null : this.getImage(fullPath);
+     }
+ 
+     public LazyImage getImage(final String path) {
+@@ -129,11 +176,11 @@ public abstract class Content {
+ 
+         final boolean isPng = bytes.length > 8 && bytes[0] == (byte) 0x89 && bytes[1] == (byte) 0x50 && bytes[2] == (byte) 0x4E && bytes[3] == (byte) 0x47 && bytes[4] == (byte) 0x0D && bytes[5] == (byte) 0x0A && bytes[6] == (byte) 0x1A && bytes[7] == (byte) 0x0A;
+         final boolean isJpg = bytes.length > 2 && bytes[0] == (byte) 0xFF && bytes[1] == (byte) 0xD8 && bytes[2] == (byte) 0xFF;
+-        if (!isPng && !isJpg) {
++        if (!isPng && !isJpg && !path.endsWith(".tga")) {
+             return null;
+         }
+ 
+-        return new LazyImage(bytes, isPng ? "png" : "jpg");
++        return new LazyImage(bytes, isPng ? "png" : isJpg ? "jpg" : "tga");
+     }
+ 
+     public boolean putPngImage(final String path, final LazyImage image) {
+@@ -189,7 +236,13 @@ public abstract class Content {
+         public BufferedImage getImage() {
+             if (this.image == null) {
+                 try {
+-                    this.image = ImageIO.read(new ByteArrayInputStream(this.bytes));
++                    if ("tga".equals(this.format)) {
++                        final TgaTexture texture = TgaTexture.read(this.bytes, Runtime.getRuntime().maxMemory() / Integer.BYTES);
++                        this.image = new BufferedImage(texture.width(), texture.height(), BufferedImage.TYPE_INT_ARGB);
++                        this.image.setRGB(0, 0, texture.width(), texture.height(), texture.argb(), 0, texture.width());
++                    } else {
++                        this.image = ImageIO.read(new ByteArrayInputStream(this.bytes));
++                    }
+                 } catch (final IOException e) {
+                     throw new RuntimeException(e);
+                 }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/DirectoryContent.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/DirectoryContent.java
+index 9725052a1787da23658d43a04fc6bb526a129506..d70638c5bd7f29b217e27b0925513f88d41dbb39 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/DirectoryContent.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/DirectoryContent.java
+@@ -17,100 +17,81 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.content;
+ 
++import net.pistonmaster.cubeconverter.resource.PackFiles;
++
+ import java.io.IOException;
+ import java.io.UncheckedIOException;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.util.List;
+-import java.util.stream.Collectors;
+ 
+ public class DirectoryContent extends Content {
+ 
+-    private final Path dir;
+-
+     public DirectoryContent(final Path dir) {
+-        this.dir = dir;
++        super(new DirectoryFiles(dir));
+     }
+ 
+-    @Override
+-    public List<String> getFilesShallow(final String path, final String extension) {
+-        final Path resolvedPath = this.resolvePath(this.dir, Path.of(path));
+-        if (!Files.exists(resolvedPath)) {
+-            return List.of();
+-        }
+-        try {
+-            return Files.list(resolvedPath)
+-                .filter(Files::isRegularFile)
+-                .map(this.dir::relativize)
+-                .map(Path::toString)
+-                .map(s -> s.replace('\\', '/'))
+-                .filter(file -> !file.contains("/") && file.endsWith(extension))
+-                .collect(Collectors.toList());
+-        } catch (final IOException e) {
+-            throw new UncheckedIOException(e);
+-        }
+-    }
++    private record DirectoryFiles(Path dir) implements PackFiles<byte[]> {
+ 
+-    @Override
+-    public List<String> getFilesDeep(final String path, final String extension) {
+-        final Path resolvedPath = this.resolvePath(this.dir, Path.of(path));
+-        if (!Files.exists(resolvedPath)) {
+-            return List.of();
+-        }
+-        try {
+-            return Files.walk(resolvedPath)
+-                .filter(Files::isRegularFile)
+-                .map(this.dir::relativize)
+-                .map(Path::toString)
+-                .map(s -> s.replace('\\', '/'))
+-                .filter(file -> file.endsWith(extension))
+-                .collect(Collectors.toList());
+-        } catch (final IOException e) {
+-            throw new UncheckedIOException(e);
++        @Override
++        public List<String> files() {
++            if (!Files.exists(this.dir)) {
++                return List.of();
++            }
++            try (var paths = Files.walk(this.dir)) {
++                return paths
++                    .filter(Files::isRegularFile)
++                    .map(this.dir::relativize)
++                    .map(Path::toString)
++                    .map(s -> s.replace('\\', '/'))
++                    .toList();
++            } catch (final IOException e) {
++                throw new UncheckedIOException(e);
++            }
+         }
+-    }
+ 
+-    @Override
+-    public boolean contains(final String path) {
+-        return Files.exists(this.resolvePath(this.dir, Path.of(path)));
+-    }
+-
+-    @Override
+-    public byte[] get(final String path) {
+-        final Path resolvedPath = this.resolvePath(this.dir, Path.of(path));
+-        if (!Files.exists(resolvedPath)) {
+-            return null;
++        @Override
++        public boolean contains(final String path) {
++            return Files.isRegularFile(this.resolvePath(this.dir, Path.of(path)));
+         }
+-        try {
+-            return Files.readAllBytes(resolvedPath);
+-        } catch (final IOException e) {
+-            throw new UncheckedIOException(e);
+-        }
+-    }
+ 
+-    @Override
+-    public boolean put(final String path, final byte[] data) {
+-        final boolean exists = this.contains(path);
+-        try {
+-            Files.write(this.resolvePath(this.dir, Path.of(path)), data);
+-        } catch (final IOException e) {
+-            throw new UncheckedIOException(e);
++        @Override
++        public byte[] get(final String path) {
++            final Path resolvedPath = this.resolvePath(this.dir, Path.of(path));
++            if (!Files.exists(resolvedPath)) {
++                return null;
++            }
++            try {
++                return Files.readAllBytes(resolvedPath);
++            } catch (final IOException e) {
++                throw new UncheckedIOException(e);
++            }
+         }
+-        return exists;
+-    }
+ 
+-    private Path resolvePath(final Path basePath, final Path userPath) {
+-        if (!basePath.isAbsolute()) {
+-            throw new IllegalArgumentException("Base path must be absolute");
+-        }
+-        if (userPath.isAbsolute()) {
+-            throw new IllegalArgumentException("User path must be relative");
++        @Override
++        public boolean put(final String path, final byte[] data) {
++            final boolean exists = this.contains(path);
++            try {
++                Files.write(this.resolvePath(this.dir, Path.of(path)), data);
++            } catch (final IOException e) {
++                throw new UncheckedIOException(e);
++            }
++            return exists;
+         }
+-        final Path resolvedPath = basePath.resolve(userPath).normalize();
+-        if (!resolvedPath.startsWith(basePath)) {
+-            throw new IllegalArgumentException("Path traversal attempt: " + userPath);
++
++        private Path resolvePath(final Path basePath, final Path userPath) {
++            if (!basePath.isAbsolute()) {
++                throw new IllegalArgumentException("Base path must be absolute");
++            }
++            if (userPath.isAbsolute()) {
++                throw new IllegalArgumentException("User path must be relative");
++            }
++            final Path resolvedPath = basePath.resolve(userPath).normalize();
++            if (!resolvedPath.startsWith(basePath)) {
++                throw new IllegalArgumentException("Path traversal attempt: " + userPath);
++            }
++            return resolvedPath;
+         }
+-        return resolvedPath;
+     }
+ 
+ }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/InMemoryContent.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/InMemoryContent.java
+index 7717839d7f178e75d1506edcb9f09433d211b7b4..0e28851328ddf40ac27787ba7f6f0fd88033bf15 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/InMemoryContent.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/InMemoryContent.java
+@@ -17,38 +17,22 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.content;
+ 
++import net.pistonmaster.cubeconverter.resource.PackFiles;
++
+ import java.util.HashMap;
+-import java.util.List;
+ import java.util.Map;
+-import java.util.stream.Collectors;
+ 
+ public class InMemoryContent extends Content {
+ 
+-    protected final Map<String, byte[]> content = new HashMap<>();
+-
+-    @Override
+-    public List<String> getFilesShallow(final String path, final String extension) {
+-        return this.content.keySet().stream().filter(file -> file.startsWith(path) && !file.substring(path.length()).contains("/") && file.endsWith(extension)).collect(Collectors.toList());
+-    }
+-
+-    @Override
+-    public List<String> getFilesDeep(final String path, final String extension) {
+-        return this.content.keySet().stream().filter(file -> file.startsWith(path) && file.endsWith(extension)).collect(Collectors.toList());
+-    }
+-
+-    @Override
+-    public boolean contains(final String path) {
+-        return this.content.containsKey(path);
+-    }
++    protected final Map<String, byte[]> content;
+ 
+-    @Override
+-    public byte[] get(final String path) {
+-        return this.content.get(path);
++    public InMemoryContent() {
++        this(new HashMap<>());
+     }
+ 
+-    @Override
+-    public boolean put(final String path, final byte[] data) {
+-        return this.content.put(path, data) != null;
++    private InMemoryContent(final Map<String, byte[]> content) {
++        super(PackFiles.of(content));
++        this.content = content;
+     }
+ 
+     public int size() {
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java
+index 4264b66bc87997e443e3ac7dc426ce4d962e6d43..93b0e0d6d82e36ec3fd6e5fe8ea69894c3c056fa 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/content/ZipContent.java
+@@ -17,6 +17,8 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.content;
+ 
++import net.pistonmaster.cubeconverter.resource.PackLayout;
++
+ import java.io.ByteArrayInputStream;
+ import java.io.IOException;
+ import java.util.zip.ZipEntry;
+@@ -29,7 +31,7 @@ public class ZipContent extends InMemoryContent {
+         ZipEntry zipEntry;
+         while ((zipEntry = zipInputStream.getNextEntry()) != null) {
+             if (!zipEntry.isDirectory()) {
+-                this.content.put(zipEntry.getName(), zipInputStream.readAllBytes());
++                this.content.put(PackLayout.normalize(zipEntry.getName()), zipInputStream.readAllBytes());
+             }
+         }
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BiomeDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BiomeDefinitions.java
+index 004b5be32b9cc3c739934834fb942bb580d5af5c..571cb0928fb95e34c48918ede31275beb28eae59 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BiomeDefinitions.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BiomeDefinitions.java
+@@ -17,8 +17,8 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.definition;
+ 
+-import com.viaversion.viaversion.libs.gson.JsonObject;
+ import com.viaversion.viaversion.util.Key;
++import net.pistonmaster.cubeconverter.resource.ClientBiome;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+@@ -36,22 +36,20 @@ public class BiomeDefinitions {
+         for (ResourcePack pack : resourcePackStorage.getPackStackBottomToTop()) {
+             for (String biomePath : pack.content().getFilesDeep("biomes/", ".json")) {
+                 try {
+-                    final JsonObject biome = pack.content().getJson(biomePath).getAsJsonObject("minecraft:client_biome");
+-                    final String name = biome.getAsJsonObject("description").get("identifier").getAsString();
+-                    final BiomeDefinition biomeDefinition = new BiomeDefinition(name);
+-                    if (biome.has("components")) {
+-                        final JsonObject components = biome.getAsJsonObject("components");
+-                        if (components.has("minecraft:sky_color")) {
+-                            biomeDefinition.skyColor = Integer.parseInt(components.getAsJsonObject("minecraft:sky_color").get("sky_color").getAsString().substring(1, 7), 16);
+-                        }
+-                        if (components.has("minecraft:water_appearance")) {
+-                            biomeDefinition.waterSurfaceColor = Integer.parseInt(components.getAsJsonObject("minecraft:water_appearance").get("surface_color").getAsString().substring(1, 7), 16);
+-                        }
+-                        if (components.has("minecraft:fog_appearance")) {
+-                            biomeDefinition.fog = Key.namespaced(components.getAsJsonObject("minecraft:fog_appearance").get("fog_identifier").getAsString());
+-                        }
++                    final ClientBiome biome = ClientBiome.DECODER.decode(pack.content().getJson(biomePath), biomePath);
++                    final BiomeDefinition definition = new BiomeDefinition(biome.identifier());
++                    final var sky = biome.skyRgb();
++                    final var water = biome.waterRgb();
++                    if (sky != null) {
++                        definition.skyColor = sky.rgb();
+                     }
+-                    this.biomes.put(name, biomeDefinition);
++                    if (water != null) {
++                        definition.waterSurfaceColor = water.rgb();
++                    }
++                    if (biome.fogIdentifier() != null) {
++                        definition.fog = Key.namespaced(biome.fogIdentifier());
++                    }
++                    this.biomes.put(biome.identifier(), definition);
+                 } catch (final Throwable e) {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse biome definition " + biomePath + " in pack " + pack.key(), e);
+                 }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BlockDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BlockDefinitions.java
+index e15aef6f10b70688992117ec32053fdeda0fda52..af90f1a634bb6c23acb596c6d1743301fea47a99 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BlockDefinitions.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/BlockDefinitions.java
+@@ -17,9 +17,8 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.definition;
+ 
+-import com.viaversion.viaversion.libs.gson.JsonElement;
+-import com.viaversion.viaversion.libs.gson.JsonObject;
+ import com.viaversion.viaversion.util.Key;
++import net.pistonmaster.cubeconverter.resource.BlockEntry;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+@@ -38,15 +37,16 @@ public class BlockDefinitions {
+         for (ResourcePack pack : resourcePackStorage.getPackStackBottomToTop()) {
+             if (pack.content().contains("blocks.json")) {
+                 try {
+-                    final JsonObject blocks = pack.content().getJson("blocks.json");
+-                    for (Map.Entry<String, JsonElement> entry : blocks.entrySet()) {
+-                        if (entry.getKey().equals("format_version")) {
+-                            continue;
+-                        }
+-                        final JsonObject block = entry.getValue().getAsJsonObject();
+-                        final String sound = block.has("sound") ? block.get("sound").getAsString() : null;
+-                        this.blocks.put(Key.namespaced(entry.getKey()), new BlockDefinition(Key.namespaced(entry.getKey()), sound));
++                    final var result = BlockEntry.RECOVERING_DOCUMENT.tryDecode(pack.content().getJson("blocks.json"),
++                            pack.key() + "/blocks.json");
++                    result.errors().forEach(error -> ViaBedrock.getPlatform().getLogger().warning(error.toString()));
++                    if (result.value() == null) {
++                        continue;
+                     }
++                    result.value().forEach((name, block) -> {
++                        final String identifier = Key.namespaced(name);
++                        this.blocks.put(identifier, new BlockDefinition(identifier, block.sound()));
++                    });
+                 } catch (final Throwable e) {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse blocks.json in pack " + pack.key(), e);
+                 }
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/EntityDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/EntityDefinitions.java
+index 5b72c18644231b381621b9dd8ded8a4a9b011bff..d7c5e795cc672c787ae0221da525b85e540d341a 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/EntityDefinitions.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/EntityDefinitions.java
+@@ -17,15 +17,22 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.definition;
+ 
++import com.viaversion.viaversion.libs.gson.JsonObject;
++import com.viaversion.viaversion.libs.gson.JsonPrimitive;
+ import com.viaversion.viaversion.util.Key;
+ import net.pistonmaster.cubeconverter.data.bedrock.BedrockEntityData;
+ import net.pistonmaster.cubeconverter.parser.bedrock.data.impl.BedrockEntityParser;
++import net.pistonmaster.cubeconverter.resource.EntityLayers;
++import net.pistonmaster.cubeconverter.resource.ResourceLibrary;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ 
++import java.util.ArrayList;
+ import java.util.Collections;
+ import java.util.HashMap;
++import java.util.List;
+ import java.util.Map;
+ import java.util.logging.Level;
+ 
+@@ -35,17 +42,41 @@ public class EntityDefinitions {
+     private final Map<String, EntityDefinition> entities = new HashMap<>();
+ 
+     public EntityDefinitions(final ResourcePackStorage resourcePackStorage) {
++        final int[] target = EntityLayers.engineVersion(new JsonPrimitive(ProtocolConstants.BEDROCK_VERSION_NAME));
++        final Map<String, EntityLayers> layers = new HashMap<>();
+         for (ResourcePack pack : resourcePackStorage.getPackStackBottomToTop()) {
+-            for (String entityPath : pack.content().getFilesDeep("entity/", ".json")) {
++            final Map<String, List<JsonObject>> candidates = new HashMap<>();
++            for (String path : pack.content().getFilesDeep("entity/", ".json")) {
+                 try {
+-                    final BedrockEntityData entityData = BedrockEntityParser.parse(pack.content().getString(entityPath));
+-                    final String identifier = Key.namespaced(entityData.identifier());
+-                    this.entities.put(identifier, new EntityDefinition(identifier, entityData));
+-                } catch (final Throwable e) {
+-                    ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse entity definition " + entityPath + " in pack " + pack.key(), e);
++                    final JsonObject document = pack.content().getJson(path);
++                    if (document.has("minecraft:client_entity")) {
++                        final String identifier = Key.namespaced(ResourceLibrary.identifier(document, "minecraft:client_entity"));
++                        candidates.computeIfAbsent(identifier, key -> new ArrayList<>()).add(document.getAsJsonObject("minecraft:client_entity"));
++                    }
++                } catch (final RuntimeException e) {
++                    ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to read " + path + " in pack " + pack.key(), e);
+                 }
+             }
++            candidates.forEach((identifier, versions) -> {
++                try {
++                    layers.computeIfAbsent(identifier, key -> new EntityLayers(target)).add(versions);
++                } catch (final RuntimeException e) {
++                    ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to select " + identifier + " in pack " + pack.key(), e);
++                }
++            });
+         }
++        layers.forEach((identifier, layer) -> {
++            final JsonObject entity = layer.result();
++            if (entity != null) {
++                try {
++                    final JsonObject document = new JsonObject();
++                    document.add("minecraft:client_entity", entity);
++                    this.entities.put(identifier, new EntityDefinition(identifier, BedrockEntityParser.parse(document)));
++                } catch (final RuntimeException e) {
++                    ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse entity " + identifier, e);
++                }
++            }
++        });
+     }
+ 
+     public EntityDefinition get(final String identifier) {
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java
+index 6196540c0e29e2a1dea683e4d2ef9b21da215097..a65726424ee685824034c67f3cdb460f0de7bd23 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/FogDefinitions.java
+@@ -17,9 +17,8 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.definition;
+ 
+-import com.viaversion.viaversion.libs.gson.JsonElement;
+-import com.viaversion.viaversion.libs.gson.JsonObject;
+ import com.viaversion.viaversion.util.Key;
++import net.pistonmaster.cubeconverter.resource.FogSettings;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+@@ -36,16 +35,14 @@ public class FogDefinitions {
+         for (ResourcePack pack : resourcePackStorage.getPackStackBottomToTop()) {
+             for (String fogPath : pack.content().getFilesDeep("fogs/", ".json")) {
+                 try {
+-                    final JsonObject fog = pack.content().getJson(fogPath).getAsJsonObject("minecraft:fog_settings");
+-                    final String identifier = Key.namespaced(fog.getAsJsonObject("description").get("identifier").getAsString());
++                    final FogSettings settings = FogSettings.DECODER.decode(pack.content().getJson(fogPath), fogPath);
++                    final String identifier = Key.namespaced(settings.identifier());
+                     final Map<String, Integer> colors = new HashMap<>();
+-                    final JsonObject distance = fog.getAsJsonObject("distance");
+-                    for (Map.Entry<String, JsonElement> entry : distance.entrySet()) {
+-                        final JsonObject value = entry.getValue().getAsJsonObject();
+-                        if (value.has("fog_color")) {
+-                            colors.put(entry.getKey(), Integer.parseInt(value.get("fog_color").getAsString().substring(1), 16));
++                    settings.distances().forEach((medium, value) -> {
++                        if (value.color() != null) {
++                            colors.put(medium, Integer.parseInt(value.color().substring(1), 16));
+                         }
+-                    }
++                    });
+                     this.fogs.put(identifier, new FogDefinition(identifier, colors));
+                 } catch (final Throwable e) {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse fog definition " + fogPath + " in pack " + pack.key(), e);
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ItemDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ItemDefinitions.java
+index 06ec1ffdc369ab3026c70aa2bdbcd65a8bf0cf8c..0cb66b9ed25973f4163dda51b7e36d37eaa0ffda 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ItemDefinitions.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ItemDefinitions.java
+@@ -19,8 +19,8 @@ package net.raphimc.viabedrock.api.resourcepack.definition;
+ 
+ import com.viaversion.nbt.tag.CompoundTag;
+ import com.viaversion.nbt.tag.StringTag;
+-import com.viaversion.viaversion.libs.gson.JsonObject;
+ import com.viaversion.viaversion.util.Key;
++import net.pistonmaster.cubeconverter.resource.ClientItem;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+@@ -38,18 +38,11 @@ public class ItemDefinitions {
+         for (ResourcePack pack : resourcePackStorage.getPackStackBottomToTop()) {
+             for (String itemPath : pack.content().getFilesDeep("items/", ".json")) {
+                 try {
+-                    final JsonObject item = pack.content().getJson(itemPath).getAsJsonObject("minecraft:item");
+-                    final String identifier = Key.namespaced(item.getAsJsonObject("description").get("identifier").getAsString());
++                    final ClientItem item = ClientItem.DECODER.decode(pack.content().getJson(itemPath), itemPath);
++                    final String identifier = Key.namespaced(item.identifier());
+                     final ItemDefinition itemDefinition = new ItemDefinition(identifier);
+-                    if (item.has("components")) {
+-                        final JsonObject components = item.getAsJsonObject("components");
+-                        if (components.has("minecraft:icon")) {
+-                            itemDefinition.iconComponent = components.get("minecraft:icon").getAsString();
+-                        }
+-                        if (components.has("minecraft:display_name")) {
+-                            itemDefinition.displayNameComponent = components.get("minecraft:display_name").getAsString();
+-                        }
+-                    }
++                    itemDefinition.iconComponent = item.icon();
++                    itemDefinition.displayNameComponent = item.displayName();
+                     this.items.put(identifier, itemDefinition);
+                 } catch (final Throwable e) {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse item definition " + itemPath + " in pack " + pack.key(), e);
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ParticleDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ParticleDefinitions.java
+index 1a55304de1bab82bbeedaa7f29f01f4d12a92739..c0c2879b3b3744fd4fdd0e481ac7a0eb9340fab1 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ParticleDefinitions.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ParticleDefinitions.java
+@@ -17,14 +17,16 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.definition;
+ 
+-import com.viaversion.viaversion.libs.gson.JsonObject;
+ import com.viaversion.viaversion.util.Key;
++import net.pistonmaster.cubeconverter.resource.ResourceLibrary;
++import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ 
+ import java.util.Collections;
+ import java.util.HashMap;
+ import java.util.Map;
++import java.util.logging.Level;
+ 
+ public class ParticleDefinitions {
+ 
+@@ -43,13 +45,11 @@ public class ParticleDefinitions {
+ 
+     private void handle(final ResourcePack pack, final String particlePath) {
+         try {
+-            final JsonObject particleEffect = pack.content().getJson(particlePath).getAsJsonObject("particle_effect");
+-            final String identifier = Key.namespaced(particleEffect.getAsJsonObject("description").get("identifier").getAsString());
++            final String identifier = Key.namespaced(ResourceLibrary.identifier(pack.content().getJson(particlePath), "particle_effect"));
+             final ParticleDefinition particleDefinition = new ParticleDefinition(identifier);
+             this.particles.put(identifier, particleDefinition);
+         } catch (final Throwable e) {
+-            System.err.println("Failed to load particle " + particlePath + ": " + e.getMessage());
+-            //ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse particle definition " + particlePath + " in pack " + pack.key(), e);
++            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse particle definition " + particlePath + " in pack " + pack.key(), e);
+         }
+     }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/SoundDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/SoundDefinitions.java
+index 0db043c71e0324a0bc4fb4202c3afd913a1c7f86..3fdfd34c63b5cc5281790fdd73ffb32f95c50f53 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/SoundDefinitions.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/SoundDefinitions.java
+@@ -18,16 +18,17 @@
+ package net.raphimc.viabedrock.api.resourcepack.definition;
+ 
+ import com.viaversion.viaversion.libs.gson.JsonArray;
+-import com.viaversion.viaversion.libs.gson.JsonElement;
+ import com.viaversion.viaversion.libs.gson.JsonObject;
+ import com.viaversion.viaversion.util.Key;
++import net.pistonmaster.cubeconverter.resource.ResourceLibrary;
++import net.pistonmaster.cubeconverter.resource.SoundEvents;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+-import net.raphimc.viabedrock.api.util.JsonUtil;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ 
+ import java.util.Collections;
+ import java.util.HashMap;
++import java.util.List;
+ import java.util.Map;
+ import java.util.logging.Level;
+ 
+@@ -41,29 +42,13 @@ public class SoundDefinitions {
+ 
+     public SoundDefinitions(final ResourcePackStorage resourcePackStorage) {
+         for (ResourcePack pack : resourcePackStorage.getPackStackBottomToTop()) {
+-            if (pack.content().contains("sounds/sound_definitions.json")) {
+-                try {
+-                    JsonObject soundDefinitions = pack.content().getJson("sounds/sound_definitions.json");
+-                    soundDefinitions = soundDefinitions.has("sound_definitions") ? soundDefinitions.getAsJsonObject("sound_definitions") : soundDefinitions;
+-                    for (Map.Entry<String, JsonElement> entry : soundDefinitions.entrySet()) {
+-                        final JsonObject entryData = entry.getValue().getAsJsonObject();
+-                        final String category = entryData.has("category") ? entryData.get("category").getAsString() : null;
+-                        final SoundDefinition soundDefinition = new SoundDefinition(entry.getKey(), category);
+-                        this.soundDefinitions.put(entry.getKey(), soundDefinition);
+-                    }
+-                } catch (final Throwable e) {
+-                    ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse sound_definitions.json in pack " + pack.key(), e);
++            for (final String path : List.of("sounds/sound_definitions.json", "__brarchive/sounds/sound_definitions.json")) {
++                if (!pack.content().contains(path)) {
++                    continue;
+                 }
+-            }
+-            if (pack.content().contains("__brarchive/sounds/sound_definitions.json")) {
+                 try {
+-                    JsonObject soundDefinitions = pack.content().getJson("__brarchive/sounds/sound_definitions.json");
+-                    soundDefinitions = soundDefinitions.has("sound_definitions") ? soundDefinitions.getAsJsonObject("sound_definitions") : soundDefinitions;
+-                    for (Map.Entry<String, JsonElement> entry : soundDefinitions.entrySet()) {
+-                        final JsonObject entryData = entry.getValue().getAsJsonObject();
+-                        final String category = entryData.has("category") ? entryData.get("category").getAsString() : null;
+-                        final SoundDefinition soundDefinition = new SoundDefinition(entry.getKey(), category);
+-                        this.soundDefinitions.put(entry.getKey(), soundDefinition);
++                    for (final var entry : ResourceLibrary.SOUND_ENTRIES.decode(pack.content().getJson(path), path)) {
++                        this.soundDefinitions.put(entry.name(), new SoundDefinition(entry.name(), entry.category()));
+                     }
+                 } catch (final Throwable e) {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse sound_definitions.json in pack " + pack.key(), e);
+@@ -71,46 +56,16 @@ public class SoundDefinitions {
+             }
+             if (pack.content().contains("sounds.json")) {
+                 try {
+-                    final JsonObject sounds = pack.content().getJson("sounds.json");
+-                    if (sounds.has("individual_event_sounds")) {
+-                        final JsonObject events = sounds.getAsJsonObject("individual_event_sounds").getAsJsonObject("events");
+-                        for (Map.Entry<String, JsonElement> entry : events.entrySet()) {
+-                            final ConfiguredSound configuredSound = ConfiguredSound.fromJson(entry.getValue().getAsJsonObject());
+-                            if (configuredSound != null) {
+-                                this.eventSounds.put(entry.getKey(), new EventSound(entry.getKey(), configuredSound));
+-                            }
+-                        }
+-                    }
+-                    if (sounds.has("entity_sounds")) {
+-                        final JsonObject entitySounds = sounds.getAsJsonObject("entity_sounds");
+-                        final JsonObject entities = entitySounds.getAsJsonObject("entities");
+-                        this.mergeDefaults(entitySounds, entities);
+-                        this.parseEvents(entities, true, this.entitySounds);
+-                    }
+-                    if (sounds.has("block_sounds")) {
+-                        final JsonObject blockSounds = sounds.getAsJsonObject("block_sounds");
+-                        this.parseEvents(blockSounds, false, this.blockSounds);
+-                    }
+-                    if (sounds.has("interactive_sounds")) {
+-                        final JsonObject interactiveSounds = sounds.getAsJsonObject("interactive_sounds");
+-                        if (interactiveSounds.has("entity_sounds")) {
+-                            final JsonObject entitySounds = interactiveSounds.getAsJsonObject("entity_sounds");
+-                            final JsonObject entities = entitySounds.getAsJsonObject("entities");
+-                            this.mergeDefaults(entitySounds, entities);
+-                            // Entries can have different sounds for each block sound, but that's too much work and code for now, so we just modify the json to only have the default sound
+-                            for (Map.Entry<String, JsonElement> entityEntry : entities.entrySet()) {
+-                                final JsonObject events = entityEntry.getValue().getAsJsonObject().getAsJsonObject("events");
+-                                for (Map.Entry<String, JsonElement> eventEntry : events.entrySet()) {
+-                                    if (eventEntry.getValue().isJsonObject() && eventEntry.getValue().getAsJsonObject().has("default")) {
+-                                        events.add(eventEntry.getKey(), eventEntry.getValue().getAsJsonObject().get("default"));
+-                                    }
+-                                }
+-                            }
+-                            this.parseEvents(entities, true, this.entitySounds);
+-                        }
+-                        if (interactiveSounds.has("block_sounds")) {
+-                            this.parseEvents(interactiveSounds.getAsJsonObject("block_sounds"), false, this.blockSounds);
++                    final SoundEvents sounds = SoundEvents.DECODER.decode(pack.content().getJson("sounds.json"), "sounds.json");
++                    sounds.individual().forEach((name, sound) -> {
++                        final ConfiguredSound configured = ConfiguredSound.from(sound);
++                        if (configured != null) {
++                            this.eventSounds.put(name, new EventSound(name, configured));
+                         }
++                    });
++                    for (final var group : List.of(sounds.regular(), sounds.interactive())) {
++                        mergeEvents(group.entities(), true, this.entitySounds);
++                        mergeEvents(group.blocks(), false, this.blockSounds);
+                     }
+                 } catch (final Throwable e) {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse sounds.json in pack " + pack.key(), e);
+@@ -119,60 +74,18 @@ public class SoundDefinitions {
+         }
+     }
+ 
+-    private void parseEvents(final JsonObject sounds, final boolean namespace, final Map<String, EventSounds> soundMap) {
+-        for (Map.Entry<String, JsonElement> entry : sounds.entrySet()) {
+-            final JsonObject entity = entry.getValue().getAsJsonObject();
+-            if (!entity.has("events")) {
+-                continue;
+-            }
+-
+-            final JsonElement volume = entity.has("volume") ? entity.get("volume") : null;
+-            final JsonElement pitch = entity.has("pitch") ? entity.get("pitch") : null;
+-            final Map<String, ConfiguredSound> eventSounds = new HashMap<>();
+-            for (Map.Entry<String, JsonElement> eventEntry : entity.getAsJsonObject("events").entrySet()) {
+-                if (eventEntry.getValue().isJsonPrimitive()) {
+-                    final JsonObject eventSound = new JsonObject();
+-                    eventSound.addProperty("sound", eventEntry.getValue().getAsString());
+-                    if (volume != null) {
+-                        eventSound.add("volume", volume);
+-                    }
+-                    if (pitch != null) {
+-                        eventSound.add("pitch", pitch);
+-                    }
+-                    final ConfiguredSound configuredSound = ConfiguredSound.fromJson(eventSound);
+-                    if (configuredSound != null) {
+-                        eventSounds.put(eventEntry.getKey(), configuredSound);
+-                    }
+-                } else {
+-                    final JsonObject eventSound = eventEntry.getValue().getAsJsonObject();
+-                    if (!eventSound.has("volume") && volume != null) {
+-                        eventSound.add("volume", volume);
+-                    }
+-                    if (!eventSound.has("pitch") && pitch != null) {
+-                        eventSound.add("pitch", pitch);
+-                    }
+-                    final ConfiguredSound configuredSound = ConfiguredSound.fromJson(eventSound);
+-                    if (configuredSound != null) {
+-                        eventSounds.put(eventEntry.getKey(), configuredSound);
+-                    }
++    private static void mergeEvents(final Map<String, Map<String, SoundEvents.Event>> groups, final boolean namespace,
++                                    final Map<String, EventSounds> target) {
++        groups.forEach((key, events) -> {
++            final String name = namespace ? Key.namespaced(key) : key;
++            final var sounds = target.computeIfAbsent(name, id -> new EventSounds(id, new HashMap<>()));
++            events.forEach((event, value) -> {
++                final ConfiguredSound configured = ConfiguredSound.from(value.fallback());
++                if (configured != null) {
++                    sounds.eventSounds().put(event, configured);
+                 }
+-            }
+-            final String key = namespace ? Key.namespaced(entry.getKey()) : entry.getKey();
+-            if (soundMap.containsKey(key)) {
+-                soundMap.get(key).eventSounds().putAll(eventSounds);
+-            } else {
+-                soundMap.put(key, new EventSounds(key, eventSounds));
+-            }
+-        }
+-    }
+-
+-    private void mergeDefaults(final JsonObject sounds, final JsonObject target) {
+-        if (sounds.has("defaults")) {
+-            final JsonObject defaults = sounds.getAsJsonObject("defaults");
+-            for (JsonElement value : target.asMap().values()) {
+-                JsonUtil.merge(value.getAsJsonObject(), defaults);
+-            }
+-        }
++            });
++        });
+     }
+ 
+     public Map<String, SoundDefinition> soundDefinitions() {
+@@ -197,43 +110,14 @@ public class SoundDefinitions {
+     public record ConfiguredSound(String sound, float minVolume, float maxVolume, float minPitch, float maxPitch) {
+ 
+         public static ConfiguredSound fromJson(final JsonObject obj) {
+-            if (!obj.has("sound")) {
+-                return null;
+-            }
+-            final String sound = obj.get("sound").getAsString();
+-            if (sound.isEmpty()) {
+-                return null;
+-            }
++            return from(SoundEvents.Sound.read(obj));
++        }
+ 
+-            final float minVolume;
+-            final float maxVolume;
+-            if (obj.has("volume")) {
+-                if (obj.get("volume").isJsonArray()) {
+-                    minVolume = obj.get("volume").getAsJsonArray().get(0).getAsFloat();
+-                    maxVolume = obj.get("volume").getAsJsonArray().get(1).getAsFloat();
+-                } else {
+-                    minVolume = obj.get("volume").getAsFloat();
+-                    maxVolume = obj.get("volume").getAsFloat();
+-                }
+-            } else {
+-                minVolume = 1F;
+-                maxVolume = 1F;
+-            }
+-            final float minPitch;
+-            final float maxPitch;
+-            if (obj.has("pitch")) {
+-                if (obj.get("pitch").isJsonArray()) {
+-                    minPitch = obj.get("pitch").getAsJsonArray().get(0).getAsFloat();
+-                    maxPitch = obj.get("pitch").getAsJsonArray().get(1).getAsFloat();
+-                } else {
+-                    minPitch = obj.get("pitch").getAsFloat();
+-                    maxPitch = obj.get("pitch").getAsFloat();
+-                }
+-            } else {
+-                minPitch = 1F;
+-                maxPitch = 1F;
++        private static ConfiguredSound from(final SoundEvents.Sound sound) {
++            if (sound == null || sound.name() == null || sound.name().isEmpty()) {
++                return null;
+             }
+-            return new ConfiguredSound(sound, minVolume, maxVolume, minPitch, maxPitch);
++            return new ConfiguredSound(sound.name(), sound.volume().min(), sound.volume().max(), sound.pitch().min(), sound.pitch().max());
+         }
+ 
+         public JsonObject toJson() {
+diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/TextureDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/TextureDefinitions.java
+index ba8c2db574e5b5775afd14a77dec57a085b573d6..e51089d3dce9cdfc55fa31c64a248081d4a3a254 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/TextureDefinitions.java
++++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/TextureDefinitions.java
+@@ -17,8 +17,7 @@
+  */
+ package net.raphimc.viabedrock.api.resourcepack.definition;
+ 
+-import com.viaversion.viaversion.libs.gson.JsonElement;
+-import com.viaversion.viaversion.libs.gson.JsonObject;
++import net.pistonmaster.cubeconverter.resource.TextureAtlas;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+@@ -34,23 +33,18 @@ public class TextureDefinitions {
+         for (ResourcePack pack : resourcePackStorage.getPackStackBottomToTop()) {
+             if (pack.content().contains("textures/item_texture.json")) {
+                 try {
+-                    final JsonObject itemTexture = pack.content().getJson("textures/item_texture.json");
+-                    final String textureName = itemTexture.has("texture_name") ? itemTexture.get("texture_name").getAsString() : "atlas.items";
+-                    if (textureName.equals("atlas.items")) {
+-                        final JsonObject textureData = itemTexture.getAsJsonObject("texture_data");
+-                        for (Map.Entry<String, JsonElement> entry : textureData.entrySet()) {
+-                            final String name = entry.getKey();
+-                            final JsonElement textures = entry.getValue().getAsJsonObject().get("textures");
+-                            final List<ItemTextureDefinition> itemTextureDefinitions = new ArrayList<>();
+-                            if (textures.isJsonPrimitive() && textures.getAsJsonPrimitive().isString()) {
+-                                itemTextureDefinitions.add(new ItemTextureDefinition(name, textures.getAsString()));
+-                            } else if (textures.isJsonArray()) {
+-                                for (JsonElement texture : textures.getAsJsonArray()) {
+-                                    itemTextureDefinitions.add(new ItemTextureDefinition(name, texture.getAsString()));
++                    final var atlas = TextureAtlas.read(pack.content().getJson("textures/item_texture.json"));
++                    if (atlas.name() == null || atlas.name().equals("atlas.items")) {
++                        atlas.tiles().forEach((name, tile) -> {
++                            final List<ItemTextureDefinition> items = new ArrayList<>();
++                            for (int i = 0; i < tile.textures().groups().size(); i++) {
++                                final String path = tile.path(i);
++                                if (path != null) {
++                                    items.add(new ItemTextureDefinition(name, path));
+                                 }
+                             }
+-                            this.itemTextures.put(name, itemTextureDefinitions);
+-                        }
++                            this.itemTextures.put(name, items);
++                        });
+                     }
+                 } catch (final Throwable e) {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse item_texture.json in pack " + pack.key(), e);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
+index 48d2b9d4c02f180928e9fb9a761a38de5a7c25e1..97f14d136ffcf21b85ccf1cf48508fb2bb4956eb 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ResourcePackPackets.java
+@@ -115,10 +115,11 @@ public final class ResourcePackPackets {
+             if (loadStateTracker != null) {
+                 wrapper.read(Types.BOOLEAN); // resource pack required
+                 final ResourcePack.Key[] keys = new ResourcePack.Key[wrapper.read(BedrockTypes.UNSIGNED_VAR_INT)]; // resource packs size
++                final String[] subpackNames = new String[keys.length];
+                 for (int i = 0; i < keys.length; i++) {
+                     final UUID id = UUID.fromString(wrapper.read(BedrockTypes.STRING)); // id
+                     final String version = wrapper.read(BedrockTypes.STRING); // version
+-                    wrapper.read(BedrockTypes.STRING); // subpack name
++                    subpackNames[i] = wrapper.read(BedrockTypes.STRING); // subpack name
+                     keys[i] = new ResourcePack.Key(id, version);
+                 }
+                 wrapper.read(BedrockTypes.STRING); // base game version
+@@ -134,7 +135,8 @@ public final class ResourcePackPackets {
+ 
+                 loadStateTracker.loadUnrequestedResourcePacks(keys);
+                 final List<ResourcePack> resourcePacks = new ArrayList<>();
+-                for (ResourcePack.Key key : keys) {
++                for (int i = 0; i < keys.length; i++) {
++                    final ResourcePack.Key key = keys[i];
+                     final ResourcePack resourcePack = loadStateTracker.getResourcePack(key);
+                     if (resourcePack != null) {
+                         final ResourcePackLoadStateTracker.Info info = loadStateTracker.getRequest(key);
+@@ -146,7 +148,10 @@ public final class ResourcePackPackets {
+                                 ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to save resource pack: " + resourcePack.key(), e);
+                             }
+                         }
+-                        resourcePacks.add(resourcePack);
++                        if (resourcePack.hasSubpacks() && !resourcePack.hasSubpack(subpackNames[i])) {
++                            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Unknown subpack '" + subpackNames[i] + "' in " + key + ". Using the root pack.");
++                        }
++                        resourcePacks.add(resourcePack.selectSubpack(subpackNames[i]));
+                     } else {
+                         ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Missing resource pack: " + key);
+                     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java
+index ecf081edbb6b8a89ca57402e6871347dcde8e652..a119cdf8e911300a131417cdff4518a878eea130 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ResourcePackStorage.java
+@@ -18,6 +18,7 @@
+ package net.raphimc.viabedrock.protocol.storage;
+ 
+ import com.viaversion.viaversion.api.connection.StorableObject;
++import net.pistonmaster.cubeconverter.resource.PackManifest;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.api.resourcepack.definition.*;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+@@ -50,10 +51,11 @@ public class ResourcePackStorage implements StorableObject {
+         if (BedrockProtocol.MAPPINGS.getBedrockVanillaResourcePacks() != null) { // null if ran from ResourcePackConverterTest
+             this.packStackBottomToTop.addAll(BedrockProtocol.MAPPINGS.getBedrockVanillaResourcePacks());
+         }
+-        for (int i = resourcePacksTopToBottom.size() - 1; i >= 0; i--) {
+-            this.packStackBottomToTop.add(resourcePacksTopToBottom.get(i));
++        final List<ResourcePack> orderedPacks = PackManifest.orderTopToBottom(resourcePacksTopToBottom, ResourcePack::manifest);
++        for (int i = orderedPacks.size() - 1; i >= 0; i--) {
++            this.packStackBottomToTop.add(orderedPacks.get(i));
+         }
+-        this.packStackTopToBottom.addAll(resourcePacksTopToBottom);
++        this.packStackTopToBottom.addAll(orderedPacks);
+         if (BedrockProtocol.MAPPINGS.getBedrockVanillaResourcePacks() != null) { // null if ran from ResourcePackConverterTest
+             for (int i = BedrockProtocol.MAPPINGS.getBedrockVanillaResourcePacks().size() - 1; i >= 0; i--) {
+                 this.packStackTopToBottom.add(BedrockProtocol.MAPPINGS.getBedrockVanillaResourcePacks().get(i));
+diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackStackTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackStackTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8fd9bad2dac80f66abf10bbc41b5b86419c35eda
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/ResourcePackStackTest.java
+@@ -0,0 +1,181 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.resourcepack;
++
++import net.pistonmaster.cubeconverter.resource.PackManifest;
++import net.raphimc.viabedrock.api.resourcepack.content.Content;
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.io.TempDir;
++
++import java.awt.image.BufferedImage;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.Path;
++import java.util.List;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++class ResourcePackStackTest {
++
++    @Test
++    void dependenciesLoadBelowDependentsWithoutReorderingIndependentPacks() {
++        final ResourcePack base = pack(UUID.randomUUID(), null);
++        final ResourcePack dependent = pack(UUID.randomUUID(), base.key());
++        final ResourcePack independent = pack(UUID.randomUUID(), null);
++
++        assertEquals(List.of(dependent, base, independent), PackManifest.orderTopToBottom(List.of(base, dependent, independent), ResourcePack::manifest));
++        assertEquals(List.of(independent, dependent, base), PackManifest.orderTopToBottom(List.of(independent, dependent, base), ResourcePack::manifest));
++    }
++
++    @Test
++    void dependenciesOutsideTheResourceStackDoNotChangeItsOrder() {
++        final ResourcePack dependent = pack(UUID.randomUUID(), new ResourcePack.Key(UUID.randomUUID(), "1.0.0"));
++        final ResourcePack independent = pack(UUID.randomUUID(), null);
++
++        assertEquals(List.of(dependent, independent), PackManifest.orderTopToBottom(List.of(dependent, independent), ResourcePack::manifest));
++    }
++
++    @Test
++    void formatThreeDependencyVersionObjectMatchesPackVersion() {
++        final ResourcePack base = pack(UUID.randomUUID(), null);
++        final InMemoryContent content = new InMemoryContent();
++        content.putString("manifest.json", "{\"format_version\":3,\"header\":{\"uuid\":\"" + UUID.randomUUID() + "\",\"version\":\"1.0.0\",\"name\":\"test\"},\"dependencies\":[{\"module_name\":\"@minecraft/server\",\"version\":\"1.0.0\"},{\"uuid\":\"" + base.id() + "\",\"version\":{\"major\":1,\"minor\":0,\"patch\":0}}]}");
++        final ResourcePack dependent = new ResourcePack(content);
++
++        assertEquals(List.of(dependent, base), PackManifest.orderTopToBottom(List.of(base, dependent), ResourcePack::manifest));
++    }
++
++    @Test
++    void cyclicResourcePackDependenciesAreRejected() {
++        final UUID firstId = UUID.randomUUID();
++        final UUID secondId = UUID.randomUUID();
++        final ResourcePack first = pack(firstId, new ResourcePack.Key(secondId, "1.0.0"));
++        final ResourcePack second = pack(secondId, new ResourcePack.Key(firstId, "1.0.0"));
++
++        assertThrows(IllegalStateException.class, () -> PackManifest.orderTopToBottom(List.of(first, second), ResourcePack::manifest));
++    }
++
++    @Test
++    void selectedSubpackOverridesRootWithoutChangingSourcePack() {
++        final InMemoryContent content = new InMemoryContent();
++        content.putString("manifest.json", "{\"format_version\":3,\"header\":{\"uuid\":\"" + UUID.randomUUID() + "\",\"version\":\"1.0.0\",\"name\":\"test\"},\"subpacks\":[{\"folder_name\":\"small\",\"name\":\"Small\"},{\"folder_name\":\"large\",\"name\":\"Large\"}]}");
++        content.putString("textures/root.png", "root");
++        content.putString("textures/unchanged.png", "unchanged");
++        content.putString("subpacks/small/textures/root.png", "small");
++        content.putString("subpacks/large/textures/root.png", "large");
++        content.putString("subpacks/large/textures/extra.png", "extra");
++        final ResourcePack source = new ResourcePack(content);
++
++        final ResourcePack selected = source.selectSubpack("large");
++        assertArrayEquals("large".getBytes(StandardCharsets.UTF_8), selected.content().get("textures/root.png"));
++        assertArrayEquals("unchanged".getBytes(StandardCharsets.UTF_8), selected.content().get("textures/unchanged.png"));
++        assertTrue(selected.content().getFilesDeep("textures/", ".png").contains("textures/extra.png"));
++        assertTrue(selected.content().getFilesDeep("subpacks/", ".png").isEmpty());
++        assertTrue(selected.content().getFilesDeep("s", ".png").isEmpty());
++        assertFalse(selected.content().getFilesDeep("", "").stream().anyMatch(path -> path.startsWith("subpacks/")));
++        assertArrayEquals("root".getBytes(StandardCharsets.UTF_8), source.content().get("textures/root.png"));
++        final ResourcePack noSubpack = source.selectSubpack("");
++        assertArrayEquals("root".getBytes(StandardCharsets.UTF_8), noSubpack.content().get("textures/root.png"));
++        assertFalse(noSubpack.content().getFilesDeep("", "").stream().anyMatch(path -> path.startsWith("subpacks/")));
++    }
++
++    @Test
++    void wrappedClientMcpackPreservesOtherVariantsWhenExportingEdits(@TempDir final Path directory) throws Exception {
++        final InMemoryContent archive = new InMemoryContent();
++        archive.putString("client/manifest.json", """
++                {"format_version":2,"header":{"name":"client","uuid":"%s","version":[1,0,0]},
++                 "modules":[{"type":"resources","uuid":"%s","version":[1,0,0]}],
++                 "subpacks":[{"folder_name":"high"},{"folder_name":"low"}]}
++                """.formatted(UUID.randomUUID(), UUID.randomUUID()));
++        archive.putString("client/textures/shared.txt", "base");
++        archive.putString("client/subpacks/high/textures/detail.txt", "original");
++        archive.putString("client/subpacks/low/textures/detail.txt", "low");
++        final Path file = Files.write(directory.resolve("client.mcpack"), archive.toZip());
++        final ResourcePack pack = new ResourcePack(new ZipContent(Files.readAllBytes(file)));
++        final Content selected = pack.selectSubpack("high").content();
++        assertEquals("base", selected.getString("textures/shared.txt"));
++        assertEquals("original", selected.getString("textures/detail.txt"));
++        selected.putString("textures/detail.txt", "edited");
++
++        final ResourcePack exported = new ResourcePack(new ZipContent(selected.source().toZip()));
++        assertEquals("edited", exported.selectSubpack("high").content().getString("textures/detail.txt"));
++        assertEquals("low", exported.selectSubpack("low").content().getString("textures/detail.txt"));
++        assertEquals("original", pack.selectSubpack("high").content().getString("textures/detail.txt"));
++    }
++
++    @Test
++    void unknownServerSubpackSelectsRootPackInsteadOfFailing() {
++        final InMemoryContent content = new InMemoryContent();
++        content.putString("manifest.json", "{\"format_version\":2,\"header\":{\"uuid\":\"" + UUID.randomUUID() + "\",\"version\":[0,0,1],\"name\":\"test\"},\"subpacks\":[{\"folder_name\":\"low\",\"name\":\"Low\"}]}");
++        content.putString("textures/root.png", "root");
++        content.putString("subpacks/low/textures/root.png", "low");
++        final ResourcePack source = new ResourcePack(content);
++
++        assertFalse(source.hasSubpack("HiveDR"));
++        final ResourcePack selected = source.selectSubpack("HiveDR");
++        assertArrayEquals("root".getBytes(StandardCharsets.UTF_8), selected.content().get("textures/root.png"));
++        assertFalse(selected.content().getFilesDeep("", "").stream().anyMatch(path -> path.startsWith("subpacks/")));
++    }
++
++    @Test
++    void missingTextureInSubpackFallsThroughToLowerPack() {
++        final Content upper = Content.of(new InMemoryContent().select("selected"));
++        final InMemoryContent lower = new InMemoryContent();
++        lower.putPngImage("textures/shared.png", new BufferedImage(2, 3, BufferedImage.TYPE_INT_ARGB));
++
++        assertNull(upper.getShortnameImage("textures/shared"));
++        assertNull(upper.getShortnameImage("textures/missing.png"));
++        assertEquals(2, lower.getShortnameImage("textures/shared").getImage().getWidth());
++        assertEquals(3, lower.getShortnameImage("textures/shared").getImage().getHeight());
++    }
++
++    @Test
++    void dependentPackInheritsTheBestCompatibleEntityFromItsDependency() {
++        final ResourcePack base = pack(UUID.randomUUID(), null);
++        final ResourcePack dependent = pack(UUID.randomUUID(), base.key());
++        final String actor = """
++                {"minecraft:client_entity":{"description":{"identifier":"test:actor","min_engine_version":"%s",
++                "animations":{"idle":"%s"}}}}
++                """;
++        base.content().putString("entity/old.json", actor.formatted("1.8.0", "animation.old"));
++        base.content().putString("entity/current.json", actor.formatted("1.20.0", "animation.current"));
++        base.content().putString("entity/future.json", actor.formatted("9.0.0", "animation.future"));
++        dependent.content().putString("entity/override.json", """
++                {"minecraft:client_entity":{"description":{"identifier":"test:actor","animations":{"run":"animation.run"}}}}
++                """);
++
++        final var storage = new ResourcePackStorage(List.of(base, dependent));
++        final var animations = storage.getEntities().get("test:actor").entityData().resources().animations();
++        assertEquals("animation.current", animations.get("idle"));
++        assertEquals("animation.run", animations.get("run"));
++        assertEquals(List.of(dependent, base), List.copyOf(storage.getPackStackTopToBottom()));
++        assertEquals(List.of(base, dependent), List.copyOf(storage.getPackStackBottomToTop()));
++    }
++
++    private static ResourcePack pack(final UUID id, final ResourcePack.Key dependency) {
++        final InMemoryContent content = new InMemoryContent();
++        final String dependencyJson = dependency == null ? "" : ",\"dependencies\":[{\"uuid\":\"" + dependency.id() + "\",\"version\":[1,0,0]}]";
++        content.putString("manifest.json", "{\"format_version\":2,\"header\":{\"uuid\":\"" + id + "\",\"version\":[1,0,0],\"name\":\"test\"}" + dependencyJson + "}");
++        return new ResourcePack(content);
++    }
++
++}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/WrappedResourcePackTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/WrappedResourcePackTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..c2fe249c9f9b59e8d4bf947714028645c4b30a35

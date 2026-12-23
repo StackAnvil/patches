@@ -11,7 +11,7 @@ Negotiate native capabilities per connection. Preserve ordered sound commands, c
 Prerequisites:
 
 - viabedrock/0015-decode-native-sound-packet-layouts.patch: Land the sound wire models before native playback transport.
-- viabedrock/0025-apply-dependencies-and-selected-subpacks.patch: Preserve complete source packs and selected subpack metadata in native transport.
+- viabedrock/load-wrapped-resource-packs.patch: Preserve complete source packs and selected subpack metadata in native transport.
 
 Complete accepted Bedrock ZIPs travel as stored `.mcpack` assets inside the ordinary Java resource pack. Its `pack.mcmeta` section records pack order, provenance, selected subpacks, protocol and base-game version. Unchanged received ZIPs pass through. Decrypted or edited content becomes a complete accepted ZIP. No native-library binary envelope or separate asset transfer remains.
 
