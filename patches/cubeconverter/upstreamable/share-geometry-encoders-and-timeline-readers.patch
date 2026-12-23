@@ -1,0 +1,1696 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 01:42:31 +0100
+Subject: [PATCH] refactor(codec): share geometry encoders and timeline readers
+
+Declare Bedrock and studio output fields with typed encoders. Keep box UVs and authored bone properties intact, and resolve or join polygon buffers without traversing JSON again.
+
+Share time ordering while preserving equal-time event order, unique keyframes and caller budgets. Decode curve definitions before invoking the host compiler so malformed packs cannot bind a partial set of variables.
+
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/AnimationEvents.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/AnimationEvents.java
+index eda960cd78ecc3d341e24eaf877d764395e90d56..2f81122720326f5aded25fd3ce23a89798868ddf 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/AnimationEvents.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/AnimationEvents.java
+@@ -5,10 +5,9 @@ import com.google.gson.JsonPrimitive;
+ import net.pistonmaster.cubeconverter.codec.JsonCodecs;
+ import net.pistonmaster.cubeconverter.codec.JsonDecoder;
+ import net.pistonmaster.cubeconverter.codec.JsonInput;
++import net.pistonmaster.cubeconverter.codec.Timeline;
+ import net.pistonmaster.cubeconverter.resource.BedrockCodecs;
+ 
+-import java.util.ArrayList;
+-import java.util.Comparator;
+ import java.util.List;
+ 
+ public record AnimationEvents(List<Script> scripts, List<Sound> sounds, List<Particle> particles) {
+@@ -37,26 +36,13 @@ public record AnimationEvents(List<Script> scripts, List<Sound> sounds, List<Par
+             .validate(name -> name.indexOf(0) < 0, "Invalid event name")
+             .when(value -> value instanceof JsonPrimitive primitive && primitive.isString(), in -> "");
+ 
+-    private interface AtTime<T> { JsonDecoder<T> at(float time); }
+-
+     private static <T extends Timed> List<T> entries(JsonInput source, boolean controller, int limit,
+-                                                      float maxTime, AtTime<T> decoder) {
++                                                      float maxTime, Timeline.AtTime<T> decoder) {
+         if (source.value() == null) return List.of();
+         if (controller) {
+             return decoder.at(0).list(0, limit).decode(source);
+         }
+-        if (source.object().size() > limit) throw source.expected("fewer event times");
+-        var result = new ArrayList<T>();
+-        for (String key : source.object().keySet()) {
+-            float time = source.key(key, BedrockCodecs.TIME);
+-            var value = source.field(key);
+-            if (time > maxTime) throw value.expected("valid event time");
+-            int count = value.value().isJsonArray() ? value.array().size() : 1;
+-            if (count > limit - result.size()) throw value.expected("fewer events");
+-            result.addAll(decoder.at(time).singleOrList().decode(value));
+-        }
+-        result.sort(Comparator.comparingDouble(Timed::time));
+-        return List.copyOf(result);
++        return Timeline.events(BedrockCodecs.TIME, decoder, limit, maxTime).decode(source);
+     }
+ 
+     public float end() {
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/BoneTrackReader.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/BoneTrackReader.java
+index 7761c9570b3dedc1dbb0b812d3c14ddea9cc50b5..0b8dd0a49a568dbffc9e4ee2382d827eb0420f6e 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/BoneTrackReader.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/BoneTrackReader.java
+@@ -13,6 +13,7 @@ import net.pistonmaster.cubeconverter.codec.JsonCodec;
+ import net.pistonmaster.cubeconverter.codec.JsonCodecs;
+ import net.pistonmaster.cubeconverter.codec.JsonDecoder;
+ import net.pistonmaster.cubeconverter.codec.JsonInput;
++import net.pistonmaster.cubeconverter.codec.Timeline;
+ import net.pistonmaster.cubeconverter.resource.BedrockCodecs;
+ 
+ import java.util.List;
+@@ -42,18 +43,12 @@ public final class BoneTrackReader {
+ 
+     private static Channel channel(JsonInput source, int fallback, boolean rotation, int limit, float maxTime) {
+         if (limit < 1 || !(maxTime >= 0)) throw new IllegalArgumentException("Invalid channel limits");
+-        if (!(source.value() instanceof JsonObject keys)) {
++        if (!(source.value() instanceof JsonObject)) {
+             var constant = value(source, fallback, rotation);
+             return new Channel(List.of(new Frame(0, constant, constant, false)));
+         }
+-        if (keys.size() > limit) throw new CodecException(source.path(), "Too many keyframes");
+-        var frames = JsonCodecs.INPUT.sortedKeys(BedrockCodecs.TIME, JsonDecoder.Duplicate.REJECT).decode(source);
+-        return new Channel(frames.entrySet().stream().map(entry -> {
+-            var item = entry.getValue();
+-            float time = entry.getKey();
+-            if (time > maxTime) throw new CodecException(item.path(), "Keyframe exceeds time limit");
+-            return frame(item, time, fallback, rotation);
+-        }).toList());
++        return new Channel(Timeline.<Frame>frames(BedrockCodecs.TIME,
++                time -> item -> frame(item, time, fallback, rotation), limit, maxTime).decode(source));
+     }
+ 
+     private static Frame frame(JsonInput item, float time, float fallback, boolean rotation) {
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/impl/bedrock/BedrockGeometryModel.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/impl/bedrock/BedrockGeometryModel.java
+index 6390a10dbd605d626e77611dabfa593e63f54c05..95371811b8b5a12d349a7a520fca4891cf9963b6 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/impl/bedrock/BedrockGeometryModel.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/impl/bedrock/BedrockGeometryModel.java
+@@ -1,30 +1,35 @@
+ package net.pistonmaster.cubeconverter.model.impl.bedrock;
+ 
++import com.google.gson.JsonObject;
+ import lombok.Getter;
+-import lombok.experimental.Accessors;
+ import lombok.Setter;
+-
+-import com.google.gson.JsonArray;
+-import com.google.gson.JsonObject;
+-import net.pistonmaster.cubeconverter.model.element.Cube;
+-import net.pistonmaster.cubeconverter.model.element.ItemDisplayTransform;
+-import net.pistonmaster.cubeconverter.model.element.Bone;
++import lombok.experimental.Accessors;
++import net.pistonmaster.cubeconverter.codec.JsonEncoder;
+ import net.pistonmaster.cubeconverter.converter.ExportGeometry;
+-import net.pistonmaster.cubeconverter.converter.ItemExporter;
+ import net.pistonmaster.cubeconverter.converter.ItemExportOptions;
++import net.pistonmaster.cubeconverter.converter.ItemExporter;
+ import net.pistonmaster.cubeconverter.model.Model;
++import net.pistonmaster.cubeconverter.model.element.Bone;
++import net.pistonmaster.cubeconverter.model.element.Cube;
++import net.pistonmaster.cubeconverter.model.element.ItemDisplayTransform;
+ import net.pistonmaster.cubeconverter.model.impl.java.JavaItemModel;
+ import net.pistonmaster.cubeconverter.parser.bedrock.geometry.BedrockGeometryParser;
+ import net.pistonmaster.cubeconverter.util.GsonUtil;
+ import net.pistonmaster.cubeconverter.util.element.Direction;
++import net.pistonmaster.cubeconverter.util.element.UVMap;
+ import net.pistonmaster.cubeconverter.util.element.Vec2;
+ 
+ import java.util.LinkedHashMap;
+ import java.util.List;
+-import java.util.Locale;
+ import java.util.Map;
+ import java.util.function.IntBinaryOperator;
+ 
++import static net.pistonmaster.cubeconverter.codec.GeometryCodecs.VEC3;
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.BOOLEAN;
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.FLOAT;
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.JSON;
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.STRING;
++
+ @Getter
+ @Accessors(fluent = true)
+ public final class BedrockGeometryModel extends Model implements ExportGeometry {
+@@ -48,69 +53,44 @@ public final class BedrockGeometryModel extends Model implements ExportGeometry
+         this.identifier = identifier;
+     }
+ 
++    private static final JsonEncoder<Cube> CUBE = JsonEncoder.object(
++            VEC3.field("origin", Cube::getPosition),
++            VEC3.field("size", Cube::getSize),
++            VEC3.field("rotation", Cube::getRotation),
++            VEC3.field("pivot", Cube::getPivot),
++            FLOAT.field("inflate", Cube::getInflate),
++            BOOLEAN.field("mirror", Cube::isMirror),
++            UVMap.ENCODER.field("uv", Cube::getUvMap));
++
++    private static final JsonEncoder<Bone> BONE = JsonEncoder.object(
++            JSON.inline(bone -> bone.getGeometry().toJson()),
++            STRING.field("name", Bone::getName),
++            STRING.optionalField("parent", Bone::getParent).when(bone -> !"".equals(bone.getParent())),
++            VEC3.field("pivot", Bone::getPivot),
++            VEC3.field("rotation", Bone::getRotation),
++            CUBE.elements().<Bone>field("cubes", bone -> bone.getCubes().values())
++                    .when(bone -> !bone.getCubes().isEmpty()));
++
++    private static final JsonEncoder<BedrockGeometryModel> DESCRIPTION = JsonEncoder.object(
++            JSON.inline(model -> model.visibleBounds.deepCopy()),
++            STRING.field("identifier", BedrockGeometryModel::identifier),
++            FLOAT.field("texture_width", model -> model.textureSize.getX()),
++            FLOAT.field("texture_height", model -> model.textureSize.getY()));
++
++    private static final JsonEncoder<BedrockGeometryModel> GEOMETRY = JsonEncoder.object(
++            DESCRIPTION.field("description", model -> model),
++            STRING.optionalField("cape", BedrockGeometryModel::cape),
++            ItemDisplayTransform.CODEC.map().defaultField("item_display_transforms",
++                    BedrockGeometryModel::itemDisplayTransforms, Map.of()),
++            BONE.elements().field("bones", BedrockGeometryModel::bones));
++
++    private static final JsonEncoder<BedrockGeometryModel> DOCUMENT = JsonEncoder.object(
++            STRING.field("format_version", model -> model.itemDisplayTransforms.isEmpty() ? "1.21.0" : "1.21.20"),
++            GEOMETRY.elements().field("minecraft:geometry", List::of));
++
+     @Override
+     public JsonObject toJson() {
+-        final JsonObject description = visibleBounds.deepCopy();
+-        description.addProperty("identifier", identifier);
+-        description.addProperty("texture_width", textureSize.getX());
+-        description.addProperty("texture_height", textureSize.getY());
+-        final JsonObject geometry = new JsonObject();
+-        geometry.add("description", description);
+-        if (cape != null) geometry.addProperty("cape", cape);
+-        if (!itemDisplayTransforms.isEmpty()) {
+-            final JsonObject display = new JsonObject();
+-            itemDisplayTransforms.forEach((key, transform) -> display.add(key, transform.toBedrock()));
+-            geometry.add("item_display_transforms", display);
+-        }
+-        final JsonArray bones = new JsonArray();
+-        for (Bone parent : this.bones) {
+-            final JsonObject bone = parent.getGeometry().toJson();
+-            bone.addProperty("name", parent.getName());
+-            if (parent.getParent() != null && !parent.getParent().isEmpty()) bone.addProperty("parent", parent.getParent());
+-            bone.add("pivot", parent.getPivot().toJson());
+-            bone.add("rotation", parent.getRotation().toJson());
+-            final JsonArray cubes = new JsonArray();
+-            for (Cube cube : parent.getCubes().values()) cubes.add(compileCube(cube));
+-            if (!cubes.isEmpty()) bone.add("cubes", cubes);
+-            bones.add(bone);
+-        }
+-        geometry.add("bones", bones);
+-        final JsonArray models = new JsonArray();
+-        models.add(geometry);
+-        final JsonObject result = new JsonObject();
+-        result.addProperty("format_version", itemDisplayTransforms.isEmpty() ? "1.21.0" : "1.21.20");
+-        result.add("minecraft:geometry", models);
+-        return result;
+-    }
+-
+-    private static JsonObject compileCube(final Cube cube) {
+-        final JsonObject element = new JsonObject();
+-        element.add("origin", cube.getPosition().toJson());
+-        element.add("size", cube.getSize().toJson());
+-        element.add("rotation", cube.getRotation().toJson());
+-        element.add("pivot", cube.getPivot().toJson());
+-        element.addProperty("inflate", cube.getInflate());
+-        element.addProperty("mirror", cube.isMirror());
+-        final var layout = cube.getUvMap();
+-        // Preserve the box layout so a second export does not mirror expanded faces again.
+-        final Vec2 origin = layout.boxOrigin();
+-        if (origin != null) {
+-            element.add("uv", origin.toJson());
+-            return element;
+-        }
+-        final var map = layout.authoredFaces();
+-        final JsonObject faces = new JsonObject();
+-        map.getUvMap().forEach((side, uv) -> {
+-            if (uv == null) return;
+-            final JsonObject face = new JsonObject();
+-            face.add("uv", new Vec2(uv[0], uv[1]).toJson());
+-            face.add("uv_size", new Vec2(uv[2] - uv[0], uv[3] - uv[1]).toJson());
+-            if (map.getUvRotation().containsKey(side)) face.addProperty("uv_rotation", map.getUvRotation().get(side));
+-            if (map.getMaterialInstances().containsKey(side)) face.addProperty("material_instance", map.getMaterialInstances().get(side));
+-            faces.add(side.name().toLowerCase(Locale.ROOT), face);
+-        });
+-        element.add("uv", faces);
+-        return element;
++        return DOCUMENT.encode(this).getAsJsonObject();
+     }
+ 
+     public JavaItemModel toJavaItemModel(Map<Direction, String> textureMap, ItemExportOptions options) {
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleComponents.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleComponents.java
+index a5f85716b42b762ca7e75f92df3d0c3c8256878a..d8646affa2e267a036e9d29ac4dc0cae4a9beb8f 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleComponents.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleComponents.java
+@@ -27,10 +27,10 @@ import com.google.gson.JsonObject;
+ import net.pistonmaster.cubeconverter.codec.JsonCodec;
+ import net.pistonmaster.cubeconverter.codec.JsonDecoder;
+ import net.pistonmaster.cubeconverter.codec.JsonInput;
++import net.pistonmaster.cubeconverter.codec.Timeline;
+ import net.pistonmaster.cubeconverter.resource.BedrockCodecs;
+ 
+ import java.util.ArrayList;
+-import java.util.Comparator;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Locale;
+@@ -180,9 +180,8 @@ public record ParticleComponents(JsonObject components) {
+                 int span = Math.max(1, values.size() - 1);
+                 stops.addAll(JSON.indexedList((i, value) -> new Stop((float) i / span, value)).decode(values));
+             } else if (gradient instanceof JsonObject values) {
+-                stops.addAll(JSON.keyedEntries(BedrockCodecs.FLOAT_KEY, (key, time, value) -> new Stop(time, value))
++                stops.addAll(Timeline.ordered(BedrockCodecs.FLOAT_KEY, JSON, (key, time, value) -> new Stop(time, value))
+                         .decode(values));
+-                stops.sort(Comparator.comparingDouble(Stop::time));
+             }
+             if (stops.isEmpty()) throw new IllegalArgumentException("Missing tint gradient");
+             return new Tint(List.copyOf(stops), object.get("interpolant"));
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleCurves.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleCurves.java
+index 40772d22559dc9136f68611001035b3f92add52e..b1c7f5dc194b9b068c15616b60fe91907e0aa155 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleCurves.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleCurves.java
+@@ -21,20 +21,20 @@
+ 
+ package net.pistonmaster.cubeconverter.particle;
+ 
+-import com.google.gson.JsonArray;
+ import com.google.gson.JsonElement;
+-import com.google.gson.JsonObject;
++import com.google.gson.JsonPrimitive;
+ import net.pistonmaster.cubeconverter.codec.JsonCodecs;
+ import net.pistonmaster.cubeconverter.codec.JsonDecoder;
++import net.pistonmaster.cubeconverter.codec.Timeline;
+ import net.pistonmaster.cubeconverter.resource.BedrockCodecs;
+ 
+ import java.io.IOException;
+ import java.util.ArrayList;
+-import java.util.Comparator;
+ import java.util.List;
+ import java.util.Locale;
+ import java.util.Map;
+ import java.util.TreeMap;
++import java.util.regex.Pattern;
+ import java.util.function.Function;
+ 
+ /** Bind the four Bedrock particle curve types to the host's MoLang environment. */
+@@ -65,30 +65,28 @@ public final class ParticleCurves<C> {
+     public static <C> ParticleCurves<C> read(JsonElement value, Compiler<C> compiler,
+                                              Function<String, Output<C>> output) throws IOException {
+         try {
+-            return readDefinitions(value, compiler, output);
++            return DECODER.decode(value).compile(compiler, output);
+         } catch (RuntimeException invalid) {
+             throw new IOException("Invalid particle curves", invalid);
+         }
+     }
+ 
+-    private static <C> ParticleCurves<C> readDefinitions(JsonElement value, Compiler<C> compiler,
+-                                                        Function<String, Output<C>> output) throws IOException {
+-        final Map<String, Curve<C>> curves = new TreeMap<>();
+-        if (value != null) {
+-            if (!value.isJsonObject())
+-                throw new IOException("Invalid particle curves");
+-            for (final var entry : value.getAsJsonObject().entrySet()) {
+-                final String name = entry.getKey().toLowerCase(Locale.ROOT);
+-                if (!name.matches("(?:variable|v)\\.[a-z_][a-z0-9_]*") || !entry.getValue().isJsonObject())
+-                    throw new IOException("Invalid particle curve variable");
+-                final String variable = name.substring(name.indexOf('.') + 1);
+-                if (curves.putIfAbsent(variable, readCurve(entry.getValue().getAsJsonObject(), compiler)) != null)
+-                    throw new IOException("Duplicate particle curve variable");
+-            }
++    /** Validate the entire document before asking the host to compile or allocate variables. */
++    public static final class Definitions {
++        private final Map<String, Definition> curves;
++
++        private Definitions(Map<String, Definition> curves) {
++            this.curves = curves;
++        }
++
++        public <C> ParticleCurves<C> compile(Compiler<C> compiler, Function<String, Output<C>> output) throws IOException {
++            // Preserve authored script compilation order and assign outputs in variable-name order.
++            var compiled = new TreeMap<String, Curve<C>>();
++            for (var entry : curves.entrySet()) compiled.put(entry.getKey(), compileCurve(entry.getValue(), compiler));
++            var assignments = new ArrayList<Assignment<C>>();
++            compiled.forEach((name, curve) -> assignments.add(new Assignment<>(curve, output.apply(name))));
++            return new ParticleCurves<>(assignments);
+         }
+-        var assignments = new ArrayList<Assignment<C>>();
+-        curves.forEach((name, curve) -> assignments.add(new Assignment<>(curve, output.apply(name))));
+-        return new ParticleCurves<>(assignments);
+     }
+ 
+     public void apply(C context) {
+@@ -98,44 +96,54 @@ public final class ParticleCurves<C> {
+         }
+     }
+ 
+-    private static <C> Input<C> input(Compiler<C> compiler, JsonElement value, float fallback) throws IOException {
+-        if (value == null) return context -> fallback;
+-        var primitive = value.getAsJsonPrimitive();
+-        if (primitive.isString()) return compiler.compile(primitive.getAsString(), fallback);
+-        if (!primitive.isNumber() || !Float.isFinite(primitive.getAsFloat()))
+-            throw new IOException("Invalid particle curve input");
+-        float constant = primitive.getAsFloat();
+-        return context -> constant;
++    private record Parameter(String expression, float constant) {
++        <C> Input<C> bind(Compiler<C> compiler) throws IOException {
++            return expression == null ? context -> constant : compiler.compile(expression, constant);
++        }
++    }
++
++    private static JsonDecoder<Parameter> parameter(float fallback) {
++        return JsonCodecs.STRING.map(text -> new Parameter(text, fallback))
++                .when(value -> value instanceof JsonPrimitive p && p.isString(),
++                        JsonCodecs.FLOAT.map(number -> new Parameter(null, number)));
+     }
+ 
++    private record Definition(String type, Parameter input, Nodes nodes) {}
+     private sealed interface Nodes permits ChainNodes, SimpleNodes {}
+     private record ChainNodes(List<Node> points) implements Nodes {}
+-    private record SimpleNodes(JsonArray values) implements Nodes {}
++    private record SimpleNodes(List<Parameter> values, Parameter range) implements Nodes {}
+ 
+-    private static final JsonDecoder<Float> PARAMETER = in -> {
++    private static final JsonDecoder<Float> COORDINATE = in -> {
+         if (!in.value().isJsonPrimitive() || in.value().getAsJsonPrimitive().isBoolean()) throw in.expected("number");
+         return JsonCodecs.NUMBER.decode(in);
+     };
+-    private static final JsonDecoder<List<Node>> POINTS = JsonCodecs.INPUT.keyedEntries(
+-            BedrockCodecs.FLOAT_KEY, (key, time, in) -> {
+-                float center = in.get("value", PARAMETER, 0F), slope = in.get("slope", PARAMETER, 0F);
+-                return new Node(time, in.get("left_value", PARAMETER, center), in.get("right_value", PARAMETER, center),
+-                        in.get("left_slope", PARAMETER, slope), in.get("right_slope", PARAMETER, slope));
++    private static final JsonDecoder<List<Node>> POINTS = Timeline.ordered(
++            BedrockCodecs.FLOAT_KEY, JsonCodecs.INPUT, (key, time, in) -> {
++                float center = in.get("value", COORDINATE, 0F), slope = in.get("slope", COORDINATE, 0F);
++                return new Node(time, in.get("left_value", COORDINATE, center), in.get("right_value", COORDINATE, center),
++                        in.get("left_slope", COORDINATE, slope), in.get("right_slope", COORDINATE, slope));
+             });
+-    private static final JsonDecoder<SimpleNodes> SIMPLE = in -> new SimpleNodes(in.field("nodes").array());
+-    private static final JsonDecoder<Nodes> NODES = JsonDecoder.dispatch("type",
+-            Map.<String, JsonDecoder<? extends Nodes>>of(
+-            "linear", SIMPLE, "catmull_rom", SIMPLE, "bezier", in -> {
+-                var nodes = SIMPLE.decode(in);
+-                if (nodes.values.size() != 4) throw in.field("nodes").expected("four control points");
+-                return nodes;
+-            },
+-            "bezier_chain", in -> new ChainNodes(in.get("nodes", POINTS).stream()
+-                    .sorted(Comparator.comparingDouble(Node::time)).toList())));
+-
+-    private static <C> Curve<C> readCurve(JsonObject value, Compiler<C> compiler) throws IOException {
+-        var nodes = NODES.decode(value);
+-        final var input = input(compiler, value.get("input"), 0);
++    private static final JsonDecoder<Parameter> INPUT = parameter(0);
++    private static final JsonDecoder<Parameter> RANGE = parameter(1).defaulted("horizontal_range", new Parameter(null, 1));
++    private static final JsonDecoder<SimpleNodes> SIMPLE = JsonDecoder.recordOf(
++            INPUT.list().required("nodes"), RANGE, SimpleNodes::new);
++    private static final JsonDecoder<Nodes> NODES = JsonDecoder.dispatch("type", Map.of(
++            "linear", SIMPLE, "catmull_rom", SIMPLE,
++            "bezier", JsonDecoder.recordOf(INPUT.listOfSize(4).required("nodes"), RANGE, SimpleNodes::new),
++            "bezier_chain", POINTS.required("nodes").map(ChainNodes::new)));
++
++    private static final JsonDecoder<String> VARIABLE = JsonCodecs.STRING.normalized(name -> name.toLowerCase(Locale.ROOT))
++            .validate(Pattern.compile("(?:variable|v)\\.[a-z_][a-z0-9_]*").asMatchPredicate(), "Invalid particle curve variable")
++            .map(name -> name.substring(name.indexOf('.') + 1));
++    private static final JsonDecoder<Definition> DEFINITION = JsonDecoder.recordOf(
++            JsonCodecs.STRING.required("type"), INPUT.defaulted("input", new Parameter(null, 0)), NODES, Definition::new);
++
++    public static final JsonDecoder<Definitions> DECODER = DEFINITION.mapKeys(VARIABLE, JsonDecoder.Duplicate.REJECT)
++            .map(Definitions::new).when(value -> value != null, in -> new Definitions(Map.of()));
++
++    private static <C> Curve<C> compileCurve(Definition definition, Compiler<C> compiler) throws IOException {
++        var input = definition.input.bind(compiler);
++        var nodes = definition.nodes;
+         if (nodes instanceof ChainNodes chain) {
+             var points = chain.points;
+             final List<Segment> segments = new ArrayList<>();
+@@ -147,9 +155,9 @@ public final class ParticleCurves<C> {
+             return new Chain<>(input, List.copyOf(segments));
+         }
+         final List<Input<C>> programs = new ArrayList<>();
+-        for (var node : ((SimpleNodes) nodes).values) programs.add(input(compiler, node, 0));
+-        return new Simple<>(value.get("type").getAsString(), input, input(compiler, value.get("horizontal_range"), 1),
+-                List.copyOf(programs));
++        var simple = (SimpleNodes) nodes;
++        for (var node : simple.values) programs.add(node.bind(compiler));
++        return new Simple<>(definition.type, input, simple.range.bind(compiler), List.copyOf(programs));
+     }
+ 
+     private interface Curve<C> {
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleEvents.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleEvents.java
+index 564d50b43218233c23191b039ec4a152c83279aa..1a7dc375b783c50101ca292e426065127978f8a2 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleEvents.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleEvents.java
+@@ -25,10 +25,10 @@ import com.google.gson.JsonElement;
+ import com.google.gson.JsonObject;
+ import net.pistonmaster.cubeconverter.codec.JsonCodecs;
+ import net.pistonmaster.cubeconverter.codec.JsonDecoder;
++import net.pistonmaster.cubeconverter.codec.Timeline;
+ import net.pistonmaster.cubeconverter.codec.JsonInput;
+ import net.pistonmaster.cubeconverter.resource.BedrockCodecs;
+ 
+-import java.util.Comparator;
+ import java.util.List;
+ import java.util.Map;
+ 
+@@ -96,11 +96,11 @@ public final class ParticleEvents {
+ 
+     private static final JsonDecoder<String> NAME = JsonCodecs.STRING.nonEmpty();
+     private static final JsonDecoder<List<String>> NAMES = NAME.singleOrList();
+-    private static final JsonDecoder<List<Timed>> TIMELINE = NAMES.keyedEntries(BedrockCodecs.TIME, Timed::new);
++    private static final JsonDecoder<List<Timed>> TIMELINE = Timeline.ordered(BedrockCodecs.TIME, NAMES, Timed::new);
+ 
+     public static final JsonDecoder<Lifetime> LIFETIME = in -> new Lifetime(
+             in.get("creation_event", NAMES, List.of()), in.get("expiration_event", NAMES, List.of()),
+-            in.get("timeline", TIMELINE, List.of()).stream().sorted(Comparator.comparingDouble(Timed::seconds)).toList());
++            in.get("timeline", TIMELINE, List.of()));
+ 
+     public static Lifetime lifetime(JsonObject value) { return LIFETIME.decode(value); }
+ 
+diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
+index 575855b39f938f4600b456e53cd0a89832bd8d89..780a250e75f5a13be1e6ecfc66ddec17cb937b8d 100644
+--- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
++++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
+@@ -30,6 +30,7 @@ import net.pistonmaster.cubeconverter.model.element.BoneGeometry;
+ import net.pistonmaster.cubeconverter.model.element.BoneTransforms;
+ import net.pistonmaster.cubeconverter.model.element.Cube;
+ import net.pistonmaster.cubeconverter.model.element.GeometryBounds;
++import net.pistonmaster.cubeconverter.model.element.ItemDisplayTransform;
+ import net.pistonmaster.cubeconverter.model.impl.bedrock.BedrockGeometryModel;
+ import net.pistonmaster.cubeconverter.model.impl.java.JavaItemModel;
+ import net.pistonmaster.cubeconverter.molang.MoLangEngine;
+@@ -157,7 +158,7 @@ public final class Viewer {
+ 
+     @JSExport
+     public String setup() {
+-        return ViewerJson.write(parentSetup);
++        return JsonCodecs.STRING.list().encode(parentSetup).toString();
+     }
+ 
+     @JSExport
+@@ -176,7 +177,7 @@ public final class Viewer {
+ 
+     @JSExport
+     public String options() {
+-        return ViewerJson.write(options);
++        return ViewerJson.OPTIONS.encode(options).toString();
+     }
+ 
+     @JSExport
+@@ -186,7 +187,7 @@ public final class Viewer {
+ 
+     @JSExport
+     public String bindings() {
+-        return surfaces == null ? "{}" : ViewerJson.write(surfaces.bindings());
++        return surfaces == null ? "{}" : JsonCodecs.STRING.list().map().encode(surfaces.bindings()).toString();
+     }
+ 
+     private String activeItem() {
+@@ -219,7 +220,7 @@ public final class Viewer {
+ 
+     @JSExport
+     public String materials() {
+-        return surfaces == null ? "{}" : ViewerJson.write(surfaces.effective());
++        return surfaces == null ? "{}" : ViewerJson.EFFECTIVE.map().encode(surfaces.effective()).toString();
+     }
+ 
+     String name(String source) {
+@@ -295,23 +296,23 @@ public final class Viewer {
+             String path = tile.path(0);
+             if (path != null) paths.put(name, path);
+         });
+-        return ViewerJson.write(paths);
++        return JsonCodecs.STRING.map().encode(paths).toString();
+     }
+ 
+     /** Preview the first audible alternative consistently across timeline seeks. */
+     @JSExport
+     public static String sounds(String definitions) {
+-        var samples = new HashMap<String, List<Object>>();
++        var samples = new HashMap<String, ViewerJson.Sound>();
+         for (var entry : ResourceLibrary.SOUND_ENTRIES.decode(JsonParser.parseString(definitions))) {
+             try {
+                 var sound = entry.definition();
+                 var sample = sound.select(bound -> 0);
+-                if (sample != null) samples.put(entry.name(), List.of(sample.name(), sample.volume(), sample.pitch()));
++                if (sample != null) samples.put(entry.name(), new ViewerJson.Sound(sample.name(), sample.volume(), sample.pitch()));
+             } catch (RuntimeException invalid) {
+                 // A malformed sound should not hide unrelated samples in the pack.
+             }
+         }
+-        return ViewerJson.write(samples);
++        return ViewerJson.SOUND.map().encode(samples).toString();
+     }
+ 
+     @JSExport
+@@ -321,7 +322,7 @@ public final class Viewer {
+ 
+     @JSExport
+     public static String subpacks(String manifest) {
+-        return ViewerJson.write(PackManifestReader.subpacks(JsonParser.parseString(manifest).getAsJsonObject()));
++        return JsonCodecs.STRING.map().encode(PackManifestReader.subpacks(JsonParser.parseString(manifest).getAsJsonObject())).toString();
+     }
+ 
+     private record PackInput(PackManifestReader.Document manifest, String selected, List<String> paths) {
+@@ -341,19 +342,20 @@ public final class Viewer {
+     @JSExport
+     public static String visible(String input) {
+         var packs = ARCHIVES.decode(JsonParser.parseString(input));
+-        var result = new ArrayList<List<Object>>();
++        var result = new ArrayList<ViewerJson.File>();
+         for (var file : ResourceStack.visible(packs)) {
+             var source = file.value();
+-            result.add(List.of(source.pack(), file.path(), source.path()));
++            result.add(new ViewerJson.File(source.pack(), file.path(), source.path()));
+         }
+-        return ViewerJson.write(result);
++        return ViewerJson.FILE.list().encode(result).toString();
+     }
+ 
+     record Box(Vec3 position, Vec3 size, Vec3 pivot, Vec3 rotation, float inflate,
+                Map<Direction, Float[]> faces, Map<Direction, Float> turns, boolean boxUv,
+                Map<Direction, String> instances) {}
+     record SceneBone(String name, String parent, Vec3 pivot, GeometryBounds bounds, List<Box> boxes, List<List<BoneGeometry.Vertex>> polygons) {}
+-    record Scene(String name, Vec2 size, JsonObject bounds, JsonObject display, List<SceneBone> bones) {}
++    record Scene(String name, Vec2 size, JsonObject bounds,
++                 Map<String, ItemDisplayTransform> display, List<SceneBone> bones) {}
+ 
+     private static Box box(Cube cube) {
+         var uv = cube.getUvMap().clone();
+@@ -369,7 +371,7 @@ public final class Viewer {
+             if (bone.getGeometry().neverRender()) continue;
+             for (var mesh : bone.getGeometry().textureMeshes()) aliases.add(mesh.texture());
+         }
+-        return ViewerJson.write(aliases);
++        return JsonCodecs.STRING.elements().encode(aliases).toString();
+     }
+ 
+     /** The browser decodes the selected PNG. Only its opacity is needed for extrusion. */
+@@ -396,19 +398,17 @@ public final class Viewer {
+ 
+     @JSExport
+     public String scene() {
+-        var display = new JsonObject();
+-        selected.itemDisplayTransforms().forEach((key, transform) -> display.add(key, transform.toJava()));
+-        return ViewerJson.write(new Scene(selected.identifier(), selected.textureSize(),
+-                selected.visibleBounds(), display, selected.bones().stream()
++        return ViewerJson.SCENE.encode(new Scene(selected.identifier(), selected.textureSize(),
++                selected.visibleBounds(), selected.itemDisplayTransforms(), selected.bones().stream()
+                 .map(bone -> new SceneBone(bone.getName(), bone.getParent(), bone.getPivot(), GeometryBounds.cubes(List.of(bone)), boxes(bone),
+                         bone.getGeometry().neverRender() ? List.of() : bone.getGeometry().polygons(
+-                                selected.textureSize().getX(), selected.textureSize().getY(), 65536, 65536))).toList()));
++                                selected.textureSize().getX(), selected.textureSize().getY(), 65536, 65536))).toList())).toString();
+     }
+ 
+     @JSExport
+     public String select(String geometry, String pattern) {
+-        return ViewerJson.write(models.get(geometry).bones().stream().filter(b -> BoneMaterials.matches(pattern, b.getName()))
+-                .map(b -> b.getName()).toList());
++        return JsonCodecs.STRING.list().encode(models.get(geometry).bones().stream().filter(b -> BoneMaterials.matches(pattern, b.getName()))
++                .map(b -> b.getName()).toList()).toString();
+     }
+ 
+     @JSExport
+@@ -662,7 +662,7 @@ public final class Viewer {
+ 
+     @JSExport
+     public String blockSources(String geometry) {
+-        return ViewerJson.write(block(geometry).sources());
++        return ViewerJson.SOURCE.elements().encode(block(geometry).sources()).toString();
+     }
+ 
+     @JSExport
+@@ -706,7 +706,7 @@ public final class Viewer {
+         var parts = new ArrayList<Part>();
+         for (var item : source.toJavaMultiItemModel("item/preview")) {
+             item.materialTextures().putAll(materials);
+-            parts.add(new Part(item.toJson(), ViewerJson.tree(item.defaultTransformation())));
++            parts.add(new Part(item.toJson(), ViewerJson.TRANSFORM.encode(item.defaultTransformation())));
+         }
+         return PART.list().encode(parts).toString();
+     }
+diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/ViewerJson.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/ViewerJson.java
+index 81670cc3e83cde433203d7e2be9f61bad9abb5d1..33eaf80fa1192b88d444dc09d3881863f82ece59 100644
+--- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/ViewerJson.java
++++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/ViewerJson.java
+@@ -1,93 +1,141 @@
+ package net.pistonmaster.cubeconverter.demo;
+ 
+-import com.google.gson.JsonArray;
+-import com.google.gson.JsonElement;
+-import com.google.gson.JsonNull;
+-import com.google.gson.JsonObject;
+-import com.google.gson.JsonPrimitive;
++import net.pistonmaster.cubeconverter.codec.JsonCodec;
++import net.pistonmaster.cubeconverter.codec.JsonEncoder;
+ import net.pistonmaster.cubeconverter.converter.BlockExporter;
+ import net.pistonmaster.cubeconverter.data.bedrock.BedrockEntityOptions;
+ import net.pistonmaster.cubeconverter.model.element.BoneGeometry;
+ import net.pistonmaster.cubeconverter.model.element.GeometryBounds;
++import net.pistonmaster.cubeconverter.model.element.ItemDisplayTransform;
+ import net.pistonmaster.cubeconverter.resource.ActorMaterials;
++import net.pistonmaster.cubeconverter.util.element.Direction;
+ import net.pistonmaster.cubeconverter.util.element.Vec2;
+ import net.pistonmaster.cubeconverter.util.element.Vec3;
+ import net.pistonmaster.cubeconverter.util.minecraft.Transformation;
+ import org.joml.Quaternionf;
+ import org.joml.Vector3f;
+ 
++import java.util.Arrays;
+ import java.util.Map;
+ 
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.BOOLEAN;
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.FLOAT;
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.INT;
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.JSON;
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.STRING;
++
+ /** The studio's wire format. Keep member names stable even when TeaVM minifies Java fields. */
+ final class ViewerJson {
+     private ViewerJson() {}
+ 
+-    static String write(Object value) {
+-        return tree(value).toString();
+-    }
+-
+-    private static JsonObject object(Object... fields) {
+-        var result = new JsonObject();
+-        for (int i = 0; i < fields.length; i += 2) {
+-            if (fields[i + 1] != null) result.add((String) fields[i], tree(fields[i + 1]));
+-        }
+-        return result;
+-    }
+-
+-    static JsonElement tree(Object value) {
+-        if (value == null) return JsonNull.INSTANCE;
+-        if (value instanceof JsonElement json) return json;
+-        if (value instanceof String text) return new JsonPrimitive(text);
+-        if (value instanceof Boolean flag) return new JsonPrimitive(flag);
+-        if (value instanceof Number number) return new JsonPrimitive(number);
+-        if (value instanceof Map<?, ?> map) {
+-            var result = new JsonObject();
+-            map.forEach((key, item) -> {
+-                if (item != null) result.add(key.toString(), tree(item));
+-            });
+-            return result;
+-        }
+-        if (value instanceof Iterable<?> items) {
+-            var result = new JsonArray();
+-            for (var item : items) result.add(tree(item));
+-            return result;
+-        }
+-        if (value instanceof Object[] items) {
+-            var result = new JsonArray(items.length);
+-            for (var item : items) result.add(tree(item));
+-            return result;
+-        }
+-        if (value instanceof Vec2 v) return object("x", v.getX(), "y", v.getY());
+-        if (value instanceof Vec3 v) return object("x", v.getX(), "y", v.getY(), "z", v.getZ());
+-        if (value instanceof Vector3f v) return object("x", v.x(), "y", v.y(), "z", v.z());
+-        if (value instanceof Quaternionf v) return object("x", v.x(), "y", v.y(), "z", v.z(), "w", v.w());
+-        if (value instanceof Transformation v) return object("translation", v.translation(), "left", v.left(),
+-                "scale", v.scale(), "right", v.right());
+-        if (value instanceof GeometryBounds v) return object("minX", v.minX(), "minY", v.minY(), "minZ", v.minZ(),
+-                "maxX", v.maxX(), "maxY", v.maxY(), "maxZ", v.maxZ());
+-        if (value instanceof BoneGeometry.Vertex v) return object("position", v.position(), "normal", v.normal(),
+-                "u", v.u(), "v", v.v());
+-        if (value instanceof Viewer.Scene v) return object("name", v.name(), "size", v.size(), "bounds", v.bounds(),
+-                "display", v.display(), "bones", v.bones());
+-        if (value instanceof Viewer.SceneBone v) return object("name", v.name(), "parent", v.parent(),
+-                "pivot", v.pivot(), "bounds", v.bounds(), "boxes", v.boxes(), "polygons", v.polygons());
+-        if (value instanceof Viewer.Box v) return object("position", v.position(), "size", v.size(),
+-                "pivot", v.pivot(), "rotation", v.rotation(), "inflate", v.inflate(), "faces", v.faces(),
+-                "turns", v.turns(), "boxUv", v.boxUv(), "instances", v.instances());
+-        if (value instanceof ActorMaterials.Effective v) return object("vertexShader", v.vertexShader(),
+-                "fragmentShader", v.fragmentShader(), "depthFunction", v.depthFunction(), "defines", v.defines(),
+-                "states", v.states(), "blendSource", v.blendSource(), "blendDestination", v.blendDestination(),
+-                "verifiedFields", v.verifiedFields());
+-        if (value instanceof BedrockEntityOptions v) return object("itemBindings", v.itemBindings(),
+-                "soundEffects", v.soundEffects(), "particleEffects", v.particleEffects(),
+-                "particleEmitters", v.particleEmitters(), "enableAttachables", v.enableAttachables(),
+-                "hideArmor", v.hideArmor(), "heldItemIgnoresLighting", v.heldItemIgnoresLighting(),
+-                "queryableGeometry", v.queryableGeometry(), "minEngineVersion", v.minEngineVersion(),
+-                "spawnEgg", v.spawnEgg(), "heldItemScale", v.heldItemScale());
+-        if (value instanceof BedrockEntityOptions.SpawnEgg v) return object("baseColor", v.baseColor(),
+-                "overlayColor", v.overlayColor(), "texture", v.texture(), "textureIndex", v.textureIndex());
+-        if (value instanceof BlockExporter.Source v) return object("bone", v.bone(), "cube", v.cube(),
+-                "materials", v.materials());
+-        throw new IllegalArgumentException("Unsupported studio value: " + value.getClass().getName());
+-    }
++    record Sound(String name, float volume, float pitch) {}
++    record File(int pack, String path, String source) {}
++
++    static final JsonCodec<Sound> SOUND = JsonCodec.tuple(
++            STRING, Sound::name, FLOAT, Sound::volume, FLOAT, Sound::pitch, Sound::new);
++    static final JsonCodec<File> FILE = JsonCodec.tuple(
++            INT, File::pack, STRING, File::path, STRING, File::source, File::new);
++
++    private static final JsonEncoder<Float[]> UV = FLOAT.elements().contramap(Arrays::asList);
++    private static final JsonEncoder<Map<Direction, String>> MATERIALS = STRING.keyed(Direction::name);
++
++    private static final JsonEncoder<Vec2> SIZE = JsonEncoder.object(
++            FLOAT.field("x", Vec2::getX),
++            FLOAT.field("y", Vec2::getY));
++
++    private static final JsonEncoder<Vec3> POINT = JsonEncoder.object(
++            FLOAT.field("x", Vec3::getX),
++            FLOAT.field("y", Vec3::getY),
++            FLOAT.field("z", Vec3::getZ));
++
++    private static final JsonEncoder<Vector3f> VECTOR = JsonEncoder.object(
++            FLOAT.field("x", Vector3f::x),
++            FLOAT.field("y", Vector3f::y),
++            FLOAT.field("z", Vector3f::z));
++
++    private static final JsonEncoder<Quaternionf> ROTATION = JsonEncoder.object(
++            FLOAT.field("x", Quaternionf::x),
++            FLOAT.field("y", Quaternionf::y),
++            FLOAT.field("z", Quaternionf::z),
++            FLOAT.field("w", Quaternionf::w));
++
++    static final JsonEncoder<Transformation> TRANSFORM = JsonEncoder.object(
++            VECTOR.field("translation", Transformation::translation),
++            ROTATION.field("left", Transformation::left),
++            VECTOR.field("scale", Transformation::scale),
++            ROTATION.field("right", Transformation::right));
++
++    private static final JsonEncoder<GeometryBounds> BOUNDS = JsonEncoder.object(
++            FLOAT.field("minX", GeometryBounds::minX),
++            FLOAT.field("minY", GeometryBounds::minY),
++            FLOAT.field("minZ", GeometryBounds::minZ),
++            FLOAT.field("maxX", GeometryBounds::maxX),
++            FLOAT.field("maxY", GeometryBounds::maxY),
++            FLOAT.field("maxZ", GeometryBounds::maxZ));
++
++    private static final JsonEncoder<BoneGeometry.Vertex> VERTEX = JsonEncoder.object(
++            POINT.field("position", BoneGeometry.Vertex::position),
++            POINT.field("normal", BoneGeometry.Vertex::normal),
++            FLOAT.field("u", BoneGeometry.Vertex::u),
++            FLOAT.field("v", BoneGeometry.Vertex::v));
++
++    private static final JsonEncoder<Viewer.Box> BOX = JsonEncoder.object(
++            POINT.field("position", Viewer.Box::position),
++            POINT.field("size", Viewer.Box::size),
++            POINT.field("pivot", Viewer.Box::pivot),
++            POINT.field("rotation", Viewer.Box::rotation),
++            FLOAT.field("inflate", Viewer.Box::inflate),
++            UV.keyed(Direction::name).field("faces", Viewer.Box::faces),
++            FLOAT.keyed(Direction::name).field("turns", Viewer.Box::turns),
++            BOOLEAN.field("boxUv", Viewer.Box::boxUv),
++            MATERIALS.field("instances", Viewer.Box::instances));
++
++    private static final JsonEncoder<Viewer.SceneBone> BONE = JsonEncoder.object(
++            STRING.field("name", Viewer.SceneBone::name),
++            STRING.optionalField("parent", Viewer.SceneBone::parent),
++            POINT.field("pivot", Viewer.SceneBone::pivot),
++            BOUNDS.optionalField("bounds", Viewer.SceneBone::bounds),
++            BOX.elements().field("boxes", Viewer.SceneBone::boxes),
++            VERTEX.elements().elements().field("polygons", Viewer.SceneBone::polygons));
++
++    static final JsonEncoder<Viewer.Scene> SCENE = JsonEncoder.object(
++            STRING.field("name", Viewer.Scene::name),
++            SIZE.field("size", Viewer.Scene::size),
++            JSON.field("bounds", Viewer.Scene::bounds),
++            JSON.contramap(ItemDisplayTransform::toJava).map().field("display", Viewer.Scene::display),
++            BONE.elements().field("bones", Viewer.Scene::bones));
++
++    static final JsonEncoder<ActorMaterials.Effective> EFFECTIVE = JsonEncoder.object(
++            STRING.optionalField("vertexShader", ActorMaterials.Effective::vertexShader),
++            STRING.optionalField("fragmentShader", ActorMaterials.Effective::fragmentShader),
++            STRING.optionalField("depthFunction", ActorMaterials.Effective::depthFunction),
++            STRING.elements().field("defines", ActorMaterials.Effective::defines),
++            STRING.elements().field("states", ActorMaterials.Effective::states),
++            STRING.optionalField("blendSource", ActorMaterials.Effective::blendSource),
++            STRING.optionalField("blendDestination", ActorMaterials.Effective::blendDestination),
++            BOOLEAN.field("verifiedFields", ActorMaterials.Effective::verifiedFields));
++
++    private static final JsonEncoder<BedrockEntityOptions.SpawnEgg> EGG = JsonEncoder.object(
++            STRING.optionalField("baseColor", BedrockEntityOptions.SpawnEgg::baseColor),
++            STRING.optionalField("overlayColor", BedrockEntityOptions.SpawnEgg::overlayColor),
++            STRING.optionalField("texture", BedrockEntityOptions.SpawnEgg::texture),
++            INT.optionalField("textureIndex", BedrockEntityOptions.SpawnEgg::textureIndex));
++
++    static final JsonEncoder<BedrockEntityOptions> OPTIONS = JsonEncoder.object(
++            STRING.map().field("itemBindings", BedrockEntityOptions::itemBindings),
++            STRING.map().field("soundEffects", BedrockEntityOptions::soundEffects),
++            STRING.map().field("particleEffects", BedrockEntityOptions::particleEffects),
++            STRING.map().field("particleEmitters", BedrockEntityOptions::particleEmitters),
++            BOOLEAN.optionalField("enableAttachables", BedrockEntityOptions::enableAttachables),
++            BOOLEAN.optionalField("hideArmor", BedrockEntityOptions::hideArmor),
++            BOOLEAN.optionalField("heldItemIgnoresLighting", BedrockEntityOptions::heldItemIgnoresLighting),
++            STRING.optionalField("queryableGeometry", BedrockEntityOptions::queryableGeometry),
++            JSON.optionalField("minEngineVersion", BedrockEntityOptions::minEngineVersion),
++            EGG.optionalField("spawnEgg", BedrockEntityOptions::spawnEgg),
++            FLOAT.field("heldItemScale", BedrockEntityOptions::heldItemScale));
++
++    static final JsonEncoder<BlockExporter.Source> SOURCE = JsonEncoder.object(
++            STRING.field("bone", BlockExporter.Source::bone),
++            INT.field("cube", BlockExporter.Source::cube),
++            MATERIALS.field("materials", BlockExporter.Source::materials));
+ }
+diff --git a/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonCodec.java b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonCodec.java
+index 549e5c74e95c471d476b05e22d83edabee688c2f..5e4aefb9cafb8c9d980f709fcb024d633cada251 100644
+--- a/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonCodec.java
++++ b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonCodec.java
+@@ -13,7 +13,7 @@ import java.util.function.Predicate;
+ import java.util.function.Supplier;
+ import java.util.function.UnaryOperator;
+ 
+-public interface JsonCodec<T> extends Codec<JsonInput, JsonOutput, T>, JsonDecoder<T> {
++public interface JsonCodec<T> extends Codec<JsonInput, JsonOutput, T>, JsonDecoder<T>, JsonEncoder<T> {
+     static <T> JsonCodec<T> of(Encoder<JsonOutput, T> writer, JsonDecoder<T> reader) {
+         JsonDecoder<T> checked = JsonDecoder.of(reader::decode);
+         return new JsonCodec<>() {
+@@ -31,12 +31,6 @@ public interface JsonCodec<T> extends Codec<JsonInput, JsonOutput, T>, JsonDecod
+         };
+     }
+ 
+-    default JsonElement encode(T value) {
+-        var holder = new JsonElement[1];
+-        encode(new JsonOutput(element -> holder[0] = element, "$"), value);
+-        return holder[0];
+-    }
+-
+     /** Keep the authored object until a replacement is explicitly supplied. */
+     default JsonCodec<Preserved<T>> preserving(String... owned) {
+         String[] fields = owned.clone();
+@@ -161,24 +155,22 @@ public interface JsonCodec<T> extends Codec<JsonInput, JsonOutput, T>, JsonDecod
+     }
+ 
+     private JsonCodec<List<T>> sequence(JsonDecoder<List<T>> elements, SizeRange bounds) {
++        var writer = elements();
+         return of((out, values) -> {
+             bounds.check(values.size(), out.path());
+-            var array = new JsonArray();
+-            for (var value : values) encode(new JsonOutput(array::add, out.path() + "[" + array.size() + "]"), value);
+-            out.write(array);
++            writer.encode(out, values);
+         }, elements);
+     }
+ 
++    @Override
+     default JsonCodec<Map<String, T>> map() { return map(0, Integer.MAX_VALUE); }
+ 
+     default JsonCodec<Map<String, T>> map(int min, int max) {
+         var bounds = new SizeRange(min, max);
++        var writer = JsonEncoder.super.map();
+         return of((out, values) -> {
+             bounds.check(values.size(), out.path());
+-            var object = new JsonObject();
+-            values.forEach((key, value) ->
+-                    encode(new JsonOutput(element -> object.add(key, element), out.path() + "." + key), value));
+-            out.write(object);
++            writer.encode(out, values);
+         }, members(min, max));
+     }
+ 
+@@ -213,11 +205,7 @@ public interface JsonCodec<T> extends Codec<JsonInput, JsonOutput, T>, JsonDecod
+ 
+     @SafeVarargs
+     private static <T> JsonCodec<T> composite(JsonDecoder<T> reader, JsonField<T, ?>... fields) {
+-        return of((out, value) -> {
+-            var object = new JsonObject();
+-            for (var field : fields) field.write(object, out.path(), value);
+-            out.write(object);
+-        }, reader);
++        return of(JsonEncoder.object(fields), reader);
+     }
+ 
+     @SafeVarargs
+diff --git a/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonCodecs.java b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonCodecs.java
+index 45849590b8021528c83dc1d1d16493880d1cd542..694fc11c4d34a5c452cec7831683960b57caeb95 100644
+--- a/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonCodecs.java
++++ b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonCodecs.java
+@@ -77,6 +77,9 @@ public final class JsonCodecs {
+     public static final Numbers<Float> FLOAT = new Numbers<>(primitive("number", JsonPrimitive::isNumber,
+             JsonPrimitive::getAsFloat, JsonPrimitive::new).validate(Float::isFinite, "Expected finite number"));
+ 
++    public static final Numbers<Double> DOUBLE = new Numbers<>(primitive("number", JsonPrimitive::isNumber,
++            JsonPrimitive::getAsDouble, JsonPrimitive::new).validate(Double::isFinite, "Expected finite number"));
++
+     public static final JsonCodec<UUID> UUID_VALUE = STRING.comapFlatMap(text -> {
+         try {
+             return DecodeResult.success(UUID.fromString(text));
+diff --git a/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonDecoder.java b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonDecoder.java
+index 7dcb9efbc460821fa0048975d9a816b5de84d041..0a4c379e6c49ff69cab04716106cfb87b3d78efb 100644
+--- a/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonDecoder.java
++++ b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonDecoder.java
+@@ -63,6 +63,11 @@ public interface JsonDecoder<T> extends Decoder<JsonInput, T> {
+         };
+     }
+ 
++    /** Re-read on access so edits and mutable decoded values never leak between callers. */
++    default JsonDecoder<Supplier<T>> lazyField(String name, T fallback) {
++        return owner -> () -> owner.get(name, this, fallback);
++    }
++
+     default JsonDecoder<T> optional(String name) { return defaulted(name, null); }
+ 
+     default JsonDecoder<T> defaulted(String name, T fallback) {
+diff --git a/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonEncoder.java b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonEncoder.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..50d0efbefde39f56f62632da303146d27cb6c7d1
+--- /dev/null
++++ b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonEncoder.java
+@@ -0,0 +1,93 @@
++package net.pistonmaster.cubeconverter.codec;
++
++import com.google.gson.JsonArray;
++import com.google.gson.JsonElement;
++import com.google.gson.JsonObject;
++
++import java.util.Map;
++import java.util.Objects;
++import java.util.function.Function;
++import java.util.function.Predicate;
++
++/** A projection to JSON, including formats that have no inverse. */
++@FunctionalInterface
++public interface JsonEncoder<T> extends Encoder<JsonOutput, T> {
++    default JsonElement encode(T value) {
++        var holder = new JsonElement[1];
++        encode(new JsonOutput(element -> holder[0] = element, "$"), value);
++        return holder[0];
++    }
++
++    default <U> JsonEncoder<U> contramap(Function<U, T> project) {
++        return (out, value) -> encode(out, project.apply(value));
++    }
++
++    interface Field<O> {
++        void write(JsonObject target, String path, O owner);
++
++        default Field<O> when(Predicate<O> include) {
++            return (target, path, owner) -> {
++                if (include.test(owner)) write(target, path, owner);
++            };
++        }
++    }
++
++    default <O> Field<O> field(String name, Function<O, ? extends T> getter) {
++        return (target, path, owner) -> encode(
++                new JsonOutput(value -> target.add(name, value), path + "." + name), getter.apply(owner));
++    }
++
++    default <O> Field<O> optionalField(String name, Function<O, ? extends T> getter) {
++        return defaultField(name, getter, null);
++    }
++
++    default <O> Field<O> defaultField(String name, Function<O, ? extends T> getter, T fallback) {
++        return (target, path, owner) -> {
++            T value = getter.apply(owner);
++            if (!Objects.equals(value, fallback))
++                encode(new JsonOutput(json -> target.add(name, json), path + "." + name), value);
++        };
++    }
++
++    /** Fields are applied in declaration order, so explicit fields can override preserved extras. */
++    default <O> Field<O> inline(Function<O, ? extends T> getter) {
++        return (target, path, owner) -> encode(new JsonOutput(json -> {
++            if (!(json instanceof JsonObject fields)) throw new CodecException(path, "Expected an object");
++            fields.entrySet().forEach(entry -> target.add(entry.getKey(), entry.getValue()));
++        }, path), getter.apply(owner));
++    }
++
++    @SafeVarargs
++    static <T> JsonEncoder<T> object(Field<T>... fields) {
++        var schema = fields.clone();
++        return (out, value) -> {
++            var object = new JsonObject();
++            for (var field : schema) field.write(object, out.path(), value);
++            out.write(object);
++        };
++    }
++
++    default JsonEncoder<Iterable<? extends T>> elements() {
++        return (out, values) -> {
++            var array = new JsonArray();
++            for (var value : values) encode(new JsonOutput(array::add, out.path() + "[" + array.size() + "]"), value);
++            out.write(array);
++        };
++    }
++
++    default JsonEncoder<Map<String, T>> map() {
++        return keyed(Function.identity());
++    }
++
++    default <K> JsonEncoder<Map<K, T>> keyed(Function<K, String> keyName) {
++        return (out, values) -> {
++            var object = new JsonObject();
++            values.forEach((key, value) -> {
++                String name = keyName.apply(key);
++                if (object.has(name)) throw new CodecException(out.path(), "Duplicate key " + name);
++                encode(new JsonOutput(element -> object.add(name, element), out.path() + "." + name), value);
++            });
++            out.write(object);
++        };
++    }
++}
+diff --git a/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonField.java b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonField.java
+index 93a3895b70ae1e9369ee7a7c06a8c4e422f97c89..e01dd577e2a0573f07536a4c2562445ca246c1a9 100644
+--- a/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonField.java
++++ b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonField.java
+@@ -8,7 +8,7 @@ import java.util.function.Function;
+ import java.util.function.Supplier;
+ 
+ /** Canonical names take precedence. Only the canonical name is written. */
+-public final class JsonField<T, V> {
++public final class JsonField<T, V> implements JsonEncoder.Field<T> {
+     private final String name;
+     private final JsonCodec<V> codec;
+     private final Function<T, V> getter;
+@@ -29,7 +29,12 @@ public final class JsonField<T, V> {
+     }
+ 
+     public static <T, V> JsonField<T, V> field(String name, JsonCodec<V> codec, Function<T, V> getter) {
+-        return new JsonField<>(name, codec, getter, null, false, List.of(), false);
++        return new JsonField<>(Objects.requireNonNull(name), codec, getter, null, false, List.of(), false);
++    }
++
++    /** Decode a fragment against the enclosing object and merge its fields on output. */
++    public static <T, V> JsonField<T, V> inline(JsonCodec<V> codec, Function<T, V> getter) {
++        return new JsonField<>(null, codec, getter, null, false, List.of(), false);
+     }
+ 
+     public JsonField<T, V> aliases(String... names) {
+@@ -54,6 +59,7 @@ public final class JsonField<T, V> {
+     }
+ 
+     V read(JsonInput input) {
++        if (name == null) return codec.decode(input);
+         String key = name;
+         if (!input.has(key)) {
+             for (String alias : aliases) if (input.has(alias)) {
+@@ -75,7 +81,12 @@ public final class JsonField<T, V> {
+         }
+     }
+ 
+-    void write(JsonObject target, String path, T owner) {
++    @Override
++    public void write(JsonObject target, String path, T owner) {
++        if (name == null) {
++            codec.inline(getter).write(target, path, owner);
++            return;
++        }
+         V value = getter.apply(owner);
+         if (omitDefault && Objects.equals(value, fallback.get())) return;
+         codec.encode(new JsonOutput(element -> target.add(name, element), path + "." + name), value);
+diff --git a/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/Timeline.java b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/Timeline.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5955cc09dcc54efab98aeb541673f7789e00e424
+--- /dev/null
++++ b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/Timeline.java
+@@ -0,0 +1,61 @@
++package net.pistonmaster.cubeconverter.codec;
++
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.List;
++import java.util.function.BiFunction;
++
++/** Sort by numeric time without discarding spellings or reordering equal-time entries. */
++public final class Timeline {
++    private Timeline() {}
++
++    private enum Layout { ORDERED, EVENTS, FRAMES }
++    private record Entry(String key, float time, JsonInput value) {}
++
++    public static <V, T> JsonDecoder<List<T>> ordered(JsonDecoder<Float> keys, JsonDecoder<V> values,
++                                                       JsonDecoder.KeyedEntry<Float, V, T> entry) {
++        return decoder(keys, (key, time) -> values.map(value -> entry.create(key, time, value)),
++                Layout.ORDERED, Integer.MAX_VALUE, Float.POSITIVE_INFINITY);
++    }
++
++    @FunctionalInterface
++    public interface AtTime<T> {
++        JsonDecoder<T> at(float time);
++    }
++
++    public static <T> JsonDecoder<List<T>> events(JsonDecoder<Float> keys, AtTime<T> event, int limit, float maxTime) {
++        return decoder(keys, (key, time) -> event.at(time), Layout.EVENTS, limit, maxTime);
++    }
++
++    public static <T> JsonDecoder<List<T>> frames(JsonDecoder<Float> keys, AtTime<T> frame, int limit, float maxTime) {
++        return decoder(keys, (key, time) -> frame.at(time), Layout.FRAMES, limit, maxTime);
++    }
++
++    private static <T> JsonDecoder<List<T>> decoder(JsonDecoder<Float> keys,
++            BiFunction<String, Float, JsonDecoder<T>> schema, Layout layout,
++            int limit, float maxTime) {
++        var entries = JsonCodecs.INPUT.keyedEntries(keys, Entry::new);
++        return in -> {
++            if (in.object().size() > limit) throw in.expected("at most " + limit + " times");
++            var sorted = new ArrayList<>(entries.decode(in));
++            sorted.sort(Comparator.comparingDouble(Entry::time));
++            var result = new ArrayList<T>();
++            Entry previous = null;
++            for (var entry : sorted) {
++                var value = entry.value;
++                if (entry.time > maxTime) throw value.expected("time at most " + maxTime);
++                if (layout == Layout.FRAMES && previous != null && Float.compare(previous.time, entry.time) == 0)
++                    throw value.expected("unique time");
++                previous = entry;
++                var decoder = schema.apply(entry.key, entry.time);
++                if (layout == Layout.EVENTS && value.value().isJsonArray()) {
++                    result.addAll(decoder.list(0, limit - result.size()).decode(value));
++                } else {
++                    if (result.size() >= limit) throw value.expected("at most " + limit + " entries");
++                    result.add(decoder.decode(value));
++                }
++            }
++            return List.copyOf(result);
++        };
++    }
++}
+diff --git a/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/BoneGeometry.java b/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/BoneGeometry.java
+index 90b640170c77090f77c6a62606a4b3d09f98d4b8..14a94acdb23c1439c66cdfd46285b386b5ce56e2 100644
+--- a/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/BoneGeometry.java
++++ b/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/BoneGeometry.java
+@@ -13,6 +13,7 @@ import java.util.ArrayList;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
++import java.util.function.Supplier;
+ 
+ /** Non-cuboid geometry in the bone's authored model space. */
+ public final class BoneGeometry {
+@@ -22,6 +23,7 @@ public final class BoneGeometry {
+                               Vec3 localPivot, boolean usePixelDepth) {}
+ 
+     private final JsonObject fields = new JsonObject();
++    private final JsonInput input = JsonInput.root(fields);
+ 
+     public void read(JsonObject bone) {
+         for (String key : List.of("locators", "poly_mesh", "texture_meshes", "binding", "render_group_id", "reset", "neverRender")) {
+@@ -29,10 +31,17 @@ public final class BoneGeometry {
+         }
+     }
+ 
+-    public boolean neverRender() {
+-        final JsonElement value = fields.get("neverRender");
+-        return value != null && value.isJsonPrimitive() && value.getAsBoolean();
+-    }
++    private static final JsonDecoder<Boolean> FLAG = in -> in.required().isJsonPrimitive() && in.value().getAsBoolean();
++    private final Supplier<Boolean> hidden = FLAG.lazyField("neverRender", false).decode(input);
++    private final Supplier<Boolean> reset = FLAG.lazyField("reset", false).decode(input);
++    private final Supplier<String> binding = JsonCodecs.TEXT.lazyField("binding", null).decode(input);
++    private final Supplier<Integer> renderGroup = JsonCodecs.INT.lazyField("render_group_id", null).decode(input);
++
++    public boolean neverRender() { return hidden.get(); }
++    public boolean reset() { return reset.get(); }
++    public String binding() { return binding.get(); }
++    public Integer renderGroupId() { return renderGroup.get(); }
++    public boolean hasPolygonMesh() { return fields.has("poly_mesh"); }
+ 
+     public JsonObject toJson() {
+         return fields.deepCopy();
+@@ -42,28 +51,33 @@ public final class BoneGeometry {
+             new Locator(GeometryCodecs.VEC3.decode(in), Vec3.zero(), false)).when(JsonElement::isJsonArray,
+             in -> new Locator(vector(in, "offset"), vector(in, "rotation"), in.flag("ignore_inherited_scale")));
+ 
+-    public Map<String, Locator> locators() {
+-        if (!(fields.get("locators") instanceof JsonObject source)) return new LinkedHashMap<>();
+-        return new LinkedHashMap<>(LOCATOR.members(key -> source.get(key) instanceof JsonArray
+-                || source.get(key) instanceof JsonObject).decode(source, "$.locators"));
++    private static final JsonDecoder<Supplier<Map<String, Locator>>> LOCATORS = LOCATOR
++            .membersWhere(value -> value.isJsonArray() || value.isJsonObject())
++            .when(JsonElement::isJsonObject, in -> Map.of())
++            .lazyField("locators", Map.of());
++    private final Supplier<Map<String, Locator>> locators = LOCATORS.decode(input);
++
++    public Map<String, Locator> locators() { return new LinkedHashMap<>(locators.get()); }
++
++    private static JsonDecoder<TextureMesh> textureMesh(boolean pixelDepth) {
++        return JsonCodecs.STRING.map(name -> new TextureMesh(name, Vec3.zero(), Vec3.zero(),
++                new Vec3(1, 1, 1), Vec3.zero(), pixelDepth)).when(
++                value -> value.isJsonPrimitive() && value.getAsJsonPrimitive().isString(),
++                in -> new TextureMesh(in.get("texture", JsonCodecs.TEXT), vector(in, "position"), vector(in, "rotation"),
++                        scale(in), vector(in, "local_pivot"), in.has("use_pixel_depth") ? in.flag("use_pixel_depth") : pixelDepth));
++    }
++
++    private static Vec3 scale(JsonInput in) {
++        var scale = in.raw("scale");
++        return scale != null && (scale.isJsonArray() || scale.isJsonPrimitive())
++                ? in.get("scale", GeometryCodecs.UNIFORM_VEC3) : new Vec3(1, 1, 1);
+     }
+ 
+     public List<TextureMesh> textureMeshes() { return textureMeshes(false); }
+ 
+     public List<TextureMesh> textureMeshes(boolean defaultPixelDepth) {
+-        if (!(fields.get("texture_meshes") instanceof JsonArray meshes)) return new ArrayList<>();
+-        JsonDecoder<TextureMesh> mesh = in -> {
+-            boolean shorthand = in.value().isJsonPrimitive() && in.value().getAsJsonPrimitive().isString();
+-            var data = shorthand ? JsonInput.root(new JsonObject()) : in;
+-            var scale = data.raw("scale");
+-
+-            return new TextureMesh(shorthand ? JsonCodecs.STRING.decode(in) : data.get("texture", JsonCodecs.TEXT),
+-                    vector(data, "position"), vector(data, "rotation"),
+-                    scale != null && (scale.isJsonArray() || scale.isJsonPrimitive())
+-                            ? data.get("scale", GeometryCodecs.UNIFORM_VEC3) : new Vec3(1, 1, 1),
+-                    vector(data, "local_pivot"), data.has("use_pixel_depth") ? data.flag("use_pixel_depth") : defaultPixelDepth);
+-        };
+-        return new ArrayList<>(mesh.list().decode(meshes, "$.texture_meshes"));
++        if (!(fields.get("texture_meshes") instanceof JsonArray)) return new ArrayList<>();
++        return new ArrayList<>(input.list("texture_meshes", textureMesh(defaultPixelDepth)));
+     }
+ 
+     private static Vec3 vector(JsonInput in, String key) {
+@@ -76,7 +90,7 @@ public final class BoneGeometry {
+     }
+ 
+     public List<List<Vertex>> polygons(float width, float height, int maxVertices, int maxFaces) {
+-        if (!(fields.get("poly_mesh") instanceof JsonObject source)) return List.of();
+-        return PolygonMesh.read(source, width, height, maxVertices, maxFaces).polygons();
++        if (!(fields.get("poly_mesh") instanceof JsonObject)) return List.of();
++        return input.get("poly_mesh", PolygonMesh.decoder(width, height, maxVertices, maxFaces)).polygons();
+     }
+ }
+diff --git a/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/PolygonMesh.java b/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/PolygonMesh.java
+index 975affd0c033fa486f33712367058252b247a1b0..300bba24ecabf64d7e398c8e8987412ccf38b4d6 100644
+--- a/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/PolygonMesh.java
++++ b/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/PolygonMesh.java
+@@ -1,10 +1,10 @@
+ package net.pistonmaster.cubeconverter.model.element;
+ 
+ import com.google.gson.JsonArray;
+-import com.google.gson.JsonElement;
+ import com.google.gson.JsonObject;
+-import com.google.gson.JsonPrimitive;
++import net.pistonmaster.cubeconverter.codec.JsonCodec;
+ import net.pistonmaster.cubeconverter.codec.JsonDecoder;
++import net.pistonmaster.cubeconverter.codec.JsonEncoder;
+ import net.pistonmaster.cubeconverter.codec.JsonInput;
+ import net.pistonmaster.cubeconverter.model.element.BoneGeometry.Vertex;
+ import net.pistonmaster.cubeconverter.util.element.Vec3;
+@@ -12,148 +12,136 @@ import net.pistonmaster.cubeconverter.util.element.Vec3;
+ import java.util.ArrayList;
+ import java.util.List;
+ 
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.BOOLEAN;
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.DOUBLE;
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.INT;
++import static net.pistonmaster.cubeconverter.codec.JsonCodecs.STRING;
++
+ /** A validated indexed mesh with normalized UVs and independent attribute buffers. */
+ public final class PolygonMesh {
+-    private static final List<String> FIELDS = List.of("positions", "normals", "uvs");
+-    private final JsonObject data;
++    private record Vector(double x, double y, double z) {
++        Vec3 vector() { return new Vec3((float) x, (float) y, (float) z); }
++    }
++
++    private record UV(double u, double v) {}
++    private record Index(int position, int normal, int uv) {
++        Index offset(Index base) {
++            return new Index(position + base.position, normal + base.normal, uv + base.uv);
++        }
++    }
++
++    private static final JsonCodec<Double> COMPONENT = DOUBLE.validate(n -> Float.isFinite(n.floatValue()), "finite mesh vector");
++    private static final JsonCodec<Vector> VECTOR = JsonCodec.tuple(
++            COMPONENT, Vector::x, COMPONENT, Vector::y, COMPONENT, Vector::z, Vector::new);
++    private static final JsonCodec<UV> UV_PAIR = JsonCodec.tuple(DOUBLE, UV::u, DOUBLE, UV::v, UV::new);
++    private static final JsonCodec<Index> INDEX = indices(INT, INT, INT);
+ 
+-    private PolygonMesh(JsonObject data) {
+-        this.data = data;
++    private static JsonCodec<Index> indices(JsonCodec<Integer> position, JsonCodec<Integer> normal, JsonCodec<Integer> uv) {
++        return JsonCodec.tuple(position, Index::position, normal, Index::normal, uv, Index::uv, Index::new);
++    }
++
++    private static final JsonEncoder<PolygonMesh> MESH = JsonEncoder.object(
++            BOOLEAN.field("normalized_uvs", mesh -> true),
++            VECTOR.list().field("positions", mesh -> mesh.positions),
++            VECTOR.list().field("normals", mesh -> mesh.normals),
++            UV_PAIR.list().field("uvs", mesh -> mesh.uvs),
++            INDEX.list(3, 4).list().field("polys", mesh -> mesh.faces));
++
++    private final List<Vector> positions;
++    private final List<Vector> normals;
++    private final List<UV> uvs;
++    private final List<List<Index>> faces;
++
++    private PolygonMesh(List<Vector> positions, List<Vector> normals, List<UV> uvs, List<List<Index>> faces) {
++        this.positions = positions;
++        this.normals = normals;
++        this.uvs = uvs;
++        this.faces = faces;
+     }
+ 
+     public static PolygonMesh read(JsonObject source, float width, float height, int maxVertices, int maxFaces) {
+-        boolean normalized = source.has("normalized_uvs") && source.get("normalized_uvs").getAsBoolean();
+-        if (!normalized && (!(width > 0 && height > 0) || !Float.isFinite(width) || !Float.isFinite(height)))
+-            throw new IllegalArgumentException("Invalid mesh texture size");
+-        JsonDecoder<int[]> sizes = in -> {
+-            int[] counts = new int[FIELDS.size()];
+-            for (int i = 0; i < counts.length; i++) {
+-                var field = in.field(FIELDS.get(i));
+-                counts[i] = field.array().size();
+-                if (counts[i] > maxVertices) throw field.expected("at most " + maxVertices + " vertices");
+-            }
+-            return counts;
++        return decoder(width, height, maxVertices, maxFaces).decode(source);
++    }
++
++    static JsonDecoder<PolygonMesh> decoder(float width, float height, int maxVertices, int maxFaces) {
++        return in -> {
++            boolean normalized = in.flag("normalized_uvs");
++            if (!normalized && (!(width > 0 && height > 0) || !Float.isFinite(width) || !Float.isFinite(height)))
++                throw in.expected("valid mesh texture size");
++            // Validate all three index spaces before copying the attribute buffers.
++            var counts = new Index(count(in.field("positions"), maxVertices), count(in.field("normals"), maxVertices),
++                    count(in.field("uvs"), maxVertices));
++            var faces = polygons(in.field("polys"), counts, maxFaces);
++            var uv = UV_PAIR.map(pair -> normalized ? pair : new UV(pair.u / width, pair.v / height))
++                    .validate(pair -> Float.isFinite((float) pair.u) && Float.isFinite((float) pair.v), "finite mesh UV");
++            return new PolygonMesh(in.list("positions", VECTOR), in.list("normals", VECTOR), in.list("uvs", uv), faces);
+         };
+-        // Check the layout against all three buffers before allocating normalized copies.
+-        var faces = sizes.<JsonArray>flatMap(counts -> in -> polygons(in.field("polys"), counts, maxFaces)).decode(source);
+-        var result = new JsonObject();
+-        result.addProperty("normalized_uvs", true);
+-        for (String field : FIELDS) {
+-            var values = source.getAsJsonArray(field);
+-            result.add(field, buffer(values, field.equals("uvs"), normalized, width, height));
+-        }
+-        result.add("polys", faces);
+-        return new PolygonMesh(result);
+     }
+ 
+-    private static JsonArray buffer(JsonArray values, boolean uv, boolean normalized, float width, float height) {
+-        var buffer = new JsonArray(values.size());
+-        for (var entry : values) {
+-            if (!(entry instanceof JsonArray vector) || vector.size() != (uv ? 2 : 3))
+-                throw new IllegalArgumentException("Invalid mesh vector");
+-            var copy = new JsonArray(vector.size());
+-            for (int i = 0; i < vector.size(); i++) {
+-                double value = number(vector.get(i));
+-                if (uv && !normalized) value /= i == 0 ? width : height;
+-                if (!Float.isFinite((float) value)) throw new IllegalArgumentException("Non-finite mesh vector");
+-                copy.add(value);
+-            }
+-            buffer.add(copy);
+-        }
+-        return buffer;
++    private static int count(JsonInput field, int limit) {
++        int size = field.array().size();
++        if (size > limit) throw field.expected("at most " + limit + " vertices");
++        return size;
++    }
++
++    private static JsonCodec<Integer> index(int size, String name) {
++        return INT.validate(i -> i >= 0 && i < size, "valid " + name + " index");
+     }
+ 
+-    private static JsonArray polygons(JsonInput layout, int[] counts, int maxFaces) {
+-        if (layout.value() instanceof JsonArray faces) {
+-            if (faces.size() > maxFaces) throw layout.expected("at most " + maxFaces + " faces");
+-            for (int i = 0; i < faces.size(); i++) validateFace(layout.index(i), counts);
+-            return faces.deepCopy();
++    private static List<List<Index>> polygons(JsonInput layout, Index counts, int maxFaces) {
++        if (layout.value() instanceof JsonArray) {
++            var corner = indices(index(counts.position, "positions"), index(counts.normal, "normals"), index(counts.uv, "uvs"));
++            return corner.list(3, 4).list(0, maxFaces).decode(layout);
+         }
+-        if (!(layout.value() instanceof JsonPrimitive name)) throw layout.expected("polygon layout");
+-        int stride = switch (name.getAsString()) {
++        int stride = switch (STRING.decode(layout)) {
+             case "tri_list" -> 3;
+             case "quad_list" -> 4;
+             default -> throw layout.expected("tri_list or quad_list");
+         };
+-        if (counts[0] != counts[1] || counts[0] != counts[2] || counts[0] % stride != 0 || counts[0] / stride > maxFaces)
++        int size = counts.position;
++        if (size != counts.normal || size != counts.uv || size % stride != 0 || size / stride > maxFaces)
+             throw layout.expected("matching polygon buffers");
+-        var polygons = new JsonArray(counts[0] / stride);
+-        for (int i = 0; i < counts[0]; i += stride) {
+-            var face = new JsonArray(stride);
+-            for (int v = i; v < i + stride; v++) {
+-                var indices = new JsonArray(3);
+-                for (int axis = 0; axis < 3; axis++) indices.add(v);
+-                face.add(indices);
+-            }
+-            polygons.add(face);
+-        }
+-        return polygons;
+-    }
+-
+-    private static void validateFace(JsonInput face, int[] counts) {
+-        int corners = face.array().size();
+-        if (corners != 3 && corners != 4) throw face.expected("triangle or quad");
+-        for (int i = 0; i < corners; i++) {
+-            var corner = face.index(i);
+-            if (corner.array().size() != counts.length) throw corner.expected("three indices");
+-            for (int axis = 0; axis < counts.length; axis++) {
+-                var field = corner.index(axis);
+-                double index = number(field.value());
+-                if (index != (int) index || index < 0 || index >= counts[axis])
+-                    throw field.expected("valid " + FIELDS.get(axis) + " index");
+-            }
++        var faces = new ArrayList<List<Index>>(size / stride);
++        for (int i = 0; i < size; i += stride) {
++            var face = new ArrayList<Index>(stride);
++            for (int v = i; v < i + stride; v++) face.add(new Index(v, v, v));
++            faces.add(face);
+         }
++        return faces;
+     }
+ 
+-    private static double number(JsonElement value) {
+-        if (value instanceof JsonPrimitive scalar && scalar.isNumber()) return scalar.getAsDouble();
+-        throw new IllegalArgumentException("Expected a number");
++    private static <T> List<T> concat(List<T> first, List<T> second) {
++        var result = new ArrayList<T>(first.size() + second.size());
++        result.addAll(first);
++        result.addAll(second);
++        return result;
+     }
+ 
+     public PolygonMesh join(PolygonMesh other, int maxVertices, int maxFaces) {
+-        var offsets = new int[3];
+-        for (int i = 0; i < 3; i++) {
+-            String field = FIELDS.get(i);
+-            offsets[i] = data.getAsJsonArray(field).size();
+-            if ((long) offsets[i] + other.data.getAsJsonArray(field).size() > maxVertices)
+-                throw new IllegalArgumentException("Too many vertices");
+-        }
+-        if ((long) data.getAsJsonArray("polys").size() + other.data.getAsJsonArray("polys").size() > maxFaces)
+-            throw new IllegalArgumentException("Too many faces");
+-        var result = toJson();
+-        for (String field : FIELDS) result.getAsJsonArray(field).addAll(other.data.getAsJsonArray(field).deepCopy());
+-        for (var element : other.data.getAsJsonArray("polys")) {
+-            var face = element.getAsJsonArray().deepCopy();
+-            for (var corner : face) {
+-                var indices = corner.getAsJsonArray();
+-                for (int i = 0; i < 3; i++) indices.set(i, new JsonPrimitive(indices.get(i).getAsInt() + offsets[i]));
+-            }
+-            result.getAsJsonArray("polys").add(face);
+-        }
+-        return new PolygonMesh(result);
++        if ((long) positions.size() + other.positions.size() > maxVertices
++                || (long) normals.size() + other.normals.size() > maxVertices
++                || (long) uvs.size() + other.uvs.size() > maxVertices)
++            throw new IllegalArgumentException("Too many vertices");
++        if ((long) faces.size() + other.faces.size() > maxFaces) throw new IllegalArgumentException("Too many faces");
++        var offsets = new Index(positions.size(), normals.size(), uvs.size());
++        var joined = new ArrayList<>(faces);
++        for (var face : other.faces) joined.add(face.stream().map(index -> index.offset(offsets)).toList());
++        return new PolygonMesh(concat(positions, other.positions), concat(normals, other.normals), concat(uvs, other.uvs), joined);
+     }
+ 
+-    public JsonObject toJson() {
+-        return data.deepCopy();
+-    }
++    public JsonObject toJson() { return MESH.encode(this).getAsJsonObject(); }
+ 
+     public List<List<Vertex>> polygons() {
+-        final List<List<Vertex>> result = new ArrayList<>();
+-        for (var polygon : data.getAsJsonArray("polys")) {
+-            var vertices = new ArrayList<Vertex>();
+-            for (var corner : polygon.getAsJsonArray()) {
+-                var indices = corner.getAsJsonArray();
+-                vertices.add(vertex(data, indices.get(0).getAsInt(), indices.get(1).getAsInt(), indices.get(2).getAsInt()));
++        var result = new ArrayList<List<Vertex>>(faces.size());
++        for (var face : faces) {
++            var vertices = new ArrayList<Vertex>(face.size());
++            for (var index : face) {
++                UV uv = uvs.get(index.uv);
++                vertices.add(new Vertex(positions.get(index.position).vector(), normals.get(index.normal).vector(),
++                        (float) uv.u, (float) uv.v));
+             }
+             result.add(vertices);
+         }
+         return result;
+     }
+-
+-    private static Vertex vertex(JsonObject mesh, int position, int normal, int uv) {
+-        final JsonArray coords = mesh.getAsJsonArray("uvs").get(uv).getAsJsonArray();
+-        return new Vertex(new Vec3(mesh.getAsJsonArray("positions").get(position).getAsJsonArray()),
+-                new Vec3(mesh.getAsJsonArray("normals").get(normal).getAsJsonArray()),
+-                coords.get(0).getAsFloat(), coords.get(1).getAsFloat());
+-    }
+ }
+diff --git a/model-json/src/main/java/net/pistonmaster/cubeconverter/util/element/UVMap.java b/model-json/src/main/java/net/pistonmaster/cubeconverter/util/element/UVMap.java
+index a0257f2e0acd10900f97eea1f426e37c53496259..a10a78a2f1dd16f49bd5a5d49408652b15e160d2 100644
+--- a/model-json/src/main/java/net/pistonmaster/cubeconverter/util/element/UVMap.java
++++ b/model-json/src/main/java/net/pistonmaster/cubeconverter/util/element/UVMap.java
+@@ -7,6 +7,7 @@ import lombok.Getter;
+ import net.pistonmaster.cubeconverter.codec.GeometryCodecs;
+ import net.pistonmaster.cubeconverter.codec.JsonCodecs;
+ import net.pistonmaster.cubeconverter.codec.JsonDecoder;
++import net.pistonmaster.cubeconverter.codec.JsonEncoder;
+ import net.pistonmaster.cubeconverter.util.minecraft.UVUtil;
+ 
+ import java.util.Arrays;
+@@ -140,6 +141,30 @@ public final class UVMap {
+         box = resized.box;
+     }
+ 
++    private static final JsonEncoder<Face> FACE = JsonEncoder.object(
++            GeometryCodecs.VEC2.field("uv", Face::origin),
++            GeometryCodecs.VEC2.field("uv_size", Face::size),
++            JsonCodecs.FLOAT.optionalField("uv_rotation", Face::rotation),
++            JsonCodecs.STRING.optionalField("material_instance", Face::material));
++
++    private static final JsonEncoder<Map<Direction, Face>> FACES = FACE.keyed(side -> side.name().toLowerCase(Locale.ROOT));
++
++    /** Keep box origins intact so a second export does not mirror expanded faces again. */
++    public static final JsonEncoder<UVMap> ENCODER = (out, layout) -> {
++        Vec2 origin = layout.boxOrigin();
++        if (origin != null) GeometryCodecs.VEC2.encode(out, origin);
++        else FACES.encode(out, layout.authoredFaces().faceDefinitions());
++    };
++
++    private Map<Direction, Face> faceDefinitions() {
++        var faces = new EnumMap<Direction, Face>(Direction.class);
++        uvMap.forEach((side, uv) -> {
++            if (uv != null) faces.put(side, new Face(new Vec2(uv[0], uv[1]), new Vec2(uv[2] - uv[0], uv[3] - uv[1]),
++                    materialInstances.get(side), uvRotation.get(side)));
++        });
++        return faces;
++    }
++
+     private record Face(Vec2 origin, Vec2 size, String material, Float rotation) {
+         Float[] bounds() {
+             return new Float[]{origin.getX(), origin.getY(), origin.getX() + size.getX(), origin.getY() + size.getY()};
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/BoneGeometryTest.java b/src/test/java/net/pistonmaster/cubeconverter/BoneGeometryTest.java
+index e9791edff93b1959898345d5e97436d268fb9b90..53bad6094e83fa0bd2f176e2c5049f0bcfa434d2 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/BoneGeometryTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/BoneGeometryTest.java
+@@ -1,5 +1,8 @@
+ package net.pistonmaster.cubeconverter;
+ 
++import com.google.gson.JsonParser;
++import net.pistonmaster.cubeconverter.model.element.BoneGeometry;
++import net.pistonmaster.cubeconverter.model.element.PolygonMesh;
+ import net.pistonmaster.cubeconverter.model.impl.bedrock.BedrockGeometryModel;
+ import net.pistonmaster.cubeconverter.util.element.Direction;
+ import org.junit.jupiter.api.Test;
+@@ -78,4 +81,40 @@ class BoneGeometryTest {
+         assertEquals(90F, face.getUvRotation().get(Direction.UP));
+         assertEquals(4F, face.getUvMap().get(Direction.UP)[2]);
+     }
++
++    @Test
++    void joiningUnequalBuffersRebasesEveryIndexAndPreservesPrecision() {
++        var source = JsonParser.parseString("""
++                {"positions":[[0.123456789,0,0],[1,0,0],[0,1,0]],"normals":[[0,0,1]],"uvs":[[0,0],[4,2]],
++                 "polys":[[[0,0,1],[1,0,0],[2,0,1]]]}
++                """).getAsJsonObject();
++        var mesh = PolygonMesh.read(source, 8, 8, 3, 1);
++        var joined = mesh.join(mesh, 6, 2);
++        var saved = joined.toJson();
++        assertEquals(0.123456789, saved.getAsJsonArray("positions").get(3).getAsJsonArray().get(0).getAsDouble());
++        assertEquals(JsonParser.parseString("[3,1,3]"), saved.getAsJsonArray("polys").get(1).getAsJsonArray().get(0));
++        assertEquals(.5F, PolygonMesh.read(saved, 16, 16, 6, 2).polygons().get(1).get(0).u());
++        assertThrows(IllegalArgumentException.class, () -> mesh.join(mesh, 5, 2));
++        assertThrows(IllegalArgumentException.class, () -> mesh.join(mesh, 6, 1));
++    }
++
++    @Test
++    void lazyBonePropertiesFollowEditsAndDeferMalformedMeshErrors() {
++        var bone = new BoneGeometry();
++        bone.read(JsonParser.parseString("""
++                {"poly_mesh":{},"binding":"q.item_slot","texture_meshes":["icon"],"reset":true,"render_group_id":2}
++                """).getAsJsonObject());
++        assertTrue(bone.hasPolygonMesh());
++        assertEquals("q.item_slot", bone.binding());
++        assertTrue(bone.reset());
++        assertEquals(2, bone.renderGroupId());
++        assertTrue(bone.textureMeshes(true).get(0).usePixelDepth());
++        assertFalse(bone.textureMeshes(false).get(0).usePixelDepth());
++        bone.read(JsonParser.parseString("""
++                {"binding":"q.other","reset":false}
++                """).getAsJsonObject());
++        assertEquals("q.other", bone.binding());
++        assertFalse(bone.reset());
++        assertThrows(IllegalArgumentException.class, () -> bone.polygons(16, 16));
++    }
+ }
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/codec/CodecTest.java b/src/test/java/net/pistonmaster/cubeconverter/codec/CodecTest.java
+index 3fce70056bd20b633fef6ee5a35b1aaa4ac25602..f7e728ebc746f1c4ef353b9607a06e96092e438d 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/codec/CodecTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/codec/CodecTest.java
+@@ -4,6 +4,7 @@ import com.google.gson.JsonNull;
+ import com.google.gson.JsonObject;
+ import com.google.gson.JsonParser;
+ import net.pistonmaster.cubeconverter.animation.AnimationController;
++import net.pistonmaster.cubeconverter.animation.AnimationEvents;
+ import net.pistonmaster.cubeconverter.animation.BoneTrackReader;
+ import net.pistonmaster.cubeconverter.animation.Expression;
+ import net.pistonmaster.cubeconverter.model.element.ItemDisplayTransform;
+@@ -191,4 +192,31 @@ class CodecTest {
+         var error = assertThrows(CodecException.class, () -> BedrockGeometryParser.parse(document));
+         assertEquals("$.minecraft:geometry[1].item_display_transforms.gui.scale", error.diagnostic().path());
+     }
++
++    @Test
++    void inlineFragmentsShareTheParentPathAndOmitDefaults() {
++        record Size(int width, int height) {}
++        record Image(String name, Size size) {}
++        var size = JsonCodec.object(INT.fieldOf("width", Size::width),
++                INT.fieldOf("height", Size::height).defaulted(1), Size::new);
++        var image = JsonCodec.object(STRING.fieldOf("name", Image::name),
++                JsonField.inline(size, Image::size), Image::new);
++        var input = json("""
++                {"name":"layer","width":4}
++                """);
++        assertEquals(input, image.encode(image.decode(input)));
++        input.addProperty("height", "bad");
++        assertEquals("$.height", assertThrows(CodecException.class, () -> image.decode(input)).diagnostic().path());
++    }
++
++    @Test
++    void eventGroupsShareOneBudgetAndKeepEqualTimeOrder() {
++        var input = json("""
++                {"timeline":{"2":"end","1.0":["a","b"],"1":"c"}}
++                """);
++        var events = AnimationEvents.read(input, false, 4, 2);
++        assertEquals(List.of("a", "b", "c", "end"), events.scripts().stream().map(AnimationEvents.Script::source).toList());
++        assertThrows(CodecException.class, () -> AnimationEvents.read(input, false, 3, 2));
++        assertThrows(CodecException.class, () -> AnimationEvents.read(input, false, 4, 1));
++    }
+ }
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/particle/ParticleTest.java b/src/test/java/net/pistonmaster/cubeconverter/particle/ParticleTest.java
+index b17e3fcbfad99d9f462b86a7a5bd8444658cbd3f..6bf41ffa031fc9fd8dfd66229a0250fe61c8b4c3 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/particle/ParticleTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/particle/ParticleTest.java
+@@ -89,4 +89,14 @@ class ParticleTest {
+         curves.apply(variables);
+         assertEquals(Map.of("a", .5F, "b", .5F, "c", 2F), variables);
+     }
++
++    @Test
++    void curveAliasesConflictBeforeAnyHostCodeRuns() {
++        var input = JsonParser.parseString("""
++                {"v.Speed":{"type":"linear","nodes":["q.start",1]},
++                 "VARIABLE.speed":{"type":"linear","nodes":[0,1]}}
++                """);
++        assertThrows(IOException.class, () -> ParticleCurves.read(input,
++                (source, fallback) -> fail("Compiled invalid document"), name -> fail("Bound invalid document")));
++    }
+ }
