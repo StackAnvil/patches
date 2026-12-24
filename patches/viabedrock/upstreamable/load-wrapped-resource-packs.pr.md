@@ -1,7 +1,7 @@
 <!-- full-pr-body -->
 On a Galaxite lobby join, all 21 packs had a directory above the manifest. ViaBedrock looked only at the archive root and rejected every pack. It also read the server’s subpack choice without using it during conversion.
 
-This uses [CubeConverter 2.9.1](https://github.com/AlexProgrammerDE/CubeConverter/releases/tag/2.9.1) to find the pack root, overlay the selected subpack and order dependencies. A root manifest wins. If there is no root manifest, exactly one nested manifest must exist. An unknown subpack falls back to the base files. Missing dependencies outside the server stack are ignored, and cycles are rejected.
+This uses [CubeConverter 2.9.2](https://github.com/AlexProgrammerDE/CubeConverter/releases/tag/2.9.2) to find the pack root, overlay the selected subpack and read resources in server order. A root manifest wins. If there is no root manifest, exactly one nested manifest must exist. An unknown subpack falls back to the base files. Dependencies never reorder the server stack, even when two packs depend on each other.
 
 CubeConverter’s optional `vv-pack-io` module reads the ZIP central directory, validates entry sizes and checksums, and decrypts files listed in `contents.json` with the server-supplied key and content ID. ViaBedrock still downloads the archive, reports missing files and caches the complete pack before selecting a variant.
 
@@ -11,7 +11,7 @@ This removes twelve definition classes. Callers use `ResourcePackStorage.resourc
 
 When two packs define the same geometry identifier, the higher pack wins even if one model uses the legacy format and the other uses the modern format. The entity and attachable exporters ask CubeConverter for the geometry and texture pairs they use. Both exporters skip variants with missing or unreadable textures, empty geometry or coordinates that cannot fit a Java model. Attachable keys match item lookup, so a usable default model takes priority and an incomplete one leaves the item icon available. For custom entities, CubeConverter runs pre-animation before selecting models. Entities with a Java mapping still use the Java renderer.
 
-Item, entity and attachable exports use the color layer from Bedrock texture sets. A reference resolves inside the pack that defines the set, even when a higher pack contains an image with the same filename. A uniform RGBA color becomes a one-pixel PNG. ViaBedrock validates the whole material before using its color. A corrupt normal map or an invalid channel count leaves the ordinary texture available. If the preferred image is corrupt, ViaBedrock tries other formats in the same pack, so a broken TGA can fall back to a valid PNG.
+Item, entity and attachable exports use the color layer from Bedrock texture sets. A reference resolves inside the pack that defines the set, even when a higher pack contains an image with the same filename. A uniform RGBA color becomes a one-pixel PNG. Missing or corrupt normal, height and material maps leave the color visible. A corrupt winning image no longer exposes a different format or a lower pack. Incomplete fog distances leave the fallback color in place, and invalid gameplay components no longer hide item icons.
 
 Glyph conversion uses CubeConverter’s character rows and cell heights. This covers lowercase filenames and the last Unicode bitmap page. Unreadable pages are skipped, so a broken sheet cannot stop pack conversion. Directory packs use the same file view as archives. The optional `image-io` module decodes PNG, JPEG and TGA images on demand and can reuse the original PNG bytes.
 
@@ -19,7 +19,7 @@ Glyph conversion uses CubeConverter’s character rows and cell heights. This co
 
 ## Verification
 
-I ran `build` and `validateMappings` against the published 2.9.1 JitPack artifacts. The mapping tools now use the main runtime classpath so they can load the ZIP reader’s dependencies. StackAnvil regression tests cover Java entity priority, attachable lookup, language lookup, raw translation bytes, item icons, cooldown overrides, texture set references and uniform colors with transparency.
+I ran `build` and `validateMappings` against the published 2.9.2 JitPack artifacts. The mapping tools now use the main runtime classpath so they can load the ZIP reader’s dependencies. StackAnvil regression tests cover Java entity priority, attachable lookup, language lookup, raw translation bytes, item icons, cooldown overrides, texture set references and uniform colors with transparency.
 
 The captures below compare main with the earlier 2.6.2 revision of this PR. For both builds I used the same [upstream Bedrock add-on](https://github.com/ViaVersionAddons/viafabricplus-bedrock/tree/12606c82813f8e12152c760d5ae6ccad31ea5c60) with only the dependency configuration changed. I started each join with an empty pack cache and accepted the server packs.
 
@@ -35,6 +35,6 @@ The captures below compare main with the earlier 2.6.2 revision of this PR. For 
 | --- | --- |
 | ![CubeCraft on main with the EggWars and Bed Wars signs and lobby models](https://github.com/user-attachments/assets/53ebfe2b-2189-48e9-b1c7-1803579cc206) | ![The same CubeCraft signs and models with CubeConverter 2.6.2](https://github.com/user-attachments/assets/44391583-953e-4d88-9610-a44e36b0e4b8) |
 
-I ran the regression tests separately in StackAnvil and checked synthetic encrypted packs in CubeConverter with both Gson variants. Fixtures cover wrapped archives, ambiguous manifests, client `.mcpack` edits, subpack fallback, dependency order, versioned entity overrides, sound playback and model selection. I also converted synthetic packs with missing textures, corrupt images, empty models and overflowing cube coordinates. The exported ZIPs retained the item icon and valid alternate models. Separate fixtures combined malformed atlas entries, corrupt glyph pages and invalid normal maps. Valid icons and glyphs survived, and the ordinary texture replaced the invalid material.
+I ran the regression tests separately in StackAnvil and checked synthetic encrypted packs in CubeConverter with both Gson variants. Fixtures cover wrapped archives, ambiguous manifests, client `.mcpack` edits, subpack fallback, server priority and cyclic dependencies, versioned entity overrides, sound playback and model selection. I also converted synthetic packs with missing textures, corrupt images, empty models and overflowing cube coordinates. The exported ZIPs retained the item icon and valid alternate models. Separate fixtures combined malformed atlas entries, corrupt glyph pages and invalid normal maps. Valid icons and glyphs survived, and the material color remained visible.
 
 Created with GPT-6.3 Astra in Codex.
