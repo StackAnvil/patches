@@ -1,7 +1,7 @@
 <!-- full-pr-body -->
 On a Galaxite lobby join, all 21 packs had a directory above the manifest. ViaBedrock looked only at the archive root and rejected every pack. It also read the server’s subpack choice without using it during conversion.
 
-This uses [CubeConverter 2.9.2](https://github.com/AlexProgrammerDE/CubeConverter/releases/tag/2.9.2) to find the pack root, overlay the selected subpack and read resources in server order. A root manifest wins. If there is no root manifest, exactly one nested manifest must exist. An unknown subpack falls back to the base files. Dependencies never reorder the server stack, even when two packs depend on each other.
+This uses [CubeConverter 2.9.3](https://github.com/AlexProgrammerDE/CubeConverter/releases/tag/2.9.3) to find the pack root, overlay the selected subpack and read resources in server order. A root manifest wins. If there is no root manifest, exactly one nested manifest must exist. If the server omits the subpack name or sends an unknown name, ViaBedrock selects a variant for the memory tier it reports at login. Dependencies never reorder the server stack, even when two packs depend on each other.
 
 CubeConverter’s optional `vv-pack-io` module reads the ZIP central directory, validates entry sizes and checksums, and decrypts files listed in `contents.json` with the server-supplied key and content ID. ViaBedrock still downloads the archive, reports missing files and caches the complete pack before selecting a variant.
 
@@ -19,7 +19,9 @@ Glyph conversion uses CubeConverter’s character rows and cell heights. This co
 
 ## Verification
 
-I ran `build` and `validateMappings` against the published 2.9.2 JitPack artifacts. The mapping tools now use the main runtime classpath so they can load the ZIP reader’s dependencies. StackAnvil regression tests cover Java entity priority, attachable lookup, language lookup, raw translation bytes, item icons, cooldown overrides, texture set references and uniform colors with transparency.
+I compared four local server stacks with Bedrock 1.26.70.3. The client used the requested subpack when it existed and chose a default for empty and unknown names. When two versions shared a UUID, both contributed resources and the first stack entry won conflicts. The client accepted the string icon name `"42"` and ignored the number `42`.
+
+I ran `build` and `validateMappings` against the published 2.9.3 JitPack artifacts. The mapping tools now use the main runtime classpath so they can load the ZIP reader’s dependencies. StackAnvil regression tests cover Java entity priority, attachable lookup, language lookup, raw translation bytes, item icons, cooldown overrides, texture set references and uniform colors with transparency.
 
 The captures below compare main with the earlier 2.6.2 revision of this PR. For both builds I used the same [upstream Bedrock add-on](https://github.com/ViaVersionAddons/viafabricplus-bedrock/tree/12606c82813f8e12152c760d5ae6ccad31ea5c60) with only the dependency configuration changed. I started each join with an empty pack cache and accepted the server packs.
 
