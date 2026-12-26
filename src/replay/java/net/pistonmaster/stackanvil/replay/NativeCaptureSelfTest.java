@@ -442,7 +442,7 @@ public final class NativeCaptureSelfTest {
                 packs.accept(6, info);
             } finally { info.release(); }
             byte[] first = archives.get("1.0.0");
-            for (String rejected : List.of(id.toString(), UUID.randomUUID().toString(), id + "_3.0.0", "invalid", "invalid_1.0.0")) {
+            for (String rejected : List.of(id.toString(), UUID.randomUUID().toString(), id + "_3.0.0", id + "_", "invalid", "invalid_1.0.0")) {
                 rejectPackIdentity(() -> describePack(packs, rejected, first));
                 rejectPackIdentity(() -> deliverPack(packs, rejected, first));
             }
