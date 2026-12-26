@@ -1,0 +1,3 @@
+Run Bedrock address resolution before default-order callbacks can cancel the lookup. [Wurst's resolver](https://github.com/Wurst-Imperium/Wurst7/blob/d59644b8ca2b15486e5e864d70663abe4b404199/src/main/java/net/wurstclient/mixin/ServerNameResolverMixin.java) returns a Java DNS or SRV result whenever Wurst is enabled. That can discard a NetherNet address. Ordinary Java lookups still fall through.
+
+Verified with Minecraft 26.4.1 and Fabric Loader 0.20.1 in an isolated transformation fixture. The fixture used Wurst's resolver source with a stub for its enabled flag. Wurst ran first before the change. With the earlier injection order, the Bedrock callback ran first in both mixin configuration orders. This checks callback order only. No live server join was tested.
