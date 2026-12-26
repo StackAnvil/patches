@@ -4,4 +4,4 @@ Deliver destination chunks immediately before the teleport. Check that the new v
 
 ## Local regression coverage
 
-`LevelChunkBiomePacketTest`, `ChunksAheadOfCenterTest`
+`ChunksAheadOfCenterTest`

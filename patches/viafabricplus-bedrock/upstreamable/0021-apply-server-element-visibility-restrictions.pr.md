@@ -29,7 +29,7 @@ Leaving the ViaProxy world clears all restrictions.
 A remote disconnect from the direct route also clears them.
 
 Armor and status-effect icons were absent during the initial Java fixture, despite native visibility.
-The [core effect correction](../../viabedrock/upstreamable/0082-preserve-status-icons-independently-of-particles.pr.md) restores the status icon independently of particles.
+The [core effect correction](https://github.com/ViaVersionAddons/ViaBedrock/pull/539) restores the status icon independently of particles.
 Direct and ViaProxy comparisons now hide and reset this icon without removing its active effect.
 The missing baseline armor meter still prevents a visible comparison for the armor hook.
 Air, vehicle health, contextual jump bars, and spectator rendering still need native comparisons.
