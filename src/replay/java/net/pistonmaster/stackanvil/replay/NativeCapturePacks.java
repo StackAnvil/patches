@@ -2,6 +2,7 @@ package net.pistonmaster.stackanvil.replay;
 
 import com.google.gson.*;
 import io.netty.buffer.ByteBuf;
+import net.pistonmaster.cubeconverter.resource.PackManifest;
 import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
 import net.raphimc.viabedrock.api.resourcepack.content.ZipContent;
 import net.raphimc.viabedrock.protocol.types.BedrockTypes;
@@ -19,7 +20,7 @@ import java.util.concurrent.*;
 final class NativeCapturePacks implements AutoCloseable {
     private static final int MAX_PACK_BYTES = 256 * 1024 * 1024;
     private final Path directory;
-    private final Map<ResourcePack.Key, Pack> packs = new LinkedHashMap<>();
+    private final Map<PackManifest.Id, Pack> packs = new LinkedHashMap<>();
     private final List<CompletableFuture<Void>> downloads = new ArrayList<>();
     private long allocated;
     private boolean closed;
@@ -27,16 +28,16 @@ final class NativeCapturePacks implements AutoCloseable {
     private volatile Throwable failure;
 
     private static final class Pack {
-        final ResourcePack.Key key;
+        final PackManifest.Id key;
         final byte[] contentKey;
         final String contentId;
-        String selection = "";
+        String selection;
         byte[] bytes;
         byte[] expectedHash;
         int chunkSize;
         BitSet received;
         ResourcePack parsed;
-        Pack(ResourcePack.Key key, byte[] contentKey, String contentId) {
+        Pack(PackManifest.Id key, byte[] contentKey, String contentId) {
             this.key = key; this.contentKey = contentKey; this.contentId = contentId;
         }
     }
@@ -73,7 +74,7 @@ final class NativeCapturePacks implements AutoCloseable {
             String contentId = BedrockTypes.STRING.read(input);
             input.skipBytes(3);
             String cdn = BedrockTypes.STRING.read(input);
-            Pack pack = new Pack(new ResourcePack.Key(id, version), contentKey, contentId);
+            Pack pack = new Pack(new PackManifest.Id(id, version), contentKey, contentId);
             if (packs.putIfAbsent(pack.key, pack) != null) throw new IOException("Duplicate pack identity");
             JsonObject key = new JsonObject();
             key.addProperty("id", id.toString()); key.addProperty("version", version);
@@ -109,7 +110,7 @@ final class NativeCapturePacks implements AutoCloseable {
         int count = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(input);
         if (count < 0 || count > 256) throw new IOException("Invalid pack stack");
         for (int i = 0; i < count; i++) {
-            ResourcePack.Key key = new ResourcePack.Key(UUID.fromString(BedrockTypes.STRING.read(input)), BedrockTypes.STRING.read(input));
+            PackManifest.Id key = new PackManifest.Id(UUID.fromString(BedrockTypes.STRING.read(input)), BedrockTypes.STRING.read(input));
             String selection = BedrockTypes.STRING.read(input);
             Pack pack = packs.get(key);
             if (pack != null) {
@@ -121,8 +122,8 @@ final class NativeCapturePacks implements AutoCloseable {
 
     private Pack get(String name) throws IOException {
         if (name.contains("_")) {
-            final ResourcePack.Key key;
-            try { key = ResourcePack.Key.fromString(name); }
+            final PackManifest.Id key;
+            try { key = PackManifest.Id.parse(name); }
             catch (IllegalArgumentException invalid) { throw new IOException("Invalid downloaded pack identity", invalid); }
             Pack pack = packs.get(key);
             if (pack == null) throw new IOException("Unknown downloaded pack");
@@ -130,7 +131,7 @@ final class NativeCapturePacks implements AutoCloseable {
         }
         Pack match = null;
         for (Pack pack : packs.values()) {
-            if (!pack.key.id().toString().equalsIgnoreCase(name)) continue;
+            if (!pack.key.uuid().toString().equalsIgnoreCase(name)) continue;
             if (match != null) throw new IOException("Ambiguous downloaded pack identity");
             match = pack;
         }
@@ -184,10 +185,9 @@ final class NativeCapturePacks implements AutoCloseable {
     }
 
     private void export(Pack pack) throws IOException {
-        var manifest = pack.parsed.content().getJson("manifest.json");
-        // Hive sends display labels in the stack even when the manifest has no subpacks.
-        String selection = manifest.has("subpacks") && !manifest.getAsJsonArray("subpacks").isEmpty() ? pack.selection : "";
-        PrivateFiles.write(directory.resolve(pack.key + ".mcpack"), pack.parsed.selectSubpack(selection).content().toZip());
+        // Until the stack arrives, export the original files. An empty stack selection requests automatic selection.
+        ResourcePack selected = pack.selection == null ? pack.parsed : pack.parsed.selectSubpack(pack.selection);
+        PrivateFiles.write(directory.resolve(pack.key + ".mcpack"), selected.content().toZip());
     }
 
     @Override public void close() throws Exception {
