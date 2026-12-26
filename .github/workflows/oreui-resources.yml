@@ -1,0 +1,73 @@
+name: Prepare OreUI shaping engines
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  reuse:
+    runs-on: ubuntu-24.04
+    outputs:
+      restored: ${{ steps.upload.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check native inputs against the requested tag and the latest published release
+        id: inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          # Compare the native tree, build driver and platform matrix without fetching history.
+          inputs=(native/oreui-shaper src/oreui-shaper.ts .github/workflows/oreui-shaper.yml)
+          matches() {
+            [[ "$1" =~ ^stack-v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+              git fetch --no-tags --depth=1 --filter=blob:none origin "refs/tags/$1" &&
+              git diff --quiet --no-renames HEAD FETCH_HEAD -- "${inputs[@]}"
+          }
+          if [[ -n "$RELEASE_TAG" ]] && ! matches "$RELEASE_TAG"; then
+            echo "::error::Existing release tag must have the same native inputs as this workflow"
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$RUNNER_TEMP/latest.json" &&
+             matches "$(jq -r .tag_name "$RUNNER_TEMP/latest.json")"; then
+            echo "matched=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.inputs.outputs.matched == 'true'
+        with:
+          no-cache: true
+      - name: Verify the published add-on and all six embedded engines
+        if: steps.inputs.outputs.matched == 'true'
+        id: restore
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset=$(jq -e -c '[.assets[] | select(.name | startswith("viafabricplus-bedrock-") and endswith(".jar"))] | select(length == 1) | .[0]' "$RUNNER_TEMP/latest.json")
+          id=$(jq -er '.id | numbers' <<< "$asset")
+          digest=$(jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$"))' <<< "$asset")
+          jar="$RUNNER_TEMP/addon.jar"
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$jar"
+          echo "${digest#sha256:}  $jar" | sha256sum --check
+          bun install --frozen-lockfile
+          bun scripts/restore-oreui.ts "$jar" "$RUNNER_TEMP/engines"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.restore.outcome == 'success'
+        id: upload
+        with:
+          name: oreui-shaper-reused
+          path: ${{ runner.temp }}/engines/
+          if-no-files-found: error
+
+  native:
+    needs: reuse
+    if: needs.reuse.outputs.restored != 'true'
+    uses: ./.github/workflows/oreui-shaper.yml

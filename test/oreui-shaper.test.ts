@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { restoreOreUi } from "../scripts/restore-oreui.ts";
 import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
 import {
   hostOreUiShaperPlatform,
@@ -177,6 +178,9 @@ test("release packaging requires all engines and preserves their exact resources
   const artifact = join(first.directory, "addon.jar");
   await writeFile(artifact, assetZip(files));
   await verifyEmbeddedOreUiShaper(artifact, first.directory, undefined, all);
+  const restored = join(first.directory, "restored");
+  await restoreOreUi(artifact, restored);
+  await verifyEmbeddedOreUiShaper(artifact, restored, undefined, all);
   const selected = `${oreUiShaperResource}/windows-arm64/stackanvil_oreui_harfbuzz.dll`;
   const original = files.get(selected)!;
   files.delete(selected);
@@ -184,11 +188,13 @@ test("release packaging requires all engines and preserves their exact resources
   await expect(
     verifyEmbeddedOreUiShaper(artifact, first.directory, undefined, all),
   ).rejects.toThrow(selected);
+  await expect(restoreOreUi(artifact, join(first.directory, "missing"))).rejects.toThrow(selected);
   files.set(selected, Buffer.from("stale build"));
   await writeFile(artifact, assetZip(files));
   await expect(
     verifyEmbeddedOreUiShaper(artifact, first.directory, undefined, all),
   ).rejects.toThrow(selected);
+  await expect(restoreOreUi(artifact, join(first.directory, "corrupt"))).rejects.toThrow("checksum");
   files.set(selected, original);
   files.set(`${oreUiShaperResource}/extra.dll`, Buffer.from("untracked"));
   await writeFile(artifact, assetZip(files));
