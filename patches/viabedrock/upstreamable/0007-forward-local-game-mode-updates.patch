@@ -3,9 +3,10 @@ From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Sun, 18 Oct 2026 16:55:33 +0200
 Subject: [PATCH] fix(players): refresh local and inherited game modes
 
-Bedrock can update the local actor before it appears in the player list.
-Resolve that actor by its StartGame unique ID so Java receives the mode
-event and can open the correct inventory.
+Bedrock 1.26.70.3 checks the player list and resolves a live player before
+applying UpdatePlayerGameType, including for the local player. Ignore
+updates for unloaded actors and stale actor IDs so they cannot change
+the profile cache or trigger a local mode event.
 
 Retain remote game types from spawn and player updates. A world-default
 change must refresh inheriting Java profiles even outside render distance;
@@ -22,10 +23,18 @@ local profile recreated as Survival before the first explicit mode event.
 Keep the remote fallback and identity cache unchanged.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index fa6f3adc0e7a10d81f88c6783b704280bed69e77..c1bfbe148b6c3e3f46f14d85b528b79b6926d925 100644
+index fa6f3adc0e7a10d81f88c6783b704280bed69e77..5785b6f1cc52f335e75085be59c520dc6ebdcc71 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-@@ -208,8 +208,24 @@ public final class ClientPlayerPackets {
+@@ -30,6 +30,7 @@ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
+ import net.raphimc.viabedrock.api.util.BitSets;
+ import net.raphimc.viabedrock.api.util.EnumUtil;
+ import net.raphimc.viabedrock.api.util.MathUtil;
+@@ -208,8 +209,24 @@ public final class ClientPlayerPackets {
              protected void register() {
                  handler(wrapper -> {
                      wrapper.cancel();
@@ -52,29 +61,39 @@ index fa6f3adc0e7a10d81f88c6783b704280bed69e77..c1bfbe148b6c3e3f46f14d85b528b79b
                  });
                  handler(CLIENT_PLAYER_GAME_MODE_INFO_UPDATE);
                  handler(CLIENT_PLAYER_GAME_MODE_UPDATE);
-@@ -225,18 +241,26 @@ public final class ClientPlayerPackets {
+@@ -217,7 +234,7 @@ public final class ClientPlayerPackets {
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_PLAYER_GAME_TYPE, ClientboundPackets26_4.PLAYER_INFO_UPDATE, wrapper -> {
+             final GameSessionStorage gameSession = wrapper.user().get(GameSessionStorage.class);
+-            final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
++            final EntityTracker tracker = wrapper.user().get(EntityTracker.class);
+             final PlayerListStorage playerList = wrapper.user().get(PlayerListStorage.class);
+ 
+             final GameType gameType = GameType.getByValue(wrapper.read(BedrockTypes.VAR_INT), GameType.Undefined); // game type
+@@ -225,18 +242,27 @@ public final class ClientPlayerPackets {
              wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // tick
  
              final Pair<UUID, String> playerListEntry = playerList.getPlayer(entityUniqueId);
 -            if (playerListEntry == null) {
-+            // The local actor can receive game mode updates without a player list entry.
-+            final boolean localPlayer = entityUniqueId == clientPlayer.abilities().entityUniqueId()
-+                || (playerListEntry != null && playerListEntry.key().equals(clientPlayer.javaUuid()));
-+            if (playerListEntry == null && !localPlayer) {
++            if (playerListEntry == null || !(tracker.getEntityByUid(entityUniqueId) instanceof PlayerEntity player)
++                    || !player.javaUuid().equals(playerListEntry.key())) {
                  wrapper.cancel();
                  return;
              }
+ 
++            final ClientPlayerEntity clientPlayer = tracker.getClientPlayer();
++            final boolean localPlayer = player == clientPlayer;
 +            if (localPlayer) {
 +                clientPlayer.setGameType(gameType);
 +            } else {
-+                playerList.setGameType(playerListEntry.key(), entityUniqueId, gameType);
++                playerList.setGameType(player.javaUuid(), entityUniqueId, gameType);
 +            }
- 
++
              wrapper.write(Types.PROFILE_ACTIONS_ENUM1_21_4, BitSets.create(8, PlayerInfoUpdateAction.UPDATE_GAME_MODE)); // actions
              wrapper.write(Types.VAR_INT, 1); // length
 -            wrapper.write(Types.UUID, playerListEntry.key()); // uuid
 -            wrapper.write(Types.VAR_INT, GameTypeRewriter.getEffectiveGameMode(gameType, gameSession.getLevelGameType()).ordinal()); // game mode
-+            wrapper.write(Types.UUID, localPlayer ? clientPlayer.javaUuid() : playerListEntry.key()); // uuid
++            wrapper.write(Types.UUID, player.javaUuid()); // uuid
 +            wrapper.write(Types.VAR_INT, localPlayer ? clientPlayer.javaGameMode().ordinal()
 +                : GameTypeRewriter.getEffectiveGameMode(gameType, gameSession.getLevelGameType()).ordinal()); // game mode
  
@@ -260,10 +279,10 @@ index 0000000000000000000000000000000000000000..a26eb005d087f458eb3433d00c84ec9c
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2cfe06e9f43beb5eb31bdf588ba79c0b24c78ec0
+index 0000000000000000000000000000000000000000..72056974b427016f85820143cae10b8e98c8d7cc
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,371 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -302,6 +321,7 @@ index 0000000000000000000000000000000000000000..2cfe06e9f43beb5eb31bdf588ba79c0b
 +import io.netty.channel.Channel;
 +import net.raphimc.viabedrock.ViaManagerOverride;
 +import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
++import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
 +import com.viaversion.viaversion.api.platform.providers.ViaProviders;
 +import net.raphimc.viabedrock.protocol.model.SkinData;
 +import net.raphimc.viabedrock.protocol.provider.SkinProvider;
@@ -329,10 +349,23 @@ index 0000000000000000000000000000000000000000..2cfe06e9f43beb5eb31bdf588ba79c0b
 +final class PlayerGameTypePacketTest {
 +
 +    @Test
-+    void remoteUpdatesRetainRawInheritanceOutsideRenderDistance() throws Exception {
++    void remoteUpdatesRequireTheListedPlayerToBeLoaded() throws Exception {
 +        final var fixture = new Fixture();
 +        final var players = fixture.players;
 +        final UUID remote = UUID.randomUUID();
++        players.addPlayer(remote, 20, remote.toString());
++        players.setGameType(remote, 20, GameType.Adventure);
++        assertTrue(fixture.updatePlayer(20, GameType.Creative).isCancelled());
++        assertEquals(GameMode.ADVENTURE, players.getJavaGameMode(remote, GameType.Survival));
++
++        final var tracker = fixture.user.get(EntityTracker.class);
++        tracker.addEntity(new PlayerEntity(fixture.user, 200, tracker.getNextJavaEntityId(), remote,
++                new PlayerAbilities(20, (byte) 0, (byte) 0)), false);
++        players.addPlayer(remote, 21, remote.toString());
++        final UUID replacement = UUID.randomUUID();
++        players.addPlayer(replacement, 20, replacement.toString());
++        assertTrue(fixture.updatePlayer(20, GameType.Creative).isCancelled());
++        players.removePlayer(replacement);
 +        players.addPlayer(remote, 20, remote.toString());
 +
 +        for (final var mode : new GameType[]{GameType.Creative, GameType.Default, GameType.Spectator, GameType.Undefined}) {
@@ -381,7 +414,17 @@ index 0000000000000000000000000000000000000000..2cfe06e9f43beb5eb31bdf588ba79c0b
 +    }
 +
 +    @Test
-+    void localUpdatesWithoutListEntriesKeepInheritanceAndTheGameModeEvent() throws Exception {
++    void unlistedLocalPlayersKeepTheirGameMode() throws Exception {
++        final var fixture = new Fixture();
++        fixture.players.removePlayer(fixture.local.javaUuid());
++        fixture.local.setGameType(GameType.Creative);
++        assertTrue(fixture.updatePlayer(10, GameType.Spectator).isCancelled());
++        assertEquals(GameMode.CREATIVE, fixture.local.javaGameMode());
++        assertTrue(fixture.sent.isEmpty());
++    }
++
++    @Test
++    void listedLocalUpdatesKeepInheritanceAndTheGameModeEvent() throws Exception {
 +        final var fixture = new Fixture();
 +        final var packet = fixture.updatePlayer(10, GameType.Default);
 +        assertFalse(packet.isCancelled());
@@ -470,6 +513,7 @@ index 0000000000000000000000000000000000000000..2cfe06e9f43beb5eb31bdf588ba79c0b
 +            this.storage.put(EntityTracker.class, tracker);
 +            this.local = tracker.addEntity(new ClientPlayerEntity(this.user, 100, UUID.randomUUID(),
 +                    new PlayerAbilities(10, (byte) 0, (byte) 0)), false);
++            this.players.addPlayer(this.local.javaUuid(), 10, "local");
 +        }
 +
 +        private PacketWrapper updatePlayer(final long uniqueId, final GameType gameType) throws Exception {

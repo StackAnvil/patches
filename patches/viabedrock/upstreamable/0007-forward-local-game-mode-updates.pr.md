@@ -1,31 +1,8 @@
 <!-- full-pr-body -->
-Forward local game-mode updates even before the local actor has a player-list entry, using its StartGame unique ID. Keep the local profile and game-mode event updates on their existing path.
+Keep the local player's game mode when Bedrock refreshes the player list. Previously, a refresh could show a Creative player as Survival in Java.
 
-Retain remote game types from spawn and player updates so world-default changes refresh inherited modes, including stale spectator state outside render distance. Preserve those modes across list refreshes, clear them on removal or actor replacement, and include the effective mode when re-adding a profile. Only send remote updates when the effective Java mode changes.
+Track which remote players inherit the world default. When that default changes, update only the remote profiles whose effective mode changed. Clear cached modes when a player leaves or their actor ID changes.
 
-The packet fixture refreshes the player list with a Survival world default. The Java profile now receives the local actor’s mode on every refresh.
+Bedrock 1.26.70.3 checks the player list and looks up the live player before applying `UpdatePlayerGameType`. Apply the same check to local and remote players. Ignore updates if the player is missing from the list, unloaded, or has a different UUID from the listed player.
 
-<details>
-<summary>Earlier tests and build checks</summary>
-
-Current tests target Bedrock 1.26.60, protocol 2225.
-[Mojang's packet description](https://mojang.github.io/bedrock-protocol-docs/1.26.51/packets/update-player-game-type-packet/) identifies the update as a cache refresh for all clients.
-The [default-mode packet](https://mojang.github.io/bedrock-protocol-docs/1.26.51/packets/set-default-game-type-packet/) changes the shared default.
-These references support packet purpose, without supplying new enum values.
-
-Packet tests cover remote updates, inherited defaults, local events, cache identity changes, and repeated local profile refreshes in Creative, Spectator, and Survival. The refresh regression fails with the previous handler because it writes Survival for the local Creative profile. Remote Adventure state remains unchanged.
-
-A controlled protocol-2225 replay preserves captured official Bedrock 1.26.60.5 skin and profile payloads, then adds declared mode transitions and a repeated captured list packet. Read-only installed-client observations compare the player entity, current profile, and movement controller. The add-on's [player profile refresh](https://github.com/StackAnvil/patches/blob/main/patches/viafabricplus-bedrock/upstreamable/0002-native-entities-and-skins.pr.md) handles Java's separate stale-profile cache.
-
-The complete core build and both Checkstyle tasks pass. Direct and proxy replays check the selected mode/profile transitions and complete transport. These controls do not establish complete movement, aim, graphics, or remote skin parity.
-
-Validation on the standalone production diff over `da6391a7b8714673331cee1d54b8dc9aae0460e5`:
-
-- `bun run pr check viabedrock --patch 0007-forward-local-game-mode-updates.patch` passed.
-- `bun run pr build viabedrock --patch 0007-forward-local-game-mode-updates.patch` passed with the installed Java 25 runtime and unchanged upstream Java 17 toolchain baseline.
-- `./gradlew --no-daemon --max-workers=2 --console=plain checkstyleMain checkstyleTool` passed with the Java 25 build environment.
-- `assertPrProductionChanges` and `git diff --check` passed; exactly one commit changes four production Java files.
-
-Local regression tests remain in the saved StackAnvil patch and are excluded from this PR, along with test dependencies and test-only configuration. They were not rerun in this standalone checkout. No fresh native gameplay comparison was performed.
-
-</details>
+Verified with a standalone ViaBedrock build and 12 StackAnvil packet and storage tests. The tests cover missing and mismatched players, mode inheritance, local game mode events, and repeated profile refreshes. The packet ordering checks use fixtures and inspection of the official client. No new gameplay replay was run.
