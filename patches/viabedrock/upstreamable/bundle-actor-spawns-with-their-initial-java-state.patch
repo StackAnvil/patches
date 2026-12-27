@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 05:37:26 +0100
+Subject: [PATCH] fix(entities): bundle actor spawns with their initial Java
+ state
+
+Bedrock 2259 supplies actor metadata in the spawn packet. The Java
+client could advance an entity between its spawn and the separate
+metadata update. In a Java 26.4.1 replay one of 21 stationary eggs
+started falling despite the no-gravity flag. It kept the velocity
+after the setting arrived.
+
+Use a Java play bundle for the spawn, references, equipment, and
+initial metadata of actors, dropped items, and remote players. Close
+the bundle even if an initial update fails. Leave the existing link
+updates after both actors are available.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
+index 30cbd966105efcd4d130e34f297f4389d19f6f4a..d8d50e2684e61755c3f79988afbbd5d1c8f25ed9 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
++++ b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
+@@ -142,6 +142,19 @@ public final class PacketFactory {
+         containerClose.send(BedrockProtocol.class);
+     }
+ 
++    /** Keep Java from ticking or rendering the new entity with its default metadata. */
++    public static void sendJavaSpawn(final PacketWrapper spawn, final Runnable initialState) {
++        final UserConnection user = spawn.user();
++        PacketWrapper.create(ClientboundPackets26_4.BUNDLE_DELIMITER, user).send(BedrockProtocol.class);
++        try {
++            spawn.send(BedrockProtocol.class);
++            spawn.cancel();
++            initialState.run();
++        } finally {
++            PacketWrapper.create(ClientboundPackets26_4.BUNDLE_DELIMITER, user).send(BedrockProtocol.class);
++        }
++    }
++
+     public static void sendJavaRotateHead(final UserConnection user, final Entity entity) {
+         final PacketWrapper rotateHead = PacketWrapper.create(ClientboundPackets26_4.ROTATE_HEAD, user);
+         rotateHead.write(Types.VAR_INT, entity.javaId()); // entity id
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 9f3c0c4c48c4c3e64196e1f60553bb140d842259..49723bbf241a707e5b9f8adcf59b59f0f1d0ecba 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -273,15 +273,15 @@ public final class EntityPackets {
+             wrapper.write(Types.VAR_INT, entity.javaType() == EntityTypes26_4.FALLING_BLOCK
+                     ? fallingBlockState(entityData, wrapper.user().get(BlockStateRewriter.class)::javaId)
+                     : entityTracker.references().projectileSpawnData(entity, entityData)); // data
+-            wrapper.send(BedrockProtocol.class);
+-            wrapper.cancel();
+-            sendSpawnBodyYaw(entity, bodyYaw, seat);
+-            entityTracker.entitySpawned(entity);
++            PacketFactory.sendJavaSpawn(wrapper, () -> {
++                sendSpawnBodyYaw(entity, bodyYaw, seat);
++                entityTracker.entitySpawned(entity);
+ 
+-            if (entity instanceof LivingEntity livingEntity) {
+-                livingEntity.updateAttributes(attributes);
+-            }
+-            entity.updateEntityData(entityData, entityProperties);
++                if (entity instanceof LivingEntity livingEntity) {
++                    livingEntity.updateAttributes(attributes);
++                }
++                entity.updateEntityData(entityData, entityProperties);
++            });
+             for (EntityLink link : links) {
+                 entityTracker.applyEntityLink(link);
+             }
+@@ -319,17 +319,17 @@ public final class EntityPackets {
+             wrapper.write(Types.BYTE, (byte) 0); // yaw
+             wrapper.write(Types.BYTE, (byte) 0); // head yaw
+             wrapper.write(Types.VAR_INT, 0); // data
+-            wrapper.send(BedrockProtocol.class);
+-            wrapper.cancel();
+-            entityTracker.entitySpawned(entity);
+-
+-            final List<EntityData> javaEntityData = new ArrayList<>();
+-            entity.updateEntityData(entityData, javaEntityData);
+-            javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.ITEM), VersionedTypes.V26_4.entityDataTypes.itemType, stack));
+-            final PacketWrapper setEntityData = PacketWrapper.create(ClientboundPackets26_4.SET_ENTITY_DATA, wrapper.user());
+-            setEntityData.write(Types.VAR_INT, entity.javaId()); // entity id
+-            setEntityData.write(VersionedTypes.V26_4.entityDataList, javaEntityData); // entity data
+-            setEntityData.send(BedrockProtocol.class);
++            PacketFactory.sendJavaSpawn(wrapper, () -> {
++                entityTracker.entitySpawned(entity);
++
++                final List<EntityData> javaEntityData = new ArrayList<>();
++                entity.updateEntityData(entityData, javaEntityData);
++                javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.ITEM), VersionedTypes.V26_4.entityDataTypes.itemType, stack));
++                final PacketWrapper setEntityData = PacketWrapper.create(ClientboundPackets26_4.SET_ENTITY_DATA, wrapper.user());
++                setEntityData.write(Types.VAR_INT, entity.javaId()); // entity id
++                setEntityData.write(VersionedTypes.V26_4.entityDataList, javaEntityData); // entity data
++                setEntityData.send(BedrockProtocol.class);
++            });
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.MOVE_ENTITY_ABSOLUTE, ClientboundPackets26_4.ENTITY_POSITION_SYNC, wrapper -> {
+             final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
+index 2e63961d59efb201ac2e25ee5637b34e17c4127d..29a75132b7cc78b21c5200918ac9ca615bde6801 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
+@@ -160,18 +160,18 @@ public final class OtherPlayerPackets {
+             wrapper.write(Types.BYTE, MathUtil.float2Byte(entity.rotation().y())); // yaw
+             wrapper.write(Types.BYTE, MathUtil.float2Byte(entity.rotation().z())); // head yaw
+             wrapper.write(Types.VAR_INT, 0); // data
+-            wrapper.send(BedrockProtocol.class);
+-            wrapper.cancel();
+-            entityTracker.entitySpawned(entity);
++            PacketFactory.sendJavaSpawn(wrapper, () -> {
++                entityTracker.entitySpawned(entity);
+ 
+-            final PacketWrapper setEquipment = PacketWrapper.create(ClientboundPackets26_4.SET_EQUIPMENT, wrapper.user());
+-            setEquipment.write(Types.VAR_INT, entity.javaId()); // entity id
+-            setEquipment.write(Types.BYTE, (byte) EquipmentSlot.MAINHAND.ordinal()); // slot
+-            setEquipment.write(VersionedTypes.V26_4.item, itemRewriter.javaItem(item)); // item
+-            setEquipment.send(BedrockProtocol.class);
++                final PacketWrapper setEquipment = PacketWrapper.create(ClientboundPackets26_4.SET_EQUIPMENT, wrapper.user());
++                setEquipment.write(Types.VAR_INT, entity.javaId()); // entity id
++                setEquipment.write(Types.BYTE, (byte) EquipmentSlot.MAINHAND.ordinal()); // slot
++                setEquipment.write(VersionedTypes.V26_4.item, itemRewriter.javaItem(item)); // item
++                setEquipment.send(BedrockProtocol.class);
+ 
+-            entity.sendInitialEntityData();
+-            entity.updateEntityData(entityData, entityProperties);
++                entity.sendInitialEntityData();
++                entity.updateEntityData(entityData, entityProperties);
++            });
+             for (EntityLink link : links) {
+                 entityTracker.applyEntityLink(link);
+             }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
+index 12228b74b398d9d0787988adf9a1bc3eae5240ec..b6c893abbce7a735e09142d13e8ef5b9ad860c98 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
+@@ -460,7 +460,7 @@ class EntityReferenceMetadataTest {
+         assertNull(this.tracker.getEntityByJid(original.javaId()));
+         assertSame(replacement, this.tracker.getEntityByJid(replacement.javaId()));
+         assertEquals(ClientboundPackets26_4.REMOVE_ENTITIES, this.packetOrder.getFirst());
+-        assertEquals(ClientboundPackets26_4.ADD_ENTITY, this.packetOrder.get(1));
++        assertEquals(ClientboundPackets26_4.ADD_ENTITY, this.packetOrder.get(2));
+ 
+         this.assertIgnoredRemoval(101);
+         assertSame(replacement, this.tracker.getEntityByRid(original.runtimeId()));
+@@ -478,13 +478,15 @@ class EntityReferenceMetadataTest {
+     }
+ 
+     @Test
+-    void sendsLateReferenceMetadataAfterTheProductionActorSpawnPacket() throws Exception {
++    void deliversSpawnAndLateReferenceMetadataInOneJavaBundle() throws Exception {
+         final Entity guardian = this.tracker.addEntity(this.actor(EntityTypes26_4.GUARDIAN), false);
+         final long targetId = -231928233983L;
+         assertEquals(0, this.value(this.update(guardian, ActorDataIds.TARGET, targetId), 0));
+         this.spawnActor(targetId, EntityTypes26_4.END_CRYSTAL, new EntityData[0]);
+-        assertEquals(ClientboundPackets26_4.ADD_ENTITY, this.packetOrder.get(0));
+-        assertTrue(this.packetOrder.subList(1, this.packetOrder.size()).stream()
++        assertEquals(ClientboundPackets26_4.BUNDLE_DELIMITER, this.packetOrder.getFirst());
++        assertEquals(ClientboundPackets26_4.ADD_ENTITY, this.packetOrder.get(1));
++        assertEquals(ClientboundPackets26_4.BUNDLE_DELIMITER, this.packetOrder.getLast());
++        assertTrue(this.packetOrder.subList(2, this.packetOrder.size() - 1).stream()
+                 .allMatch(type -> type == ClientboundPackets26_4.SET_ENTITY_DATA));
+         final MetadataUpdate resolved = this.sent.get(0);
+         assertEquals(guardian.javaId(), resolved.entityId());
+@@ -503,7 +505,7 @@ class EntityReferenceMetadataTest {
+                     new EntityData[]{new EntityData(ActorDataIds.OWNER.getValue(), EntityDataTypesBedrock.LONG, target.uniqueId())});
+             final Spawn spawn = this.spawns.remove(0);
+             assertEquals(target.javaId(), spawn.owner());
+-            assertEquals(ClientboundPackets26_4.ADD_ENTITY, this.packetOrder.get(0));
++            assertEquals(ClientboundPackets26_4.ADD_ENTITY, this.packetOrder.get(1));
+             final var owner = (NativeProjectileOwnerMessage.SetOwner) this.owners.remove(0);
+             assertEquals(spawn.uuid(), owner.uuid());
+             assertEquals(spawn.id(), owner.entityId());
