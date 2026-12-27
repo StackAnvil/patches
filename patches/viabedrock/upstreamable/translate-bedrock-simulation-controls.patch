@@ -1,0 +1,345 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 03:12:10 +0100
+Subject: [PATCH] fix(world): translate Bedrock simulation controls
+
+Send the current speed and pause state together in Java ticking state
+packets so that changing one leaves the other intact. Keep this timer
+separate from daylight and the clocks announced by the server.
+
+In Bedrock 1.26.70.3 the level event handler at 0x1479d5750 passes the
+nonzero data flag for GlobalPause and SimTimeStep to 0x141e326d0. Neither
+event carries a step count. SimTimeScale passes the X coordinate to
+0x141e32b00. A factor of one restores normal speed. Other factors multiply
+the accumulated scale, clamped to 0 through 10.
+
+Java 26.4.1 accepts at least one tick per second. Freeze a zero scale at
+the default 20 TPS and retain the original scale for later multipliers.
+
+Java keeps sending player ticks while its level is frozen. Exclude these
+ticks when projecting game time and daylight. Otherwise, changing the
+daylight rule during a pause jumps the sun forward. Leave the input tick
+counter intact for prediction. While running, the client already adjusts
+its tick interval to match the announced rate.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+index e644b8d583c6d0ee0e2a9c596cfb99e18f0f0f51..79e18865e50ad69b3cc75c8ff126058a049c6e79 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
+@@ -180,6 +180,7 @@ public class BedrockProtocol
+         user.put(new ClientSettingsStorage("en_us", 12, 0, true, (short) 127, 1, false, true, 0));
+         user.put(new ChunkRadiusNegotiation(user));
+         user.put(new GameSessionStorage(user));
++        user.put(new SimulationTimer());
+         user.put(new WorldClockTracker());
+         user.put(new VoxelShapeRegistry());
+         user.put(new BlockInteractionSoundTracker());
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index 7ce7191f40177005e1e03db293e6d548af13350a..9e09b5a79b202a70aef93b7ec08a1a5e595037eb 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -71,6 +71,7 @@ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.storage.SimulationTimer;
+ import net.raphimc.viabedrock.protocol.storage.StockMusic;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+@@ -412,19 +413,18 @@ public final class WorldEffectPackets {
+                     PacketFactory.sendJavaGameEvent(wrapper.user(), GameEventType.THUNDER_LEVEL_CHANGE, 0F);
+                     wrapper.cancel();
+                 }
+-                case GlobalPause -> {
+-                    if (data != 0) {
+-                        ViaBedrock.getPlatform().getLogger().log(Level.SEVERE, "Server paused the game. This is not supported by ViaBedrock.");
++                case GlobalPause, SimTimeStep, SimTimeScale -> {
++                    final SimulationTimer timer = wrapper.user().get(SimulationTimer.class);
++                    final int clientTick = WorldPackets.currentClientTick(wrapper.user());
++                    if (levelEvent == LevelEvent.SimTimeScale) {
++                        timer.scale(position.x(), clientTick);
++                    } else {
++                        // GlobalPause and SimTimeStep both pass a boolean to the simulation timer.
++                        timer.setPaused(data != 0, clientTick);
+                     }
+-                    wrapper.cancel();
+-                }
+-                case SimTimeStep -> {
+-                    ViaBedrock.getPlatform().getLogger().log(Level.SEVERE, "Server tick stepped the game. This is not supported by ViaBedrock.");
+-                    wrapper.cancel();
+-                }
+-                case SimTimeScale -> {
+-                    ViaBedrock.getPlatform().getLogger().log(Level.SEVERE, "Server sped up the game. This is not supported by ViaBedrock.");
+-                    wrapper.cancel();
++                    wrapper.setPacketType(ClientboundPackets26_4.TICKING_STATE);
++                    wrapper.write(Types.FLOAT, timer.tickRate());
++                    wrapper.write(Types.BOOLEAN, timer.isFrozen());
+                 }
+                 case StartBlockCracking, UpdateBlockCracking -> {
+                     wrapper.cancel();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+index dcf0998c954a46349af0d398f489fddcfd652d1d..c753f62b886fde3368570bd7c7dc5b831d8e6b99 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+@@ -603,10 +603,10 @@ public final class WorldPackets {
+         protocol.registerClientboundTransition(ClientboundBedrockPackets.SYNC_WORLD_CLOCKS,
+             State.CONFIGURATION, (PacketHandler) wrapper -> {
+                 wrapper.cancel();
+-                wrapper.user().get(WorldClockTracker.class).readUpdates(wrapper, currentClientTick(wrapper.user()));
++                wrapper.user().get(WorldClockTracker.class).readUpdates(wrapper, currentSimulationTick(wrapper.user()));
+             }, State.PLAY, (PacketHandler) wrapper -> {
+                 wrapper.setPacketType(ClientboundPackets26_4.SET_TIME);
+-                final List<WorldClockTracker.ClockUpdate> bedrockUpdates = wrapper.user().get(WorldClockTracker.class).readUpdates(wrapper, currentClientTick(wrapper.user()));
++                final List<WorldClockTracker.ClockUpdate> bedrockUpdates = wrapper.user().get(WorldClockTracker.class).readUpdates(wrapper, currentSimulationTick(wrapper.user()));
+                 final CompoundTag javaClocks = wrapper.user().get(GameSessionStorage.class).getJavaRegistries().getCompoundTag(RegistryKeys.WORLD_CLOCK);
+                 final List<JavaClockUpdate> javaUpdates = new ArrayList<>();
+                 for (WorldClockTracker.ClockUpdate update : bedrockUpdates) {
+@@ -772,7 +772,7 @@ public final class WorldPackets {
+         final UserConnection user = wrapper.user();
+         final WorldClockTracker tracker = user.get(WorldClockTracker.class);
+         final CompoundTag registry = user.get(GameSessionStorage.class).getJavaRegistries().getCompoundTag(RegistryKeys.WORLD_CLOCK);
+-        writeJavaTime(wrapper, gameTime, initialClockUpdates(tracker, registry, currentClientTick(user), gameTime, legacyTime, legacyRunning));
++        writeJavaTime(wrapper, gameTime, initialClockUpdates(tracker, registry, currentSimulationTick(user), gameTime, legacyTime, legacyRunning));
+     }
+ 
+     static List<JavaClockUpdate> initialClockUpdates(final WorldClockTracker tracker, final CompoundTag registry,
+@@ -793,6 +793,10 @@ public final class WorldPackets {
+         return updates;
+     }
+ 
++    private static int currentSimulationTick(final UserConnection user) {
++        return user.get(SimulationTimer.class).simulationTick(currentClientTick(user));
++    }
++
+     static int currentClientTick(final UserConnection user) {
+         final EntityTracker tracker = user.get(EntityTracker.class);
+         final ClientPlayerEntity player = tracker != null ? tracker.getClientPlayer() : null;
+@@ -801,7 +805,7 @@ public final class WorldPackets {
+ 
+     public static void updateDayCycle(final UserConnection user, final boolean running) {
+         final long gameTime = currentJavaGameTime(user);
+-        user.get(WorldClockTracker.class).updateDayCycle(gameTime, currentClientTick(user), running).ifPresent(update -> {
++        user.get(WorldClockTracker.class).updateDayCycle(gameTime, currentSimulationTick(user), running).ifPresent(update -> {
+             final CompoundTag registry = user.get(GameSessionStorage.class).getJavaRegistries().getCompoundTag(RegistryKeys.WORLD_CLOCK);
+             final int id = javaWorldClockId(registry, update.name());
+             if (id < 0) {
+@@ -815,13 +819,12 @@ public final class WorldPackets {
+ 
+     public static OptionalLong overworldTime(final UserConnection user) {
+         final WorldClockTracker tracker = user.get(WorldClockTracker.class);
+-        return tracker != null ? tracker.overworldTime(currentJavaGameTime(user), currentClientTick(user)) : OptionalLong.empty();
++        return tracker != null ? tracker.overworldTime(currentJavaGameTime(user), currentSimulationTick(user)) : OptionalLong.empty();
+     }
+ 
+     static long currentJavaGameTime(final UserConnection user) {
+         final long levelTime = user.get(GameSessionStorage.class).getLevelTime();
+-        final ClientPlayerEntity player = user.get(EntityTracker.class).getClientPlayer();
+-        return javaGameTime(levelTime, player != null ? player.age() : 0);
++        return javaGameTime(levelTime, currentSimulationTick(user));
+     }
+ 
+     static long javaGameTime(final long levelTime, final int clientTicks) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/SimulationTimer.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/SimulationTimer.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9d7d308d66b63bc4b3c8ee259ffaff191ccfdd2
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/SimulationTimer.java
+@@ -0,0 +1,64 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++
++public final class SimulationTimer implements StorableObject {
++
++    private static final float NORMAL_TICK_RATE = 20F;
++
++    private float scale = 1F;
++    private boolean paused;
++    private int lastUpdateTick;
++    private int frozenTicks;
++
++    // Java continues to send player input while the level is frozen. Only the world clock skips those ticks.
++    public int simulationTick(final int clientTick) {
++        return (this.isFrozen() ? this.lastUpdateTick : clientTick) - this.frozenTicks;
++    }
++
++    private void advance(final int clientTick) {
++        if (this.isFrozen()) {
++            this.frozenTicks += clientTick - this.lastUpdateTick;
++        }
++        this.lastUpdateTick = clientTick;
++    }
++
++    public void setPaused(final boolean paused, final int clientTick) {
++        this.advance(clientTick);
++        this.paused = paused;
++    }
++
++    public void scale(final float factor, final int clientTick) {
++        this.advance(clientTick);
++        // A unit factor resets the clock even after a zero multiplier.
++        final float product = factor == 1F ? 1F : this.scale * factor;
++        this.scale = Float.isNaN(product) ? 0F : Math.clamp(product, 0F, 10F);
++    }
++
++    public float tickRate() {
++        // Java accepts rates of at least one tick per second. Freeze a stopped clock separately.
++        return this.scale == 0F ? NORMAL_TICK_RATE : Math.max(1F, NORMAL_TICK_RATE * this.scale);
++    }
++
++    public boolean isFrozen() {
++        return this.paused || this.scale == 0F;
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SimulationTimerPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SimulationTimerPacketsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d35d6031bf1c453a5c5503d8c30c996e3c4da696
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SimulationTimerPacketsTest.java
+@@ -0,0 +1,128 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.LevelEvent;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.storage.SimulationTimer;
++import net.raphimc.viabedrock.protocol.storage.WorldClockTracker;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++class SimulationTimerPacketsTest {
++
++    private final UserConnection user = mock(UserConnection.class);
++    private PacketHandler handler;
++
++    @BeforeEach
++    void register() {
++        final var protocol = mock(BedrockProtocol.class);
++        WorldEffectPackets.register(protocol);
++        final var event = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.LEVEL_EVENT), eq(ClientboundPackets26_4.LEVEL_EVENT), event.capture());
++        this.handler = event.getValue();
++        when(this.user.get(SimulationTimer.class)).thenReturn(new SimulationTimer());
++    }
++
++    @Test
++    void pauseAndStepShareThePauseFlagAndKeepRelativeSpeedChanges() throws Exception {
++        this.expectState(LevelEvent.GlobalPause, 0F, 1, 20F, true);
++        this.expectState(LevelEvent.SimTimeScale, 0.5F, 3, 10F, true);
++        this.expectState(LevelEvent.SimTimeScale, 0.5F, 0, 5F, true);
++        this.expectState(LevelEvent.SimTimeStep, 0F, 0, 5F, false);
++        this.expectState(LevelEvent.SimTimeStep, 0F, 42, 5F, true);
++        this.expectState(LevelEvent.SimTimeScale, 1F, 0, 20F, true);
++        this.expectState(LevelEvent.GlobalPause, 0F, 0, 20F, false);
++    }
++
++    @Test
++    void stoppedClocksNeedUnitResetAndExtremeRatesStayInRange() throws Exception {
++        this.expectState(LevelEvent.SimTimeScale, 25F, 0, 200F, false);
++        this.expectState(LevelEvent.SimTimeScale, 0.001F, 0, 1F, false);
++        this.expectState(LevelEvent.SimTimeScale, 10F, 0, 2F, false);
++        this.expectState(LevelEvent.SimTimeScale, -1F, 0, 20F, true);
++        this.expectState(LevelEvent.GlobalPause, 0F, 0, 20F, true);
++        this.expectState(LevelEvent.SimTimeScale, 2F, 0, 20F, true);
++        this.expectState(LevelEvent.SimTimeScale, 1F, 0, 20F, false);
++        this.expectState(LevelEvent.SimTimeScale, 0F, 0, 20F, true);
++        this.expectState(LevelEvent.SimTimeScale, 1F, 0, 20F, false);
++        this.expectState(LevelEvent.SimTimeScale, Float.NaN, 0, 20F, true);
++    }
++
++    @Test
++    void daylightAndGameTimeExcludePlayerTicksDuringOverlappingPauses() throws Exception {
++        final var entities = mock(EntityTracker.class);
++        final var player = mock(ClientPlayerEntity.class);
++        final var session = mock(GameSessionStorage.class);
++        final var clocks = new WorldClockTracker();
++        when(this.user.get(EntityTracker.class)).thenReturn(entities);
++        when(this.user.get(GameSessionStorage.class)).thenReturn(session);
++        when(this.user.get(WorldClockTracker.class)).thenReturn(clocks);
++        when(entities.getClientPlayer()).thenReturn(player);
++        when(session.getLevelTime()).thenReturn(500L);
++        clocks.setLegacyTime(500L, 13000L, true);
++
++        when(player.age()).thenReturn(20);
++        this.expectState(LevelEvent.GlobalPause, 0F, 1, 20F, true);
++        when(player.age()).thenReturn(80);
++        assertEquals(13020L, WorldPackets.overworldTime(this.user).orElseThrow());
++        this.expectState(LevelEvent.SimTimeScale, 0F, 0, 20F, true);
++        when(player.age()).thenReturn(120);
++        this.expectState(LevelEvent.SimTimeStep, 0F, 0, 20F, true);
++        when(player.age()).thenReturn(160);
++        assertEquals(520L, WorldPackets.currentJavaGameTime(this.user));
++        this.expectState(LevelEvent.SimTimeScale, 1F, 0, 20F, false);
++        when(player.age()).thenReturn(170);
++        assertEquals(13030L, WorldPackets.overworldTime(this.user).orElseThrow());
++        assertEquals(530L, WorldPackets.currentJavaGameTime(this.user));
++    }
++
++    private void expectState(final LevelEvent event, final float x, final int data, final float rate, final boolean frozen) throws Exception {
++        final var input = Unpooled.buffer();
++        try {
++            BedrockTypes.VAR_INT.writePrimitive(input, event.getValue());
++            BedrockTypes.POSITION_3F.write(input, new Position3f(x, 12F, 5F));
++            BedrockTypes.VAR_INT.writePrimitive(input, data);
++            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.LEVEL_EVENT, input, this.user);
++            this.handler.handle(packet);
++            assertFalse(packet.isCancelled());
++            assertEquals(ClientboundPackets26_4.TICKING_STATE, packet.getPacketType());
++            assertEquals(rate, packet.get(Types.FLOAT, 0), 0.00001F);
++            assertEquals(frozen, packet.get(Types.BOOLEAN, 0));
++        } finally {
++            input.release();
++        }
++    }
++
++}
