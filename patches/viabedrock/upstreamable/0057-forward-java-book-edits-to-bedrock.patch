@@ -18,6 +18,11 @@ Protocol 2259 BookEditAction::ReplacePage carries Photo Name separately,
 so send the existing photo with the changed text and preserve it in the
 local book for the next save.
 
+Compare submitted pages with the text Java showed. Preserve untouched
+raw messages and use only the selected version of a filtered page to
+restore text beyond the editor limit. Discard a stale filteredText
+when the player replaces that page.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 index ec80eea33ba92ee6c61fa8d124dbc6f209d1faaa..d76bfd8ce324dc0acb98c950b9cbef6acec366ed 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
@@ -39,7 +44,7 @@ index ec80eea33ba92ee6c61fa8d124dbc6f209d1faaa..d76bfd8ce324dc0acb98c950b9cbef6a
                      inventoryContainer.getSelectedHotbarSlot(), usedItem, itemIdentifier);
              if (transaction == null) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..4677a167149a56bf7efd3e742dc5e74eddf878bd 100644
+index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..5c692797ba8bfbf1ecfd24e09146ae7a73d10e8f 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -18,6 +18,8 @@
@@ -106,7 +111,7 @@ index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..4677a167149a56bf7efd3e742dc5e74e
          protocol.registerServerbound(ServerboundPackets26_3.SET_CARRIED_ITEM, ServerboundBedrockPackets.MOB_EQUIPMENT, wrapper -> {
              final short slot = wrapper.read(Types.SHORT); // slot
              wrapper.user().get(InventoryTracker.class).getInventoryContainer().setSelectedHotbarSlot((byte) slot, wrapper); // slot
-@@ -571,6 +609,62 @@ public final class InventoryPackets {
+@@ -571,6 +609,67 @@ public final class InventoryPackets {
          });
      }
  
@@ -115,13 +120,17 @@ index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..4677a167149a56bf7efd3e742dc5e74e
 +        final CompoundTag tag = book.tag() == null ? new CompoundTag() : book.tag().copy();
 +        final ListTag<?> original = tag.get("pages") instanceof ListTag<?> stored ? stored : new ListTag<>(CompoundTag.class);
 +        final int visibleCount = Math.min(original.size(), ItemDataRewriter.MAX_BOOK_PAGES);
++        final var translator = user.get(ResourcePackStorage.class).getTexts().lookup();
++        final ClientSettingsStorage settings = user.get(ClientSettingsStorage.class);
++        final boolean filtered = settings != null && settings.textFiltering();
 +        final ListTag<CompoundTag> updated = new ListTag<>(CompoundTag.class);
 +        for (int index = 0; index < pages.size(); index++) {
 +            final boolean replace = index < visibleCount;
 +            final Tag existing = replace ? original.get(index) : null;
 +            final CompoundTag page = existing instanceof CompoundTag content ? content : new CompoundTag();
 +            updated.add(page);
-+            final String text = page.getString("text", "");
++            final var content = ItemDataRewriter.bookPage(page, translator);
++            final String text = filtered ? content.get() : content.raw();
 +            final String visible = ItemDataRewriter.writablePageText(text);
 +            if (replace && pages.get(index).equals(visible)) {
 +                continue;
@@ -131,6 +140,7 @@ index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..4677a167149a56bf7efd3e742dc5e74e
 +            final String edited = pages.get(index) + text.substring(visible.length());
 +            final String photo = page.getString("photoname", "");
 +            page.put("text", new StringTag(edited));
++            page.remove("filteredText"); // The previous filter result belongs to the old text.
 +            page.put("photoname", new StringTag(photo));
 +            final PacketWrapper edit = PacketWrapper.create(ServerboundBedrockPackets.BOOK_EDIT, user);
 +            edit.write(BedrockTypes.VAR_INT, slot);
@@ -171,10 +181,10 @@ index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..4677a167149a56bf7efd3e742dc5e74e
              for (String line : BedrockTextUtils.split(text, "\n")) {
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BookEditPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BookEditPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d2761a7dcd20e3bf9a3c7005d82e5aef7527589c
+index 0000000000000000000000000000000000000000..4ede87b9a7669fa9ab15d149e109e9d74bd7e989
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BookEditPacketTest.java
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,175 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -204,19 +214,23 @@ index 0000000000000000000000000000000000000000..d2761a7dcd20e3bf9a3c7005d82e5aef
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 +import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
 +import io.netty.buffer.Unpooled;
++import net.pistonmaster.cubeconverter.resource.LanguageTable;
 +import net.raphimc.viabedrock.ConnectionFixtures;
 +import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.storage.ClientSettingsStorage;
 +import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
 +
 +import java.util.ArrayList;
 +import java.util.HashMap;
 +import java.util.List;
++import java.util.Map;
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +import static org.mockito.Mockito.*;
@@ -225,9 +239,63 @@ index 0000000000000000000000000000000000000000..d2761a7dcd20e3bf9a3c7005d82e5aef
 +
 +    @Test
 +    void savingVisiblePagesKeepsHiddenTextAndBedrockPhotosAcrossEdits() throws Exception {
++        final String prefix = "A".repeat(1023);
++        final CompoundTag first = new CompoundTag();
++        first.putString("text", prefix + "🐈tail");
++        final CompoundTag second = new CompoundTag();
++        second.putString("text", "Original");
++        second.putString("photoname", "map");
++        final CompoundTag tag = new CompoundTag();
++        tag.put("pages", new ListTag<>(List.of(first, second)));
++        final BedrockItem book = new BedrockItem(521, (short) 0, (byte) 1, tag);
++        assertEquals(List.of(new Edit(1, "Revised", "map")), save(book, false, prefix, "Revised"));
++        assertEquals(List.of(new Edit(0, "Start🐈tail", "")), save(book, false, "Start", "Revised"));
++        final ListTag<?> pages = (ListTag<?>) book.tag().get("pages");
++        assertEquals("Start🐈tail", ((CompoundTag) pages.get(0)).getString("text"));
++        assertEquals("map", ((CompoundTag) pages.get(1)).getString("photoname"));
++    }
++
++    @Test
++    void savingAnotherPageKeepsTranslatedTextAndReplacesOnlyAnEditedTranslation() throws Exception {
++        final CompoundTag first = new CompoundTag();
++        final String translated = """
++                {"rawtext":[{"rawtext":[{"text":"Fresh "},{"translate":"item.apple.name"}]}]}
++                """;
++        first.putString("text", translated);
++        final CompoundTag tag = new CompoundTag();
++        tag.put("pages", new ListTag<>(List.of(first, new CompoundTag())));
++        final BedrockItem book = new BedrockItem(521, (short) 0, (byte) 1, tag);
++
++        assertEquals(List.of(new Edit(1, "Notes", "")), save(book, false, "Fresh Apple", "Notes"));
++        final ListTag<?> pages = (ListTag<?>) book.tag().get("pages");
++        assertEquals(translated, ((CompoundTag) pages.get(0)).getString("text"));
++        assertEquals(List.of(new Edit(0, "Red apple", "")), save(book, false, "Red apple", "Notes"));
++    }
++
++    @Test
++    void filteredEditsDoNotAppendTheUnfilteredSuffix() throws Exception {
++        final CompoundTag page = new CompoundTag();
++        page.putString("text", "hidden".repeat(220));
++        page.putString("filteredText", "Visible");
++        final CompoundTag tag = new CompoundTag();
++        tag.put("pages", new ListTag<>(List.of(page)));
++        final BedrockItem book = new BedrockItem(521, (short) 0, (byte) 1, tag);
++
++        assertEquals(List.of(), save(book, true, "Visible"));
++        assertEquals(List.of(new Edit(0, "Revised", "")), save(book, true, "Revised"));
++        assertEquals(List.of(), save(book, true, "Revised"));
++    }
++
++    private static List<Edit> save(final BedrockItem book, final boolean filtered, final String... pages) throws Exception {
 +        final UserConnection user = mock(UserConnection.class);
 +        final var stores = new HashMap<Class<?>, Object>();
 +        ConnectionFixtures.bindStorage(user, stores);
++        final ResourcePackStorage packs = mock(ResourcePackStorage.class);
++        when(packs.getTexts()).thenReturn(new LanguageTable(Map.of("item.apple.name", "Apple")));
++        stores.put(ResourcePackStorage.class, packs);
++        final var settings = mock(ClientSettingsStorage.class);
++        when(settings.textFiltering()).thenReturn(filtered);
++        stores.put(ClientSettingsStorage.class, settings);
 +        final InventoryTracker inventory = mock(InventoryTracker.class);
 +        final InventoryContainer container = mock(InventoryContainer.class);
 +        final ItemRewriter items = mock(ItemRewriter.class);
@@ -239,15 +307,6 @@ index 0000000000000000000000000000000000000000..d2761a7dcd20e3bf9a3c7005d82e5aef
 +        when(inventory.getInventoryContainer()).thenReturn(container);
 +        when(container.getSelectedHotbarSlot()).thenReturn((byte) 2);
 +
-+        final String prefix = "A".repeat(1023);
-+        final CompoundTag first = new CompoundTag();
-+        first.putString("text", prefix + "🐈tail");
-+        final CompoundTag second = new CompoundTag();
-+        second.putString("text", "Original");
-+        second.putString("photoname", "map");
-+        final CompoundTag tag = new CompoundTag();
-+        tag.put("pages", new ListTag<>(List.of(first, second)));
-+        final BedrockItem book = new BedrockItem(521, (short) 0, (byte) 1, tag);
 +        when(container.getItem(2)).thenReturn(book);
 +
 +        final TestProtocol protocol = new TestProtocol();
@@ -265,15 +324,9 @@ index 0000000000000000000000000000000000000000..d2761a7dcd20e3bf9a3c7005d82e5aef
 +                return edit;
 +            });
 +
-+            protocol.save(user, prefix, "Revised");
-+            assertEquals(List.of(new Edit(1, "Revised", "map")), sent);
-+            sent.clear();
-+            protocol.save(user, "Start", "Revised");
-+            assertEquals(List.of(new Edit(0, "Start🐈tail", "")), sent);
-+            final ListTag<?> pages = (ListTag<?>) book.tag().get("pages");
-+            assertEquals("Start🐈tail", ((CompoundTag) pages.get(0)).getString("text"));
-+            assertEquals("map", ((CompoundTag) pages.get(1)).getString("photoname"));
++            protocol.save(user, pages);
 +        }
++        return sent;
 +    }
 +
 +    private record Edit(int page, String text, String photo) {
