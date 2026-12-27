@@ -14,11 +14,16 @@ cutouts. The color-mask variants kept alpha 1 but discarded zero.
 Opaque entity textures kept every texel. Keep the existing fallback
 for unrelated materials and leave emissive shading separate.
 
+Use a loading manager for each canvas. During a material switch an
+opaque placeholder can be visible until the image arrives. Mark the
+canvas busy until the corresponding draws have completed so assistive
+technology and the browser test observe the loaded frame.
+
 diff --git a/demo/e2e/viewer.spec.ts b/demo/e2e/viewer.spec.ts
-index 3884590cfecfe7c08b899dbd5352f05f7f877b78..995395ebd465b1756d54b2daacbddd88843d4e2a 100644
+index 3884590cfecfe7c08b899dbd5352f05f7f877b78..1b8d08df796a42c3d00aef224c0c81f2cf070aff 100644
 --- a/demo/e2e/viewer.spec.ts
 +++ b/demo/e2e/viewer.spec.ts
-@@ -1521,3 +1521,90 @@ test("the viewer resolves atlas aliases and skips zero-weight sound samples", ()
+@@ -1521,3 +1521,91 @@ test("the viewer resolves atlas aliases and skips zero-weight sound samples", ()
    );
    expect(sounds).toEqual({ bell: ["ding", 0.5, 1.25] });
  });
@@ -99,20 +104,35 @@ index 3884590cfecfe7c08b899dbd5352f05f7f877b78..995395ebd465b1756d54b2daacbddd88
 +  await expect(layers).toContainText("textures/low");
 +  await page.getByRole("button", { name: "Actor inputs" }).click();
 +  const variant = page.getByRole("slider", { name: "Variant" });
++  await expect(canvas).toHaveAttribute("aria-busy", "false");
 +  const empty = await canvas.screenshot();
 +  for (const [texture, material, visible] of cases.slice(1)) {
 +    await variant.press("ArrowRight");
 +    await expect(layers).toContainText("textures/" + texture);
 +    await expect(layers).toContainText(material);
-+    await expect.poll(async () => (await canvas.screenshot()).equals(empty), {
-+      message: material + " with " + texture,
-+    }).toBe(!visible);
++    // An opaque material draws a black placeholder before its texture is ready.
++    await expect(canvas).toHaveAttribute("aria-busy", "false");
++    expect((await canvas.screenshot()).equals(empty), material + " with " + texture).toBe(!visible);
 +  }
 +});
 diff --git a/demo/src/scene.ts b/demo/src/scene.ts
-index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..e36eae295798d7a02f1ccfb7e21da12ff12350e9 100644
+index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..a376d3833f588496829d0dc95e9f2683d604ae85 100644
 --- a/demo/src/scene.ts
 +++ b/demo/src/scene.ts
+@@ -154,11 +154,11 @@ function surface(
+   url: string | undefined,
+   unlit: boolean,
+   overlay: boolean,
+-  ready: () => void,
++  textures: T.TextureLoader,
+ ) {
+   const flags = preview.materials[id];
+   const features = [...(flags?.defines ?? []), ...(flags?.states ?? [])].join(" ").toLowerCase();
+-  const map = url ? new T.TextureLoader().load(url, ready) : null;
++  const map = url ? textures.load(url) : null;
+   if (map) {
+     map.colorSpace = T.SRGBColorSpace;
+     map.magFilter = map.minFilter = T.NearestFilter;
 @@ -167,12 +167,26 @@ function surface(
    const hints = flags ? features : id.toLowerCase();
    const custom = !!(flags?.blendSource || flags?.blendDestination);
@@ -141,3 +161,54 @@ index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..e36eae295798d7a02f1ccfb7e21da12f
      depthWrite: !translucent && !features.includes("disabledepthwrite"),
      side: /disableculling|double_side/.test(hints) ? T.DoubleSide : T.FrontSide,
      blending: custom ? T.CustomBlending : T.NormalBlending,
+@@ -218,7 +232,7 @@ function shade(material: Surface, layer: Layer, frame: Frame) {
+   }
+ }
+ 
+-function modelGroup(root: T.Group, preview: Preview, draw: () => void, unlit = false) {
++function modelGroup(root: T.Group, preview: Preview, textures: T.TextureLoader, unlit = false) {
+   const overrides = new Map<string, string>();
+   let signature = "",
+     wire = false,
+@@ -274,7 +288,7 @@ function modelGroup(root: T.Group, preview: Preview, draw: () => void, unlit = f
+                   face ?? texture ?? (path ? undefined : preview.fallback),
+                   unlit || layer.unlit,
+                   pass > 0 || l > 0,
+-                  draw,
++                  textures,
+                 );
+                 material.wireframe = wire;
+                 entry = { material, layer: l };
+@@ -389,7 +403,14 @@ export function mount(canvas: HTMLCanvasElement, preview: Preview, initial: Fram
+   const draw = () => {
+     if (!disposed) renderer.render(scene, camera);
+   };
+-  const base = modelGroup(root, preview, draw);
++  // Track this canvas independently of other previews and any previous mount.
++  const loading = new T.LoadingManager(() => {
++    if (!disposed) canvas.setAttribute("aria-busy", "false");
++  }, draw);
++  loading.onStart = () => canvas.setAttribute("aria-busy", "true");
++  canvas.setAttribute("aria-busy", "false");
++  const textures = new T.TextureLoader(loading);
++  const base = modelGroup(root, preview, textures);
+   let attached: ReturnType<typeof modelGroup> | undefined;
+   let grip = 0,
+     itemActive = true,
+@@ -648,7 +669,7 @@ export function mount(canvas: HTMLCanvasElement, preview: Preview, initial: Fram
+       slot = itemSlot;
+       attached?.clear();
+       attached = part
+-        ? modelGroup(equipment, part, draw, preview.options.heldItemIgnoresLighting)
++        ? modelGroup(equipment, part, textures, preview.options.heldItemIgnoresLighting)
+         : undefined;
+       position(latest, base.update(latest));
+       draw();
+@@ -682,6 +703,7 @@ export function mount(canvas: HTMLCanvasElement, preview: Preview, initial: Fram
+     },
+     dispose() {
+       disposed = true;
++      canvas.removeAttribute("aria-busy");
+       observer.disconnect();
+       controls.dispose();
+       renderer.resetState();
