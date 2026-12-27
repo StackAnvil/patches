@@ -24,6 +24,134 @@ with alpha equal to gray. The browser test checks visibility against
 the hidden geometry, counts the resulting mesh voxels and compares
 low-alpha TGA colors with independent PNG controls.
 
+Crop the selected particle sprite at its authored aspect ratio.
+Use the sampled intensity as opacity for single-channel textures
+and multiply tints into the sprite. A paused preview must redraw
+when the image arrives. The emitter no longer paints an opaque
+fallback square over the texture.
+
+Decode numeric stop colors once through ParticleComponents for the
+studio. Bedrock reads hex tints as packed ARGB, so #RRGGBB carries
+zero alpha. A three-element numeric color instead supplies alpha
+one. The cutout material tests texture alpha before tinting RGB.
+The blend material uses both sources of opacity. Verify these
+cases in a paused canvas as well as the public particle API.
+
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/ExpressionCodec.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/ExpressionCodec.java
+index 55bb75150db8112908e154b989554955b35fe866..abe3302a7a548e481f4f2779899230b31f7e0900 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/ExpressionCodec.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/ExpressionCodec.java
+@@ -35,8 +35,8 @@ public final class ExpressionCodec {
+         String hex = in.required().getAsString();
+         if (!hex.matches("#[a-fA-F0-9]{6}(?:[a-fA-F0-9]{2})?")) throw in.expected("#RRGGBB or #AARRGGBB");
+         long packed = Long.parseLong(hex.substring(1), 16);
+-        return List.of(channel(packed, 16), channel(packed, 8), channel(packed, 0),
+-                hex.length() == 7 ? new Expression.Constant(1) : channel(packed, 24));
++        // Particle hex colors are packed ARGB. Only a three-element array supplies an implicit opaque alpha.
++        return List.of(channel(packed, 16), channel(packed, 8), channel(packed, 0), channel(packed, 24));
+     });
+ 
+     private static Expression channel(long packed, int shift) {
+diff --git a/demo/e2e/studio.spec.ts b/demo/e2e/studio.spec.ts
+index f74a9bc4eae13174af661610511f448b06115ebd..0af6b1bbb4d52f4dd2958103f04965a7fbdbc998 100644
+--- a/demo/e2e/studio.spec.ts
++++ b/demo/e2e/studio.spec.ts
+@@ -84,3 +84,95 @@ test("inspect subpack provenance and language fallback on a phone", async ({ pag
+   await expect(page.locator(".inspector")).toContainText("Workshop pilot (en_US)");
+   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+ });
++
++test("paused emitters keep grayscale opacity and tint only visible sprite pixels", async ({
++  page,
++}) => {
++  await page.emulateMedia({ reducedMotion: "reduce" });
++  await page.goto("/?example=pip");
++  const effect = (name: string, texture: string, material: string, tint?: string | number[]) => ({
++    name: name + ".json",
++    mimeType: "application/json",
++    buffer: Buffer.from(
++      JSON.stringify({
++        format_version: "1.10.0",
++        particle_effect: {
++          description: {
++            identifier: "demo:" + name,
++            basic_render_parameters: { material, texture },
++          },
++          components: {
++            "minecraft:emitter_rate_steady": { spawn_rate: 1, max_particles: 1 },
++            "minecraft:particle_initial_speed": 0,
++            "minecraft:particle_appearance_billboard": {
++              size: [0.2, 0.1],
++              uv: {
++                texture_width: 4,
++                texture_height: 1,
++                uv: [tint ? 1 : 0, 0],
++                uv_size: [tint ? 2 : 4, 1],
++              },
++            },
++            "minecraft:particle_appearance_tinting": tint ? { color: tint } : undefined,
++          },
++        },
++      }),
++    ),
++  });
++  const image = (name: string, depth: number, pixels: number[]) => {
++    const header = Buffer.alloc(18);
++    header[2] = depth === 8 ? 3 : 2;
++    header.writeUInt16LE(4, 12);
++    header.writeUInt16LE(1, 14);
++    header[16] = depth;
++    header[17] = depth === 8 ? 32 : 40;
++    return {
++      name: name + ".tga",
++      mimeType: "image/x-tga",
++      buffer: Buffer.concat([header, Buffer.from(pixels)]),
++    };
++  };
++  await page
++    .locator("input[type=file]")
++    .setInputFiles([
++      image("gray", 8, [0, 127, 128, 255]),
++      effect("gray", "gray", "particles_blend"),
++      effect("cutout", "gray", "particles_alpha"),
++      effect("sprite", "sprite", "particles_alpha", "#804080c0"),
++      effect("argb", "sprite", "particles_blend", "#8000ff00"),
++      effect("short", "sprite", "particles_blend", "#00ff00"),
++      effect("rgba", "sprite", "particles_blend", [0, 1, 0, 0.5]),
++      image("sprite", 32, [0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 255]),
++    ]);
++  await expect(page.locator(".layers")).toBeVisible();
++  await page.getByRole("tab", { name: "Particles" }).click();
++  const canvas = page.getByLabel("Emitter preview");
++  const pixels = () =>
++    canvas.evaluate((c: HTMLCanvasElement) =>
++      [363, 369, 375, 381].map((x) => [...c.getContext("2d")!.getImageData(x, 287, 1, 1).data]),
++    );
++  await page.getByLabel("Filter resources").fill("demo:gray");
++  await expect(page.getByRole("button", { name: "Play particles" })).toBeVisible();
++  const opacity = async () => (await pixels()).map((p) => p[3]);
++  await expect.poll(opacity).toEqual([0, 127, 128, 255]);
++  await page.getByLabel("Filter resources").fill("demo:cutout");
++  await expect.poll(opacity).toEqual([0, 0, 255, 255]);
++  await page.getByLabel("Filter resources").fill("demo:sprite");
++  await expect.poll(pixels).toEqual([
++    [0, 0, 0, 0],
++    [0, 0, 0, 0],
++    [64, 128, 192, 255],
++    [64, 128, 192, 255],
++  ]);
++  const below = await canvas.evaluate(
++    (c: HTMLCanvasElement) => c.getContext("2d")!.getImageData(381, 300, 1, 1).data[3],
++  );
++  expect(below).toBe(0);
++  for (const name of ["argb", "rgba"]) {
++    await page.getByLabel("Filter resources").fill("demo:" + name);
++    await expect.poll(async () => (await pixels())[3]).toEqual([0, 255, 0, 128]);
++  }
++  await page.getByLabel("Filter resources").fill("demo:short");
++  await expect(canvas).toHaveAttribute("aria-busy", "false");
++  expect(await opacity()).toEqual([0, 0, 0, 0]);
++});
 diff --git a/demo/e2e/viewer.spec.ts b/demo/e2e/viewer.spec.ts
 index 5c82e963db7f17fff09fdb24df940e2cb0046075..c66e460b2ea7031eae532ef3f66cfd5ce5069cdc 100644
 --- a/demo/e2e/viewer.spec.ts
@@ -240,6 +368,229 @@ index 592a4b6a2593a1fc3433e2497f8dc4b8dd7b5ddd..2c42256b4f26f5f1da295acd56a8baeb
          result.set("argb", Int32Array.fromJavaArray(image.argb()));
          return result;
      }
+diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Studio.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Studio.java
+index d9ac7447112042e0ce70bd0fb55ba767812aaaf2..f9a1a24bd79b05f1a6041c0ca2e2e9c0175b97f7 100644
+--- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Studio.java
++++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Studio.java
+@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
+ import com.google.gson.JsonElement;
+ import com.google.gson.JsonObject;
+ import com.google.gson.JsonParser;
++import net.pistonmaster.cubeconverter.animation.Expression.Constant;
+ import net.pistonmaster.cubeconverter.codec.JsonCodecs;
+ import net.pistonmaster.cubeconverter.molang.MoLangEngine;
+ import net.pistonmaster.cubeconverter.molang.MoLangParser;
+@@ -18,6 +19,7 @@ import net.pistonmaster.cubeconverter.molang.parser.ast.UnaryExpression;
+ import net.pistonmaster.cubeconverter.molang.runtime.Scope;
+ import net.pistonmaster.cubeconverter.molang.runtime.value.MutableObjectBinding;
+ import net.pistonmaster.cubeconverter.molang.runtime.value.Value;
++import net.pistonmaster.cubeconverter.particle.ParticleComponents;
+ import net.pistonmaster.cubeconverter.resource.LanguageTable;
+ import net.pistonmaster.cubeconverter.resource.PackFiles;
+ import net.pistonmaster.cubeconverter.resource.PackResources;
+@@ -199,6 +201,21 @@ public final class Studio {
+                 .translate(key, JsonCodecs.TEXT.list().decode(JsonParser.parseString(arguments)));
+     }
+ 
++    @JSExport
++    public static String particleColors(String color) {
++        var tint = ParticleComponents.Tint.DECODER.tryDecode(JsonParser.parseString(color)).value();
++        var result = new JsonArray();
++        if (tint == null) return result.toString();
++        for (var stop : tint.stops()) {
++            var channels = new JsonArray();
++            for (var channel : stop.color()) {
++                if (channel instanceof Constant constant) channels.add(Math.max(0F, Math.min(1F, constant.value())));
++            }
++            if (channels.size() == 4) result.add(channels);
++        }
++        return result.toString();
++    }
++
+     @JSExport
+     public static String skins(String document, String translations) {
+         var pack = SkinPack.read(JsonParser.parseString(document).getAsJsonObject(),
+diff --git a/demo/src/media.tsx b/demo/src/media.tsx
+index d733725f5850ade411e8d76994a5afa146886557..14860dddadb709050a5ec55f422f4f198df85156 100644
+--- a/demo/src/media.tsx
++++ b/demo/src/media.tsx
+@@ -5,6 +5,7 @@ import { textureURL } from "./textures";
+ import { prepare } from "./preview";
+ import { mount } from "./scene";
+ import { inputs } from "./actors";
++import { Studio } from "./runtime";
+ 
+ function Sound({ samples, pack }: { samples: Sample[]; pack: Pack }) {
+   const [index, select] = useState(0),
+@@ -214,6 +215,58 @@ function Skin({ skin, pack }: { skin: Document; pack: Pack }) {
+ }
+ const number = (x: unknown, fallback: number) =>
+   Number.isFinite(Number(x)) ? Number(x) : fallback;
++const maxParticles = 300;
++
++type ParticleColor = [number, number, number, number];
++const white: ParticleColor = [1, 1, 1, 1];
++
++// Crop once at preview resolution, keeping transparent texels out of the tint.
++function particleSprite(
++  image: HTMLImageElement,
++  uv: Document | undefined,
++  width: number,
++  height: number,
++  gray: boolean,
++  cutout: boolean,
++) {
++  const sprite = new OffscreenCanvas(width, height);
++  const ctx = sprite.getContext("2d")!;
++  const sx = image.width / number(uv?.texture_width, image.width);
++  const sy = image.height / number(uv?.texture_height, image.height);
++  ctx.imageSmoothingEnabled = false;
++  ctx.drawImage(
++    image,
++    number(uv?.uv?.[0], 0) * sx,
++    number(uv?.uv?.[1], 0) * sy,
++    number(uv?.uv_size?.[0], image.width / sx) * sx,
++    number(uv?.uv_size?.[1], image.height / sy) * sy,
++    0,
++    0,
++    width,
++    height,
++  );
++  const { data } = ctx.getImageData(0, 0, width, height);
++  for (let i = 0; i < data.length; i += 4) {
++    const alpha = data[gray ? i : i + 3];
++    data[i + 3] = cutout ? (alpha < 128 ? 0 : 255) : alpha;
++  }
++  const frames = new Map<ParticleColor, OffscreenCanvas>();
++  return (tint = white) => {
++    const cached = frames.get(tint);
++    if (cached) return cached;
++    const frame = new OffscreenCanvas(width, height);
++    const pixels = new ImageData(data.slice(), width, height);
++    for (let channel = 0; channel < 3; channel++) {
++      for (let i = channel; i < data.length; i += 4) pixels.data[i] *= tint[channel];
++    }
++    frame.getContext("2d")!.putImageData(pixels, 0, 0);
++    // Bound the sprite cache even for gradients with many stops.
++    if (frames.size >= maxParticles) frames.clear();
++    frames.set(tint, frame);
++    return frame;
++  };
++}
++
+ function Particles({ effect, pack }: { effect: Document; pack: Pack }) {
+   const canvas = useRef<HTMLCanvasElement>(null);
+   const [rate, set] = useState(1);
+@@ -232,29 +285,29 @@ function Particles({ effect, pack }: { effect: Document; pack: Pack }) {
+     const count = Math.max(
+       1,
+       Math.min(
+-        300,
+-        number(steady?.max_particles, 300),
++        maxParticles,
++        number(steady?.max_particles, maxParticles),
+         Math.ceil(number(steady?.spawn_rate, 16) * age),
+       ),
+     );
+     const speed = number(get("particle_initial_speed"), 1);
+     const gravity = number(get("particle_motion_dynamic")?.linear_acceleration?.[1], 0);
+     const tint = get("particle_appearance_tinting")?.color;
+-    const colors = Object.values(tint?.gradient ?? [tint]).filter(
+-      (s): s is string => typeof s === "string" && /^#[a-f0-9]{6}$/i.test(s),
+-    );
+-    const uv = bill?.uv,
+-      texture = textureURL(
+-        pack,
+-        String(effect.description?.basic_render_parameters?.texture ?? ""),
+-      ),
+-      image = new Image();
+-    if (texture) image.src = texture;
+-    const radius = Math.min(64, Math.max(1, number(bill?.size?.[0], 0.07) * 60));
++    const colors: ParticleColor[] =
++      tint == null ? [] : JSON.parse(Studio.particleColors(JSON.stringify(tint)));
++    const render = effect.description?.basic_render_parameters;
++    const cutout = render?.material === "particles_alpha";
++    const texture = textureURL(pack, String(render?.texture ?? ""));
++    const image = new Image();
++    let sprite: ReturnType<typeof particleSprite> | undefined;
++    const dimension = (size: unknown) =>
++      Math.ceil(Math.min(128, Math.max(2, number(size, 0.07) * 120)));
++    const width = dimension(bill?.size?.[0]);
++    const height = dimension(bill?.size?.[1] ?? bill?.size?.[0]);
+     let frame = 0,
+       last = performance.now();
+     function draw(now: number) {
+-      elapsed.current += Math.max(0, now - last) * 0.001 * rate;
++      if (!paused) elapsed.current += Math.max(0, now - last) * 0.001 * rate;
+       last = now;
+       ctx.clearRect(0, 0, 720, 360);
+       for (let i = 0; i < count; i++) {
+@@ -262,30 +315,45 @@ function Particles({ effect, pack }: { effect: Document; pack: Pack }) {
+           angle = i * 2.4;
+         const x = 360 + Math.sin(angle) * t * speed * 55,
+           y = 284 - 64 * (t * speed * (0.6 + 0.4 * Math.cos(angle)) + (gravity * t * t) / 2);
+-        ctx.globalAlpha = Math.min(1, (1 - t / age) * 4);
+-        if (image.naturalWidth) {
+-          const sx = image.width / number(uv?.texture_width, image.width),
+-            sy = image.height / number(uv?.texture_height, image.height);
+-          ctx.drawImage(
+-            image,
+-            number(uv?.uv?.[0], 0) * sx,
+-            number(uv?.uv?.[1], 0) * sy,
+-            number(uv?.uv_size?.[0], image.width / sx) * sx,
+-            number(uv?.uv_size?.[1], image.height / sy) * sy,
+-            x,
+-            y,
+-            radius * 2,
+-            radius * 2,
+-          );
+-          ctx.globalAlpha *= 0.55;
++        const color = colors[Math.floor((t / age) * colors.length)];
++        // particles_alpha tests the texture alone and writes opaque color for surviving pixels.
++        ctx.globalAlpha = cutout ? 1 : Math.min(1, (1 - t / age) * 4) * (color?.[3] ?? 1);
++        if (sprite) {
++          ctx.drawImage(sprite(color), x, y);
++        } else {
++          ctx.fillStyle = color
++            ? `rgb(${color[0] * 255} ${color[1] * 255} ${color[2] * 255})`
++            : "#ffbb67";
++          ctx.fillRect(x, y, width, height);
+         }
+-        ctx.fillStyle = colors[Math.floor((t / age) * colors.length)] ?? "#ffbb67";
+-        ctx.fillRect(x, y, radius * 2, radius * 2);
+       }
+       if (!paused) frame = requestAnimationFrame(draw);
+     }
+-    frame = requestAnimationFrame(draw);
+-    return () => cancelAnimationFrame(frame);
++    function start() {
++      last = performance.now();
++      draw(last);
++      ctx.canvas.setAttribute("aria-busy", "false");
++    }
++    if (texture) {
++      ctx.canvas.setAttribute("aria-busy", "true");
++      image.onload = () => {
++        sprite = particleSprite(
++          image,
++          bill?.uv,
++          width,
++          height,
++          !!pack.singleChannel?.has(texture),
++          cutout,
++        );
++        start();
++      };
++      image.onerror = start;
++      image.src = texture;
++    } else start();
++    return () => {
++      image.onload = image.onerror = null;
++      cancelAnimationFrame(frame);
++    };
+   }, [effect, rate, pack, paused]);
+   return (
+     <>
 diff --git a/demo/src/preview.ts b/demo/src/preview.ts
 index 97ad98784604dc2c241381450bf339ddb718e5bd..842dc2abae397bc4628bd876c56d9b3e60038651 100644
 --- a/demo/src/preview.ts
@@ -326,10 +677,18 @@ index 2a03818284d7720a679423844e27e2bc815b66f3..6dd3644c30ec87eb421e0c486098c849
      }
      surfaces.clear();
 diff --git a/demo/src/teavm.d.ts b/demo/src/teavm.d.ts
-index fd4b42778bf623146b4a067a9a7735d9ed2661a5..9fdd4bc052be49c661576eca4dccfe2323b065ca 100644
+index fd4b42778bf623146b4a067a9a7735d9ed2661a5..3f5d88a977ed0146b4b257203c1eeddec8744bc8 100644
 --- a/demo/src/teavm.d.ts
 +++ b/demo/src/teavm.d.ts
-@@ -13,7 +13,12 @@ declare module "*/build/browser/viewer.js" {
+@@ -3,6 +3,7 @@ declare module "*/build/browser/viewer.js" {
+     wave(bytes: Int8Array): string;
+     inspect(input: string, version: string): string;
+     translate(table: string, key: string, args: string): string;
++    particleColors(color: string): string;
+     skins(document: string, translations: string): string;
+     ui(input: string, name: string, bindings: string, expression: string): string;
+     molang(expression: string, version: string, values: string): string;
+@@ -13,7 +14,12 @@ declare module "*/build/browser/viewer.js" {
      atlas(document: string): string;
      sounds(definitions: string): string;
      compiledParticle(bytes: Int8Array): string;
@@ -377,3 +736,24 @@ index b9c9933de7317c007f87b7c622c97b90de0a4ec9..f876d7953fb352063a89ee8dc7498054
 +  }
 +  return false;
 +}
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/particle/ParticleComponentsTest.java b/src/test/java/net/pistonmaster/cubeconverter/particle/ParticleComponentsTest.java
+index 7d8e2118843c42f6e166fc0d57dfaae1d4681e8d..7f1be20cf01056bc2f1f526611c958dac2bb1f77 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/particle/ParticleComponentsTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/particle/ParticleComponentsTest.java
+@@ -298,4 +298,16 @@ class ParticleComponentsTest {
+         assertEquals("pop", leaf.sound());
+         assertEquals("start", leaf.log());
+     }
++
++    @Test void hexParticleTintsUseTheAuthoredHighByteWhileRgbArraysDefaultToOpaque() {
++        var tint = ParticleComponents.Tint.read(json("""
++                {"gradient":["#4080c0","#ff4080c0",[0.25,0.5,0.75],"#804080c0"],"interpolant":"v.age"}
++                """));
++        var shortHex = tint.stops().get(0).color();
++        assertEquals(tint.stops().get(1).color().subList(0, 3), shortHex.subList(0, 3));
++        assertEquals(new Expression.Constant(0), shortHex.get(3));
++        assertEquals(new Expression.Constant(1), tint.stops().get(1).color().get(3));
++        assertEquals(new Expression.Constant(1), tint.stops().get(2).color().get(3));
++        assertEquals(new Expression.Constant(128 / 255F), tint.stops().get(3).color().get(3));
++    }
+ }
