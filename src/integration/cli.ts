@@ -857,6 +857,7 @@ const javaJoinEffect = Effect.fn("Integration.javaJoin")(function* (
             serverLog: entityProbe.log,
             clientAlive: () => alive(gamePid),
             ui: (args) => capture(args),
+            feedback: captureUi.feedback,
             artifactDir: dir,
             negativeControls,
             connectionError: async () =>
@@ -1328,6 +1329,14 @@ export const mainEffect = Effect.fn("Integration.main")(function* () {
     return yield* labError(
       "main",
       new Error(`Unknown gameplay case. Use: ${allGameplayCaseIds.join(", ")}.`),
+    );
+  if (
+    gameplayCases.includes("realtime-course") &&
+    (requestedRoute !== "java-bedrock" || modpackOnly)
+  )
+    return yield* labError(
+      "main",
+      new Error("The realtime course requires the plain Java client and --route java-bedrock."),
     );
   if (geyserRoute && gameplayCases.some((id) => isOneOf(complexGameplayCaseIds, id))) {
     return yield* labError(

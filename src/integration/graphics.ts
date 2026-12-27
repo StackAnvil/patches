@@ -9,6 +9,17 @@ import { parseJson } from "../guards.ts";
 import { installModpack, PackFileSchema, verifiedDownload, type PackFile } from "./modpack.ts";
 import { print, printError } from "../output.ts";
 
+/** Opaque hotbar_selection pixels in Java's GUI coordinates, at scale two in gameplay probes. */
+export function hotbarSelection(width: number, height: number, slot: number) {
+  const x = Math.floor(width / 2) - 92 + slot * 20;
+  const y = height - 23;
+  return [
+    { x: x + 3, y: y + 1, rgb: [246, 246, 246] },
+    { x: x + 3, y: y + 2, rgb: [161, 178, 157] },
+    { x: x + 1, y: y + 7, rgb: [213, 232, 208] },
+  ];
+}
+
 export type GraphicsProfile = "plain" | "optimized" | "shaders";
 export const integrationPrismNames: Record<GraphicsProfile, string> = {
   plain: `StackAnvil Integration ${javaTarget.minecraft}`,

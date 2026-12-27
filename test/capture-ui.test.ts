@@ -435,3 +435,12 @@ test("recordings run for the requested time on the private display only", async 
   expect(started).toHaveLength(1);
   await rm(out, { recursive: true, force: true });
 });
+
+test("feedback cannot take control of a desktop window", async () => {
+  const { ui, calls } = fixture(undefined, {
+    WAYLAND_DISPLAY: "/desktop/wayland-0",
+    STACKANVIL_USE_DESKTOP: "1",
+  });
+  await expectRejection(ui.feedback({ durationMs: 2000, guard() {}, decide: () => null }), "private");
+  expect(calls).toEqual([]);
+});

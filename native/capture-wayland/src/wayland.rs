@@ -29,6 +29,8 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use xkbcommon::xkb;
 
 mod decode;
+mod feedback;
+mod frames;
 #[cfg(fuzzing)]
 pub use decode::fuzzing;
 
@@ -226,17 +228,24 @@ fn capture_window(id: u64) -> Result<WindowInfo> {
     if !window.focused {
         return Err("Focus the selected window before capturing it".into());
     }
-    let (x, y, width, height) = output(&window)?;
+    capture_origin(&window)?;
+    Ok(window)
+}
+
+fn capture_origin(window: &WindowInfo) -> Result<(i32, i32)> {
+    let (left, top, width, height) = output(window)?;
+    let x = window.x.checked_sub(left).ok_or("Invalid capture X")?;
+    let y = window.y.checked_sub(top).ok_or("Invalid capture Y")?;
     if window.width == 0
         || window.height == 0
-        || window.x < x
-        || window.y < y
-        || i64::from(window.x) + i64::from(window.width) > i64::from(x) + i64::from(width)
-        || i64::from(window.y) + i64::from(window.height) > i64::from(y) + i64::from(height)
+        || x < 0
+        || y < 0
+        || u32::try_from(x)? + u32::from(window.width) > width
+        || u32::try_from(y)? + u32::from(window.height) > height
     {
         return Err("The entire window must fit on one output before capture".into());
     }
-    Ok(window)
+    Ok((x, y))
 }
 
 fn capture(id: u64) -> Result<Vec<u8>> {
@@ -368,6 +377,13 @@ impl Input {
     fn sync(&mut self) -> Result<()> {
         self.queue.roundtrip(&mut InputState)?;
         Ok(())
+    }
+
+    fn look(&mut self, dx: i16, dy: i16) -> Result<()> {
+        self.pointer
+            .motion(self.time(), f64::from(dx), f64::from(dy));
+        self.pointer.frame();
+        self.sync()
     }
 
     fn position(&mut self, window: &WindowInfo, point: Point) -> Result<()> {
@@ -675,7 +691,16 @@ fn serve(path: &std::path::Path) -> Result<()> {
             };
             stream.set_read_timeout(Some(Duration::from_secs(2)))?;
             let result = (|| {
-                let command = decode::input_request(&stream)?;
+                let command = match decode::input_request(&stream)? {
+                    decode::Request::Feedback(session) => {
+                        let input = device.as_mut().ok_or("Missing Wayland input devices")?;
+                        let result = session.run(&listener, &stream, &signals, input);
+                        let release = input.release();
+                        result?;
+                        return release;
+                    }
+                    decode::Request::Action(command) => command,
+                };
                 if !is_input(&command) {
                     return Err("The input service accepts only input commands".into());
                 }
@@ -806,13 +831,9 @@ fn execute(command: Command, signals: &Signals, device: &mut Option<Input>) -> R
         Command::Move { window, point } => with_input(window, signals, device, |input, window| {
             input.position(window, point)
         })?,
-        Command::Look { window, dx, dy } => with_input(window, signals, device, |input, _| {
-            input
-                .pointer
-                .motion(input.time(), f64::from(dx), f64::from(dy));
-            input.pointer.frame();
-            input.sync()
-        })?,
+        Command::Look { window, dx, dy } => {
+            with_input(window, signals, device, |input, _| input.look(dx, dy))?;
+        }
         Command::Click {
             window,
             point,

@@ -49,6 +49,22 @@ pub enum TimelineInput {
     Key(String),
 }
 
+impl TimelineInput {
+    pub(crate) fn parse(target: &str) -> Result<Self> {
+        match target {
+            "left" | "right" => Ok(Self::Button(Button::parse(target)?)),
+            key if !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
+            {
+                Ok(Self::Key(key.to_owned()))
+            }
+            _ => Err("Use left, right or one key name as an input target".into()),
+        }
+    }
+}
+
 /// One press or release, at a millisecond offset from the start of its timeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TimelineEvent {
@@ -69,21 +85,10 @@ impl TimelineEvent {
             "release" => false,
             _ => return Err("Timeline actions are press or release".into()),
         };
-        let input = match target {
-            "left" | "right" => TimelineInput::Button(Button::parse(target)?),
-            key if !key.is_empty()
-                && key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') =>
-            {
-                TimelineInput::Key(key.to_owned())
-            }
-            _ => return Err("Timeline targets are left, right or one key name".into()),
-        };
         Ok(Self {
             at: decimal(at)?,
             press,
-            input,
+            input: TimelineInput::parse(target)?,
         })
     }
 }

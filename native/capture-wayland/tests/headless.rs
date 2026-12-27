@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #![cfg(test)]
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -133,6 +134,7 @@ impl Lab {
             Command::new(env!("CARGO_BIN_EXE_capture-wayland"))
                 .arg("serve")
                 .arg(&input_socket)
+                .env("XDG_RUNTIME_DIR", runtime.path())
                 .env("WAYLAND_DISPLAY", &display)
                 .env("SWAYSOCK", &socket)
                 .env("STACKANVIL_UI_ISOLATED", "1")
@@ -727,4 +729,174 @@ fn fixture_client() {
     loop {
         queue.blocking_dispatch(&mut app).unwrap();
     }
+}
+
+struct Controller(BufReader<UnixStream>);
+
+impl Controller {
+    fn start(lab: &Lab, duration_ms: u32) -> Self {
+        let mut socket = UnixStream::connect(lab.runtime.path().join("input.sock")).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let request =
+            json!({"window": lab.id.parse::<u64>().unwrap(), "fps":60, "durationMs":duration_ms});
+        writeln!(socket, "{request}").unwrap();
+        Self(BufReader::new(socket))
+    }
+
+    fn header(&mut self) -> Value {
+        let mut line = String::new();
+        self.0.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("missing frame header or final status")
+    }
+
+    fn frame(&mut self, number: u32) {
+        let header = self.header();
+        assert_eq!(header["frame"], number, "{header}");
+        assert_eq!(header["width"], 320);
+        assert_eq!(header["height"], 180);
+        let mut pixels = vec![0; 320 * 180 * 3];
+        self.0.read_exact(&mut pixels).unwrap();
+        assert_eq!(&pixels[..3], &[32, 96, 160]);
+        assert_eq!(&pixels[pixels.len() - 3..], &[32, 96, 160]);
+    }
+
+    fn reply(&mut self, response: &Value) {
+        writeln!(self.0.get_mut(), "{response}").unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires headless Sway"]
+fn feedback_keeps_movement_down_during_look_and_releases_only_changed_controls() {
+    let lab = Lab::new();
+    lab.run(&["move", &lab.id, "100", "80"]);
+    lab.run(&["key", &lab.id, "l"]);
+    until(|| lab.events().iter().any(|e| e["locked"] == true));
+    let mut control = Controller::start(&lab, 3000);
+    control.frame(1);
+    control.reply(&json!({"frame":1,"hold":["w","right"]}));
+    control.frame(2);
+    control.reply(&json!({"frame":2,"hold":["w","right","space"],"look":[9,-3]}));
+    control.frame(3);
+    control.reply(&json!({"frame":3,"hold":["w"]}));
+    control.frame(4);
+    control.reply(&Value::Null);
+    assert_eq!(control.header()["code"], 0);
+    until(|| {
+        lab.events()
+            .iter()
+            .any(|event| event["key"] == 17 && event["state"] == 0)
+    });
+    let events = lab.events();
+    let states = |name: &str, code: i32| {
+        events
+            .iter()
+            .filter(|e| e[name] == code)
+            .map(|e| e["state"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(states("key", 17), [1, 0]);
+    assert_eq!(states("key", 57), [1, 0]);
+    assert_eq!(states("button", 273), [1, 0]);
+    let motion = events
+        .iter()
+        .position(|event| event["dx"] == 9.0 && event["dy"] == -3.0)
+        .unwrap();
+    assert!(
+        events[..motion]
+            .iter()
+            .any(|e| e["key"] == 17 && e["state"] == 1)
+    );
+    assert!(
+        events[motion..]
+            .iter()
+            .any(|e| e["button"] == 273 && e["state"] == 0)
+    );
+}
+
+#[test]
+#[ignore = "requires headless Sway"]
+fn feedback_fails_closed_on_timeout_disconnect_stale_decision_and_takeover() {
+    let lab = Lab::new();
+    lab.run(&["move", &lab.id, "100", "80"]);
+    for termination in [
+        "timeout",
+        "duration",
+        "disconnect",
+        "stale",
+        "invalid",
+        "takeover",
+        "resize",
+    ] {
+        let before = lab.events().len();
+        let duration = if termination == "duration" { 135 } else { 3000 };
+        let mut control = Controller::start(&lab, duration);
+        control.frame(1);
+        control.reply(&json!({"frame":1,"hold":["w","left"]}));
+        control.frame(2);
+        if termination == "disconnect" {
+            drop(control);
+        } else {
+            match termination {
+                "stale" => control.reply(&json!({"frame":1,"hold":["a"]})),
+                "invalid" => control.reply(&json!({"frame":2,"hold":["a","right","right"]})),
+                "takeover" => {
+                    lab.run(&["key", &lab.id, "Escape"]);
+                }
+                "resize" => {
+                    lab.run(&["resize", &lab.id, "800", "450"]);
+                    until(|| lab.run(&["list"]).contains("\"width\":800"));
+                    control.reply(&json!({"frame":2,"hold":["a"]}));
+                }
+                _ => {}
+            }
+            let final_status = control.header();
+            assert_eq!(final_status["code"], 1, "{termination}: {final_status}");
+            let error = final_status["error"].as_str().unwrap();
+            match termination {
+                "takeover" => assert!(error.contains("another input"), "{error}"),
+                "timeout" => assert!(error.contains("frame timed out"), "{error}"),
+                "duration" => assert!(error.contains("session reached its time limit"), "{error}"),
+                "invalid" => assert!(error.contains("Duplicate held button"), "{error}"),
+                "stale" => assert!(error.contains("wrong frame"), "{error}"),
+                "resize" => assert!(error.contains("window changed"), "{error}"),
+                _ => {}
+            }
+        }
+        until(|| {
+            let events = lab.events();
+            let recent = &events[before..];
+            recent.iter().any(|e| e["key"] == 17 && e["state"] == 0)
+                && recent.iter().any(|e| e["button"] == 272 && e["state"] == 0)
+        });
+        assert!(!lab.events()[before..].iter().any(|e| e["key"] == 30));
+    }
+}
+
+#[test]
+#[ignore = "requires headless Sway"]
+fn feedback_never_refocuses_a_hidden_window_to_apply_a_decision() {
+    let lab = Lab::new();
+    let mut control = Controller::start(&lab, 3000);
+    control.frame(1);
+    control.reply(&json!({"frame":1,"hold":["w"]}));
+    control.frame(2);
+    let status = Command::new("swaymsg")
+        .arg("--socket")
+        .arg(&lab.socket)
+        .args(["--quiet", "workspace", "empty"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    control.reply(&json!({"frame":2,"hold":["a"]}));
+    let reply = control.header();
+    assert_eq!(reply["code"], 1, "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("not visible"),
+        "{reply}"
+    );
+    assert_eq!(lab.run(&["list"]).trim(), "[]");
+    assert!(!lab.events().iter().any(|e| e["key"] == 30));
 }

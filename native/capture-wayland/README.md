@@ -69,6 +69,13 @@ Desktop input requires Sway and the virtual keyboard and virtual pointer protoco
 Use StackAnvil's [capture lab](../../docs/capture-lab.md) to keep input on an isolated display.
 The Bun caller requires explicit permission for desktop input.
 
+For [live feedback](../../docs/capture-lab.md#control-a-private-game-from-live-frames), the service keeps the socket open and uses the focused window.
+It sends a JSON header and a half-resolution RGB24 frame.
+The caller must answer with the same frame number or send `null` to finish.
+Only one frame can await a reply.
+The service stops the session if a frame and its reply take longer than 150 ms.
+Another input request interrupts the session and takes control after the service releases the held keys and buttons.
+
 SIGINT, SIGTERM, and command failures release keys and buttons pressed by the helper.
 A window change during held input also releases it.
 Recordings stop when the selected window moves, resizes, loses focus, or closes.

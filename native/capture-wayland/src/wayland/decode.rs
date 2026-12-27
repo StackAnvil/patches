@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 
 use serde_json::Value;
 
-use super::{Reply, Signals, WindowInfo};
+use super::{Reply, Signals, WindowInfo, feedback};
 use crate::{
     Result,
     command::{Command, Point},
@@ -27,15 +27,24 @@ pub(super) fn sway_reply(connection: &mut impl Read, kind: u32) -> Result<Value>
     Ok(serde_json::from_slice(&response)?)
 }
 
-pub(super) fn input_request(stream: impl Read) -> Result<Command> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Request {
+    Action(Command),
+    Feedback(feedback::Session),
+}
+
+pub(super) fn input_request(stream: impl Read) -> Result<Request> {
     const MAX_REQUEST_BYTES: u64 = 16384;
     let mut request = String::new();
     let size = BufReader::new(stream.take(MAX_REQUEST_BYTES)).read_line(&mut request)?;
     if u64::try_from(size)? == MAX_REQUEST_BYTES && !request.ends_with('\n') {
         return Err("Input service request exceeds its size limit or lacks a newline".into());
     }
+    if request.trim_start().starts_with('{') {
+        return Ok(Request::Feedback(serde_json::from_str(&request)?));
+    }
     let args: Vec<String> = serde_json::from_str(&request)?;
-    Command::parse(&args)
+    Ok(Request::Action(Command::parse(&args)?))
 }
 
 pub(super) fn input_reply(stream: &mut UnixStream, signals: &Signals) -> Result<Reply> {
@@ -216,7 +225,10 @@ pub mod fuzzing {
     }
 
     pub fn input_request(stream: impl Read) -> Result<Command> {
-        super::input_request(stream)
+        match super::input_request(stream)? {
+            super::Request::Action(command) => Ok(command),
+            super::Request::Feedback(_) => Err("Expected a single action".into()),
+        }
     }
 
     pub fn pixel(bytes: &[u8], point: Point) -> Result<[u8; 3]> {
@@ -243,7 +255,7 @@ mod tests {
         request.push(b'\n');
         assert_eq!(
             input_request(request.as_slice()).unwrap(),
-            Command::Focus { window: 42 }
+            Request::Action(Command::Focus { window: 42 })
         );
     }
 
