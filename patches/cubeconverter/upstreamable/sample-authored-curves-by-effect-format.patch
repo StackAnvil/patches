@@ -11,22 +11,25 @@ values and slopes precedence over split fields.
 
 Keep raw host dictionaries compatible with their existing aliases. For
 effect files publish only the variable names visible to the client and
-pass script versions to compilers that use them. Compare marker particles
-on both sides of the format change and exercise those paths in both
-library distributions.
+pass script versions to compilers that use them. Drop individual legacy
+curves when node shapes or time keys cannot be decoded so valid siblings
+can still provide values. Cover both library distributions.
 
 diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleCurves.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleCurves.java
-index 85475004a1e2f7e5380b55d9a560dafe3492c5b2..7943d39c4651b1742a28cbc42e46e246f9704c89 100644
+index 85475004a1e2f7e5380b55d9a560dafe3492c5b2..50d3e2cb4c705bc0d041d7ed1c7d39b253ab13bf 100644
 --- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleCurves.java
 +++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/particle/ParticleCurves.java
-@@ -22,21 +22,28 @@
+@@ -21,22 +21,31 @@
+ 
  package net.pistonmaster.cubeconverter.particle;
  
++import com.google.gson.JsonArray;
  import com.google.gson.JsonElement;
 +import com.google.gson.JsonObject;
  import com.google.gson.JsonPrimitive;
 +import net.pistonmaster.cubeconverter.animation.Expression;
 +import net.pistonmaster.cubeconverter.animation.ExpressionCodec;
++import net.pistonmaster.cubeconverter.codec.CodecException;
 +import net.pistonmaster.cubeconverter.codec.FormatVersion;
  import net.pistonmaster.cubeconverter.codec.JsonCodecs;
  import net.pistonmaster.cubeconverter.codec.JsonDecoder;
@@ -50,7 +53,7 @@ index 85475004a1e2f7e5380b55d9a560dafe3492c5b2..7943d39c4651b1742a28cbc42e46e246
  
  /** Bind the four Bedrock particle curve types to the host's MoLang environment. */
  public final class ParticleCurves<C> {
-@@ -48,6 +55,11 @@ public final class ParticleCurves<C> {
+@@ -48,6 +57,11 @@ public final class ParticleCurves<C> {
      @FunctionalInterface
      public interface Compiler<C> {
          Input<C> compile(String expression, float fallback) throws IOException;
@@ -62,7 +65,7 @@ index 85475004a1e2f7e5380b55d9a560dafe3492c5b2..7943d39c4651b1742a28cbc42e46e246
      }
  
      @FunctionalInterface
-@@ -97,21 +109,27 @@ public final class ParticleCurves<C> {
+@@ -97,21 +111,27 @@ public final class ParticleCurves<C> {
          }
      }
  
@@ -97,7 +100,7 @@ index 85475004a1e2f7e5380b55d9a560dafe3492c5b2..7943d39c4651b1742a28cbc42e46e246
      private record SimpleNodes(List<Parameter> values, Parameter range) implements Nodes {}
  
      private static final JsonDecoder<Float> COORDINATE = in -> {
-@@ -124,25 +142,97 @@ public final class ParticleCurves<C> {
+@@ -124,25 +144,104 @@ public final class ParticleCurves<C> {
                  return new Node(time, in.get("left_value", COORDINATE, center), in.get("right_value", COORDINATE, center),
                          in.get("left_slope", COORDINATE, slope), in.get("right_slope", COORDINATE, slope));
              });
@@ -125,7 +128,7 @@ index 85475004a1e2f7e5380b55d9a560dafe3492c5b2..7943d39c4651b1742a28cbc42e46e246
 +                float rightSlope = in.get("right_slope", JsonCodecs.FLOAT, 0F);
 +                return new Node(time, value == null ? left : value, value == null ? right : value,
 +                        slope == null ? leftSlope : slope, slope == null ? rightSlope : slope);
-+            });
++            }).when(value -> !(value instanceof JsonArray array && array.isEmpty()), in -> List.of());
 +
 +    private enum Source { HOST, LEGACY, TYPED }
 +    private record TaggedNodes(String type, Nodes nodes) {}
@@ -147,10 +150,15 @@ index 85475004a1e2f7e5380b55d9a560dafe3492c5b2..7943d39c4651b1742a28cbc42e46e246
 +                (parameter, tagged) -> new Definition(tagged.type, parameter, tagged.nodes));
 +        if (source == Source.HOST) return definition;
 +        return in -> {
-+            if (legacy && !in.has("type")) return null;
-+            String type = in.get("type", JsonCodecs.STRING);
-+            if (!variants.containsKey(type) || legacy && !legacyNodes(type, in.field("nodes"))) return null;
-+            return definition.decode(in);
++            try {
++                String type = in.get("type", JsonCodecs.STRING);
++                if (!variants.containsKey(type) || legacy && !legacyNodes(type, in.raw("nodes"))) return null;
++                return definition.decode(in);
++            } catch (CodecException invalid) {
++                // Older effects can still use siblings when a key fails FLOAT_KEY or another field is invalid.
++                if (!legacy) throw invalid;
++                return null;
++            }
 +        };
 +    }
  
@@ -187,18 +195,20 @@ index 85475004a1e2f7e5380b55d9a560dafe3492c5b2..7943d39c4651b1742a28cbc42e46e246
 +        return new Definitions(selected);
 +    }
 +
-+    private static boolean legacyNodes(String type, JsonInput nodes) {
++    private static boolean legacyNodes(String type, JsonElement nodes) {
 +        if (!type.equals("bezier_chain")) {
-+            int size = nodes.array().size();
++            if (!(nodes instanceof JsonArray array)) return false;
++            int size = array.size();
 +            return switch (type) {
 +                case "bezier" -> size == 4;
 +                case "catmull_rom" -> size >= 4;
 +                default -> size > 0;
 +            };
 +        }
-+        for (String key : nodes.object().keySet()) {
-+            if (!LEGACY_TIME.matcher(key).matches()) return false;
-+            var node = nodes.field(key).object();
++        if (!(nodes instanceof JsonObject points)) return false;
++        for (var entry : points.entrySet()) {
++            if (!LEGACY_TIME.matcher(entry.getKey()).matches()) return false;
++            if (!(entry.getValue() instanceof JsonObject node)) return false;
 +            if (node.size() < 2 || !NODE_FIELDS.containsAll(node.keySet())) return false;
 +            for (var value : node.entrySet()) {
 +                if (!(value.getValue() instanceof JsonPrimitive p && p.isNumber())) return false;
@@ -209,7 +219,7 @@ index 85475004a1e2f7e5380b55d9a560dafe3492c5b2..7943d39c4651b1742a28cbc42e46e246
  
      private static <C> Curve<C> compileCurve(Definition definition, Compiler<C> compiler) throws IOException {
          var input = definition.input.bind(compiler);
-@@ -155,7 +245,7 @@ public final class ParticleCurves<C> {
+@@ -155,7 +254,7 @@ public final class ParticleCurves<C> {
                  segments.add(new Segment(left.time, right.time, left.right, right.left,
                          left.right + left.rightSlope / 3F, right.left - right.leftSlope / 3F));
              }
@@ -218,7 +228,7 @@ index 85475004a1e2f7e5380b55d9a560dafe3492c5b2..7943d39c4651b1742a28cbc42e46e246
          }
          final List<Input<C>> programs = new ArrayList<>();
          var simple = (SimpleNodes) nodes;
-@@ -207,14 +297,16 @@ public final class ParticleCurves<C> {
+@@ -207,14 +306,16 @@ public final class ParticleCurves<C> {
      private record Node(float time, float left, float right, float leftSlope, float rightSlope) {}
      private record Segment(float start, float end, float left, float right, float leftControl, float rightControl) {}
  
@@ -254,7 +264,7 @@ index 76283538ee605513e0a3b14136f9694de8a8d069..3a47acbc05ebc1c350ca586556ec4908
  
      /** Decode rendering only for consumers that need to draw this effect. */
 diff --git a/src/test/java/net/pistonmaster/cubeconverter/particle/ParticleTest.java b/src/test/java/net/pistonmaster/cubeconverter/particle/ParticleTest.java
-index 6bf41ffa031fc9fd8dfd66229a0250fe61c8b4c3..52276b24dc2a2875a9520e0ef3c6abab28c191e3 100644
+index 6bf41ffa031fc9fd8dfd66229a0250fe61c8b4c3..64fc896b0485ac4a264c53600679c9edcd728df0 100644
 --- a/src/test/java/net/pistonmaster/cubeconverter/particle/ParticleTest.java
 +++ b/src/test/java/net/pistonmaster/cubeconverter/particle/ParticleTest.java
 @@ -24,6 +24,7 @@ package net.pistonmaster.cubeconverter.particle;
@@ -265,7 +275,7 @@ index 6bf41ffa031fc9fd8dfd66229a0250fe61c8b4c3..52276b24dc2a2875a9520e0ef3c6abab
  import org.junit.jupiter.api.Test;
  
  import java.io.IOException;
-@@ -99,4 +100,209 @@ class ParticleTest {
+@@ -99,4 +100,247 @@ class ParticleTest {
          assertThrows(IOException.class, () -> ParticleCurves.read(input,
                  (source, fallback) -> fail("Compiled invalid document"), name -> fail("Bound invalid document")));
      }
@@ -460,6 +470,44 @@ index 6bf41ffa031fc9fd8dfd66229a0250fe61c8b4c3..52276b24dc2a2875a9520e0ef3c6abab
 +                """;
 +        assertTrue(sample("1.20.79", curves).isEmpty());
 +        assertEquals(Map.of("signed", 3F, "exponent", 3F), sample("1.20.80", curves));
++    }
++
++    @Test
++    void badLegacyTimesLeaveOtherCurvesAvailable() throws IOException {
++        var values = sample("1.20.79", """
++                {"variable.dot":{"type":"bezier_chain","input":0,
++                  "nodes":{".":{"value":3,"slope":0},"1":{"value":4,"slope":0}}},
++                 "variable.invalid":{"type":"bezier_chain","input":0,
++                  "nodes":{"1.2.3":{"value":3,"slope":0},"2":{"value":4,"slope":0}}},
++                 "variable.huge":{"type":"bezier_chain","input":0,
++                  "nodes":{"1234567890123456789012345678901234567890":{"value":3,"slope":0},"1":{"value":4,"slope":0}}},
++                 "variable.valid":{"type":"bezier_chain","input":0.5,
++                  "nodes":{".5":{"value":3,"slope":0},"1":{"value":4,"slope":0}}}}
++                """);
++        assertEquals(Map.of("valid", 3F), values);
++    }
++
++    @Test
++    void missingAndMisshapenLegacyNodesDoNotDiscardTheOtherCurves() throws IOException {
++        String curves = """
++                {"variable.missing":{"type":"linear","input":1},
++                 "variable.object":{"type":"linear","input":1,"nodes":{}},
++                 "variable.array":{"type":"bezier_chain","input":1,"nodes":[]},
++                 "variable.scalar":{"type":"bezier_chain","input":1,
++                  "nodes":{"0":3,"1":{"value":1,"slope":0}}},
++                 "variable.valid":{"type":"linear","input":1,"nodes":[0,3]}}
++                """;
++        assertEquals(Map.of("valid", 3F), sample("1.20.79", curves));
++        assertThrows(IllegalArgumentException.class, () -> sample("1.20.80", curves));
++    }
++
++    @Test
++    void emptyTypedChainsAlsoAcceptAnEmptyArray() throws IOException {
++        var values = sample("1.20.80", """
++                {"variable.empty":{"type":"bezier_chain","input":0,"nodes":[]},
++                 "variable.active":{"type":"linear","input":1,"nodes":[0,3]}}
++                """);
++        assertEquals(Map.of("active", 3F), values);
 +    }
 +
 +    private static Map<String, Float> sample(String version, String curves) throws IOException {
