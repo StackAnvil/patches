@@ -14,8 +14,26 @@ and SONIC_BOOM through a warden attack. It keeps a ravager stunned for
 about 40 ticks before a 20-tick roar, which Java starts automatically.
 Repeating a flag must not restart these animations.
 
+On a protocol 2259 server, a camel and camel husk kept STANDING after
+their first dash. Mapping it to the horse rearing bit left that bit on
+while they were idle. The Bedrock 1.26.70.3 camel controller uses
+is_sitting for rest and has_dash_cooldown for dashes. Set the Java pose
+and signed game tick only when SITTING changes so sparse updates do not
+restart the transition.
+
+Both camel types held HAS_DASH_COOLDOWN for 2.7 seconds. Both nautilus
+types held it for 1.95 seconds. These windows match their dash_action
+components within a tick. Let Java start its own dash animation and
+recovery from the server signal, without predicting mount movement.
+
+Send DASH only on the rising edge. Java 26.4.1 starts a fresh cooldown
+even for a false update if the first cooldown has expired. Delaying the
+clear to four seconds in a replay reproduced three cooldowns from two
+launches on all four mount types. Java clears the dash as it lands or
+finishes its burst. The native actor channel still receives both edges.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
-index 9bbf1fcc223e130c55a68cddfd670ca10d05736f..531f430e0b3088bf20b818d434426c01e7b3c306 100644
+index 9bbf1fcc223e130c55a68cddfd670ca10d05736f..33c0efa3a2b9d3fc9aa97a532b7afcced2b6804b 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
 @@ -60,6 +60,7 @@ import net.raphimc.viabedrock.protocol.data.enums.java.generated.EquipmentSlot;
@@ -26,29 +44,40 @@ index 9bbf1fcc223e130c55a68cddfd670ca10d05736f..531f430e0b3088bf20b818d434426c01
  import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
  import net.raphimc.viabedrock.protocol.storage.EntityTracker;
  import net.raphimc.viabedrock.protocol.storage.VehiclePredictionStorage;
-@@ -463,6 +464,8 @@ public class Entity {
+@@ -463,6 +464,9 @@ public class Entity {
  
      public final void updateEntityData(final EntityData[] entityData, final List<EntityData> javaEntityData) {
          final boolean wasSaddled = this.isSaddled();
++        final EntityData previousBaseFlags = this.entityData.get(ActorDataIds.RESERVED_0);
 +        final EntityData previousActions = this.entityData.get(ActorDataIds.RESERVED_092);
 +        final EntityData previousTarget = this.entityData.get(ActorDataIds.TARGET);
          for (EntityData data : entityData) {
              final ActorDataIds dataId = ActorDataIds.getByValue(data.id());
              if (dataId == null) {
-@@ -490,6 +493,8 @@ public class Entity {
+@@ -490,6 +494,8 @@ public class Entity {
                      : StructuredItem.empty());
              equipment.send(BedrockProtocol.class);
          }
 +        // The target and action can change in either order in the same packet.
-+        MobActionRewriter.update(this, previousActions, previousTarget, javaEntityData);
++        MobActionRewriter.update(this, previousBaseFlags, previousActions, previousTarget, javaEntityData);
          this.finishEntityDataUpdate(javaEntityData);
          this.onEntityDataChanged();
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
-index 83172af59e5d50c688783bbe6a9307baaa0123c6..5d603baa4f3a82d164dcf38d1c24d47ae72f6fd4 100644
+index 83172af59e5d50c688783bbe6a9307baaa0123c6..d390af693142a6ffc6e30c70824a2cbdb5fbcecb 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
-@@ -855,7 +855,8 @@ public final class EntityMetadataRewriter {
+@@ -222,7 +222,8 @@ public final class EntityMetadataRewriter {
+                     if (bedrockFlags.contains(ActorFlags.EATING)) {
+                         horseFlags |= 0x10;
+                     }
+-                    if (bedrockFlags.contains(ActorFlags.STANDING)) {
++                    // A camel can keep STANDING after a dash. It is not rearing like a horse.
++                    if (bedrockFlags.contains(ActorFlags.STANDING) && !entity.javaType().isOrHasParent(EntityTypes26_4.CAMEL)) {
+                         horseFlags |= 0x20;
+                     }
+                     javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.FLAGS), VersionedTypes.V26_4.entityDataTypes().byteType, horseFlags));
+@@ -855,7 +856,8 @@ public final class EntityMetadataRewriter {
                      javaEntityData.add(entityTracker.references().update(entity, EntityReferenceTracker.Kind.FISHING_TARGET, targetId));
                  } else if (showsTargetPose(entity)) {
                      updateMobFlags(entity, javaEntityData);
@@ -60,10 +89,10 @@ index 83172af59e5d50c688783bbe6a9307baaa0123c6..5d603baa4f3a82d164dcf38d1c24d47a
              }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/MobActionRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/MobActionRewriter.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..95f8d4a99396cf84daa3b3cb8c8a67b6d1d0532c
+index 0000000000000000000000000000000000000000..01537b6c061aa24df8cedbfbd20ee2ee1281b84b
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/MobActionRewriter.java
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,155 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -83,6 +112,7 @@ index 0000000000000000000000000000000000000000..95f8d4a99396cf84daa3b3cb8c8a67b6
 + */
 +package net.raphimc.viabedrock.protocol.rewriter;
 +
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
 +import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
 +import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
 +import net.raphimc.viabedrock.api.model.entity.Entity;
@@ -91,6 +121,7 @@ index 0000000000000000000000000000000000000000..95f8d4a99396cf84daa3b3cb8c8a67b6
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
 +import net.raphimc.viabedrock.protocol.data.enums.java.EntityEvent;
 +import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
++import net.raphimc.viabedrock.protocol.packet.WorldPackets;
 +import net.raphimc.viabedrock.protocol.storage.EntityReferenceTracker;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
 +
@@ -103,20 +134,23 @@ index 0000000000000000000000000000000000000000..95f8d4a99396cf84daa3b3cb8c8a67b6
 +    private static final int LONG_JUMPING = 6;
 +    private static final int CROAKING = 8;
 +    private static final int USING_TONGUE = 9;
++    private static final int SITTING = 10;
 +    private static final int ROARING = 11;
 +    private static final int SNIFFING = 12;
 +    private static final int EMERGING = 13;
 +    private static final int DIGGING = 14;
 +
-+    public static void update(final Entity entity, final EntityData previousFlags, final EntityData previousTarget, final List<EntityData> data) {
-+        final EntityData flags = entity.entityData().get(ActorDataIds.RESERVED_092);
++    public static void update(final Entity entity, final EntityData previousBaseFlags, final EntityData previousActions,
++                              final EntityData previousTarget, final List<EntityData> data) {
++        final EntityData baseFlags = entity.entityData().get(ActorDataIds.RESERVED_0);
++        final EntityData actions = entity.entityData().get(ActorDataIds.RESERVED_092);
 +        final EntityData target = entity.entityData().get(ActorDataIds.TARGET);
-+        if (entity.javaType() == null || flags == previousFlags && target == previousTarget) {
++        if (entity.javaType() == null || baseFlags == previousBaseFlags && actions == previousActions && target == previousTarget) {
 +            return;
 +        }
 +
-+        final long before = value(previousFlags);
-+        final long now = value(flags);
++        final long before = value(previousActions);
++        final long now = value(actions);
 +        switch (entity.javaType()) {
 +            case FROG -> {
 +                final int oldPose = frogPose(before);
@@ -141,12 +175,35 @@ index 0000000000000000000000000000000000000000..95f8d4a99396cf84daa3b3cb8c8a67b6
 +                    PacketFactory.sendJavaEntityEvent(entity.user(), entity, EntityEvent.RAVAGER_STUNNED);
 +                }
 +            }
++            case CAMEL, CAMEL_HUSK, NAUTILUS, ZOMBIE_NAUTILUS -> {
++                // Java starts cooldown on a DASH update even for false. It clears the dash locally.
++                if (active(now & ~before, ActorFlags.HAS_DASH_COOLDOWN)) {
++                    data.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.DASH),
++                            VersionedTypes.V26_4.entityDataTypes().booleanType, true));
++                }
++                if (entity.javaType().isOrHasParent(EntityTypes26_4.CAMEL) && baseFlags != previousBaseFlags) {
++                    updateCamelPose(entity, value(previousBaseFlags), value(baseFlags), data);
++                }
++            }
 +            case GOAT -> {
 +                if (active(before ^ now, ActorFlags.RAM_ATTACK)) {
 +                    PacketFactory.sendJavaEntityEvent(entity.user(), entity, active(now, ActorFlags.RAM_ATTACK) ? EntityEvent.START_RAM : EntityEvent.END_RAM);
 +                }
 +            }
 +        }
++    }
++
++    private static void updateCamelPose(final Entity entity, final long before, final long now, final List<EntityData> data) {
++        if (!active(before ^ now, ActorFlags.SITTING)) {
++            return;
++        }
++        // Java uses the sign for the direction of the transition and the magnitude for its start tick.
++        final boolean sitting = active(now, ActorFlags.SITTING);
++        final long tick = Math.max(1L, WorldPackets.currentJavaGameTime(entity.user()));
++        data.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.POSE),
++                VersionedTypes.V26_4.entityDataTypes().poseType, sitting ? SITTING : STANDING));
++        data.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.LAST_POSE_CHANGE_TICK),
++                VersionedTypes.V26_4.entityDataTypes().longType, sitting ? -tick : tick));
 +    }
 +
 +    private static int frogPose(final long flags) {
@@ -183,8 +240,8 @@ index 0000000000000000000000000000000000000000..95f8d4a99396cf84daa3b3cb8c8a67b6
 +    }
 +
 +    private static boolean active(final long flags, final ActorFlags flag) {
-+        // These actions all reside in the second 64-bit flags field.
-+        return (flags & (1L << (flag.getValue() - Long.SIZE))) != 0;
++        // Each word stores 64 consecutive flags.
++        return (flags & (1L << (flag.getValue() % Long.SIZE))) != 0;
 +    }
 +
 +    private MobActionRewriter() {
@@ -215,7 +272,7 @@ index ebebf92b6455960232c19959826715f3680033cb..1009f239f897effd31145658ffd1d8f9
          WITHER_TARGET_B(EntityDataFields.TARGET_B, -1L, false),
          WITHER_TARGET_C(EntityDataFields.TARGET_C, -1L, false),
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
-index b6c893abbce7a735e09142d13e8ef5b9ad860c98..4cdb81596f253a984021aac10e4f26a002162e26 100644
+index b6c893abbce7a735e09142d13e8ef5b9ad860c98..47a983887162c4ad1f6f5f05f3163fd3c69a3190 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
 @@ -61,6 +61,7 @@ import net.raphimc.viabedrock.protocol.BedrockProtocol;
@@ -245,7 +302,7 @@ index b6c893abbce7a735e09142d13e8ef5b9ad860c98..4cdb81596f253a984021aac10e4f26a0
                                  } else if (this.getPacketType() == ClientboundPackets26_4.SET_ENTITY_LINK) {
                                      this.resetReader();
                                      EntityReferenceMetadataTest.this.links.add(new Link(this.read(Types.INT), this.read(Types.INT)));
-@@ -236,6 +242,65 @@ class EntityReferenceMetadataTest {
+@@ -236,6 +242,114 @@ class EntityReferenceMetadataTest {
          }
      }
  
@@ -294,6 +351,55 @@ index b6c893abbce7a735e09142d13e8ef5b9ad860c98..4cdb81596f253a984021aac10e4f26a0
 +        final var roaring = this.update(warden, ActorDataIds.RESERVED_092, 1L << (ActorFlags.ROARING.getValue() - Long.SIZE));
 +        assertEquals(11, this.actionField(roaring, fields.indexOf(EntityDataFields.POSE)).<Integer>value());
 +        assertEquals(List.of(EntityEvent.START_RAM, EntityEvent.RAVAGER_STUNNED, EntityEvent.SONIC_CHARGE, EntityEvent.END_RAM), this.events);
++    }
++
++    @Test
++    void camelsChangePoseOncePerTransitionAndNeverRearAfterDashing() throws Exception {
++        final List<String> fields = new ArrayList<>(actionFields());
++        fields.addAll(List.of(EntityDataFields.FLAGS, EntityDataFields.LAST_POSE_CHANGE_TICK));
++        this.mappings.set("javaEntityDataFields", Map.of(EntityTypes26_4.CAMEL, fields, EntityTypes26_4.CAMEL_HUSK, fields, EntityTypes26_4.HORSE, fields));
++        final int pose = fields.indexOf(EntityDataFields.POSE);
++        final int start = fields.indexOf(EntityDataFields.LAST_POSE_CHANGE_TICK);
++        final int flags = fields.indexOf(EntityDataFields.FLAGS);
++        final long sitting = 1L << ActorFlags.SITTING.getValue();
++        final long standing = 1L << ActorFlags.STANDING.getValue();
++        final GameSessionStorage session = this.user.get(GameSessionStorage.class);
++        for (final EntityTypes26_4 type : List.of(EntityTypes26_4.CAMEL, EntityTypes26_4.CAMEL_HUSK)) {
++            final Entity camel = this.actor(type);
++            session.setLevelTime(600L);
++            final var rest = this.update(camel, ActorDataIds.RESERVED_0, sitting);
++            assertEquals(10, this.actionField(rest, pose).<Integer>value());
++            assertEquals(-600L, this.actionField(rest, start).<Long>value());
++
++            session.setLevelTime(860L);
++            final var still = this.update(camel, ActorDataIds.RESERVED_0, sitting | standing);
++            assertTrue(still.stream().noneMatch(entry -> entry.id() == start || entry.id() == pose));
++            final var rise = this.update(camel, ActorDataIds.RESERVED_0, standing);
++            assertEquals(0, this.actionField(rise, pose).<Integer>value());
++            assertEquals(860L, this.actionField(rise, start).<Long>value());
++            assertEquals(0, this.actionField(rise, flags).<Byte>value() & 0x20);
++        }
++        final var rear = this.update(this.actor(EntityTypes26_4.HORSE), ActorDataIds.RESERVED_0, standing);
++        assertEquals(0x20, this.actionField(rear, flags).<Byte>value() & 0x20);
++    }
++
++    @Test
++    void eachMountDashStartsOneCooldownEvenWhenTheClearArrivesLate() throws Exception {
++        final List<String> fields = new ArrayList<>(actionFields());
++        fields.addAll(List.of(EntityDataFields.FLAGS, EntityDataFields.DASH));
++        final int dash = fields.indexOf(EntityDataFields.DASH);
++        final long cooldown = 1L << (ActorFlags.HAS_DASH_COOLDOWN.getValue() - Long.SIZE);
++        for (final EntityTypes26_4 type : List.of(EntityTypes26_4.CAMEL, EntityTypes26_4.CAMEL_HUSK, EntityTypes26_4.NAUTILUS, EntityTypes26_4.ZOMBIE_NAUTILUS)) {
++            this.mappings.set("javaEntityDataFields", Map.of(type, fields));
++            final Entity mount = this.actor(type);
++            final var launch = this.update(mount, ActorDataIds.RESERVED_092, cooldown);
++            assertTrue(this.actionField(launch, dash).<Boolean>value());
++            assertTrue(this.update(mount, ActorDataIds.RESERVED_0, 0).stream().noneMatch(entry -> entry.id() == dash));
++            assertTrue(this.update(mount, ActorDataIds.RESERVED_092, cooldown).stream().noneMatch(entry -> entry.id() == dash));
++            final var end = this.update(mount, ActorDataIds.RESERVED_092, 0);
++            assertTrue(end.stream().noneMatch(entry -> entry.id() == dash));
++            assertTrue(this.actionField(this.update(mount, ActorDataIds.RESERVED_092, cooldown), dash).<Boolean>value());
++        }
 +    }
 +
 +    private static List<String> actionFields() {
