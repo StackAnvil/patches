@@ -1,0 +1,313 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:35:50 +0100
+Subject: [PATCH] feat(entities): animate mob actions from Bedrock flags
+
+Bedrock 1.26.70.3 drives frog and warden animation controllers with
+action flags. Translate them to Java poses after applying the complete
+metadata update. In protocol 2259 captures two frogs can target the same
+slime while only one eats it. Bind the tongue only during EAT_MOB and
+track its prey through removal and respawn.
+
+Use edges for Java events. The server holds RAM_ATTACK across a goat ram
+and SONIC_BOOM through a warden attack. It keeps a ravager stunned for
+about 40 ticks before a 20-tick roar, which Java starts automatically.
+Repeating a flag must not restart these animations.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+index 9bbf1fcc223e130c55a68cddfd670ca10d05736f..531f430e0b3088bf20b818d434426c01e7b3c306 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+@@ -60,6 +60,7 @@ import net.raphimc.viabedrock.protocol.data.enums.java.generated.EquipmentSlot;
+ import net.raphimc.viabedrock.protocol.model.EntityProperties;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.rewriter.EntityMetadataRewriter;
++import net.raphimc.viabedrock.protocol.rewriter.MobActionRewriter;
+ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.VehiclePredictionStorage;
+@@ -463,6 +464,8 @@ public class Entity {
+ 
+     public final void updateEntityData(final EntityData[] entityData, final List<EntityData> javaEntityData) {
+         final boolean wasSaddled = this.isSaddled();
++        final EntityData previousActions = this.entityData.get(ActorDataIds.RESERVED_092);
++        final EntityData previousTarget = this.entityData.get(ActorDataIds.TARGET);
+         for (EntityData data : entityData) {
+             final ActorDataIds dataId = ActorDataIds.getByValue(data.id());
+             if (dataId == null) {
+@@ -490,6 +493,8 @@ public class Entity {
+                     : StructuredItem.empty());
+             equipment.send(BedrockProtocol.class);
+         }
++        // The target and action can change in either order in the same packet.
++        MobActionRewriter.update(this, previousActions, previousTarget, javaEntityData);
+         this.finishEntityDataUpdate(javaEntityData);
+         this.onEntityDataChanged();
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+index e2dda56d311cc3b4d558879d23b22c07d09f64b0..77a9cdfa053870b163639148f6e20218c574666b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+@@ -840,7 +840,8 @@ public final class EntityMetadataRewriter {
+                     javaEntityData.add(entityTracker.references().update(entity, EntityReferenceTracker.Kind.FISHING_TARGET, targetId));
+                 } else if (showsTargetPose(entity)) {
+                     updateMobFlags(entity, javaEntityData);
+-                } else if (targetId != 0) {
++                } else if (targetId != 0 && !entity.javaType().isOrHasParent(EntityTypes26_4.MOB)) {
++                    // Mobs can acquire a target without a Java target field. A frog uses it only while eating.
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received TARGET for unsupported entity " + entity.type() + " with non-zero value " + targetId);
+                 }
+             }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/MobActionRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/MobActionRewriter.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..95f8d4a99396cf84daa3b3cb8c8a67b6d1d0532c
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/MobActionRewriter.java
+@@ -0,0 +1,127 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.rewriter;
++
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
++import net.raphimc.viabedrock.protocol.data.enums.java.EntityEvent;
++import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
++import net.raphimc.viabedrock.protocol.storage.EntityReferenceTracker;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++
++import java.util.List;
++
++/** Bedrock advertises persistent actions. Java uses poses for some and one-shot events for others. */
++public final class MobActionRewriter {
++
++    private static final int STANDING = 0;
++    private static final int LONG_JUMPING = 6;
++    private static final int CROAKING = 8;
++    private static final int USING_TONGUE = 9;
++    private static final int ROARING = 11;
++    private static final int SNIFFING = 12;
++    private static final int EMERGING = 13;
++    private static final int DIGGING = 14;
++
++    public static void update(final Entity entity, final EntityData previousFlags, final EntityData previousTarget, final List<EntityData> data) {
++        final EntityData flags = entity.entityData().get(ActorDataIds.RESERVED_092);
++        final EntityData target = entity.entityData().get(ActorDataIds.TARGET);
++        if (entity.javaType() == null || flags == previousFlags && target == previousTarget) {
++            return;
++        }
++
++        final long before = value(previousFlags);
++        final long now = value(flags);
++        switch (entity.javaType()) {
++            case FROG -> {
++                final int oldPose = frogPose(before);
++                final int pose = frogPose(now);
++                updatePose(entity, data, oldPose, pose);
++                // Several frogs can target the same slime while only one eats it.
++                final long oldPrey = oldPose == USING_TONGUE ? value(previousTarget) : 0L;
++                final long prey = pose == USING_TONGUE ? value(target) : 0L;
++                if (oldPrey != prey) {
++                    data.add(entity.user().get(EntityTracker.class).references().update(entity, EntityReferenceTracker.Kind.FROG_TONGUE, prey));
++                }
++            }
++            case WARDEN -> {
++                updatePose(entity, data, wardenPose(before), wardenPose(now));
++                if (active(now & ~before, ActorFlags.SONIC_BOOM)) {
++                    PacketFactory.sendJavaEntityEvent(entity.user(), entity, EntityEvent.SONIC_CHARGE);
++                }
++            }
++            case RAVAGER -> {
++                // Java follows the stun with the roar on its own.
++                if (active(now & ~before, ActorFlags.STUNNED)) {
++                    PacketFactory.sendJavaEntityEvent(entity.user(), entity, EntityEvent.RAVAGER_STUNNED);
++                }
++            }
++            case GOAT -> {
++                if (active(before ^ now, ActorFlags.RAM_ATTACK)) {
++                    PacketFactory.sendJavaEntityEvent(entity.user(), entity, active(now, ActorFlags.RAM_ATTACK) ? EntityEvent.START_RAM : EntityEvent.END_RAM);
++                }
++            }
++        }
++    }
++
++    private static int frogPose(final long flags) {
++        if (active(flags, ActorFlags.EAT_MOB)) {
++            return USING_TONGUE;
++        }
++        if (active(flags, ActorFlags.JUMP_GOAL_JUMP)) {
++            return LONG_JUMPING;
++        }
++        return active(flags, ActorFlags.CROAKING) ? CROAKING : STANDING;
++    }
++
++    private static int wardenPose(final long flags) {
++        if (active(flags, ActorFlags.EMERGING)) {
++            return EMERGING;
++        }
++        if (active(flags, ActorFlags.DIGGING)) {
++            return DIGGING;
++        }
++        if (active(flags, ActorFlags.ROARING)) {
++            return ROARING;
++        }
++        return active(flags, ActorFlags.SNIFFING) ? SNIFFING : STANDING;
++    }
++
++    private static void updatePose(final Entity entity, final List<EntityData> data, final int before, final int now) {
++        if (before != now) {
++            data.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.POSE), VersionedTypes.V26_4.entityDataTypes().poseType, now));
++        }
++    }
++
++    private static long value(final EntityData data) {
++        return data != null && data.value() instanceof Long value ? value : 0L;
++    }
++
++    private static boolean active(final long flags, final ActorFlags flag) {
++        // These actions all reside in the second 64-bit flags field.
++        return (flags & (1L << (flag.getValue() - Long.SIZE))) != 0;
++    }
++
++    private MobActionRewriter() {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityReferenceTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityReferenceTracker.java
+index ebebf92b6455960232c19959826715f3680033cb..1009f239f897effd31145658ffd1d8f911f0a148 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityReferenceTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityReferenceTracker.java
+@@ -221,6 +221,10 @@ public final class EntityReferenceTracker {
+     }
+ 
+     private static EntityData metadata(final Entity source, final Kind kind, final Entity target) {
++        if (kind == Kind.FROG_TONGUE) {
++            return new EntityData(source.getJavaEntityDataIndex(kind.field), VersionedTypes.V26_4.entityDataTypes().optionalVarIntType,
++                    target == null ? null : target.javaId());
++        }
+         return kind.uuid
+                 ? new EntityData(source.getJavaEntityDataIndex(kind.field), VersionedTypes.V26_4.entityDataTypes().optionalUUIDType,
+                 target == null ? null : target.javaUuid())
+@@ -238,6 +242,7 @@ public final class EntityReferenceTracker {
+         OWNER(EntityDataFields.OWNERUUID, -1L, true),
+         GUARDIAN_TARGET(EntityDataFields.ATTACK_TARGET, 0L, false),
+         FISHING_TARGET(EntityDataFields.HOOKED_ENTITY, 0L, false),
++        FROG_TONGUE(EntityDataFields.TONGUE_TARGET, 0L, false),
+         WITHER_TARGET_A(EntityDataFields.TARGET_A, -1L, false),
+         WITHER_TARGET_B(EntityDataFields.TARGET_B, -1L, false),
+         WITHER_TARGET_C(EntityDataFields.TARGET_C, -1L, false),
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
+index b6c893abbce7a735e09142d13e8ef5b9ad860c98..4cdb81596f253a984021aac10e4f26a002162e26 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
+@@ -61,6 +61,7 @@ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ActorEvent;
++import net.raphimc.viabedrock.protocol.data.enums.java.EntityEvent;
+ import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePackFixtures;
+@@ -99,6 +100,7 @@ class EntityReferenceMetadataTest {
+     private final List<NativeProjectileOwnerMessage> owners = new ArrayList<>();
+     private final List<Spawn> spawns = new ArrayList<>();
+     private final List<Link> links = new ArrayList<>();
++    private final List<EntityEvent> events = new ArrayList<>();
+ 
+     @BeforeAll
+     static void initializeTypes() throws Exception {
+@@ -191,6 +193,10 @@ class EntityReferenceMetadataTest {
+                                     } finally {
+                                         buffer.release();
+                                     }
++                                } else if (this.getPacketType() == ClientboundPackets26_4.ENTITY_EVENT) {
++                                    this.resetReader();
++                                    this.read(Types.INT);
++                                    EntityReferenceMetadataTest.this.events.add(EntityEvent.getByValue(this.read(Types.BYTE)));
+                                 } else if (this.getPacketType() == ClientboundPackets26_4.SET_ENTITY_LINK) {
+                                     this.resetReader();
+                                     EntityReferenceMetadataTest.this.links.add(new Link(this.read(Types.INT), this.read(Types.INT)));
+@@ -236,6 +242,65 @@ class EntityReferenceMetadataTest {
+         }
+     }
+ 
++    @Test
++    void frogTongueFollowsOnlyTheCurrentPreyAndDetachesWhenEatingEnds() throws Exception {
++        final List<String> fields = actionFields();
++        this.mappings.set("javaEntityDataFields", Map.of(EntityTypes26_4.FROG, fields));
++        final Entity frog = this.tracker.addEntity(this.actor(EntityTypes26_4.FROG), false);
++        final Entity prey = this.target(-4294967277L, 41);
++        final int tongue = fields.indexOf(EntityDataFields.TONGUE_TARGET);
++        final int pose = fields.indexOf(EntityDataFields.POSE);
++        assertTrue(this.update(frog, ActorDataIds.TARGET, prey.uniqueId()).isEmpty());
++        final long eating = 1L << (ActorFlags.EAT_MOB.getValue() - Long.SIZE);
++        final List<EntityData> eatingData = this.update(frog, ActorDataIds.RESERVED_092, eating);
++        assertEquals(9, this.actionField(eatingData, pose).<Integer>value());
++        assertEquals(41, this.actionField(eatingData, tongue).<Integer>value());
++        assertSame(VersionedTypes.V26_4.entityDataTypes().optionalVarIntType, this.actionField(eatingData, tongue).dataType());
++        this.tracker.removeEntity(prey);
++        assertNull(this.singleUpdate(frog, tongue));
++        final Entity replacement = this.target(prey.uniqueId(), 56);
++        this.tracker.entitySpawned(replacement);
++        assertEquals(56, this.singleUpdate(frog, tongue));
++        final List<EntityData> croaking = this.update(frog, ActorDataIds.RESERVED_092, 1L << (ActorFlags.CROAKING.getValue() - Long.SIZE));
++        assertNull(this.actionField(croaking, tongue).value());
++        assertEquals(8, this.actionField(croaking, pose).<Integer>value());
++        this.tracker.removeEntity(replacement);
++        assertTrue(this.sent.isEmpty());
++        assertEquals(0, this.actionField(this.update(frog, ActorDataIds.RESERVED_092, 0L), pose).<Integer>value());
++    }
++
++    @Test
++    void sustainedActionsStartOnceAndGoatRamsEndWhenTheirFlagClears() throws Exception {
++        final List<String> fields = actionFields();
++        this.mappings.set("javaEntityDataFields", Map.of(EntityTypes26_4.GOAT, fields, EntityTypes26_4.RAVAGER, fields, EntityTypes26_4.WARDEN, fields));
++        final Entity goat = this.actor(EntityTypes26_4.GOAT);
++        final Entity ravager = this.actor(EntityTypes26_4.RAVAGER);
++        final Entity warden = this.actor(EntityTypes26_4.WARDEN);
++        for (final boolean unrelated : new boolean[]{false, true}) {
++            final long extra = unrelated ? 1L << (ActorFlags.SNIFFING.getValue() - Long.SIZE) : 0L;
++            this.update(goat, ActorDataIds.RESERVED_092, extra | 1L << (ActorFlags.RAM_ATTACK.getValue() - Long.SIZE));
++            this.update(ravager, ActorDataIds.RESERVED_092, extra | 1L << (ActorFlags.STUNNED.getValue() - Long.SIZE));
++            this.update(warden, ActorDataIds.RESERVED_092, extra | 1L << (ActorFlags.SONIC_BOOM.getValue() - Long.SIZE));
++        }
++        this.update(goat, ActorDataIds.RESERVED_092, 0L);
++        this.update(ravager, ActorDataIds.RESERVED_092, 1L << (ActorFlags.ROARING.getValue() - Long.SIZE));
++        final var roaring = this.update(warden, ActorDataIds.RESERVED_092, 1L << (ActorFlags.ROARING.getValue() - Long.SIZE));
++        assertEquals(11, this.actionField(roaring, fields.indexOf(EntityDataFields.POSE)).<Integer>value());
++        assertEquals(List.of(EntityEvent.START_RAM, EntityEvent.RAVAGER_STUNNED, EntityEvent.SONIC_CHARGE, EntityEvent.END_RAM), this.events);
++    }
++
++    private static List<String> actionFields() {
++        return List.of(EntityDataFields.SHARED_FLAGS, EntityDataFields.LIVING_ENTITY_FLAGS, EntityDataFields.SILENT,
++                EntityDataFields.NO_GRAVITY, EntityDataFields.MOB_FLAGS, EntityDataFields.BABY, EntityDataFields.IS_CELEBRATING,
++                EntityDataFields.POSE, EntityDataFields.TONGUE_TARGET);
++    }
++
++    private EntityData actionField(final List<EntityData> data, final int index) {
++        final var matching = data.stream().filter(field -> field.id() == index).toList();
++        assertEquals(1, matching.size());
++        return matching.getFirst();
++    }
++
+     @Test
+     void resolvesFishingTargetsWithJavaOffsetAndClearsRemovedTargets() {
+         final Entity hook = this.tracker.addEntity(this.actor(EntityTypes26_4.FISHING_BOBBER), false);
