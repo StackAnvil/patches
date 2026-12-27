@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:02:27 +0100
+Subject: [PATCH] feat(items): show Bedrock item locks and death retention
+
+A locked item can refuse a move, drop or craft without explaining why.
+Use the active pack translations to describe both lock modes and retained
+items in Java lore and in the native hover text. Keep authored lines
+first, and omit a generated warning when it cannot fit in full.
+
+In 1.26.70.3, the hover builder at 0x143254210 checks showTags before
+reading the two byte tags. Mode 1 adds a move restriction to the three
+actions common to both locks. The death notice follows those actions
+and precedes the adventure block lists. Render the inline star tokens
+as Unicode in Java because its text renderer has no Bedrock icon table.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeItemHoverText.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeItemHoverText.java
+index 7df64f1c9682a4d187a11da82dc49ee545c37587..a7b3f03d06105bbf93128243a466d44b83ee048b 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/NativeItemHoverText.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeItemHoverText.java
+@@ -51,7 +51,7 @@ public final class NativeItemHoverText {
+             return null;
+         }
+         for (final String key : data.keySet()) {
+-            if (!key.equals("display") && !key.equals("minecraft:item_lock")
++            if (!key.equals("display") && !key.equals("minecraft:item_lock") && !key.equals("minecraft:keep_on_death")
+                     && !(description != null && (key.equals("ench") || key.equals("customColor")))) {
+                 return null;
+             }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+index 6426ec5c6cbeb97fdce2be742ca3e8784b7bc9bf..505dc5d75e8d892b3619e9139f2d072b5839a96c 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+@@ -380,8 +380,7 @@ public class ItemRewriter extends StoredObject {
+         ItemDataRewriter.handleItem(this.user(), identifier, bedrockItem, bedrockTag, javaItem);
+         if (!isEmpty(bedrockItem.canBreak()) || !isEmpty(bedrockItem.canPlace())) {
+             final BlockStateRewriter blocks = this.user().get(BlockStateRewriter.class);
+-            AdventureModeBlocks.addPredicates(bedrockItem, javaItem.dataContainer(), blocks::restrictionBlocks, blocks::javaBlockIds,
+-                    Boolean.TRUE.equals(this.user().get(GameRulesStorage.class).getGameRule("showTags")));
++            AdventureModeBlocks.addPredicates(bedrockItem, javaItem.dataContainer(), blocks::restrictionBlocks, blocks::javaBlockIds, this.showTags());
+         }
+         // Only project the outer box. Never expand a tree of saved containers into nested Java components.
+         if (this.javaItemDepth == 1 && bedrockTag != null && bedrockTag.contains("Items") && this.registry.isShulkerBox(bedrockItem)) {
+@@ -407,7 +406,11 @@ public class ItemRewriter extends StoredObject {
+             javaItem.dataContainer().get(StructuredDataKey.CUSTOM_DATA).putBoolean(ItemDataRewriter.BEDROCK_BLOCK_PLACER_TAG, true);
+         }
+         javaItem.dataContainer().get(StructuredDataKey.CUSTOM_DATA).remove(NativeItemHoverText.RETAINED_TEXT_TAG);
+-        final String hover = this.itemHoverText(bedrockItem);
++        final List<String> restrictions = this.itemRestrictions(bedrockItem);
++        if (!restrictions.isEmpty()) {
++            appendJavaRestrictions(javaItem.dataContainer(), restrictions);
++        }
++        final String hover = this.itemHoverText(bedrockItem, restrictions);
+         if (hover != null) {
+             javaItem.dataContainer().get(StructuredDataKey.CUSTOM_DATA).putString(NativeItemHoverText.RETAINED_TEXT_TAG, hover);
+         }
+@@ -503,11 +506,58 @@ public class ItemRewriter extends StoredObject {
+                 (key, arguments) -> this.user().get(ResourcePackStorage.class).getTexts().translate(key, arguments.toArray()));
+     }
+ 
+-    /** Resolve retained hover text once, before Java tooltip conversion changes its contents. */
+-    public String itemHoverText(final BedrockItem item) {
+-        if (item.isEmpty()) {
+-            return "";
++    private boolean showTags() {
++        final GameRulesStorage rules = this.user().get(GameRulesStorage.class);
++        return rules != null && Boolean.TRUE.equals(rules.getGameRule("showTags"));
++    }
++
++    private List<String> itemRestrictions(final BedrockItem item) {
++        final int lock = item.itemLockMode();
++        final boolean keep = item.keepOnDeath();
++        final boolean locked = lock == 1 || lock == 2;
++        if ((!locked && !keep) || !this.showTags()) {
++            return List.of();
++        }
++
++        final var texts = this.user().get(ResourcePackStorage.class).getTexts();
++        final List<String> lines = new ArrayList<>();
++        if (locked) {
++            lines.add("§f" + texts.translate(lock == 1 ? "item.itemLock.cantMove" : "item.itemLock.cantDrop"));
++            if (lock == 1) {
++                lines.add("    - " + texts.translate("item.itemLock.hoverText.cantBe.moved"));
++            }
++            lines.add("    - " + texts.translate("item.itemLock.hoverText.cantBe.dropped"));
++            lines.add("    - " + texts.translate("item.itemLock.hoverText.cantBe.removed"));
++            lines.add("    - " + texts.translate("item.itemLock.hoverText.cantBe.craftedWith"));
++        }
++        if (keep) {
++            lines.add(texts.translate("item.itemLock.keepOnDeath"));
+         }
++        return lines;
++    }
++
++    static void appendJavaRestrictions(final StructuredDataContainer data, final List<String> restrictions) {
++        final Tag[] lore = data.get(StructuredDataKey.LORE);
++        final int offset = lore == null ? 0 : lore.length;
++        final int size = offset + restrictions.size();
++        // Never displace authored lines with generated ones or show an incomplete warning.
++        if (size > ItemDataRewriter.MAX_LORE_LINES) {
++            return;
++        }
++        final Tag[] result = lore == null ? new Tag[size] : Arrays.copyOf(lore, size);
++        for (int i = 0; i < restrictions.size(); i++) {
++            // Java has no Bedrock inline icon resolver and displays ordinary lore in purple italics.
++            final String line = restrictions.get(i).replace(":solid_star:", "★").replace(":hollow_star:", "☆");
++            result[offset + i] = TextUtil.stringToNbt("§r§f" + line);
++        }
++        data.set(StructuredDataKey.LORE, result);
++    }
++
++    public String itemHoverText(final BedrockItem item) {
++        return item.isEmpty() ? "" : this.itemHoverText(item, this.itemRestrictions(item));
++    }
++
++    private String itemHoverText(final BedrockItem item, final List<String> restrictions) {
+         final String identifier = this.itemIdentifier(item);
+         final String text;
+         if (identifier == null) {
+@@ -516,16 +566,19 @@ public class ItemRewriter extends StoredObject {
+             text = this.builtinHoverText(item, identifier);
+         }
+         // The native builder adds these sections only while the showTags game rule is a true Bool.
+-        if (text == null || text.isEmpty() || isEmpty(item.canBreak()) && isEmpty(item.canPlace())
+-                || !Boolean.TRUE.equals(this.user().get(GameRulesStorage.class).getGameRule("showTags"))) {
++        if (text == null || text.isEmpty()) {
+             return text;
+         }
++        final String details = restrictions.isEmpty() ? text : text + "\n" + String.join("\n", restrictions);
++        if (isEmpty(item.canBreak()) && isEmpty(item.canPlace()) || !this.showTags()) {
++            return details;
++        }
+         final List<String> canBreak = this.blockNameKeys(item.canBreak());
+         final List<String> canPlace = this.blockNameKeys(item.canPlace());
+         if (canBreak == null || canPlace == null) {
+             return null;
+         }
+-        return NativeItemHoverText.withBlockLists(text, canBreak, canPlace,
++        return NativeItemHoverText.withBlockLists(details, canBreak, canPlace,
+                 key -> this.user().get(ResourcePackStorage.class).getTexts().translate(key));
+     }
+ 
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverTextTest.java b/src/test/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverTextTest.java
+index d8fefa11eda16c29a5e491b6be67e050b223cc80..bb5b5306d06e2925714a323546a45afdfdc8bffe 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverTextTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/model/NativeEquipmentHoverTextTest.java
+@@ -98,6 +98,46 @@ final class NativeEquipmentHoverTextTest {
+         assertNull(rewriter.itemHoverText(item));
+     }
+ 
++    @Test
++    void lockDetailsAndRetentionFollowAuthoredLoreAndTheShowTagsRule() {
++        final var user = mock(UserConnection.class);
++        final var rules = mock(GameRulesStorage.class);
++        final var resources = mock(ResourcePackStorage.class, RETURNS_DEEP_STUBS);
++        when(user.get(GameRulesStorage.class)).thenReturn(rules);
++        when(user.get(ResourcePackStorage.class)).thenReturn(resources);
++        final var strings = Map.of(
++                "item.itemLock.cantMove", "Fixed slot",
++                "item.itemLock.cantDrop", "Backpack only",
++                "item.itemLock.hoverText.cantBe.moved", "move",
++                "item.itemLock.hoverText.cantBe.dropped", "drop",
++                "item.itemLock.hoverText.cantBe.removed", "remove",
++                "item.itemLock.hoverText.cantBe.craftedWith", "craft",
++                "item.itemLock.keepOnDeath", "Retained");
++        when(resources.getTexts().translate(anyString())).thenAnswer(call -> strings.get(call.<String>getArgument(0)));
++        final var rewriter = mock(ItemRewriter.class, CALLS_REAL_METHODS);
++        doReturn(user).when(rewriter).user();
++        final CompoundTag data = stack(9, 2);
++        data.remove("ench");
++        data.putByte("minecraft:item_lock", (byte) 1);
++        data.putBoolean("minecraft:keep_on_death", true);
++        final BedrockItem item = new BedrockItem(306, (short) 0, (byte) 7, data);
++        doReturn(null).when(rewriter).itemIdentifier(item);
++        final String lore = "§o§fTitle§r\n§5§oDetails";
++        final String common = "\n    - drop\n    - remove\n    - craft";
++        when(rules.getGameRule("showTags")).thenReturn(true);
++        assertEquals(lore + "\n§fFixed slot\n    - move" + common + "\nRetained", rewriter.itemHoverText(item));
++
++        when(rules.getGameRule("showTags")).thenReturn(false);
++        assertEquals(lore, rewriter.itemHoverText(item));
++        when(rules.getGameRule("showTags")).thenReturn(true);
++        data.putByte("minecraft:item_lock", (byte) 2);
++        assertEquals(lore + "\n§fBackpack only" + common + "\nRetained", rewriter.itemHoverText(item));
++        data.putInt("minecraft:item_lock", 1);
++        assertEquals(lore + "\nRetained", rewriter.itemHoverText(item));
++        data.putBoolean("minecraft:keep_on_death", false);
++        assertEquals(lore, rewriter.itemHoverText(item));
++    }
++
+     @Test
+     void keepsEnchantmentAndDamageBeforeTheAuthoredLore() {
+         final var data = stack(9, 2);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemLoreTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemLoreTest.java
+index fb2ecc211a9e70e96848c4eca93a2ff7602f5f6a..384084c06d304432e5a5b4e68e9517e09cdde569 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemLoreTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemLoreTest.java
+@@ -26,10 +26,12 @@ import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
+ import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
+ import com.viaversion.viaversion.libs.mcstructs.text.utils.TextUtils;
+ import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.ComponentFixtures;
+ import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ import org.junit.jupiter.api.Test;
+ 
+ import java.util.ArrayList;
++import java.util.Arrays;
+ import java.util.List;
+ 
+ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+@@ -62,6 +64,28 @@ class ItemLoreTest {
+         }
+     }
+ 
++    @Test
++    void restrictionNoticesFollowTheAuthoredLoreAndFitTheJavaWireLimit() throws Exception {
++        final var data = ComponentFixtures.components();
++        final Tag authored = new StringTag("An authored clue");
++        final Tag[] lore = new Tag[254];
++        Arrays.fill(lore, authored);
++        data.set(StructuredDataKey.LORE, lore);
++
++        ItemRewriter.appendJavaRestrictions(data, List.of("§f:hollow_star: Backpack only", "Retained"));
++        final Tag[] visible = data.get(StructuredDataKey.LORE);
++        assertEquals(256, visible.length);
++        assertEquals(authored, visible[253]);
++        assertEquals("☆ Backpack only", component(visible[254]).asUnformattedString());
++        assertEquals("Retained", component(visible[255]).asUnformattedString());
++
++        // Preserve the full authored text if only part of the warning would fit.
++        final Tag[] longLore = Arrays.copyOf(visible, 255);
++        data.set(StructuredDataKey.LORE, longLore);
++        ItemRewriter.appendJavaRestrictions(data, List.of("§f:solid_star: Fixed slot", "    - move"));
++        assertArrayEquals(longLore, data.get(StructuredDataKey.LORE));
++    }
++
+     @Test
+     void preservesEntryOrderBlankLinesAndEmbeddedLfThroughJavaWireData() throws Exception {
+         final var display = new CompoundTag();
