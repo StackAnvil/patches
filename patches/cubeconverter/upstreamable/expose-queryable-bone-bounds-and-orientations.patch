@@ -4,21 +4,26 @@ Date: Sun, 27 Dec 2026 05:29:51 +0100
 Subject: [PATCH] fix(animation): expose queryable bone bounds and orientations
 
 Use model-space rest data for bone_origin, bone_rotation and bone_aabb.
-Resolve default pivots by case-insensitive bone and axis names. The local
-box includes the pivot and inflated cubes but excludes posed rotation.
+The local box includes the pivot and inflated cubes but excludes posed
+rotation. Resolve locator offsets relative to their owning bone's rest
+pivot. The root lookup can address the wearer of an attachment.
 
-Give pre-animation scripts the last complete parented transform, with
-the pivot restored and the actor's scale excluded. Reset the pose when
-seeking or changing actors. Preserve cosine near a quarter turn so the
-Euler branch does not flip on both sides of 90 degrees.
+Use exact Molang names and axes. Older actor files fold case when the
+script loads. Initialize can read bone metadata, but the client only
+exposes pivot and locator coordinates from pre-animation onward.
 
-Checked the query registrations with REA and exercised these cases in
-Bedrock 1.26.70.3 with static and animated probe bones. The client
-reports a neutral transform on the first frame and a non-finite rotation
-when a scale axis collapses.
+Give scripts the last complete parented transform, with the pivot
+restored and the actor's scale excluded. Reset the pose when seeking
+or changing actors. Preserve cosine near a quarter turn so the Euler
+branch does not flip on both sides of 90 degrees.
+
+Checked the query registrations and callbacks with REA and exercised
+static and animated probe bones in Bedrock 1.26.70.3. The client
+reports a neutral transform on the first frame and a non-finite
+rotation when a scale axis collapses.
 
 diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/GeometryQueries.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/GeometryQueries.java
-index df7302fd0dc5abb789e02d552fcfd9d3322717b8..c4f2470d4e15dc041fc07e99758b509b60828fbf 100644
+index df7302fd0dc5abb789e02d552fcfd9d3322717b8..b5e4e455c7523b425eab7a738888ae0477302353 100644
 --- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/GeometryQueries.java
 +++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/GeometryQueries.java
 @@ -21,7 +21,10 @@
@@ -32,10 +37,23 @@ index df7302fd0dc5abb789e02d552fcfd9d3322717b8..c4f2470d4e15dc041fc07e99758b509b
  
  import java.util.HashMap;
  import java.util.List;
-@@ -40,6 +43,31 @@ public final class GeometryQueries {
+@@ -40,6 +43,44 @@ public final class GeometryQueries {
          return Map.copyOf(pivots);
      }
  
++    /** Native locator offsets are relative to the owning bone's rest pivot in model coordinates. */
++    public static Map<String, Pivot> locatorOffsets(BedrockGeometryModel geometry) {
++        final Map<String, Pivot> offsets = new HashMap<>();
++        for (final var bone : geometry.bones()) {
++            final var pivot = bone.getPivot();
++            bone.getGeometry().locators().forEach((name, locator) -> {
++                final var offset = locator.offset().subtract(pivot);
++                offsets.putIfAbsent(nativeName(name), new Pivot(offset.getX(), offset.getY(), offset.getZ()));
++            });
++        }
++        return Map.copyOf(offsets);
++    }
++
 +    /** Unlike the default pivot query, bone_origin measures Y down from model height 24. */
 +    public static Vec3 origin(final Bone bone) {
 +        final var pivot = bone.getPivot();
@@ -64,38 +82,36 @@ index df7302fd0dc5abb789e02d552fcfd9d3322717b8..c4f2470d4e15dc041fc07e99758b509b
      private static String nativeName(final String name) {
          final char[] characters = name.toCharArray();
          for (int i = 0; i < characters.length; i++)
-@@ -49,7 +77,7 @@ public final class GeometryQueries {
+diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Actor.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Actor.java
+index 5c3a7ef9a826be89757da484cf9b1288996584d7..eb11ba81f1d7da22076ceca20b0f6f77c2d11717 100644
+--- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Actor.java
++++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Actor.java
+@@ -62,6 +62,8 @@ final class Actor extends AnimationGraph<AnimationController, AnimationClip, Run
+         return new Actor(viewer, Resources.DECODER.decode(resources), data);
+     }
  
-     public static float pivot(final Map<String, Pivot> pivots, final List<?> arguments) {
-         if (arguments.size() != 2 || !(arguments.get(0) instanceof String name)) return 0;
--        final Pivot pivot = pivots.get(name);
-+        final Pivot pivot = pivots.get(nativeName(name));
-         if (pivot == null) return 0;
-         final Object argument = arguments.get(1);
-         final int axis;
-@@ -58,7 +86,7 @@ public final class GeometryQueries {
-             // Native converts float to signed 64-bit, then tests the low unsigned 32 bits.
-             axis = Float.isNaN(value) || value >= 0x1p63F || value < -0x1p63F ? 0 : (int) (long) value;
-         } else if (argument instanceof String axisName) {
--            axis = switch (axisName) {
-+            axis = switch (nativeName(axisName)) {
-                 case "x" -> 0;
-                 case "y" -> 1;
-                 case "z" -> 2;
++    boolean started() { return started; }
++
+     private Actor(Viewer viewer, Resources resources, BedrockActorData data) {
+         super(data.resources().animations());
+         this.viewer = viewer;
 diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/BoneQueries.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/BoneQueries.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..597a5c455824e9d191de528f2f6144ddb3ab960d
+index 0000000000000000000000000000000000000000..503c964812c78203cb5fe628d7ff691b36c67b0e
 --- /dev/null
 +++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/BoneQueries.java
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,145 @@
 +package net.pistonmaster.cubeconverter.demo;
 +
 +import net.pistonmaster.cubeconverter.model.GeometryQueries;
 +import net.pistonmaster.cubeconverter.model.element.Bone;
 +import net.pistonmaster.cubeconverter.model.impl.bedrock.BedrockGeometryModel;
++import net.pistonmaster.cubeconverter.molang.runtime.ExecutionContext;
++import net.pistonmaster.cubeconverter.molang.runtime.Scope;
 +import net.pistonmaster.cubeconverter.molang.runtime.value.Function;
 +import net.pistonmaster.cubeconverter.molang.runtime.value.JavaValue;
 +import net.pistonmaster.cubeconverter.molang.runtime.value.MutableObjectBinding;
++import net.pistonmaster.cubeconverter.molang.runtime.value.ObjectValue;
 +import net.pistonmaster.cubeconverter.molang.runtime.value.Value;
 +import net.pistonmaster.cubeconverter.util.element.Vec3;
 +import org.joml.Matrix4f;
@@ -111,17 +127,22 @@ index 0000000000000000000000000000000000000000..597a5c455824e9d191de528f2f6144dd
 +final class BoneQueries {
 +    private final Map<String, Bone> bones = new HashMap<>();
 +    private Map<String, GeometryQueries.Pivot> pivots = Map.of();
++    private Map<String, GeometryQueries.Pivot> offsets = Map.of();
++    // During initialize only the static bone data is available. The renderer binds pivots and locators later.
++    boolean initializing;
 +    private BedrockGeometryModel model;
 +    private Map<Bone, Matrix4f> pose = Map.of();
 +
-+    BoneQueries(MutableObjectBinding queries) {
-+        queries.set("get_default_bone_pivot", (Function<Object>) (ctx, args) -> {
-+            if (args.length() != 2) return Value.nil();
-+            var name = args.next().eval();
-+            var axis = args.next().eval();
-+            if (name == null || !name.isString() || axis == null) return Value.nil();
-+            return Value.of(GeometryQueries.pivot(pivots, List.of(name.getAsString(),
-+                    axis.isString() ? axis.getAsString() : axis.getAsNumber())));
++    BoneQueries(MutableObjectBinding queries, ObjectValue context) {
++        queries.set("get_default_bone_pivot", (Function<Object>) (ctx, args) -> coordinate(pivots, args));
++        queries.set("get_locator_offset", new LocatorQuery());
++        queries.set("get_root_locator_offset", (Function<Object>) (ctx, args) -> {
++            if (context.get("owning_entity") instanceof JavaValue owner && owner.value() instanceof Scope scope
++                    && scope.get("query") instanceof ObjectValue root
++                    && root.get("get_locator_offset") instanceof LocatorQuery query) {
++                return query.evaluate(ctx, args);
++            }
++            return coordinate(offsets, args);
 +        });
 +        queries.set("bone_origin", (Function<Object>) (ctx, args) -> {
 +            var bone = bone(args);
@@ -136,12 +157,29 @@ index 0000000000000000000000000000000000000000..597a5c455824e9d191de528f2f6144dd
 +        queries.set("bone_orientation_trs", (Function<Object>) (ctx, args) -> decompose(matrix(bone(args))));
 +    }
 +
++    private final class LocatorQuery implements Function<Object> {
++        @Override
++        public Value evaluate(ExecutionContext<Object> context, Arguments args) {
++            return coordinate(offsets, args);
++        }
++    }
++
++    private Value coordinate(Map<String, GeometryQueries.Pivot> values, Function.Arguments args) {
++        if (initializing || args.length() != 2) return Value.nil();
++        var name = args.next().eval();
++        var axis = args.next().eval();
++        if (name == null || !name.isString() || axis == null) return Value.nil();
++        return Value.of(GeometryQueries.pivot(values, List.of(name.getAsString(),
++                axis.isString() ? axis.getAsString() : axis.getAsNumber())));
++    }
++
 +    void select(BedrockGeometryModel geometry) {
 +        if (geometry == model) return;
 +        model = geometry;
 +        bones.clear();
 +        for (var bone : geometry.bones()) bones.put(bone.getName().toLowerCase(Locale.ROOT), bone);
 +        pivots = GeometryQueries.pivots(geometry);
++        offsets = GeometryQueries.locatorOffsets(geometry);
 +        reset();
 +    }
 +
@@ -154,7 +192,7 @@ index 0000000000000000000000000000000000000000..597a5c455824e9d191de528f2f6144dd
 +    private Bone bone(Function.Arguments args) {
 +        if (args.length() != 1) return null;
 +        var name = args.next().eval();
-+        return name != null && name.isString() ? bones.get(name.getAsString().toLowerCase(Locale.ROOT)) : null;
++        return name != null && name.isString() ? bones.get(name.getAsString()) : null;
 +    }
 +
 +    private static Value vector(Vec3 v) { return vector(v.getX(), v.getY(), v.getZ()); }
@@ -209,7 +247,7 @@ index 0000000000000000000000000000000000000000..597a5c455824e9d191de528f2f6144dd
 +    }
 +}
 diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
-index 18048071603c8f57d1724758f13b9eb882eecdf8..69937d123f3452f9b6fd41a89110dd19a723a4d1 100644
+index 18048071603c8f57d1724758f13b9eb882eecdf8..82159e0e92967cd49255f0126ce983defe77f543 100644
 --- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
 +++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
 @@ -25,7 +25,6 @@ import net.pistonmaster.cubeconverter.data.bedrock.BedrockActorData;
@@ -220,15 +258,16 @@ index 18048071603c8f57d1724758f13b9eb882eecdf8..69937d123f3452f9b6fd41a89110dd19
  import net.pistonmaster.cubeconverter.model.element.Bone;
  import net.pistonmaster.cubeconverter.model.element.BoneGeometry;
  import net.pistonmaster.cubeconverter.model.element.BoneTransforms;
-@@ -91,7 +90,7 @@ public final class Viewer {
+@@ -91,8 +90,8 @@ public final class Viewer {
      private ClipPlayer player;
      private boolean repeat;
      private boolean following = true;
 -    private Map<String, GeometryQueries.Pivot> pivots;
-+    private final BoneQueries boneQueries = new BoneQueries(queries);
      private final MutableObjectBinding context = new MutableObjectBinding();
++    private final BoneQueries boneQueries = new BoneQueries(queries, context);
      private BedrockEntityOptions options = BedrockEntityOptions.EMPTY;
      private String hideHeldItems;
+     private Actor actor;
 @@ -141,7 +140,7 @@ public final class Viewer {
      public void variant(String document, int index) {
          selected = read(document, index);
@@ -298,7 +337,21 @@ index 18048071603c8f57d1724758f13b9eb882eecdf8..69937d123f3452f9b6fd41a89110dd19
          var clip = body.isEmpty() ? null : AnimationClip.read(PackJson.object(body),
                  1024, 4096, 1024, 3600);
          player = clip == null ? null : new ClipPlayer(this, clip);
-@@ -548,6 +543,7 @@ public final class Viewer {
+@@ -476,10 +471,13 @@ public final class Viewer {
+     void runScript(List<String> lines) {
+         if (lines.isEmpty()) return;
+         queries.set("key_frame_lerp_time", Value.of(0));
++        boneQueries.initializing = actor != null && !actor.started();
+         try {
+             actorScripts.runScript(scope, lines);
+         } catch (IOException e) {
+             throw new UncheckedIOException(e);
++        } finally {
++            boneQueries.initializing = false;
+         }
+     }
+ 
+@@ -548,6 +546,7 @@ public final class Viewer {
      Frame draw(float time, float speed, Map<String, Float> inputs) {
          effects.clear();
          if (time < previous) {
@@ -306,7 +359,7 @@ index 18048071603c8f57d1724758f13b9eb882eecdf8..69937d123f3452f9b6fd41a89110dd19
              if (player != null) player.reset();
              previous = distance = 0;
              if (actor != null) actor.reset();
-@@ -678,6 +674,7 @@ public final class Viewer {
+@@ -678,6 +677,7 @@ public final class Viewer {
                          if (attachment != null) points.put(name, attachment.get(new float[16]));
                      });
                  }
@@ -316,10 +369,10 @@ index 18048071603c8f57d1724758f13b9eb882eecdf8..69937d123f3452f9b6fd41a89110dd19
              }
 diff --git a/demo/src/test/java/net/pistonmaster/cubeconverter/demo/BoneQueriesTest.java b/demo/src/test/java/net/pistonmaster/cubeconverter/demo/BoneQueriesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5963defc15eea1e4237a1781b5cc49d9da605ecb
+index 0000000000000000000000000000000000000000..d1df82f9ac096b91ba6e231935455ecfb100f62d
 --- /dev/null
 +++ b/demo/src/test/java/net/pistonmaster/cubeconverter/demo/BoneQueriesTest.java
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,225 @@
 +package net.pistonmaster.cubeconverter.demo;
 +
 +import net.pistonmaster.cubeconverter.model.impl.bedrock.BedrockGeometryModel;
@@ -350,7 +403,7 @@ index 0000000000000000000000000000000000000000..5963defc15eea1e4237a1781b5cc49d9
 +        viewer.actor("""
 +                {"actor":{"minecraft:client_entity":{"description":{"identifier":"test:actor",
 +                  "queryable_geometry":"geometry.actor","scripts":{"pre_animation":[
-+                    "v.origin=q.bone_origin('HEAD');",
++                    "v.origin=q.bone_origin('head');",
 +                    "v.angle=q.bone_rotation('head');",
 +                    "v.bounds=q.bone_aabb('foot');"]}}}}}
 +                """);
@@ -358,7 +411,9 @@ index 0000000000000000000000000000000000000000..5963defc15eea1e4237a1781b5cc49d9
 +        assertEquals(2, viewer.number("v.origin.x"));
 +        assertEquals(21, viewer.number("v.origin.y"));
 +        assertEquals(4, viewer.number("v.origin.z"));
-+        assertEquals(3, viewer.number("q.get_default_bone_pivot('HEAD','Y')"));
++        assertEquals(3, viewer.number("q.get_default_bone_pivot('head','y')"));
++        assertEquals(0, viewer.number("q.get_default_bone_pivot('HEAD','y')"));
++        assertEquals(0, viewer.number("q.get_default_bone_pivot('head','Y')"));
 +        assertEquals(Math.nextDown(10F), viewer.number("v.angle.x"));
 +        assertEquals(Math.nextDown(20F), viewer.number("v.angle.y"));
 +        assertEquals(30, viewer.number("v.angle.z"), .001F);
@@ -389,6 +444,53 @@ index 0000000000000000000000000000000000000000..5963defc15eea1e4237a1781b5cc49d9
 +        viewer.draw(1, 0, Map.of());
 +        viewer.animate("");
 +        assertEquals(0, viewer.number("q.bone_orientation_trs('head').t.x"));
++    }
++
++    @Test
++    void locatorOffsetsUseTheRestPivotAndTheRootModelOfAnAttachment() throws Exception {
++        String model = """
++                {"format_version":"1.12.0","minecraft:geometry":[{
++                 "description":{"identifier":"geometry.actor","texture_width":32,"texture_height":32},
++                 "bones":[{"name":"arm","pivot":[1,6,2],"rotation":[0,45,0],"locators":{"joint":[2,3,4]}}]}]}
++                """;
++        var holder = Scope.standard();
++        var hostQueries = new MutableObjectBinding();
++        new BoneQueries(hostQueries, new MutableObjectBinding()).select(BedrockGeometryModel.fromJson(model).get(0));
++        holder.set("query", hostQueries);
++        var item = Scope.standard();
++        var functions = new MutableObjectBinding();
++        var context = new MutableObjectBinding();
++        var bindings = new BoneQueries(functions, context);
++        bindings.select(BedrockGeometryModel.fromJson(model.replace("[1,6,2]", "[0,0,0]")).get(0));
++        item.set("q", functions);
++        assertEquals(3, MoLangEngine.eval(item, "q.get_root_locator_offset('joint','y')").getAsNumber());
++        context.set("owning_entity", new JavaValue(holder));
++        assertEquals(-3, MoLangEngine.eval(item, "q.get_root_locator_offset('joint',1)").getAsNumber());
++        assertEquals(3, MoLangEngine.eval(item, "q.get_locator_offset('joint','y')").getAsNumber());
++        assertEquals(0, MoLangEngine.eval(item, "q.get_locator_offset('JOINT',1)").getAsNumber());
++        assertEquals(0, MoLangEngine.eval(item, "q.get_locator_offset('joint','Y')").getAsNumber());
++    }
++
++    @Test
++    void initializationSeesBoneMetadataBeforePivotsAndLocatorsAreAvailable() {
++        var viewer = new Viewer(GEOMETRY.replace("\"name\":\"head\"",
++                "\"name\":\"head\",\"locators\":{\"hat\":[2,6,4]}"), 0);
++        viewer.actor("""
++                {"actor":{"minecraft:client_entity":{"description":{"identifier":"test:actor",
++                  "queryable_geometry":"geometry.actor","scripts":{
++                    "initialize":["v.origin=q.bone_origin('head');","v.initial=q.get_default_bone_pivot('head',1);",
++                                  "v.hat=q.get_locator_offset('hat','y');"],
++                    "pre_animation":["v.pivot=q.get_default_bone_pivot('head',1);",
++                                     "v.now=q.get_root_locator_offset('hat','y');"]}}}}}
++                """);
++        for (float time : new float[]{1, 0}) {
++            viewer.draw(time, 0, Map.of());
++            assertEquals(2, viewer.number("v.origin.x"));
++            assertEquals(0, viewer.number("v.initial??42"));
++            assertEquals(0, viewer.number("v.hat??42"));
++            assertEquals(3, viewer.number("v.pivot"));
++            assertEquals(3, viewer.number("v.now"));
++        }
 +    }
 +
 +    @Test
@@ -435,7 +537,7 @@ index 0000000000000000000000000000000000000000..5963defc15eea1e4237a1781b5cc49d9
 +        var model = BedrockGeometryModel.fromJson(GEOMETRY).get(0);
 +        var head = model.bones().get(1);
 +        var functions = new MutableObjectBinding();
-+        var binding = new BoneQueries(functions);
++        var binding = new BoneQueries(functions, new MutableObjectBinding());
 +        binding.select(model);
 +        var parent = new Matrix4f().rotateZ((float) -Math.PI / 2);
 +        binding.capture(model, Map.of(head, parent));
