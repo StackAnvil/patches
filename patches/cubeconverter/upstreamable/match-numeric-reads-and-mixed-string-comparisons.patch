@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 06:50:19 +0100
+Subject: [PATCH] fix(molang): match numeric reads and mixed string comparisons
+
+Numeric operations on a string variable read the low word of the
+Bedrock name hash as a float, including zero for an empty string.
+Keep the original text for string comparisons and host callbacks.
+
+REA showed the VM chooses the payload width from the second runtime
+operand. Comparisons with constants embed a typed operand instead.
+Use the same comparison in the interpreter and both compilers. Check
+argument order, non-ASCII text and mixed types against Bedrock client
+1.26.70.3 and dedicated server 1.26.71.1.
+
+diff --git a/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java b/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
+index 18de38e78f8880b66f170a8fa87d2de7c6ee992f..f2f43be50ba1fe84395b9fdea857db6ebc8efac6 100644
+--- a/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
++++ b/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
+@@ -72,6 +72,8 @@ class MoLangBytecodeTest {
+         "q.answer(4, 5) * q.flag + q.name.length",
+         "q.name == 'steve' ? 1 : 0; return 'abc' == 'abc';",
+         "v.text = 'abc'; return v.text != 'abd';",
++        "v.s = 'abc'; v.n = 11513291 * math.pow(2, 65); return (v.s == v.n) && (v.n != v.s);",
++        "v.s = 'hello'; return v.s + v.zero;",
+         "v.s == 'x' || v.s == 3",
+         "math.sin(90) + math.clamp(v.a, 0, 3) + math.pi",
+         "return math.pow(3) + math.lerp(2, 6) + math.max(1, 2, v.n = 9) + v.n;",
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
+index 4f7b68a7c1af1dac81916ebca4396c8c5ba2618e..daaf6c8234f18c652f9fb28314ccf92754468a0c 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
+@@ -189,8 +189,16 @@ final class MoLangControlFlow {
+                 terms.add(cursor);
+                 return logical(binary.op(), terms, 0, terms.size(), depth + 1);
+             }
+-            final Expression left = constantNumber(binary.left(), depth + 1) ? quiet(binary.left()) : lower(binary.left(), depth + 1);
+-            final Expression right = constantNumber(binary.right(), depth + 1) ? quiet(binary.right()) : lower(binary.right(), depth + 1);
++            final boolean numericLeft = constantNumber(binary.left(), depth + 1);
++            final boolean numericRight = constantNumber(binary.right(), depth + 1);
++            final Expression a = numericLeft ? quiet(binary.left()) : lower(binary.left(), depth + 1);
++            final Expression b = numericRight ? quiet(binary.right()) : lower(binary.right(), depth + 1);
++            // Bedrock embeds a numeric constant in preference to a string. Otherwise,
++            // a literal on the left selects the comparison just like a literal on the right.
++            final boolean reverse = (binary.op() == BinaryExpression.Op.EQ || binary.op() == BinaryExpression.Op.NEQ)
++                    && (numericLeft || binary.left() instanceof StringExpression && !numericRight);
++            final Expression left = reverse ? b : a;
++            final Expression right = reverse ? a : b;
+             if (binary.op() == BinaryExpression.Op.EQ || binary.op() == BinaryExpression.Op.NEQ) {
+                 final Expression equality = call(EQUAL, List.of(left, right));
+                 return load(binary.op() == BinaryExpression.Op.EQ ? equality : new UnaryExpression(UnaryExpression.Op.LOGICAL_NEGATION, equality));
+@@ -633,9 +641,7 @@ final class MoLangControlFlow {
+     }
+ 
+     private static boolean equal(final Value first, final Value second) {
+-        return first != null && second != null && (first.isString() || second.isString()
+-            ? first.isString() && second.isString() && first.getAsString().equals(second.getAsString())
+-            : first.getAsNumber() == second.getAsNumber());
++        return Value.equal(first, second);
+     }
+ 
+     // Entry points of the generated classes for the result slot, flow signals and loops.
+@@ -1070,8 +1076,7 @@ final class MoLangControlFlow {
+                         } else {
+                             final Value first = left.eval(frame);
+                             final Value second = right.eval(frame);
+-                            same = first instanceof StringValue firstString && second instanceof StringValue secondString
+-                                ? firstString.value().equals(secondString.value()) : first.getAsNumber() == second.getAsNumber();
++                            same = equal(first, second);
+                         }
+                         return same == equal ? 1F : 0F;
+                     }
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangEngine.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangEngine.java
+index dd6dd538b4c4e9ebdba0c316a5283af16a57818e..6f9255dcb01755e3c98807af2c4a6e9aa7ff865f 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangEngine.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangEngine.java
+@@ -308,10 +308,7 @@ public final class MoLangEngine {
+             functions.put(MoLangControlFlow.EQUAL, ObjectProperty.property((Function<Object>) (context, arguments) -> {
+                 final Value left = arguments.next().eval();
+                 final Value right = arguments.next().eval();
+-                final boolean equal = left != null && right != null && (left.isString() || right.isString()
+-                    ? left.isString() && right.isString() && left.getAsString().equals(right.getAsString())
+-                    : left.getAsNumber() == right.getAsNumber());
+-                return Value.of(equal);
++                return Value.of(Value.equal(left, right));
+             }, false));
+             this.scope = new Layer(scope, functions);
+         }
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/ExpressionInterpreter.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/ExpressionInterpreter.java
+index e651e1ff0676fac7bd4444e955aea3dbc91504ea..0bc5c50922efd49be8bba836a36b3452009866bf 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/ExpressionInterpreter.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/ExpressionInterpreter.java
+@@ -137,16 +137,8 @@ public final class ExpressionInterpreter<T> implements ExpressionVisitor<Value>,
+         ));
+     }
+ 
+-    // two strings compare by their text, like in Bedrock, anything else compares as numbers
+     private static Evaluator equality(final boolean equal) {
+-        return (evaluator, a, b) -> {
+-            final Value left = a.visit(evaluator);
+-            final Value right = b.visit(evaluator);
+-            final boolean same = left instanceof StringValue leftString && right instanceof StringValue rightString
+-                    ? leftString.value().equals(rightString.value())
+-                    : left.getAsNumber() == right.getAsNumber();
+-            return Value.of(same == equal);
+-        };
++        return (evaluator, a, b) -> Value.of(Value.equal(a.visit(evaluator), b.visit(evaluator)) == equal);
+     }
+ 
+     private static Evaluator arithmetic(ArithmeticOperator op) {
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/Value.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/Value.java
+index 29e7f326292a46be1b549ad2e4765e928700d110..047c817d3f9e55d379eb1c8d7f115b5310e266c6 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/Value.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/Value.java
+@@ -28,6 +28,7 @@ import org.jetbrains.annotations.NotNull;
+ import org.jetbrains.annotations.Nullable;
+ 
+ import java.lang.reflect.Array;
++import java.nio.charset.StandardCharsets;
+ import java.util.Map;
+ 
+ @ApiStatus.NonExtendable
+@@ -79,11 +80,34 @@ public sealed interface Value permits JavaValue, Function, ObjectValue, ArrayVal
+     default float getAsNumber() {
+         if (this instanceof NumberValue) {
+             return ((NumberValue) this).value();
++        } else if (this instanceof StringValue string) {
++            return Float.intBitsToFloat((int) stringHash(string.value()));
+         } else {
+             return 0;
+         }
+     }
+ 
++    // Bedrock stores the 64-bit FNV-1 name hash in the same slot as a float. Numeric
++    // instructions read the low word. Empty strings use the zero payload.
++    private static long stringHash(final String value) {
++        final int end = value.indexOf('\0');
++        if (value.isEmpty() || end == 0) return 0;
++        long hash = 0xcbf29ce484222325L;
++        for (final byte part : (end < 0 ? value : value.substring(0, end)).getBytes(StandardCharsets.UTF_8)) {
++            hash = hash * 0x100000001b3L ^ Byte.toUnsignedLong(part);
++        }
++        return hash;
++    }
++
++    /** The second runtime operand or an embedded literal selects the comparison width. */
++    @ApiStatus.Internal
++    static boolean equal(final Value first, final Value second) {
++        if (first == null || second == null) return false;
++        if (!second.isString()) return first.getAsNumber() == second.getAsNumber();
++        if (first.isString()) return first.getAsString().equals(second.getAsString());
++        return Integer.toUnsignedLong(Float.floatToRawIntBits(first.getAsNumber())) == stringHash(second.getAsString());
++    }
++
+     default boolean getAsBoolean() {
+         if (this instanceof NumberValue) {
+             return ((NumberValue) this).value() != 0F;
+diff --git a/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangCompiledEvaluationTest.java b/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangCompiledEvaluationTest.java
+index ce492b5f40354cf9d4587191a72b0a75241a045f..01d806e5a9bd31b5a9afdde9260b2d5f9b9e8f9c 100644
+--- a/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangCompiledEvaluationTest.java
++++ b/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangCompiledEvaluationTest.java
+@@ -234,6 +234,32 @@ class MoLangCompiledEvaluationTest {
+         assertEquals(6, members.get("speed").getAsNumber());
+     }
+ 
++    @Test
++    void numericReadsOfStoredStringsUseBedrocksBinary32Payload() throws Exception {
++        for (final var entry : Map.of("abc", 0x6bafadcb, "hello", 0xbdbdd4c7, "😀", 0x3c90765a, "", 0).entrySet()) {
++            final var program = MoLangEngine.parse("v.name='" + entry.getKey() + "';return v.name+v.zero;");
++            for (final var expressions : List.of(program, new ArrayList<>(program))) {
++                final var scope = Scope.standard();
++                MoLangEngine.eval(scope, "v.zero=0;");
++                final float number = MoLangEngine.createReusableEvaluation(scope).number(expressions);
++                assertEquals(entry.getValue().intValue(), Float.floatToRawIntBits(number), entry.getKey());
++            }
++        }
++    }
++
++    @Test
++    void equalityUsesTheEmbeddedOperandOrTheSecondRuntimeValuesType() throws Exception {
++        final String setup = "v.s='abc';v.n=11513291*math.pow(2,65);";
++        for (final String condition : List.of("v.s==v.n", "v.n!=v.s", "'abc'!=v.n", "v.n!='abc'",
++                "v.s==11513291*math.pow(2,65)", "11513291*math.pow(2,65)==v.s",
++                "v.s/1!='abc'", "''==0", "0==''", "'0'!=0")) {
++            final var program = MoLangEngine.parse(setup + "return " + condition + ";");
++            for (final var expressions : List.of(program, new ArrayList<>(program))) {
++                assertEquals(1F, MoLangEngine.eval(Scope.standard(), expressions).getAsNumber(), condition);
++            }
++        }
++    }
++
+     private static Map<String, String> variables(final Scope scope) {
+         final Map<String, String> result = new TreeMap<>();
+         if (scope.get("variable") instanceof MutableObjectBinding variables) {
