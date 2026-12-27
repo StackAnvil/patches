@@ -7,11 +7,18 @@ Bedrock can remove a score ID without naming an objective. Clear every tracked o
 
 Scope SetScore changes to their named objective and preserve independent rows for shared IDs. Apply identity changes across those rows and restore their original targets on removal. Protocol 2259 ScoreboardIdentityPacketInfo has one optional compressed player ID. The 1.26.70.3 validator requires it for Update, rejects it for Remove and rejects either invalid ID before applying the batch.
 
+Protocol 2259 applies identity updates in packet order. The 1.26.70.3
+handler at 0x1479f3c20 calls 0x1453e3cb0, which requires an existing
+fake identity (type 3) and changes it to a player (type 1). Keep the
+first binding until removal. A repeated update cannot redirect a player
+or actor score, and reusing a score ID for either kind of owner must
+not copy the old alias into the new entry.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardEntry.java b/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardEntry.java
-index 97984e6bcd824b2e2060bb178ee88842701a7594..fea1ba45ef541143d94070b1c19fe80c565b8136 100644
+index 97984e6bcd824b2e2060bb178ee88842701a7594..c7dcc55b0aeb32091d37334da1238c91b1756c75 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardEntry.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/scoreboard/ScoreboardEntry.java
-@@ -29,38 +29,43 @@ import java.util.UUID;
+@@ -29,38 +29,51 @@ import java.util.UUID;
  
  public class ScoreboardEntry {
  
@@ -62,12 +69,20 @@ index 97984e6bcd824b2e2060bb178ee88842701a7594..fea1ba45ef541143d94070b1c19fe80c
 +        return this.mappedPlayerId;
 +    }
 +
-+    public void setMappedPlayerId(final Long playerId) {
++    /** A binding consumes an unassigned fake identity until the server removes it. */
++    public boolean updatePlayerMapping(final Long playerId) {
++        if (this.type != IdentityDefinition_Type.FakePlayer || (playerId != null && this.mappedPlayerId != null)) {
++            return false;
++        }
++        if (Objects.equals(this.mappedPlayerId, playerId)) {
++            return false;
++        }
 +        this.mappedPlayerId = playerId;
++        return true;
      }
  
      public String fakePlayerName() {
-@@ -80,14 +85,14 @@ public class ScoreboardEntry {
+@@ -80,14 +93,14 @@ public class ScoreboardEntry {
      }
  
      public void updateJavaName(final UserConnection user) {
@@ -142,7 +157,7 @@ index aea1d24441bd97f43542c2678b8967660545b7b9..9a34bdbeb7eb77ad302965b4b7035dff
          this.updateEntry0(user, entry);
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-index dcc7ddd4729456f34bfe8ddec0fdea8d6f174a10..a7c8416b94aa3d0c0390ab93c06a9251ec87eb53 100644
+index dcc7ddd4729456f34bfe8ddec0fdea8d6f174a10..922ed64231990cfd7713e18646dab5030a1e5528 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 @@ -18,6 +18,7 @@
@@ -259,7 +274,7 @@ index dcc7ddd4729456f34bfe8ddec0fdea8d6f174a10..a7c8416b94aa3d0c0390ab93c06a9251
          });
          protocol.registerClientbound(ClientboundBedrockPackets.REMOVE_OBJECTIVE, ClientboundPackets26_4.SET_OBJECTIVE, new PacketHandlers() {
              @Override
-@@ -454,6 +395,87 @@ public final class HudPackets {
+@@ -454,6 +395,86 @@ public final class HudPackets {
          });
      }
  
@@ -279,7 +294,7 @@ index dcc7ddd4729456f34bfe8ddec0fdea8d6f174a10..a7c8416b94aa3d0c0390ab93c06a9251
 +        // A score belongs to one objective, but the player mapping belongs to the ID.
 +        final Pair<ScoreboardObjective, ScoreboardEntry> shared = tracker.getEntry(scoreId);
 +        if (shared != null) {
-+            entry.setMappedPlayerId(shared.value().mappedPlayerId());
++            entry.updatePlayerMapping(shared.value().mappedPlayerId());
 +        }
 +        if (previous != null) {
 +            objective.removeEntry(user, scoreId);
@@ -311,7 +326,7 @@ index dcc7ddd4729456f34bfe8ddec0fdea8d6f174a10..a7c8416b94aa3d0c0390ab93c06a9251
 +            if (present && playerId == -1) {
 +                throw new IllegalArgumentException("Invalid scoreboard player ID");
 +            }
-+            changes.put(scoreId, playerId);
++            changes.putIfAbsent(scoreId, playerId);
 +        }
 +
 +        final ScoreboardTracker tracker = wrapper.user().get(ScoreboardTracker.class);
@@ -319,8 +334,7 @@ index dcc7ddd4729456f34bfe8ddec0fdea8d6f174a10..a7c8416b94aa3d0c0390ab93c06a9251
 +            final List<ScoreboardEntry> changed = new ArrayList<>();
 +            changes.forEach((id, player) -> {
 +                final ScoreboardEntry entry = objective.getEntry(id);
-+                if (entry != null) {
-+                    entry.setMappedPlayerId(player);
++                if (entry != null && entry.updatePlayerMapping(player)) {
 +                    changed.add(entry);
 +                }
 +            });
@@ -473,10 +487,10 @@ index 0000000000000000000000000000000000000000..6eebb2c30aeb2fe1f3e67a96cd42e025
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ScoreboardIdentityPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ScoreboardIdentityPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1c19d6dfd44ff2bf375c57ca22830c20e7318bf3
+index 0000000000000000000000000000000000000000..7a064f9dac9a818e29f4ac119bbb5bf5b7400a96
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ScoreboardIdentityPacketTest.java
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,135 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -559,6 +573,38 @@ index 0000000000000000000000000000000000000000..1c19d6dfd44ff2bf375c57ca22830c20
 +            assertNull(second.getEntry(7));
 +            assertNull(first.getEntry(7));
 +            assertEquals(5, first.getEntry(9).score());
++        }
++    }
++
++    @Test
++    void identityUpdatesOnlyBindUnassignedAliases() {
++        final var user = mock(UserConnection.class);
++        final var tracker = new ScoreboardTracker();
++        final var players = new PlayerListStorage();
++        when(user.get(ScoreboardTracker.class)).thenReturn(tracker);
++        when(user.get(PlayerListStorage.class)).thenReturn(players);
++        players.addPlayer(UUID.randomUUID(), 11, "River");
++        players.addPlayer(UUID.randomUUID(), 12, "Lake");
++        final var board = new ScoreboardObjective("round", ObjectiveSortOrder.Descending);
++        tracker.addObjective("round", board);
++
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            final var packet = mock(PacketWrapper.class);
++            packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.SET_SCORE, user)).thenReturn(packet);
++            packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.RESET_SCORE, user)).thenReturn(packet);
++            HudPackets.changeScore(tracker, user, 1, "round", new ScoreboardEntry(37, IdentityDefinition_Type.Player, 11L, null));
++            HudPackets.changeScore(tracker, user, 2, "round", new ScoreboardEntry(22, IdentityDefinition_Type.Entity, -101L, null));
++            identities(user, 0, 2, 2, 1, 24, 4, 1, 22);
++            assertEquals("River", board.getEntry(1).javaName());
++            assertEquals("-101", board.getEntry(2).javaName());
++
++            HudPackets.changeScore(tracker, user, 3, "round", fake(73, "Camp"));
++            identities(user, 0, 2, 6, 1, 24, 6, 1, 22);
++            assertEquals("Lake", board.getEntry(3).javaName());
++            identities(user, 0, 1, 6, 1, 22);
++            assertEquals("Lake", board.getEntry(3).javaName());
++            HudPackets.changeScore(tracker, user, 3, "round", new ScoreboardEntry(15, IdentityDefinition_Type.Entity, -23L, null));
++            assertEquals("-23", board.getEntry(3).javaName());
 +        }
 +    }
 +
