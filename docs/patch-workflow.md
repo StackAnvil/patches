@@ -160,7 +160,7 @@ Use the same `--patch` option with `pr build` and `pr assign`. If a selected pat
 | ViaProxy              | `RaphiMC` (RK_01)                            |
 | CubeConverter         | None                                         |
 
-Draft PRs receive assignees. Review requests wait until the PR is ready; then run `bun run pr assign <project>` or `bun run pr sync <project>`. Add `--patch <file>` to target a standalone PR. Assignment needs upstream triage or write access. Review requests need upstream write access. The command reports actions it could not complete, so an upstream maintainer can finish them.
+New PRs open ready for review. If you manually convert a PR to a draft, the tool still assigns it and waits to request reviews. After you mark it ready, run `bun run pr assign <project>` or `bun run pr sync <project>`. Add `--patch <file>` to target a standalone PR. Assignment needs upstream triage or write access. Review requests need upstream write access. The command reports actions it could not complete, so an upstream maintainer can finish them.
 
 ## Merge concurrent changes to a stack
 
