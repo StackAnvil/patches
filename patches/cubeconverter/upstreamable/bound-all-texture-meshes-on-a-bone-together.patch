@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:50:26 +0100
+Subject: [PATCH] fix(export): bound all texture meshes on a bone together
+
+TextureMeshExporter.cubes accepted a limit for one bone but restarted
+it for each sprite. A series of missing sprites could also emit any
+number of flat cutouts without checking the limit.
+
+Share the remaining allowance across every mesh and count each
+fallback once. Keep fully transparent sprites valid at the exact
+limit, reject negative limits up front and skip hidden bones, as the
+item exporter already does. Authored cubes stay on the original
+bone and do not count toward this separate output.
+
+Bedrock 1.26.70.3 rendered both sprites on one bone and omitted
+alpha values below two on opaque materials. The output cap is the
+caller's policy, independent of the native opacity threshold.
+
+diff --git a/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/TextureMeshExporter.java b/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/TextureMeshExporter.java
+index 85a2d34132bed2f95152de5f99b0c445c32200a0..f831b2ee434dca03afa770e2e3304ebc2ae0949b 100644
+--- a/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/TextureMeshExporter.java
++++ b/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/TextureMeshExporter.java
+@@ -14,8 +14,13 @@ import java.util.List;
+ public final class TextureMeshExporter {
+     private TextureMeshExporter() {}
+ 
+-    /** Expand one bone's texture meshes without mutating its authored cubes. */
++    /**
++     * Expand the visible texture meshes of one bone without mutating its authored cubes.
++     * The limit counts all generated cubes, including one cutout for each missing sprite.
++     */
+     public static Iterable<Cube> cubes(Bone bone, ExportGeometry geometry, int limit) {
++        if (limit < 0) throw new IllegalArgumentException("Negative texture mesh limit");
++        if (bone.getGeometry().neverRender()) return List.of();
+         Bone target = new Bone(bone.getName(), Vec3.zero(), Vec3.zero());
+         append(target, bone.getGeometry().textureMeshes(), geometry, limit);
+         return target.getCubes().values();
+@@ -25,13 +30,15 @@ public final class TextureMeshExporter {
+         append(parent, parent.getGeometry().textureMeshes(), geometry, Integer.MAX_VALUE);
+     }
+ 
+-    private static void append(Bone parent, List<TextureMesh> meshes, ExportGeometry geometry, int limit) {
++    private static void append(Bone parent, List<TextureMesh> meshes, ExportGeometry geometry, int remaining) {
+         float width = geometry.textureSize().getX();
+         float height = geometry.textureSize().getY();
+         int index = parent.getCubes().size();
+         for (TextureMesh mesh : meshes) {
+             var sprite = geometry.textureMeshSprites().get(mesh.texture());
+             if (sprite == null) {
++                if (remaining == 0) throw new IllegalArgumentException("Too many texture mesh voxels");
++                remaining--;
+                 UVMap map = UVMap.fromPerfaceUV(new JsonObject());
+                 map.getUvMap().put(Direction.UP, new Float[]{width, 0F, 0F, height});
+                 map.getUvMap().put(Direction.DOWN, new Float[]{width, height, 0F, 0F});
+@@ -41,7 +48,8 @@ public final class TextureMeshExporter {
+                 continue;
+             }
+             for (var voxel : TextureMeshExtruder.extrude(mesh, width, height, sprite.width(), sprite.height(),
+-                    sprite.alpha(), limit)) {
++                    sprite.alpha(), remaining)) {
++                remaining--;
+                 UVMap map = UVMap.fromPerfaceUV(new JsonObject());
+                 for (Direction side : Direction.values())
+                     map.getUvMap().put(side, new Float[]{voxel.u(), voxel.v(), voxel.u(), voxel.v()});
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/TextureMeshExportTest.java b/src/test/java/net/pistonmaster/cubeconverter/TextureMeshExportTest.java
+index 19d85596581564599e8edfde2040b0874cd82fb3..8975fcf599027a855560a98774d76757b72883f1 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/TextureMeshExportTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/TextureMeshExportTest.java
+@@ -1,10 +1,13 @@
+ package net.pistonmaster.cubeconverter;
+ 
+ import net.pistonmaster.cubeconverter.converter.ItemExportOptions;
++import net.pistonmaster.cubeconverter.converter.TextureMeshExporter;
+ import net.pistonmaster.cubeconverter.model.impl.bedrock.BedrockGeometryModel;
+ import net.pistonmaster.cubeconverter.util.element.Direction;
+ import org.junit.jupiter.api.Test;
+ 
++import java.util.stream.StreamSupport;
++
+ import static org.junit.jupiter.api.Assertions.*;
+ 
+ class TextureMeshExportTest {
+@@ -16,6 +19,7 @@ class TextureMeshExportTest {
+                   "local_pivot":[1,0,0],"scale":[2,1,1],"use_pixel_depth":true}]},
+                   {"name":"hidden","neverRender":true,"texture_meshes":["icon"]}]}]}
+                 """).get(0);
++        assertFalse(TextureMeshExporter.cubes(model.bones().get(1), model, 0).iterator().hasNext());
+         var original = model.toJson();
+         var item = model.toJavaItemModel("base", ItemExportOptions.MODERN);
+         item.materialTextures().put("icon", "test:bow");
+@@ -36,4 +40,32 @@ class TextureMeshExportTest {
+         assertEquals(2, model.toJavaItemModel("base", ItemExportOptions.MODERN).toJson().getAsJsonArray("elements").size());
+         assertEquals(original, model.toJson());
+     }
++
++    @Test
++    void allSpritesAndFallbacksOnTheBoneShareOneOutputLimit() {
++        var model = BedrockGeometryModel.fromJson("""
++                {"minecraft:geometry":[{"description":{"texture_width":2,"texture_height":1},"bones":[
++                  {"name":"body","cubes":[{"origin":[0,0,0],"size":[1,1,1],"uv":[0,0]}],
++                   "texture_meshes":["icon","icon","missing","clear"]}]}]}
++                """).get(0);
++        var bone = model.bones().get(0);
++        model.textureMeshSprites().put("icon", new BedrockGeometryModel.Sprite(2, 1, (x, y) -> x == 0 ? 2 : 1));
++        model.textureMeshSprites().put("clear", new BedrockGeometryModel.Sprite(1, 1, (x, y) -> 0));
++        assertThrows(IllegalArgumentException.class, () -> TextureMeshExporter.cubes(bone, model, 1));
++        assertThrows(IllegalArgumentException.class, () -> TextureMeshExporter.cubes(bone, model, 2));
++        var expanded = TextureMeshExporter.cubes(bone, model, 3);
++        assertEquals(3, StreamSupport.stream(expanded.spliterator(), false).count());
++        assertEquals(1, bone.getCubes().size());
++    }
++
++    @Test
++    void missingSpritesHonorZeroAndRejectNegativeLimits() {
++        var model = BedrockGeometryModel.fromJson("""
++                {"minecraft:geometry":[{"description":{"texture_width":2,"texture_height":1},"bones":[
++                  {"name":"body","texture_meshes":["icon"]}]}]}
++                """).get(0);
++        var bone = model.bones().get(0);
++        assertThrows(IllegalArgumentException.class, () -> TextureMeshExporter.cubes(bone, model, -1));
++        assertThrows(IllegalArgumentException.class, () -> TextureMeshExporter.cubes(bone, model, 0));
++    }
+ }
