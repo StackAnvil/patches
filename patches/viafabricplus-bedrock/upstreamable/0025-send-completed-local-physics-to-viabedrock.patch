@@ -12,6 +12,18 @@ Scope physics changes to the negotiated local player. Keep remote
 interpolation separate and preserve the inputs needed to replay a corrected
 frame.
 
+Bedrock 1.26.70.3 applies a nearby MovePlayer teleport immediately and
+retains a command at its tick. The live handler calls the same state
+writer that resets position, motion and ground during replay. Unlike
+an ordinary correction, a teleport always passes the comparison gate.
+
+A delayed protocol 2259 teleport to a new platform reproduced a fall
+from Y 80 to Y 75. After replaying old travel the add-on only filtered
+movement, so it acknowledged the wrong position. Restore the target
+after rewind for the HandledTeleport input. Keep the historical
+position command at its original tick so later corrections can still
+supersede it. Check the actor and control lease on both paths.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 0f6d9d56eaeaacaf5f6795efb840b3eab6f1b7c4..82929f219ceaa27a1c9b9d92ab2b341dbda0c2aa 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -5098,10 +5110,10 @@ index 0000000000000000000000000000000000000000..e13de4d1f61ec6c81f3f19113701775b
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPhysicalReplay.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPhysicalReplay.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b61075b412c204a83d099a5197da77ff2a2f708c
+index 0000000000000000000000000000000000000000..f2a701c0798b6900aca8a8533c7cb0ef52e7bf5d
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockPhysicalReplay.java
-@@ -0,0 +1,660 @@
+@@ -0,0 +1,659 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -5578,8 +5590,10 @@ index 0000000000000000000000000000000000000000..b61075b412c204a83d099a5197da77ff
 +            final PhysicalActorState target = frame == null ? null : frame.correctionTarget(actor, this.player, correction, this.controlLease);
 +            if (target == null) return;
 +            final var group = new CorrectionGroup(correction.uuid(), correction.lifetime());
-+            // A queued history command can change the comparison state during rewind.
-+            if (placement.dirty() && !this.history.hasHistoricalCommands(group) && !target.correction().differs(correction)) return;
++            // A queued command can change the comparison state during rewind. Teleports always stop travel,
++            // even when the target happens to equal the retained position and motion.
++            if (!correction.teleport() && placement.dirty() && !this.history.hasHistoricalCommands(group)
++                    && !target.correction().differs(correction)) return;
 +            final long lease = this.controlLease;
 +            final Predicate<PhysicalGraphState> applicable = state -> this.controlLease == lease
 +                    && state.correctionTarget(actor, this.player, correction, this.controlLease) != null;
@@ -5592,15 +5606,12 @@ index 0000000000000000000000000000000000000000..b61075b412c204a83d099a5197da77ff
 +                this.history.schedule(placement.frame(), applicable, command, placement.dirty(), group);
 +                return;
 +            }
-+            // Native 1.26.60.5 reports the teleport target, without travel, in the input that acknowledges it.
-+            // A teleport for the input being captured runs now instead of on the next rewind.
++            // Keep one position command at its original tick. A rewind can move the player again before
++            // the next input, so apply the full target to the live acknowledgment after replay.
++            if (!this.history.schedule(placement.frame(), applicable, command, placement.dirty() && !placement.pending(), group)) return;
 +            final long live = this.history.completedFrame() + 1;
-+            if (placement.pending()) {
-+                if (this.history.schedule(live, applicable, command, false, group)) this.runLive(live, applicable, command);
-+            } else if (this.history.schedule(placement.frame(), applicable, command, placement.dirty(), group)
-+                    && this.history.schedule(live, state -> true, this::markTeleportTravel, false)) {
-+                this.runLive(live, state -> true, this::markTeleportTravel);
-+            }
++            if (!placement.pending()) this.history.schedule(live, applicable, this::markTeleportTravel, false);
++            this.runLive(live, applicable, command);
 +        }
 +
 +        private void runLive(final long frame, final Predicate<PhysicalGraphState> applicable, final Runnable command) {
@@ -5610,7 +5621,7 @@ index 0000000000000000000000000000000000000000..b61075b412c204a83d099a5197da77ff
 +            });
 +        }
 +
-+        /** MovePlayer command apply 0x1410ea600 adds the travel filter marker for mode Teleport. */
++        /** The input that acknowledges a MovePlayer teleport skips travel. */
 +        private void markTeleportTravel() {
 +            ((IBedrockTeleportTravel) this.player).viaFabricPlusBedrock$teleportTravel().markTeleported();
 +        }
@@ -9601,10 +9612,10 @@ index 0000000000000000000000000000000000000000..0292a2569a8ac28701e2070e3ea330ec
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/input/PhysicalCorrectionSchedulingTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/input/PhysicalCorrectionSchedulingTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e74554e99473c118176d506b1b51a48295907483
+index 0000000000000000000000000000000000000000..2eada10e7e3bd6ab31009610faf99e2fbbe24bb1
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/input/PhysicalCorrectionSchedulingTest.java
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,297 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -9767,22 +9778,30 @@ index 0000000000000000000000000000000000000000..e74554e99473c118176d506b1b51a482
 +        }
 +    }
 +
-+    /**
-+     * Native 1.26.60.5 sent HandledTeleport with the exact MovePlayer target in 38 of 38 paired BDS teleports, also
-+     * while walking. Tick 105 is the latest sent input and tick 104 the one before it.
-+     */
++    // Tick 105 is the last input. A late teleport can rewind several ticks of travel before the acknowledgment.
 +    @ParameterizedTest
-+    @ValueSource(longs = {104, 105})
-+    void reportsANearTeleportWithoutTravelInTheAcknowledgingInput(final long tick) throws ReflectiveOperationException {
++    @ValueSource(longs = {100, 104, 105, 106})
++    void acknowledgesTheTeleportTargetEvenAfterReplayingMovement(final long tick) throws ReflectiveOperationException {
 +        try (var fixture = new Fixture()) {
 +            fixture.scheduleTeleport(tick, 200.25F);
 +            if (fixture.history.needsReplay()) assertTrue(fixture.history.replay());
 +            fixture.applyLiveCommands();
-+            verify(fixture.player).setPos(200.25D, 1D, 2D);
++            assertEquals(200.25D, fixture.playerX);
 +            assertTrue(fixture.travel.skipsTravel());
 +            fixture.history.complete(21);
 +            fixture.history.begin(22);
 +            assertFalse(fixture.history.needsReplay());
++        }
++    }
++
++    @Test
++    void teleportToAMatchingRetainedPositionStillStopsCurrentTravel() throws ReflectiveOperationException {
++        try (var fixture = new Fixture(Position3f.ZERO)) {
++            fixture.scheduleTeleport(100, 200F);
++            if (fixture.history.needsReplay()) assertTrue(fixture.history.replay());
++            fixture.applyLiveCommands();
++            assertEquals(200D, fixture.playerX);
++            assertTrue(fixture.travel.skipsTravel());
 +        }
 +    }
 +
@@ -9797,14 +9816,24 @@ index 0000000000000000000000000000000000000000..e74554e99473c118176d506b1b51a482
 +        private final Method schedule;
 +        private final Method applyLiveCommands;
 +
++        private double playerX = 200D;
++
 +        private Fixture() throws ReflectiveOperationException {
++            this(new Position3f(.25F, .5F, .75F));
++        }
++
++        private Fixture(final Position3f motion) throws ReflectiveOperationException {
++            doAnswer(call -> {
++                this.playerX = call.getArgument(0);
++                return null;
++            }).when(this.player).setPos(anyDouble(), anyDouble(), anyDouble());
 +            when(((IBedrockTeleportTravel) this.player).viaFabricPlusBedrock$teleportTravel()).thenReturn(this.travel);
 +            when(this.player.level()).thenReturn(this.level);
 +            when(this.player.getId()).thenReturn(1);
 +            when(this.player.getUUID()).thenReturn(this.uuid);
 +            this.nativeState.when(() -> BedrockActorState.liveLifetime(this.uuid)).thenReturn(this.lifetime);
 +            final var values = new PhysicalActorState.CorrectionValues(new Position3f(200F, 1F, 2F),
-+                    new Position3f(.25F, .5F, .75F), false, new Position2f(20F, 70F), null, false, false, null);
++                    motion, false, new Position2f(20F, 70F), null, false, false, null);
 +            final var target = mock(PhysicalActorState.class);
 +            when(target.correction()).thenReturn(values);
 +            final var graph = mock(PhysicalGraphState.class);
@@ -9830,7 +9859,9 @@ index 0000000000000000000000000000000000000000..e74554e99473c118176d506b1b51a482
 +            for (long frame = 15; frame <= 20; frame++) {
 +                this.history.begin(frame);
 +                // Each retained frame is one physical tick, which ends the travel filter.
-+                this.history.record(() -> this.travel.runTick(() -> {}));
++                this.history.record(() -> this.travel.runTick(() -> {
++                    if (!this.travel.skipsTravel()) this.playerX += .25D;
++                }));
 +                this.history.complete(frame);
 +            }
 +            this.history.begin(21);
