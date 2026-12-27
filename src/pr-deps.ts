@@ -1,7 +1,7 @@
 import { relative } from "node:path";
 import { Effect } from "effect";
 import { getSeries, getTarget, patchPaths, root } from "./model.ts";
-import { isTestPath } from "./pr-patch.ts";
+import { diffPaths, isTestPath } from "./pr-patch.ts";
 import { git } from "./process.ts";
 import { commitIds, StackError, sync, workdir } from "./stack.ts";
 
@@ -10,8 +10,8 @@ function oldRanges(diff: string): Map<string, [number, number][]> {
   const ranges = new Map<string, [number, number][]>();
   let path: string | undefined;
   for (const line of diff.split("\n")) {
-    if (line.startsWith("diff --git ")) path = undefined;
-    else if (line.startsWith("--- ")) path = line === "--- /dev/null" ? undefined : line.slice(6);
+    // Git appends a tab to the --- header for paths with spaces. Use the file header instead.
+    if (line.startsWith("diff --git ")) [path] = diffPaths(line);
     else if (path !== undefined && line.startsWith("@@ ")) {
       const match = /^@@ -(\d+)(?:,(\d+))? /u.exec(line);
       const start = Number(match?.[1] ?? 0);
@@ -52,7 +52,20 @@ export const prDependencies = Effect.fn("prDependencies")(function* (
   const commit = commits[position];
   if (commit === undefined)
     return yield* StackError.make({ message: "Patch/commit count mismatch" });
-  const diff = yield* git(["diff", "--no-color", "--no-renames", "-U3", `${commit}^`, commit], dir);
+  const diff = yield* git(
+    [
+      "-c",
+      "core.quotePath=false",
+      "diff",
+      "--no-color",
+      "--no-renames",
+      "--default-prefix",
+      "-U3",
+      `${commit}^`,
+      commit,
+    ],
+    dir,
+  );
   const owners = new Map<string, Set<string>>();
   for (const [path, ranges] of oldRanges(diff)) {
     // Local tests leave the PR, so lines they need cannot block it. CubeConverter keeps its tests.
