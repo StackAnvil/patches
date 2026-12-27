@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 19:47:56 +0100
+Subject: [PATCH] fix(resources): decode versioned water and color grading
+ settings
+
+Expose the authored caustics texture, wave direction, sample width
+and biome color contribution. Read each water file with its own
+schema. Bedrock added caustics and direction in 1.21.80, removed
+sampleWidth in 1.21.120 and added the biome factor in 1.26.0.
+
+Keep the enable switch and luminance boundary for shadows and
+highlights. Temperature starts in 1.21.90. Unversioned inputs keep
+the current schema and the original record constructors still work.
+
+The 1.26.70.3 client registers separate water and color grading
+schemas with these fields. The tests exercise each change through
+the pack index, including older files in a current pack stack.
+
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/EnvironmentSettings.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/EnvironmentSettings.java
+index 3485c5f1d6b4190924d8f78a7ede541ab116c8ef..e42de7e5c5fe6b7049e0074fa1e21f3a14cde93d 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/EnvironmentSettings.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/EnvironmentSettings.java
+@@ -1,6 +1,7 @@
+ package net.pistonmaster.cubeconverter.resource;
+ 
+ import com.google.gson.JsonObject;
++import net.pistonmaster.cubeconverter.codec.FormatVersion;
+ import net.pistonmaster.cubeconverter.codec.JsonDecoder;
+ import net.pistonmaster.cubeconverter.codec.JsonInput;
+ 
+@@ -8,11 +9,17 @@ import java.util.Collections;
+ import java.util.List;
+ import java.util.NavigableMap;
+ import java.util.TreeMap;
++import java.util.function.BiFunction;
+ 
+ import static net.pistonmaster.cubeconverter.codec.JsonCodecs.*;
+ 
+ /** Biome visual settings. Keep authored time keys and leave interpolation to the renderer. */
+ public final class EnvironmentSettings {
++    private static final FormatVersion CAUSTICS = new FormatVersion(1, 21, 80);
++    private static final FormatVersion TEMPERATURE = new FormatVersion(1, 21, 90);
++    private static final FormatVersion REMOVE_SAMPLE_WIDTH = new FormatVersion(1, 21, 120);
++    private static final FormatVersion BIOME_WATER_COLOR = new FormatVersion(1, 26, 0);
++
+     private EnvironmentSettings() {}
+ 
+     public record Curve<T>(T constant, NavigableMap<Float, T> keys) {}
+@@ -22,11 +29,37 @@ public final class EnvironmentSettings {
+     public record Light(Curve<Integer> color, Curve<Float> illuminance) {}
+     public record Lighting(Light ambient, Light sun, Light moon, Light flash, Float orbitalOffsetDegrees,
+                            Curve<Float> skyIntensity, Curve<Float> emissiveDesaturation) {}
+-    public record Caustics(Boolean enabled, Float frameLength, Float scale, Float power) {}
++
++    public record Caustics(Boolean enabled, Float frameLength, Float scale, Float power, String texture) {
++        public Caustics(Boolean enabled, Float frameLength, Float scale, Float power) {
++            this(enabled, frameLength, scale, power, null);
++        }
++    }
++
+     public record Waves(Boolean enabled, Float frequency, Integer octaves, Float depth, Float speed, Float shape,
+-                        Float pull, Float mix, Float frequencyScaling, Float speedScaling) {}
+-    public record Water(Float chlorophyll, Float suspendedSediment, Float cdom, Caustics caustics, Waves waves) {}
+-    public record Grade(List<Float> contrast, List<Float> gain, List<Float> gamma, List<Float> offset, List<Float> saturation) {}
++                        Float pull, Float mix, Float frequencyScaling, Float speedScaling, Float directionIncrement,
++                        Float sampleWidth) {
++        public Waves(Boolean enabled, Float frequency, Integer octaves, Float depth, Float speed, Float shape,
++                     Float pull, Float mix, Float frequencyScaling, Float speedScaling) {
++            this(enabled, frequency, octaves, depth, speed, shape, pull, mix, frequencyScaling, speedScaling, null, null);
++        }
++    }
++
++    public record Water(Float chlorophyll, Float suspendedSediment, Float cdom, Caustics caustics, Waves waves,
++                        Float biomeWaterColorContribution) {
++        public Water(Float chlorophyll, Float suspendedSediment, Float cdom, Caustics caustics, Waves waves) {
++            this(chlorophyll, suspendedSediment, cdom, caustics, waves, null);
++        }
++    }
++
++    /** The luminance threshold is shadowsMax for shadows, highlightsMin for highlights and absent for midtones. */
++    public record Grade(List<Float> contrast, List<Float> gain, List<Float> gamma, List<Float> offset, List<Float> saturation,
++                        Boolean enabled, Float luminanceThreshold) {
++        public Grade(List<Float> contrast, List<Float> gain, List<Float> gamma, List<Float> offset, List<Float> saturation) {
++            this(contrast, gain, gamma, offset, saturation, null, null);
++        }
++    }
++
+     public record Temperature(Boolean enabled, String type, Float temperature) {}
+     public record ColorGrading(Grade shadows, Grade midtones, Grade highlights, Temperature temperature,
+                                String toneMapping) {}
+@@ -55,15 +88,38 @@ public final class EnvironmentSettings {
+     private static final JsonDecoder<Light> LIGHT = in ->
+             new Light(in.get("color", COLOR_CURVE, null), in.get("illuminance", NUMBER_CURVE, null));
+     private static final JsonDecoder<List<Float>> RGB = FLOAT.listOfSize(3);
+-    private static final JsonDecoder<Grade> GRADE = in -> new Grade(in.get("contrast", RGB, null),
+-            in.get("gain", RGB, null), in.get("gamma", RGB, null), in.get("offset", RGB, null),
+-            in.get("saturation", RGB, null));
++
++    private static Grade grade(JsonInput grades, String band) {
++        if (!grades.has(band)) return null;
++        var in = grades.field(band);
++        Float threshold = switch (band) {
++            case "shadows" -> in.get("shadowsMax", FLOAT.range(0.1F, 1F), null);
++            case "highlights" -> in.get("highlightsMin", FLOAT.range(1F, 4F), null);
++            default -> null;
++        };
++        return new Grade(in.get("contrast", RGB, null), in.get("gain", RGB, null), in.get("gamma", RGB, null),
++                in.get("offset", RGB, null), in.get("saturation", RGB, null),
++                band.equals("midtones") ? null : in.get("enabled", BOOLEAN, null), threshold);
++    }
+ 
+     private static <T> ResourceIndex.Type<T> settings(String folder, String name, JsonDecoder<T> decoder) {
+         String section = "minecraft:" + name + "_settings";
+         return ResourceIndex.Type.described(folder + "/", section, decoder.required(section));
+     }
+ 
++    private static <T> ResourceIndex.Type<T> versioned(String name, BiFunction<JsonInput, FormatVersion, T> decoder) {
++        String section = "minecraft:" + name + "_settings";
++        return ResourceIndex.Type.described(name + "/", section, root -> {
++            var version = root.get("format_version", BedrockCodecs.FORMAT_VERSION, root.context().formatVersion());
++            return decoder.apply(root.field(section), version);
++        });
++    }
++
++    // Unversioned inputs from callers use the current schema.
++    private static boolean supports(FormatVersion version, FormatVersion since) {
++        return version == null || version.compareTo(since) >= 0;
++    }
++
+     public static final ResourceIndex.Type<Atmosphere> ATMOSPHERE = settings("atmospherics", "atmosphere", in -> {
+         var stops = in.objectOrEmpty("horizon_blend_stops");
+         return new Atmosphere(new Horizon(number(stops, "min"), number(stops, "start"), number(stops, "mie_start"),
+@@ -83,24 +139,29 @@ public final class EnvironmentSettings {
+                 number(in.objectOrEmpty("emissive"), "desaturation"));
+     });
+ 
+-    public static final ResourceIndex.Type<Water> WATER = settings("water", "water", in -> {
++    public static final ResourceIndex.Type<Water> WATER = versioned("water", (in, version) -> {
+         var particles = in.objectOrEmpty("particle_concentrations");
+-        var c = in.objectOrEmpty("caustics");
++        boolean expanded = supports(version, CAUSTICS);
++        var c = expanded ? in.objectOrEmpty("caustics") : in.withValue(new JsonObject());
+         var w = in.objectOrEmpty("waves");
++        var caustics = new Caustics(c.get("enabled", BOOLEAN, null), c.get("frame_length", FLOAT, null),
++                c.get("scale", FLOAT, null), c.get("power", FLOAT, null), c.get("texture", STRING, null));
+         return new Water(particles.get("chlorophyll", FLOAT, null), particles.get("suspended_sediment", FLOAT, null),
+-                particles.get("cdom", FLOAT, null), new Caustics(c.get("enabled", BOOLEAN, null),
+-                c.get("frame_length", FLOAT, null), c.get("scale", FLOAT, null), c.get("power", FLOAT, null)),
++                particles.get("cdom", FLOAT, null), caustics,
+                 new Waves(w.get("enabled", BOOLEAN, null), w.get("frequency", FLOAT, null), w.get("octaves", INT, null),
+                         w.get("depth", FLOAT, null), w.get("speed", FLOAT, null), w.get("shape", FLOAT, null),
+                         w.get("pull", FLOAT, null), w.get("mix", FLOAT, null), w.get("frequency_scaling", FLOAT, null),
+-                        w.get("speed_scaling", FLOAT, null)));
++                        w.get("speed_scaling", FLOAT, null),
++                        expanded ? w.get("direction_increment", FLOAT.range(0F, 360F), null) : null,
++                        supports(version, REMOVE_SAMPLE_WIDTH) ? null : w.get("sampleWidth", FLOAT.range(0.01F, 1F), null)),
++                supports(version, BIOME_WATER_COLOR) ? in.get("biome_water_color_contribution", FLOAT.range(0F, 1F), null) : null);
+     });
+ 
+-    public static final ResourceIndex.Type<ColorGrading> COLOR_GRADING = settings("color_grading", "color_grading", in -> {
++    public static final ResourceIndex.Type<ColorGrading> COLOR_GRADING = versioned("color_grading", (in, version) -> {
+         var grades = in.objectOrEmpty("color_grading");
+-        var temp = grades.objectOrEmpty("temperature");
+-        return new ColorGrading(grades.get("shadows", GRADE, null), grades.get("midtones", GRADE, null),
+-                grades.get("highlights", GRADE, null), new Temperature(temp.get("enabled", BOOLEAN, null),
+-                temp.text("type"), temp.get("temperature", FLOAT, null)), in.objectOrEmpty("tone_mapping").text("operator"));
++        var temp = supports(version, TEMPERATURE) ? grades.objectOrEmpty("temperature") : grades.withValue(new JsonObject());
++        return new ColorGrading(grade(grades, "shadows"), grade(grades, "midtones"), grade(grades, "highlights"),
++                new Temperature(temp.get("enabled", BOOLEAN, null), temp.text("type"), temp.get("temperature", FLOAT, null)),
++                in.objectOrEmpty("tone_mapping").text("operator"));
+     });
+ }
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceParityTest.java b/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceParityTest.java
+index 1c83bd719293239f484b778a0d7ff5f26a8f5de9..ae065a7df677da295b4bc39106d18dc77663d32e 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceParityTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceParityTest.java
+@@ -258,4 +258,55 @@ class ResourceParityTest {
+         assertEquals(new TextureSet.Uniform(List.of(20, 255, 255, 255)), set.color());
+         assertEquals(new TextureSet.Uniform(List.of(1, 0, 128)), set.metalnessEmissiveRoughness());
+     }
++
++    @Test void waterSettingsUseTheWaveAndCausticFieldsOfTheAuthoredVersion() {
++        String water = """
++                {"format_version":"%1$s","minecraft:water_settings":{"description":{"identifier":"test:water_%2$d"},
++                 "waves":{"direction_increment":80,"sampleWidth":0.25},"biome_water_color_contribution":0.75,
++                 "caustics":{"enabled":false,"texture":"textures/water/rays"}}}
++                """;
++        var files = layer(Map.of(
++                "water/a.json", bytes(water.formatted("1.21.40", 1)),
++                "water/b.json", bytes(water.formatted("1.21.80", 2)),
++                "water/c.json", bytes(water.formatted("1.21.120", 3)),
++                "water/d.json", bytes(water.formatted("1.26.0", 4))));
++        var index = new PackResources(List.of(files), "1.26.70", error -> fail(error.cause()))
++                .index(EnvironmentSettings.WATER);
++        var original = index.get("test:water_1");
++        assertNull(original.caustics().enabled());
++        assertNull(original.waves().directionIncrement());
++        assertEquals(0.25F, original.waves().sampleWidth());
++        var rays = index.get("test:water_2");
++        assertEquals(false, rays.caustics().enabled());
++        assertEquals("textures/water/rays", rays.caustics().texture());
++        assertEquals(80F, rays.waves().directionIncrement());
++        assertEquals(0.25F, rays.waves().sampleWidth());
++        var updated = index.get("test:water_3");
++        assertNull(updated.waves().sampleWidth());
++        assertNull(updated.biomeWaterColorContribution());
++        assertEquals(0.75F, index.get("test:water_4").biomeWaterColorContribution());
++    }
++
++    @Test void colorGradingKeepsEachLuminanceBoundaryAndVersionsTemperature() {
++        String settings = """
++                {"format_version":"%1$s","minecraft:color_grading_settings":{"description":{"identifier":"test:%2$s"},
++                 "color_grading":{"shadows":{"enabled":false,"shadowsMax":0.6},
++                                  "midtones":{"contrast":[1,2,3]},
++                                  "highlights":{"enabled":true,"highlightsMin":2},
++                                  "temperature":{"enabled":true,"temperature":6500}}}}
++                """;
++        var files = layer(Map.of("color_grading/a.json", bytes(settings.formatted("1.21.40", "old")),
++                "color_grading/b.json", bytes(settings.formatted("1.21.90", "new"))));
++        var index = new PackResources(List.of(files), "1.26.70", error -> fail(error.cause()))
++                .index(EnvironmentSettings.COLOR_GRADING);
++        var grade = index.get("test:old");
++        assertEquals(false, grade.shadows().enabled());
++        assertEquals(0.6F, grade.shadows().luminanceThreshold());
++        assertEquals(List.of(1F, 2F, 3F), grade.midtones().contrast());
++        assertNull(grade.midtones().luminanceThreshold());
++        assertEquals(true, grade.highlights().enabled());
++        assertEquals(2F, grade.highlights().luminanceThreshold());
++        assertNull(grade.temperature().enabled());
++        assertEquals(6500F, index.get("test:new").temperature().temperature());
++    }
+ }
