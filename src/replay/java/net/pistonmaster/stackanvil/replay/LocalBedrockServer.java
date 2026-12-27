@@ -61,8 +61,10 @@ final class LocalBedrockServer {
                 .setMotd(pong).build();
         bootstrap.channelFactory(NetherNetChannelFactory.server(signaling))
                 // The first local connection can wait for the native TOFU prompt.
-                .option(NetherChannelOption.NETHER_SERVER_RTC_HANDSHAKE_TIMEOUT_SECONDS, 120);
-        if (iceAddress != null) bootstrap.option(NetherChannelOption.NETHER_SERVER_ICE_ADDRESS, new InetSocketAddress(iceAddress, 0));
+                .option(NetherChannelOption.NETHER_SERVER_RTC_HANDSHAKE_TIMEOUT_SECONDS, 120)
+                // HTTP leases a TCP port. Let ICE choose a free UDP port independently.
+                .option(NetherChannelOption.NETHER_SERVER_ICE_ADDRESS,
+                        new InetSocketAddress(iceAddress != null ? iceAddress : InetAddress.ofLiteral("127.0.0.1"), 0));
         return bootstrap;
     }
 }
