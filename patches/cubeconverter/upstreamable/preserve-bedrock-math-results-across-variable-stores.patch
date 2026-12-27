@@ -1,0 +1,545 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 03:10:44 +0100
+Subject: [PATCH] fix(molang): preserve Bedrock math results across variable
+ stores
+
+Controller predicates can distinguish a domain error from zero. Keep
+the float result through boxing and assignment, including generated
+slot writes. Match the constant and runtime cases for signed zero,
+modulus, repeated variables and min/max comparisons.
+
+Use float degree conversions and consistent clamp, angle and sign
+functions. Truncate roll counts, floor integer die bounds and avoid
+overflowing the draw range or accumulating the sum in an int.
+
+BDS 1.26.71.1 animation controllers selected tagged states for each
+case. The tests use observable results from those probes, including
+angles that distinguish single and double precision.
+
+diff --git a/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java b/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
+index 3d38b2e8c858456f47bf4fcab2d623a27d46d764..434136e65161adca1fb5d2b28bfacd5908c1f38c 100644
+--- a/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
++++ b/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
+@@ -184,6 +184,17 @@ class MoLangBytecodeTest {
+         return terms.getFirst();
+     }
+ 
++    @Test
++    void generatedMathPreservesDomainErrorsAcrossStoresAndDynamicOperands() throws IOException {
++        for (final boolean slotted : List.of(false, true)) {
++            final Scope scope = scope(slotted);
++            final var program = MoLangEngine.parse("v.a=math.sqrt(-1); v.b=math.inverse_lerp(1,1,2); "
++                    + "return v.a!=v.a && v.b>1e38 && math.mod(1,v.zero)==0 && math.copy_sign(1,-v.zero)==1;");
++            assertTrue(MoLangBytecode.compile((MoLangControlFlow.Lowered) program));
++            assertEquals(1F, MoLangEngine.eval(scope, program).getAsNumber());
++        }
++    }
++
+     @Test
+     void generatedClassesMatchTheClosuresForRandomExpressions() throws IOException {
+         final Random random = new Random(0x6D6F6C616E67L);
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
+index c62fa21b902b983c25fd22295ebb0a2477de2103..2612ac1cc7938e0c705d5794184166c15e7b6080 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
+@@ -45,6 +45,7 @@ import java.io.IOException;
+ import java.lang.invoke.MethodHandles;
+ import java.util.AbstractList;
+ import java.util.ArrayList;
++import java.util.Collections;
+ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Locale;
+@@ -143,7 +144,22 @@ final class MoLangControlFlow {
+             } else if (control.equals("for_each")) {
+                 return load(call(FOR_EACH, arguments));
+             }
+-            return load(new CallExpression(callee(function.function(), depth + 1), List.copyOf(arguments)));
++            Expression callee = callee(function.function(), depth + 1);
++            if (math && callee instanceof AccessExpression access && arguments.size() >= 2
++                    && !constantNumber(function.arguments().get(1), depth + 1)) {
++                if (access.property().equalsIgnoreCase("mod")) {
++                    // Only the runtime divisor instruction guards a zero modulus.
++                    callee = new AccessExpression(access.object(), MoLangMath.RUNTIME_MOD);
++                } else if (access.property().equalsIgnoreCase("copy_sign")) {
++                    // Bedrock retains the sign of a constant zero but treats a runtime zero as positive.
++                    callee = new AccessExpression(access.object(), MoLangMath.RUNTIME_COPY_SIGN);
++                } else if ((access.property().equalsIgnoreCase("min") || access.property().equalsIgnoreCase("max"))
++                        && constantNumber(function.arguments().get(0), depth + 1)) {
++                    // A single immediate sits on the right, which breaks ties for unordered operands.
++                    Collections.swap(arguments, 0, 1);
++                }
++            }
++            return load(new CallExpression(callee, List.copyOf(arguments)));
+         } else if (expression instanceof BinaryExpression binary) {
+             if (binary.op() == BinaryExpression.Op.ASSIGN) {
+                 final Expression value = temporary(binary.left()) && constantNumber(binary.right(), depth + 1)
+@@ -240,6 +256,7 @@ final class MoLangControlFlow {
+             return unary.op() != UnaryExpression.Op.RETURN && constantNumber(unary.expression(), depth + 1);
+         }
+         if (expression instanceof BinaryExpression binary) {
++            if (cancels(binary)) return true;
+             return binary.op() != BinaryExpression.Op.ASSIGN && binary.op() != BinaryExpression.Op.ARROW
+                 && binary.op() != BinaryExpression.Op.NULL_COALESCE
+                 && constantNumber(binary.left(), depth + 1) && constantNumber(binary.right(), depth + 1);
+@@ -258,12 +275,23 @@ final class MoLangControlFlow {
+         return false;
+     }
+ 
++    // Bedrock folds x - x for a direct variable even when its value is not finite.
++    // Do not discard calls or index expressions, which may have side effects.
++    private static boolean cancels(final BinaryExpression binary) {
++        if (!(binary.left() instanceof AccessExpression access)
++                || !(access.object() instanceof IdentifierExpression) || !variable(access.object())) return false;
++        return binary.op() == BinaryExpression.Op.SUB && access.equals(binary.right())
++                || binary.op() == BinaryExpression.Op.ADD && binary.right() instanceof UnaryExpression negated
++                && negated.op() == UnaryExpression.Op.ARITHMETICAL_NEGATION && access.equals(negated.expression());
++    }
++
+     /**
+      * Fold literal subtrees only after deciding which operations update Bedrock's result slot.
+      * Math bindings can differ between scopes that share the same compiled expression.
+      */
+     private static Expression quiet(final Expression expression) {
+         if (expression instanceof BinaryExpression binary) {
++            if (cancels(binary)) return FloatExpression.ZERO;
+             final Expression left = quiet(binary.left());
+             final Expression right = quiet(binary.right());
+             if (left instanceof FloatExpression a && right instanceof FloatExpression b) {
+@@ -384,7 +412,7 @@ final class MoLangControlFlow {
+             final AccessExpression target = (AccessExpression) arguments.next().expression();
+             final Value value = arguments.next().eval();
+             if (context.eval(target.object()) instanceof ObjectValue binding) {
+-                binding.set(target.property(), value instanceof NumberValue && !Float.isFinite(value.getAsNumber()) ? NumberValue.zero() : value);
++                binding.set(target.property(), value);
+             }
+             return result.value();
+         });
+@@ -772,33 +800,30 @@ final class MoLangControlFlow {
+         return access(object, member).getAsNumber();
+     }
+ 
+-    /** Stores a member, converting a non-finite number to zero as native stores do. */
+     private static void store(final Value object, final MemberSlot member, final Value value) {
+-        final Value stored = value instanceof NumberValue && !Float.isFinite(value.getAsNumber()) ? NumberValue.zero() : value;
+         if (object instanceof MoLangEngine.SlottedMembers slotted) {
+             final int slot = member.slot(slotted);
+             if (slot >= 0) {
+-                slotted.set(slot, stored);
++                slotted.set(slot, value);
+                 return;
+             }
+         }
+         if (object instanceof MoLangEngine.KeyedMembers keyed) {
+-            keyed.set(member.key(keyed), stored);
++            keyed.set(member.key(keyed), value);
+         } else if (object instanceof ObjectValue members) {
+-            members.set(member.name, stored);
++            members.set(member.name, value);
+         }
+     }
+ 
+     private static void storeNumber(final Value object, final MemberSlot member, final float value) {
+-        final float stored = Float.isFinite(value) ? value : 0F;
+         if (object instanceof MoLangEngine.SlottedMembers slotted) {
+             final int slot = member.slot(slotted);
+             if (slot >= 0) {
+-                slotted.set(slot, stored);
++                slotted.set(slot, value);
+                 return;
+             }
+         }
+-        store(object, member, NumberValue.of(stored));
++        store(object, member, NumberValue.of(value));
+     }
+ 
+     @SuppressWarnings("unchecked")
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangMath.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangMath.java
+index 309eee9f322ea3406dc6530e4694851418ccd4bd..5eb1670bbbf82509a100d3912e0146753c71190c 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangMath.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangMath.java
+@@ -37,10 +37,9 @@ public final class MoLangMath {
+ 
+     private static final float PI = (float) Math.PI;
+     private static final float TAU = 2F * PI;
+-    /**
+-     * The library's pure float functions under the names its math binding registers. The library binds them through
+-     * reflection, so the extension defines them over the same methods.
+-     */
++    static final String RUNTIME_MOD = "\0runtime_mod";
++    static final String RUNTIME_COPY_SIGN = "\0runtime_copy_sign";
++
+     private static final Map<String, Numeric> LIBRARY = Map.ofEntries(
+             Map.entry("abs", new Numeric(1, (value, ignoredSecond, ignoredThird) -> Math.abs(value))),
+             Map.entry("acos", new Numeric(1, (value, ignoredSecond, ignoredThird) -> MochaMath.acos(value))),
+@@ -55,8 +54,8 @@ public final class MoLangMath {
+             Map.entry("hermite_blend", new Numeric(1, (value, ignoredSecond, ignoredThird) -> MochaMath.hermiteBlend(value))),
+             Map.entry("lerp", new Numeric(3, MochaMath::lerp)),
+             Map.entry("ln", new Numeric(1, (value, ignoredSecond, ignoredThird) -> MochaMath.log(value))),
+-            Map.entry("max", new Numeric(2, (first, second, ignored) -> Math.max(first, second))),
+-            Map.entry("min", new Numeric(2, (first, second, ignored) -> Math.min(first, second))),
++            Map.entry("max", new Numeric(2, (first, second, ignored) -> MochaMath.max(first, second))),
++            Map.entry("min", new Numeric(2, (first, second, ignored) -> MochaMath.min(first, second))),
+             Map.entry("mod", new Numeric(2, (value, divisor, ignored) -> MochaMath.mod(value, divisor))),
+             Map.entry("pow", new Numeric(2, (base, exponent, ignored) -> MochaMath.pow(base, exponent))),
+             Map.entry("round", new Numeric(1, (value, ignoredSecond, ignoredThird) -> MochaMath.round(value))),
+@@ -99,7 +98,8 @@ public final class MoLangMath {
+         final Map<String, Numeric> functions = new HashMap<>(LIBRARY);
+         functions.put("min_angle", new Numeric(1, (angle, ignoredSecond, ignoredThird) -> minAngle(angle)));
+         functions.put("lerprotate", new Numeric(3, MoLangMath::lerpRotate));
+-        // Native 1.26.60.5 results that differ from the library, measured with BDS 1.26.66.1 behavior pack probes.
++        functions.put(RUNTIME_MOD, new Numeric(2, (value, divisor, ignored) -> divisor == 0F ? 0F : value % divisor));
++        functions.put(RUNTIME_COPY_SIGN, new Numeric(2, (value, sign, ignored) -> MochaMath.copySign(value, sign + 0F)));
+         functions.put("sign", new Numeric(1, (value, ignoredSecond, ignoredThird) -> sign(value)));
+         functions.put("clamp", new Numeric(3, MoLangMath::clamp));
+         for (final Operation operation : Operation.values()) {
+@@ -116,24 +116,11 @@ public final class MoLangMath {
+             final float third = numeric.arity() > 2 ? arguments.next().eval().getAsNumber() : 0F;
+             return NumberValue.of(numeric.body().apply(first, second, third));
+         }, true)));
+-        functions.put("die_roll", ObjectProperty.property((Function<Object>) (ignoredContext, arguments) -> {
+-            final float count = arguments.next().eval().getAsNumber();
+-            final float low = arguments.next().eval().getAsNumber();
+-            final float high = arguments.next().eval().getAsNumber();
+-            float total = 0F;
+-            for (int i = 0; i < (int) count; i++) {
+-                total += low + ThreadLocalRandom.current().nextFloat() * (high - low);
+-            }
+-            return NumberValue.of(total);
+-        }, false));
+-        functions.put("random_integer", ObjectProperty.property((Function<Object>) (ignoredContext, arguments) -> {
+-            final float first = arguments.next().eval().getAsNumber();
+-            final float second = arguments.next().eval().getAsNumber();
+-            final float low = Math.min(first, second);
+-            final float high = Math.max(first, second);
+-            return NumberValue.of(randomInteger(low, high,
+-                    ThreadLocalRandom.current().nextLong((long) Math.floor(low), (long) Math.ceil(high) + 1L)));
+-        }, false));
++        functions.put("die_roll", ObjectProperty.property((Function<Object>) (ignoredContext, arguments) ->
++                NumberValue.of(MochaMath.dieRoll(arguments.next().eval().getAsNumber(),
++                        arguments.next().eval().getAsNumber(), arguments.next().eval().getAsNumber())), false));
++        functions.put("random_integer", ObjectProperty.property((Function<Object>) (ignoredContext, arguments) ->
++                NumberValue.of(randomInteger(arguments.next().eval().getAsNumber(), arguments.next().eval().getAsNumber())), false));
+         return Map.copyOf(functions);
+     }
+ 
+@@ -142,9 +129,24 @@ public final class MoLangMath {
+         return value < 0F ? -1F : 1F;
+     }
+ 
+-    /** Native math.clamp applies the maximum last, so an inverted range answers the maximum. */
++    /** Test the upper bound first. This order matters when the bounds are reversed. */
+     public static float clamp(final float value, final float min, final float max) {
+-        return Math.min(Math.max(value, min), max);
++        return value > max ? max : MochaMath.max(value, min);
++    }
++
++    public static float randomInteger(final float first, final float second) {
++        if (first == second) return first;
++        if (!Float.isFinite(first) || !Float.isFinite(second)) return Float.NaN;
++        final float low = Math.min(first, second);
++        final float high = Math.max(first, second);
++        // Keep the inclusive endpoint representable even when the float bounds exceed the range of a long.
++        final double lower = Math.floor(low);
++        final double upper = Math.ceil(high);
++        final ThreadLocalRandom random = ThreadLocalRandom.current();
++        if (lower >= -0x1p63 && upper < 0x1p63) {
++            return randomInteger(low, high, random.nextLong((long) lower, (long) upper + 1L));
++        }
++        return clamp((float) Math.floor(random.nextDouble(lower, upper + 1D)), low, high);
+     }
+ 
+     /**
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/standard/MochaMath.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/standard/MochaMath.java
+index de954c39de6c55e8146e1560e5d89498f0ee2e89..ba16e86f9b1157d4ce215fba02d701d26ebb8728 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/standard/MochaMath.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/standard/MochaMath.java
+@@ -23,6 +23,7 @@
+  */
+ package net.pistonmaster.cubeconverter.molang.runtime.standard;
+ 
++import net.pistonmaster.cubeconverter.molang.MoLangMath;
+ import org.jetbrains.annotations.NotNull;
+ import org.jetbrains.annotations.Nullable;
+ import net.pistonmaster.cubeconverter.molang.runtime.value.NumberValue;
+@@ -43,7 +44,8 @@ public final class MochaMath implements ObjectValue {
+     public static final float PI = (float) Math.PI;
+     public static final float E = (float) Math.E;
+ 
+-    private static final double RADIAN = Math.toRadians(1);
++    private static final float RADIAN = PI / 180F;
++    private static final float DEGREE = 180F / PI;
+ 
+     private static final Random RANDOM = new Random();
+ 
+@@ -71,13 +73,13 @@ public final class MochaMath implements ObjectValue {
+         setFunction("lerp", MochaMath::lerp);
+         setFunction("lerprotate", MochaMath::lerpRotate);
+         setFunction("ln",  MochaMath::log);
+-        setFunction("max", Math::max);
+-        setFunction("min", Math::min);
++        setFunction("max", MochaMath::max);
++        setFunction("min", MochaMath::min);
+         setFunction("min_angle", MochaMath::minAngle);
+         setFunction("mod", MochaMath::mod);
+         setFunction("pow", MochaMath::pow);
+         setFunction("random", MochaMath::random);
+-        setFunction("random_integer", MochaMath::randomInteger);
++        setFunction("random_integer", (low, high) -> MoLangMath.randomInteger(low, high));
+         setFunction("round", MochaMath::round);
+         setFunction("sign", MochaMath::sign);
+         setFunction("sin", MochaMath::sin);
+@@ -114,33 +116,36 @@ public final class MochaMath implements ObjectValue {
+         return (float) StrictMath.sqrt(a);
+     }
+ 
+-    private static float radify(float n) {
+-        return (((n + 180) % 360) + 180) % 360;
+-    }
+-
+     public static float acos(final float value) {
+-        return (float) NumberValue.normalize(Math.acos(value) / RADIAN);
++        return (float) Math.acos(value) * DEGREE;
+     }
+ 
+     public static float asin(final float value) {
+-        return (float) NumberValue.normalize(Math.asin(value) / RADIAN);
++        return (float) Math.asin(value) * DEGREE;
+     }
+ 
+     public static float atan(final float value) {
+-        return (float) (Math.atan(value) / RADIAN);
++        return (float) Math.atan(value) * DEGREE;
+     }
+ 
+     public static float atan2(final float y, final float x) {
+-        return (float) (Math.atan2(y, x) / RADIAN);
++        return (float) Math.atan2(y, x) * DEGREE;
+     }
+ 
+     public static float clamp(final float value, final float min, final float max) {
+-        return Math.max(Math.min(value, max), min);
++        return MoLangMath.clamp(value, min, max);
++    }
++
++    public static float min(final float first, final float second) {
++        return first < second ? first : second;
++    }
++
++    public static float max(final float first, final float second) {
++        return first > second ? first : second;
+     }
+ 
+-    public static float copySign(float magnitude, final float sign) {
+-        magnitude = Math.abs(magnitude);
+-        return sign < 0 ? -magnitude : magnitude;
++    public static float copySign(final float magnitude, final float sign) {
++        return Math.copySign(magnitude, sign);
+     }
+ 
+     public static float cos(final float value) {
+@@ -150,7 +155,7 @@ public final class MochaMath implements ObjectValue {
+     // the sum of "amount" random numbers between low and high
+     public static float dieRoll(final float amount, final float low, final float high) {
+         float result = 0;
+-        for (int i = 0; i < amount; i++) {
++        for (int i = 0; i < (int) amount; i++) {
+             result += random(low, high);
+         }
+         return result;
+@@ -158,9 +163,11 @@ public final class MochaMath implements ObjectValue {
+ 
+     // the sum of "amount" random whole numbers from low to high, both included
+     public static float dieRollInteger(final float amount, final float low, final float high) {
+-        int result = 0;
+-        for (int i = 0; i < amount; i++) {
+-            result += randomInteger(low, high);
++        final float minimum = floor(low);
++        final float maximum = floor(high);
++        float result = 0;
++        for (int i = 0; i < (int) amount; i++) {
++            result += MoLangMath.randomInteger(minimum, maximum);
+         }
+         return result;
+     }
+@@ -172,7 +179,6 @@ public final class MochaMath implements ObjectValue {
+     }
+ 
+     public static float inverseLerp(final float start, final float end, final float lerp) {
+-        if (start == end) return 0;
+         return (lerp - start) / (end - start);
+     }
+ 
+@@ -180,31 +186,12 @@ public final class MochaMath implements ObjectValue {
+         return start + lerp * (end - start);
+     }
+ 
+-    public static float lerpRotate(float start, float end, float lerp) {
+-        start = radify(start);
+-        end = radify(end);
+-
+-        if (start > end) {
+-            // swap
+-            float tmp = start;
+-            start = end;
+-            end = tmp;
+-        }
+-
+-        float diff = end - start;
+-        if (diff > 180F) {
+-            return radify(end + lerp * (360F - diff));
+-        } else {
+-            return start + lerp * diff;
+-        }
++    public static float lerpRotate(final float start, final float end, final float lerp) {
++        return MoLangMath.lerpRotate(start, end, lerp);
+     }
+ 
+-    public static float minAngle(float angle) {
+-        while (angle > 180)
+-            angle -= 360;
+-        while (angle < -180)
+-            angle += 360;
+-        return angle;
++    public static float minAngle(final float angle) {
++        return MoLangMath.minAngle(angle);
+     }
+ 
+     public static float mod(final float a, final float b) {
+@@ -224,9 +211,7 @@ public final class MochaMath implements ObjectValue {
+     }
+ 
+     public static float sign(final float value) {
+-        if (value < 0) return -1;
+-        if (value > 0) return 1;
+-        return 0;
++        return MoLangMath.sign(value);
+     }
+ 
+     public static float sin(final float value) {
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/NumberValue.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/NumberValue.java
+index ea90b2ccf178984f96bd565840209267d7a396ad..afc27a0a27a614f219ef92fb28fabe2d84e66d17 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/NumberValue.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/NumberValue.java
+@@ -33,7 +33,8 @@ public final class NumberValue implements Value {
+     private final float value;
+ 
+     private NumberValue(final float value) {
+-        this.value = normalize(value);
++        // Comparisons and later variable reads must still distinguish NaN and infinity from zero.
++        this.value = value;
+     }
+ 
+     public static @NotNull NumberValue of(final double value) {
+@@ -42,7 +43,7 @@ public final class NumberValue implements Value {
+ 
+     public static @NotNull NumberValue of(final float value) {
+         if (value == ONE.value()) return ONE;
+-        if (value == ZERO.value()) return ZERO;
++        if (Float.floatToRawIntBits(value) == 0) return ZERO;
+         return new NumberValue(value);
+     }
+ 
+diff --git a/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangMathTest.java b/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangMathTest.java
+index 1072c0b9c2c6a2e74f8c7954b25b4ff8820c2e2d..de1ad508e38c9c5cba08f9b669e9c6b1c6edb202 100644
+--- a/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangMathTest.java
++++ b/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangMathTest.java
+@@ -31,6 +31,7 @@ import net.pistonmaster.cubeconverter.molang.runtime.value.Value;
+ import java.nio.file.Files;
+ import java.nio.file.Path;
+ import java.time.Duration;
++import java.util.ArrayList;
+ import java.util.HashMap;
+ import java.util.HashSet;
+ import java.util.List;
+@@ -137,6 +138,89 @@ class MoLangMathTest {
+         assertEquals(3F, MoLangEngine.eval(scope, "math.abs(-3)").getAsNumber());
+     }
+ 
++    @Test
++    void roundsDegreeConversionsToFloatBeforeUsingTheResult() throws Exception {
++        final Scope scope = Scope.standard();
++        assertEquals(-8.742278E-8F, MoLangEngine.eval(scope, "math.sin(180)").getAsNumber());
++        assertEquals(16777215F / 33554432, MoLangEngine.eval(scope, "v.a=60; return math.cos(v.a);").getAsNumber());
++        assertEquals(7590385F / 262144, MoLangEngine.eval(scope, "math.acos(0.875)").getAsNumber());
++        assertEquals(9547261F / 524288, MoLangEngine.eval(scope, "math.asin(0.3125)").getAsNumber());
++        assertEquals(5398321F / 131072, MoLangEngine.eval(scope, "math.atan(0.875)").getAsNumber());
++        assertEquals(4195009F / 131072, MoLangEngine.eval(scope, "math.atan2(0.3125, 0.5)").getAsNumber());
++    }
++
++    @Test
++    void comparesMathDomainErrorsBeforeAndAfterAssignment() throws Exception {
++        final Scope scope = Scope.standard();
++        assertEquals(0F, MoLangEngine.eval(scope, "math.sqrt(-1) == 0").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "v.x=math.sqrt(-1); return v.x != v.x;").getAsNumber());
++        assertEquals(0F, MoLangEngine.eval(scope, "v.x >= 0").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.clamp(v.x, 1, 2)").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "v.y=math.inverse_lerp(1,1,2); return v.y > 1e38;").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.ln(0) < -1e38").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.acos(2) != math.acos(2)").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.pow(-1,0.5) != 0").getAsNumber());
++    }
++
++    @Test
++    void distinguishesRuntimeAndConstantMathOperands() throws Exception {
++        final Scope scope = Scope.standard();
++        MoLangEngine.eval(scope, "v.zero=0; v.one=1; v.x=math.sqrt(-1); v.y=v.x;");
++        assertEquals(1F, MoLangEngine.eval(scope, "math.mod(1,0) != 0").getAsNumber());
++        assertEquals(0F, MoLangEngine.eval(scope, "math.mod(1,v.zero)").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.mod(1,v.one-v.one) != 0").getAsNumber());
++        assertEquals(0F, MoLangEngine.eval(scope, "v.x-v.x").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "v.x-v.y != 0").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.min(1,v.x)").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.max(v.x,v.one)").getAsNumber());
++        assertTrue(Float.isNaN(MoLangEngine.eval(scope, "math.max(v.one,v.x)").getAsNumber()));
++    }
++
++    @Test
++    void copiesTheSignOfLiteralZeroButTreatsRuntimeZeroAsPositive() throws Exception {
++        final Scope scope = Scope.standard();
++        final var literal = MoLangEngine.parse("math.copy_sign(1, -0.0)");
++        assertEquals(-1F, MoLangEngine.eval(scope, literal).getAsNumber());
++        assertEquals(-1F, MoLangEngine.eval(scope, new ArrayList<>(literal)).getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "v.z=0; return math.copy_sign(1, -v.z);").getAsNumber());
++    }
++
++    @Test
++    void preservesLargeRandomIntegerBounds() throws Exception {
++        final Scope scope = Scope.standard();
++        assertEquals(1e30F, MoLangEngine.eval(scope, "math.random_integer(1e30, 1e30)").getAsNumber());
++        assertEquals(-1e30F, MoLangEngine.eval(scope, "math.random_integer(-1e30, -1e30)").getAsNumber());
++        final float large = MoLangEngine.eval(scope, "math.random_integer(1e31, 1e30)").getAsNumber();
++        assertTrue(large >= 1e30F && large <= 1e31F);
++        assertEquals(6e9F, MoLangEngine.eval(scope, "math.die_roll_integer(3, 2e9, 2e9)").getAsNumber());
++    }
++
++    @Test
++    void standardMathBindingsUseTheSameAngleAndRangeRulesAsCompiledCalls() {
++        final ObjectValue math = (ObjectValue) Scope.standard().get("math");
++        assertEquals(-180F, library(math, "min_angle", 180F));
++        assertEquals(0F, library(math, "lerprotate", 90F, 0F, 1F));
++        assertEquals(1F, library(math, "sign", 0F));
++        assertEquals(2F, library(math, "clamp", 5F, 3F, 2F));
++        assertEquals(1F, library(math, "die_roll", 1.5F, 1F, 1F));
++    }
++
++    @Test
++    void truncatesIntegerRollCountsAndFloorsTheBounds() throws Exception {
++        final Scope scope = Scope.standard();
++        assertEquals(4F, MoLangEngine.eval(scope, "math.die_roll_integer(2.5, 2, 2)").getAsNumber());
++        assertEquals(-6F, MoLangEngine.eval(scope, "math.die_roll_integer(3, -1.2, -1.2)").getAsNumber());
++        assertEquals(0F, MoLangEngine.eval(scope, "math.die_roll_integer(0.99, 3, 3)").getAsNumber());
++    }
++
++    @Test
++    void testsTheUpperBoundFirstForInvertedClamps() throws Exception {
++        final Scope scope = Scope.standard();
++        assertEquals(3F, MoLangEngine.eval(scope, "math.clamp(1, 3, 2)").getAsNumber());
++        assertEquals(3F, MoLangEngine.eval(scope, "v.x = 2; return math.clamp(v.x, 3, 2);").getAsNumber());
++        assertEquals(2F, MoLangEngine.eval(scope, "math.clamp(2.5, 3, 2)").getAsNumber());
++    }
++
+     @Test
+     void matchesNativeSignClampAndDieRollEdges() throws Exception {
+         final Scope scope = Scope.standard();
