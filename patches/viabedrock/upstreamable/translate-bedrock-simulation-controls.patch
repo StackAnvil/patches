@@ -22,6 +22,13 @@ daylight rule during a pause jumps the sun forward. Leave the input tick
 counter intact for prediction. While running, the client already adjusts
 its tick interval to match the announced rate.
 
+Advance remote actors with Java's completed level ticks. A protocol 2259
+replay showed the platform timer removing a cow's 100-tick effect after
+five seconds both at half speed and while the level was paused. Keep
+remote effects, delayed actor events and ambient sounds on simulation
+time, and keep waypoint refresh and timed debug shapes on the platform
+timer. Player input and prediction continue during a freeze.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 index e644b8d583c6d0ee0e2a9c596cfb99e18f0f0f51..79e18865e50ad69b3cc75c8ff126058a049c6e79 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
@@ -34,6 +41,25 @@ index e644b8d583c6d0ee0e2a9c596cfb99e18f0f0f51..79e18865e50ad69b3cc75c8ff126058a
          user.put(new WorldClockTracker());
          user.put(new VoxelShapeRegistry());
          user.put(new BlockInteractionSoundTracker());
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 8b6d74f7065ff0f74261dafca3851bf574b2c32f..7880a3dcb1fb62e19d85db1cb96959702893d40d 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -838,8 +838,12 @@ public final class ClientPlayerPackets {
+                     && clientPlayer.isInitiallySpawned() && !clientPlayer.isDead() && clientPlayer.dimensionChangeInfo() == null
+                     && clientPlayer.updatePredictionPosition(prediction.position());
+             clientPlayer.tick();
+-            if (clientPlayer.isInitiallySpawned()) {
+-                animateBorderBlocks(wrapper.user(), clientPlayer);
++            // The input cadence follows Java's tick rate, but input continues while the level is frozen.
++            if (!wrapper.user().get(SimulationTimer.class).isFrozen()) {
++                entityTracker.tick();
++                if (clientPlayer.isInitiallySpawned()) {
++                    animateBorderBlocks(wrapper.user(), clientPlayer);
++                }
+             }
+ 
+             if (completedPrediction ? prediction.groundJump() : prevOnGround && clientPlayer.inputFlags().contains(InputFlag.JUMP)) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 index 7ce7191f40177005e1e03db293e6d548af13350a..9e09b5a79b202a70aef93b7ec08a1a5e595037eb 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
@@ -139,9 +165,38 @@ index dcf0998c954a46349af0d398f489fddcfd652d1d..c753f62b886fde3368570bd7c7dc5b83
      }
  
      static long javaGameTime(final long levelTime, final int clientTicks) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
+index 26a3269c6f3dcf3edd4b819c4f33c1d1d49dacdf..5546cd6a916c9c4ed610f6b36ad074261f1c91a2 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
+@@ -511,16 +511,20 @@ public class EntityTracker extends StoredObject {
+         }
+     }
+ 
++    /** Advance remote actors on the same simulation ticks as the Java level. */
+     public void tick() {
+-        final PlayerWaypointTracker waypoints = this.user().get(PlayerWaypointTracker.class);
+-        if (waypoints != null) {
+-            waypoints.tick();
+-        }
+         for (Entity entity : this.entities.values()) {
+             if (entity != this.clientPlayerEntity) {
+                 entity.tick();
+             }
+         }
++    }
++
++    public void tickOverlays() {
++        final PlayerWaypointTracker waypoints = this.user().get(PlayerWaypointTracker.class);
++        if (waypoints != null) {
++            waypoints.tick();
++        }
+         final PrimitiveShapeTracker shapes = this.user().get(PrimitiveShapeTracker.class);
+         if (shapes != null) {
+             shapes.tick();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/SimulationTimer.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/SimulationTimer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b9d7d308d66b63bc4b3c8ee259ffaff191ccfdd2
+index 0000000000000000000000000000000000000000..7da21cbe100f8c4ec03f8915cd59e68fad568397
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/SimulationTimer.java
 @@ -0,0 +1,64 @@
@@ -175,7 +230,7 @@ index 0000000000000000000000000000000000000000..b9d7d308d66b63bc4b3c8ee259ffaff1
 +    private int lastUpdateTick;
 +    private int frozenTicks;
 +
-+    // Java continues to send player input while the level is frozen. Only the world clock skips those ticks.
++    // Java continues to send player input while the level is frozen. Exclude those ticks from the world clock.
 +    public int simulationTick(final int clientTick) {
 +        return (this.isFrozen() ? this.lastUpdateTick : clientTick) - this.frozenTicks;
 +    }
@@ -209,6 +264,81 @@ index 0000000000000000000000000000000000000000..b9d7d308d66b63bc4b3c8ee259ffaff1
 +    }
 +
 +}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/task/EntityTrackerTickTask.java b/src/main/java/net/raphimc/viabedrock/protocol/task/EntityTrackerTickTask.java
+index 4de3dc57038afba4e804e3277dddcd943559fa04..9b8c3c17ef0256540dad6c3093ed896178618f29 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/task/EntityTrackerTickTask.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/task/EntityTrackerTickTask.java
+@@ -37,7 +37,7 @@ public class EntityTrackerTickTask implements Runnable {
+                     }
+ 
+                     try {
+-                        entityTracker.tick();
++                        entityTracker.tickOverlays();
+                         final StockMusic music = info.get(StockMusic.class);
+                         if (music != null) {
+                             music.tick(info, System.nanoTime());
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java
+index 1a15590ba186758f039942f017a66259f95180bd..43cf6da8cd0409830354f10181504067a45f4946 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedFramePositionTest.java
+@@ -40,6 +40,7 @@ import net.raphimc.viabedrock.api.model.VehiclePrediction;
+ import net.raphimc.viabedrock.api.model.VehiclePredictionContext;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.api.model.entity.LivingEntity;
+ import net.raphimc.viabedrock.api.model.entity.BoatEntity;
+ import net.raphimc.viabedrock.api.model.entity.AbstractHorseEntity;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+@@ -62,6 +63,7 @@ import net.raphimc.viabedrock.protocol.model.BedrockItem;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.model.EntityLink;
++import net.raphimc.viabedrock.protocol.model.EntityEffect;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ActorLinkType;
+ import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
+ import net.raphimc.viabedrock.protocol.rewriter.InventoryTransactionRewriter;
+@@ -76,6 +78,7 @@ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
+ import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
+ import net.raphimc.viabedrock.protocol.storage.PlayerInputStorage;
++import net.raphimc.viabedrock.protocol.storage.SimulationTimer;
+ import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
+ import net.raphimc.viabedrock.protocol.storage.VehiclePredictionStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+@@ -116,6 +119,25 @@ import static org.mockito.Mockito.when;
+ 
+ class CompletedFramePositionTest {
+ 
++    @Test
++    void pausedInputStillAdvancesPredictionButKeepsRemoteEffectDuration() throws Exception {
++        try (Fixture fixture = new Fixture(false)) {
++            final var cow = fixture.tracker.addEntity(new LivingEntity(fixture.user, 2, 3, "minecraft:cow", 2, UUID.randomUUID(), EntityTypes26_4.COW), false);
++            final var speed = new EntityEffect("minecraft:speed", 0, 100, true, false);
++            cow.effects().put(speed.identifier(), speed);
++            final var timer = fixture.user.get(SimulationTimer.class);
++            final int age = fixture.player.age();
++            timer.setPaused(true, age);
++            fixture.tick();
++            assertEquals(age + 1, fixture.player.age());
++            assertEquals(100, speed.duration().get());
++            timer.setPaused(false, fixture.player.age());
++            timer.scale(0.5F, fixture.player.age());
++            fixture.tick();
++            assertEquals(99, speed.duration().get());
++        }
++    }
++
+     @Test
+     void nativeTeleportAndCompletedFramesRetainTheSamePlayerAnchor() throws Exception {
+         try (Fixture fixture = new Fixture()) {
+@@ -1110,6 +1132,7 @@ class CompletedFramePositionTest {
+             when(this.user.get(VehiclePredictionStorage.class)).thenReturn(this.vehicles);
+             when(this.user.has(VehiclePredictionStorage.class)).thenReturn(true);
+             when(this.user.get(PlayerInputStorage.class)).thenReturn(this.inputs);
++            when(this.user.get(SimulationTimer.class)).thenReturn(new SimulationTimer());
+             when(this.user.get(ChannelStorage.class)).thenReturn(this.channels);
+             when(this.user.get(NativeSkinStorage.class)).thenReturn(mock(NativeSkinStorage.class));
+             when(this.user.get(HudVisibilityStorage.class)).thenReturn(mock(HudVisibilityStorage.class));
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SimulationTimerPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SimulationTimerPacketsTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..d35d6031bf1c453a5c5503d8c30c996e3c4da696
