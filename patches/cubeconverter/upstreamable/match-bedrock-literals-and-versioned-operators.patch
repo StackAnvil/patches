@@ -1,0 +1,416 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 03:04:59 +0100
+Subject: [PATCH] fix(molang): match Bedrock literals and versioned operators
+
+Bedrock 1.26.70.3 reads whole digits as a 32-bit integer, then adds at
+most eight fractional digits in float before it applies the exponent.
+Use this order so equality and threshold tests match the client.
+
+Apply the documented 1.18.20 precedence and 1.19.60 division changes
+when the source version calls for them. BDS 1.26.71.1 controller
+probes distinguish the older comparison ranks and signed constant
+divisors from dynamic ones. Before 1.20.50 the controller file can
+select different rules from the pack. Expose that choice to hosts.
+
+Use the float epsilon guard for division in the interpreter, compiler
+and JVM bytecode. Cover the boundaries and operand side effects.
+
+diff --git a/README.md b/README.md
+index 45c343fd92841739870f38c828b0dae93dda5b67..4b5a2eaaa1aebdeaf3e161492ac0b2f44e820e41 100644
+--- a/README.md
++++ b/README.md
+@@ -95,7 +95,9 @@ graph for each animation root you need. The host owns playback state, queries an
+ For older packs, use the layer that supplied the expression. For example, take the layer from
+ `animations().clips().find(id).orElseThrow().source().layer()`. Pass its `minimumEngineVersion()` to
+ `MoLangParser.Rules.forPack` and construct one `MoLangEngine.CompiledExpressions` per rule set.
+-The no-argument constructor uses modern precedence. The numeric version on an authored
++For animation controllers, pass the pack version and the controller source's `formatVersion()` to
++`MoLangParser.Rules.forAnimationController`. Packs before 1.20.50 use the file version for these rules.
++The no-argument constructor uses modern rules. The numeric version on an authored
+ `Expression.Script` is separate from the pack version and survives a JSON round trip.
+ 
+ Add `image-io` to either distribution on a JVM with `java.desktop`. Supply a pixel limit to `PackImage`.
+diff --git a/molang-modern/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangBytecode.java b/molang-modern/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangBytecode.java
+index 0be479104422b4115b220d0caa93abbe98d2101d..be6ba59cfbae584cf10194a98b8019b1483f4211 100644
+--- a/molang-modern/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangBytecode.java
++++ b/molang-modern/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangBytecode.java
+@@ -459,7 +459,7 @@ final class MoLangBytecode {
+             case UnaryExpression unary -> (unary.op() == UnaryExpression.Op.LOGICAL_NEGATION
+                 || unary.op() == UnaryExpression.Op.ARITHMETICAL_NEGATION) && this.pure(unary.expression());
+             case BinaryExpression binary -> switch (binary.op()) {
+-                case AND, OR, LT, LTE, GT, GTE, ADD, SUB, MUL, DIV, EQ, NEQ -> this.pure(binary.left()) && this.pure(binary.right());
++                case AND, OR, LT, LTE, GT, GTE, ADD, SUB, MUL, DIV, DIV_ABS, EQ, NEQ -> this.pure(binary.left()) && this.pure(binary.right());
+                 default -> false;
+             };
+             case TernaryConditionalExpression ternary -> this.pure(ternary.condition())
+@@ -763,26 +763,15 @@ final class MoLangBytecode {
+                 }
+                 return Context.NUMBER;
+             }
+-            case DIV -> {
+-                final int dividend = code.allocateLocal(TypeKind.FLOAT);
+-                final int divisor = code.allocateLocal(TypeKind.FLOAT);
++            case DIV, DIV_ABS -> {
+                 this.emit(code, binary.left(), Context.NUMBER);
+-                code.fstore(dividend);
+                 this.emit(code, binary.right(), Context.NUMBER);
+-                code.fstore(divisor);
+-                final Label divide = code.newLabel();
+-                final Label end = code.newLabel();
+-                code.fload(divisor);
+-                code.fconst_0();
+-                code.fcmpl();
+-                code.ifne(divide);
+-                code.fconst_0();
+-                code.goto_(end);
+-                code.labelBinding(divide);
+-                code.fload(dividend);
+-                code.fload(divisor);
+-                code.fdiv();
+-                code.labelBinding(end);
++                if (binary.op() == BinaryExpression.Op.DIV_ABS) {
++                    code.invokestatic(ClassDesc.of(Math.class.getName()), "abs",
++                            MethodTypeDesc.of(ConstantDescs.CD_float, ConstantDescs.CD_float));
++                }
++                code.invokestatic(MATH, "divide",
++                        MethodTypeDesc.of(ConstantDescs.CD_float, ConstantDescs.CD_float, ConstantDescs.CD_float));
+                 return Context.NUMBER;
+             }
+             case CONDITIONAL -> {
+@@ -1200,7 +1189,7 @@ final class MoLangBytecode {
+             case UnaryExpression unary -> unary.op() == UnaryExpression.Op.LOGICAL_NEGATION
+                 || unary.op() == UnaryExpression.Op.ARITHMETICAL_NEGATION;
+             case BinaryExpression binary -> switch (binary.op()) {
+-                case AND, OR, LT, LTE, GT, GTE, ADD, SUB, MUL, DIV, EQ, NEQ -> true;
++                case AND, OR, LT, LTE, GT, GTE, ADD, SUB, MUL, DIV, DIV_ABS, EQ, NEQ -> true;
+                 default -> false;
+             };
+             case TernaryConditionalExpression ternary -> !(ternary.trueExpression() instanceof ExecutionScopeExpression)
+diff --git a/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java b/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
+index 7f1f673615dc8a471ec47394c8502eb7842be42e..3d38b2e8c858456f47bf4fcab2d623a27d46d764 100644
+--- a/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
++++ b/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
+@@ -101,6 +101,22 @@ class MoLangBytecodeTest {
+         "1; 2; 3;"
+     );
+ 
++    @Test
++    void generatedDivisionPreservesTheSelectedRulesAndEvaluatesEachOperandOnce() throws IOException {
++        final Scope scope = Scope.standard();
++        final var eval = MoLangEngine.createReusableEvaluation(scope);
++        final var source = "v.n = 0; return (v.n = v.n + 1) / -(v.n = v.n + 1);";
++        for (final var version : List.of("1.19.50", "1.19.60")) {
++            final var expression = MoLangEngine.parse(source, MoLangParser.Rules.forPack(version));
++            assertTrue(MoLangBytecode.compile((MoLangControlFlow.Lowered) expression));
++            assertEquals(version.equals("1.19.50") ? .5F : -.5F, eval.number(expression));
++            assertEquals(2F, MoLangEngine.eval(scope, "v.n").getAsNumber());
++        }
++        final var tiny = MoLangEngine.parse("v.d = 0.0000001; return 1 / v.d;");
++        assertTrue(MoLangBytecode.compile((MoLangControlFlow.Lowered) tiny));
++        assertEquals(0F, eval.number(tiny));
++    }
++
+     @Test
+     void repeatedEvaluationLoadsTheCompilerAndPreservesTheResult() throws Exception {
+         final List<Expression> expression = MoLangEngine.parse("v.a * 1.5 + (v.missing ?? 2)");
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
+index d4a3228b3380b90b14c369148320207f2e73d59b..c62fa21b902b983c25fd22295ebb0a2477de2103 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
+@@ -226,7 +226,7 @@ final class MoLangControlFlow {
+     }
+ 
+     /** Numeric compiler constants can be embedded in temporary-store and operator payloads. */
+-    private static boolean constantNumber(final Expression expression, final int depth) {
++    static boolean constantNumber(final Expression expression, final int depth) {
+         if (depth > MoLangParser.MAX_NESTING) {
+             return false;
+         }
+@@ -312,7 +312,8 @@ final class MoLangControlFlow {
+             case ADD -> left + right;
+             case SUB -> left - right;
+             case MUL -> left * right;
+-            case DIV -> right == 0F ? 0F : left / right;
++            case DIV -> MoLangMath.divide(left, right);
++            case DIV_ABS -> MoLangMath.divide(left, Math.abs(right));
+             case LT -> left < right ? 1F : 0F;
+             case LTE -> left <= right ? 1F : 0F;
+             case GT -> left > right ? 1F : 0F;
+@@ -985,12 +986,12 @@ final class MoLangControlFlow {
+                     return left.number(frame) * right.number(frame);
+                 }
+             };
+-            case DIV -> new NumberNode() {
++            case DIV, DIV_ABS -> new NumberNode() {
+                 @Override
+                 public float number(final Frame frame) {
+                     final float dividend = left.number(frame);
+                     final float divisor = right.number(frame);
+-                    return divisor == 0F ? 0F : dividend / divisor;
++                    return MoLangMath.divide(dividend, binary.op() == BinaryExpression.Op.DIV_ABS ? Math.abs(divisor) : divisor);
+                 }
+             };
+             case CONDITIONAL -> frame -> left.test(frame) ? conditional(frame, right.eval(frame)) : NumberValue.zero();
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangMath.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangMath.java
+index 5c3ec3a88c1677c1b832bd64127cd0a0ce1c1506..309eee9f322ea3406dc6530e4694851418ccd4bd 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangMath.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangMath.java
+@@ -341,6 +341,11 @@ public final class MoLangMath {
+         return sine((phase - .075F) * TAU / .3F);
+     }
+ 
++    /** Bedrock treats a divisor strictly below float epsilon in magnitude as zero. */
++    public static float divide(final float dividend, final float divisor) {
++        return Math.abs(divisor) < 0x1p-23F ? 0F : dividend / divisor;
++    }
++
+     /** A pure math function over floats. Absent arguments read as zero and extra arguments are not evaluated. */
+     record Numeric(int arity, Body body) {
+     }
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangParser.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangParser.java
+index 95996da0fc3df18d7891ca2f95aaacfc1df62472..5338d4991030bbcfe360570d36a272c07ab63ed3 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangParser.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangParser.java
+@@ -57,26 +57,49 @@ public final class MoLangParser {
+             Pattern.compile("(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?[fF](?![\\w.])");
+     /** Operator changes are keyed by the authoring pack, independently of the client target. */
+     public enum Rules {
+-        LEGACY, V1_18_10, MODERN;
++        LEGACY, V1_18_10, V1_18_20, MODERN;
+ 
+         public static Rules forPack(String minimumEngineVersion) {
++            return forAnimationController(minimumEngineVersion, null);
++        }
++
++        /** Before 1.20.50 animation controllers use their own format version for Molang changes. */
++        public static Rules forAnimationController(String minimumEngineVersion, String formatVersion) {
+             if (minimumEngineVersion == null || minimumEngineVersion.isEmpty()) return MODERN;
+-            String[] parts = minimumEngineVersion.split("[.+-]", 4);
+-            int major = Integer.parseInt(parts[0]);
+-            int minor = parts.length > 1 ? Integer.parseInt(parts[1]) : 0;
+-            int patch = parts.length > 2 ? Integer.parseInt(parts[2]) : 0;
+-            if (major != 1) return major > 1 ? MODERN : LEGACY;
+-            if (minor != 18) return minor > 18 ? MODERN : LEGACY;
+-            return patch >= 20 ? MODERN : patch >= 10 ? V1_18_10 : LEGACY;
++            Version version = Version.parse(minimumEngineVersion);
++            if (formatVersion != null && !formatVersion.isEmpty() && version.before(20, 50)) {
++                version = Version.parse(formatVersion);
++            }
++            if (version.before(18, 10)) return LEGACY;
++            if (version.before(18, 20)) return V1_18_10;
++            return version.before(19, 60) ? V1_18_20 : MODERN;
++        }
++
++        private record Version(int major, int minor, int patch) {
++            static Version parse(String version) {
++                String[] parts = version.split("[.+-]", 4);
++                return new Version(Integer.parseInt(parts[0]), parts.length > 1 ? Integer.parseInt(parts[1]) : 0,
++                        parts.length > 2 ? Integer.parseInt(parts[2]) : 0);
++            }
++
++            boolean before(int minor, int patch) {
++                if (major != 1) return major < 1;
++                return this.minor == minor ? this.patch < patch : this.minor < minor;
++            }
+         }
+ 
+         int precedence(BinaryExpression.Op op) {
+-            if (this == MODERN) return op.precedence();
++            if (this == MODERN || this == V1_18_20) return op.precedence();
+             return switch (op) {
+                 case AND -> BinaryExpression.Op.OR.precedence();
+                 case OR -> BinaryExpression.Op.AND.precedence();
+-                case LT, LTE, GT, GTE -> BinaryExpression.Op.EQ.precedence();
+-                case EQ, NEQ -> BinaryExpression.Op.LT.precedence();
++                // Older controllers rank individual comparisons, even opposite inequalities.
++                case LT -> 700;
++                case EQ -> 650;
++                case GTE -> 600;
++                case GT -> 550;
++                case LTE -> 500;
++                case NEQ -> 450;
+                 default -> op.precedence();
+             };
+         }
+@@ -266,7 +289,11 @@ public final class MoLangParser {
+                         throw this.error("An assignment requires a variable member on its left side");
+                     }
+                     this.next();
+-                    left = new BinaryExpression(operation, left, this.expression(precedence));
++                    final Expression right = this.expression(precedence);
++                    // Only a runtime divisor lost its sign before 1.19.60. Constant divisors kept it.
++                    final boolean absolute = operation == BinaryExpression.Op.DIV && rules != Rules.MODERN
++                            && !MoLangControlFlow.constantNumber(right, 0);
++                    left = new BinaryExpression(absolute ? BinaryExpression.Op.DIV_ABS : operation, left, right);
+                 }
+             }
+         } finally {
+@@ -306,17 +333,42 @@ public final class MoLangParser {
+                 || value >= '0' && value <= '9' || value == '_' || value == '.';
+     }
+ 
++    // The lexer has already validated the number. Bedrock accumulates 32-bit integers,
++    // adds up to eight fractional digits in float, then applies the exponent in double.
++    private static float number(String source) {
++        final int exponent = Math.max(source.indexOf('e'), source.indexOf('E'));
++        final int end = exponent < 0 ? source.length() : exponent;
++        final int point = source.indexOf('.');
++        float value = digits(source, 0, point < 0 ? end : point);
++        if (point >= 0) {
++            int length = Math.min(8, end - point - 1);
++            int fraction = digits(source, point + 1, point + 1 + length);
++            int scale = 1;
++            for (int i = 0; i < length; i++) scale *= 10;
++            value += (float) fraction / scale;
++        }
++        if (exponent < 0) return value;
++        final char sign = source.charAt(exponent + 1);
++        final int power = digits(source, exponent + (sign == '-' || sign == '+' ? 2 : 1), source.length());
++        return (float) (value * Math.pow(10, sign == '-' ? -power : power));
++    }
++
++    private static int digits(String source, int start, int end) {
++        int value = 0;
++        for (int i = start; i < end; i++) value = value * 10 + Character.digit(source.charAt(i), 10);
++        return value;
++    }
++
+     private Expression prefix() throws IOException {
+         final var token = this.lexer.current();
+         this.next();
+         return switch (token.kind()) {
+-            case FLOAT -> FloatExpression.of(Float.parseFloat(token.value()));
++            case FLOAT -> FloatExpression.of(number(token.value()));
+             case DOT -> {
+-                if (this.kind() != TokenKind.FLOAT
+-                        || !this.lexer.current().value().chars().allMatch(value -> value >= '0' && value <= '9')) {
++                if (this.kind() != TokenKind.FLOAT || this.lexer.current().value().indexOf('.') >= 0) {
+                     throw this.error("Expected decimal digits after the decimal point");
+                 }
+-                final Expression value = FloatExpression.of(Float.parseFloat("." + this.lexer.current().value()));
++                final Expression value = FloatExpression.of(number("." + this.lexer.current().value()));
+                 this.next();
+                 yield value;
+             }
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/parser/ast/BinaryExpression.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/parser/ast/BinaryExpression.java
+index b7f121b21b48de53689f7078b2107ea2a58ea16b..72a6e883f9998aec3527dd596c30f816f4cf12d8 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/parser/ast/BinaryExpression.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/parser/ast/BinaryExpression.java
+@@ -176,7 +176,8 @@ public final class BinaryExpression implements Expression {
+         ASSIGN("=", 1),
+         CONDITIONAL("?", 1),
+         EQ("==", 500),
+-        NEQ("!=", 500);
++        NEQ("!=", 500),
++        DIV_ABS("/", 1000);
+ 
+         private final String string;
+         private final int precedence;
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/ExpressionInterpreter.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/ExpressionInterpreter.java
+index 489231a3f2fca98660e8ad8d67fc7bc8d92a9431..c0040f311882f5532d7b9c67060da0abad911dba 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/ExpressionInterpreter.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/ExpressionInterpreter.java
+@@ -26,6 +26,7 @@ package net.pistonmaster.cubeconverter.molang.runtime;
+ import org.jetbrains.annotations.ApiStatus;
+ import org.jetbrains.annotations.NotNull;
+ import org.jetbrains.annotations.Nullable;
++import net.pistonmaster.cubeconverter.molang.MoLangMath;
+ import net.pistonmaster.cubeconverter.molang.parser.ast.*;
+ import net.pistonmaster.cubeconverter.molang.runtime.value.*;
+ 
+@@ -55,14 +56,7 @@ public final class ExpressionInterpreter<T> implements ExpressionVisitor<Value>,
+             },
+             arithmetic((a, b) -> a.eval() - b.eval()),
+             arithmetic((a, b) -> a.eval() * b.eval()),
+-            arithmetic((a, b) -> {
+-                // Molang allows division by zero,
+-                // which is always equal to 0
+-                final float dividend = a.eval();
+-                final float divisor = b.eval();
+-                if (divisor == 0) return 0;
+-                else return dividend / divisor;
+-            }),
++            arithmetic((a, b) -> MoLangMath.divide(a.eval(), b.eval())),
+             (evaluator, a, b) -> { // arrow
+                 final Value val = a.visit(evaluator);
+                 if (!(val instanceof JavaValue)) {
+@@ -107,7 +101,8 @@ public final class ExpressionInterpreter<T> implements ExpressionVisitor<Value>,
+                 return NumberValue.zero();
+             },
+             equality(true), // eq
+-            equality(false) // neq
++            equality(false), // neq
++            arithmetic((a, b) -> MoLangMath.divide(a.eval(), Math.abs(b.eval())))
+     );
+ 
+     private final T entity;
+diff --git a/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangEngineTest.java b/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangEngineTest.java
+index dbd998105b6d447c4225f2efe4636055cdcd9cf9..efb2b1a47083aaf276c9450416338e3388f3e4b1 100644
+--- a/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangEngineTest.java
++++ b/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangEngineTest.java
+@@ -546,6 +546,64 @@ class MoLangEngineTest {
+         assertTrue(MoLangEngine.eval(scope, "!array.values[1]").getAsBoolean());
+     }
+ 
++    @Test
++    void treatsDivisorsSmallerThanFloatEpsilonAsZero() throws Exception {
++        final Scope scope = Scope.standard();
++        assertEquals(0F, MoLangEngine.eval(scope, "1 / (1 / 8388609)").getAsNumber());
++        assertEquals(8388608F, MoLangEngine.eval(scope, "1 / (1 / 8388608)").getAsNumber());
++        assertEquals(0F, MoLangEngine.eval(scope, "v.d = -0.0000001; return 1 / v.d;").getAsNumber());
++    }
++
++    @Test
++    void onlyLegacyDynamicDivisorsLoseTheirSign() throws Exception {
++        final Scope scope = Scope.standard();
++        final var legacy = new MoLangEngine.CompiledExpressions(MoLangParser.Rules.forPack("1.19.59"));
++        final var modern = new MoLangEngine.CompiledExpressions(MoLangParser.Rules.forPack("1.19.60"));
++        legacy.runPreAnimation(scope, List.of("v.d = -2;", "v.x = 8 / v.d;"));
++        assertEquals(4F, modern.eval(scope, "v.x").getAsNumber());
++        assertEquals(-4F, modern.eval(scope, "8 / v.d").getAsNumber());
++        assertEquals(-2F, legacy.eval(scope, "-8 / (v.d * 2)").getAsNumber());
++        assertEquals(1F, legacy.eval(scope, "v.d / -2").getAsNumber());
++        assertEquals(-4F, legacy.eval(scope, "8 / math.min(-2, -1)").getAsNumber());
++        assertEquals(1F, legacy.eval(scope, "0 && 1 || 1").getAsNumber());
++    }
++
++    @Test
++    void olderPacksUseTheControllerFormatForVersionedOperators() throws Exception {
++        final Scope scope = Scope.standard();
++        final var older = new MoLangEngine.CompiledExpressions(MoLangParser.Rules.forAnimationController("1.20.49", "1.18.10"));
++        final var newer = new MoLangEngine.CompiledExpressions(MoLangParser.Rules.forAnimationController("1.20.50", "1.18.10"));
++        assertEquals(2F, older.eval(scope, "1 ? 2 : 3 ? 4 : 5").getAsNumber());
++        assertEquals(0F, older.eval(scope, "0 && 1 || 1").getAsNumber());
++        assertEquals(1F, newer.eval(scope, "0 && 1 || 1").getAsNumber());
++        assertEquals(4F, older.eval(scope, "v.d = -2; return 8 / v.d;").getAsNumber());
++        assertEquals(-4F, newer.eval(scope, "8 / v.d").getAsNumber());
++    }
++
++    @Test
++    void readsEightFractionDigitsBeforeApplyingTheExponent() throws Exception {
++        final Scope scope = scope();
++        assertEquals(0F, MoLangEngine.eval(scope, "0.000000001").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "0.000000019999e+8").getAsNumber());
++        assertEquals(5F, MoLangEngine.eval(scope, ".5e1").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "1.23456789 == 1 + 23456789 / 100000000").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "4294967297").getAsNumber());
++    }
++
++    @Test
++    void resolvesLegacyComparisonChainsBeforeThePrecedenceChange() throws Exception {
++        final Scope scope = scope();
++        final var old = new MoLangEngine.CompiledExpressions(MoLangParser.Rules.forPack("1.18.10"));
++        final var current = new MoLangEngine.CompiledExpressions(MoLangParser.Rules.forPack("1.18.20"));
++        assertEquals(1F, old.eval(scope, "1 < 2 == 1").getAsNumber());
++        assertEquals(1F, old.eval(scope, "2 != 1 == 0").getAsNumber());
++        assertEquals(0F, old.eval(scope, "0 >= 0 < 2").getAsNumber());
++        assertEquals(0F, old.eval(scope, "1 > 0 >= 0").getAsNumber());
++        assertEquals(1F, old.eval(scope, "0 <= 0 > 2").getAsNumber());
++        assertEquals(0F, current.eval(scope, "2 != 1 == 0").getAsNumber());
++        assertEquals(1F, current.eval(scope, "0 >= 0 < 2").getAsNumber());
++    }
++
+     @Test
+     void roundsEachArithmeticOperationAndAssignedValueToFloat() throws Exception {
+         final Scope scope = scope();
