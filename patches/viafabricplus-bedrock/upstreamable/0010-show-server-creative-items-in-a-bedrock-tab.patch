@@ -22,6 +22,12 @@ a category entry cannot consume the later search entry. Index the
 catalog by its display anchor once per builder to avoid scanning
 every server item for each accepted vanilla stack.
 
+A failed Java component decode during tab construction stopped the
+render thread when opening the creative inventory in a 2259 replay.
+Isolate decoding per catalog entry in both the Bedrock tab and the
+Java categories. Log the failing entry and keep the rest of the tab.
+Do not pass empty stacks to the creative output.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/creative/BedrockCreativeCatalog.java b/src/main/java/com/viaversion/viafabricplus/bedrock/creative/BedrockCreativeCatalog.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..3222a5ce6825fddd9fbdd2501647b40830651754
@@ -304,10 +310,10 @@ index 0000000000000000000000000000000000000000..b8e8d3509cd884b406e30c06b5badaa6
 +}
 diff --git a/src/main/java/net/minecraft/world/item/BedrockCreativeTab.java b/src/main/java/net/minecraft/world/item/BedrockCreativeTab.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..327db3b60e39af03a6ae79a789284e6652faf433
+index 0000000000000000000000000000000000000000..eb914d622f969b66d85c0ac6fc4e650d1974bf24
 --- /dev/null
 +++ b/src/main/java/net/minecraft/world/item/BedrockCreativeTab.java
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,101 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -331,6 +337,7 @@ index 0000000000000000000000000000000000000000..327db3b60e39af03a6ae79a789284e66
 +
 +package net.minecraft.world.item;
 +
++import com.mojang.logging.LogUtils;
 +import com.viaversion.viafabricplus.ViaFabricPlus;
 +import com.viaversion.viafabricplus.bedrock.creative.BedrockCreativeCatalog;
 +import com.viaversion.viaversion.api.connection.UserConnection;
@@ -342,6 +349,7 @@ index 0000000000000000000000000000000000000000..327db3b60e39af03a6ae79a789284e66
 +import net.minecraft.world.item.CreativeModeTab.TabVisibility;
 +import net.raphimc.viabedrock.protocol.model.CreativeCatalog;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import org.slf4j.Logger;
 +
 +import java.util.HashSet;
 +import java.util.List;
@@ -350,6 +358,8 @@ index 0000000000000000000000000000000000000000..327db3b60e39af03a6ae79a789284e66
 +
 +/** Bridges the protected creative tab display API in Minecraft's own package. */
 +public final class BedrockCreativeTab {
++
++    private static final Logger LOGGER = LogUtils.getLogger();
 +
 +    private final Map<Integer, List<CreativeCatalog.Entry>> entries;
 +    private final Set<Integer> category = new HashSet<>();
@@ -368,8 +378,19 @@ index 0000000000000000000000000000000000000000..327db3b60e39af03a6ae79a789284e66
 +
 +            final TabVisibility remaining = inCategory && inSearch ? TabVisibility.PARENT_AND_SEARCH_TABS
 +                : inCategory ? TabVisibility.PARENT_TAB_ONLY : TabVisibility.SEARCH_TAB_ONLY;
-+            ((CreativeModeTab.Output) output).accept(BedrockCreativeCatalog.toNative(entry), remaining);
++            display((CreativeModeTab.Output) output, entry, remaining);
 +        }
++    }
++
++    private static void display(final CreativeModeTab.Output output, final CreativeCatalog.Entry entry, final TabVisibility visibility) {
++        final ItemStack stack;
++        try {
++            stack = BedrockCreativeCatalog.toNative(entry);
++        } catch (final IllegalArgumentException invalid) {
++            LOGGER.warn("Skipping creative entry {} because Java could not decode its item", entry.netId(), invalid);
++            return;
++        }
++        if (!stack.isEmpty()) output.accept(stack, visibility);
 +    }
 +
 +    public static void register(final Registry<CreativeModeTab> registry) {
@@ -384,7 +405,7 @@ index 0000000000000000000000000000000000000000..327db3b60e39af03a6ae79a789284e66
 +                }
 +                for (final CreativeCatalog.Entry entry : rewriter.creativeCatalog().entries()) {
 +                    if (entry.bedrockOnly()) {
-+                        output.accept(BedrockCreativeCatalog.toNative(entry));
++                        display(output, entry, TabVisibility.PARENT_AND_SEARCH_TABS);
 +                    }
 +                }
 +            })
@@ -622,10 +643,10 @@ index 0000000000000000000000000000000000000000..230fb1c1704b83c56d8f44b196bcbd5b
 +}
 diff --git a/src/test/java/net/minecraft/world/item/BedrockCreativeTabTest.java b/src/test/java/net/minecraft/world/item/BedrockCreativeTabTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2512fe814c0748ba457789674c6e387ef9109974
+index 0000000000000000000000000000000000000000..48677c80a2b4f72d16bdf684bccb448ede97c11d
 --- /dev/null
 +++ b/src/test/java/net/minecraft/world/item/BedrockCreativeTabTest.java
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,88 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -650,8 +671,11 @@ index 0000000000000000000000000000000000000000..2512fe814c0748ba457789674c6e387e
 +package net.minecraft.world.item;
 +
 +import com.viaversion.viafabricplus.bedrock.creative.BedrockCreativeCatalog;
++import net.minecraft.SharedConstants;
++import net.minecraft.server.Bootstrap;
 +import net.minecraft.world.item.CreativeModeTab.TabVisibility;
 +import net.raphimc.viabedrock.protocol.model.CreativeCatalog;
++import org.junit.jupiter.api.BeforeAll;
 +import org.junit.jupiter.api.Test;
 +
 +import java.util.ArrayList;
@@ -661,8 +685,38 @@ index 0000000000000000000000000000000000000000..2512fe814c0748ba457789674c6e387e
 +import static org.junit.jupiter.api.Assertions.assertEquals;
 +import static org.mockito.Mockito.mock;
 +import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.when;
 +
 +final class BedrockCreativeTabTest {
++
++    @BeforeAll
++    static void bootstrap() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++    }
++
++    @Test
++    void skipsUnreadableAndEmptyEntriesWithoutLosingTheRestOfTheTab() {
++        final var unreadable = mock(CreativeCatalog.Entry.class);
++        final var empty = mock(CreativeCatalog.Entry.class);
++        final var valid = mock(CreativeCatalog.Entry.class);
++        when(unreadable.netId()).thenReturn(1);
++        when(empty.netId()).thenReturn(2);
++        when(valid.netId()).thenReturn(3);
++        final var tab = new BedrockCreativeTab(Map.of(7, List.of(unreadable, empty, valid)));
++        final var item = mock(ItemStack.class);
++        final List<ItemStack> shown = new ArrayList<>();
++        final CreativeModeTab.Output output = (stack, visibility) -> shown.add(stack);
++
++        try (var catalog = mockStatic(BedrockCreativeCatalog.class)) {
++            catalog.when(() -> BedrockCreativeCatalog.toNative(unreadable)).thenThrow(new IllegalArgumentException());
++            catalog.when(() -> BedrockCreativeCatalog.toNative(empty)).thenReturn(ItemStack.EMPTY);
++            catalog.when(() -> BedrockCreativeCatalog.toNative(valid)).thenReturn(item);
++            tab.accept(output, 7, TabVisibility.PARENT_AND_SEARCH_TABS);
++        }
++
++        assertEquals(List.of(item), shown);
++    }
 +
 +    @Test
 +    void categoryBooksAlsoReachSearchExactlyOnce() {
@@ -672,6 +726,7 @@ index 0000000000000000000000000000000000000000..2512fe814c0748ba457789674c6e387e
 +        final CreativeModeTab.Output output = (stack, visibility) -> shown.add(visibility);
 +
 +        try (var catalog = mockStatic(BedrockCreativeCatalog.class)) {
++            catalog.when(() -> BedrockCreativeCatalog.toNative(book)).thenReturn(mock(ItemStack.class));
 +            tab.accept(output, 7, TabVisibility.PARENT_TAB_ONLY);
 +            tab.accept(output, 7, TabVisibility.PARENT_AND_SEARCH_TABS);
 +            tab.accept(output, 7, TabVisibility.SEARCH_TAB_ONLY);
