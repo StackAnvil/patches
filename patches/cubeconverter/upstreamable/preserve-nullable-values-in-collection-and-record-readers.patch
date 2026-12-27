@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 21:55:29 +0100
+Subject: [PATCH] fix(codec): preserve nullable values in collection and record
+ readers
+
+Collection readers that copy their output with List.copyOf or
+Map.of throw NullPointerException after the element decoder has
+accepted a null. Use immutable views over private results, including
+single-entry shorthand and distinct lists. Preserve order and keep
+the normal key collision checks.
+
+Accumulated fields can also be optional or nullable. Invoke the
+constructor when a null came from a successful read. A failed
+read without a value still prevents construction and carries
+both sides' diagnostics.
+
+diff --git a/core/src/main/java/net/pistonmaster/cubeconverter/codec/DecodeResult.java b/core/src/main/java/net/pistonmaster/cubeconverter/codec/DecodeResult.java
+index 3f6969f9c0fb1b961011d2a549d0edcb4c0509ea..e2a61d550edbff2eae91062b25d084a09fc2a34d 100644
+--- a/core/src/main/java/net/pistonmaster/cubeconverter/codec/DecodeResult.java
++++ b/core/src/main/java/net/pistonmaster/cubeconverter/codec/DecodeResult.java
+@@ -24,11 +24,12 @@ public record DecodeResult<T>(T value, List<Diagnostic> diagnostics) {
+         return diagnostics.stream().noneMatch(d -> d.severity() == Diagnostic.Severity.ERROR);
+     }
+ 
+-    /** Combine independent reads, retaining diagnostics from both even when a value is missing. */
++    /** Combine independent reads. A successful nullable read contributes its null to the join. */
+     public <U, R> DecodeResult<R> combine(DecodeResult<U> other, BiFunction<T, U, R> join) {
+         var issues = new ArrayList<>(diagnostics);
+         issues.addAll(other.diagnostics);
+-        return new DecodeResult<>(value == null || other.value == null ? null : join.apply(value, other.value), issues);
++        boolean missing = (value == null && !successful()) || (other.value == null && !other.successful());
++        return new DecodeResult<>(missing ? null : join.apply(value, other.value), issues);
+     }
+ 
+     public T getOrThrow() {
+diff --git a/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonDecoder.java b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonDecoder.java
+index be21312f553083179322f191b693fbfad3e7b89e..47dc39126a5f4f3b6748650dabe6c1a5bc2cd7b9 100644
+--- a/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonDecoder.java
++++ b/model-json/src/main/java/net/pistonmaster/cubeconverter/codec/JsonDecoder.java
+@@ -208,7 +208,7 @@ public interface JsonDecoder<T> extends Decoder<JsonInput, T> {
+                 K key = in.key(name, keys);
+                 result.add(at(in.field(name), child -> entry.create(name, key, decode(child))));
+             }
+-            return List.copyOf(result);
++            return Collections.unmodifiableList(result);
+         });
+     }
+ 
+@@ -296,7 +296,7 @@ public interface JsonDecoder<T> extends Decoder<JsonInput, T> {
+                 int index = i;
+                 if (include.test(child.value())) result.add(at(child, value -> convert.apply(index, decode(value))));
+             }
+-            return List.copyOf(result);
++            return Collections.unmodifiableList(result);
+         };
+     }
+ 
+@@ -445,7 +445,7 @@ public interface JsonDecoder<T> extends Decoder<JsonInput, T> {
+                 if (!include.test(child.value())) continue;
+                 result.add(at(child, input -> entry.apply(key, decode(input))));
+             }
+-            return List.copyOf(result);
++            return Collections.unmodifiableList(result);
+         });
+     }
+ 
+@@ -480,12 +480,13 @@ public interface JsonDecoder<T> extends Decoder<JsonInput, T> {
+             if (max < 1) throw in.expected("fewer entries");
+             if (in.value() instanceof JsonObject) return nonEmptyMap(max).decode(in);
+             String key = JsonCodecs.STRING.decode(in);
+-            return Map.of(key, shorthand.apply(key));
++            return Collections.singletonMap(key, shorthand.apply(key));
+         };
+     }
+ 
+     default <K> JsonDecoder<List<T>> distinctBy(Function<T, K> key) {
+-        return keyedBy(key, Duplicate.REJECT).map(values -> List.copyOf(values.values()));
++        return keyedBy(key, Duplicate.REJECT)
++                .map(values -> Collections.unmodifiableList(new ArrayList<>(values.values())));
+     }
+ 
+     /** Decode recognized component names in declaration order. Unknown components belong to other readers. */
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/codec/ValidationTest.java b/src/test/java/net/pistonmaster/cubeconverter/codec/ValidationTest.java
+index 09e89be1cbbf8c557405154ec904d9865104d11a..dd570fe4e50fdd7d29835772d9fefe11ccb69749 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/codec/ValidationTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/codec/ValidationTest.java
+@@ -10,6 +10,7 @@ import net.pistonmaster.cubeconverter.resource.BlockEntry;
+ import org.junit.jupiter.api.Test;
+ 
+ import java.util.ArrayList;
++import java.util.Arrays;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Set;
+@@ -65,6 +66,32 @@ class ValidationTest {
+         assertThrows(CodecException.class, () -> INT.withDefault(1).decode(JsonNull.INSTANCE));
+     }
+ 
++    @Test void filteredCollectionsKeepExplicitNullsInTheirOriginalPositions() {
++        var items = JsonParser.parseString("[null,42,{},-1]");
++        var objects = JsonParser.parseString("{\"first\":null,\"second\":42,\"last\":-1}");
++        var numbers = INT.nullable();
++        var expected = Arrays.asList(null, 42, -1);
++        assertAll(
++                () -> assertEquals(expected, numbers.listWhere(item -> !item.isJsonObject()).decode(items)),
++                () -> assertEquals(expected, numbers.entries((key, value) -> value).decode(objects)),
++                () -> assertEquals(expected, numbers.keyedEntries(STRING, (name, key, value) -> value).decode(objects)),
++                () -> assertEquals(expected, numbers.distinctBy(String::valueOf)
++                        .decode(JsonParser.parseString("[null,42,-1]"))),
++                () -> assertEquals(numbers.members().decode(JsonParser.parseString("{\"none\":null}")),
++                        numbers.singleOrMap(key -> null, 1).decode(new JsonPrimitive("none"))));
++    }
++
++    @Test void accumulatedReadsPassValidNullValuesToTheConstructor() {
++        record Data(String name, Integer count) {}
++        var reader = JsonDecoder.accumulating(STRING.optional("name"), INT.nullable().required("count"), Data::new);
++        assertEquals(new Data(null, 2), reader.decode(JsonParser.parseString("{\"count\":2}")).getOrThrow());
++        var explicit = reader.decode(JsonParser.parseString("{\"name\":\"demo\",\"count\":null}"));
++        assertEquals(new Data("demo", null), explicit.getOrThrow());
++        var invalid = reader.decode(JsonParser.parseString("{\"count\":false}"));
++        assertNull(invalid.value());
++        assertEquals("$.count", invalid.errors().get(0).path());
++    }
++
+     @Test void resolvesKeyCollisionsBeforeLosingTheOriginalSpelling() {
+         var source = JsonParser.parseString("{\"2\":1,\"1\":2,\"1.0\":3}");
+         var failure = assertThrows(CodecException.class, () -> INT.mapKeys(BedrockCodecs.TIME).decode(source));
