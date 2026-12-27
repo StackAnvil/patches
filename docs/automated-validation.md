@@ -11,7 +11,12 @@ For an offline metadata report, run:
 bun run stack health all --output dist/patch-health.json
 ```
 
-The report lists prerequisites and missing PR context. It rejects production prerequisite cycles and prerequisites absent from their project's series. A test-only prerequisite may point to a later patch.
+Start with the first patch in each stack. The summary shows the queue size
+and the next action. Review production prerequisites before trying to build
+a standalone patch. A later patch that applies cleanly does not take the
+first patch's place.
+
+The detailed report lists prerequisites and missing PR context. It rejects production prerequisite cycles and prerequisites absent from their project's series. A test-only prerequisite may point to a later patch.
 It also verifies the patch subjects, commit bodies, and files through the existing series loader.
 The `--output` path must end in `.json`. The command writes a Markdown summary beside it, such as `dist/patch-health.md`.
 Without `--output`, the command writes JSON to standard output.
@@ -41,6 +46,12 @@ Missing PR context remains advisory until a maintainer prepares that PR.
 Git patch equivalence detects matching changes. It cannot recognize every upstream rewrite or prove semantic equivalence.
 Historical matches that no longer reverse cleanly remain advisory. The upstream rehearsal does not omit those patches.
 An existing production prerequisite remains unresolved until a maintainer reviews and removes it.
+
+With `--upstream`, the report also checks each linked GitHub PR once using
+the GitHub CLI. If the CLI cannot read a PR, its state is unknown. A closed
+PR needs a new deferral decision. For a merged PR, compare the pinned base
+and upstream tip before removing any local change. The report never edits
+the stack.
 
 The scheduled `patch-health.yml` workflow runs every Monday at 07:23 UTC.
 It also accepts manual dispatch. Each run uploads JSON and Markdown reports and adds the Markdown to its job summary.
