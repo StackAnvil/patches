@@ -20,6 +20,8 @@ Regression coverage includes `EntityPropertyRenderTest`, `PlayerCrawlingPoseTest
 
 A local protocol 2259 server sent a rising charge amount followed by a loaded flag for pillagers and ranged piglins. In the Java client, both mobs drew the crossbow and switched to the ready pose when it loaded. The regression test also covers changes to the charge and loaded flag in either order.
 
+On the same protocol, witches cleared the item-use flag when they finished drinking. The Java client now reports the drinking state only while the witch uses the potion, even when it holds the bottle for another frame.
+
 Physical dimensions use the [shared native scale calculation](0064-evaluate-named-actor-properties.pr.md#validation-and-remaining-limits), including its collapsed-box behavior.
 
 Remote player updates emit their resolved Java pose even without an earlier crawling transition. Name-only updates do not synthesize posture before native flags arrive. The local player retains prediction outside the existing crawling correction. Regressions cover sneak/stand, sparse flag words, other established posture mappings, and local ownership.
