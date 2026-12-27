@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:29:47 +0100
+Subject: [PATCH] fix(export): apply split item transforms in Java model space
+
+The exported elements already reflect X, but their separate transforms
+used the original pivots, a different rotation order and unreflected
+offsets. Turning a part could send it to the other side of the model.
+
+Use the same bone pose and cube rotation as the single-item path.
+Keep the part translation in those coordinates when fitting a distant
+element. The transform acts on vertices relative to (8, 0, 8).
+Consumers that previously compensated for these signs can remove the
+extra conversion.
+
+In the 1.26.70.3 client the projected single-item bounds matched the
+rotated model. The split path now places every exported corner at
+the same position across 192 poses.
+
+diff --git a/README.md b/README.md
+index c992b1d56bb2765900360bc592e88c272909a3b8..7b82c1793a72026de103c664fe975e0d280fa530 100644
+--- a/README.md
++++ b/README.md
+@@ -174,6 +174,10 @@ For older formats, construct `ItemExportOptions` with a `JavaModelTarget` and a
+ Call `ItemExporter.exportWithDiagnostics(textures, geometry, options, ModelFit.JAVA_ITEM)` to inspect conversion changes.
+ The result includes the model and reports adjusted rotations, scaling, missing parents, missing sprites and unbound face textures.
+ 
++For separate items, call `geometry.toJavaMultiItemModel(texture)`. Subtract `(8, 0, 8)` from each Java element vertex before you apply the item's `defaultTransformation()`.
++Apply the right rotation, scale, left rotation and translation in that order. Add `(8, 0, 8)` to return to Java item coordinates.
++The transform already includes the reflected X coordinates of the pivots and any offset used to fit a distant cube.
++
+ ### Check API compatibility
+ 
+ Put the previous 2.x release JARs in one directory as `cubeconverter.jar`, `vv-json.jar`, `molang.jar` and `molang-modern.jar`.
+diff --git a/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/ItemExporter.java b/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/ItemExporter.java
+index 157cf32926ea25bd1d911339f5214c87a6fea62d..12f7c8af27a13438e2fd793182a59de2ec2a1fcd 100644
+--- a/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/ItemExporter.java
++++ b/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/ItemExporter.java
+@@ -5,15 +5,14 @@ import net.pistonmaster.cubeconverter.converter.ItemExportResult.Diagnostic;
+ import net.pistonmaster.cubeconverter.converter.ItemExportResult.Issue;
+ import net.pistonmaster.cubeconverter.geometry.ModelFit;
+ import net.pistonmaster.cubeconverter.model.element.Bone;
+-import net.pistonmaster.cubeconverter.model.element.BoneHierarchy;
+ import net.pistonmaster.cubeconverter.model.element.BoneTransforms;
+ import net.pistonmaster.cubeconverter.model.element.Cube;
+ import net.pistonmaster.cubeconverter.model.impl.java.JavaItemModel;
+ import net.pistonmaster.cubeconverter.util.element.Direction;
+ import net.pistonmaster.cubeconverter.util.element.Vec3;
+-import net.pistonmaster.cubeconverter.util.math.Pair;
+ import net.pistonmaster.cubeconverter.util.math.matrix.MatrixUtil;
+ import org.joml.Matrix4d;
++import org.joml.Matrix4f;
+ import org.joml.Vector3d;
+ 
+ import java.util.*;
+@@ -28,16 +27,10 @@ public final class ItemExporter {
+         var frame = GuiFrame.forGeometry(geometry);
+         var bones = new HashMap<String, Bone>();
+         for (var bone : geometry.bones()) bones.putIfAbsent(bone.getName(), bone);
+-        final var hierarchy = new BoneHierarchy(bones);
+         for (final Bone old : geometry.bones()) {
+             final Bone parent = javaCopy(old, geometry);
+ 
+-            final List<Pair<Vec3, Vec3>> rotations = new ArrayList<>();
+-            for (var next : hierarchy.ancestorsInclusive(old)) {
+-                rotations.add(new Pair<>(next.getPivot(), next.getRotation()));
+-            }
+-            Collections.reverse(rotations);
+-            var pose = frame == null ? IDENTITY : BoneTransforms.javaPose(old, bones);
++            final var pose = BoneTransforms.javaPose(old, bones);
+ 
+             PolygonExporter.append(parent, geometry.textureSize(), true);
+             for (Map.Entry<Integer, Cube> entry : parent.getCubes().entrySet()) {
+@@ -70,7 +63,13 @@ public final class ItemExporter {
+                     position.set(-size.getX() / 2, -size.getY() / 2, -size.getZ() / 2);
+                 }
+                 final JavaItemModel model = JavaItemModel.withTexture(texture, geometry.textureSize());
+-                model.defaultTransformation(MatrixUtil.toTransform(rotations, cube, offset, scale));
++                // Both the element and its transform use Java coordinates relative to (8, 0, 8).
++                final var pivot = cube.getPivot();
++                final var part = new Matrix4d(pose).translate(-pivot.getX(), pivot.getY(), pivot.getZ());
++                BoneTransforms.rotateJava(part, cube.getRotation())
++                        .translate(pivot.getX(), -pivot.getY(), -pivot.getZ())
++                        .translate(-offset.getX(), offset.getY(), offset.getZ()).scale(scale);
++                model.defaultTransformation(MatrixUtil.fromMatrix(new Matrix4f().set(part)));
+                 cube.getRotation().set(0, 0, 0);
+                 cube.getPivot().setX(-cube.getPivot().getX());
+ 
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/converter/MultiItemTransformTest.java b/src/test/java/net/pistonmaster/cubeconverter/converter/MultiItemTransformTest.java
+index e4352be531ce32f990b9c4c3eaff0cd59d258015..7dc98d268443b3ff58407e31eb77a498d2c43536 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/converter/MultiItemTransformTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/converter/MultiItemTransformTest.java
+@@ -1,5 +1,6 @@
+ package net.pistonmaster.cubeconverter.converter;
+ 
++import net.pistonmaster.cubeconverter.model.impl.java.JavaItemModel;
+ import net.pistonmaster.cubeconverter.parser.bedrock.geometry.BedrockGeometryParser;
+ import org.joml.Vector3f;
+ import org.junit.jupiter.api.Test;
+@@ -13,7 +14,22 @@ class MultiItemTransformTest {
+         final var geometry = BedrockGeometryParser.parse("""
+                 {"minecraft:geometry":[{"bones":[%s]}]}
+                 """.formatted(bones)).get(0);
+-        final var transform = geometry.toJavaMultiItemModel("test").get(0).defaultTransformation();
++        return transform(geometry.toJavaMultiItemModel("test").get(0), point);
++    }
++
++    private static Vector3f center(JavaItemModel item) {
++        var element = item.toJson().getAsJsonArray("elements").get(0).getAsJsonObject();
++        var center = new Vector3f();
++        for (int axis = 0; axis < 3; axis++) {
++            float low = element.getAsJsonArray("from").get(axis).getAsFloat();
++            float high = element.getAsJsonArray("to").get(axis).getAsFloat();
++            center.setComponent(axis, (low + high) / 2);
++        }
++        return center;
++    }
++
++    private static Vector3f transform(JavaItemModel item, Vector3f point) {
++        final var transform = item.defaultTransformation();
+         return point.rotate(transform.right()).mul(transform.scale()).rotate(transform.left()).add(transform.translation());
+     }
+ 
+@@ -57,8 +73,8 @@ class MultiItemTransformTest {
+         final var point = transform("""
+                 {"name":"body","rotation":[0,0,90],"cubes":[
+                   {"origin":[1,0,0],"size":[2,2,2],"pivot":[1,1,0],"rotation":[90,0,0],"uv":[0,0]}]}
+-                """, new Vector3f(1, 2, 0));
+-        assertTrue(point.equals(new Vector3f(-1, 1, 1), 0.0001F), point::toString);
++                """, new Vector3f(-1, 2, 0));
++        assertTrue(point.equals(new Vector3f(-1, -1, -1), 0.0001F), point::toString);
+     }
+ 
+     @Test
+@@ -71,13 +87,7 @@ class MultiItemTransformTest {
+         final var models = geometry.toJavaMultiItemModel("test");
+         assertTrue(models.size() == 2);
+         for (int i = 0; i < models.size(); i++) {
+-            final var element = models.get(i).toJson().getAsJsonArray("elements").get(0).getAsJsonObject();
+-            final var from = element.getAsJsonArray("from");
+-            final var to = element.getAsJsonArray("to");
+-            final var center = new Vector3f();
+-            for (int axis = 0; axis < 3; axis++) {
+-                center.setComponent(axis, (from.get(axis).getAsFloat() + to.get(axis).getAsFloat()) / 2);
+-            }
++            final var center = center(models.get(i));
+             assertTrue(center.equals(i == 0 ? new Vector3f(7, 1, 9) : new Vector3f(-2, 6, 12)), center::toString);
+         }
+     }
+@@ -98,7 +108,7 @@ class MultiItemTransformTest {
+         final float width = element.getAsJsonArray("to").get(0).getAsFloat() - element.getAsJsonArray("from").get(0).getAsFloat();
+         assertTrue(Math.abs(width * model.defaultTransformation().scale().x - 80) < 0.0001F);
+         final var center = model.defaultTransformation().translation();
+-        assertTrue(center.equals(new Vector3f(-5, 80, 1), 0.0001F), center::toString);
++        assertTrue(center.equals(new Vector3f(-5, -80, 1), 0.0001F), center::toString);
+     }
+ 
+     @Test
+@@ -107,8 +117,8 @@ class MultiItemTransformTest {
+                 {"name":"root","pivot":[2,3,0],"rotation":[0,0,90]},
+                 {"name":"arm","parent":"root","pivot":[4,1,0],"cubes":[
+                   {"origin":[3,3,0],"size":[1,1,1],"uv":[0,0]}]}
+-                """, new Vector3f(3, 3, 0));
+-        assertTrue(point.equals(new Vector3f(2, 4, 0), 0.0001F), point::toString);
++                """, new Vector3f(-3, 3, 0));
++        assertTrue(point.equals(new Vector3f(-2, 2, 0), 0.0001F), point::toString);
+     }
+ 
+     @Test
+@@ -122,4 +132,18 @@ class MultiItemTransformTest {
+             assertEquals(1, model.toJavaMultiItemModel("test").size());
+         }
+     }
++
++    @Test
++    void splitTransformRotatesTheExportedCenterInJavaAxisOrder() {
++        var geometry = BedrockGeometryParser.parse("""
++                {"format_version":"1.21.0","minecraft:geometry":[{"bones":[
++                  {"name":"body","rotation":[90,90,0],"cubes":[
++                    {"origin":[2,1,0],"size":[2,2,2],"uv":[0,0]}]}
++                ]}]}
++                """).get(0);
++        var item = geometry.toJavaMultiItemModel("base").get(0);
++        // The Java element is centered on (-3, 2, 1) relative to (8, 0, 8).
++        var center = transform(item, center(item).sub(8, 0, 8));
++        assertTrue(center.equals(new Vector3f(2, 1, -3), 0.0001F), center::toString);
++    }
+ }
