@@ -274,6 +274,12 @@ damage, name and enchantments in the craft, consume template, base and
 addition in that order, then route the result to the cursor or inventory.
 Take a full snapshot before predicting a hotbar change.
 
+Keep the workstation transfer kind through destination selection.
+Bedrock 1.26.70.3 (protocol 2259) takes a numbered result to Hotbar
+and places a quick move into CombinedHotbarAndInventory, even when
+both actions land on the same slot. Match the names used by manual
+crafting for both routes. A drop still has no destination.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
 index c99c74adc73898a58ca9e51951e8bd9e112d6296..98b7ea230593b2c691dbda574ba06c38786e4cd3 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
@@ -6217,10 +6223,10 @@ index 0000000000000000000000000000000000000000..7fb87dfe2d262eeeae2e991d8de4bf94
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/ResultDestination.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/ResultDestination.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..907b1e21eb3d8fce26f833d3f50724c8cb0f4104
+index 0000000000000000000000000000000000000000..d519989d006ae0673dac7e300de51c7b1469c77d
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/ResultDestination.java
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,113 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -6254,7 +6260,7 @@ index 0000000000000000000000000000000000000000..907b1e21eb3d8fce26f833d3f50724c8
 +import java.util.List;
 +
 +/** A workstation creates its entire output in one request. Check the destination before consuming anything. */
-+record ResultDestination(Container target, int slot, boolean drop) {
++record ResultDestination(Container target, int slot, ContainerInput action) {
 +
 +    static ResultDestination find(final InventoryTracker inventory, final BedrockItem result, final int maximum,
 +                                  final byte button, final ContainerInput action) {
@@ -6276,7 +6282,7 @@ index 0000000000000000000000000000000000000000..907b1e21eb3d8fce26f833d3f50724c8
 +        if (!current.isEmpty() && (action == ContainerInput.THROW || !canMerge(current, result, maximum))) {
 +            return null;
 +        }
-+        return new ResultDestination(target, slot, action == ContainerInput.THROW);
++        return new ResultDestination(target, slot, action);
 +    }
 +
 +    private static int findSpace(final InventoryContainer inventory, final BedrockItem result, final int maximum) {
@@ -6305,17 +6311,19 @@ index 0000000000000000000000000000000000000000..907b1e21eb3d8fce26f833d3f50724c8
 +
 +    ItemStackRequestAction transfer(final int requestId, final int count) {
 +        final var source = new ItemStackRequestSlotInfo(new FullContainerName(ContainerEnumName.CreatedOutputContainer, null), (byte) 50, requestId);
-+        if (this.drop) {
++        if (this.action == ContainerInput.THROW) {
 +            return new ItemStackRequestAction.DropAction(count, source, false);
 +        }
 +        final BedrockItem current = this.target.getItem(this.slot);
-+        final var to = this.target.requestSlotInfo(this.slot, current.isEmpty() ? 0 : current.netId());
-+        return this.target instanceof InventoryContainer ? new ItemStackRequestAction.PlaceAction(count, source, to)
-+                : new ItemStackRequestAction.TakeAction(count, source, to);
++        final int netId = current.isEmpty() ? 0 : current.netId();
++        if (this.action == ContainerInput.QUICK_MOVE) {
++            return new ItemStackRequestAction.PlaceAction(count, source, this.target.requestSlotInfo(this.slot, netId));
++        }
++        return new ItemStackRequestAction.TakeAction(count, source, this.target.takeSlotInfo(this.slot, netId));
 +    }
 +
 +    void predict(final BedrockItem result, final InventoryRequestTracker requests) {
-+        if (this.drop) {
++        if (this.action == ContainerInput.THROW) {
 +            return;
 +        }
 +        final BedrockItem current = this.target.getItem(this.slot);
@@ -45862,10 +45870,10 @@ index 0000000000000000000000000000000000000000..d14a6447470b7dcc6d5d87130079ff03
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/GrindstoneRequestTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/GrindstoneRequestTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ad0338755ed1f9c56e4d92aedf400dbd5980e07e
+index 0000000000000000000000000000000000000000..9a087143eb64ff30e3c83be18285b8ef3fe4b19e
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/GrindstoneRequestTest.java
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,242 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -46039,6 +46047,9 @@ index 0000000000000000000000000000000000000000..ad0338755ed1f9c56e4d92aedf400dbd
 +    void selectingTheActiveHotbarSlotPredictsTheOutputWithoutAnEarlyEquipmentChange() {
 +        this.menu.setItem(16, item(4, 6, 70, Enchant_Type.Mending));
 +        assertTrue(this.menu.handleClick(0, (short) 2, (byte) 0, ContainerInput.SWAP));
++        final var transfer = this.requests.getRequest(-3).requestInfo().actions().getLast();
++        final var take = assertInstanceOf(ItemStackRequestAction.TakeAction.class, transfer);
++        assertEquals(this.inventory.getInventoryContainer().takeSlotInfo(0, 0), take.destination());
 +        final var held = this.inventory.getInventoryContainer().getItem(0);
 +        assertEquals(70, held.tag().getInt("Damage"));
 +        assertEquals(0, held.enchantmentLevel(Enchant_Type.Mending));
