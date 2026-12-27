@@ -23,8 +23,10 @@ const groups = [
     "HUD",
     [
       ["Hotbar", "Change the layout of items, hearts and armor."],
+      ["Status effect icons", "Arrange active effects in Bedrock columns."],
       ["Locator bar", "Show player indicators in the Bedrock layout.", true],
       ["Titles and subtitles", "Use Bedrock placement for countdowns and victories.", true],
+      ["Notifications and recipe toasts", "Show Bedrock popups for alerts and recipes.", true],
       ["Action bar", "Show short messages above the hotbar.", true],
       ["Chat overlay", "Change how chat and kill messages stack.", true],
       ["Scoreboard sidebar", "Use Bedrock spacing for scores and team names.", true],
@@ -66,6 +68,11 @@ const groups = [
   [
     "Controls",
     [
+      ["Camera and field of view", "Follow Bedrock camera movement and zoom."],
+      [
+        "Item use timing and edge placement",
+        "Repeat held clicks at Bedrock speed and place blocks past an edge.",
+      ],
       ["Allow camera shake", "Let scripted effects move the camera."],
       ["Mouse sensitivity", "Use the Bedrock response curve when aiming."],
       ["Always use Java hand", "Keep Java first-person rendering. Bedrock Feel turns this off."],

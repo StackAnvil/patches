@@ -121,7 +121,7 @@ function Home() {
           </p>
         </div>
         <Link to="/features/" search={{ mix: "inventory" }} className="button ghost">
-          Explore all 27 settings →
+          Explore all settings →
         </Link>
       </section>
       <div className="shell-width">

@@ -206,7 +206,7 @@ test("the CubeCraft comparison plays and pauses both presets together", async ({
 
 test("plan a mix of Java controls and Bedrock inventory screens", async ({ page }) => {
   await page.goto("/");
-  await page.getByRole("link", { name: /Explore all 27/u }).click();
+  await page.getByRole("link", { name: /Explore all settings/u }).click();
   await expect(page.getByText("Enable Inventory screens")).toBeVisible();
   await expect(page.getByText("Bedrock Feel preset capture")).toBeVisible();
   await page.getByRole("button", { name: "Java preset" }).click();
@@ -216,6 +216,18 @@ test("plan a mix of Java controls and Bedrock inventory screens", async ({ page 
   await page.getByRole("button", { name: "Controls", exact: true }).click();
   await expect(page.getByRole("checkbox", { name: "Always use Java hand" })).toBeChecked();
   await expect(page.getByRole("checkbox", { name: "Mouse sensitivity" })).not.toBeChecked();
+  const placement = page.getByRole("checkbox", { name: "Item use timing and edge placement" });
+  await expect(placement).not.toBeChecked();
+  await placement.check();
+  await expect(page.getByText("Enable Item use timing and edge placement")).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "Camera and field of view" })).not.toBeChecked();
+  await page.getByRole("button", { name: "Bedrock preset" }).click();
+  await expect(placement).toBeChecked();
+  await page.getByRole("button", { name: "HUD", exact: true }).click();
+  await expect(page.getByRole("checkbox", { name: "Status effect icons" })).toBeChecked();
+  await expect(
+    page.getByRole("checkbox", { name: "Notifications and recipe toasts" }),
+  ).toBeChecked();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 test("CubeCraft custom mixes explain what to change and when to reconnect", async ({ page }) => {
