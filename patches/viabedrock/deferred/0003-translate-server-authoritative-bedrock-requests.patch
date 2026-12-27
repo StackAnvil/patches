@@ -157,6 +157,18 @@ click on an empty Java equipment slot can arrive as QUICK_CRAFT. Admit
 that destination, apply its item rules and cap it at one, without enabling
 collection from protected slots.
 
+A protocol 2259 server can close a chest on its own when the block
+disappears. If a local close crosses that packet, the current slot is
+already empty and the matching menu is waiting for its reply. Treat
+the matching server close as confirmation of the local close. Keep
+the ID and type checks, avoid a second close in either direction and
+ignore a later acknowledgment after another menu opens.
+
+A controlled CubeCraft inventory replay with this ordering blocked
+both the next inventory and the next chest indefinitely. The original
+recording uses an ordinary acknowledgment and still transfers all
+seven items through the inventory into the hotbar.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
 index c99c74adc73898a58ca9e51951e8bd9e112d6296..98b7ea230593b2c691dbda574ba06c38786e4cd3 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
@@ -11525,7 +11537,7 @@ index 01f581d48da9f14f85033248b218f2769d75f386..52a929ad3eeb28a6cdfea40f1abf796e
                  default -> {
                      ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received unsupported inventory transaction type: " + inventoryTransaction.transactionType());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index 0563af4be462c36fdad1e9f0f1f77fef8449af40..de222b5058e0e20e76d328992a4ff9b23f08f03b 100644
+index 0563af4be462c36fdad1e9f0f1f77fef8449af40..7fed2630ed143e82250f359e54d71d9256dbadf1 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -17,15 +17,21 @@
@@ -11606,7 +11618,7 @@ index 0563af4be462c36fdad1e9f0f1f77fef8449af40..de222b5058e0e20e76d328992a4ff9b2
  
  import java.util.ArrayList;
  import java.util.List;
-@@ -73,389 +83,764 @@ import java.util.logging.Level;
+@@ -73,389 +83,763 @@ import java.util.logging.Level;
  
  public final class InventoryPackets {
  
@@ -11713,10 +11725,11 @@ index 0563af4be462c36fdad1e9f0f1f77fef8449af40..de222b5058e0e20e76d328992a4ff9b2
 -        if (container == null) {
 +        final InventoryTracker inventoryTracker =
 +                wrapper.user().get(InventoryTracker.class);
-+        final Container container =
-+                serverInitiated
-+                        ? inventoryTracker.getCurrentContainer()
-+                        : inventoryTracker.getPendingCloseContainer();
++        // A server close can cross the client's close in flight. Once Java has dismissed the menu,
++        // either matching close retires the pending container without closing another Java screen.
++        final Container current = inventoryTracker.getCurrentContainer();
++        final boolean closeCurrent = serverInitiated && current != null;
++        final Container container = closeCurrent ? current : inventoryTracker.getPendingCloseContainer();
 +        // A reopened menu may keep its Java window while Bedrock assigns a new ID.
 +        if (container == null || container.type() == ContainerType.VIRTUAL_CONTAINER || container.containerId() != containerId) {
              wrapper.cancel();
@@ -11734,13 +11747,12 @@ index 0563af4be462c36fdad1e9f0f1f77fef8449af40..de222b5058e0e20e76d328992a4ff9b2
              wrapper.cancel();
              return;
          }
+-        inventoryTracker.setCurrentContainerClosed(serverInitiated);
+-        if (!serverInitiated && inventoryTracker.getCurrentForm() != null) {
 +        final var screens = wrapper.user().get(PlayerInventoryScreenTracker.class);
 +        final boolean correlatedClose = container instanceof InventoryContainer && screens != null && screens.ownsClose();
-         inventoryTracker.setCurrentContainerClosed(serverInitiated);
--        if (!serverInitiated && inventoryTracker.getCurrentForm() != null) {
-+        // A client-initiated close already dismissed its Java screen. Its acknowledgment
-+        // cannot close a later screen, but must still retire native state above.
-+        if (correlatedClose || !serverInitiated) {
++        inventoryTracker.setCurrentContainerClosed(closeCurrent);
++        if (correlatedClose || !closeCurrent) {
              wrapper.cancel();
 +        } else if (container.containerId() != container.javaContainerId()) {
 +            wrapper.set(Types.VAR_INT, 0, Byte.toUnsignedInt(container.javaContainerId()));
@@ -12704,7 +12716,7 @@ index 0563af4be462c36fdad1e9f0f1f77fef8449af40..de222b5058e0e20e76d328992a4ff9b2
          protocol.registerServerbound(
                  ServerboundPackets26_3.EDIT_BOOK,
                  null,
-@@ -506,29 +891,51 @@ public final class InventoryPackets {
+@@ -506,29 +890,51 @@ public final class InventoryPackets {
                      updatedTag.put("pages", updatedPages);
                      book.setTag(updatedTag);
                  });
@@ -12778,7 +12790,7 @@ index 0563af4be462c36fdad1e9f0f1f77fef8449af40..de222b5058e0e20e76d328992a4ff9b2
      }
  
      private static void sendBookEdits(final UserConnection user, final int slot,
-@@ -563,7 +970,33 @@ public final class InventoryPackets {
+@@ -563,7 +969,33 @@ public final class InventoryPackets {
          }
      }
  
@@ -40556,10 +40568,10 @@ index 0000000000000000000000000000000000000000..f92fb5583ab51fdc9935f59a647c762a
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..016053a24f1155a37521d6fb68472ad0feec0788
+index 0000000000000000000000000000000000000000..d9c336f70de94be6f16755c3ffd7e9f5cd7d502d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,328 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -40638,6 +40650,37 @@ index 0000000000000000000000000000000000000000..016053a24f1155a37521d6fb68472ad0
 +        assertFalse(fixture.inventory.serverInitiated);
 +        assertNull(fixture.inventory.getCurrentContainer());
 +        assertNull(fixture.inventory.getPendingCloseContainer());
++    }
++
++    @Test
++    void simultaneousChestClosuresReleaseTheNextMenuAndIgnoreLateAcknowledgements() {
++        final CloseFixture fixture = new CloseFixture();
++        final Container chest = mock(Container.class);
++        when(chest.type()).thenReturn(ContainerType.CONTAINER);
++        when(chest.containerId()).thenReturn((byte) 2);
++        fixture.inventory.setCurrentContainer(chest);
++        fixture.inventory.markPendingClose(chest);
++
++        final PacketWrapper unrelated = fixture.closePacket(ContainerType.CONTAINER, true);
++        unrelated.set(Types.VAR_INT, 0, 3);
++        InventoryPackets.handleContainerClose(unrelated);
++        assertTrue(unrelated.isCancelled());
++        assertSame(chest, fixture.inventory.getPendingCloseContainer());
++
++        final PacketWrapper crossed = fixture.closePacket(ContainerType.CONTAINER, true);
++        crossed.set(Types.VAR_INT, 0, 2);
++        InventoryPackets.handleContainerClose(crossed);
++        assertTrue(crossed.isCancelled());
++        assertFalse(fixture.inventory.serverInitiated);
++        assertNull(fixture.inventory.getPendingCloseContainer());
++
++        final InventoryContainer next = fixture.inventory.getInventoryContainer();
++        fixture.inventory.setCurrentContainer(next);
++        final PacketWrapper late = fixture.closePacket(ContainerType.NONE, false);
++        late.set(Types.VAR_INT, 0, 2);
++        InventoryPackets.handleContainerClose(late);
++        assertTrue(late.isCancelled());
++        assertSame(next, fixture.inventory.getCurrentContainer());
 +    }
 +
 +    @Test
