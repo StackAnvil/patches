@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:02:54 +0100
+Subject: [PATCH] fix(resources): resolve client biome settings by format
+ version
+
+Read ambient sound names before 1.21.120 and provide their native
+0.0111 addition chance on land and underwater. Newer files have
+separate underwater settings and supply a chance for each addition.
+Reject incomplete sound definitions before they hide valid lower
+layers.
+
+Retain the source components and the original constructor. Use the
+file version to expose only the environment, grass, precipitation,
+music and cubemap fields available to that schema. Explicitly
+unversioned components still use the current schema.
+
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientBiome.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientBiome.java
+index 64a9a18ec7e7d471ac99067fdec528cb7282c5c1..e592b937d562a64840fa113a51c63559e205e502 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientBiome.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientBiome.java
+@@ -18,6 +18,7 @@
+ package net.pistonmaster.cubeconverter.resource;
+ 
+ import com.google.gson.JsonObject;
++import net.pistonmaster.cubeconverter.codec.FormatVersion;
+ import net.pistonmaster.cubeconverter.codec.JsonDecoder;
+ import net.pistonmaster.cubeconverter.codec.JsonInput;
+ 
+@@ -25,12 +26,35 @@ import java.util.Map;
+ 
+ import static net.pistonmaster.cubeconverter.codec.JsonCodecs.*;
+ 
+-/** Authored client biome. Version selection and legacy pack layering belong to the caller. */
+-public record ClientBiome(String identifier, JsonObject components) {
++/** Keep authored components intact and interpret them using their document's format version. */
++public record ClientBiome(String identifier, JsonObject components, FormatVersion formatVersion) {
++    private static final FormatVersion V1_21_70 = new FormatVersion(1, 21, 70);
++    private static final FormatVersion V1_21_100 = new FormatVersion(1, 21, 100);
++    private static final FormatVersion V1_21_110 = new FormatVersion(1, 21, 110);
++    private static final FormatVersion V1_21_120 = new FormatVersion(1, 21, 120);
++    private static final FormatVersion V1_21_130 = new FormatVersion(1, 21, 130);
++
++    /** Host-provided components without a version use the current schema. */
++    public ClientBiome(String identifier, JsonObject components) {
++        this(identifier, components, null);
++    }
++
++    private boolean supports(FormatVersion since) {
++        return formatVersion == null || formatVersion.compareTo(since) >= 0;
++    }
++
+     public static final JsonDecoder<ClientBiome> DECODER = JsonDecoder.of(input -> {
+         var biome = input.field("minecraft:client_biome");
+-        return new ClientBiome(biome.field("description").get("identifier", STRING),
+-                biome.get("components", JsonInput::object, new JsonObject()));
++        var version = input.get("format_version", BedrockCodecs.FORMAT_VERSION, input.context().formatVersion());
++        var components = version == null ? biome.objectOrEmpty("components") : biome.field("components");
++        var result = new ClientBiome(biome.field("description").get("identifier", STRING), components.object(), version);
++        // Reject malformed sound overrides before a resource index selects this file.
++        if (components.has("minecraft:ambient_sounds")) {
++            var sounds = components.field("minecraft:ambient_sounds");
++            result.ambience(sounds, false);
++            if (result.supports(V1_21_120)) result.ambience(sounds, true);
++        }
++        return result;
+     });
+ 
+     public static ClientBiome read(JsonObject document) { return DECODER.decode(document); }
+@@ -50,35 +74,50 @@ public record ClientBiome(String identifier, JsonObject components) {
+     public record Vegetation(BedrockCodecs.Color color, String colorMap, boolean shaded) {}
+     public record Precipitation(float ash, float whiteAsh, float redSpores, float blueSpores) {}
+ 
+-    private static final JsonDecoder<Addition> ADDITION = in -> new Addition(in.get("asset", STRING),
++    private static final JsonDecoder<Addition> ADDITION = in -> new Addition(in.get("asset", STRING.nonEmpty()),
+             in.get("chance", FLOAT.range(0F, 1F)));
+ 
+     public Ambience ambience(boolean underwater) {
+-        var sounds = component("minecraft:ambient_sounds");
+-        String prefix = underwater ? "underwater_" : "";
+-        return new Ambience(sounds.text(prefix + "loop"), sounds.text(prefix + "mood"),
+-                sounds.get(prefix + "addition", ADDITION, null));
++        return ambience(component("minecraft:ambient_sounds"), underwater);
++    }
++
++    private Ambience ambience(JsonInput sounds, boolean underwater) {
++        boolean separate = supports(V1_21_120);
++        String prefix = underwater && separate ? "underwater_" : "";
++        Addition addition;
++        if (separate) {
++            addition = sounds.get(prefix + "addition", ADDITION, null);
++        } else {
++            String asset = sounds.get("addition", STRING, "");
++            addition = asset.isEmpty() ? null : new Addition(asset, 0.0111F);
++        }
++        return new Ambience(sounds.get(prefix + "loop", STRING, null), sounds.get(prefix + "mood", STRING, null), addition);
+     }
+ 
+     public Music music() {
+         var music = component("minecraft:biome_music");
+-        return new Music(music.text("music_definition"), music.get("volume_multiplier", FLOAT.range(0F, 1F), null),
+-                music.get("underwater_music", BOOLEAN, false));
++        return new Music(supports(V1_21_70) ? music.text("music_definition") : null,
++                music.get("volume_multiplier", FLOAT.range(0F, 1F), null),
++                supports(V1_21_110) && music.get("underwater_music", BOOLEAN, false));
+     }
+ 
+     public Vegetation grass() { return vegetation("minecraft:grass_appearance"); }
+     public Vegetation foliage() { return vegetation("minecraft:foliage_appearance"); }
+-    public Vegetation dryFoliage() { return vegetation("minecraft:dry_foliage_color"); }
++    public Vegetation dryFoliage() {
++        return supports(V1_21_70) ? vegetation("minecraft:dry_foliage_color") : new Vegetation(null, null, false);
++    }
+ 
+     private Vegetation vegetation(String name) {
+         var value = component(name);
+-        boolean shaded = value.get("grass_is_shaded", BOOLEAN, false);
++        boolean shaded = name.equals("minecraft:grass_appearance") && supports(V1_21_100)
++                && value.get("grass_is_shaded", BOOLEAN, false);
+         if (value.raw("color") instanceof JsonObject)
+             return new Vegetation(null, value.field("color").get("color_map", STRING), shaded);
+         return new Vegetation(value.get("color", BedrockCodecs.COLOR_255, null), null, shaded);
+     }
+ 
+     public Precipitation precipitation() {
++        if (!supports(V1_21_110)) return new Precipitation(0F, 0F, 0F, 0F);
+         var value = component("minecraft:precipitation");
+         if (value.object().keySet().stream().filter(key -> switch (key) {
+             case "ash", "white_ash", "red_spores", "blue_spores" -> true;
+@@ -88,12 +127,14 @@ public record ClientBiome(String identifier, JsonObject components) {
+                 value.get("red_spores", FLOAT, 0F), value.get("blue_spores", FLOAT, 0F));
+     }
+ 
+-    private String reference(String name) { return component("minecraft:" + name).text(name); }
++    private String reference(String name) {
++        return supports(V1_21_70) ? component("minecraft:" + name).text(name) : null;
++    }
+     public String atmosphereIdentifier() { return reference("atmosphere_identifier"); }
+     public String lightingIdentifier() { return reference("lighting_identifier"); }
+     public String waterIdentifier() { return reference("water_identifier"); }
+     public String colorGradingIdentifier() { return reference("color_grading_identifier"); }
+-    public String cubemapIdentifier() { return reference("cubemap_identifier"); }
++    public String cubemapIdentifier() { return supports(V1_21_130) ? reference("cubemap_identifier") : null; }
+ 
+     public record Legacy(JsonObject source) {
+         public String fogIdentifier() { return JsonInput.root(source).text("fog_identifier"); }
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceParityTest.java b/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceParityTest.java
+index ae065a7df677da295b4bc39106d18dc77663d32e..1dfa423fde311e7b9ef932e8410485e5a6a15e0e 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceParityTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceParityTest.java
+@@ -101,6 +101,66 @@ class ResourceParityTest {
+         assertEquals(2F, resources.environment(biome).lighting().sun().illuminance().keys().firstEntry().getValue());
+     }
+ 
++    @Test void oldBiomesCopyTheAmbientSoundsUnderwaterAndSupplyTheAdditionChance() {
++        var document = PackJson.object("""
++                {"format_version":"1.21.110","minecraft:client_biome":{"description":{"identifier":"test:marsh"},
++                 "components":{"minecraft:ambient_sounds":{"loop":"rain","mood":"wind","addition":"frog"}}}}
++                """);
++        var biome = ClientBiome.read(document);
++        var sounds = new ClientBiome.Ambience("rain", "wind", new ClientBiome.Addition("frog", 0.0111F));
++        assertEquals(sounds, biome.ambience(false));
++        assertEquals(sounds, biome.ambience(true));
++        assertEquals("frog", biome.components().getAsJsonObject("minecraft:ambient_sounds").get("addition").getAsString());
++    }
++
++    @Test void modernBiomesUseSeparateUnderwaterSoundsAndFallBackPastInvalidOverrides() {
++        var valid = layer(Map.of("biomes/marsh.client_biome.json", bytes("""
++                {"format_version":"1.21.120","minecraft:client_biome":{"description":{"identifier":"test:marsh"},
++                 "components":{"minecraft:ambient_sounds":{"loop":"rain","underwater_mood":"cave",
++                  "addition":{"asset":"frog","chance":0.1},"underwater_addition":{"asset":"fish","chance":0.2}}}}}
++                """)));
++        var broken = layer(Map.of("biomes/first.client_biome.json", bytes("""
++                {"format_version":"1.21.120","minecraft:client_biome":{"description":{"identifier":"test:marsh"},
++                 "components":{"minecraft:ambient_sounds":{"underwater_addition":"fish"}}}}
++                """)));
++        var missing = layer(Map.of("biomes/last.client_biome.json", bytes("""
++                {"format_version":"1.21.120","minecraft:client_biome":{"description":{"identifier":"test:marsh"}}}
++                """)));
++        var errors = new ArrayList<PackResources.Problem>();
++        var pack = new PackResources(List.of(valid, broken, missing), "1.26.70", errors::add);
++        var biome = pack.biomes().get("test:marsh");
++        assertEquals(new ClientBiome.Ambience("rain", null, new ClientBiome.Addition("frog", 0.1F)), biome.ambience(false));
++        assertEquals(new ClientBiome.Ambience(null, "cave", new ClientBiome.Addition("fish", 0.2F)), biome.ambience(true));
++        assertEquals(2, errors.size());
++    }
++
++    @Test void clientBiomeQueriesUseTheComponentSetFromTheFileVersion() {
++        String biome = """
++                {"format_version":"%s","minecraft:client_biome":{"description":{"identifier":"test:forest"},
++                 "components":{"minecraft:grass_appearance":{"color":"#12cccc","grass_is_shaded":true},
++                  "minecraft:biome_music":{"music_definition":"forest","volume_multiplier":0.5,"underwater_music":true},
++                  "minecraft:water_identifier":{"water_identifier":"test:water"},
++                  "minecraft:precipitation":{"blue_spores":0.75},
++                  "minecraft:cubemap_identifier":{"cubemap_identifier":"test:sky"}}}}
++                """;
++        var first = ClientBiome.read(PackJson.object(biome.formatted("1.21.40")));
++        assertEquals(new ClientBiome.Music(null, 0.5F, false), first.music());
++        assertNull(first.waterIdentifier());
++        var water = ClientBiome.read(PackJson.object(biome.formatted("1.21.70")));
++        assertEquals("test:water", water.waterIdentifier());
++        assertEquals("forest", water.music().definition());
++        assertFalse(water.grass().shaded());
++        var grass = ClientBiome.read(PackJson.object(biome.formatted("1.21.100")));
++        assertTrue(grass.grass().shaded());
++        assertFalse(grass.music().underwaterMusic());
++        assertEquals(0F, grass.precipitation().blueSpores());
++        var spores = ClientBiome.read(PackJson.object(biome.formatted("1.21.110")));
++        assertTrue(spores.music().underwaterMusic());
++        assertEquals(0.75F, spores.precipitation().blueSpores());
++        assertNull(spores.cubemapIdentifier());
++        assertEquals("test:sky", ClientBiome.read(PackJson.object(biome.formatted("1.21.130"))).cubemapIdentifier());
++    }
++
+     @Test void legacySubpacksDefaultToTheLastDeclaredFolder() {
+         var doc = PackManifestReader.DOCUMENT.decode(PackJson.object("""
+                 {"format_version":2,"subpacks":[{"folder_name":"first","memory_tier":1},
