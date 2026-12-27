@@ -1,24 +1,24 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 03:10:44 +0100
-Subject: [PATCH] fix(molang): preserve Bedrock math results across variable
+Subject: [PATCH] fix(molang): match client math and normalize at variable
  stores
 
-Controller predicates can distinguish a domain error from zero. Keep
-the float result through boxing and assignment, including generated
-slot writes. Match the constant and runtime cases for signed zero,
-modulus, repeated variables and min/max comparisons.
+Keep non-finite results inside an expression. In the 1.26.70.3 client,
+render predicates distinguish sqrt(-1) from zero, but initialization,
+pre-animation and controller scripts store zero in variables and temps.
+BDS 1.26.71.1 retains those errors across stores. Follow the client.
 
 Use float degree conversions and consistent clamp, angle and sign
-functions. Truncate roll counts, floor integer die bounds and avoid
-overflowing the draw range or accumulating the sum in an int.
+functions. Match runtime and constant operands for zero, modulus,
+repeated variables and min/max. Truncate roll counts, floor integer die
+bounds and avoid integer overflow in the draw range and accumulated sum.
 
-BDS 1.26.71.1 animation controllers selected tagged states for each
-case. The tests use observable results from those probes, including
-angles that distinguish single and double precision.
+BDS animation controllers selected tagged states for each math case,
+including angles that distinguish single and double precision.
 
 diff --git a/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java b/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
-index 3d38b2e8c858456f47bf4fcab2d623a27d46d764..434136e65161adca1fb5d2b28bfacd5908c1f38c 100644
+index 3d38b2e8c858456f47bf4fcab2d623a27d46d764..6fc2ef0a340fdb5e9c9fc02d56d813d70b11e18f 100644
 --- a/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
 +++ b/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
 @@ -184,6 +184,17 @@ class MoLangBytecodeTest {
@@ -26,11 +26,11 @@ index 3d38b2e8c858456f47bf4fcab2d623a27d46d764..434136e65161adca1fb5d2b28bfacd59
      }
  
 +    @Test
-+    void generatedMathPreservesDomainErrorsAcrossStoresAndDynamicOperands() throws IOException {
++    void generatedMathOnlyClearsDomainErrorsOnVariableStores() throws IOException {
 +        for (final boolean slotted : List.of(false, true)) {
 +            final Scope scope = scope(slotted);
 +            final var program = MoLangEngine.parse("v.a=math.sqrt(-1); v.b=math.inverse_lerp(1,1,2); "
-+                    + "return v.a!=v.a && v.b>1e38 && math.mod(1,v.zero)==0 && math.copy_sign(1,-v.zero)==1;");
++                    + "return math.sqrt(-1)!=0 && v.a==0 && v.b==0 && math.mod(1,v.zero)==0 && math.copy_sign(1,-v.zero)==1;");
 +            assertTrue(MoLangBytecode.compile((MoLangControlFlow.Lowered) program));
 +            assertEquals(1F, MoLangEngine.eval(scope, program).getAsNumber());
 +        }
@@ -40,7 +40,7 @@ index 3d38b2e8c858456f47bf4fcab2d623a27d46d764..434136e65161adca1fb5d2b28bfacd59
      void generatedClassesMatchTheClosuresForRandomExpressions() throws IOException {
          final Random random = new Random(0x6D6F6C616E67L);
 diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
-index c62fa21b902b983c25fd22295ebb0a2477de2103..2612ac1cc7938e0c705d5794184166c15e7b6080 100644
+index c62fa21b902b983c25fd22295ebb0a2477de2103..640541cacc9ff3155203ac7bba6ebd9dc24412ff 100644
 --- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
 +++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
 @@ -45,6 +45,7 @@ import java.io.IOException;
@@ -107,54 +107,6 @@ index c62fa21b902b983c25fd22295ebb0a2477de2103..2612ac1cc7938e0c705d5794184166c1
              final Expression left = quiet(binary.left());
              final Expression right = quiet(binary.right());
              if (left instanceof FloatExpression a && right instanceof FloatExpression b) {
-@@ -384,7 +412,7 @@ final class MoLangControlFlow {
-             final AccessExpression target = (AccessExpression) arguments.next().expression();
-             final Value value = arguments.next().eval();
-             if (context.eval(target.object()) instanceof ObjectValue binding) {
--                binding.set(target.property(), value instanceof NumberValue && !Float.isFinite(value.getAsNumber()) ? NumberValue.zero() : value);
-+                binding.set(target.property(), value);
-             }
-             return result.value();
-         });
-@@ -772,33 +800,30 @@ final class MoLangControlFlow {
-         return access(object, member).getAsNumber();
-     }
- 
--    /** Stores a member, converting a non-finite number to zero as native stores do. */
-     private static void store(final Value object, final MemberSlot member, final Value value) {
--        final Value stored = value instanceof NumberValue && !Float.isFinite(value.getAsNumber()) ? NumberValue.zero() : value;
-         if (object instanceof MoLangEngine.SlottedMembers slotted) {
-             final int slot = member.slot(slotted);
-             if (slot >= 0) {
--                slotted.set(slot, stored);
-+                slotted.set(slot, value);
-                 return;
-             }
-         }
-         if (object instanceof MoLangEngine.KeyedMembers keyed) {
--            keyed.set(member.key(keyed), stored);
-+            keyed.set(member.key(keyed), value);
-         } else if (object instanceof ObjectValue members) {
--            members.set(member.name, stored);
-+            members.set(member.name, value);
-         }
-     }
- 
-     private static void storeNumber(final Value object, final MemberSlot member, final float value) {
--        final float stored = Float.isFinite(value) ? value : 0F;
-         if (object instanceof MoLangEngine.SlottedMembers slotted) {
-             final int slot = member.slot(slotted);
-             if (slot >= 0) {
--                slotted.set(slot, stored);
-+                slotted.set(slot, value);
-                 return;
-             }
-         }
--        store(object, member, NumberValue.of(stored));
-+        store(object, member, NumberValue.of(value));
-     }
- 
-     @SuppressWarnings("unchecked")
 diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangMath.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangMath.java
 index 309eee9f322ea3406dc6530e4694851418ccd4bd..5eb1670bbbf82509a100d3912e0146753c71190c 100644
 --- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangMath.java
@@ -419,7 +371,7 @@ index de954c39de6c55e8146e1560e5d89498f0ee2e89..ba16e86f9b1157d4ce215fba02d701d2
  
      public static float sin(final float value) {
 diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/NumberValue.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/NumberValue.java
-index ea90b2ccf178984f96bd565840209267d7a396ad..afc27a0a27a614f219ef92fb28fabe2d84e66d17 100644
+index ea90b2ccf178984f96bd565840209267d7a396ad..df14e76d51f11fef9b3e8c0a1478f907657daed1 100644
 --- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/NumberValue.java
 +++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/NumberValue.java
 @@ -33,7 +33,8 @@ public final class NumberValue implements Value {
@@ -427,7 +379,7 @@ index ea90b2ccf178984f96bd565840209267d7a396ad..afc27a0a27a614f219ef92fb28fabe2d
  
      private NumberValue(final float value) {
 -        this.value = normalize(value);
-+        // Comparisons and later variable reads must still distinguish NaN and infinity from zero.
++        // Preserve domain errors inside an expression. The client clears them at variable stores.
 +        this.value = value;
      }
  
@@ -442,7 +394,7 @@ index ea90b2ccf178984f96bd565840209267d7a396ad..afc27a0a27a614f219ef92fb28fabe2d
      }
  
 diff --git a/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangMathTest.java b/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangMathTest.java
-index 1072c0b9c2c6a2e74f8c7954b25b4ff8820c2e2d..de1ad508e38c9c5cba08f9b669e9c6b1c6edb202 100644
+index 1072c0b9c2c6a2e74f8c7954b25b4ff8820c2e2d..13bef0d6b1c297e9d01e5d067fd217b89dba57fa 100644
 --- a/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangMathTest.java
 +++ b/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangMathTest.java
 @@ -31,6 +31,7 @@ import net.pistonmaster.cubeconverter.molang.runtime.value.Value;
@@ -453,7 +405,7 @@ index 1072c0b9c2c6a2e74f8c7954b25b4ff8820c2e2d..de1ad508e38c9c5cba08f9b669e9c6b1
  import java.util.HashMap;
  import java.util.HashSet;
  import java.util.List;
-@@ -137,6 +138,89 @@ class MoLangMathTest {
+@@ -137,6 +138,90 @@ class MoLangMathTest {
          assertEquals(3F, MoLangEngine.eval(scope, "math.abs(-3)").getAsNumber());
      }
  
@@ -472,10 +424,12 @@ index 1072c0b9c2c6a2e74f8c7954b25b4ff8820c2e2d..de1ad508e38c9c5cba08f9b669e9c6b1
 +    void comparesMathDomainErrorsBeforeAndAfterAssignment() throws Exception {
 +        final Scope scope = Scope.standard();
 +        assertEquals(0F, MoLangEngine.eval(scope, "math.sqrt(-1) == 0").getAsNumber());
-+        assertEquals(1F, MoLangEngine.eval(scope, "v.x=math.sqrt(-1); return v.x != v.x;").getAsNumber());
-+        assertEquals(0F, MoLangEngine.eval(scope, "v.x >= 0").getAsNumber());
-+        assertEquals(1F, MoLangEngine.eval(scope, "math.clamp(v.x, 1, 2)").getAsNumber());
-+        assertEquals(1F, MoLangEngine.eval(scope, "v.y=math.inverse_lerp(1,1,2); return v.y > 1e38;").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.sqrt(-1) != math.sqrt(-1)").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.clamp(math.sqrt(-1), 1, 2)").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.inverse_lerp(1,1,2) > 1e38").getAsNumber());
++        final var script = MoLangEngine.parse("v.x=math.sqrt(-1); v.y=math.inverse_lerp(1,1,2); return v.x==0 && v.y==0;");
++        assertEquals(1F, MoLangEngine.eval(scope, script).getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, new ArrayList<>(script)).getAsNumber());
 +        assertEquals(1F, MoLangEngine.eval(scope, "math.ln(0) < -1e38").getAsNumber());
 +        assertEquals(1F, MoLangEngine.eval(scope, "math.acos(2) != math.acos(2)").getAsNumber());
 +        assertEquals(1F, MoLangEngine.eval(scope, "math.pow(-1,0.5) != 0").getAsNumber());
@@ -484,15 +438,14 @@ index 1072c0b9c2c6a2e74f8c7954b25b4ff8820c2e2d..de1ad508e38c9c5cba08f9b669e9c6b1
 +    @Test
 +    void distinguishesRuntimeAndConstantMathOperands() throws Exception {
 +        final Scope scope = Scope.standard();
-+        MoLangEngine.eval(scope, "v.zero=0; v.one=1; v.x=math.sqrt(-1); v.y=v.x;");
++        MoLangEngine.eval(scope, "v.zero=0; v.one=1; v.n=-1;");
 +        assertEquals(1F, MoLangEngine.eval(scope, "math.mod(1,0) != 0").getAsNumber());
 +        assertEquals(0F, MoLangEngine.eval(scope, "math.mod(1,v.zero)").getAsNumber());
 +        assertEquals(1F, MoLangEngine.eval(scope, "math.mod(1,v.one-v.one) != 0").getAsNumber());
-+        assertEquals(0F, MoLangEngine.eval(scope, "v.x-v.x").getAsNumber());
-+        assertEquals(1F, MoLangEngine.eval(scope, "v.x-v.y != 0").getAsNumber());
-+        assertEquals(1F, MoLangEngine.eval(scope, "math.min(1,v.x)").getAsNumber());
-+        assertEquals(1F, MoLangEngine.eval(scope, "math.max(v.x,v.one)").getAsNumber());
-+        assertTrue(Float.isNaN(MoLangEngine.eval(scope, "math.max(v.one,v.x)").getAsNumber()));
++        assertEquals(8F, MoLangEngine.eval(scope, "v.missing-v.missing+8").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.min(1,math.sqrt(v.n))").getAsNumber());
++        assertEquals(1F, MoLangEngine.eval(scope, "math.max(math.sqrt(v.n),v.one)").getAsNumber());
++        assertTrue(Float.isNaN(MoLangEngine.eval(scope, "math.max(v.one,math.sqrt(v.n))").getAsNumber()));
 +    }
 +
 +    @Test
