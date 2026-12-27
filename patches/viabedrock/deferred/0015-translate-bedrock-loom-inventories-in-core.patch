@@ -7,7 +7,17 @@ Use the standard Java loom screen and advertised banner-pattern tag order
 so ordinary Java clients can craft banners through ViaProxy. Preserve
 native banner metadata and layers when constructing the result and map
 its colors and patterns to Java item components. Pattern materials remain
-in the loom. Quick-moving results waits for each authoritative response.
+in the loom.
+
+Bedrock 1.26.70.3 sends a single CraftLoom for the number of banners
+dyed, with one result stack of that size. Captures against BDS 1.26.71.1
+show that dyeing eight with thirteen matching banners in the hotbar
+places three on that stack and five in an empty slot. Omit a synthetic
+Type:0 tag so the preview stacks with the server's item. Preserve Type
+when present. Include both placements in the same prediction and reuse
+the grid's capacity, rollback, cursor and hotbar handling. When another
+color occupies the dye slot, native shift-click moves the new dye to
+the other inventory section without replacing the active color.
 
 Bedrock 1.26.51.1 build 51061372, protocol 2193, native captures establish
 physical slots 9/10/11/50, named containers 41/42/43/44, CraftLoom plus
@@ -56,12 +66,122 @@ first six Java patterns as a loom recipe exposed implementation
 details and omitted the final two layers. Keep ordinary pattern
 tooltips intact.
 
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCraftingOutput.java b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCraftingOutput.java
+index 1996aeb9eb6fc48db0875980a3c85374a7b7d1af..80c3d68744015b6d3a364f437f3c335fe12af4f4 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCraftingOutput.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCraftingOutput.java
+@@ -23,6 +23,7 @@ import java.util.HashSet;
+ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
++import java.util.function.IntFunction;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.TextProcessingEventOrigin;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
+@@ -48,24 +49,47 @@ public final class NativeCraftingOutput {
+     public static boolean handle(final UserConnection user, final Container owner, final Container grid,
+                                  final int firstGridSlot, final RecipeMatch match, final int revision,
+                                  final ContainerInput action, final int button, final Runnable updateOutput, final Runnable refreshOutput) {
++        final List<BedrockItem> results = switch (match.data().recipe()) {
++            case ShapedRecipe shaped -> shaped.getResults();
++            case ShapelessRecipe shapeless -> shapeless.getResults();
++            default -> List.of();
++        };
++        return handle(user, owner, grid, firstGridSlot, match.amounts(), results, revision, action, button, updateOutput, refreshOutput, crafts -> {
++            final var recipe = new ItemStackRequestAction.CraftRecipeAction(match.data().networkId(), crafts);
++            if (owner.type() == ContainerType.STONECUTTER) {
++                return List.of(recipe);
++            }
++            return List.of(recipe, new ItemStackRequestAction.CraftResultsDeprecatedAction(results.stream().map(BedrockItem::copy).toList(), 1));
++        });
++    }
++
++    public static boolean handleLoom(final UserConnection user, final Container loom, final String pattern, final BedrockItem result,
++                                     final int revision, final ContainerInput action, final int button, final Runnable refreshOutput) {
++        // A pattern item stays in the loom. Bedrock reports the full output stack once, even when dyeing several banners.
++        return handle(user, loom, loom, 9, new int[]{1, 1}, List.of(result), revision, action, button, refreshOutput, refreshOutput, crafts -> {
++            final var stack = result.copy();
++            stack.setAmount(crafts);
++            return List.of(new ItemStackRequestAction.CraftLoomAction(pattern, crafts),
++                    new ItemStackRequestAction.CraftResultsDeprecatedAction(List.of(stack), 1));
++        });
++    }
++
++    private static boolean handle(final UserConnection user, final Container owner, final Container grid,
++                                  final int firstGridSlot, final int[] amounts, final List<BedrockItem> results,
++                                  final int revision, final ContainerInput action, final int button, final Runnable updateOutput,
++                                  final Runnable refreshOutput, final IntFunction<List<ItemStackRequestAction>> craftActions) {
+         if (button < 0 || button > (action == ContainerInput.SWAP ? 8 : 1)
+                 || action != ContainerInput.QUICK_MOVE && action != ContainerInput.PICKUP
+                 && action != ContainerInput.SWAP && action != ContainerInput.THROW) {
+             return false;
+         }
+-        final boolean stonecutter = owner.type() == ContainerType.STONECUTTER;
+         final var requests = user.get(InventoryRequestTracker.class);
+         if (!requests.canStartRecipePlacement()) {
+             return false;
+         }
+-        final List<BedrockItem> results = switch (match.data().recipe()) {
+-            case ShapedRecipe shaped -> shaped.getResults();
+-            case ShapelessRecipe shapeless -> shapeless.getResults();
+-            default -> List.of();
+-        };
+         final var inventory = user.get(InventoryTracker.class);
+         final var items = user.get(ItemRewriter.class);
+-        var step = plan(results, grid, firstGridSlot, match.amounts(), inventory, items, action, button);
++        var step = plan(results, grid, firstGridSlot, amounts, inventory, items, action, button);
+         if (step == null) {
+             return false;
+         }
+@@ -80,7 +104,7 @@ public final class NativeCraftingOutput {
+         try {
+             do {
+                 final int id = requests.nextRequestId();
+-                final var request = new ItemStackRequestInfo(id, step.actions(match.data().networkId(), results, id, stonecutter),
++                final var request = new ItemStackRequestInfo(id, step.actions(craftActions.apply(step.crafts()), results.size(), id),
+                         List.of(), TextProcessingEventOrigin.unknown);
+                 final var storage = new InventoryRequestStorage(request, revision, hud.copy(),
+                         owner == player ? List.of(player.copy()) : List.of(owner.copy(), player.copy()));
+@@ -90,7 +114,7 @@ public final class NativeCraftingOutput {
+                 batch.add(storage);
+                 // Native 1.26.60 queues the remaining stack-sized crafts before sending any response.
+                 step = action == ContainerInput.QUICK_MOVE
+-                        ? plan(results, grid, firstGridSlot, match.amounts(), inventory, items, action, button) : null;
++                        ? plan(results, grid, firstGridSlot, amounts, inventory, items, action, button) : null;
+             } while (step != null);
+             requests.sendCraftingBatch(batch);
+             refreshOutput.run();
+@@ -259,21 +283,16 @@ public final class NativeCraftingOutput {
+     private record Step(int crafts, List<Transfer> consumption, List<Output> outputs,
+                         Map<Slot, BedrockItem> changes) {
+ 
+-        List<ItemStackRequestAction> actions(final int recipeId, final List<BedrockItem> results, final int id, final boolean stonecutter) {
+-            final var actions = new ArrayList<ItemStackRequestAction>();
++        List<ItemStackRequestAction> actions(final List<ItemStackRequestAction> craftActions, final int outputCount, final int id) {
++            final var actions = new ArrayList<>(craftActions);
+             final var mutated = new HashSet<Slot>();
+-            actions.add(new ItemStackRequestAction.CraftRecipeAction(recipeId, this.crafts));
+-            // A stonecutter uses the server recipe directly. Grid crafting also supplies one copy of each result.
+-            if (!stonecutter) {
+-                actions.add(new ItemStackRequestAction.CraftResultsDeprecatedAction(results.stream().map(BedrockItem::copy).toList(), 1));
+-            }
+             for (final var transfer : this.consumption) {
+                 actions.add(new ItemStackRequestAction.ConsumeAction(transfer.count, transfer.slot.reference(transfer.slot.item().netId())));
+                 mutated.add(transfer.slot);
+             }
+             final var created = new ItemStackRequestSlotInfo(new FullContainerName(ContainerEnumName.CreatedOutputContainer, null), (byte) 50, id);
+             for (final var output : this.outputs) {
+-                if (results.size() > 1) {
++                if (outputCount > 1) {
+                     actions.add(new ItemStackRequestAction.CreateAction(output.resultSlot));
+                 }
+                 for (final var transfer : output.placements) {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/LoomContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/LoomContainer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c75031881216a701512254ad12b5b4833d0a116b
+index 0000000000000000000000000000000000000000..92b69282adf89c3ecd4a204d9a5105ca060aeec5
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/LoomContainer.java
-@@ -0,0 +1,231 @@
+@@ -0,0 +1,173 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -85,33 +205,25 @@ index 0000000000000000000000000000000000000000..c75031881216a701512254ad12b5b483
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.minecraft.BlockPosition;
 +import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
-+import net.raphimc.viabedrock.api.model.container.Container;
 +import net.raphimc.viabedrock.api.model.container.InputContainer;
++import net.raphimc.viabedrock.api.model.container.NativeCraftingOutput;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
-+import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.TextProcessingEventOrigin;
 +import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
 +import net.raphimc.viabedrock.protocol.data.generated.bedrock.CustomBlockTags;
 +import net.raphimc.viabedrock.protocol.data.generated.java.RegistryKeys;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.FullContainerName;
-+import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
-+import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
-+import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestSlotInfo;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
-+import net.raphimc.viabedrock.protocol.storage.InventoryRequestStorage;
-+import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
 +import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++
 +import java.util.List;
 +
 +public final class LoomContainer extends InputContainer {
 +
 +    private String selectedPattern;
-+    private Integer pendingResult;
-+    private boolean repeatQuickMove;
-+    private int resultRevision;
 +
 +    public LoomContainer(final UserConnection user, final byte containerId, final TextComponent title,
 +                         final BlockPosition position) {
@@ -190,18 +302,40 @@ index 0000000000000000000000000000000000000000..c75031881216a701512254ad12b5b483
 +    }
 +
 +    @Override
++    public boolean canTakeItem(final int slot, final int amount) {
++        return slot != 50 && super.canTakeItem(slot, amount);
++    }
++
++    @Override
++    public boolean canPlaceItem(final int slot, final BedrockItem item, final int amount) {
++        return slot != 50 && super.canPlaceItem(slot, item, amount) && (item.isEmpty() || slot == this.inputSlot(item));
++    }
++
++    private int inputSlot(final BedrockItem item) {
++        final String identifier = this.identifier(item);
++        if ("minecraft:banner".equals(identifier)) {
++            return 9;
++        }
++        if (LoomPatterns.dye(identifier, item.data()) != null) {
++            return 10;
++        }
++        return LoomPatterns.material(identifier) != null ? 11 : -1;
++    }
++
++    @Override
 +    protected List<QuickMoveRange> quickMoveRanges(final short javaSlot, final SlotRef source) {
 +        final var inventory = this.user.get(InventoryTracker.class).getInventoryContainer();
 +        if (source.container() != inventory) {
 +            return super.quickMoveRanges(javaSlot, source);
 +        }
-+        final BedrockItem item = source.container().getItem(source.bedrockSlot());
-+        final String identifier = this.identifier(item);
-+        final int input = "minecraft:banner".equals(identifier) ? 0
-+                : LoomPatterns.dye(identifier, item.data()) != null ? 1
-+                : LoomPatterns.material(identifier) != null ? 2 : -1;
-+        if (input >= 0) {
-+            return List.of(new QuickMoveRange(this, input, input + 1));
++        final BedrockItem item = inventory.getItem(source.bedrockSlot());
++        final int slot = this.inputSlot(item);
++        if (slot >= 0) {
++            final BedrockItem current = this.getItem(slot);
++            if (current.isEmpty() || current.amount() < this.maxStackSize(slot, item) && this.user.get(ItemRewriter.class).canMerge(item, current)) {
++                final int input = this.javaSlot(slot);
++                return List.of(new QuickMoveRange(this, input, input + 1));
++            }
 +        }
 +        return source.bedrockSlot() < 9 ? List.of(new QuickMoveRange(inventory, 9, inventory.size()))
 +                : List.of(new QuickMoveRange(inventory, 0, 9));
@@ -215,90 +349,18 @@ index 0000000000000000000000000000000000000000..c75031881216a701512254ad12b5b483
 +        if (slot != 3) {
 +            return super.handleClick(revision, slot, button, action);
 +        }
-+        if (this.pendingResult != null || action != ContainerInput.PICKUP && action != ContainerInput.QUICK_MOVE
-+                || action == ContainerInput.PICKUP && button != 0) {
-+            return false;
-+        }
 +        this.refreshOutput();
-+        final BedrockItem result = this.items[3];
-+        if (result.isEmpty() || this.items[0].netId() == null || this.items[1].netId() == null) {
-+            return false;
-+        }
-+        final var inventory = this.user.get(InventoryTracker.class);
-+        final boolean quickMove = action == ContainerInput.QUICK_MOVE;
-+        final Container target = quickMove ? inventory.getInventoryContainer() : inventory.getHudContainer();
-+        final int max = this.user.get(ItemRewriter.class).maxStackSize(result);
-+        final int destination = quickMove ? this.destination(target, result, max) : 0;
-+        if (destination < 0) {
-+            return false;
-+        }
-+        final BedrockItem current = target.getItem(destination);
-+        if (!current.isEmpty() && (current.isDifferent(result) || current.netId() == null || current.amount() >= max)) {
-+            return false;
-+        }
-+        final var requests = this.user.get(InventoryRequestTracker.class);
-+        final int requestId = requests.nextRequestId();
-+        final ItemStackRequestInfo request = new ItemStackRequestInfo(requestId, resultActions(this.selectedPattern, this.items[0], this.items[1], this.items[3], requestId,
-+                target.requestSlotInfo(destination, current.isEmpty() ? 0 : current.netId())), List.of(), TextProcessingEventOrigin.unknown);
-+        requests.addRequest(new InventoryRequestStorage(request, revision, inventory.getHudContainer().copy(),
-+                quickMove ? List.of(this.copy(), target.copy()) : List.of(this.copy())));
-+        this.pendingResult = requestId;
-+        this.repeatQuickMove = quickMove;
-+        this.resultRevision = revision;
-+        this.setItem(9, this.itemAfterRemovingAmount(this.items[0], 1));
-+        this.setItem(10, this.itemAfterRemovingAmount(this.items[1], 1));
-+        final BedrockItem placed = current.isEmpty() ? result.copy() : current.copy();
-+        placed.setAmount(current.amount() + 1);
-+        target.setItem(destination, placed);
-+        PacketFactory.sendBedrockInventoryRequest(this.user, new ItemStackRequestInfo[]{request});
-+        return true;
-+    }
-+
-+    static List<ItemStackRequestAction> resultActions(final String pattern, final BedrockItem banner, final BedrockItem dye,
-+                                                    final BedrockItem result, final int requestId,
-+                                                    final ItemStackRequestSlotInfo destination) {
-+        return List.of(new ItemStackRequestAction.CraftLoomAction(pattern, 1),
-+                new ItemStackRequestAction.CraftResultsDeprecatedAction(List.of(result.copy()), 1),
-+                new ItemStackRequestAction.ConsumeAction(1, new ItemStackRequestSlotInfo(
-+                        new FullContainerName(ContainerEnumName.LoomInputContainer, null), (byte) 9, banner.netId())),
-+                new ItemStackRequestAction.ConsumeAction(1, new ItemStackRequestSlotInfo(
-+                        new FullContainerName(ContainerEnumName.LoomDyeContainer, null), (byte) 10, dye.netId())),
-+                new ItemStackRequestAction.PlaceAction(1,
-+                        new ItemStackRequestSlotInfo(new FullContainerName(ContainerEnumName.CreatedOutputContainer, null), (byte) 50, requestId), destination));
-+    }
-+
-+    @Override
-+    public boolean handleResponse(final int requestId, final boolean success) {
-+        super.handleResponse(requestId, success);
-+        if (this.pendingResult != null && this.pendingResult == requestId) {
-+            this.pendingResult = null;
-+            this.refreshOutput();
-+            if (success && this.repeatQuickMove && !this.isClosing()) {
-+                this.user.get(InventoryRequestTracker.class).queueClick(this, this.resultRevision, (short) 3, (byte) 0, ContainerInput.QUICK_MOVE);
-+            }
-+        }
-+        return false;
-+    }
-+
-+    private int destination(final Container inventory, final BedrockItem result, final int maximum) {
-+        for (final boolean merge : new boolean[]{true, false}) {
-+            for (int slot = 0; slot < inventory.size(); slot++) {
-+                final BedrockItem item = inventory.getItem(slot);
-+                if (merge ? !item.isEmpty() && !item.isDifferent(result) && item.netId() != null && item.amount() < maximum : item.isEmpty()) {
-+                    return slot;
-+                }
-+            }
-+        }
-+        return -1;
++        return !this.items[3].isEmpty() && NativeCraftingOutput.handleLoom(this.user, this, this.selectedPattern,
++                this.items[3], revision, action, button, this::refreshOutput);
 +    }
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/LoomPatterns.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/LoomPatterns.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..167bffee514e334948e2dd861d9e6f05f517f6a3
+index 0000000000000000000000000000000000000000..6adc5a3c4697d8bc6c22db7e4eeee04508d321ca
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/LoomPatterns.java
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,100 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -346,7 +408,7 @@ index 0000000000000000000000000000000000000000..167bffee514e334948e2dd861d9e6f05
 +    }
 +
 +    static String material(final String identifier) {
-+        return MATERIALS.get(identifier);
++        return identifier == null ? null : MATERIALS.get(identifier);
 +    }
 +
 +    static String button(final int button, final CompoundTag registry, final IntArrayTag choices,
@@ -387,11 +449,10 @@ index 0000000000000000000000000000000000000000..167bffee514e334948e2dd861d9e6f05
 +        }
 +        final ListTag<CompoundTag> patterns = existing == null ? new ListTag<>(CompoundTag.class) : existing;
 +        final CompoundTag layer = new CompoundTag();
-+        layer.putString("Pattern", pattern);
 +        layer.putInt("Color", color.bedrockId());
++        layer.putString("Pattern", pattern);
 +        patterns.add(layer);
 +        tag.put("Patterns", patterns);
-+        tag.putInt("Type", 0);
 +        final BedrockItem result = banner.copy();
 +        result.setAmount(1);
 +        result.setNetId(null);
@@ -683,6 +744,59 @@ index 31cbc8e5bd508058aeb2d93220d39268b51b35b9..65e298134ca89eacdbf0eaa97c0ababd
 -    }
 -
  }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
+index 6b892ac7b4c6ec14a59a2d7268029b80f997480c..8b4edaeabfd7510cbf433cf6561398d9402e041d 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
+@@ -175,12 +175,24 @@ public class InventoryRequestTracker extends StoredObject {
+ 
+     private static boolean craftingRequest(final ItemStackRequestInfo request) {
+         final var actions = request.actions();
++        if (actions.size() >= 5 && actions.getFirst() instanceof ItemStackRequestAction.CraftLoomAction loom) {
++            return actions.get(1) instanceof ItemStackRequestAction.CraftResultsDeprecatedAction results
++                    && results.timesCrafted() == 1 && results.resultItems().size() == 1
++                    && results.resultItems().getFirst().amount() == loom.timesCrafted()
++                    && actions.get(2) instanceof ItemStackRequestAction.ConsumeAction banner
++                    && banner.item().container().name() == ContainerEnumName.LoomInputContainer
++                    && banner.item().slot() == 9 && banner.count() == loom.timesCrafted()
++                    && actions.get(3) instanceof ItemStackRequestAction.ConsumeAction dye
++                    && dye.item().container().name() == ContainerEnumName.LoomDyeContainer
++                    && dye.item().slot() == 10 && dye.count() == loom.timesCrafted()
++                    && workstationTransfers(request, 4);
++        }
+         if (actions.size() < 3 || !(actions.getFirst() instanceof ItemStackRequestAction.CraftRecipeAction)) {
+             return false;
+         }
+         if (actions.get(1) instanceof ItemStackRequestAction.ConsumeAction consume) {
+             return consume.item().container().name() == ContainerEnumName.StonecutterInputContainer
+-                    && consume.item().slot() == 3 && stonecutterTransfers(request);
++                    && consume.item().slot() == 3 && workstationTransfers(request, 2);
+         }
+         if (actions.size() < 4 || !(actions.get(1) instanceof ItemStackRequestAction.CraftResultsDeprecatedAction results)
+                 || results.resultItems().isEmpty()) {
+@@ -227,18 +239,18 @@ public class InventoryRequestTracker extends StoredObject {
+         return consumed && transferred;
+     }
+ 
+-    private static boolean stonecutterTransfers(final ItemStackRequestInfo request) {
++    private static boolean workstationTransfers(final ItemStackRequestInfo request, final int firstTransfer) {
+         final var actions = request.actions();
+-        for (int index = 2; index < actions.size(); index++) {
++        for (int index = firstTransfer; index < actions.size(); index++) {
+             final ItemStackRequestSlotInfo source;
+             if (actions.get(index) instanceof ItemStackRequestAction.PlaceAction place
+                     && place.destination().container().name() == ContainerEnumName.CombinedHotbarAndInventoryContainer) {
+                 source = place.source();
+-            } else if (actions.size() == 3 && actions.get(index) instanceof ItemStackRequestAction.TakeAction take
++            } else if (actions.size() == firstTransfer + 1 && actions.get(index) instanceof ItemStackRequestAction.TakeAction take
+                     && (take.destination().container().name() == ContainerEnumName.CursorContainer
+                     || take.destination().container().name() == ContainerEnumName.HotbarContainer)) {
+                 source = take.source();
+-            } else if (actions.size() == 3 && actions.get(index) instanceof ItemStackRequestAction.DropAction drop) {
++            } else if (actions.size() == firstTransfer + 1 && actions.get(index) instanceof ItemStackRequestAction.DropAction drop) {
+                 source = drop.item();
+             } else {
+                 return false;
 diff --git a/src/main/resources/assets/viabedrock/data/custom/block_tags.json b/src/main/resources/assets/viabedrock/data/custom/block_tags.json
 index a02f9294f9ce119912556a79e320c8212f08c363..fa60824cc76eaacdee25338fe51b251c305f385c 100644
 --- a/src/main/resources/assets/viabedrock/data/custom/block_tags.json
@@ -1517,10 +1631,10 @@ y&1Na;HkO8MEE`XqO;vT>8)pvdA_=YWbKNr9it8>3-=p9e0RI4@seHJ<s{sJ0oc}@q
 
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/container/block/LoomPatternsTest.java b/src/test/java/net/raphimc/viabedrock/api/model/container/block/LoomPatternsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2801f10a726ab96d2e600cd3e5ffabfd74c733c2
+index 0000000000000000000000000000000000000000..10d8c5eabe87c06bff47a732dec6b79e6b9ce783
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/container/block/LoomPatternsTest.java
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,161 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1546,11 +1660,7 @@ index 0000000000000000000000000000000000000000..2801f10a726ab96d2e600cd3e5ffabfd
 +import com.viaversion.nbt.tag.IntArrayTag;
 +import com.viaversion.nbt.tag.ListTag;
 +import net.raphimc.viabedrock.protocol.data.enums.DyeColor;
-+import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
-+import net.raphimc.viabedrock.protocol.model.FullContainerName;
-+import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
-+import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestSlotInfo;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemDataRewriter;
 +import org.junit.jupiter.api.Test;
 +import com.viaversion.viaversion.libs.gson.JsonParser;
@@ -1624,31 +1734,6 @@ index 0000000000000000000000000000000000000000..2801f10a726ab96d2e600cd3e5ffabfd
 +        tag.putInt("Type", 1);
 +        assertTrue(LoomPatterns.result(banner, DyeColor.RED, "hh").isEmpty());
 +        assertTrue(LoomPatterns.result(BedrockItem.empty(), DyeColor.RED, "hh").isEmpty());
-+    }
-+
-+    @Test
-+    void craftConsumesInputsAndPlacesCreatedOutputWithoutConsumingTheMaterial() {
-+        final var banner = new BedrockItem(24);
-+        banner.setNetId(101);
-+        final var dye = new BedrockItem(25);
-+        dye.setNetId(102);
-+        final var result = LoomPatterns.result(banner, DyeColor.RED, "cre");
-+        final var destination = new ItemStackRequestSlotInfo(new FullContainerName(ContainerEnumName.CursorContainer, null), (byte) 0, 0);
-+        final var actions = LoomContainer.resultActions("cre", banner, dye, result, -7, destination);
-+        assertEquals(5, actions.size());
-+        assertEquals(1, assertInstanceOf(ItemStackRequestAction.CraftLoomAction.class, actions.get(0)).timesCrafted());
-+        assertEquals(result, assertInstanceOf(ItemStackRequestAction.CraftResultsDeprecatedAction.class, actions.get(1)).resultItems().get(0));
-+        final var consumeBanner = assertInstanceOf(ItemStackRequestAction.ConsumeAction.class, actions.get(2));
-+        assertEquals(101, consumeBanner.item().stackNetworkId());
-+        assertEquals(9, consumeBanner.item().slot());
-+        final var consumeDye = assertInstanceOf(ItemStackRequestAction.ConsumeAction.class, actions.get(3));
-+        assertEquals(102, consumeDye.item().stackNetworkId());
-+        assertEquals(10, consumeDye.item().slot());
-+        final var place = assertInstanceOf(ItemStackRequestAction.PlaceAction.class, actions.get(4));
-+        assertEquals(ContainerEnumName.CreatedOutputContainer, place.source().container().name());
-+        assertEquals(-7, place.source().stackNetworkId());
-+        assertEquals(50, place.source().slot());
-+        assertEquals(destination, place.destination());
 +    }
 +
 +    @Test
@@ -1881,6 +1966,200 @@ index 0000000000000000000000000000000000000000..fab05279642e2ab7c33df65cf06bc454
 +        layers.add(top);
 +        tag.put("Patterns", layers);
 +        return tag;
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/LoomRequestTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/LoomRequestTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ce54a5c64174d0eea4742665d4f1b376a14be27
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/LoomRequestTest.java
+@@ -0,0 +1,188 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import net.raphimc.viabedrock.api.model.container.block.LoomContainer;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
++import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class LoomRequestTest {
++
++    private final UserConnection user = mock(UserConnection.class);
++    private final InventoryTracker inventory = new InventoryTracker(this.user);
++    private final InventoryRequestTracker requests = new InventoryRequestTracker(this.user);
++    private final LoomContainer menu = new LoomContainer(this.user, (byte) 6, null, null);
++    private MockedStatic<PacketFactory> packets;
++
++    @BeforeEach
++    void open() {
++        this.packets = mockStatic(PacketFactory.class);
++        final var items = mock(ItemRewriter.class);
++        when(this.user.get(InventoryTracker.class)).thenReturn(this.inventory);
++        when(this.user.get(InventoryRequestTracker.class)).thenReturn(this.requests);
++        when(this.user.get(ItemRewriter.class)).thenReturn(items);
++        final var ids = List.of("", "minecraft:banner", "minecraft:red_dye", "minecraft:flower_banner_pattern", "minecraft:stone", "minecraft:lime_dye");
++        when(items.itemIdentifier(any())).thenAnswer(call -> {
++            final int id = call.getArgument(0, BedrockItem.class).identifier();
++            return id > 0 && id < ids.size() ? ids.get(id) : null;
++        });
++        when(items.maxStackSize(any(BedrockItem.class))).thenAnswer(call -> call.getArgument(0, BedrockItem.class).identifier() == 1 ? 16 : 64);
++        when(items.canMerge(any(), any())).thenAnswer(call -> !call.getArgument(0, BedrockItem.class).isDifferent(call.getArgument(1)));
++        this.inventory.setCurrentContainer(this.menu);
++    }
++
++    @AfterEach
++    void close() {
++        this.packets.close();
++    }
++
++    @Test
++    void shiftingAnotherDyeMovesItToTheHotbarWithoutReplacingTheActiveColor() {
++        this.prepare(6, 2);
++        final var player = this.inventory.getInventoryContainer();
++        player.setItem(9, stack(5, 4, 33));
++        assertTrue(this.menu.handleClick(0, (short) 4, (byte) 0, ContainerInput.QUICK_MOVE));
++        assertTrue(player.getItem(9).isEmpty());
++        assertEquals(5, player.getItem(0).identifier());
++        assertEquals(4, player.getItem(0).amount());
++        assertEquals(2, this.menu.getItem(10).identifier());
++        assertEquals(2, this.menu.getItem(10).amount());
++    }
++
++    @Test
++    void shiftClickFillsMatchingStacksBeforeEmptySlots() {
++        this.prepare(8, 8);
++        final var player = this.inventory.getInventoryContainer();
++        final var previous = this.menu.getItem(50).copy();
++        previous.setAmount(13);
++        previous.setNetId(41);
++        player.setItem(5, previous);
++        assertTrue(this.menu.handleClick(0, (short) 3, (byte) 0, ContainerInput.QUICK_MOVE));
++        final var actions = this.requests.getRequest(-3).requestInfo().actions();
++        assertEquals(new ItemStackRequestAction.CraftLoomAction("flo", 8), actions.getFirst());
++        final var merge = assertInstanceOf(ItemStackRequestAction.PlaceAction.class, actions.get(4));
++        assertEquals(3, merge.count());
++        assertEquals(player.requestSlotInfo(5, 41), merge.destination());
++        final var place = assertInstanceOf(ItemStackRequestAction.PlaceAction.class, actions.get(5));
++        assertEquals(5, place.count());
++        assertEquals(player.requestSlotInfo(0, 0), place.destination());
++        assertEquals(merge.source(), place.source());
++        assertEquals(16, player.getItem(5).amount());
++        assertEquals(5, player.getItem(0).amount());
++    }
++
++    @Test
++    void shiftClickStopsWhenTheDyeRunsOut() {
++        this.prepare(5, 3);
++        assertTrue(this.menu.handleClick(0, (short) 3, (byte) 0, ContainerInput.QUICK_MOVE));
++        final var request = this.requests.getRequest(-3).requestInfo();
++        final var actions = request.actions();
++        assertEquals(5, actions.size());
++        assertEquals(new ItemStackRequestAction.CraftLoomAction("flo", 3), actions.getFirst());
++        final var results = assertInstanceOf(ItemStackRequestAction.CraftResultsDeprecatedAction.class, actions.get(1));
++        assertEquals(1, results.timesCrafted());
++        final var output = results.resultItems().getFirst();
++        assertEquals(3, output.amount());
++        assertFalse(output.tag().contains("Type"));
++        assertEquals("flo", output.tag().getListTag("Patterns", CompoundTag.class).get(0).getString("Pattern"));
++        assertEquals(new ItemStackRequestAction.ConsumeAction(3, this.menu.requestSlotInfo(9, 21)), actions.get(2));
++        assertEquals(new ItemStackRequestAction.ConsumeAction(3, this.menu.requestSlotInfo(10, 22)), actions.get(3));
++        final var player = this.inventory.getInventoryContainer();
++        final var place = assertInstanceOf(ItemStackRequestAction.PlaceAction.class, actions.getLast());
++        assertEquals(3, place.count());
++        assertEquals(request.requestId(), place.source().stackNetworkId());
++        assertEquals(player.requestSlotInfo(0, 0), place.destination());
++        assertEquals(3, player.getItem(0).amount());
++        assertEquals(2, this.menu.getItem(9).amount());
++        assertTrue(this.menu.getItem(10).isEmpty());
++        assertEquals(23, this.menu.getItem(11).netId());
++        assertTrue(this.menu.getItem(50).isEmpty());
++    }
++
++    @Test
++    void rightClickStacksBannersOnTheCursorAndKeepsThePreview() {
++        this.prepare(3, 3);
++        final var cursor = this.inventory.getHudContainer();
++        final var banner = this.menu.getItem(50).copy();
++        banner.setNetId(18);
++        cursor.setItem(0, banner);
++        assertTrue(this.menu.handleClick(0, (short) 3, (byte) 1, ContainerInput.PICKUP));
++        final var actions = this.requests.getRequest(-3).requestInfo().actions();
++        final var take = assertInstanceOf(ItemStackRequestAction.TakeAction.class, actions.getLast());
++        assertEquals(cursor.requestSlotInfo(0, 18), take.destination());
++        assertEquals(2, cursor.getItem(0).amount());
++        assertEquals(2, this.menu.getItem(10).amount());
++        assertEquals(1, this.menu.getItem(50).amount());
++    }
++
++    @Test
++    void numberKeyOnlyTakesBannersThatFitTheChosenSlot() {
++        this.prepare(3, 3);
++        final var player = this.inventory.getInventoryContainer();
++        player.setItem(3, stack(4, 1, 24));
++        assertFalse(this.menu.handleClick(0, (short) 3, (byte) 3, ContainerInput.SWAP));
++        assertFalse(this.requests.hasPending());
++        assertEquals(3, this.menu.getItem(9).amount());
++        assertTrue(this.menu.handleClick(0, (short) 3, (byte) 4, ContainerInput.SWAP));
++        final var actions = this.requests.getRequest(-3).requestInfo().actions();
++        final var take = assertInstanceOf(ItemStackRequestAction.TakeAction.class, actions.getLast());
++        assertEquals(player.takeSlotInfo(4, 0), take.destination());
++        assertEquals(1, player.getItem(4).amount());
++        assertEquals(2, this.menu.getItem(9).amount());
++    }
++
++    @Test
++    void wrongSlotTransfersAndStaleCraftsLeaveTheInputsAlone() {
++        this.prepare(2, 2);
++        assertFalse(this.menu.canPlaceItem(10, stack(1, 1, 31), 1));
++        assertFalse(this.menu.canPlaceItem(11, stack(35, 1, 32), 1));
++        assertFalse(this.menu.canTakeItem(50, 1));
++        this.menu.setItem(10, stack(2, 2, 0));
++        assertFalse(this.menu.handleClick(0, (short) 3, (byte) 0, ContainerInput.PICKUP));
++        assertFalse(this.requests.hasPending());
++        assertEquals(2, this.menu.getItem(9).amount());
++    }
++
++    private void prepare(final int banners, final int dyes) {
++        this.menu.setItem(9, stack(1, banners, 21));
++        this.menu.setItem(10, stack(2, dyes, 22));
++        this.menu.setItem(11, stack(3, 1, 23));
++    }
++
++    private static BedrockItem stack(final int id, final int amount, final int netId) {
++        final var item = new BedrockItem(id);
++        item.setAmount(amount);
++        item.setNetId(netId);
++        return item;
 +    }
 +
 +}
