@@ -76,6 +76,15 @@ test("release notes lead with player downloads and fold developer libraries away
   expect(text.slice(0, libraries)).not.toContain("ViaBedrock-0.0.32-StackAnvil.jar");
 });
 
+test("developer links identify the checked-out source and publishing run", () => {
+  const input = example();
+  const commit = "a".repeat(40);
+  const generated = releaseNotes({ ...input, source: { repository: "StackAnvil/patches", commit, runId: "123" } });
+  expect(generated).toContain(`https://github.com/StackAnvil/patches/commit/${commit}`);
+  expect(generated).toContain("https://github.com/StackAnvil/patches/actions/runs/123");
+  expect(releaseNotes(input)).not.toContain("/actions/runs/");
+});
+
 test("each project patch list folds into a counted details block", () => {
   const text = releasePatchList(example());
   expect(text).toContain("<summary><strong>ViaBedrock</strong> · 3 patches</summary>");

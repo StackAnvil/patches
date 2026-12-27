@@ -37,6 +37,7 @@ export interface ReleaseNotesInput {
   tag: string;
   minecraft: string;
   bedrock: string;
+  source?: { repository: string; commit: string; runId?: string | undefined };
   comparison?: { tag: string; url: string; diff: string } | undefined;
   loader: string;
   downloads: Record<ReleaseDownloadId, ReleaseDownload>;
@@ -132,6 +133,7 @@ export function releaseNotes({
   downloads,
   viaFabricPlus,
   projects,
+  source,
   comparison,
 }: ReleaseNotesInput): string {
   const asset = (file: string) => new URL(file, downloads.modpack.url).href;
@@ -180,6 +182,12 @@ export function releaseNotes({
     `- ${fileLink(downloads.viabedrock)} translates the Bedrock protocol.`,
     `- ${fileLink(downloads.cubeconverter)} converts Bedrock resource packs.`,
     "",
+    ...(source
+      ? [
+          `Source [${source.commit.slice(0, 12)}](https://github.com/${source.repository}/commit/${source.commit})${source.runId ? ` · [Release workflow](https://github.com/${source.repository}/actions/runs/${source.runId})` : ""}`,
+          "",
+        ]
+      : []),
     `ViaFabricPlus comes from [Jenkins build #${viaFabricPlus.build}](https://ci.viaversion.com/job/ViaFabricPlus/${viaFabricPlus.build}/) at [\`${viaFabricPlus.commit.slice(0, 12)}\`](https://github.com/ViaVersion/ViaFabricPlus/commit/${viaFabricPlus.commit}). StackAnvil is independent of ViaVersion.`,
     "",
     "</details>",
@@ -284,6 +292,7 @@ async function main(): Promise<void> {
   const notes = releaseNotes({
     tag,
     bedrock: await pinnedBedrockRelease(),
+    source: { repository, commit, runId: process.env["GITHUB_RUN_ID"] },
     comparison: await patchComparison(repository, tag),
     minecraft: pack.minecraft,
     loader: pack.loader,

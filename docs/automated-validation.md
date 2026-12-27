@@ -132,6 +132,15 @@ The release workflow uses this profile before publication.
 Release preparation requires successful evidence for the exact source revision and artifact set.
 It rejects missing checks, changed commands, dirty source, incomplete runs, and mismatched JAR or manifest checksums.
 The release includes `validation.json` and `validation.md` beside its downloads.
+The CubeConverter build records each supporting library with the SHA-256
+checksums of its JAR and POM. Release preparation checks both files against
+the validated manifest and publishes the library JARs for Maven. The POMs
+stay in the workflow bundle. Players only need the listed client downloads.
+
+Release notes link to the source commit and the workflow run. Match these
+to the tag and to the revision in `validation.json` before you retry a
+failed publication.
+
 The modpack is rebuilt from the verified client JARs during release preparation.
 
 The download instructions use the modpack's Minecraft and Fabric versions,

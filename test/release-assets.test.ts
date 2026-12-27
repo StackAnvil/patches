@@ -44,10 +44,26 @@ test("release bundles verified client JARs and ignores stale launcher archives a
     const pack = `StackAnvil-${javaTarget.minecraft}-v0.0.123.mrpack`;
     await writeFile(join(artifacts, "modpack", pack), "Stale pack");
 
+    const modulesDir = join(artifacts, "cubeconverter", "maven");
+    const releaseModule = "molang-1-StackAnvil.0.0.123.jar";
+    const modulePom = releaseModule.replace(/\.jar$/u, ".pom");
+    const moduleManifest = join(artifacts, "cubeconverter", "manifest.json");
+    const original = JSON.parse(await readFile(moduleManifest, "utf8"));
+    const helper = {
+      name: "molang",
+      file: releaseModule,
+      sha256: createHash("sha256").update("module").digest("hex"),
+      pomSha256: createHash("sha256").update("module POM").digest("hex"),
+    };
+    await mkdir(modulesDir);
+    await writeFile(join(modulesDir, releaseModule), "module");
+    await writeFile(join(modulesDir, modulePom), "module POM");
+    await writeFile(moduleManifest, JSON.stringify({ ...original, auxiliaryArtifacts: [helper] }));
+
     const released = await prepareReleaseAssets(artifacts, output, projects, pin);
     expect(new Set(released)).toEqual(new Set([
       "viafabricplus-manifest.json", "viafabricplus-bedrock-manifest.json", `ViaFabricPlus-${pin.version}.jar`,
-      ...projects.map((project) => `${project}-1-StackAnvil.0.0.123.jar`), companionJar, pack,
+      ...projects.map((project) => `${project}-1-StackAnvil.0.0.123.jar`), companionJar, pack, releaseModule,
     ]));
     expect(new Set(await readdir(output))).toEqual(new Set(released));
     for (const project of ["viafabricplus", "viafabricplus-bedrock", companionProject]) {
@@ -76,6 +92,20 @@ test("release bundles verified client JARs and ignores stale launcher archives a
     expect(JSON.parse(await readFile(join(output, "validation.json"), "utf8"))).toEqual(evidence);
     await expect(prepareValidatedRelease(artifacts, output, "stale-revision", projects, pin)).rejects.toThrow();
     expect(new Set(await readdir(output))).toEqual(new Set(validated));
+
+    expect(await readFile(join(output, releaseModule), "utf8")).toBe("module");
+    await writeFile(join(modulesDir, releaseModule), "wrong build");
+    await expect(prepareValidatedRelease(artifacts, output, evidence.revision, projects, pin)).rejects.toThrow(/checksum/i);
+    await writeFile(join(modulesDir, releaseModule), "module");
+    await writeFile(join(modulesDir, modulePom), "wrong POM");
+    await expect(prepareValidatedRelease(artifacts, output, evidence.revision, projects, pin)).rejects.toThrow(/checksum/i);
+    await writeFile(join(modulesDir, modulePom), "module POM");
+    await writeFile(moduleManifest, JSON.stringify({ ...original, auxiliaryArtifacts: [{ ...helper, file: "molang-1-StackAnvil.0.0.122.jar" }] }));
+    await expect(prepareReleaseAssets(artifacts, output, projects, pin)).rejects.toThrow(/module/i);
+    await writeFile(moduleManifest, JSON.stringify({ ...original, auxiliaryArtifacts: [helper, helper] }));
+    await expect(prepareReleaseAssets(artifacts, output, projects, pin)).rejects.toThrow(/duplicate/i);
+    await writeFile(moduleManifest, JSON.stringify(original));
+    expect(await prepareReleaseAssets(artifacts, output, projects, pin)).not.toContain(releaseModule);
 
     const pinnedManifestFile = join(artifacts, "viafabricplus", "manifest.json");
     const pinnedManifest = JSON.parse(await readFile(pinnedManifestFile, "utf8")) as { jenkinsBuild: number };
