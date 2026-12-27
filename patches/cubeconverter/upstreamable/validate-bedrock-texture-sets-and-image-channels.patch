@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 08:54:54 +0100
+Subject: [PATCH] fix(resources): validate Bedrock texture sets and image
+ channels
+
+Resolve image references relative to the defining file, even for
+names starting with textures/. Preserve source channel counts when
+expanding TGA pixels to ARGB. Validate each use of a shared image
+against its own layer so a synthetic alpha channel cannot stand in
+for subsurface data.
+
+Use the 1.16.100 and 1.21.30 texture set schemas. Reject conflicting
+layers and unknown fields. Decode ARGB hex and RGBA arrays to the
+same representation. Bedrock 1.26.70.3 reads integers as clamped
+bytes and defaults floating-point tokens to 255. Its two schemas
+require an image name for heightmaps even though the texture set
+guide also describes a uniform height.
+
+Checked versioned material packs in the client and traced the two
+schema registrations and the paired layer checks with REA.
+
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/TextureSet.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/TextureSet.java
+index 919fb3c06ad295ce181e4b5e3c54fec260150822..83484cd9f2988ad46e3847114034bd09ee1e1570 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/TextureSet.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/TextureSet.java
+@@ -7,11 +7,11 @@ import net.pistonmaster.cubeconverter.codec.JsonInput;
+ 
+ import java.util.ArrayList;
+ import java.util.List;
++import java.util.Set;
+ 
+-import static net.pistonmaster.cubeconverter.codec.JsonCodecs.INT;
+ import static net.pistonmaster.cubeconverter.codec.JsonCodecs.STRING;
+ 
+-/** Authored texture channels. Uniform values retain the on-disk channel order. */
++/** Authored texture channels. Four-channel uniforms use RGBA order for both hex strings and arrays. */
+ public record TextureSet(Channel color, Channel normal, Channel heightmap, Channel metalnessEmissiveRoughness,
+                          Channel metalnessEmissiveRoughnessSubsurface) {
+     public sealed interface Channel permits Image, Uniform {}
+@@ -20,35 +20,55 @@ public record TextureSet(Channel color, Channel normal, Channel heightmap, Chann
+         public Uniform { channels = List.copyOf(channels); }
+     }
+ 
+-    private static final JsonDecoder<Integer> BYTE = INT.range(0, 255);
++    private static final String MER = "metalness_emissive_roughness";
++    private static final String MERS = "metalness_emissive_roughness_subsurface";
++    private static final Set<String> LAYERS = Set.of("color", "normal", "heightmap", MER, MERS);
++    private static final JsonDecoder<Integer> BYTE = in -> {
++        if (!(in.required() instanceof JsonPrimitive value)) throw in.expected("channel value");
++        if (value.isBoolean()) return value.getAsBoolean() ? 1 : 0;
++        if (!value.isNumber()) throw in.expected("numeric channel");
++        // Bedrock defaults floating-point tokens to 255, including whole values written as 20.0.
++        String token = value.getAsString();
++        if (token.indexOf('.') >= 0 || token.indexOf('e') >= 0 || token.indexOf('E') >= 0) return 255;
++        return Math.max(0, Math.min(255, (int) value.getAsDouble()));
++    };
+ 
+     private static JsonDecoder<Channel> channel(int size) {
+         return in -> {
+             if (in.required() instanceof JsonPrimitive p && p.isString()) {
+                 String text = STRING.decode(in);
+-                if (!text.startsWith("#")) {
+-                    if (text.isEmpty()) throw in.expected("texture name");
+-                    return new Image(text);
+-                }
++                if (!text.startsWith("#")) return new Image(text);
+                 if (size == 0 || text.length() != 1 + 2 * size || !text.substring(1).matches("[a-fA-F0-9]+"))
+                     throw in.expected(size + " hexadecimal channels");
+                 var channels = new ArrayList<Integer>(size);
+                 for (int i = 1; i < text.length(); i += 2)
+                     channels.add(Integer.parseInt(text.substring(i, i + 2), 16));
++                // The fourth component comes first in eight-digit hexadecimal values.
++                if (size == 4) channels.add(channels.remove(0));
+                 return new Uniform(channels);
+             }
+             if (size == 0) throw in.expected("image name");
+-            if (size == 1 && in.value().isJsonPrimitive()) return new Uniform(List.of(BYTE.decode(in)));
+             return new Uniform(BYTE.listOfSize(size).decode(in));
+         };
+     }
+ 
+     public static final JsonDecoder<TextureSet> DECODER = root -> {
++        String version = root.get("format_version", STRING);
++        if (!version.equals("1.16.100") && !version.equals("1.21.30"))
++            throw root.field("format_version").expected("1.16.100 or 1.21.30");
++        for (String name : root.object().keySet()) {
++            if (!name.equals("format_version") && !name.equals("minecraft:texture_set"))
++                throw root.field(name).expected("texture set field");
++        }
+         JsonInput in = root.field("minecraft:texture_set");
++        for (String layer : in.object().keySet()) {
++            if (!LAYERS.contains(layer) || layer.equals(MERS) && version.equals("1.16.100"))
++                throw in.field(layer).expected("supported texture layer for " + version);
++        }
+         if (in.has("normal") && in.has("heightmap")) throw in.expected("either normal or heightmap");
++        if (in.has(MER) && in.has(MERS)) throw in.expected("either " + MER + " or " + MERS);
+         return new TextureSet(in.get("color", channel(4)), in.get("normal", channel(0), null),
+-                in.get("heightmap", channel(1), null), in.get("metalness_emissive_roughness", channel(3), null),
+-                in.get("metalness_emissive_roughness_subsurface", channel(4), null));
++                in.get("heightmap", channel(0), null), in.get(MER, channel(3), null), in.get(MERS, channel(4), null));
+     };
+ 
+     public static TextureSet read(JsonObject document) { return DECODER.decode(document); }
+@@ -70,9 +90,15 @@ public record TextureSet(Channel color, Channel normal, Channel heightmap, Chann
+         }
+ 
+         private static String imagePath(String path, Image image) {
+-            String name = image.name();
+             String directory = path.substring(0, path.lastIndexOf('/') + 1);
+-            return name.startsWith("textures/") ? name : directory + name;
++            String relative = image.name().replace('\\', '/');
++            if (relative.endsWith("/")) relative = relative.substring(0, relative.length() - 1);
++            String name = PackLayout.normalize(directory + relative);
++            // Do not let directory-backed packs resolve dot segments that are literal in archives.
++            if (name.endsWith("/") || name.contains("/./") || name.contains("/../")
++                    || name.endsWith("/.") || name.endsWith("/.."))
++                throw new IllegalArgumentException("Invalid relative texture " + image.name());
++            return name;
+         }
+     }
+ }
+diff --git a/image-io/src/main/java/net/pistonmaster/cubeconverter/image/PackImage.java b/image-io/src/main/java/net/pistonmaster/cubeconverter/image/PackImage.java
+index a29799f1331ee0f14bc870ffe7db663c4ab5aac7..5d1148d7bd3c1b927aac35f973594f8a19962d12 100644
+--- a/image-io/src/main/java/net/pistonmaster/cubeconverter/image/PackImage.java
++++ b/image-io/src/main/java/net/pistonmaster/cubeconverter/image/PackImage.java
+@@ -17,7 +17,6 @@
+  */
+ package net.pistonmaster.cubeconverter.image;
+ 
+-import net.pistonmaster.cubeconverter.resource.PackFiles;
+ import net.pistonmaster.cubeconverter.resource.TextureSet;
+ import net.pistonmaster.cubeconverter.resource.TgaTexture;
+ 
+@@ -56,7 +55,7 @@ public final class PackImage {
+     /** Classic rendering only needs color, even when a PBR channel is missing or corrupt. */
+     public static BufferedImage materialColor(TextureSet.Resolved set, long maxPixels) throws IOException {
+         if (set.definition().color() instanceof TextureSet.Image image)
+-            return materialImage(set.layer().files(), set.imagePath(image), 3, maxPixels);
++            return materialImage(set, image, 3, maxPixels);
+         var rgba = ((TextureSet.Uniform) set.definition().color()).channels();
+         var color = new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB);
+         color.setRGB(0, 0, rgba.get(3) << 24 | rgba.get(0) << 16 | rgba.get(1) << 8 | rgba.get(2));
+@@ -67,48 +66,54 @@ public final class PackImage {
+     public static Map<TextureSet.Image, BufferedImage> materialImages(TextureSet.Resolved set, long maxPixels) throws IOException {
+         var images = new LinkedHashMap<TextureSet.Image, BufferedImage>();
+         var definition = set.definition();
+-        for (var channel : new TextureSet.Channel[]{definition.color(), definition.normal(), definition.heightmap(),
+-                definition.metalnessEmissiveRoughness(), definition.metalnessEmissiveRoughnessSubsurface()}) {
+-            if (!(channel instanceof TextureSet.Image image)) continue;
+-            int min = channel == definition.heightmap() ? 1 : channel == definition.metalnessEmissiveRoughnessSubsurface() ? 4 : 3;
+-            images.put(image, materialImage(set.layer().files(), set.imagePath(image), min, maxPixels));
+-        }
++        loadLayer(images, set, definition.color(), 3, maxPixels);
++        loadLayer(images, set, definition.normal(), 3, maxPixels);
++        loadLayer(images, set, definition.heightmap(), 1, maxPixels);
++        loadLayer(images, set, definition.metalnessEmissiveRoughness(), 3, maxPixels);
++        loadLayer(images, set, definition.metalnessEmissiveRoughnessSubsurface(), 4, maxPixels);
+         return Map.copyOf(images);
+     }
+ 
+-    private static BufferedImage materialImage(PackFiles<byte[]> files, String name, int minChannels, long maxPixels) throws IOException {
+-        String path = files.resolveTexture(name);
+-        if (path == null) throw new IOException("Missing texture " + name);
++    private static void loadLayer(Map<TextureSet.Image, BufferedImage> images, TextureSet.Resolved set,
++                                  TextureSet.Channel channel, int minChannels, long maxPixels) throws IOException {
++        if (channel instanceof TextureSet.Image image)
++            images.put(image, materialImage(set, image, minChannels, maxPixels));
++    }
++
++    private static BufferedImage materialImage(TextureSet.Resolved set, TextureSet.Image image,
++                                               int minChannels, long maxPixels) throws IOException {
+         try {
+-            return decodeLayer(path, files.get(path), minChannels, maxPixels);
++            var texture = set.texture(image);
++            if (texture == null) throw new IOException("Missing texture " + set.imagePath(image));
++            return decodeLayer(texture.path(), texture.bytes(), minChannels, maxPixels);
+         } catch (IllegalArgumentException invalid) {
+-            throw new IOException("Invalid material image " + path, invalid);
++            throw new IOException("Invalid material image " + image.name(), invalid);
+         }
+     }
+ 
+     private static BufferedImage decodeLayer(String path, byte[] data, int minChannels, long maxPixels) throws IOException {
+         String format = format(path, data);
+         if (format == null) throw new IOException("Unknown image format for " + path);
+-        BufferedImage decoded = new PackImage(data, format, maxPixels).image();
+-        int channels = decoded.getColorModel().getNumComponents();
+-        // The TGA decoder expands both grayscale and color inputs to ARGB.
+-        if (format.equals("tga") && (data[2] == 3 || data[2] == 11)) channels = (data[16] & 255) / 8;
++        var decoded = new PackImage(data, format, maxPixels).decode();
++        int channels = decoded.channels();
+         if (minChannels == 1 ? channels != 1 : channels < minChannels || channels > 4)
+             throw new IOException("Invalid channel count for " + path);
+-        return decoded;
++        return decoded.image();
+     }
+ 
+     public synchronized BufferedImage image() throws IOException {
+-        if (image == null) image = decode();
++        if (image == null) image = decode().image();
+         return image;
+     }
+ 
+-    private BufferedImage decode() throws IOException {
++    private record Decoded(BufferedImage image, int channels) {}
++
++    private Decoded decode() throws IOException {
+         if ("tga".equals(format)) {
+             var texture = TgaTexture.read(bytes, maxPixels);
+             var result = new BufferedImage(texture.width(), texture.height(), BufferedImage.TYPE_INT_ARGB);
+             result.setRGB(0, 0, texture.width(), texture.height(), texture.argb(), 0, texture.width());
+-            return result;
++            return new Decoded(result, texture.channels());
+         }
+         try (var input = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {
+             var readers = ImageIO.getImageReaders(input);
+@@ -120,7 +125,8 @@ public final class PackImage {
+                 int height = reader.getHeight(0);
+                 if (width <= 0 || height <= 0 || (long) width * height > maxPixels)
+                     throw new IllegalArgumentException("Image dimensions " + width + "x" + height + " exceed the decoding limit");
+-                return reader.read(0);
++                var result = reader.read(0);
++                return new Decoded(result, result.getColorModel().getNumComponents());
+             } finally {
+                 reader.dispose();
+             }
+diff --git a/image-io/src/test/java/net/pistonmaster/cubeconverter/image/PackImageTest.java b/image-io/src/test/java/net/pistonmaster/cubeconverter/image/PackImageTest.java
+index b53513075e33a307cd38a9383a450482ab7aea35..eafe55dcde4fafef62a833d25afb05478588c98d 100644
+--- a/image-io/src/test/java/net/pistonmaster/cubeconverter/image/PackImageTest.java
++++ b/image-io/src/test/java/net/pistonmaster/cubeconverter/image/PackImageTest.java
+@@ -7,7 +7,10 @@ import org.junit.jupiter.api.Test;
+ 
+ import java.awt.image.BufferedImage;
+ import java.io.IOException;
++import java.nio.charset.StandardCharsets;
+ import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
+ 
+ import static org.junit.jupiter.api.Assertions.*;
+ 
+@@ -33,6 +36,11 @@ class PackImageTest {
+         assertThrows(IOException.class, () -> PackImage.materialImages(set, 1));
+         files.put("textures/normal.png", files.get("textures/color.png"));
+         assertNotNull(PackImage.materialImages(set, 1).get(color));
++
++        var badPath = new TextureSet.Resolved(new TextureSet(color, new TextureSet.Image("./normal"), null, null, null),
++                set.layer(), set.path());
++        assertNotNull(PackImage.materialColor(badPath, 1));
++        assertThrows(IOException.class, () -> PackImage.materialImages(badPath, 1));
+     }
+ 
+     @Test
+@@ -45,4 +53,47 @@ class PackImageTest {
+         assertEquals(0x80884422, image.image().getRGB(1, 0));
+         assertThrows(IllegalArgumentException.class, () -> new PackImage(bytes, "png", 1).image());
+     }
++
++    @Test
++    void hexadecimalArgbAndArrayRgbaProduceTheSameMaterialPixel() throws Exception {
++        for (String value : new String[]{"\"#8001aaFF\"", "[1,170,255,128]"}) {
++            var json = """
++                    {"format_version":"1.21.30","minecraft:texture_set":{"color":%s}}
++                    """.formatted(value);
++            var pack = new PackResources.Layer("pack", PackFiles.of(Map.of(
++                    "textures/tint.texture_set.json", json.getBytes(StandardCharsets.UTF_8))));
++            var set = new PackResources(List.of(pack), "1.26.70", problem -> fail(problem.toString())).textureSet("textures/tint");
++            assertEquals(0x8001aaff, PackImage.materialColor(set, 1).getRGB(0, 0));
++        }
++    }
++
++    @Test
++    void subsurfaceMapsRequireAnAuthoredAlphaChannelEvenWhenDecodedToArgb() throws Exception {
++        var files = new HashMap<String, byte[]>();
++        var definition = new TextureSet(new TextureSet.Uniform(List.of(0, 255, 255, 255)),
++                null, null, null, new TextureSet.Image("surface"));
++        var set = new TextureSet.Resolved(definition,
++                new PackResources.Layer("pack", PackFiles.of(files)), "textures/test.texture_set.json");
++        files.put("textures/surface.tga", new byte[]{0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 24, 32, 3, 2, 1});
++        assertThrows(IOException.class, () -> PackImage.materialImages(set, 1));
++        assertEquals(0xff00ffff, PackImage.materialColor(set, 1).getRGB(0, 0));
++        files.put("textures/surface.tga", new byte[]{0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 40, (byte) 128, 3, 2, 1, 4});
++        assertEquals(0x04010203, PackImage.materialImages(set, 1)
++                .get(new TextureSet.Image("surface")).getRGB(0, 0));
++    }
++
++    @Test
++    void sharingAnImageReferenceDoesNotSkipColorChannelValidation() throws Exception {
++        var image = new TextureSet.Image("shared");
++        var definition = new TextureSet(image, null, image, null, null);
++        var gray = new byte[]{0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 8, 32, 42};
++        var layer = new PackResources.Layer("pack", PackFiles.of(Map.of("textures/shared.tga", gray)));
++        var set = new TextureSet.Resolved(definition, layer, "textures/test.texture_set.json");
++        assertThrows(IOException.class, () -> PackImage.materialColor(set, 1));
++        assertThrows(IOException.class, () -> PackImage.materialImages(set, 1));
++
++        var white = new TextureSet.Uniform(List.of(255, 255, 255, 255));
++        var height = new TextureSet.Resolved(new TextureSet(white, null, image, null, null), layer, set.path());
++        assertEquals(0xff2a2a2a, PackImage.materialImages(height, 1).get(image).getRGB(0, 0));
++    }
+ }
+diff --git a/resources/src/main/java/net/pistonmaster/cubeconverter/resource/TgaTexture.java b/resources/src/main/java/net/pistonmaster/cubeconverter/resource/TgaTexture.java
+index ab4e8e8e086ec189c1652edb69ffd33775566180..392d6aefeec87cbd7ec2d211fc0d431ee8b662ed 100644
+--- a/resources/src/main/java/net/pistonmaster/cubeconverter/resource/TgaTexture.java
++++ b/resources/src/main/java/net/pistonmaster/cubeconverter/resource/TgaTexture.java
+@@ -27,17 +27,22 @@ public final class TgaTexture {
+ 
+     private final int width;
+     private final int height;
++    private final int channels;
+     private final int[] argb;
+ 
+-    private TgaTexture(int width, int height, int[] argb) {
++    private TgaTexture(int width, int height, int channels, int[] argb) {
+         this.width = width;
+         this.height = height;
++        this.channels = channels;
+         this.argb = argb;
+     }
+ 
+     public int width() { return width; }
+     public int height() { return height; }
+ 
++    /** Source channels per pixel, before conversion to ARGB. Indexed images use the palette depth. */
++    public int channels() { return channels; }
++
+     /** Caller-owned pixels, top row first, with eight bits per channel. */
+     public int[] argb() { return argb; }
+ 
+@@ -104,7 +109,9 @@ public final class TgaTexture {
+                 pixels[y * width + x] = color;
+             }
+         }
+-        return new TgaTexture(width, height, pixels);
++        final int depth = indexed ? unsigned(data[7]) : bitsPerPixel;
++        final int channels = grey || depth == 8 ? depth / 8 : depth == 32 ? 4 : 3;
++        return new TgaTexture(width, height, channels, pixels);
+     }
+ 
+     private static boolean supportedDepth(final int bits, final boolean grey) {
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceParityTest.java b/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceParityTest.java
+index eacef6559e86807167b8fbd1d9efda597d6ad952..1c83bd719293239f484b778a0d7ff5f26a8f5de9 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceParityTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/resource/ResourceParityTest.java
+@@ -60,7 +60,7 @@ class ResourceParityTest {
+     @Test void materialImagesStayWithTheirDefiningPack() {
+         var errors = new ArrayList<PackResources.Problem>();
+         var lower = layer(Map.of("textures/a.texture_set.json", bytes("""
+-                {"minecraft:texture_set":{"color":"a","metalness_emissive_roughness":"#ff0080"}}
++                {"format_version":"1.16.100","minecraft:texture_set":{"color":"a","metalness_emissive_roughness":"#ff0080"}}
+                 """), "textures/a.png", new byte[]{1}));
+         var upper = layer(Map.of("textures/a.tga", new byte[]{2}));
+         var resources = new PackResources(List.of(lower, upper), "1.26.70", errors::add);
+@@ -68,13 +68,15 @@ class ResourceParityTest {
+         assertArrayEquals(new byte[]{1}, set.texture((TextureSet.Image) set.definition().color()).bytes());
+         assertEquals(new TextureSet.Uniform(List.of(255, 0, 128)), set.definition().metalnessEmissiveRoughness());
+         assertTrue(errors.isEmpty());
+-        var incomplete = layer(Map.of("textures/a.texture_set.json", bytes("{\"minecraft:texture_set\":{\"color\":\"a\"}}")));
++        var incomplete = layer(Map.of("textures/a.texture_set.json", bytes("""
++                {"format_version":"1.16.100","minecraft:texture_set":{"color":"a"}}
++                """)));
+         resources = new PackResources(List.of(lower, incomplete), "1.26.70", errors::add);
+         assertNotNull(resources.textureSets().get("textures/a"));
+         assertNull(resources.textureSet("textures/a"));
+         assertEquals(1, errors.size());
+         assertThrows(CodecException.class, () -> TextureSet.read(PackJson.object("""
+-                {"minecraft:texture_set":{"color":"a","normal":"n","heightmap":"h"}}
++                {"format_version":"1.16.100","minecraft:texture_set":{"color":"a","normal":"n","heightmap":"h"}}
+                 """)));
+     }
+ 
+@@ -185,4 +187,75 @@ class ResourceParityTest {
+         rule.getAsJsonObject("geometry_part").addProperty("cube", -1);
+         assertThrows(CodecException.class, () -> BlockCulling.read(doc));
+     }
++
++    @Test void textureSetsRejectCompetingMaterialLayers() {
++        assertThrows(CodecException.class, () -> TextureSet.read(PackJson.object("""
++                {"format_version":"1.21.30","minecraft:texture_set":{"color":"a",
++                 "metalness_emissive_roughness":"mer","metalness_emissive_roughness_subsurface":"mers"}}
++                """)));
++    }
++
++    @Test void textureImageNamesResolveRelativeToTheDefinitionEvenWithATexturesPrefix() {
++        var pack = layer(Map.of("textures/entity/cyan.png", new byte[]{1},
++                "textures/entity/textures/entity/cyan.png", new byte[]{2}));
++        var image = new TextureSet.Image("textures/entity/cyan");
++        var set = new TextureSet.Resolved(new TextureSet(image, null, null, null, null), pack,
++                "textures/entity/test.texture_set.json");
++        assertArrayEquals(new byte[]{2}, set.texture(image).bytes());
++        assertArrayEquals(new byte[]{2}, set.texture(new TextureSet.Image("//textures\\entity///cyan/")).bytes());
++        assertArrayEquals(new byte[]{1}, set.texture(new TextureSet.Image("/cyan.png")).bytes());
++        assertThrows(IllegalArgumentException.class, () -> set.texture(new TextureSet.Image("cyan//")));
++        assertThrows(IllegalArgumentException.class, () -> set.texture(new TextureSet.Image("./cyan")));
++        assertThrows(IllegalArgumentException.class, () -> set.texture(new TextureSet.Image("../entity/cyan")));
++    }
++
++    @Test void materialFilesRequireARegisteredFormatAndItsSupportedLayers() {
++        for (String document : List.of(
++                "{\"minecraft:texture_set\":{\"color\":\"a\"}}",
++                """
++                {"format_version":"1.21.30","extra":{},"minecraft:texture_set":{"color":"a"}}
++                """,
++                """
++                {"format_version":"1.21.31","minecraft:texture_set":{"color":"a"}}
++                """,
++                """
++                {"format_version":"1.16.100","minecraft:texture_set":{
++                  "color":"a","metalness_emissive_roughness_subsurface":"mers"}}
++                """,
++                """
++                {"format_version":"1.21.30","minecraft:texture_set":{"color":"a","extra":"unknown"}}
++                """,
++                """
++                {"format_version":"1.21.30","minecraft:texture_set":{"color":"a","heightmap":3}}
++                """)) {
++            assertThrows(CodecException.class, () -> TextureSet.read(PackJson.object(document)), document);
++        }
++    }
++
++    @Test void materialChannelsClampNumbersAndKeepSingleChannelImageNames() {
++        var set = TextureSet.read(PackJson.object("""
++                {"format_version":"1.21.30","minecraft:texture_set":{
++                  "color":[-1,300,255,255],"heightmap":"height","metalness_emissive_roughness_subsurface":"surface"}}
++                """));
++        assertEquals(new TextureSet.Uniform(List.of(0, 255, 255, 255)), set.color());
++        assertEquals(new TextureSet.Image("height"), set.heightmap());
++        assertEquals(new TextureSet.Image("surface"), set.metalnessEmissiveRoughnessSubsurface());
++    }
++
++    @Test void fourChannelMaterialHexMovesTheLeadingChannelToTheEnd() {
++        var set = TextureSet.read(PackJson.object("""
++                {"format_version":"1.21.30","minecraft:texture_set":{
++                  "color":[0,1,2,3],"metalness_emissive_roughness_subsurface":"#04010203"}}
++                """));
++        assertEquals(new TextureSet.Uniform(List.of(1, 2, 3, 4)), set.metalnessEmissiveRoughnessSubsurface());
++    }
++
++    @Test void materialChannelsDistinguishIntegerAndFloatingPointTokens() {
++        var set = TextureSet.read(PackJson.object("""
++                {"format_version":"1.21.30","minecraft:texture_set":{
++                  "color":[20,20.0,0.5,-0.5],"metalness_emissive_roughness":[true,false,128]}}
++                """));
++        assertEquals(new TextureSet.Uniform(List.of(20, 255, 255, 255)), set.color());
++        assertEquals(new TextureSet.Uniform(List.of(1, 0, 128)), set.metalnessEmissiveRoughness());
++    }
+ }
