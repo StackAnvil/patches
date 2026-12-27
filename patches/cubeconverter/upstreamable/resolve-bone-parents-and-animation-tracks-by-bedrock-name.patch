@@ -6,18 +6,23 @@ Subject: [PATCH] fix(geometry): resolve bone parents and animation tracks by
 
 Resolve parent references against the full skeleton before export,
 including later declarations and mixed-case legacy self references.
-Keep declared names in the model. Bedrock 1.26.70.3 folds ASCII in
-bone names but addresses locators with their original spelling.
+When several declarations refer to the same bone, keep its original
+position in the list, apply new transform fields, append the cubes
+and retain the first definition of each locator. A link to an earlier
+declaration of the same bone must not create a cycle. Keep rejecting
+explicit cycles in a modern skeleton with distinct bones.
 
-Validate animation keys using the native reader's character set.
-Visit the original keys in lexical order, so multiple tracks can
-contribute to one bone even when the clip resets previous animation.
-Position scripts read the accumulated local pivot relative to the
-parent, or to (0, 24, 0) for root bones.
+Bedrock 1.26.70.3 folds ASCII in bone names but addresses locators
+with their original spelling. Validate animation keys using the
+native reader's character set. Visit the original keys in lexical
+order so multiple tracks can contribute to one bone even when the
+clip resets previous animation. Position scripts read the accumulated
+local pivot relative to the parent or to (0, 24, 0) for root bones.
 
-Checked the 1.26.70.3 client with mixed-case parent links,
-locator offsets, non-ASCII queries and overlapping tracks. REA confirmed the
-ASCII conversion and the animation reader's distinct key pattern.
+Checked the 1.26.70.3 client with mixed-case parent links, repeated
+declarations, inflation, locator offsets, non-ASCII queries and
+overlapping tracks. REA confirmed ASCII conversion, the cube reader's
+fallback to bone inflation and the animation reader's key pattern.
 
 diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/AnimationClip.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/animation/AnimationClip.java
 index c64fab440d7c106b21fa7c5a3ad0e7db13628346..60f02d7fba46800efa2bfadaa58ff187f3af5068 100644
@@ -101,10 +106,10 @@ index b5e4e455c7523b425eab7a738888ae0477302353..0010de1a2abc210b37f6922d55c42eb9
          if (arguments.size() != 2 || !(arguments.get(0) instanceof String name)) return 0;
          final Pivot pivot = pivots.get(name);
 diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParser.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParser.java
-index 1dbf3069aafcd82824286315e0c129dfc28a3907..5645a6cfb901ee1ec5a5e369905f197f228cd472 100644
+index 1dbf3069aafcd82824286315e0c129dfc28a3907..4f206ca7cae9dfc96b018e7ce41ff6a8582cac21 100644
 --- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParser.java
 +++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParser.java
-@@ -14,12 +14,14 @@ import net.pistonmaster.cubeconverter.model.element.Cube;
+@@ -14,12 +14,15 @@ import net.pistonmaster.cubeconverter.model.element.Cube;
  import net.pistonmaster.cubeconverter.model.element.ItemDisplayTransform;
  import net.pistonmaster.cubeconverter.model.impl.bedrock.BedrockGeometryModel;
  import net.pistonmaster.cubeconverter.resource.BedrockCodecs;
@@ -115,25 +120,73 @@ index 1dbf3069aafcd82824286315e0c129dfc28a3907..5645a6cfb901ee1ec5a5e369905f197f
  import net.pistonmaster.cubeconverter.util.element.Vec3;
  
  import java.util.ArrayList;
-+import java.util.HashMap;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
  import java.util.List;
  import java.util.Map;
  import java.util.function.Function;
-@@ -103,7 +105,13 @@ public class BedrockGeometryParser {
+@@ -103,14 +106,58 @@ public class BedrockGeometryParser {
              if (description.has(field)) model.visibleBounds().add(field, description.raw(field).deepCopy());
          }
          if (root.has("cape")) model.cape(root.text("cape"));
 -        for (var bone : new JsonInput(root.value(), id, root.context()).list("bones", BONE)) {
-+        // Preserve the spelling used for export, including when a parent is declared after its children.
-+        var bones = new JsonInput(root.value(), id, root.context()).list("bones", BONE);
-+        var names = new HashMap<String, String>();
-+        for (var bone : bones) names.put(BedrockNames.lowercase(bone.getName()), bone.getName());
-+        for (var bone : bones) {
-+            if (!bone.getParent().isEmpty())
-+                bone.setParent(names.getOrDefault(BedrockNames.lowercase(bone.getParent()), bone.getParent()));
-             // Legacy pufferfish names its root as its own parent. Modern hierarchies remain strict.
-             if (name.startsWith("geometry.") && bone.getName().equals(bone.getParent())) bone.setParent("");
+-            // Legacy pufferfish names its root as its own parent. Modern hierarchies remain strict.
+-            if (name.startsWith("geometry.") && bone.getName().equals(bone.getParent())) bone.setParent("");
++        var bones = new LinkedHashMap<String, JsonInput>();
++        var repeated = new HashSet<String>();
++        var input = new JsonInput(root.value(), id, root.context());
++        for (var entry : input.list("bones", in -> in)) {
++            String key = BedrockNames.lowercase(entry.get("name", JsonCodecs.TEXT));
++            var previous = bones.putIfAbsent(key, entry);
++            if (previous == null) continue;
++            // Detach only when a second declaration adds to this bone.
++            if (repeated.add(key)) {
++                previous = previous.withValue(previous.object().deepCopy());
++                bones.put(key, previous);
++            }
++            mergeBone(previous.object(), entry.object());
++        }
++        for (var entry : bones.entrySet()) {
++            var bone = BONE.decode(entry.getValue());
++            if (!bone.getParent().isEmpty()) {
++                var parent = bones.get(BedrockNames.lowercase(bone.getParent()));
++                if (parent != null) bone.setParent(parent.get("name", JsonCodecs.TEXT));
++            }
++            // Repeated declarations and the legacy pufferfish root can refer to themselves.
++            if (bone.getName().equals(bone.getParent())
++                    && (name.startsWith("geometry.") || repeated.contains(entry.getKey())))
++                bone.setParent("");
              model.bones().add(bone);
+         }
+         return model;
+     }
+ 
++    private static void mergeBone(JsonObject bone, JsonObject next) {
++        // Nonzero bone inflation also resizes previously accumulated cubes. Newly read cubes
++        // still take their own explicit values, including zero.
++        var inflate = (next.has("inflate") ? next : bone).get("inflate");
++        if (inflate != null && inflate.getAsFloat() != 0 && bone.get("cubes") instanceof JsonArray existing) {
++            for (var cube : existing) cube.getAsJsonObject().add("inflate", inflate);
++        }
++        for (var field : next.entrySet()) {
++            String key = field.getKey();
++            var value = field.getValue();
++            if (key.equals("cubes") && bone.get(key) instanceof JsonArray cubes && value instanceof JsonArray more) {
++                cubes.addAll(more.deepCopy());
++            } else if (key.equals("locators") && bone.get(key) instanceof JsonObject locators
++                    && value instanceof JsonObject points) {
++                for (var point : points.entrySet()) {
++                    if (!locators.has(point.getKey())) locators.add(point.getKey(), point.getValue());
++                }
++            } else {
++                bone.add(key, value.deepCopy());
++            }
++        }
++    }
++
+     private static final JsonDecoder<Bone> BONE = in -> {
+         var pivot = vector(in, "pivot");
+         var rotation = in.raw("rotation") instanceof JsonArray ? vector(in, "rotation") : Vec3.zero();
 diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ModelComposition.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ModelComposition.java
 index f8167f6589035dc43718c9c4fbbe8c353e786313..f794ec900bc6670d7df05762764f4552207f3bcc 100644
 --- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ModelComposition.java
@@ -463,11 +516,32 @@ index 4bc285937e7f82eb0a06f7cfbb72002072809aad..58db76b7b10c7f4c05882ade99b80c12
 +        }
 +    }
  }
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/converter/MultiItemTransformTest.java b/src/test/java/net/pistonmaster/cubeconverter/converter/MultiItemTransformTest.java
+index 5a897c74f5ec6fdc886b8609cb96aaa48379c19b..e4352be531ce32f990b9c4c3eaff0cd59d258015 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/converter/MultiItemTransformTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/converter/MultiItemTransformTest.java
+@@ -110,4 +110,16 @@ class MultiItemTransformTest {
+                 """, new Vector3f(3, 3, 0));
+         assertTrue(point.equals(new Vector3f(2, 4, 0), 0.0001F), point::toString);
+     }
++
++    @Test
++    void caseVariantsOfAnExistingParentDoNotCreateASelfReference() {
++        for (String parent : new String[]{"Head", "hEaD"}) {
++            var model = BedrockGeometryParser.parse("""
++                    {"format_version":"1.12.0","minecraft:geometry":[{"bones":[
++                      {"name":"Head"},{"name":"head","parent":"%s",
++                       "cubes":[{"origin":[0,0,0],"size":[2,2,2],"uv":[0,0]}]}]}]}
++                    """.formatted(parent)).get(0);
++            assertEquals(1, model.toJavaMultiItemModel("test").size());
++        }
++    }
+ }
 diff --git a/src/test/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParentTest.java b/src/test/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParentTest.java
-index 8cf4da432f0303a581c3ae0a3307610d1f79de5a..db676fcac3a258384ada89887ddcfef1b5f9f10d 100644
+index 8cf4da432f0303a581c3ae0a3307610d1f79de5a..5f8666fe0b4f3429a42fde182551fe7ed1593767 100644
 --- a/src/test/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParentTest.java
 +++ b/src/test/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParentTest.java
-@@ -20,4 +20,29 @@ class BedrockGeometryParentTest {
+@@ -20,4 +20,68 @@ class BedrockGeometryParentTest {
              assertEquals("root", bones.get(1).getParent());
          }
      }
@@ -495,5 +569,44 @@ index 8cf4da432f0303a581c3ae0a3307610d1f79de5a..db676fcac3a258384ada89887ddcfef1
 +                """).get(0);
 +        assertEquals("", model.bones().get(0).getParent());
 +        assertEquals("Base", model.bones().get(1).getParent());
++    }
++
++    @Test
++    void laterBoneDeclarationsOverrideOnlyTheTransformsTheySupply() {
++        var model = BedrockGeometryParser.parse("""
++                {"format_version":"1.12.0","minecraft:geometry":[{"bones":[
++                  {"name":"Head","pivot":[1,0,0],"rotation":[0,0,90]},
++                  {"name":"tip","parent":"hEaD"},
++                  {"name":"head","parent":"Head","pivot":[2,0,0]},
++                  {"name":"Arm","pivot":[3,0,0],"rotation":[0,0,90]},
++                  {"name":"Arm","rotation":[0,0,0]}]}]}
++                """).get(0);
++        assertEquals(3, model.bones().size());
++        var head = model.bones().get(0);
++        assertEquals(2, head.getPivot().getX());
++        assertEquals(90, head.getRotation().getZ());
++        assertEquals("", head.getParent());
++        assertEquals(head.getName(), model.bones().get(1).getParent());
++        assertEquals(3, model.bones().get(2).getPivot().getX());
++        assertEquals(0, model.bones().get(2).getRotation().getZ());
++    }
++
++    @Test
++    void repeatedModernBonesKeepBothShapesAndBothLocatorNames() {
++        var document = BedrockGeometryParser.document("""
++                {"format_version":"1.12.0","minecraft:geometry":[{"bones":[
++                  {"name":"Trial","cubes":[{"origin":[-5,0,0],"size":[1,1,1],"inflate":3}],"locators":{"one":[-5,0,0]}},
++                  {"name":"trial","reset":true,"cubes":[{"origin":[4,0,0],"size":[1,1,1],"inflate":3}],
++                   "inflate":2,"locators":{"two":[5,0,0],"one":[8,0,0]}}]}]}
++                """);
++        var original = document.deepCopy();
++        var bone = BedrockGeometryParser.parse(document).get(0).bones().get(0);
++        assertEquals(2, bone.getCubes().size());
++        assertEquals(2, bone.getCubes().get(0).getInflate());
++        assertEquals(3, bone.getCubes().get(1).getInflate());
++        var locators = bone.getGeometry().locators();
++        assertEquals(-5, locators.get("one").offset().getX());
++        assertEquals(5, locators.get("two").offset().getX());
++        assertEquals(original, document);
 +    }
  }
