@@ -13,12 +13,20 @@ The Java emitter supplies motion, sprite and lifetime. Skip looping
 and non-point shapes, transparency and expressions that require the
 Bedrock runtime. Bound the count to the existing 2000 particle cap.
 
+Protocol 2259 SpawnParticleEffect names a client-side effect. A CubeCraft
+replay sent seven coin trail bursts with a one-block point offset and
+a textured billboard, but no color component. Honor Java mappings and
+the native receiver first. Otherwise project accepted bursts in every
+presentation, including Java feel. Take one bounded alpha-weighted color
+sample from the first sprite as a dust approximation. Keep expression
+offsets and animated UV origins out of this static projection.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ParticleDefinitions.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ParticleDefinitions.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0cdbd5a25735c564e0b5c22dd958990b179289e7
+index 0000000000000000000000000000000000000000..8536d010d138a1f9504f38cc67b95a68bbf329d5
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/definition/ParticleDefinitions.java
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,208 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -40,12 +48,19 @@ index 0000000000000000000000000000000000000000..0cdbd5a25735c564e0b5c22dd958990b
 +
 +import com.viaversion.viaversion.libs.gson.JsonElement;
 +import com.viaversion.viaversion.libs.gson.JsonObject;
++import net.pistonmaster.cubeconverter.animation.Expression;
++import net.pistonmaster.cubeconverter.particle.ParticleBillboard;
++import net.pistonmaster.cubeconverter.particle.ParticleComponents;
 +import net.raphimc.viabedrock.ViaBedrock;
++import net.raphimc.viabedrock.protocol.model.Position3f;
 +import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +
++import java.awt.image.BufferedImage;
 +import java.util.Collections;
 +import java.util.HashMap;
++import java.util.List;
 +import java.util.Map;
++import java.util.function.Supplier;
 +import java.util.logging.Level;
 +
 +public class ParticleDefinitions {
@@ -55,12 +70,20 @@ index 0000000000000000000000000000000000000000..0cdbd5a25735c564e0b5c22dd958990b
 +    public ParticleDefinitions(final ResourcePackStorage resourcePackStorage) {
 +        final var definitions = resourcePackStorage.resources().particleDefinitions();
 +        for (final String identifier : definitions.names()) {
-+            final var effect = definitions.get(identifier);
++            final var entry = definitions.find(identifier).orElse(null);
 +            final ParticleDefinition particle = new ParticleDefinition(identifier);
 +            this.particles.put(identifier, particle);
-+            if (effect != null) {
++            if (entry != null) {
 +                try {
-+                    particle.burst = Burst.read(effect.components());
++                    final var effect = entry.value();
++                    particle.burst = Burst.read(effect.components(), () -> {
++                        if (resourcePackStorage.getPackStackTopToBottom().stream().noneMatch(pack ->
++                                resourcePackStorage.isServerPack(pack) && pack.content() == entry.source().layer().files())) {
++                            return null;
++                        }
++                        final var texture = resourcePackStorage.texture(effect.appearance().texture());
++                        return texture == null ? null : spriteColor(texture.getImage(), effect.parsedComponents().billboard());
++                    });
 +                } catch (final RuntimeException e) {
 +                    ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Failed to parse burst " + identifier, e);
 +                }
@@ -76,12 +99,62 @@ index 0000000000000000000000000000000000000000..0cdbd5a25735c564e0b5c22dd958990b
 +        return Collections.unmodifiableMap(this.particles);
 +    }
 +
-+    /** A single opaque point burst can retain its count and tint without evaluating the emitter graph. */
-+    public record Burst(int count, int color) {
++    private static float constant(final List<Expression> vector, final int axis, final float fallback) {
++        if (vector == null) {
++            return fallback;
++        }
++        return vector.get(axis) instanceof Expression.Constant value ? value.value() : Float.NaN;
++    }
 +
-+        static Burst read(final JsonObject components) {
++    /** Sample the initial frame only. A shared texture can contain other effects or animation frames. */
++    private static Integer spriteColor(final BufferedImage image, final ParticleBillboard billboard) {
++        if (image == null) {
++            return null;
++        }
++        final var frame = billboard.flipbook();
++        if (frame != null && frame.base().stream().anyMatch(operand -> operand.script() != null)) {
++            return null;
++        }
++        final float u = frame == null ? constant(billboard.uv(), 0, 0) : frame.base().get(0).number();
++        final float v = frame == null ? constant(billboard.uv(), 1, 0) : frame.base().get(1).number();
++        final float width = frame == null ? constant(billboard.uvSize(), 0, 1) : frame.size().get(0);
++        final float height = frame == null ? constant(billboard.uvSize(), 1, 1) : frame.size().get(1);
++        final float left = Math.min(u, u + width) / billboard.width();
++        final float right = Math.max(u, u + width) / billboard.width();
++        final float top = Math.min(v, v + height) / billboard.height();
++        final float bottom = Math.max(v, v + height) / billboard.height();
++        if (!(left >= 0 && right <= 1 && left < right && top >= 0 && bottom <= 1 && top < bottom)) {
++            return null;
++        }
++        final int x0 = (int) (left * image.getWidth());
++        final int y0 = (int) (top * image.getHeight());
++        final int x1 = (int) Math.ceil(right * image.getWidth());
++        final int y1 = (int) Math.ceil(bottom * image.getHeight());
++        // Bound work per sprite and ignore the RGB values of transparent background pixels.
++        final int dx = Math.max(1, Math.ceilDiv(x1 - x0, 32));
++        final int dy = Math.max(1, Math.ceilDiv(y1 - y0, 32));
++        int weight = 0;
++        int red = 0;
++        int green = 0;
++        int blue = 0;
++        for (int y = y0; y < y1; y += dy) {
++            for (int x = x0; x < x1; x += dx) {
++                final int argb = image.getRGB(x, y);
++                final int alpha = argb >>> 24;
++                weight += alpha;
++                red += alpha * (argb >>> 16 & 255);
++                green += alpha * (argb >>> 8 & 255);
++                blue += alpha * (argb & 255);
++            }
++        }
++        return weight == 0 ? null : 0xFF000000 | red / weight << 16 | green / weight << 8 | blue / weight;
++    }
++
++    /** Java dust retains the count, origin and a single color from an instant point emitter. */
++    public record Burst(int count, int color, Position3f offset) {
++
++        static Burst read(final JsonObject components, final Supplier<Integer> sprite) {
 +            if (!(components.get("minecraft:emitter_rate_instant") instanceof JsonObject instant)
-+                    || !(components.get("minecraft:particle_appearance_tinting") instanceof JsonObject tint)
 +                    || !(components.get("minecraft:particle_appearance_billboard") instanceof JsonObject)
 +                    || components.has("minecraft:emitter_lifetime_looping")
 +                    || components.keySet().stream().anyMatch(key -> key.startsWith("minecraft:emitter_shape_") && !key.equals("minecraft:emitter_shape_point"))) {
@@ -89,6 +162,20 @@ index 0000000000000000000000000000000000000000..0cdbd5a25735c564e0b5c22dd958990b
 +            }
 +            final double count = number(instant.get("num_particles"));
 +            if (!(count >= 1 && count == Math.floor(count))) {
++                return null;
++            }
++            final var point = new ParticleComponents(components).shape().offset();
++            final Position3f offset = point == null ? Position3f.ZERO : new Position3f(
++                    constant(point, 0, 0), constant(point, 1, 0), constant(point, 2, 0));
++            if (!Float.isFinite(offset.x()) || !Float.isFinite(offset.y()) || !Float.isFinite(offset.z())) {
++                return null;
++            }
++            final int particles = Math.min(2000, (int) count);
++            if (!components.has("minecraft:particle_appearance_tinting")) {
++                final Integer color = sprite.get();
++                return color == null ? null : new Burst(particles, color, offset);
++            }
++            if (!(components.get("minecraft:particle_appearance_tinting") instanceof JsonObject tint)) {
 +                return null;
 +            }
 +            final JsonElement color = tint.get("color");
@@ -114,7 +201,7 @@ index 0000000000000000000000000000000000000000..0cdbd5a25735c564e0b5c22dd958990b
 +            } else {
 +                return null;
 +            }
-+            return new Burst(Math.min(2000, (int) count), 0xFF000000 | rgb);
++            return new Burst(particles, 0xFF000000 | rgb, offset);
 +        }
 +
 +        private static double number(final JsonElement value) {
@@ -149,7 +236,7 @@ index 0000000000000000000000000000000000000000..0cdbd5a25735c564e0b5c22dd958990b
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
-index 9f97f2da1cb934b66a4f3bccb9fbb3606c630022..9cc74aca869c13bbf994b957280fb63544f2d4f1 100644
+index 9f97f2da1cb934b66a4f3bccb9fbb3606c630022..1111a92c0a4186ec4da0c2b0446559425b7a3491 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
 @@ -173,6 +173,18 @@ public final class WorldEffectPackets {
@@ -157,14 +244,14 @@ index 9f97f2da1cb934b66a4f3bccb9fbb3606c630022..9cc74aca869c13bbf994b957280fb635
              final boolean nativePlayback = NativeParticlePlaybackMessage.supports(wrapper.user());
              if (javaParticle == null && !nativePlayback) {
 +                final var packs = wrapper.user().get(ResourcePackStorage.class);
-+                if (packs != null && packs.getPresentation().usesStockBedrock() && packs.isLoadedOnJavaClient()) {
++                if (packs != null && packs.isLoadedOnJavaClient()) {
 +                    final var definition = packs.getParticles().get(effectIdentifier);
 +                    final var burst = definition == null ? null : definition.burst();
 +                    if (burst != null) {
 +                        final Particle dust = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:dust"));
 +                        dust.add(Types.INT, burst.color());
 +                        dust.add(Types.FLOAT, 1F);
-+                        PacketFactory.writeJavaLevelParticles(wrapper, position, new BedrockMappingData.JavaParticle(dust, 0, 0, 0, 0, burst.count()));
++                        PacketFactory.writeJavaLevelParticles(wrapper, position.add(burst.offset()), new BedrockMappingData.JavaParticle(dust, 0, 0, 0, 0, burst.count()));
 +                        return;
 +                    }
 +                }
@@ -204,10 +291,10 @@ index f2aab06e805bfc96a4381bdd53f907fe9e727768..294f974f2abd5732dcae94c8af755c15
      }
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/definition/StockBurstTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/definition/StockBurstTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..632c13b1ab752bc95eb28b04ed69bc2853b3c11d
+index 0000000000000000000000000000000000000000..83179ec4176d82f3ba651858e3b3039cb3c9c5ba
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/definition/StockBurstTest.java
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,87 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -228,11 +315,52 @@ index 0000000000000000000000000000000000000000..632c13b1ab752bc95eb28b04ed69bc28
 +package net.raphimc.viabedrock.api.resourcepack.definition;
 +
 +import com.viaversion.viaversion.libs.gson.JsonParser;
++import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
++import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +import org.junit.jupiter.api.Test;
++
++import java.awt.image.BufferedImage;
++import java.util.List;
++import java.util.UUID;
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +
 +class StockBurstTest {
++
++    @Test
++    void projectsAnUntintedServerTrailFromItsFirstVisibleSpriteAndPointOffset() {
++        final InMemoryContent pack = new InMemoryContent();
++        pack.putString("manifest.json", """
++                {"format_version":3,"header":{"name":"test","uuid":"%s","version":"1.0.0"}}
++                """.formatted(UUID.randomUUID()));
++        pack.putString("particles/trail.json", """
++                {"format_version":"1.10.0","particle_effect":{
++                  "description":{"identifier":"example:trail","basic_render_parameters":{
++                    "material":"particles_blend","texture":"textures/trail"}},
++                  "components":{"minecraft:emitter_rate_instant":{"num_particles":2},
++                    "minecraft:emitter_shape_point":{"offset":[0,1,-0.5]},
++                    "minecraft:particle_appearance_billboard":{"uv":{"texture_width":4,"texture_height":1,
++                      "flipbook":{"base_UV":[1,0],"size_UV":[2,1],"step_UV":[2,0],"max_frame":2}}}}}}
++                """);
++        final BufferedImage image = new BufferedImage(4, 1, BufferedImage.TYPE_INT_ARGB);
++        image.setRGB(0, 0, 0xFF0000FF);
++        image.setRGB(1, 0, 0xFFEE9900);
++        image.setRGB(2, 0, 0x0000FF00);
++        image.setRGB(3, 0, 0xFFFF0000);
++        pack.putPngImage("textures/trail.png", image);
++        final String trail = pack.getString("particles/trail.json");
++        pack.putString("particles/hidden.json", trail.replace("example:trail", "example:hidden")
++                .replace("[1,0]", "[2,0]").replace("[2,1]", "[1,1]"));
++        pack.putString("particles/moving.json", trail.replace("example:trail", "example:moving")
++                .replace("[0,1,-0.5]", "[0,\"v.height\",0]"));
++        final var storage = new ResourcePackStorage(List.of(new ResourcePack(pack)));
++        assertEquals(new ParticleDefinitions.Burst(2, 0xFFEE9900, new Position3f(0, 1, -0.5F)),
++                storage.getParticles().get("example:trail").burst());
++        assertNull(storage.getParticles().get("example:hidden").burst());
++        assertNull(storage.getParticles().get("example:moving").burst());
++    }
 +
 +    @Test
 +    void keepsConstantRgbAndBoundsParticleCountsWithoutGuessingMolangOrTransparency() {
@@ -241,16 +369,16 @@ index 0000000000000000000000000000000000000000..632c13b1ab752bc95eb28b04ed69bc28
 +                 "minecraft:particle_appearance_billboard":{},
 +                 "minecraft:particle_appearance_tinting":{"color":[1,0.5,0,1]}}
 +                """).getAsJsonObject();
-+        assertEquals(new ParticleDefinitions.Burst(7, 0xFFFF8000), ParticleDefinitions.Burst.read(components));
++        assertEquals(new ParticleDefinitions.Burst(7, 0xFFFF8000, Position3f.ZERO), ParticleDefinitions.Burst.read(components, () -> null));
 +        final var tint = components.getAsJsonObject("minecraft:particle_appearance_tinting");
 +        tint.addProperty("color", "#7F123456");
-+        assertNull(ParticleDefinitions.Burst.read(components));
++        assertNull(ParticleDefinitions.Burst.read(components, () -> null));
 +        tint.addProperty("color", "#123456");
 +        final var instant = components.getAsJsonObject("minecraft:emitter_rate_instant");
 +        instant.addProperty("num_particles", "v.count");
-+        assertNull(ParticleDefinitions.Burst.read(components));
++        assertNull(ParticleDefinitions.Burst.read(components, () -> null));
 +        instant.addProperty("num_particles", 100000);
-+        assertEquals(new ParticleDefinitions.Burst(2000, 0xFF123456), ParticleDefinitions.Burst.read(components));
++        assertEquals(new ParticleDefinitions.Burst(2000, 0xFF123456, Position3f.ZERO), ParticleDefinitions.Burst.read(components, () -> null));
 +    }
 +
 +}
