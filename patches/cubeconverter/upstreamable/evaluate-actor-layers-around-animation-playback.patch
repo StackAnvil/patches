@@ -20,11 +20,13 @@ Group material evaluations by the winning material and visibility
 expressions across draws of the same model. Keep quoted text distinct
 and fold constants when the actor binds its controllers.
 
-The preview also needs the actual equipment slot to avoid running
-held-item writes on empty hands.
+Sample the actor for the actual equipment slot before caching that
+slot in the preview. If a render expression fails, leave the actor's
+playback clocks alone. Reset only failed playback steps.
 
-Keep the direct callback API for hosts that supply their own nested
-arrays and resolve pattern rules after receiving a layer.
+Keep the five-argument callback API sequential. A material or tint
+can write a value used in the next draw's condition. Hosts can still
+supply nested arrays and resolve pattern rules after receiving a layer.
 
 diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorRenderContext.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorRenderContext.java
 index 976b147ffb62102d8091d112d7ee0cfe8c56eb88..d1fec181cbd3bc461ceb44400e1371cf0f31059d 100644
@@ -314,7 +316,7 @@ index 0000000000000000000000000000000000000000..7c25f74ee00960ccdc0f207be10c94e1
 +    }
 +}
 diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderEvaluation.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderEvaluation.java
-index 69792754931d2ee171356749732409e9837466a7..3efe702a5a1a3124263e5e9edcdfb66215316a12 100644
+index 69792754931d2ee171356749732409e9837466a7..ca917f7c0b14031393320027f5679781be10e76c 100644
 --- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderEvaluation.java
 +++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderEvaluation.java
 @@ -8,10 +8,14 @@ import net.pistonmaster.cubeconverter.resource.BoneMaterials;
@@ -332,7 +334,7 @@ index 69792754931d2ee171356749732409e9837466a7..3efe702a5a1a3124263e5e9edcdfb662
  
  /** Evaluate resource names and numeric rules in the host's current actor scope. */
  public final class RenderEvaluation {
-@@ -23,35 +27,213 @@ public final class RenderEvaluation {
+@@ -23,35 +27,217 @@ public final class RenderEvaluation {
      }
  
      public record Selection(String geometry, Map<String, String> materials) {}
@@ -347,7 +349,12 @@ index 69792754931d2ee171356749732409e9837466a7..3efe702a5a1a3124263e5e9edcdfb662
 +    }
 +
      public record Surface(Selection selection, List<String> textures, List<Visibility> visibility,
-                           float offsetU, float offsetV, float scaleU, float scaleV, float light) {}
+-                          float offsetU, float offsetV, float scaleU, float scaleV, float light) {}
++                          float offsetU, float offsetV, float scaleU, float scaleV, float light) {
++        private boolean drawable() {
++            return !selection.geometry().isBlank() && !textures.isEmpty() && !textures.get(0).isBlank();
++        }
++    }
  
 -    private static <E extends Exception> Map<String, String[]> arrays(List<BedrockRenderController.Array> group,
 -                                                                       Names<E> names) throws E {
@@ -563,7 +570,7 @@ index 69792754931d2ee171356749732409e9837466a7..3efe702a5a1a3124263e5e9edcdfb662
      }
  
      public static <E extends Exception> List<String> textures(BedrockRenderController controller, Names<E> names) throws E {
-@@ -74,11 +256,10 @@ public final class RenderEvaluation {
+@@ -74,11 +260,10 @@ public final class RenderEvaluation {
      public static <E extends Exception> Surface evaluate(BedrockRenderController controller, Names<E> names,
              Consumer<Map<String, String[]>> bind, Molang.Numbers<E> numbers,
              BedrockRenderController.UvAnimation uv, Condition<E> condition) throws E {
@@ -579,7 +586,7 @@ index 69792754931d2ee171356749732409e9837466a7..3efe702a5a1a3124263e5e9edcdfb662
      }
  
      public record Tint(Float red, Float green, Float blue, Float alpha) {}
-@@ -86,7 +267,7 @@ public final class RenderEvaluation {
+@@ -86,7 +271,7 @@ public final class RenderEvaluation {
      public record Layer(BedrockRenderController controller, Surface surface, Map<String, Tint> colors) {
          public boolean visible(String bone, boolean initial) {
              for (var rule : surface.visibility())
@@ -588,14 +595,40 @@ index 69792754931d2ee171356749732409e9837466a7..3efe702a5a1a3124263e5e9edcdfb662
              return initial;
          }
      }
-@@ -95,21 +276,50 @@ public final class RenderEvaluation {
+@@ -95,25 +280,72 @@ public final class RenderEvaluation {
      public static <E extends Exception> List<Layer> layers(BedrockActorData entity,
              Map<String, BedrockRenderController> controllers, Names<E> names,
              Consumer<Map<String, String[]>> bind, Molang.Numbers<E> numbers) throws E {
--        var result = new ArrayList<Layer>();
-+        return layers(entity, controllers, names, bind, numbers, null, DEFERRED, () -> {});
-+    }
-+
++        // Callback hosts can use a material or tint to enable a later draw. Finish each one in order.
+         var result = new ArrayList<Layer>();
+         for (var reference : entity.controllers()) {
+             if (!reference.condition().isBlank() && numbers.evaluate(reference.condition()) == 0) continue;
+             var controller = controllers.get(reference.identifier());
+             if (controller == null) continue;
+-            var surface = evaluate(controller, names, bind, numbers);
+-            if (surface.selection().geometry().isBlank() || surface.textures().isEmpty()
+-                    || surface.textures().get(0).isBlank()) continue;
++            var selection = select(controller, names, bind);
++            var uv = SurfaceRules.coordinates(controller.uvAnimation(), numbers);
++            var visible = SurfaceRules.visibility(controller.partVisibility(),
++                    expression -> numbers.evaluate(expression) != 0, Visibility::new);
++            float light = numbers.evaluate(controller.lightColorMultiplierExpression());
++            var surface = new Surface(selection, textures(controller, names), visible,
++                    uv.offsetU(), uv.offsetV(), uv.scaleU(), uv.scaleV(), light);
++            if (!surface.drawable()) continue;
+             var colors = new LinkedHashMap<String, Tint>();
+-            for (var entry : controller.colors().entrySet()) {
+-                var c = entry.getValue();
+-                colors.put(entry.getKey(), new Tint(channel(c.red(), numbers), channel(c.green(), numbers),
+-                        channel(c.blue(), numbers), channel(c.alpha(), numbers)));
+-            }
++            for (var entry : controller.colors().entrySet())
++                colors.put(entry.getKey(), Pass.tint(entry.getValue(), numbers));
+             result.add(new Layer(controller, surface, Map.copyOf(colors)));
+         }
+         return List.copyOf(result);
+     }
+ 
 +    /**
 +     * Select geometry before animation and finish all active draws afterwards. Read-only controllers
 +     * can also select textures before animation. Always sample the actor once, even if all draws are hidden.
@@ -608,11 +641,9 @@ index 69792754931d2ee171356749732409e9837466a7..3efe702a5a1a3124263e5e9edcdfb662
 +            Consumer<Map<String, String[]>> bind, Molang.Numbers<E> numbers,
 +            Function<String, RenderBoneOrder> bones, Timing timing, Runnable animate) throws E {
 +        var passes = new ArrayList<Pass>();
-         for (var reference : entity.controllers()) {
-             if (!reference.condition().isBlank() && numbers.evaluate(reference.condition()) == 0) continue;
-             var controller = controllers.get(reference.identifier());
--            if (controller == null) continue;
--            var surface = evaluate(controller, names, bind, numbers);
++        for (var reference : entity.controllers()) {
++            if (!reference.condition().isBlank() && numbers.evaluate(reference.condition()) == 0) continue;
++            var controller = controllers.get(reference.identifier());
 +            if (controller != null) passes.add(prepare(controller, names, bind, timing, bones));
 +        }
 +        animate.run();
@@ -636,21 +667,75 @@ index 69792754931d2ee171356749732409e9837466a7..3efe702a5a1a3124263e5e9edcdfb662
 +            if (cached != null) bind.accept(pass.textureArrays);
 +            var shading = cached != null ? cached[i] : pass.shade(numbers, pass.light(bind, numbers), condition);
 +            var surface = pass.finish(names, bind, shading, condition, passes);
-             if (surface.selection().geometry().isBlank() || surface.textures().isEmpty()
-                     || surface.textures().get(0).isBlank()) continue;
--            var colors = new LinkedHashMap<String, Tint>();
--            for (var entry : controller.colors().entrySet()) {
--                var c = entry.getValue();
--                colors.put(entry.getKey(), new Tint(channel(c.red(), numbers), channel(c.green(), numbers),
--                        channel(c.blue(), numbers), channel(c.alpha(), numbers)));
--            }
--            result.add(new Layer(controller, surface, Map.copyOf(colors)));
++            if (!surface.drawable()) continue;
 +            result.add(new Layer(pass.controller, surface, shading.colors()));
-         }
-         return List.copyOf(result);
++        }
++        return List.copyOf(result);
++    }
++
+     private static <E extends Exception> Float channel(String source, Molang.Numbers<E> numbers) throws E {
+         return source == null ? null : numbers.evaluate(source);
      }
+diff --git a/demo/e2e/viewer.spec.ts b/demo/e2e/viewer.spec.ts
+index b44f126d9aec637bd82a668d6a01d1fdc1f2760f..cac7b8a82d35397ff18096aedd30a7774b5a8c88 100644
+--- a/demo/e2e/viewer.spec.ts
++++ b/demo/e2e/viewer.spec.ts
+@@ -1,5 +1,5 @@
+ import { strFromU8, strToU8, zipSync, unzipSync } from "fflate";
+-import { expect, test } from "@playwright/test";
++import { expect, test, type Page } from "@playwright/test";
+ import { readFile } from "node:fs/promises";
+ import { Viewer } from "../src/runtime";
+ import { prepare } from "../src/preview";
+@@ -857,9 +857,7 @@ test("polygon-only packs respect depth, custom blending and actor tints", async
+   await expect.poll(async () => (await canvas.screenshot()).equals(hidden)).toBe(true);
+ });
+ 
+-test("equipped geometry follows the slot binding and shared atlas composition exports both parts", async ({
+-  page,
+-}) => {
++async function openEquippedTool(page: Page, heldItemScale = "v.size") {
+   await page.emulateMedia({ reducedMotion: "reduce" });
+   await page.goto("/?example=pip");
+   const json = (doc: unknown) => strToU8(JSON.stringify(doc));
+@@ -894,7 +892,7 @@ test("equipped geometry follows the slot binding and shared atlas composition ex
+         description: {
+           identifier: "demo:owner",
+           geometry: { default: "geometry.owner" },
+-          held_item_scale: "v.size",
++          held_item_scale: heldItemScale,
+           scripts: {
+             pre_animation: ["v.size = q.is_sneaking ? 2 : 1;"],
+             hide_held_items: "q.is_sprinting",
+@@ -918,6 +916,26 @@ test("equipped geometry follows the slot binding and shared atlas composition ex
+   await expect(page.locator("small")).toContainText("geometry.owner", { timeout: 30000 });
+   await page.getByRole("button", { name: "Attachments and effects" }).click();
+   await page.getByLabel("Equipment", { exact: true }).selectOption("2");
++}
++
++test("retrying a failed equipment sample never attaches the tool to a stale frame", async ({ page }) => {
++  await openEquippedTool(page, "q.health +");
++  const alert = page.getByRole("alert");
++  await expect(alert).toBeVisible();
++  await alert.getByRole("button", { name: "Dismiss" }).click();
++  const anchor = page.getByLabel("Attach to", { exact: true });
++  const next = (await anchor.inputValue()) === "Bone · leftitem" ? "rightitem" : "leftitem";
++  await anchor.selectOption("Bone · " + next);
++  const bound = page.getByLabel("Bound item");
++  await expect(alert.or(bound)).toBeVisible();
++  await expect(bound).toHaveCount(0);
++  await expect(alert).toBeVisible();
++});
++
++test("equipped geometry follows the slot binding and shared atlas composition exports both parts", async ({
++  page,
++}) => {
++  await openEquippedTool(page);
+   const anchor = page.getByLabel("Attach to", { exact: true });
+   await expect(anchor).toHaveValue("Bone · rightitem");
+   await expect(page.getByLabel("Bound item")).toHaveText("demo:tool");
 diff --git a/demo/src/main.tsx b/demo/src/main.tsx
-index db35ea2deff031b1b10f2e5650203598991f6a34..0ffbff16e5c816b66263b0c22064ab32a0f5b62a 100644
+index db35ea2deff031b1b10f2e5650203598991f6a34..cde825a2a58519d6355b55e2aa7fafeaecc91ce6 100644
 --- a/demo/src/main.tsx
 +++ b/demo/src/main.tsx
 @@ -115,7 +115,7 @@ function App() {
@@ -662,7 +747,17 @@ index db35ea2deff031b1b10f2e5650203598991f6a34..0ffbff16e5c816b66263b0c22064ab32
      item?: { part: Preview; actor: ReturnType<typeof actorFor> };
      scenes: Scene[];
      display: Display;
-@@ -273,10 +273,11 @@ function App() {
+@@ -242,7 +242,8 @@ function App() {
+       setState(pose.state);
+       setLayer(display.summary());
+       setEvent(effectLabel(pose));
+-      setSession({ preview, java, scenes, display, duration, sampled });
++      const setup = { scripts: "[]", slot: "" };
++      setSession({ preview, java, scenes, display, duration, sampled, setup });
+       setStatus("");
+     }
+     start().catch((e) => {
+@@ -273,12 +274,14 @@ function App() {
      setBinding("");
      setBound("");
      owner.display.equip(anchor || owner.display.anchors()[0]);
@@ -671,14 +766,17 @@ index db35ea2deff031b1b10f2e5650203598991f6a34..0ffbff16e5c816b66263b0c22064ab32
 -      owner.setup = scripts;
 -      owner.java.equip(scripts);
 +    function setup(scripts: string, equippedSlot = "") {
-+      if ((owner.setup?.scripts ?? "[]") === scripts && (owner.setup?.slot ?? "") === equippedSlot)
-+        return;
-+      owner.setup = { scripts, slot: equippedSlot };
++      if (owner.setup?.scripts === scripts && owner.setup.slot === equippedSlot) return;
++      // A failed sample leaves the viewer and the displayed frame on different slots.
++      owner.setup = undefined;
 +      owner.java.equip(scripts, equippedSlot);
        const pose = owner.java.sample(owner.sampled.time, speed, owner.sampled.inputs);
        owner.display.update(pose, owner.sampled.time);
++      owner.setup = { scripts, slot: equippedSlot };
        setLayer(owner.display.summary());
-@@ -308,7 +309,7 @@ function App() {
+       setState(pose.state);
+       setEvent(effectLabel(pose));
+@@ -308,7 +311,7 @@ function App() {
          bone && anchors.find((a) => a.toLowerCase() === ("Bone · " + bone).toLowerCase());
        const target = anchor || resolved || anchors[0];
        if (!target) return setup("[]");
@@ -688,17 +786,39 @@ index db35ea2deff031b1b10f2e5650203598991f6a34..0ffbff16e5c816b66263b0c22064ab32
        const frame = part.java.sample(
          time,
 diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Actor.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Actor.java
-index 4dea0196d72a69a82605c3f845e9eca3c049a21c..bb3ea053d81a77325e47fba5287852cacd3da9ac 100644
+index 4dea0196d72a69a82605c3f845e9eca3c049a21c..36f15e849927b4bb923849b836383511c310f532 100644
 --- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Actor.java
 +++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Actor.java
-@@ -140,7 +140,9 @@ final class Actor extends AnimationGraph<AnimationController, AnimationClip, Run
+@@ -122,6 +122,24 @@ final class Actor extends AnimationGraph<AnimationController, AnimationClip, Run
+     }
+ 
+     void advance(float delta, Viewer.Pose pose) {
++        playback(() -> prepare(delta, pose));
++        Runnable animate = () -> {
++            for (var root : roots) root.play(1, pose);
++        };
++        pose.animate(() -> playback(animate));
++    }
++
++    // Render expressions run around the animation callback. Only playback failures reset the clocks.
++    private void playback(Runnable action) {
++        try {
++            action.run();
++        } catch (RuntimeException failure) {
++            reset();
++            throw failure;
++        }
++    }
++
++    private void prepare(float delta, Viewer.Pose pose) {
+         frameDelta = delta;
+         budget = 2048;
+         states.clear();
+@@ -140,7 +158,6 @@ final class Actor extends AnimationGraph<AnimationController, AnimationClip, Run
          float y = engine.evaluate(scale.scaleY());
          float x = engine.evaluate(scale.scaleX());
          pose.scale(uniform, x, y, z);
 -        for (var root : roots) root.play(1, pose);
-+        pose.animate(() -> {
-+            for (var root : roots) root.play(1, pose);
-+        });
      }
  
      private void bind(Layer layer) {
@@ -763,7 +883,7 @@ index dbab22e5e1f5a358c7f3e19180ea181855811326..2a9a6d82482357520d720d998e1ec032
                      layer.colors()));
          }
 diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
-index 03d6e770fd8f0a2af94328f10ff550d8f8b9468d..688e9df44dafb1659d9f46f1cfea7d875eadc557 100644
+index 03d6e770fd8f0a2af94328f10ff550d8f8b9468d..20cee79fa3d4d42f49d788ece62527719aeab1c0 100644
 --- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
 +++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
 @@ -23,6 +23,7 @@ import net.pistonmaster.cubeconverter.converter.ItemExporter;
@@ -807,16 +927,17 @@ index 03d6e770fd8f0a2af94328f10ff550d8f8b9468d..688e9df44dafb1659d9f46f1cfea7d87
      }
  
      void surfaces(BedrockActorData data, Actor.Resources resources) {
-@@ -184,7 +190,8 @@ public final class Viewer {
+@@ -184,8 +190,9 @@ public final class Viewer {
      }
  
      @JSExport
 -    public void equip(String scripts) {
 +    public void equip(String scripts, String slot) {
-+        equippedSlot = slot;
          var values = JsonCodecs.TEXT.list().decode(JsonParser.parseString(scripts));
++        equippedSlot = slot;
          if (!values.equals(equippedSetup)) {
              equippedSetup = List.copyOf(values);
+             previous = Float.POSITIVE_INFINITY;
 @@ -235,6 +242,7 @@ public final class Viewer {
          selected = ModelComposition.attach(selected, part, prefix, parent);
          parts++;
@@ -825,7 +946,21 @@ index 03d6e770fd8f0a2af94328f10ff550d8f8b9468d..688e9df44dafb1659d9f46f1cfea7d87
          boneQueries.select(selected);
          resolveQueryableGeometry();
      }
-@@ -651,6 +659,12 @@ public final class Viewer {
+@@ -599,12 +607,7 @@ public final class Viewer {
+         }
+         var pose = new Pose();
+         if (actor != null) {
+-            try {
+-                actor.advance(delta, pose);
+-            } catch (RuntimeException failure) {
+-                actor.reset();
+-                throw failure;
+-            }
++            actor.advance(delta, pose);
+         } else {
+             setupEquipment();
+             if (player != null) player.play(delta, 1, pose);
+@@ -651,6 +654,12 @@ public final class Viewer {
      final class Pose {
          private final Map<Bone, BonePose> bones = new IdentityHashMap<>();
          private final Vector3f rootScale = new Vector3f(1);
@@ -838,7 +973,7 @@ index 03d6e770fd8f0a2af94328f10ff550d8f8b9468d..688e9df44dafb1659d9f46f1cfea7d87
  
          Pose() {
              for (var geometry : models.values()) {
-@@ -732,11 +746,13 @@ public final class Viewer {
+@@ -732,11 +741,13 @@ public final class Viewer {
                  locators.put(geometry.identifier(), points);
                  poses.put(geometry.identifier(), matrices);
              }
@@ -869,10 +1004,18 @@ index 052180d53ab74e9775447a0ea146796194d988f9..49d8b46c2371ad1d53c69c8f2f22d866
    exportItem(geometry: string, rotation: string, fitting: string): string;
    exportParts(geometry: string): string;
 diff --git a/demo/src/test/java/net/pistonmaster/cubeconverter/demo/ViewerTest.java b/demo/src/test/java/net/pistonmaster/cubeconverter/demo/ViewerTest.java
-index dd5cdae8d9424f3c4dd7657096135d1ea629b865..18da079945c00464a25cfef0f246fbfe4253eaab 100644
+index dd5cdae8d9424f3c4dd7657096135d1ea629b865..d7a9614694d41d06448609ad9b31087f24e2b415 100644
 --- a/demo/src/test/java/net/pistonmaster/cubeconverter/demo/ViewerTest.java
 +++ b/demo/src/test/java/net/pistonmaster/cubeconverter/demo/ViewerTest.java
-@@ -424,6 +424,349 @@ class ViewerTest {
+@@ -3,6 +3,7 @@ package net.pistonmaster.cubeconverter.demo;
+ import com.google.gson.JsonParser;
+ import org.junit.jupiter.api.Test;
+ 
++import java.io.UncheckedIOException;
+ import java.util.List;
+ import java.util.Map;
+ 
+@@ -424,6 +425,382 @@ class ViewerTest {
                  """));
      }
  
@@ -952,6 +1095,39 @@ index dd5cdae8d9424f3c4dd7657096135d1ea629b865..18da079945c00464a25cfef0f246fbfe
 +            assertEquals(List.of(dynamic ? "armor" : "skin"), layers.getFirst().textures(), gate);
 +            assertEquals(0, viewer.number("v.side??0"));
 +        }
++    }
++
++    @Test
++    void aFailedRenderExpressionDoesNotRestartTheActorClock() {
++        var viewer = actorViewer();
++        viewer.actor("""
++                {"actor":{"minecraft:client_entity":{"description":{"identifier":"demo:test",
++                 "geometry":{"default":"geometry.test"},"textures":{"first":"skin"},
++                 "animations":{"move":"animation.move"},"scripts":{"animate":["move"]},
++                 "render_controllers":[{"controller.render.test":"q.is_sneaking"}]}}},
++                 "clips":{"animation.move":{"loop":true,"animation_length":10,
++                   "bones":{"arm":{"position":[0,"q.anim_time",0]}}}},
++                 "render_controllers":{"controller.render.test":{"geometry":"Geometry.default",
++                   "textures":["Texture.first"],"light_color_multiplier":"q.health +"}}}
++                """);
++        assertEquals(0, height(viewer, 0, Map.of("is_sneaking", 0F)));
++        assertThrows(UncheckedIOException.class, () -> height(viewer, 1, Map.of("is_sneaking", 1F)));
++        assertEquals(2, height(viewer, 2, Map.of("is_sneaking", 0F)));
++    }
++
++    @Test
++    void aFailedAnimationStillRestartsPlayback() {
++        var viewer = actorViewer();
++        viewer.actor("""
++                {"actor":{"minecraft:client_entity":{"description":{"identifier":"demo:test",
++                 "animations":{"move":"animation.move"},"scripts":{"initialize":["v.starts=(v.starts??0)+1;"],
++                   "animate":[{"move":"q.is_sneaking"}]}}}},
++                 "clips":{"animation.move":{"loop":true,"bones":{"arm":{"position":[0,"q.health +",0]}}}}}
++                """);
++        height(viewer, 0, Map.of("is_sneaking", 0F));
++        assertThrows(UncheckedIOException.class, () -> height(viewer, 1, Map.of("is_sneaking", 1F)));
++        height(viewer, 2, Map.of("is_sneaking", 0F));
++        assertEquals(2, viewer.number("v.starts"));
 +    }
 +
 +    @Test
@@ -1222,7 +1398,7 @@ index dd5cdae8d9424f3c4dd7657096135d1ea629b865..18da079945c00464a25cfef0f246fbfe
      @Test
      void renderLayersFollowScriptedArraysVisibilityMaterialsAndUv() {
          var viewer = actorViewer();
-@@ -550,6 +893,29 @@ class ViewerTest {
+@@ -550,6 +927,29 @@ class ViewerTest {
                "cubes":[{"origin":[3,0,0],"size":[1,1,1],"uv":[0,0]}]}]}]}
              """;
  
@@ -1252,7 +1428,7 @@ index dd5cdae8d9424f3c4dd7657096135d1ea629b865..18da079945c00464a25cfef0f246fbfe
      @Test
      void authoredSlotBindingAndSharedAtlasCompositionKeepTheParentPose() {
          var item = new Viewer(PART, 0);
-@@ -587,10 +953,28 @@ class ViewerTest {
+@@ -587,10 +987,28 @@ class ViewerTest {
          var options = JsonParser.parseString(host.options()).getAsJsonObject();
          assertTrue(options.get("heldItemIgnoresLighting").getAsBoolean());
          assertEquals(.75f, options.get("heldItemScale").getAsFloat());
@@ -1281,7 +1457,7 @@ index dd5cdae8d9424f3c4dd7657096135d1ea629b865..18da079945c00464a25cfef0f246fbfe
      @Test
      void theHolderRecalculatesItemScaleAfterPreAnimationEvenWhenPaused() {
          var host = actorViewer();
-@@ -599,6 +983,7 @@ class ViewerTest {
+@@ -599,6 +1017,7 @@ class ViewerTest {
                   "held_item_scale":"v.scale","enable_attachables":false,
                   "scripts":{"pre_animation":["v.scale=q.is_sneaking ? 2 : 0.5;"]}}}}}
                  """);
@@ -1289,7 +1465,7 @@ index dd5cdae8d9424f3c4dd7657096135d1ea629b865..18da079945c00464a25cfef0f246fbfe
          var initial = host.draw(0, 0, Map.of());
          assertFalse(initial.hideItem());
          assertEquals(.5f, initial.heldItemScale());
-@@ -641,10 +1026,10 @@ class ViewerTest {
+@@ -641,10 +1060,10 @@ class ViewerTest {
                   "scripts":{"parent_setup":["v.grip = 2 * q.ground_speed;"]}}}}}
                  """);
          assertEquals(1, height(host, 0, Map.of()));
@@ -1366,7 +1542,7 @@ index efc9bc3a58e854a5bccea0b3be5e9477b29e1d93..06ab56a9d25e18afd810c88f4658ed5b
          var document = new JsonObject();
          var arrays = new JsonObject();
 diff --git a/src/test/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorLayersTest.java b/src/test/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorLayersTest.java
-index 3f9f433c949a77e3043df573719b1bade7e1cab6..d2b85d3d52e86d5b89851b37acded9451bb8486e 100644
+index 3f9f433c949a77e3043df573719b1bade7e1cab6..0480715baba83adc8c3ee9b847593b60039ca900 100644
 --- a/src/test/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorLayersTest.java
 +++ b/src/test/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorLayersTest.java
 @@ -6,8 +6,10 @@ import net.pistonmaster.cubeconverter.model.GeometryQueries;
@@ -1453,6 +1629,32 @@ index 3f9f433c949a77e3043df573719b1bade7e1cab6..d2b85d3d52e86d5b89851b37acded945
      @Test void appliesCaseInsensitiveBonePatternsInDeclarationOrder() {
          var controller = BedrockControllerParser.parse("""
              {"render_controllers":{"controller.render.a":{"geometry":"geometry.a","textures":["texture.a"],
+@@ -50,4 +118,25 @@ class ActorLayersTest {
+         assertEquals(4, GeometryQueries.pivot(offsets, List.of("tip",1.9)));
+         assertEquals(0, GeometryQueries.pivot(offsets, List.of("tip",3)));
+     }
++
++    @Test void callbackLayersFinishOneDrawBeforeTestingTheNext() {
++        var controllers = BedrockControllerParser.parse("""
++                {"render_controllers":{
++                  "controller.render.body":{"geometry":"Geometry.body","textures":["Texture.wool"],
++                    "materials":[{"*":"Material.ready"}],"part_visibility":[{"head":"ready"}]},
++                  "controller.render.coat":{"geometry":"Geometry.coat","textures":["Texture.fur"]}}}
++                """);
++        var entity = BedrockEntityData.builder("sheep").controllers(List.of(
++                new BedrockActorData.RenderController("body", "1"),
++                new BedrockActorData.RenderController("coat", "ready"))).build();
++        var variables = new HashMap<String, Float>();
++        var layers = RenderEvaluation.layers(entity, Map.of("body", controllers.get(0), "coat", controllers.get(1)),
++                source -> {
++                    if (source.equals("Material.ready")) variables.put("ready", 1F);
++                    return source;
++                }, arrays -> {}, source -> source.equals("ready") ? variables.getOrDefault(source, 0F) : Float.parseFloat(source));
++        assertEquals(2, layers.size());
++        assertTrue(layers.get(0).visible("head", false));
++        assertEquals(List.of("Texture.fur"), layers.get(1).surface().textures());
++    }
+ }
 diff --git a/src/test/java/net/pistonmaster/cubeconverter/resource/PackResourcesTest.java b/src/test/java/net/pistonmaster/cubeconverter/resource/PackResourcesTest.java
 index 85535098f94386ed8c7818429f35b2f5ae53da6d..d36317eb4e4a6c68bb14749ef8381fa089a5a1cc 100644
 --- a/src/test/java/net/pistonmaster/cubeconverter/resource/PackResourcesTest.java
