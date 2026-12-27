@@ -250,6 +250,19 @@ before consuming inputs, including shift-clicking a stack of renamed
 paper. Keep previews out of normal transfers and include the inventory
 destination in rollback. The server confirms item state and XP.
 
+Use the same manual crafting planner for the stonecutter and the crafting
+grids. Bedrock 1.26.70.3 protocol 2259 sends CraftRecipe and consumes
+stonecutter slot 3 without the grid's legacy result list. Picking up uses
+Take on the cursor or a hotbar slot. Shift-click uses Place, merges first
+and queues stack-sized requests in a single packet.
+
+Fifty stones made 100 slabs in requests for 32 and 18 crafts. Starting
+with 63 slabs split each result between two slots. The second request
+used the first request ID for both its remaining input and the stack to
+refill. Keep those references and intermediate snapshots until the
+server resolves the entire batch. Reject incomplete crafts and ordinary
+transfers from the virtual preview.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
 index c99c74adc73898a58ca9e51951e8bd9e112d6296..98b7ea230593b2c691dbda574ba06c38786e4cd3 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
@@ -3230,6 +3243,317 @@ index 0000000000000000000000000000000000000000..95dc0776d8a12d1a0ab0667225b0e8b8
 +
 +    public record Plan(int sourceSlot, NativeContainerTransfer.Plan transfer,
 +                       ItemStackRequestAction.PlaceAction action) { }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCraftingOutput.java b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCraftingOutput.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1996aeb9eb6fc48db0875980a3c85374a7b7d1af
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCraftingOutput.java
+@@ -0,0 +1,305 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model.container;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import java.util.ArrayList;
++import java.util.HashSet;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.TextProcessingEventOrigin;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
++import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.FullContainerName;
++import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
++import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
++import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestSlotInfo;
++import net.raphimc.viabedrock.protocol.model.recipe.ShapedRecipe;
++import net.raphimc.viabedrock.protocol.model.recipe.ShapelessRecipe;
++import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.storage.CraftingDataTracker.RecipeMatch;
++import net.raphimc.viabedrock.protocol.storage.InventoryRequestStorage;
++import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++
++/** Manual output pickup and the separately scoped requests from one native Shift-click. */
++public final class NativeCraftingOutput {
++
++    private NativeCraftingOutput() { }
++
++    public static boolean handle(final UserConnection user, final Container owner, final Container grid,
++                                 final int firstGridSlot, final RecipeMatch match, final int revision,
++                                 final ContainerInput action, final int button, final Runnable updateOutput, final Runnable refreshOutput) {
++        if (button < 0 || button > (action == ContainerInput.SWAP ? 8 : 1)
++                || action != ContainerInput.QUICK_MOVE && action != ContainerInput.PICKUP
++                && action != ContainerInput.SWAP && action != ContainerInput.THROW) {
++            return false;
++        }
++        final boolean stonecutter = owner.type() == ContainerType.STONECUTTER;
++        final var requests = user.get(InventoryRequestTracker.class);
++        if (!requests.canStartRecipePlacement()) {
++            return false;
++        }
++        final List<BedrockItem> results = switch (match.data().recipe()) {
++            case ShapedRecipe shaped -> shaped.getResults();
++            case ShapelessRecipe shapeless -> shapeless.getResults();
++            default -> List.of();
++        };
++        final var inventory = user.get(InventoryTracker.class);
++        final var items = user.get(ItemRewriter.class);
++        var step = plan(results, grid, firstGridSlot, match.amounts(), inventory, items, action, button);
++        if (step == null) {
++            return false;
++        }
++        final var hud = inventory.getHudContainer();
++        final var player = inventory.getInventoryContainer();
++        final var beforeHud = hud.copy();
++        final var beforePlayer = player.copy();
++        final var beforeOwner = owner == player ? null : owner.copy();
++        final var batch = new ArrayList<InventoryRequestStorage>();
++        final boolean wasPredicting = requests.isPredictingClick();
++        requests.setPredictingClick(true);
++        try {
++            do {
++                final int id = requests.nextRequestId();
++                final var request = new ItemStackRequestInfo(id, step.actions(match.data().networkId(), results, id, stonecutter),
++                        List.of(), TextProcessingEventOrigin.unknown);
++                final var storage = new InventoryRequestStorage(request, revision, hud.copy(),
++                        owner == player ? List.of(player.copy()) : List.of(owner.copy(), player.copy()));
++                step.apply(id);
++                updateOutput.run();
++                storage.capturePrediction(inventory);
++                batch.add(storage);
++                // Native 1.26.60 queues the remaining stack-sized crafts before sending any response.
++                step = action == ContainerInput.QUICK_MOVE
++                        ? plan(results, grid, firstGridSlot, match.amounts(), inventory, items, action, button) : null;
++            } while (step != null);
++            requests.sendCraftingBatch(batch);
++            refreshOutput.run();
++        } catch (final RuntimeException error) {
++            hud.setItems(beforeHud.getItems());
++            player.setItems(beforePlayer.getItems());
++            if (beforeOwner != null) {
++                owner.setItems(beforeOwner.getItems());
++            }
++            refreshOutput.run();
++            throw error;
++        } finally {
++            requests.setPredictingClick(wasPredicting);
++        }
++        return true;
++    }
++
++    private static Step plan(final List<BedrockItem> results, final Container grid, final int firstGridSlot,
++                             final int[] amounts, final InventoryTracker inventory, final ItemRewriter items,
++                             final ContainerInput action, final int button) {
++        final boolean toInventory = action == ContainerInput.QUICK_MOVE;
++        if (results.isEmpty() || results.size() > 256 || amounts.length == 0) {
++            return null;
++        }
++        for (final var result : results) {
++            if (result.isEmpty() || items.maxStackSize(result) <= 0) {
++                return null;
++            }
++        }
++        final var primary = results.getFirst();
++        final int maximum = Math.min(255, items.maxStackSize(primary));
++        if (primary.amount() > maximum) {
++            return null;
++        }
++        int crafts = toInventory ? maximum / primary.amount() : 1;
++        boolean ingredient = false;
++        for (int index = 0; index < amounts.length; index++) {
++            final int required = amounts[index];
++            if (required < 0) {
++                return null;
++            }
++            if (required != 0) {
++                ingredient = true;
++                final var item = grid.getItem(firstGridSlot + index);
++                if (item.isEmpty() || item.netId() == null || item.netId() == 0) {
++                    return null;
++                }
++                crafts = Math.min(crafts, item.amount() / required);
++            }
++        }
++        if (!ingredient || crafts == 0) {
++            return null;
++        }
++        final var player = inventory.getInventoryContainer();
++        final var primaryStack = primary.copy();
++        primaryStack.setAmount(maximum);
++        final var target = action == ContainerInput.SWAP ? new Slot(player, button) : new Slot(inventory.getHudContainer(), 0);
++        if (toInventory) {
++            int capacity = 0;
++            for (int index = 0; index < player.size(); index++) {
++                final var previous = player.getItem(index);
++                final int room = previous.isEmpty() ? maximum
++                        : previous.netId() != null && previous.netId() != 0 && items.canMerge(primary, previous) ? maximum - previous.amount() : 0;
++                if (room > 0 && player.canPlaceItem(index, primaryStack, room)) {
++                    capacity += room;
++                }
++            }
++            crafts = Math.min(crafts, capacity / primary.amount());
++            if (crafts == 0) {
++                return null;
++            }
++        } else if (action == ContainerInput.THROW) {
++            if (!target.item().isEmpty()) {
++                return null;
++            }
++        } else {
++            final var previous = target.item();
++            if (primary.amount() > maximum - previous.amount() || !previous.isEmpty()
++                    && (previous.netId() == null || previous.netId() == 0 || !items.canMerge(primary, previous))
++                    || !target.container.canPlaceItem(target.index, primary, primary.amount())) {
++                return null;
++            }
++        }
++        final var changes = new LinkedHashMap<Slot, BedrockItem>();
++        final var consumption = new ArrayList<Transfer>();
++        for (int index = 0; index < amounts.length; index++) {
++            if (amounts[index] == 0) {
++                continue;
++            }
++            final var slot = new Slot(grid, firstGridSlot + index);
++            final int count = amounts[index] * crafts;
++            if (!grid.canDiscardItem(slot.index, count)) {
++                return null;
++            }
++            consumption.add(new Transfer(slot, count));
++            final var next = slot.item().copy();
++            next.setAmount(next.amount() - count);
++            changes.put(slot, next.isEmpty() ? BedrockItem.empty() : next);
++        }
++        final var outputs = new ArrayList<Output>();
++        for (int resultSlot = 0; resultSlot < results.size(); resultSlot++) {
++            final var result = results.get(resultSlot);
++            if (resultSlot == 0 && !toInventory) {
++                if (action == ContainerInput.THROW) {
++                    outputs.add(new Output(0, List.of(), false, result.amount()));
++                    continue;
++                }
++                final var previous = target.item();
++                final var next = previous.isEmpty() ? result.copy() : previous.copy();
++                next.setAmount(previous.amount() + result.amount());
++                changes.put(target, next);
++                outputs.add(new Output(0, List.of(new Transfer(target, result.amount())), true, 0));
++                continue;
++            }
++            final int resultMaximum = Math.min(255, items.maxStackSize(result));
++            final var stack = result.copy();
++            stack.setAmount(resultMaximum);
++            int pending = result.amount() * crafts;
++            while (pending > 0) {
++                int remaining = Math.min(pending, resultMaximum);
++                pending -= remaining;
++                final var placements = new ArrayList<Transfer>();
++                for (final boolean merge : new boolean[] {true, false}) {
++                    for (int index = 0; index < player.size() && remaining > 0; index++) {
++                        final var slot = new Slot(player, index);
++                        final var previous = changes.getOrDefault(slot, slot.item());
++                        if (merge ? previous.isEmpty() || (previous.netId() == null || previous.netId() == 0) && !changes.containsKey(slot)
++                                || !items.canMerge(result, previous) : !previous.isEmpty()) {
++                            continue;
++                        }
++                        final int count = Math.min(remaining, resultMaximum - previous.amount());
++                        if (count <= 0 || !player.canPlaceItem(index, stack, count)) {
++                            continue;
++                        }
++                        final var next = previous.isEmpty() ? result.copy() : previous.copy();
++                        next.setAmount(previous.amount() + count);
++                        changes.put(slot, next);
++                        placements.add(new Transfer(slot, count));
++                        remaining -= count;
++                    }
++                }
++                if (resultSlot == 0 && remaining != 0) {
++                    return null;
++                }
++                outputs.add(new Output(resultSlot, List.copyOf(placements), false, remaining));
++            }
++        }
++        return new Step(crafts, List.copyOf(consumption), List.copyOf(outputs), changes);
++    }
++
++    private record Slot(Container container, int index) {
++
++        BedrockItem item() {
++            return this.container.getItem(this.index);
++        }
++
++        ItemStackRequestSlotInfo reference(final int networkId) {
++            return this.container.requestSlotInfo(this.index, networkId);
++        }
++    }
++
++    private record Transfer(Slot slot, int count) { }
++
++    private record Output(int resultSlot, List<Transfer> placements, boolean take, int dropped) { }
++
++    private record Step(int crafts, List<Transfer> consumption, List<Output> outputs,
++                        Map<Slot, BedrockItem> changes) {
++
++        List<ItemStackRequestAction> actions(final int recipeId, final List<BedrockItem> results, final int id, final boolean stonecutter) {
++            final var actions = new ArrayList<ItemStackRequestAction>();
++            final var mutated = new HashSet<Slot>();
++            actions.add(new ItemStackRequestAction.CraftRecipeAction(recipeId, this.crafts));
++            // A stonecutter uses the server recipe directly. Grid crafting also supplies one copy of each result.
++            if (!stonecutter) {
++                actions.add(new ItemStackRequestAction.CraftResultsDeprecatedAction(results.stream().map(BedrockItem::copy).toList(), 1));
++            }
++            for (final var transfer : this.consumption) {
++                actions.add(new ItemStackRequestAction.ConsumeAction(transfer.count, transfer.slot.reference(transfer.slot.item().netId())));
++                mutated.add(transfer.slot);
++            }
++            final var created = new ItemStackRequestSlotInfo(new FullContainerName(ContainerEnumName.CreatedOutputContainer, null), (byte) 50, id);
++            for (final var output : this.outputs) {
++                if (results.size() > 1) {
++                    actions.add(new ItemStackRequestAction.CreateAction(output.resultSlot));
++                }
++                for (final var transfer : output.placements) {
++                    final var slot = transfer.slot;
++                    final int netId = mutated.contains(slot) ? id : slot.item().isEmpty() ? 0 : slot.item().netId();
++                    actions.add(output.take
++                            ? new ItemStackRequestAction.TakeAction(transfer.count, created, slot.container.takeSlotInfo(slot.index, netId))
++                            : new ItemStackRequestAction.PlaceAction(transfer.count, created, slot.reference(netId)));
++                    mutated.add(slot);
++                }
++                if (output.dropped != 0) {
++                    actions.add(new ItemStackRequestAction.DropAction(output.dropped, created, false));
++                }
++            }
++            return List.copyOf(actions);
++        }
++
++        void apply(final int id) {
++            this.changes.forEach((slot, item) -> {
++                final var next = item.copy();
++                if (!next.isEmpty()) {
++                    next.setNetId(id);
++                }
++                slot.container.setItem(slot.index, next);
++            });
++        }
++    }
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeDescriptor.java b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeDescriptor.java
@@ -6351,10 +6675,10 @@ index 0000000000000000000000000000000000000000..89cbecaa0c7e79bfdccea184f8cb4805
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/StonecutterContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/StonecutterContainer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..14021b4090ba2ec47185f247528bd9419c3043ed
+index 0000000000000000000000000000000000000000..5886e280e21c28156f94dbb21bc6c6e6f90024e6
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/StonecutterContainer.java
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,236 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -6379,11 +6703,10 @@ index 0000000000000000000000000000000000000000..14021b4090ba2ec47185f247528bd941
 +import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
 +
 +import net.raphimc.viabedrock.api.model.container.Container;
-+import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
++import net.raphimc.viabedrock.api.model.container.NativeCraftingOutput;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
-+import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.TextProcessingEventOrigin;
 +import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.FullContainerName;
@@ -6393,9 +6716,6 @@ index 0000000000000000000000000000000000000000..14021b4090ba2ec47185f247528bd941
 +import net.raphimc.viabedrock.protocol.model.recipe.ShapelessRecipe;
 +import net.raphimc.viabedrock.protocol.storage.CraftingDataStorage;
 +import net.raphimc.viabedrock.protocol.storage.CraftingDataTracker;
-+import net.raphimc.viabedrock.protocol.storage.InventoryRequestStorage;
-+import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
-+import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
 +
 +import java.util.ArrayList;
 +import java.util.List;
@@ -6458,6 +6778,16 @@ index 0000000000000000000000000000000000000000..14021b4090ba2ec47185f247528bd941
 +    }
 +
 +    @Override
++    public boolean canTakeItem(final int slot, final int amount) {
++        return slot != 50 && super.canTakeItem(slot, amount);
++    }
++
++    @Override
++    public boolean canPlaceItem(final int slot, final BedrockItem item, final int amount) {
++        return slot != 50 && super.canPlaceItem(slot, item, amount);
++    }
++
++    @Override
 +    public boolean handleClick(
 +            final int revision,
 +            final short javaSlot,
@@ -6470,74 +6800,19 @@ index 0000000000000000000000000000000000000000..14021b4090ba2ec47185f247528bd941
 +            }
 +            return handled;
 +        }
-+        if (action != ContainerInput.PICKUP && action != ContainerInput.QUICK_MOVE) {
-+            return false;
-+        }
-+        if (action == ContainerInput.PICKUP && button != 0) {
-+            return false;
-+        }
 +        this.updateRecipes();
 +        if (this.selectedRecipe < 0 || this.selectedRecipe >= this.availableRecipes.size()) {
 +            return false;
 +        }
-+
-+        final InventoryTracker inventory = this.user.get(InventoryTracker.class);
-+        final InventoryContainer player = inventory.getInventoryContainer();
-+        final boolean toInventory = action == ContainerInput.QUICK_MOVE;
-+        if (!toInventory && !inventory.getHudContainer().getItem(0).isEmpty()) {
-+            return false;
-+        }
-+        final int destination = toInventory ? firstEmptySlot(player) : 0;
-+        if (destination < 0) {
-+            return false;
-+        }
 +        final CraftingDataStorage recipe = this.availableRecipes.get(this.selectedRecipe);
 +        final ShapelessRecipe shapeless = (ShapelessRecipe) recipe.recipe();
-+        final BedrockItem input = this.getItem(3);
-+        final BedrockItem result = shapeless.getResults().get(0);
-+        final int amount = shapeless.getIngredients().get(0).amount();
-+        if (input.netId() == null || input.amount() < amount || result.isEmpty()) {
++        final int amount = shapeless.getIngredients().getFirst().amount();
++        if (amount <= 0 || shapeless.getResults().size() != 1) {
 +            return false;
 +        }
-+
-+        final InventoryRequestTracker requests = this.user.get(InventoryRequestTracker.class);
-+        final int requestId = requests.nextRequestId();
-+        final FullContainerName targetName =
-+                toInventory
-+                        ? player.getFullContainerName(destination)
-+                        : inventory.getHudContainer().getFullContainerName(0);
-+        final List<ItemStackRequestAction> actions =
-+                List.of(
-+                        new ItemStackRequestAction.CraftRecipeAction(recipe.networkId(), 1),
-+                        new ItemStackRequestAction.ConsumeAction(
-+                                amount,
-+                                new ItemStackRequestSlotInfo(
-+                                        this.getFullContainerName(3), (byte) 3, input.netId())),
-+                        new ItemStackRequestAction.PlaceAction(
-+                                result.amount(),
-+                                new ItemStackRequestSlotInfo(
-+                                        new FullContainerName(
-+                                                ContainerEnumName.CreatedOutputContainer, null),
-+                                        (byte) 50,
-+                                        requestId),
-+                                new ItemStackRequestSlotInfo(targetName, (byte) destination, 0)));
-+        final ItemStackRequestInfo request =
-+                new ItemStackRequestInfo(
-+                        requestId, actions, List.of(), TextProcessingEventOrigin.unknown);
-+        final List<Container> snapshots =
-+                toInventory ? List.of(this.copy(), player.copy()) : List.of(this.copy());
-+        requests.addRequest(
-+                new InventoryRequestStorage(
-+                        request, revision, inventory.getHudContainer().copy(), snapshots));
-+        this.setItem(3, this.itemAfterRemovingAmount(input, amount));
-+        if (toInventory) {
-+            player.setItem(destination, result.copy());
-+        } else {
-+            inventory.getHudContainer().setItem(0, result.copy());
-+        }
-+        this.refreshInput();
-+        PacketFactory.sendBedrockInventoryRequest(this.user, new ItemStackRequestInfo[] {request});
-+        return true;
++        final var match = new CraftingDataTracker.RecipeMatch(recipe, new int[]{amount});
++        return NativeCraftingOutput.handle(this.user, this, this, 3, match,
++                revision, action, button, this::updateOutput, this::refreshInput);
 +    }
 +
 +    @Override
@@ -6626,27 +6901,17 @@ index 0000000000000000000000000000000000000000..14021b4090ba2ec47185f247528bd941
 +    }
 +
 +    private void refreshOutput() {
++        this.updateOutput();
++        PacketFactory.sendJavaContainerSetContent(this.user, this);
++    }
++
++    private void updateOutput() {
 +        final BedrockItem input = this.getItem(3);
 +        final ShapelessRecipe recipe = this.selectedRecipe < 0 || this.selectedRecipe >= this.availableRecipes.size() ? null
 +                : (ShapelessRecipe) this.availableRecipes.get(this.selectedRecipe).recipe();
 +        final BedrockItem result = recipe == null || input.amount() < recipe.getIngredients().get(0).amount()
 +                ? BedrockItem.empty() : recipe.getResults().get(0).copy();
 +        this.setItem(50, result);
-+        PacketFactory.sendJavaContainerSetContent(this.user, this);
-+    }
-+
-+    private static int firstEmptySlot(final InventoryContainer inventory) {
-+        for (int slot = 9; slot < inventory.size(); slot++) {
-+            if (inventory.getItem(slot).isEmpty()) {
-+                return slot;
-+            }
-+        }
-+        for (int slot = 0; slot < 9; slot++) {
-+            if (inventory.getItem(slot).isEmpty()) {
-+                return slot;
-+            }
-+        }
-+        return -1;
 +    }
 +
 +}
@@ -14570,10 +14835,10 @@ index 0000000000000000000000000000000000000000..63ee240e0e2cc57796df9d6b2e563a90
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..85c9eaab44c57e3c92cf723147562259ea132ebf
+index 0000000000000000000000000000000000000000..2335c7356a10eaf7c3d91ac09cc41d624f093dfc
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,295 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -14865,6 +15130,8 @@ index 0000000000000000000000000000000000000000..85c9eaab44c57e3c92cf723147562259
 +    }
 +
 +    private record StonecutterEntry(int inputId, Item output) { }
++
++    public record RecipeMatch(CraftingDataStorage data, int[] amounts) { }
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpens.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/DeferredContainerOpens.java
@@ -15363,10 +15630,10 @@ index 0000000000000000000000000000000000000000..e7385b4dfd7cb6b45f8d8ba1de5f5ea7
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ef1ae8a9a18c1b346edaeba6c62ad0edf3a00a10
+index 0000000000000000000000000000000000000000..618ebdc580a81a3db0cae697c5b2814371868b06
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
-@@ -0,0 +1,955 @@
+@@ -0,0 +1,992 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -15530,8 +15797,14 @@ index 0000000000000000000000000000000000000000..ef1ae8a9a18c1b346edaeba6c62ad0ed
 +
 +    private static boolean craftingRequest(final ItemStackRequestInfo request) {
 +        final var actions = request.actions();
-+        if (actions.size() < 4 || !(actions.getFirst() instanceof ItemStackRequestAction.CraftRecipeAction)
-+                || !(actions.get(1) instanceof ItemStackRequestAction.CraftResultsDeprecatedAction results)
++        if (actions.size() < 3 || !(actions.getFirst() instanceof ItemStackRequestAction.CraftRecipeAction)) {
++            return false;
++        }
++        if (actions.get(1) instanceof ItemStackRequestAction.ConsumeAction consume) {
++            return consume.item().container().name() == ContainerEnumName.StonecutterInputContainer
++                    && consume.item().slot() == 3 && stonecutterTransfers(request);
++        }
++        if (actions.size() < 4 || !(actions.get(1) instanceof ItemStackRequestAction.CraftResultsDeprecatedAction results)
 +                || results.resultItems().isEmpty()) {
 +            return false;
 +        }
@@ -15576,6 +15849,30 @@ index 0000000000000000000000000000000000000000..ef1ae8a9a18c1b346edaeba6c62ad0ed
 +        return consumed && transferred;
 +    }
 +
++    private static boolean stonecutterTransfers(final ItemStackRequestInfo request) {
++        final var actions = request.actions();
++        for (int index = 2; index < actions.size(); index++) {
++            final ItemStackRequestSlotInfo source;
++            if (actions.get(index) instanceof ItemStackRequestAction.PlaceAction place
++                    && place.destination().container().name() == ContainerEnumName.CombinedHotbarAndInventoryContainer) {
++                source = place.source();
++            } else if (actions.size() == 3 && actions.get(index) instanceof ItemStackRequestAction.TakeAction take
++                    && (take.destination().container().name() == ContainerEnumName.CursorContainer
++                    || take.destination().container().name() == ContainerEnumName.HotbarContainer)) {
++                source = take.source();
++            } else if (actions.size() == 3 && actions.get(index) instanceof ItemStackRequestAction.DropAction drop) {
++                source = drop.item();
++            } else {
++                return false;
++            }
++            if (source.container().name() != ContainerEnumName.CreatedOutputContainer || source.slot() != 50
++                    || source.stackNetworkId() != request.requestId()) {
++                return false;
++            }
++        }
++        return true;
++    }
++
 +    private static boolean ordinaryTransfer(final ItemStackRequestAction action) {
 +        if (action instanceof ItemStackRequestAction.TakeAction take) {
 +            return take.source().container().name() != ContainerEnumName.CreatedOutputContainer
@@ -15592,6 +15889,13 @@ index 0000000000000000000000000000000000000000..ef1ae8a9a18c1b346edaeba6c62ad0ed
 +
 +    public boolean hasPending() {
 +        return !this.requests.isEmpty() || this.craftedItemSynchronization != null || this.batchChanges != null;
++    }
++
++    public boolean canStartRecipePlacement() {
++        final var inventory = this.user().get(InventoryTracker.class);
++        final var container = inventory == null ? null : inventory.getCurrentContainer();
++        return !this.hasPending() && !this.recovery.isActive() && !this.isWaitingForInventoryOpen()
++                && (container == null || !container.hasIncrementalDrag());
 +    }
 +
 +    public boolean isPredictingClick() {
@@ -42747,10 +43051,10 @@ index 0000000000000000000000000000000000000000..86000f027fda46cadef1d3c8b24038e1
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/Protocol2225InventoryTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/Protocol2225InventoryTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3b7dae6f92449a2a00a2a19128c8d4b3650e91b1
+index 0000000000000000000000000000000000000000..ef9bca84391c4e20b4a780245c68fd319e98940a
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/Protocol2225InventoryTest.java
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,430 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -42890,6 +43194,149 @@ index 0000000000000000000000000000000000000000..3b7dae6f92449a2a00a2a19128c8d4b3
 +    }
 +
 +    @Test
++    void shiftCutMergesAllSevenStoneIntoTheExistingCobblestoneStack() {
++        try (var fixture = new Fixture()) {
++            final var menu = fixture.stonecutter();
++            menu.setItem(3, Fixture.item(1, 7));
++            final var player = fixture.inventory.getInventoryContainer();
++            final var stack = Fixture.item(11, 8);
++            stack.setNetId(29);
++            player.setItem(10, stack);
++            fixture.inventory.getHudContainer().setItem(0, BedrockItem.empty());
++
++            assertTrue(menu.handleClick(0, (short) 1, (byte) 0, ContainerInput.QUICK_MOVE));
++            assertEquals(List.of("request"), fixture.events);
++            final var request = fixture.requestsSent.getFirst();
++            assertEquals(new ItemStackRequestAction.CraftRecipeAction(111, 7), request.actions().getFirst());
++            final var place = assertInstanceOf(ItemStackRequestAction.PlaceAction.class, request.actions().getLast());
++            assertEquals(player.requestSlotInfo(10, 29), place.destination());
++            assertEquals(7, place.count());
++            assertTrue(menu.getItem(3).isEmpty());
++            assertTrue(menu.getItem(50).isEmpty());
++            assertTrue(player.getItem(0).isEmpty());
++            assertEquals(15, player.getItem(10).amount());
++        }
++    }
++
++    @Test
++    void cuttingFiftyStoneIntoSlabsUsesTwoLinkedRequestsInOnePacket() {
++        try (var fixture = new Fixture()) {
++            final var menu = fixture.stonecutter();
++            menu.setItem(3, Fixture.item(1, 50));
++            assertTrue(menu.handleButtonClick(1));
++            fixture.events.clear();
++            fixture.inventory.getHudContainer().setItem(0, BedrockItem.empty());
++
++            assertTrue(menu.handleClick(0, (short) 1, (byte) 0, ContainerInput.QUICK_MOVE));
++            assertEquals(List.of("request"), fixture.events);
++            assertEquals(2, fixture.requestsSent.size());
++            final var first = fixture.requestsSent.getFirst();
++            final var second = fixture.requestsSent.getLast();
++            assertEquals(new ItemStackRequestAction.CraftRecipeAction(112, 32), first.actions().getFirst());
++            assertEquals(new ItemStackRequestAction.ConsumeAction(32, menu.requestSlotInfo(3, 19)), first.actions().get(1));
++            assertEquals(new ItemStackRequestAction.CraftRecipeAction(112, 18), second.actions().getFirst());
++            assertEquals(new ItemStackRequestAction.ConsumeAction(18, menu.requestSlotInfo(3, first.requestId())), second.actions().get(1));
++            final var place = assertInstanceOf(ItemStackRequestAction.PlaceAction.class, second.actions().getLast());
++            assertEquals(second.requestId(), place.source().stackNetworkId());
++            assertEquals(36, place.count());
++            final var player = fixture.inventory.getInventoryContainer();
++            assertEquals(player.requestSlotInfo(1, 0), place.destination());
++            assertEquals(64, player.getItem(0).amount());
++            assertEquals(36, player.getItem(1).amount());
++            assertTrue(menu.getItem(3).isEmpty());
++        }
++    }
++
++    @Test
++    void shiftCutSplitsSlabsAcrossSlotsAndRefillsThePredictedStack() {
++        try (var fixture = new Fixture()) {
++            final var menu = fixture.stonecutter();
++            menu.setItem(3, Fixture.item(1, 50));
++            assertTrue(menu.handleButtonClick(1));
++            final var player = fixture.inventory.getInventoryContainer();
++            final var existing = Fixture.item(12, 63);
++            existing.setNetId(29);
++            player.setItem(10, existing);
++            fixture.inventory.getHudContainer().setItem(0, BedrockItem.empty());
++
++            assertTrue(menu.handleClick(0, (short) 1, (byte) 0, ContainerInput.QUICK_MOVE));
++            final var first = fixture.requestsSent.getFirst();
++            final var second = fixture.requestsSent.getLast();
++            final var merge = assertInstanceOf(ItemStackRequestAction.PlaceAction.class, first.actions().get(2));
++            assertEquals(1, merge.count());
++            assertEquals(player.requestSlotInfo(10, 29), merge.destination());
++            final var refill = assertInstanceOf(ItemStackRequestAction.PlaceAction.class, second.actions().get(2));
++            assertEquals(1, refill.count());
++            assertEquals(player.requestSlotInfo(0, first.requestId()), refill.destination());
++            assertEquals(64, player.getItem(10).amount());
++            assertEquals(64, player.getItem(0).amount());
++            assertEquals(35, player.getItem(1).amount());
++        }
++    }
++
++    @Test
++    void shiftCutLeavesUnspentStoneWhenOnlyOnePairOfSlabsFits() {
++        try (var fixture = new Fixture()) {
++            final var menu = fixture.stonecutter();
++            assertTrue(menu.handleButtonClick(1));
++            final var player = fixture.inventory.getInventoryContainer();
++            fixture.requests.setPredictingClick(true);
++            try {
++                for (int slot = 0; slot < player.size(); slot++) {
++                    player.setItem(slot, Fixture.item(12, slot == 1 ? 61 : 64));
++                }
++            } finally {
++                fixture.requests.setPredictingClick(false);
++            }
++            fixture.inventory.getHudContainer().setItem(0, BedrockItem.empty());
++
++            assertTrue(menu.handleClick(0, (short) 1, (byte) 0, ContainerInput.QUICK_MOVE));
++            assertEquals(3, menu.getItem(3).amount());
++            assertEquals(2, menu.getItem(50).amount());
++            assertEquals(63, player.getItem(1).amount());
++            assertEquals(1, fixture.requestsSent.size());
++        }
++    }
++
++    @Test
++    void cuttingOntoTheCursorKeepsAnExistingStackAndRefusesAnIncompleteCraft() {
++        try (var fixture = new Fixture()) {
++            final var menu = fixture.stonecutter();
++            assertTrue(menu.handleButtonClick(1));
++            final var hud = fixture.inventory.getHudContainer();
++            hud.setItem(0, Fixture.item(12, 63));
++            assertFalse(menu.handleClick(0, (short) 1, (byte) 0, ContainerInput.PICKUP));
++            assertFalse(menu.canTakeItem(50, 1));
++            assertTrue(fixture.requestsSent.isEmpty());
++            assertEquals(4, menu.getItem(3).amount());
++            hud.setItem(0, Fixture.item(12, 2));
++            assertTrue(menu.handleClick(0, (short) 1, (byte) 0, ContainerInput.PICKUP));
++            final var take = assertInstanceOf(ItemStackRequestAction.TakeAction.class, fixture.requestsSent.getFirst().actions().getLast());
++            assertEquals(hud.requestSlotInfo(0, 19), take.destination());
++            assertEquals(2, take.count());
++            assertEquals(4, hud.getItem(0).amount());
++            assertEquals(3, menu.getItem(3).amount());
++        }
++    }
++
++    @Test
++    void numberKeyTakesStonecutterOutputIntoTheRequestedHotbarSlot() {
++        try (var fixture = new Fixture()) {
++            final var menu = fixture.stonecutter();
++            final var player = fixture.inventory.getInventoryContainer();
++            fixture.inventory.getHudContainer().setItem(0, BedrockItem.empty());
++            player.setItem(2, Fixture.item(13, 1));
++            assertFalse(menu.handleClick(0, (short) 1, (byte) 2, ContainerInput.SWAP));
++            assertTrue(fixture.requestsSent.isEmpty());
++            assertTrue(menu.handleClick(0, (short) 1, (byte) 4, ContainerInput.SWAP));
++            final var take = assertInstanceOf(ItemStackRequestAction.TakeAction.class, fixture.requestsSent.getFirst().actions().getLast());
++            assertEquals(player.takeSlotInfo(4, 0), take.destination());
++            assertEquals(11, player.getItem(4).identifier());
++            assertTrue(fixture.inventory.getHudContainer().getItem(0).isEmpty());
++        }
++    }
++
++    @Test
 +    void stonecutterReportsTheFirstRecipeTwiceBeforeAnInputChangeRequest() {
 +        try (var fixture = new Fixture()) {
 +            final var stonecutter = fixture.stonecutter();
@@ -42990,11 +43437,15 @@ index 0000000000000000000000000000000000000000..3b7dae6f92449a2a00a2a19128c8d4b3
 +            when(this.user.get(CraftingDataTracker.class)).thenReturn(recipes);
 +            final var ingredient = mock(ItemDescriptor.class);
 +            when(ingredient.matchesItem(eq(this.user), any())).thenReturn(true);
++            when(ingredient.amount()).thenReturn(1);
++            when(this.user.get(ItemRewriter.class).canMerge(any(), any())).thenAnswer(invocation ->
++                    !invocation.getArgument(0, BedrockItem.class).isDifferent(invocation.getArgument(1)));
 +            final List<CraftingDataStorage> available = new ArrayList<>();
 +            for (final int id : new int[]{11, 12}) {
 +                final var data = mock(CraftingDataStorage.class);
++                when(data.networkId()).thenReturn(id + 100);
 +                when(data.recipe()).thenReturn(new ShapelessRecipe("recipe" + id, UUID.randomUUID(), "stonecutter", 0,
-+                        List.of(ingredient), List.of(item(id, 1))));
++                        List.of(ingredient), List.of(item(id, id == 12 ? 2 : 1))));
 +                available.add(data);
 +            }
 +            when(recipes.getCraftingDataList()).thenReturn(available);
@@ -48660,10 +49111,10 @@ index 0000000000000000000000000000000000000000..c946f414058092495cb22be665e3341d
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..270f9c405fb5f67eeef0d65c41abb4a1874efae6
+index 0000000000000000000000000000000000000000..fe47e2d943eb12849976870f4ad0c3c7580c31e0
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryTransferBatchTest.java
-@@ -0,0 +1,556 @@
+@@ -0,0 +1,562 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -49064,6 +49515,12 @@ index 0000000000000000000000000000000000000000..270f9c405fb5f67eeef0d65c41abb4a1
 +            assertThrows(IllegalArgumentException.class, () -> fixture.requests.addTransferBatch(batch));
 +            final var original = batch.getLast();
 +            final var actions = new ArrayList<>(original.requestInfo().actions());
++            actions.remove(1);
++            final var missingResults = new InventoryRequestStorage(new ItemStackRequestInfo(original.requestInfo().requestId(),
++                    List.copyOf(actions), List.of(), TextProcessingEventOrigin.unknown), 0, original.prevCursorContainer(), original.prevContainers());
++            missingResults.capturePrediction(fixture.inventory);
++            assertThrows(IllegalArgumentException.class, () -> fixture.requests.addCraftingBatch(List.of(missingResults)));
++            actions.add(1, original.requestInfo().actions().get(1));
 +            actions.add(new ItemStackRequestAction.DestroyAction(1, fixture.inventory.getInventoryContainer().requestSlotInfo(0, 208)));
 +            final var invalid = new InventoryRequestStorage(new ItemStackRequestInfo(original.requestInfo().requestId(),
 +                    actions, List.of(), TextProcessingEventOrigin.unknown), 0, original.prevCursorContainer(), original.prevContainers());
