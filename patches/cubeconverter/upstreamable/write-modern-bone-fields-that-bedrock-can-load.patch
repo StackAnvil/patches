@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:03:00 +0100
+Subject: [PATCH] fix(geometry): write modern bone fields that Bedrock can load
+
+Bedrock rejects an entire geometry file when it encounters legacy
+bone flags in the newer schemas, an incomplete locator object or a
+shorthand texture mesh. Flatten hidden parents to their transforms
+and attachment points without drawing their shapes. Inheritance has
+already resolved reset by the time the model is written.
+
+Read three locator components with zero defaults as in the 1.26.70.3
+client and write complete vectors. Expand mesh names and scalar scales
+on a copy so editing or exporting a model does not change pixel-depth
+defaults or discard the original geometry.
+
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/impl/bedrock/BedrockGeometryModel.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/impl/bedrock/BedrockGeometryModel.java
+index be3376bbc52d9e0c85bbb1c74e239b4d3b439b89..f97ebeb37e1c7b288736597f4dfaed708d46dcda 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/impl/bedrock/BedrockGeometryModel.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/impl/bedrock/BedrockGeometryModel.java
+@@ -1,5 +1,6 @@
+ package net.pistonmaster.cubeconverter.model.impl.bedrock;
+ 
++import com.google.gson.JsonArray;
+ import com.google.gson.JsonObject;
+ import lombok.Getter;
+ import lombok.Setter;
+@@ -11,6 +12,7 @@ import net.pistonmaster.cubeconverter.converter.ItemExportOptions;
+ import net.pistonmaster.cubeconverter.converter.ItemExporter;
+ import net.pistonmaster.cubeconverter.model.Model;
+ import net.pistonmaster.cubeconverter.model.element.Bone;
++import net.pistonmaster.cubeconverter.model.element.BoneGeometry;
+ import net.pistonmaster.cubeconverter.model.element.Cube;
+ import net.pistonmaster.cubeconverter.model.element.ItemDisplayTransform;
+ import net.pistonmaster.cubeconverter.model.impl.java.JavaItemModel;
+@@ -24,6 +26,7 @@ import java.util.List;
+ import java.util.Map;
+ import java.util.function.IntBinaryOperator;
+ 
++import static net.pistonmaster.cubeconverter.codec.GeometryCodecs.UNIFORM_VEC3;
+ import static net.pistonmaster.cubeconverter.codec.GeometryCodecs.VEC3;
+ import static net.pistonmaster.cubeconverter.codec.JsonCodecs.BOOLEAN;
+ import static net.pistonmaster.cubeconverter.codec.JsonCodecs.FLOAT;
+@@ -87,14 +90,55 @@ public final class BedrockGeometryModel extends Model implements ExportGeometry
+             BOOLEAN.field("mirror", Cube::isMirror),
+             UVMap.ENCODER.field("uv", Cube::getUvMap));
+ 
++    private static final JsonEncoder<BoneGeometry.Locator> LOCATOR = JsonEncoder.object(
++            VEC3.field("offset", BoneGeometry.Locator::offset),
++            VEC3.field("rotation", BoneGeometry.Locator::rotation),
++            BOOLEAN.defaultField("ignore_inherited_scale", BoneGeometry.Locator::ignoreInheritedScale, false));
++
++    private static JsonObject modernFields(Bone bone) {
++        var geometry = bone.getGeometry();
++        var fields = geometry.toJson();
++        // Inheritance is resolved. Keep a hidden bone's transform and attachment points for its children.
++        fields.remove("reset");
++        fields.remove("neverRender");
++        if (fields.get("locators") instanceof JsonObject points) {
++            var result = new JsonObject();
++            geometry.locators().forEach((name, locator) -> result.add(name, points.get(name).isJsonArray()
++                    ? VEC3.encode(locator.offset()) : LOCATOR.encode(locator)));
++            fields.add("locators", result);
++        }
++        if (geometry.neverRender()) {
++            fields.remove("poly_mesh");
++            fields.remove("texture_meshes");
++        } else if (fields.get("texture_meshes") instanceof JsonArray meshes) {
++            if (meshes.isEmpty()) fields.remove("texture_meshes");
++            else expandMeshes(meshes);
++        }
++        return fields;
++    }
++
++    // Expand shorthand while leaving an omitted use_pixel_depth up to the reader.
++    private static void expandMeshes(JsonArray meshes) {
++        for (int i = 0; i < meshes.size(); i++) {
++            var value = meshes.get(i);
++            if (value.isJsonPrimitive()) {
++                var mesh = new JsonObject();
++                mesh.add("texture", value);
++                meshes.set(i, mesh);
++            } else if (value instanceof JsonObject mesh && mesh.has("scale") && mesh.get("scale").isJsonPrimitive()) {
++                mesh.add("scale", VEC3.encode(UNIFORM_VEC3.decode(mesh.get("scale"))));
++            }
++        }
++    }
++
+     private static final JsonEncoder<Bone> BONE = JsonEncoder.object(
+-            JSON.inline(bone -> bone.getGeometry().toJson()),
++            JSON.inline(BedrockGeometryModel::modernFields),
+             STRING.field("name", Bone::getName),
+             STRING.optionalField("parent", Bone::getParent).when(bone -> !"".equals(bone.getParent())),
+             VEC3.field("pivot", Bone::getPivot),
+             VEC3.field("rotation", Bone::getRotation),
+             CUBE.elements().<Bone>field("cubes", bone -> bone.getCubes().values())
+-                    .omitIf(bone -> bone.getCubes().isEmpty()));
++                    .omitIf(bone -> bone.getCubes().isEmpty() || bone.getGeometry().neverRender()));
+ 
+     private static final JsonEncoder<BedrockGeometryModel> DESCRIPTION = JsonEncoder.object(
+             JSON.inline(model -> model.visibleBounds.deepCopy()),
+diff --git a/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/BoneGeometry.java b/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/BoneGeometry.java
+index 4c8c06eb14b23b34e0a2a593177a16bc2917af17..2c7ad862578be348b5200626c86e5df618f228bb 100644
+--- a/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/BoneGeometry.java
++++ b/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/BoneGeometry.java
+@@ -50,9 +50,21 @@ public final class BoneGeometry {
+         return fields.deepCopy();
+     }
+ 
++    // Locator components are indexed individually. Unlike a pivot, a short vector is zero-filled.
++    private static float coordinate(JsonInput in, int index) {
++        if (index >= in.array().size()) return 0;
++        var axis = in.index(index);
++        if (axis.value().isJsonPrimitive() && axis.value().getAsJsonPrimitive().isBoolean())
++            return axis.value().getAsBoolean() ? 1 : 0;
++        return JsonCodecs.FLOAT.decode(axis);
++    }
++
++    private static final JsonDecoder<Vec3> LOCATOR_VECTOR = in ->
++            new Vec3(coordinate(in, 0), coordinate(in, 1), coordinate(in, 2));
+     private static final JsonDecoder<Locator> LOCATOR = JsonDecoder.<Locator>of(in ->
+-            new Locator(GeometryCodecs.VEC3.decode(in), Vec3.zero(), false)).when(JsonElement::isJsonArray,
+-            in -> new Locator(vector(in, "offset"), vector(in, "rotation"), in.flag("ignore_inherited_scale")));
++            new Locator(LOCATOR_VECTOR.decode(in), Vec3.zero(), false)).when(JsonElement::isJsonArray,
++            in -> new Locator(in.getOrCreate("offset", LOCATOR_VECTOR, Vec3::zero),
++                    in.getOrCreate("rotation", LOCATOR_VECTOR, Vec3::zero), in.flag("ignore_inherited_scale")));
+ 
+     private static final JsonDecoder<Supplier<Map<String, Locator>>> LOCATORS = LOCATOR
+             .membersWhere(value -> value.isJsonArray() || value.isJsonObject())
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/BoneGeometryTest.java b/src/test/java/net/pistonmaster/cubeconverter/BoneGeometryTest.java
+index 1f1914e2db0ed80b99d7e44103bed10061b08170..3da953c28588d929f71f31de83c6bf84ecd4d1f9 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/BoneGeometryTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/BoneGeometryTest.java
+@@ -20,6 +20,31 @@ class BoneGeometryTest {
+         assertEquals(1, model.toJavaItemModel("fish", ItemExportOptions.MODERN).toJson().getAsJsonArray("elements").size());
+     }
+ 
++    @Test
++    void modernExportPreservesAHiddenLegacyParentWithoutDrawingItsShapes() {
++        var source = BedrockGeometryModel.fromJson("""
++                {"format_version":"1.8.0","geometry.test":{"bones":[
++                  {"name":"body","pivot":[2,3,4],"neverRender":true,"locators":{"hand":[5,6,7]},
++                   "cubes":[{"size":[2,2,2]}],"texture_meshes":[{"texture":"item"}],"poly_mesh":{}},
++                  {"name":"sleeve","parent":"body","reset":true,"cubes":[{"size":[1,1,1]}]}]}}
++                """).get(0);
++        var saved = source.toJson();
++        var out = saved.getAsJsonArray("minecraft:geometry").get(0).getAsJsonObject().getAsJsonArray("bones");
++        assertFalse(out.get(0).getAsJsonObject().has("neverRender"));
++        assertFalse(out.get(1).getAsJsonObject().has("reset"));
++        var bones = BedrockGeometryModel.fromJson(saved).get(0).bones();
++        var parent = bones.get(0);
++        assertArrayEquals(new float[]{2, 3, 4}, parent.getPivot().toArray());
++        assertEquals(5, parent.getGeometry().locators().get("hand").offset().getX());
++        assertTrue(parent.getCubes().isEmpty());
++        assertTrue(parent.getGeometry().textureMeshes().isEmpty());
++        assertFalse(parent.getGeometry().hasPolygonMesh());
++        assertEquals("body", bones.get(1).getParent());
++        assertEquals(1, bones.get(1).getCubes().size());
++        assertEquals(1, source.bones().get(0).getCubes().size());
++        assertTrue(source.bones().get(0).getGeometry().neverRender());
++    }
++
+     @Test
+     void projectionIgnoresStaleNormalsButStillValidatesPositionsAndUvs() {
+         var bone = new BoneGeometry();
+@@ -42,7 +67,15 @@ class BoneGeometryTest {
+                 {"minecraft:geometry":[{"bones":[{"name":"arm","texture_meshes":[
+                   "texture.icon",{"texture":"layer","scale":2,"use_pixel_depth":true}]}]}]}
+                 """).get(0);
+-        var meshes = BedrockGeometryModel.fromJson(model.toJson()).get(0).bones().get(0).getGeometry().textureMeshes();
++        var output = model.toJson();
++        var bone = output.getAsJsonArray("minecraft:geometry").get(0).getAsJsonObject()
++                .getAsJsonArray("bones").get(0).getAsJsonObject();
++        var fields = bone.getAsJsonArray("texture_meshes");
++        assertEquals("texture.icon", fields.get(0).getAsJsonObject().get("texture").getAsString());
++        assertEquals(JsonParser.parseString("[2,2,2]"), fields.get(1).getAsJsonObject().get("scale"));
++        var geometry = BedrockGeometryModel.fromJson(output).get(0).bones().get(0).getGeometry();
++        assertFalse(geometry.textureMeshes(false).get(0).usePixelDepth());
++        var meshes = geometry.textureMeshes();
+         assertEquals("texture.icon", meshes.get(0).texture());
+         assertTrue(meshes.get(0).position().isZero());
+         assertTrue(meshes.get(0).rotation().isZero());
+@@ -53,6 +86,41 @@ class BoneGeometryTest {
+         assertTrue(meshes.get(1).usePixelDepth());
+     }
+ 
++    @Test
++    void locatorVectorsReadThreeCoordinatesAndDefaultMissingComponentsToZero() {
++        var model = BedrockGeometryModel.fromJson("""
++                {"format_version":"1.21.0","minecraft:geometry":[{"bones":[{"name":"arm","locators":{
++                  "tip":[1,2],"mid":[4,5,6,7],"wrist":{"offset":[7],"rotation":[0,45]},"flag":[true,false,true]}}]}]}
++                """).get(0);
++        var locators = model.bones().get(0).getGeometry().locators();
++        assertArrayEquals(new float[]{1, 2, 0}, locators.get("tip").offset().toArray());
++        assertArrayEquals(new float[]{4, 5, 6}, locators.get("mid").offset().toArray());
++        assertArrayEquals(new float[]{7, 0, 0}, locators.get("wrist").offset().toArray());
++        assertArrayEquals(new float[]{0, 45, 0}, locators.get("wrist").rotation().toArray());
++        assertArrayEquals(new float[]{1, 0, 1}, locators.get("flag").offset().toArray());
++
++        var points = model.toJson().getAsJsonArray("minecraft:geometry").get(0).getAsJsonObject()
++                .getAsJsonArray("bones").get(0).getAsJsonObject().getAsJsonObject("locators");
++        assertEquals(JsonParser.parseString("[1,2,0]"), points.get("tip"));
++        assertEquals(JsonParser.parseString("[4,5,6]"), points.get("mid"));
++    }
++
++    @Test
++    void modernExportFillsMissingLocatorFieldsAndOmitsEmptyMeshes() {
++        var model = BedrockGeometryModel.fromJson("""
++                {"minecraft:geometry":[{"bones":[{"name":"arm","texture_meshes":[],
++                  "locators":{"hat":{"offset":[2,1,0],"ignore_inherited_scale":true},"tip":{"rotation":[0,45,0]}}}]}]}
++                """).get(0);
++        var bone = model.toJson().getAsJsonArray("minecraft:geometry").get(0).getAsJsonObject()
++                .getAsJsonArray("bones").get(0).getAsJsonObject();
++        assertFalse(bone.has("texture_meshes"));
++        var points = bone.getAsJsonObject("locators");
++        assertEquals(JsonParser.parseString("[0,0,0]"), points.getAsJsonObject("hat").get("rotation"));
++        assertTrue(points.getAsJsonObject("hat").get("ignore_inherited_scale").getAsBoolean());
++        assertEquals(JsonParser.parseString("[0,0,0]"), points.getAsJsonObject("tip").get("offset"));
++        assertEquals(JsonParser.parseString("[0,45,0]"), points.getAsJsonObject("tip").get("rotation"));
++    }
++
+     @Test
+     void keepsLocatorFormsAndTextureMeshesOnBonesWithoutCubes() {
+         var model = BedrockGeometryModel.fromJson("""
