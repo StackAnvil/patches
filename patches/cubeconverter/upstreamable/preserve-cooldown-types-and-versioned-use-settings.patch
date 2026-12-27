@@ -1,0 +1,435 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 20:56:13 +0100
+Subject: [PATCH] fix(items): preserve cooldown types and versioned use
+ settings
+
+Spear definitions use attack cooldowns and select an event when
+the player starts using them. Retain the cooldown trigger, start
+mode and sound in the public codecs, with the old constructors
+supplying the default values.
+
+Read the item's format version before decoding its components.
+Bedrock accepts numeric flags and boolean durations before 1.21.40
+and treats null fields as absent before 1.26.30. It accepts if_first
+and always in 1.26.30 and arbitrary sound names in 1.26.50. Earlier
+sound names must come from the level sound event registry.
+
+Cover each format change in both JSON builds. Keep valid icons and
+settings when a pack supplies a malformed sibling component.
+
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientItem.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientItem.java
+index 47fc08c3819470121421c36ddf8da7b0822f9b69..edae8df8ac8db7cbac813de1ed73da6609d049ac 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientItem.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/ClientItem.java
+@@ -21,8 +21,10 @@ import com.google.gson.JsonElement;
+ import com.google.gson.JsonObject;
+ import com.google.gson.JsonPrimitive;
+ import net.pistonmaster.cubeconverter.codec.CodecException;
++import net.pistonmaster.cubeconverter.codec.FormatVersion;
+ import net.pistonmaster.cubeconverter.codec.JsonCodec;
+ import net.pistonmaster.cubeconverter.codec.JsonDecoder;
++import net.pistonmaster.cubeconverter.codec.JsonInput;
+ 
+ import java.util.Map;
+ import java.util.function.Consumer;
+@@ -32,19 +34,88 @@ import static net.pistonmaster.cubeconverter.codec.JsonCodecs.*;
+ /** Client item properties. Keep every authored icon variant for resource lookup. */
+ public record ClientItem(String identifier, Map<String, String> icons, String displayName,
+                              boolean handEquipped, Cooldown cooldown, UseModifiers useModifiers) {
+-    public record Cooldown(String category, float duration) {}
+-    public record UseModifiers(float movementModifier, boolean emitVibrations, Float useDuration) {}
++    private static final JsonDecoder<FormatVersion> VERSION = BedrockCodecs.FORMAT_VERSION
++            .when(JsonObject.class::isInstance, BedrockCodecs.ENGINE_VERSION);
++    private static final FormatVersion COOLDOWNS = new FormatVersion(1, 20, 10);
++    private static final FormatVersion USE_SETTINGS = new FormatVersion(1, 20, 50);
++    private static final FormatVersion STRICT_NUMBERS = new FormatVersion(1, 21, 40);
++    private static final FormatVersion STRICT_NULLS = new FormatVersion(1, 26, 30);
++    private static final FormatVersion START_USING = new FormatVersion(1, 26, 30);
++    private static final FormatVersion NAMED_SOUNDS = new FormatVersion(1, 26, 50);
++
++    public enum CooldownType { USE, ATTACK }
++    public enum StartUsing { IF_FIRST, ALWAYS }
++
++    public record Cooldown(String category, float duration, CooldownType type) {
++        public Cooldown(String category, float duration) {
++            this(category, duration, CooldownType.USE);
++        }
++    }
++
++    public record UseModifiers(float movementModifier, boolean emitVibrations, Float useDuration,
++                               StartUsing startUsing, String startSound) {
++        public UseModifiers(float movementModifier, boolean emitVibrations, Float useDuration) {
++            this(movementModifier, emitVibrations, useDuration, StartUsing.IF_FIRST, null);
++        }
++    }
+ 
+-    public static final JsonCodec<Cooldown> COOLDOWN = JsonCodec.object(
++    public static final JsonCodec<Cooldown> COOLDOWN = settings(JsonCodec.object(
+             STRING.fieldOf("category", Cooldown::category),
+             FLOAT.fieldOf("duration", Cooldown::duration),
+-            Cooldown::new);
+-
+-    public static final JsonCodec<UseModifiers> USE_MODIFIERS = JsonCodec.object(
+-            FLOAT.fieldOf("movement_modifier", UseModifiers::movementModifier).defaulted(1F),
++            lowerCaseEnum(CooldownType.class).fieldOf("type", Cooldown::type).defaulted(CooldownType.USE),
++            Cooldown::new));
++
++    private static final JsonCodec<StartUsing> TRIGGER = lowerCaseEnum(StartUsing.class);
++    private static final JsonCodec<StartUsing> START = JsonCodec.of(TRIGGER::encode, input ->
++            supports(input.context().formatVersion(), START_USING) ? TRIGGER.decode(input) : StartUsing.IF_FIRST);
++
++    private static final JsonCodec<String> START_SOUND = JsonCodec.of(STRING::encode, input -> {
++        String sound = STRING.decode(input);
++        if (supports(input.context().formatVersion(), NAMED_SOUNDS)) return sound;
++        String event = BedrockNames.lowercase(sound);
++        if (!LevelSoundEvents.NAMES.contains(event)) throw input.expected("level sound event");
++        return event;
++    });
++
++    public static final JsonCodec<UseModifiers> USE_MODIFIERS = settings(JsonCodec.object(
++            FLOAT.range(0F, 1F).fieldOf("movement_modifier", UseModifiers::movementModifier).defaulted(1F),
+             BOOLEAN.fieldOf("emit_vibrations", UseModifiers::emitVibrations).defaulted(true),
+-            FLOAT.optionalFieldOf("use_duration", UseModifiers::useDuration),
+-            UseModifiers::new);
++            FLOAT.nonNegative().optionalFieldOf("use_duration", UseModifiers::useDuration),
++            START.fieldOf("start_using", UseModifiers::startUsing).defaulted(StartUsing.IF_FIRST),
++            START_SOUND.optionalFieldOf("start_sound", UseModifiers::startSound),
++            UseModifiers::new));
++
++    // Older component schemas omit null properties and allow numbers and booleans to mix.
++    private static <T> JsonCodec<T> settings(JsonCodec<T> fields) {
++        return JsonCodec.of(fields::encode, input -> {
++            var version = input.context().formatVersion();
++            if (supports(version, STRICT_NULLS)) return fields.decode(input);
++            if (input.required().isJsonNull()) return null;
++            boolean legacyNumbers = !supports(version, STRICT_NUMBERS);
++            var properties = new JsonObject();
++            for (var entry : input.object().entrySet()) {
++                String name = entry.getKey();
++                JsonElement value = entry.getValue();
++                if (value.isJsonNull()) continue;
++                properties.add(name, legacyNumbers ? legacyValue(name, value) : value);
++            }
++            return fields.decode(input.withValue(properties));
++        });
++    }
++
++    private static JsonElement legacyValue(String name, JsonElement value) {
++        if (!(value instanceof JsonPrimitive p)) return value;
++        return switch (name) {
++            case "emit_vibrations" -> p.isNumber() ? new JsonPrimitive(p.getAsDouble() != 0) : p;
++            case "duration", "use_duration", "movement_modifier" -> p.isBoolean()
++                    ? new JsonPrimitive(p.getAsBoolean() ? 1 : 0) : p;
++            default -> p;
++        };
++    }
++
++    private static boolean supports(FormatVersion version, FormatVersion since) {
++        return version == null || version.compareTo(since) >= 0;
++    }
+ 
+     private static final JsonDecoder<String> VALUE = TEXT.primitiveOrDefault(null).wrappedOrDirect("value");
+     private static final JsonDecoder<Map<String, String>> ICONS = STRING.membersWhere(ClientItem::isIconName)
+@@ -75,14 +146,16 @@ public record ClientItem(String identifier, Map<String, String> icons, String di
+ 
+     private static JsonDecoder<ClientItem> decoder(JsonDecoder<Cooldown> cooldown, JsonDecoder<UseModifiers> useModifiers) {
+         return JsonDecoder.of(input -> {
+-            var item = input.field("minecraft:item");
++            var version = input.get("format_version", VERSION, input.context().formatVersion());
++            var document = new JsonInput(input.value(), input.path(), input.context().withVersion(version));
++            var item = document.field("minecraft:item");
+             var components = item.objectOrEmpty("components");
+             return new ClientItem(item.field("description").get("identifier", STRING),
+                     components.get("minecraft:icon", ICONS, Map.of()),
+                     components.get("minecraft:display_name", VALUE, null),
+                     Boolean.parseBoolean(components.get("minecraft:hand_equipped", VALUE, null)),
+-                    components.get("minecraft:cooldown", cooldown, null),
+-                    components.get("minecraft:use_modifiers", useModifiers, null));
++                    supports(version, COOLDOWNS) ? components.get("minecraft:cooldown", cooldown, null) : null,
++                    supports(version, USE_SETTINGS) ? components.get("minecraft:use_modifiers", useModifiers, null) : null);
+         });
+     }
+ 
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/LevelSoundEvents.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/LevelSoundEvents.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ccf56cef58d595c7458476cc822ea78f4553553
+--- /dev/null
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/resource/LevelSoundEvents.java
+@@ -0,0 +1,148 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.pistonmaster.cubeconverter.resource;
++
++import java.util.Set;
++
++/**
++ * Sound event identifiers accepted by item use modifiers before 1.26.50.
++ * See Mojang's bedrock-samples v1.26.70.3, metadata/json_schemas/server/common/1.20.50/LevelSoundEvent.json.
++ */
++final class LevelSoundEvents {
++    private LevelSoundEvents() {}
++
++    static final Set<String> NAMES = Set.of(
++            "absorb_block", "activate", "add.chest", "admire", "agitated", "ambient", "ambient.aggressive",
++            "ambient.baby", "ambient.basalt_deltas.additions", "ambient.basalt_deltas.loop",
++            "ambient.basalt_deltas.mood", "ambient.candle", "ambient.cave", "ambient.crimson_forest.additions",
++            "ambient.crimson_forest.loop", "ambient.crimson_forest.mood", "ambient.in.air", "ambient.in.raid",
++            "ambient.in.water", "ambient.nether_wastes.additions", "ambient.nether_wastes.loop",
++            "ambient.nether_wastes.mood", "ambient.pollinate", "ambient.screamer",
++            "ambient.soulsand_valley.additions", "ambient.soulsand_valley.loop", "ambient.soulsand_valley.mood",
++            "ambient.tame", "ambient.underwater.enter", "ambient.underwater.exit", "ambient.warped_forest.additions",
++            "ambient.warped_forest.loop", "ambient.warped_forest.mood", "ambient.weather.the_end_light_flash",
++            "ambient.worried", "angry", "apply_effect.bad_omen", "apply_effect.raid_omen", "apply_effect.trial_omen",
++            "armor", "armor.break_wolf", "armor.crack_wolf", "armor.equip_chain", "armor.equip_copper",
++            "armor.equip_diamond", "armor.equip_elytra", "armor.equip_generic", "armor.equip_gold",
++            "armor.equip_iron", "armor.equip_leather", "armor.equip_netherite", "armor.equip_wolf",
++            "armor.repair_wolf", "armor.unequip_generic", "armor.unequip_wolf", "attach", "attack", "attack.critical",
++            "attack.nodamage", "attack.strong", "balloonpop", "beacon.activate", "beacon.ambient",
++            "beacon.deactivate", "beacon.power", "blast", "block.bamboo_sapling.place", "block.barrel.close",
++            "block.barrel.open", "block.beehive.drip", "block.beehive.enter", "block.beehive.exit",
++            "block.beehive.shear", "block.beehive.work", "block.bell.hit", "block.blastfurnace.fire_crackle",
++            "block.campfire.crackle", "block.cartography_table.use", "block.click", "block.click.fail",
++            "block.composter.empty", "block.composter.fill", "block.composter.fill_success", "block.composter.ready",
++            "block.copper_bulb.turn_off", "block.copper_bulb.turn_on", "block.creaking_heart.trail",
++            "block.decorated_pot.insert", "block.decorated_pot.insert_fail", "block.enchanting_table.use",
++            "block.end_portal.spawn", "block.end_portal_frame.fill", "block.fletching_table.use",
++            "block.frog_spawn.break", "block.frog_spawn.hatch", "block.furnace.lit", "block.grindstone.use",
++            "block.loom.use", "block.scaffolding.climb", "block.sculk.spread", "block.sculk_catalyst.bloom",
++            "block.sculk_sensor.place", "block.sculk_shrieker.place", "block.sculk_shrieker.shriek",
++            "block.sign.waxed_interact_fail", "block.smithing_table.use", "block.smoker.smoke",
++            "block.sniffer_egg.crack", "block.sniffer_egg.hatch", "block.stonecutter.use",
++            "block.sweet_berry_bush.hurt", "block.sweet_berry_bush.pick", "block.turtle_egg.attack",
++            "block.turtle_egg.break", "block.turtle_egg.crack", "block.turtle_egg.hatch", "boost", "born",
++            "bottle.dragonbreath", "bottle.empty", "bottle.fill", "bounce", "bow", "bow.hit", "break", "break.block",
++            "break_pot", "breathe", "breeze_wind_charge.burst", "brush", "brush_completed", "bubble.down",
++            "bubble.downinside", "bubble.pop", "bubble.up", "bubble.upinside", "bucket.empty.fish",
++            "bucket.empty.land_animal", "bucket.empty.lava", "bucket.empty.powder_snow", "bucket.empty.water",
++            "bucket.fill.fish", "bucket.fill.land_animal", "bucket.fill.lava", "bucket.fill.powder_snow",
++            "bucket.fill.water", "bullet.hit", "bundle.drop_contents", "bundle.insert", "bundle.insert_fail",
++            "bundle.remove_one", "burp", "button.click_off", "button.click_on", "cake.add_candle",
++            "camera.take_picture", "cant_breed", "cast.spell", "cauldron_drip.lava.pointed_dripstone",
++            "cauldron_drip.water.pointed_dripstone", "celebrate", "charge", "charge.sculk", "chest.closed",
++            "chest.open", "chime.amethyst_block", "chorusdeath", "chorusgrow", "close", "close_long",
++            "conduit.activate", "conduit.ambient", "conduit.attack", "conduit.deactivate", "conduit.short",
++            "convert_mooshroom", "convert_to_drowned", "convert_to_frog", "convert_to_frostbite", "convert_to_stray",
++            "convert_to_zombie", "converted_to_zombified", "copper.wax.off", "copper.wax.on", "crack",
++            "crafter.craft", "crafter.disable_slot", "crafter.fail", "creaking_heart_spawn", "crossbow.loading.end",
++            "crossbow.loading.middle", "crossbow.loading.start", "crossbow.quick_charge.end",
++            "crossbow.quick_charge.middle", "crossbow.quick_charge.start", "crossbow.shoot", "dash_ready",
++            "deactivate", "death", "death.baby", "death.in.water", "death.mid.volume", "death.min.volume",
++            "death.screamer", "death.to.zombie", "default", "deny", "detach", "disappeared", "dismount", "door.close",
++            "door.open", "drink", "drink.honey", "drink.milk", "drip.lava.pointed_dripstone",
++            "drip.water.pointed_dripstone", "drop.slot", "eat", "eject_block", "elderguardian.curse",
++            "elemconstruct.open", "enderchest.closed", "enderchest.open", "explode", "extinguish.candle",
++            "extinguish.fire", "fall", "fall.big", "fall.small", "fang", "fence_gate.close", "fence_gate.open",
++            "fire", "fizz", "flap", "flop", "fly", "freeze", "fuse", "gallop", "geyser_continuous_eruption_active",
++            "geyser_continuous_eruption_start", "geyser_eruption_active", "geyser_eruption_start", "glass",
++            "glow_squid.ink_squirt", "glowstick.use", "growl", "haggle", "haggle.idle", "haggle.no", "haggle.yes",
++            "heartbeat", "heavy.step", "hit", "horn_break", "horn_call0", "horn_call1", "horn_call2", "horn_call3",
++            "horn_call4", "horn_call5", "horn_call6", "horn_call7", "hurt", "hurt.baby", "hurt.in.water",
++            "hurt.reduced", "hurt.screamer", "ice_ball.throw", "icebomb.hit", "ignite", "imitate.blaze",
++            "imitate.bogged", "imitate.breeze", "imitate.camel_husk", "imitate.cave_spider", "imitate.creaking",
++            "imitate.creeper", "imitate.drowned", "imitate.elder_guardian", "imitate.ender_dragon",
++            "imitate.enderman", "imitate.endermite", "imitate.evocation_illager", "imitate.frostbite",
++            "imitate.ghast", "imitate.guardian", "imitate.happy_ghast", "imitate.husk", "imitate.magma_cube",
++            "imitate.parched", "imitate.phantom", "imitate.pillager", "imitate.polar_bear", "imitate.ravager",
++            "imitate.shulker", "imitate.silverfish", "imitate.skeleton", "imitate.slime", "imitate.spider",
++            "imitate.stray", "imitate.vex", "imitate.vindication_illager", "imitate.warden", "imitate.witch",
++            "imitate.wither", "imitate.wither_skeleton", "imitate.wolf", "imitate.zoglin", "imitate.zombie",
++            "imitate.zombie_pigman", "imitate.zombie_villager", "insert", "insert_enchanted", "irongolem.crack",
++            "irongolem.repair", "item.book.put", "item.copper_spear.attack_hit", "item.copper_spear.attack_miss",
++            "item.copper_spear.use", "item.diamond_spear.attack_hit", "item.diamond_spear.attack_miss",
++            "item.diamond_spear.use", "item.enchant.lunge1", "item.enchant.lunge2", "item.enchant.lunge3",
++            "item.fizz", "item.golden_spear.attack_hit", "item.golden_spear.attack_miss", "item.golden_spear.use",
++            "item.iron_spear.attack_hit", "item.iron_spear.attack_miss", "item.iron_spear.use",
++            "item.netherite_spear.attack_hit", "item.netherite_spear.attack_miss", "item.netherite_spear.use",
++            "item.shield.block", "item.spear.attack_hit", "item.spear.attack_miss", "item.spear.use",
++            "item.spyglass.stop_using", "item.spyglass.use", "item.stone_spear.attack_hit",
++            "item.stone_spear.attack_miss", "item.stone_spear.use", "item.trident.hit", "item.trident.hit_ground",
++            "item.trident.return", "item.trident.riptide_1", "item.trident.riptide_2", "item.trident.riptide_3",
++            "item.trident.throw", "item.trident.thunder", "item.use.on", "item.wooden_spear.attack_hit",
++            "item.wooden_spear.attack_miss", "item.wooden_spear.use", "item_given", "item_taken", "item_thrown",
++            "jump", "jump.prevent", "jump_to_block", "land", "large.blast", "launch", "lava", "lava.pop", "lay_egg",
++            "lay_spawn", "lead.break", "lead.leash", "lead.unleash", "leashknot.break", "leashknot.place", "levelup",
++            "listening", "listening_angry", "lodestone_compass.link_compass_to_lodestone", "lt.reaction.bleach",
++            "lt.reaction.epaste", "lt.reaction.epaste2", "lt.reaction.fertilizer", "lt.reaction.fire",
++            "lt.reaction.fireball", "lt.reaction.icebomb", "lt.reaction.mgsalt", "lt.reaction.miscexplosion",
++            "lt.reaction.miscfire", "lt.reaction.miscmystical", "lt.reaction.miscmystical2", "lt.reaction.product",
++            "mace.heavy_smash_ground", "mace.smash_air", "mace.smash_ground", "mad", "milk", "milk.screamer",
++            "milk_suspiciously", "mob.armadillo.brush", "mob.armadillo.scute_drop", "mob.armor_stand.place",
++            "mob.hoglin.converted_to_zombified", "mob.husk.convert_to_zombie", "mob.pig.death",
++            "mob.player.hurt_drown", "mob.player.hurt_freeze", "mob.player.hurt_on_fire", "mob.warning",
++            "mob.warning.baby", "mount", "multi_swap", "nearby_close", "nearby_closer", "nearby_closest", "note",
++            "note.bass", "ominous_bottle.end_use", "ominous_item_spawner.about_to_spawn_item",
++            "ominous_item_spawner.spawn_item", "ominous_item_spawner.spawn_item_begin", "open", "open_long", "panic",
++            "pant", "particle.soul_escape.loud", "particle.soul_escape.quiet", "pause_growth",
++            "pick_berries.cave_vines", "pickup", "pickup_enchanted", "piston.in", "piston.out", "place",
++            "place_in_water", "place_item", "plop", "pop", "portal", "portal.travel", "potion.brewed", "power.off",
++            "power.off.sculk_sensor", "power.on", "power.on.sculk_sensor", "pre_ram", "pre_ram.screamer",
++            "prepare.attack", "prepare.summon", "prepare.wololo", "presneeze", "pressure_plate.click_off",
++            "pressure_plate.click_on", "pumpkin.carve", "purr", "purreow", "pushed_by_player", "raid.horn",
++            "ram_impact", "ram_impact.screamer", "random.anvil_use", "reappeared", "record.11", "record.13",
++            "record.5", "record.blocks", "record.bounce", "record.cat", "record.chirp", "record.creator",
++            "record.creator_music_box", "record.far", "record.flurry", "record.lava_chicken", "record.mall",
++            "record.mellohi", "record.null", "record.otherside", "record.pigstep", "record.precipice", "record.relic",
++            "record.stal", "record.strad", "record.tears", "record.wait", "record.ward", "reflect", "remedy",
++            "reset_growth", "respawn_anchor.ambient", "respawn_anchor.charge", "respawn_anchor.deplete",
++            "respawn_anchor.set_spawn", "retreat", "roar", "saddle", "saddle_in_water", "scared", "scrape", "screech",
++            "shake", "shatter_pot", "shear", "shoot", "shulker.close", "shulker.open", "shulkerbox.closed",
++            "shulkerbox.open", "single_swap", "sleep", "slime_landing", "smithing_table.use", "sneeze", "sonic_boom",
++            "sonic_charge", "sparkler.active", "sparkler.use", "spawn", "splash", "sponge.absorb", "squid.ink_squirt",
++            "squish.big", "squish.small", "stare", "state_change", "step", "step.baby", "step_lava", "step_sand",
++            "straw_bed.break_leave", "stun", "swim", "swoop", "takeoff", "teleport", "tempt", "thorns", "throw",
++            "thunder", "tilt_down.big_dripleaf", "tilt_up.big_dripleaf", "tongue", "trapdoor.close", "trapdoor.open",
++            "trial_spawner.ambient", "trial_spawner.ambient_ominous", "trial_spawner.charge_activate",
++            "trial_spawner.close_shutter", "trial_spawner.detect_player", "trial_spawner.eject_item",
++            "trial_spawner.open_shutter", "trial_spawner.spawn_mob", "tripod", "twinkle",
++            "ui.cartography_table.take_result", "ui.loom.take_result", "ui.stonecutter.take_result", "undefined",
++            "unfect", "unfreeze", "unsaddle", "vault.activate", "vault.ambient", "vault.close_shutter",
++            "vault.deactivate", "vault.eject_item", "vault.insert_item", "vault.insert_item_fail",
++            "vault.open_shutter", "vault.reject_rewarded_player", "warn", "water", "whine", "wind_charge.burst");
++}
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/codec/CodecTest.java b/src/test/java/net/pistonmaster/cubeconverter/codec/CodecTest.java
+index c8ad9c3b5604f2efd4e7d95593aff677bfe3e045..d28741c1a522a817a6683eb1b3303215d8036f72 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/codec/CodecTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/codec/CodecTest.java
+@@ -261,4 +261,98 @@ class CodecTest {
+                 {"bad":2}
+                 """))).diagnostic().path());
+     }
++
++    @Test void itemCodecsPreserveAttackCooldownsAndUseSettings() {
++        var cooldown = json("""
++                {"category":"spear","duration":0.75,"type":"attack"}
++                """);
++        var modifiers = json("""
++                {"movement_modifier":0.5,"start_using":"always","start_sound":"demo.draw"}
++                """);
++        assertEquals(cooldown, ClientItem.COOLDOWN.encode(ClientItem.COOLDOWN.decode(cooldown)));
++        assertEquals(modifiers, ClientItem.USE_MODIFIERS.encode(ClientItem.USE_MODIFIERS.decode(modifiers)));
++    }
++
++    @Test void itemUseSettingsFollowTheFileVersionAtEachSchemaChange() {
++        var item = json("""
++                {"format_version":"1.20.40","minecraft:item":{"description":{"identifier":"demo:tool"},"components":{
++                    "minecraft:use_modifiers":{"start_using":"always","start_sound":"drink","use_duration":3}}}}
++                """);
++        assertNull(ClientItem.read(item).useModifiers());
++        var legacy = json("""
++                {"start_sound":"drink","use_duration":3}
++                """);
++        item.addProperty("format_version", "1.20.50");
++        assertEquals(legacy, ClientItem.USE_MODIFIERS.encode(ClientItem.read(item).useModifiers()));
++        item.addProperty("format_version", "1.26.30");
++        var modifiers = item.getAsJsonObject("minecraft:item").getAsJsonObject("components")
++                .getAsJsonObject("minecraft:use_modifiers");
++        assertEquals(modifiers, ClientItem.USE_MODIFIERS.encode(ClientItem.read(item).useModifiers()));
++        modifiers.addProperty("start_sound", "custom.draw");
++        assertThrows(CodecException.class, () -> ClientItem.read(item));
++        item.addProperty("format_version", "1.26.50");
++        assertEquals(modifiers, ClientItem.USE_MODIFIERS.encode(ClientItem.read(item).useModifiers()));
++    }
++
++    @Test void itemCodecsRejectOutOfRangeModifiersAndUnknownTriggers() {
++        for (String invalid : List.of("{\"movement_modifier\":1.1}", "{\"movement_modifier\":-1}",
++                "{\"use_duration\":-1}", "{\"start_using\":\"on_attack\"}", "{\"start_sound\":true}")) {
++            assertThrows(CodecException.class, () -> ClientItem.USE_MODIFIERS.decode(json(invalid)), invalid);
++        }
++        assertThrows(CodecException.class, () -> ClientItem.COOLDOWN.decode(json("""
++                {"category":"test","duration":0.2,"type":"release"}
++                """)));
++    }
++
++    @Test void shortItemVersionsStillLoadLegacyIcons() {
++        var item = ClientItem.read(json("""
++                {"format_version":"1.10","minecraft:item":{"description":{"identifier":"demo:rod"},
++                    "components":{"minecraft:icon":{"texture":"blaze_rod"}}}}
++                """));
++        assertEquals("blaze_rod", item.icon());
++    }
++
++    @Test void olderItemsSkipUnavailableCooldowns() {
++        var document = json("""
++                {"format_version":"1.20.9","minecraft:item":{"description":{"identifier":"demo:tool"},"components":{
++                    "minecraft:cooldown":{"category":"tools","duration":1,"type":"attack"}}}}
++                """);
++        assertNull(ClientItem.read(document).cooldown());
++        document.addProperty("format_version", "1.20.10");
++        assertEquals(new ClientItem.Cooldown("tools", 1, ClientItem.CooldownType.ATTACK),
++                ClientItem.read(document).cooldown());
++    }
++
++    @Test void legacyItemsReadNumericFlagsAndBooleanDurationsWithoutChangingTheSource() {
++        var document = json("""
++                {"format_version":"1.21.39","minecraft:item":{"description":{"identifier":"demo:tool"},"components":{
++                    "minecraft:cooldown":{"category":"tools","duration":true},
++                    "minecraft:use_modifiers":{"movement_modifier":false,"emit_vibrations":0,"use_duration":true}}}}
++                """);
++        var original = document.deepCopy();
++        var item = ClientItem.read(document);
++        assertEquals(new ClientItem.Cooldown("tools", 1), item.cooldown());
++        assertEquals(new ClientItem.UseModifiers(0, false, 1F), item.useModifiers());
++        assertEquals(original, document);
++        document.addProperty("format_version", "1.21.40");
++        assertThrows(CodecException.class, () -> ClientItem.read(document));
++        var components = document.getAsJsonObject("minecraft:item").getAsJsonObject("components");
++        components.remove("minecraft:cooldown");
++        components.add("minecraft:use_modifiers", json("{\"emit_vibrations\":0}"));
++        assertThrows(CodecException.class, () -> ClientItem.read(document));
++    }
++
++    @Test void olderItemsTreatNullSettingsAsOmitted() {
++        var document = json("""
++                {"format_version":"1.26.20","minecraft:item":{"description":{"identifier":"demo:tool"},"components":{
++                    "minecraft:cooldown":null,"minecraft:use_modifiers":{"use_duration":null,"emit_vibrations":null}}}}
++                """);
++        var item = ClientItem.read(document);
++        assertNull(item.cooldown());
++        assertEquals(new ClientItem.UseModifiers(1, true, null), item.useModifiers());
++        document.addProperty("format_version", "1.26.30");
++        assertThrows(CodecException.class, () -> ClientItem.read(document));
++        document.getAsJsonObject("minecraft:item").getAsJsonObject("components").remove("minecraft:cooldown");
++        assertThrows(CodecException.class, () -> ClientItem.read(document));
++    }
+ }
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/resource/PackResourcesTest.java b/src/test/java/net/pistonmaster/cubeconverter/resource/PackResourcesTest.java
+index d5c8095e0ed4a63af6ed273ce01d484fc5d72ff1..dd48f6f212583f061268d979e95c77abdc5b505b 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/resource/PackResourcesTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/resource/PackResourcesTest.java
+@@ -586,6 +586,20 @@ class PackResourcesTest {
+         assertEquals("textures/items/custom", packs.itemIcon("minecraft:feather", "default").orElseThrow().path(0));
+     }
+ 
++    @Test
++    void invalidItemTriggersLeaveTheIconAndValidComponentsAvailable() {
++        var pack = resources(PackFiles.of(Map.of("items/tool.json", bytes("""
++                {"format_version":"1.26.70","minecraft:item":{"description":{"identifier":"demo:tool"},"components":{
++                    "minecraft:icon":"apple","minecraft:cooldown":{"category":"group","duration":3,"type":"release"},
++                    "minecraft:use_modifiers":{"movement_modifier":0,"use_duration":0}}}}
++                """))));
++        var item = pack.items().get("demo:tool");
++        assertEquals("apple", item.icon());
++        assertNull(item.cooldown());
++        assertEquals(new ClientItem.UseModifiers(0, true, 0F), item.useModifiers());
++        assertEquals(List.of("items/tool.json"), problems.stream().map(PackResources.Problem::path).toList());
++    }
++
+     @Test
+     void keepsItemIconsWhenIndividualGameplayComponentsFail() {
+         var pack = resources(PackFiles.of(Map.of(
