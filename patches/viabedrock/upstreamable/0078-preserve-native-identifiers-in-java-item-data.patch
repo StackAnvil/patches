@@ -8,6 +8,13 @@ mappings can rename items, and different custom items can share a Java
 fallback. Native item queries need the original identity even when a proxy
 handles translation.
 
+Bedrock 1.26.70.3 on a local 1.26.71.1 server repeated a standalone
+0.15 second use component eight times in a 1.72 second hold. Removing
+the component left one use. A 1.5 second use waited for completion.
+Carry that duration separately from shooter release and the Java
+carrier. Protocol 2259 registries can supply component seconds without
+the compiled tick count.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeItemListTypes.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeItemListTypes.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..2d70c7963b8e21f13d63d4cea62e4763d9c17a84
@@ -350,10 +357,10 @@ index 77d33f594d72149a1c4ede5729cfbb4dd14f6f01..64ceb8da5e3ec915edffcb647d032a66
      @Override
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/ItemAirUseProperties.java b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemAirUseProperties.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..66bdd388d12bef2911bc3b31fdfc10094cd765ce
+index 0000000000000000000000000000000000000000..48576c81582f94d41f8b7c1e47159b3b950214ce
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemAirUseProperties.java
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,96 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -374,12 +381,13 @@ index 0000000000000000000000000000000000000000..66bdd388d12bef2911bc3b31fdfc1009
 +package net.raphimc.viabedrock.protocol.model;
 +
 +import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.NumberTag;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ItemVersion;
 +
 +import java.util.Set;
 +
 +/** Native item predicates that retain air-only input after an admitted use. */
-+public record ItemAirUseProperties(boolean throwableItem, boolean useableItem, boolean releaseOnStop) {
++public record ItemAirUseProperties(boolean throwableItem, boolean useableItem, boolean releaseOnStop, Integer timedUseTicks) {
 +
 +    public static final ItemAirUseProperties NONE = new ItemAirUseProperties(false, false);
 +    private static final Set<String> LEGACY_THROWABLES = Set.of(
@@ -387,7 +395,7 @@ index 0000000000000000000000000000000000000000..66bdd388d12bef2911bc3b31fdfc1009
 +            "minecraft:trident", "minecraft:splash_potion", "minecraft:lingering_potion");
 +
 +    public ItemAirUseProperties(final boolean throwableItem, final boolean useableItem) {
-+        this(throwableItem, useableItem, false);
++        this(throwableItem, useableItem, false, null);
 +    }
 +
 +    public static ItemAirUseProperties legacyConstructor(final String identifier) {
@@ -413,13 +421,39 @@ index 0000000000000000000000000000000000000000..66bdd388d12bef2911bc3b31fdfc1009
 +        if (!component) {
 +            return this;
 +        }
-+        return new ItemAirUseProperties(this.throwableItem || components.get("minecraft:throwable") instanceof CompoundTag,
-+                this.useableItem || components.get("minecraft:legacy_trigger_on_use") instanceof CompoundTag,
-+                this.releaseOnStop || components.get("minecraft:shooter") instanceof CompoundTag);
++        final boolean throwable = this.throwableItem || components.get("minecraft:throwable") instanceof CompoundTag;
++        final boolean trigger = this.useableItem || components.get("minecraft:legacy_trigger_on_use") instanceof CompoundTag;
++        final boolean shooter = this.releaseOnStop || components.get("minecraft:shooter") instanceof CompoundTag;
++        // Food, weapons and explicit use handlers own their own admission and completion rules.
++        final boolean specialized = throwable || trigger || shooter || components.get("minecraft:food") instanceof CompoundTag
++                || components.get("minecraft:kinetic_weapon") instanceof CompoundTag;
++        return new ItemAirUseProperties(throwable, trigger, shooter, specialized ? null : this.timedUse(components));
++    }
++
++    private Integer timedUse(final CompoundTag components) {
++        if (!(components.get("minecraft:use_modifiers") instanceof CompoundTag modifiers)) {
++            return this.timedUseTicks;
++        }
++        final String start = modifiers.getString("start_using", "always");
++        if (!"always".equals(start) && !"if_first".equals(start)) {
++            return null;
++        }
++        // Some registries send the component in seconds without the compiled tick count.
++        final Integer compiled = ItemUseDuration.fromNetworkComponents(components);
++        if (compiled != null) {
++            return compiled;
++        }
++        if (modifiers.get("use_duration") instanceof NumberTag seconds) {
++            final float ticks = seconds.asFloat() * 20F;
++            if (ticks >= 0F && ticks < 2147483648F) {
++                return (int) ticks;
++            }
++        }
++        return null;
 +    }
 +
 +    public boolean retainsAirUse() {
-+        return this.throwableItem || this.useableItem;
++        return this.throwableItem || this.useableItem || this.timedUseTicks != null;
 +    }
 +
 +}
@@ -592,19 +626,20 @@ index 0000000000000000000000000000000000000000..e40bd1d29e78db834e015b1c7c4edb61
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java
-index 80d27ea9197d7007ec3b8e0fa207065772b2e177..30965b830d3a6ed98a3850cf6f2b8425b33f01d7 100644
+index 80d27ea9197d7007ec3b8e0fa207065772b2e177..77238948f4e6b632e11fb8605e0ceb4c2b21136e 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java
-@@ -49,6 +49,8 @@ import net.raphimc.viabedrock.protocol.model.BedrockItem;
+@@ -49,6 +49,9 @@ import net.raphimc.viabedrock.protocol.model.BedrockItem;
  import net.raphimc.viabedrock.protocol.model.FireworkData;
  import net.raphimc.viabedrock.protocol.rewriter.blockentity.DecoratedPotBlockEntityRewriter;
  import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import net.raphimc.viabedrock.protocol.model.ItemAirUseProperties;
 +import net.raphimc.viabedrock.protocol.model.ItemAnimationData;
 +import net.raphimc.viabedrock.api.model.NativeItemStackData;
  
  import java.util.ArrayList;
  import java.util.HashMap;
-@@ -59,6 +61,13 @@ import java.util.logging.Level;
+@@ -59,6 +62,14 @@ import java.util.logging.Level;
  
  public final class ItemDataRewriter {
  
@@ -613,31 +648,32 @@ index 80d27ea9197d7007ec3b8e0fa207065772b2e177..30965b830d3a6ed98a3850cf6f2b8425
 +    public static final String BEDROCK_ANIMATION_TAG = "viabedrock:item_animation";
 +    public static final String BEDROCK_USE_DURATION_TAG = "viabedrock:item_use_duration";
 +    public static final String BEDROCK_AIR_USE_TAG = "viabedrock:item_air_use";
++    public static final String BEDROCK_TIMED_USE_TAG = "viabedrock:item_timed_use_ticks";
 +    public static final String BEDROCK_USE_RELEASE_TAG = "viabedrock:item_use_release";
 +
      public static final int MAX_BOOK_PAGES = 100;
      public static final int MAX_WRITABLE_PAGE_LENGTH = 1024;
      public static final int MAX_BOOK_TITLE_LENGTH = 32;
-@@ -393,6 +402,37 @@ public final class ItemDataRewriter {
+@@ -393,6 +404,37 @@ public final class ItemDataRewriter {
          }
      }
  
 +    /** Retain native identity and animation context across Java mappings and proxy connections. */
 +    static CompoundTag withBedrockItemData(final CompoundTag javaData, final String identifier, final ItemAnimationData animation, final NativeItemStackData nativeStack) {
-+        return withBedrockItemData(javaData, identifier, animation, nativeStack, false);
++        return withBedrockItemData(javaData, identifier, animation, nativeStack, ItemAirUseProperties.NONE);
 +    }
 +
 +    static CompoundTag withBedrockItemData(final CompoundTag javaData, final String identifier, final ItemAnimationData animation,
-+                                         final NativeItemStackData nativeStack, final boolean retainsAirUse) {
-+        return withBedrockItemData(javaData, identifier, animation, nativeStack, retainsAirUse, false);
-+    }
-+
-+    static CompoundTag withBedrockItemData(final CompoundTag javaData, final String identifier, final ItemAnimationData animation,
-+                                         final NativeItemStackData nativeStack, final boolean retainsAirUse, final boolean releaseOnStop) {
++                                         final NativeItemStackData nativeStack, final ItemAirUseProperties airUse) {
 +        final CompoundTag data = javaData == null ? new CompoundTag() : javaData.copy();
 +        data.putString(BEDROCK_IDENTIFIER_TAG, identifier);
-+        data.putBoolean(BEDROCK_AIR_USE_TAG, retainsAirUse);
-+        data.putBoolean(BEDROCK_USE_RELEASE_TAG, releaseOnStop);
++        data.putBoolean(BEDROCK_AIR_USE_TAG, airUse.retainsAirUse());
++        data.putBoolean(BEDROCK_USE_RELEASE_TAG, airUse.releaseOnStop());
++        if (airUse.timedUseTicks() != null) {
++            data.putInt(BEDROCK_TIMED_USE_TAG, airUse.timedUseTicks());
++        } else {
++            data.remove(BEDROCK_TIMED_USE_TAG);
++        }
 +        data.put(BEDROCK_STACK_TAG, nativeStack.toTag());
 +        if (animation.useDurationTicks() != null) {
 +            data.putInt(BEDROCK_USE_DURATION_TAG, animation.useDurationTicks());
@@ -657,7 +693,7 @@ index 80d27ea9197d7007ec3b8e0fa207065772b2e177..30965b830d3a6ed98a3850cf6f2b8425
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
-index d1cb990899335b8a69c41f8d4da377341190bb7e..470de43d66ea96a55c1f77eb86e92f351c292360 100644
+index d1cb990899335b8a69c41f8d4da377341190bb7e..a45534c075d8f270f4ab3217895ee17ba26a1917 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
 @@ -40,6 +40,7 @@ import net.pistonmaster.cubeconverter.resource.BedrockNames;
@@ -723,15 +759,14 @@ index d1cb990899335b8a69c41f8d4da377341190bb7e..470de43d66ea96a55c1f77eb86e92f35
          } else {
              final int meta = bedrockItem.data() & 0xFFFF;
              final String newIdentifier = BedrockProtocol.MAPPINGS.getBedrockItemUpgrader().upgradeMetaItem(identifier, meta);
-@@ -271,6 +284,11 @@ public class ItemRewriter extends StoredObject {
+@@ -271,6 +284,10 @@ public class ItemRewriter extends StoredObject {
  
          CustomAttachableResourceRewriter.applyItemModel(this.user().get(ResourcePackStorage.class), identifier, javaItem,
                  javaItemMapping != null && identifier.equals(javaItemMapping.identifier()));
 +        javaItem.dataContainer().set(StructuredDataKey.CUSTOM_DATA,
 +                ItemDataRewriter.withBedrockItemData(javaItem.dataContainer().get(StructuredDataKey.CUSTOM_DATA),
 +                        identifier, this.animationData.getOrDefault(identifier, ItemAnimationData.EMPTY), nativeStack,
-+                        this.airUseProperties.getOrDefault(identifier, ItemAirUseProperties.NONE).retainsAirUse(),
-+                        this.airUseProperties.getOrDefault(identifier, ItemAirUseProperties.NONE).releaseOnStop()));
++                        this.airUseProperties.getOrDefault(identifier, ItemAirUseProperties.NONE)));
          return javaItem;
      }
  
@@ -978,10 +1013,10 @@ index 0000000000000000000000000000000000000000..ce69598ed647d24353000b3f60d6c3cf
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/model/ItemAirUsePropertiesTest.java b/src/test/java/net/raphimc/viabedrock/protocol/model/ItemAirUsePropertiesTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e3d5472386e045d79e65e39f39fffe1e3d242f56
+index 0000000000000000000000000000000000000000..33933a5fb0ddb2e018e27e6e85455ae6ed12099e
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/model/ItemAirUsePropertiesTest.java
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,90 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1030,6 +1065,30 @@ index 0000000000000000000000000000000000000000..e3d5472386e045d79e65e39f39fffe1e
 +        final CompoundTag trigger = new CompoundTag();
 +        trigger.put("minecraft:legacy_trigger_on_use", new CompoundTag());
 +        assertTrue(ItemAirUseProperties.NONE.withComponentData(trigger, true).retainsAirUse());
++    }
++
++    @Test
++    void aTimedCycleRespectsCompiledTicksAndLeavesSpecializedActionsInControl() {
++        final CompoundTag modifiers = new CompoundTag();
++        modifiers.putFloat("use_duration", 1.5F);
++        modifiers.putString("start_using", "if_first");
++        final CompoundTag components = new CompoundTag();
++        components.put("minecraft:use_modifiers", modifiers);
++        final var use = ItemAirUseProperties.NONE.withComponentData(components, true);
++        assertEquals(30, use.timedUseTicks());
++        assertEquals(use, use.withComponentData(new CompoundTag(), true));
++        assertFalse(ItemAirUseProperties.NONE.withComponentData(components, false).retainsAirUse());
++        final CompoundTag properties = new CompoundTag();
++        properties.putInt("use_duration", 0);
++        components.put("item_properties", properties);
++        assertEquals(0, use.withComponentData(components, true).timedUseTicks());
++        for (final String action : new String[]{"minecraft:shooter", "minecraft:food", "minecraft:kinetic_weapon", "minecraft:throwable"}) {
++            final CompoundTag specialized = components.copy();
++            specialized.put(action, new CompoundTag());
++            assertNull(use.withComponentData(specialized, true).timedUseTicks());
++        }
++        modifiers.putString("start_using", "on_attack");
++        assertFalse(use.withComponentData(components, true).retainsAirUse());
 +    }
 +
 +    @Test
@@ -1274,10 +1333,10 @@ index 0000000000000000000000000000000000000000..07cbb2277a754b8be8e8f310cdd08b44
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemIdentityTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemIdentityTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..eabb4b60cc96fdf25eb806d1ef365c0cc8af36bc
+index 0000000000000000000000000000000000000000..2baf274318ffee406bbcc3a75f3cff271ba0ce81
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemIdentityTest.java
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,100 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1299,6 +1358,7 @@ index 0000000000000000000000000000000000000000..eabb4b60cc96fdf25eb806d1ef365c0c
 +
 +import com.viaversion.nbt.tag.CompoundTag;
 +import org.junit.jupiter.api.Test;
++import net.raphimc.viabedrock.protocol.model.ItemAirUseProperties;
 +import net.raphimc.viabedrock.protocol.model.ItemAnimationData;
 +import net.raphimc.viabedrock.api.model.NativeItemStackData;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
@@ -1337,11 +1397,27 @@ index 0000000000000000000000000000000000000000..eabb4b60cc96fdf25eb806d1ef365c0c
 +    }
 +
 +    @Test
++    void standaloneUseModifiersTravelWithTheStackEvenWithoutCompiledProperties() {
++        final CompoundTag modifiers = new CompoundTag();
++        modifiers.putFloat("use_duration", 0.15F);
++        modifiers.putFloat("movement_modifier", 1F);
++        final CompoundTag components = new CompoundTag();
++        components.put("minecraft:use_modifiers", modifiers);
++        final var airUse = ItemAirUseProperties.NONE.withComponentData(components, true);
++        final var timed = ItemDataRewriter.withBedrockItemData(null, "probe:timed", ItemAnimationData.EMPTY, STACK, airUse);
++        assertTrue(timed.getBoolean(ItemDataRewriter.BEDROCK_AIR_USE_TAG));
++        assertEquals(3, timed.getInt(ItemDataRewriter.BEDROCK_TIMED_USE_TAG));
++        final var ordinary = ItemDataRewriter.withBedrockItemData(timed, "probe:ordinary", ItemAnimationData.EMPTY, STACK);
++        assertFalse(ordinary.contains(ItemDataRewriter.BEDROCK_TIMED_USE_TAG));
++        assertFalse(ordinary.getBoolean(ItemDataRewriter.BEDROCK_AIR_USE_TAG));
++    }
++
++    @Test
 +    void replacesAirContinuationMetadataWithoutMutatingThePreviousStack() {
 +        final CompoundTag projectile = ItemDataRewriter.withBedrockItemData(null, "probe:shared_carrier",
-+                ItemAnimationData.EMPTY, STACK, true, true);
++                ItemAnimationData.EMPTY, STACK, new ItemAirUseProperties(true, false, true, null));
 +        final CompoundTag ordinary = ItemDataRewriter.withBedrockItemData(projectile, "probe:shared_carrier",
-+                ItemAnimationData.EMPTY, STACK, false);
++                ItemAnimationData.EMPTY, STACK);
 +        assertTrue(projectile.getBoolean(ItemDataRewriter.BEDROCK_AIR_USE_TAG));
 +        assertTrue(projectile.getBoolean(ItemDataRewriter.BEDROCK_USE_RELEASE_TAG));
 +        assertFalse(ordinary.getBoolean(ItemDataRewriter.BEDROCK_USE_RELEASE_TAG));
