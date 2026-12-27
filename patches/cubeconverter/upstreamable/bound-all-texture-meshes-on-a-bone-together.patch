@@ -1,27 +1,210 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
 Date: Sun, 27 Dec 2026 17:50:26 +0100
-Subject: [PATCH] fix(export): bound all texture meshes on a bone together
+Subject: [PATCH] fix(export): bound texture meshes and respect actor layer
+ bindings
 
-TextureMeshExporter.cubes accepted a limit for one bone but restarted
-it for each sprite. A series of missing sprites could also emit any
-number of flat cutouts without checking the limit.
+Expand the visible meshes of one bone under a single output limit.
+Repeated sprites and missing-sprite cutouts previously reset or
+bypassed the limit. Keep authored cubes separate and skip hidden
+bones before creating any voxels.
 
-Share the remaining allowance across every mesh and count each
-fallback once. Keep fully transparent sprites valid at the exact
-limit, reject negative limits up front and skip hidden bones, as the
-item exporter already does. Authored cubes stay on the original
-bone and do not count toward this separate output.
+An actor's mesh alias supplies the silhouette, while each render
+layer chooses its own material and texture. Expose layerCubes for
+this path. Skip unresolved masks and leave the voxel faces unbound.
+Keep named faces and cutout fallbacks for standalone model exports.
+Use the actor's case-insensitive alias table in the browser and
+release manual mask overrides when switching back to playback.
 
-Bedrock 1.26.70.3 rendered both sprites on one bone and omitted
-alpha values below two on opaque materials. The output cap is the
-caller's policy, independent of the native opacity threshold.
+In Bedrock 1.26.70.3 the same mask rendered with different colors
+as the controller texture changed. Mixed case matched, and a raw
+file path or an undeclared alias drew no mesh. With opaque materials
+alpha 1 was absent and alpha 2 generated a voxel. The output cap
+is a caller setting.
 
+diff --git a/demo/e2e/viewer.spec.ts b/demo/e2e/viewer.spec.ts
+index 0f92bbcb2eead5e754f6361ba73b2c3a93711f39..8879f2207259f2f33bb808ed01560cbcf9bf1483 100644
+--- a/demo/e2e/viewer.spec.ts
++++ b/demo/e2e/viewer.spec.ts
+@@ -296,6 +296,74 @@ test("compiled poses retain their matrices across animation samples", () => {
+   expect(first[13]).toBe(3);
+ });
+ 
++test("actor mesh aliases mask voxels while the render controller colors them", async ({ page }) => {
++  await page.emulateMedia({ reducedMotion: "reduce" });
++  await page.goto("/?example=pip");
++  const json = (value: unknown) => strToU8(JSON.stringify(value));
++  const image = (a: number, b: number) => new Uint8Array([
++    0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 32, 40,
++    0, 0, 255, a, 0, 0, 255, b,
++  ]);
++  const files = zipSync({
++    "textures/mask.tga": image(1, 2),
++    "textures/show.tga": image(255, 255),
++    "textures/hide.tga": image(0, 0),
++    "model.json": json({
++      format_version: "1.21.0",
++      "minecraft:geometry": [{
++        description: { identifier: "geometry.sprite", texture_width: 2, texture_height: 1 },
++        bones: [{
++          name: "sprite",
++          texture_meshes: ["MiXeD", "missing", "textures/show"].map((texture) => ({
++            texture, rotation: [90, 0, 0],
++          })),
++        }],
++      }],
++    }),
++    "actor.json": json({
++      "minecraft:client_entity": {
++        description: {
++          identifier: "test:sprite",
++          geometry: { default: "geometry.sprite" },
++          textures: { mixed: "textures/mask", on: "textures/show", off: "textures/hide" },
++          materials: { default: "entity_alphatest" },
++          render_controllers: ["controller.render.sprite"],
++        },
++      },
++    }),
++    "render.json": json({
++      render_controllers: {
++        "controller.render.sprite": {
++          geometry: "Geometry.default",
++          textures: ["q.variant == 2 ? Texture.off : Texture.on"],
++          part_visibility: [{ sprite: "q.variant != 0" }],
++          materials: [{ "*": "Material.default" }],
++        },
++      },
++    }),
++  });
++  await page.locator("input[type=file]").setInputFiles({
++    name: "meshes.zip", mimeType: "application/zip", buffer: Buffer.from(files),
++  });
++  const canvas = page.locator("canvas");
++  const layers = page.getByLabel("Rendered layers");
++  await expect(layers).toContainText("textures/show");
++  await expect(page.locator("small")).toContainText("1 cube");
++  await page.getByRole("button", { name: "Actor inputs" }).click();
++  const variant = page.getByRole("slider", { name: "Variant" });
++  const empty = await canvas.screenshot();
++  await variant.press("ArrowRight");
++  await expect.poll(async () => (await canvas.screenshot()).equals(empty)).toBe(false);
++  await variant.press("ArrowRight");
++  await expect(layers).toContainText("textures/hide");
++  await expect.poll(async () => (await canvas.screenshot()).equals(empty)).toBe(true);
++
++  await page.getByLabel("Texture", { exact: true }).selectOption({ label: "textures/show.tga" });
++  await expect(page.locator("small")).toContainText("6 cubes");
++  await page.getByRole("checkbox", { name: "Follow render controllers" }).check();
++  await expect(page.locator("small")).toContainText("1 cube");
++});
++
+ test("scrub and inspect a pose while exporting the original model", async ({ page, baseURL }) => {
+   const errors: string[] = [];
+   // The bundled example must work with only the files served by the site.
+diff --git a/demo/src/main.tsx b/demo/src/main.tsx
+index cde825a2a58519d6355b55e2aa7fafeaecc91ce6..90c62d23eea705910b8332a9714363fb97fa8035 100644
+--- a/demo/src/main.tsx
++++ b/demo/src/main.tsx
+@@ -561,7 +561,10 @@ function App() {
+                   <input
+                     type="checkbox"
+                     checked={follow}
+-                    onChange={(e) => setFollow(e.target.checked)}
++                    onChange={(e) => {
++                      setFollow(e.target.checked);
++                      if (e.target.checked) setManual(false);
++                    }}
+                   />{" "}
+                   Follow render controllers
+                 </label>
+diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
+index f1e55439168c736b327df33b2677aa5d903dac9e..1efd4e538c1502a732526eb021397a561e589ad2 100644
+--- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
++++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
+@@ -437,14 +437,24 @@ public final class Viewer {
+                 cube.getInflate(), uv.getUvMap(), uv.getUvRotation(), uv.getUvType() == UVMap.UVType.BOX, uv.getMaterialInstances());
+     }
+ 
++    private boolean followsLayers() {
++        return following && surfaces != null && surfaces.available();
++    }
++
+     @JSExport
+-    public String meshAliases() {
+-        var aliases = new LinkedHashSet<String>();
++    public String meshTextures() {
++        var textures = new LinkedHashMap<String, String>();
++        var paths = surfaces == null ? Map.<String, String>of() : surfaces.entity().resources().textures();
++        boolean layered = followsLayers();
+         for (var bone : selected.bones()) {
+             if (bone.getGeometry().neverRender()) continue;
+-            for (var mesh : bone.getGeometry().textureMeshes()) aliases.add(mesh.texture());
++            for (var mesh : bone.getGeometry().textureMeshes()) {
++                var alias = mesh.texture();
++                var path = paths.get(BedrockNames.lowercase(alias));
++                if (path != null || !layered) textures.put(alias, path == null ? "" : path);
++            }
+         }
+-        return JsonCodecs.STRING.elements().encode(aliases).toString();
++        return JsonCodecs.STRING.map().encode(textures).toString();
+     }
+ 
+     /** The browser decodes the selected PNG. Only its opacity is needed for extrusion. */
+@@ -465,7 +475,9 @@ public final class Viewer {
+         var boxes = new ArrayList<Box>();
+         bone.getCubes().values().forEach(cube -> boxes.add(box(cube)));
+ 
+-        for (var cube : TextureMeshExporter.cubes(bone, selected, 4096)) boxes.add(box(cube));
++        var meshes = followsLayers() ? TextureMeshExporter.layerCubes(bone, selected, 4096)
++                : TextureMeshExporter.cubes(bone, selected, 4096);
++        for (var cube : meshes) boxes.add(box(cube));
+         return boxes;
+     }
+ 
+@@ -665,7 +677,7 @@ public final class Viewer {
+         private List<Surfaces.Layer> layers;
+ 
+         void animate(Runnable sample) {
+-            if (following && surfaces != null && surfaces.available()) layers = surfaces.evaluate(sample);
++            if (followsLayers()) layers = surfaces.evaluate(sample);
+             else sample.run();
+         }
+ 
+diff --git a/demo/src/preview.ts b/demo/src/preview.ts
+index 842dc2abae397bc4628bd876c56d9b3e60038651..5eff866ed85f511fdfaa44b13ffb0ea294fc47b5 100644
+--- a/demo/src/preview.ts
++++ b/demo/src/preview.ts
+@@ -81,9 +81,9 @@ export async function prepare(
+         java.compose(part.doc, part.index, parent);
+       }
+     }
+-    const aliases: string[] = JSON.parse(java.meshAliases());
+-    for (const alias of aliases) {
+-      const path = follow && data?.textures?.[alias];
++    const aliases: Record<string, string> = JSON.parse(java.meshTextures());
++    for (const [alias, binding] of Object.entries(aliases)) {
++      const path = follow && binding;
+       const url = manual
+         ? fallback
+         : (textureURL(pack, path || alias) ?? (path ? undefined : fallback));
+diff --git a/demo/src/runtime.ts b/demo/src/runtime.ts
+index 49d8b46c2371ad1d53c69c8f2f22d866ffd99716..512379903f28667e4821721efebbb5ecb4000f7e 100644
+--- a/demo/src/runtime.ts
++++ b/demo/src/runtime.ts
+@@ -6,7 +6,7 @@ export interface Model {
+   variant(doc: string, index: number): void;
+   follow(enabled: boolean): void;
+   options(): string;
+-  meshAliases(): string;
++  meshTextures(): string;
+   itemBone(slot: string, firstPerson: boolean): string;
+   bindings(): string;
+   compose(doc: string, index: number, parent: string): void;
 diff --git a/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/TextureMeshExporter.java b/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/TextureMeshExporter.java
-index 85a2d34132bed2f95152de5f99b0c445c32200a0..f831b2ee434dca03afa770e2e3304ebc2ae0949b 100644
+index 85a2d34132bed2f95152de5f99b0c445c32200a0..f690b22d7446916f633882fe7f751e4135bd85b0 100644
 --- a/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/TextureMeshExporter.java
 +++ b/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/TextureMeshExporter.java
-@@ -14,8 +14,13 @@ import java.util.List;
+@@ -14,44 +14,67 @@ import java.util.List;
  public final class TextureMeshExporter {
      private TextureMeshExporter() {}
  
@@ -31,29 +214,50 @@ index 85a2d34132bed2f95152de5f99b0c445c32200a0..f831b2ee434dca03afa770e2e3304ebc
 +     * The limit counts all generated cubes, including one cutout for each missing sprite.
 +     */
      public static Iterable<Cube> cubes(Bone bone, ExportGeometry geometry, int limit) {
++        return cubes(bone, geometry, limit, false);
++    }
++
++    /**
++     * Expand only resolved sprite masks. Leave the faces unbound so the actor's
++     * render controller can choose the material and texture for each layer.
++     */
++    public static Iterable<Cube> layerCubes(Bone bone, ExportGeometry geometry, int limit) {
++        return cubes(bone, geometry, limit, true);
++    }
++
++    private static Iterable<Cube> cubes(Bone bone, ExportGeometry geometry, int limit, boolean layer) {
 +        if (limit < 0) throw new IllegalArgumentException("Negative texture mesh limit");
 +        if (bone.getGeometry().neverRender()) return List.of();
          Bone target = new Bone(bone.getName(), Vec3.zero(), Vec3.zero());
-         append(target, bone.getGeometry().textureMeshes(), geometry, limit);
+-        append(target, bone.getGeometry().textureMeshes(), geometry, limit);
++        append(target, bone.getGeometry().textureMeshes(), geometry, limit, layer);
          return target.getCubes().values();
-@@ -25,13 +30,15 @@ public final class TextureMeshExporter {
-         append(parent, parent.getGeometry().textureMeshes(), geometry, Integer.MAX_VALUE);
+     }
+ 
+     static void append(Bone parent, ExportGeometry geometry) {
+-        append(parent, parent.getGeometry().textureMeshes(), geometry, Integer.MAX_VALUE);
++        append(parent, parent.getGeometry().textureMeshes(), geometry, Integer.MAX_VALUE, false);
      }
  
 -    private static void append(Bone parent, List<TextureMesh> meshes, ExportGeometry geometry, int limit) {
-+    private static void append(Bone parent, List<TextureMesh> meshes, ExportGeometry geometry, int remaining) {
++    private static void append(Bone parent, List<TextureMesh> meshes, ExportGeometry geometry, int remaining,
++                               boolean layer) {
          float width = geometry.textureSize().getX();
          float height = geometry.textureSize().getY();
          int index = parent.getCubes().size();
          for (TextureMesh mesh : meshes) {
              var sprite = geometry.textureMeshSprites().get(mesh.texture());
              if (sprite == null) {
++                if (layer) continue;
 +                if (remaining == 0) throw new IllegalArgumentException("Too many texture mesh voxels");
 +                remaining--;
                  UVMap map = UVMap.fromPerfaceUV(new JsonObject());
                  map.getUvMap().put(Direction.UP, new Float[]{width, 0F, 0F, height});
                  map.getUvMap().put(Direction.DOWN, new Float[]{width, height, 0F, 0F});
-@@ -41,7 +48,8 @@ public final class TextureMeshExporter {
+                 float depth = mesh.usePixelDepth() ? Math.max(width, height) / 16F : 1F;
+                 index = append(parent, index, mesh, mesh.position().subtract(mesh.localPivot()),
+-                        mesh.scale().multiply(width, depth, height), map);
++                        mesh.scale().multiply(width, depth, height), map, mesh.texture());
                  continue;
              }
              for (var voxel : TextureMeshExtruder.extrude(mesh, width, height, sprite.width(), sprite.height(),
@@ -63,8 +267,22 @@ index 85a2d34132bed2f95152de5f99b0c445c32200a0..f831b2ee434dca03afa770e2e3304ebc
                  UVMap map = UVMap.fromPerfaceUV(new JsonObject());
                  for (Direction side : Direction.values())
                      map.getUvMap().put(side, new Float[]{voxel.u(), voxel.v(), voxel.u(), voxel.v()});
+-                index = append(parent, index, mesh, voxel.origin(), voxel.size(), map);
++                index = append(parent, index, mesh, voxel.origin(), voxel.size(), map, layer ? null : mesh.texture());
+             }
+         }
+     }
+ 
+-    private static int append(Bone parent, int index, TextureMesh mesh, Vec3 position, Vec3 size, UVMap map) {
+-        map.getUvMap().keySet().forEach(side -> map.getMaterialInstances().put(side, mesh.texture()));
++    private static int append(Bone parent, int index, TextureMesh mesh, Vec3 position, Vec3 size, UVMap map,
++                              String material) {
++        if (material != null) map.getUvMap().keySet().forEach(side -> map.getMaterialInstances().put(side, material));
+         Cube cube = new Cube(mesh.position().clone(), position, size, mesh.rotation().clone(), false, map);
+         cube.setParent(parent.getName());
+         while (parent.getCubes().containsKey(index)) index++;
 diff --git a/src/test/java/net/pistonmaster/cubeconverter/TextureMeshExportTest.java b/src/test/java/net/pistonmaster/cubeconverter/TextureMeshExportTest.java
-index 19d85596581564599e8edfde2040b0874cd82fb3..8975fcf599027a855560a98774d76757b72883f1 100644
+index 19d85596581564599e8edfde2040b0874cd82fb3..c14ceb48ce745ea96ce172cea2c9c05fb6300807 100644
 --- a/src/test/java/net/pistonmaster/cubeconverter/TextureMeshExportTest.java
 +++ b/src/test/java/net/pistonmaster/cubeconverter/TextureMeshExportTest.java
 @@ -1,10 +1,13 @@
@@ -89,7 +307,7 @@ index 19d85596581564599e8edfde2040b0874cd82fb3..8975fcf599027a855560a98774d76757
          var original = model.toJson();
          var item = model.toJavaItemModel("base", ItemExportOptions.MODERN);
          item.materialTextures().put("icon", "test:bow");
-@@ -36,4 +40,32 @@ class TextureMeshExportTest {
+@@ -36,4 +40,36 @@ class TextureMeshExportTest {
          assertEquals(2, model.toJavaItemModel("base", ItemExportOptions.MODERN).toJson().getAsJsonArray("elements").size());
          assertEquals(original, model.toJson());
      }
@@ -108,6 +326,10 @@ index 19d85596581564599e8edfde2040b0874cd82fb3..8975fcf599027a855560a98774d76757
 +        assertThrows(IllegalArgumentException.class, () -> TextureMeshExporter.cubes(bone, model, 2));
 +        var expanded = TextureMeshExporter.cubes(bone, model, 3);
 +        assertEquals(3, StreamSupport.stream(expanded.spliterator(), false).count());
++
++        var layer = TextureMeshExporter.layerCubes(bone, model, 2);
++        assertEquals(2, StreamSupport.stream(layer.spliterator(), false).count());
++        for (var cube : layer) assertTrue(cube.getUvMap().getMaterialInstances().isEmpty());
 +        assertEquals(1, bone.getCubes().size());
 +    }
 +
