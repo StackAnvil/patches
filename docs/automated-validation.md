@@ -134,5 +134,24 @@ It rejects missing checks, changed commands, dirty source, incomplete runs, and 
 The release includes `validation.json` and `validation.md` beside its downloads.
 The modpack is rebuilt from the verified client JARs during release preparation.
 
+The download instructions use the modpack's Minecraft and Fabric versions,
+the ViaFabricPlus pin and the Bedrock release line from the pinned assets.
+Read `patches.md` in the same release for the patch titles, upstream base
+commits and reasons for deferring or keeping changes downstream.
+
+The release job compares patch files with the nearest older stable StackAnvil
+version in the most recent 100 published releases. A rebase can change a file
+without changing behavior. Moving a patch between groups counts as a removal
+and an addition. If no earlier version is available, the release includes the
+inventory and omits the comparison.
+
+For a manual check, start with the listed client setup and a local server
+on the listed Bedrock line. Move an item between your inventory and each
+half of a double chest. Reconnect and verify the item counts and slots.
+Join again with an unchanged resource pack and check the conversion log
+for cache reuse. Record the exact builds, the first failing step and the
+expected result with the patch. Keep account data and private captures
+out of the report.
+
 Account-based joins and native comparisons remain outside the automatic release gate.
 The report names these limits even after every automatic check passes.
