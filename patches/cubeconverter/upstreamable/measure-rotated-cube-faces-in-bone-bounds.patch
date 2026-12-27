@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 18:27:00 +0100
+Subject: [PATCH] fix(geometry): measure rotated cube faces in bone bounds
+
+A missing face can remove an entire side of a bone's local bounds.
+Keep the pivot at the origin and include only the corners used by
+the cube's faces, after inflation, mirroring and the cube's own
+rotation. Ignore the pose of the bone itself.
+
+The Bedrock 1.26.70.3 bone_aabb handler passes a zeroed box to a
+quad walk. Client comparisons confirmed the Y direction, the mirror
+swap and the treatment of empty UV maps. For authored model bounds,
+order the two endpoints independently on each axis so a negative
+size or a large deflation cannot reverse the box.
+
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/GeometryQueries.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/GeometryQueries.java
+index 0010de1a2abc210b37f6922d55c42eb98092a0e5..f4e8b6ffb6ccf95bcaf6531a4f44cec961b671ce 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/GeometryQueries.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/GeometryQueries.java
+@@ -21,11 +21,15 @@
+ 
+ package net.pistonmaster.cubeconverter.model;
+ 
++import net.pistonmaster.cubeconverter.geometry.PoseTransforms;
+ import net.pistonmaster.cubeconverter.model.element.Bone;
+ import net.pistonmaster.cubeconverter.model.element.GeometryBounds;
+ import net.pistonmaster.cubeconverter.model.impl.bedrock.BedrockGeometryModel;
+ import net.pistonmaster.cubeconverter.resource.BedrockNames;
++import net.pistonmaster.cubeconverter.util.element.Direction;
+ import net.pistonmaster.cubeconverter.util.element.Vec3;
++import org.joml.Matrix4f;
++import org.joml.Vector3f;
+ 
+ import java.util.HashMap;
+ import java.util.List;
+@@ -71,15 +75,43 @@ public final class GeometryQueries {
+         return rotation;
+     }
+ 
+-    /** The bone-local box includes the pivot and any inflation, before rotation. */
++    /** Bone-local face vertices include cube rotations and inflation, but exclude the bone's pose. */
+     public static GeometryBounds bounds(final Bone bone) {
+-        final var bounds = GeometryBounds.cubes(List.of(bone));
+-        if (bounds == null) return new GeometryBounds(0, 0, 0, 0, 0, 0);
+         final var pivot = bone.getPivot();
+-        return new GeometryBounds(
+-                Math.min(0, bounds.minX() - pivot.getX()), Math.min(0, pivot.getY() - bounds.maxY()),
+-                Math.min(0, bounds.minZ() - pivot.getZ()), Math.max(0, bounds.maxX() - pivot.getX()),
+-                Math.max(0, pivot.getY() - bounds.minY()), Math.max(0, bounds.maxZ() - pivot.getZ()));
++        final var min = new Vector3f();
++        final var max = new Vector3f();
++        final var point = new Vector3f();
++        final var rotation = new Matrix4f();
++        for (final var cube : bone.getCubes().values()) {
++            final var origin = cube.getPosition();
++            final var size = cube.getSize();
++            final var angle = cube.getRotation();
++            final boolean rotated = !angle.isZero();
++            final var center = rotated ? cube.getPivot() : pivot;
++            final float inflate = cube.getInflate();
++            final var faces = cube.getUvMap() == null ? null : cube.getUvMap().getUvMap();
++            if (rotated) {
++                final float radians = (float) Math.PI / 180;
++                PoseTransforms.compose(rotation.identity(), center.getX() - pivot.getX(), pivot.getY() - center.getY(),
++                        center.getZ() - pivot.getZ(), angle.getX() * radians, angle.getY() * radians,
++                        angle.getZ() * radians, 1, 1, 1, false);
++            }
++            for (int corner = 0; corner < 8; corner++) {
++                final boolean x = (corner & 1) != 0, y = (corner & 2) != 0, z = (corner & 4) != 0;
++                // A corner belongs to three faces. Omitted faces contribute no vertices.
++                if (faces != null && faces.get(x != cube.isMirror() ? Direction.WEST : Direction.EAST) == null
++                        && faces.get(y ? Direction.UP : Direction.DOWN) == null
++                        && faces.get(z ? Direction.SOUTH : Direction.NORTH) == null) continue;
++                point.set(x ? origin.getX() + size.getX() + inflate : origin.getX() - inflate,
++                        y ? origin.getY() + size.getY() + inflate : origin.getY() - inflate,
++                        z ? origin.getZ() + size.getZ() + inflate : origin.getZ() - inflate);
++                point.set(point.x - center.getX(), center.getY() - point.y, point.z - center.getZ());
++                if (rotated) rotation.transformPosition(point);
++                min.min(point);
++                max.max(point);
++            }
++        }
++        return new GeometryBounds(min.x, min.y, min.z, max.x, max.y, max.z);
+     }
+ 
+     public static float pivot(final Map<String, Pivot> pivots, final List<?> arguments) {
+diff --git a/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/GeometryBounds.java b/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/GeometryBounds.java
+index ae5f62d9ae1314d6ae24b058307af6007544365f..0b6455ba0f949811640484e8f4dcd1ac25ef48d0 100644
+--- a/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/GeometryBounds.java
++++ b/model-json/src/main/java/net/pistonmaster/cubeconverter/model/element/GeometryBounds.java
+@@ -5,9 +5,11 @@ import net.pistonmaster.cubeconverter.util.element.Vec3;
+ /** Axis-aligned authored cube bounds in model pixels, before rotations and animation. */
+ public record GeometryBounds(float minX, float minY, float minZ, float maxX, float maxY, float maxZ) {
+     public static GeometryBounds box(Vec3 origin, Vec3 size, Vec3 inflate) {
+-        var low = origin.subtract(inflate);
+-        var high = origin.add(size).add(inflate);
+-        return new GeometryBounds(low.getX(), low.getY(), low.getZ(), high.getX(), high.getY(), high.getZ());
++        // Negative sizes or a large deflation can reverse either endpoint independently on each axis.
++        var a = origin.subtract(inflate);
++        var b = origin.add(size).add(inflate);
++        return new GeometryBounds(Math.min(a.getX(), b.getX()), Math.min(a.getY(), b.getY()), Math.min(a.getZ(), b.getZ()),
++                Math.max(a.getX(), b.getX()), Math.max(a.getY(), b.getY()), Math.max(a.getZ(), b.getZ()));
+     }
+ 
+     public GeometryBounds union(GeometryBounds other) {
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/model/element/BoneTransformsTest.java b/src/test/java/net/pistonmaster/cubeconverter/model/element/BoneTransformsTest.java
+index bb4a12cebdcb368ddcbce0d22120af1920735369..09459b09094d4c07364e6f1af96e2f97bd0ff167 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/model/element/BoneTransformsTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/model/element/BoneTransformsTest.java
+@@ -55,4 +55,13 @@ class BoneTransformsTest {
+         assertEquals(new GeometryBounds(2.5F, 3.5F, 4.5F, 6, 6.5F, 8.5F),
+                 GeometryBounds.cubes(List.of(bone)).union(extra));
+     }
++
++    @Test
++    void invertedAxesContributeBothCornersToTheBounds() {
++        var bone = new Bone("layer", Vec3.zero(), Vec3.zero());
++        var cube = new Cube(Vec3.zero(), new Vec3(5, 2, 1), new Vec3(-8, 1, 6), Vec3.zero(), false, null);
++        cube.setInflate(-2);
++        bone.getCubes().put(0, cube);
++        assertEquals(new GeometryBounds(-5, 1, 3, 7, 4, 5), GeometryBounds.cubes(List.of(bone)));
++    }
+ }
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryDefaultsTest.java b/src/test/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryDefaultsTest.java
+index 3c156d20b3c0a112eda5ead36988d3f91bb7081f..5930f596f379864a771f6c7a93307c448b62b692 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryDefaultsTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryDefaultsTest.java
+@@ -1,6 +1,8 @@
+ package net.pistonmaster.cubeconverter.parser.bedrock.geometry;
+ 
++import net.pistonmaster.cubeconverter.model.GeometryQueries;
+ import net.pistonmaster.cubeconverter.model.element.Bone;
++import net.pistonmaster.cubeconverter.model.element.GeometryBounds;
+ import net.pistonmaster.cubeconverter.util.element.Direction;
+ import org.junit.jupiter.api.Test;
+ 
+@@ -32,4 +34,28 @@ class BedrockGeometryDefaultsTest {
+         assertEquals(0.25F, cubes.get(0).getInflate());
+         assertEquals(0F, cubes.get(1).getInflate());
+     }
++
++    @Test
++    void boneBoundsUseTheAuthoredFacesAndRotateTheCubeBeforeIncludingTheBonePivot() {
++        var model = BedrockGeometryParser.parse("""
++                {"format_version":"1.21.0","minecraft:geometry":[{"bones":[
++                  {"name":"panel","cubes":[
++                    {"origin":[-3,-4,-5],"size":[6,8,10],"uv":{"west":{"uv":[0,0]}}},
++                    {"origin":[-12,-12,-12],"size":[24,24,24],"uv":{}}]},
++                  {"name":"turn","pivot":[1,2,3],"rotation":[0,90,0],"cubes":[
++                    {"origin":[-3,-4,-5],"size":[6,8,10],"pivot":[0,0,0],"rotation":[0,0,90],"uv":[0,0]}]},
++                  {"name":"mirror","mirror":true,"cubes":[
++                    {"origin":[-3,-4,-5],"size":[6,8,10],"uv":{"west":{"uv":[0,0],"uv_size":[0,0]}}}]}
++                ]}]}
++                """).get(0);
++        assertEquals(new GeometryBounds(0, -4, -5, 3, 4, 5), GeometryQueries.bounds(model.bones().get(0)));
++        var box = GeometryQueries.bounds(model.bones().get(1));
++        assertEquals(-5, box.minX(), 1E-5F);
++        assertEquals(3, box.maxX(), 1E-5F);
++        assertEquals(-1, box.minY(), 1E-5F);
++        assertEquals(5, box.maxY(), 1E-5F);
++        assertEquals(-8, box.minZ(), 1E-5F);
++        assertEquals(2, box.maxZ(), 1E-5F);
++        assertEquals(new GeometryBounds(-3, -4, -5, 0, 4, 5), GeometryQueries.bounds(model.bones().get(2)));
++    }
+ }
