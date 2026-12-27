@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 04:26:55 +0100
+Subject: [PATCH] fix(demo): recover interrupted vanilla animation downloads
+
+One failed request left working packs without a controller or a shared
+clip for the rest of the preview. The JSONC parser can even return a
+partial document with errors, which stayed in the cache.
+
+Retry once for transient errors or incomplete documents. Keep the
+allowlist, request sharing and local overrides. Drop failed downloads
+from the cache so later previews can try again. Exercise both failures
+with controlled responses during entity playback.
+
+diff --git a/demo/e2e/viewer.spec.ts b/demo/e2e/viewer.spec.ts
+index 00cdd8f5f327d58d797e27673f907eaedce84323..124a6509d742715f14053a298a4dc5940330b960 100644
+--- a/demo/e2e/viewer.spec.ts
++++ b/demo/e2e/viewer.spec.ts
+@@ -256,6 +256,45 @@ test("social previews and search metadata work without JavaScript", async ({ bro
+   }
+ });
+ 
++test("entity playback recovers from interrupted vanilla resource downloads", async ({ page }) => {
++  let controllers = 0;
++  let clips = 0;
++  await page.route("https://raw.githubusercontent.com/Mojang/bedrock-samples/**", (route) => {
++    const path = route.request().url();
++    if (path.endsWith("/sheep.animation_controllers.json")) {
++      if (++controllers === 1) return route.fulfill({ status: 503 });
++      return route.fulfill({
++        json: {
++          animation_controllers: {
++            "controller.animation.sheep.move": { states: { default: { animations: ["walk"] } } },
++          },
++        },
++      });
++    }
++    if (path.endsWith("/look_at_target.animation.json")) {
++      if (++clips === 1) return route.fulfill({ body: '{"animations": {' });
++      return route.fulfill({
++        json: { animations: { "animation.common.look_at_target": { loop: true } } },
++      });
++    }
++    return route.fulfill({
++      json: {
++        render_controllers: {
++          "controller.render.sheep": {
++            geometry: "Geometry.default",
++            materials: [{ "*": "Material.default" }],
++            textures: ["Texture.default"],
++          },
++        },
++      },
++    });
++  });
++  await page.goto("/?example=sheepomelon");
++  const state = page.getByLabel("Controller state");
++  await expect(state).toContainText("move / default");
++  await expect(state).not.toContainText("Missing:");
++});
++
+ test("preview and export the seven third-party packs", async ({ page }) => {
+   await page.emulateMedia({ reducedMotion: "reduce" });
+   await page.goto("/");
+diff --git a/demo/src/actors.ts b/demo/src/actors.ts
+index 09559ca88450949dfaaf2646852948223dce16f4..acb349e8c67445977355ce0811388af8b021f2ee 100644
+--- a/demo/src/actors.ts
++++ b/demo/src/actors.ts
+@@ -1,6 +1,6 @@
+ import type { Pack } from "./files";
+ import { Viewer } from "./runtime";
+-import { parse } from "jsonc-parser";
++import { parse, type ParseError } from "jsonc-parser";
+ import vanillaIndex from "./vanilla.json" with { type: "json" };
+ 
+ const { index, revision } = vanillaIndex;
+@@ -64,20 +64,38 @@ for (const key of ["move", "baby"])
+     "controller.animation.polarbear." + key,
+     "a3b394c507a6b11a3c6f61552e778ff5c4b89fd2/resource_pack/animation_controllers/polar_bear.animation_controllers.json",
+   );
++
++async function download(url: string): Promise<Document> {
++  for (let attempt = 0; attempt < 2; attempt++) {
++    try {
++      const response = await fetch(url, {
++        signal: AbortSignal.timeout(8000),
++        referrerPolicy: "no-referrer",
++      });
++      if (response.ok) {
++        const errors: ParseError[] = [];
++        const doc = parse(await response.text(), errors, { allowTrailingComma: true });
++        if (!errors.length && doc && typeof doc === "object" && !Array.isArray(doc)) return doc;
++      } else if (response.status < 500 && ![408, 429].includes(response.status)) {
++        break;
++      }
++    } catch {
++      // A connection can fail while reading the body as well as before the headers.
++    }
++    if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 250));
++  }
++  throw Error("Could not load inherited resource");
++}
++
+ const cache = new Map<string, Promise<Document>>();
+ function vanilla(path: string) {
+   const url = "https://raw.githubusercontent.com/Mojang/bedrock-samples/" + path;
+   let request = cache.get(url);
+   if (!request) {
+-    request = fetch(url, { signal: AbortSignal.timeout(8000), referrerPolicy: "no-referrer" })
+-      .then(async (response) => {
+-        if (!response.ok) throw Error(response.statusText);
+-        return parse(await response.text(), [], { allowTrailingComma: true }) as Document;
+-      })
+-      .catch(() => {
+-        cache.delete(url);
+-        return {};
+-      });
++    request = download(url).catch(() => {
++      cache.delete(url);
++      return {};
++    });
+     cache.set(url, request);
+   }
+   return request;
