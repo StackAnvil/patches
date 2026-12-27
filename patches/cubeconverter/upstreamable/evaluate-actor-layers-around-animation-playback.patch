@@ -15,18 +15,22 @@ Bind resource arrays by slot so unused elements cannot execute scripts.
 
 Bedrock 1.26.70.3 fixtures distinguished read-only and writing draws,
 including a write in an untaken branch. The client visited visibility
-from the roots, ran each winning material rule once and sampled base
-color twice on the deferred path. The preview also needs the actual
-equipment slot to avoid executing held-item writes on empty hands.
+from the roots and sampled base color twice on the deferred path.
+Group material evaluations by the winning material and visibility
+expressions across draws of the same model. Keep quoted text distinct
+and fold constants when the actor binds its controllers.
+
+The preview also needs the actual equipment slot to avoid running
+held-item writes on empty hands.
 
 Keep the direct callback API for hosts that supply their own nested
 arrays and resolve pattern rules after receiving a layer.
 
 diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorRenderContext.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorRenderContext.java
-index 976b147ffb62102d8091d112d7ee0cfe8c56eb88..34510fb8ef1f09af98986abd16f30cf61b97bffc 100644
+index 976b147ffb62102d8091d112d7ee0cfe8c56eb88..d1fec181cbd3bc461ceb44400e1371cf0f31059d 100644
 --- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorRenderContext.java
 +++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorRenderContext.java
-@@ -17,17 +17,20 @@
+@@ -17,17 +17,21 @@
   */
  package net.pistonmaster.cubeconverter.data.bedrock.controller;
  
@@ -39,6 +43,7 @@ index 976b147ffb62102d8091d112d7ee0cfe8c56eb88..34510fb8ef1f09af98986abd16f30cf6
  import net.pistonmaster.cubeconverter.molang.runtime.value.MutableObjectBinding;
  import net.pistonmaster.cubeconverter.molang.runtime.value.Value;
 -import net.pistonmaster.cubeconverter.render.RenderArrays;
++import net.pistonmaster.cubeconverter.resource.BedrockNames;
  
  import java.io.IOException;
  import java.util.ArrayList;
@@ -48,7 +53,7 @@ index 976b147ffb62102d8091d112d7ee0cfe8c56eb88..34510fb8ef1f09af98986abd16f30cf6
  import java.util.LinkedHashMap;
  import java.util.List;
  import java.util.Map;
-@@ -53,6 +56,70 @@ public final class ActorRenderContext {
+@@ -53,6 +57,95 @@ public final class ActorRenderContext {
          bind(scope, "material", resources.materials());
      }
  
@@ -59,15 +64,40 @@ index 976b147ffb62102d8091d112d7ee0cfe8c56eb88..34510fb8ef1f09af98986abd16f30cf6
 +     */
 +    public static RenderEvaluation.Timing timing(BedrockActorData entity,
 +            Map<String, BedrockRenderController> definitions) {
-+        if (selectsTexturesAfterAnimation(entity, definitions)) return RenderEvaluation.DEFERRED;
-+        // Read-only draws still expose their tint to the host but do not run base color writes.
++        boolean deferred = selectsTexturesAfterAnimation(entity, definitions);
 +        var skipped = new HashSet<String>();
-+        for (var controller : definitions.values()) {
++        var keys = new HashMap<String, String>();
++        for (var reference : entity.controllers()) {
++            var controller = definitions.get(reference.identifier());
++            if (controller == null) continue;
++            for (var rule : controller.partVisibility()) keys.computeIfAbsent(rule.expression(), ActorRenderContext::groupKey);
++            for (var rule : controller.materialAssignments()) keys.computeIfAbsent(rule.expression(), ActorRenderContext::groupKey);
++            // Read-only draws still expose their tint to the host but do not run base color writes.
 +            var c = controller.colors().get("color");
-+            if (c != null && (assigns(c.red()) || assigns(c.green()) || assigns(c.blue()) || assigns(c.alpha())))
++            if (!deferred && c != null && (assigns(c.red()) || assigns(c.green()) || assigns(c.blue()) || assigns(c.alpha())))
 +                skipped.add(controller.identifier());
 +        }
-+        return new RenderEvaluation.Timing(false, skipped);
++        return new RenderEvaluation.Timing(deferred, skipped, keys);
++    }
++
++    private static String groupKey(String source) {
++        try {
++            var expression = MoLangEngine.parse(source);
++            if (MoLangEngine.isConstantNumber(expression))
++                return Float.toString(MoLangEngine.eval(Scope.standard(), expression).getAsNumber());
++        } catch (IOException malformed) {
++            // An unused rule should not fail binding. Report errors only when the rule wins.
++        }
++        // Scripts group by spelling, including whitespace and the exact case of quoted text.
++        String lower = BedrockNames.lowercase(source);
++        if (lower.equals(source) || source.indexOf('\'') < 0) return lower;
++        var key = lower.toCharArray();
++        boolean quoted = false;
++        for (int i = 0; i < key.length; i++) {
++            if (key[i] == '\'') quoted = !quoted;
++            else if (quoted) key[i] = source.charAt(i);
++        }
++        return new String(key);
 +    }
 +
 +    private static boolean selectsTexturesAfterAnimation(BedrockActorData entity,
@@ -119,7 +149,7 @@ index 976b147ffb62102d8091d112d7ee0cfe8c56eb88..34510fb8ef1f09af98986abd16f30cf6
      private static Map<String, String> bind(Scope scope, String name, Map<String, String> aliases) {
          var binding = new MutableObjectBinding();
          var inverse = new HashMap<String, String>();
-@@ -97,7 +164,9 @@ public final class ActorRenderContext {
+@@ -97,7 +190,9 @@ public final class ActorRenderContext {
  
      public List<Selection> evaluate(Scope scope, Map<String, BedrockRenderController> controllers, boolean shading,
                                      BiConsumer<String, Exception> invalidCondition) throws IOException {
@@ -130,7 +160,7 @@ index 976b147ffb62102d8091d112d7ee0cfe8c56eb88..34510fb8ef1f09af98986abd16f30cf6
          for (var reference : actor.controllers()) {
              var controller = controllers.get(reference.identifier());
              if (controller == null) continue;
-@@ -107,23 +176,34 @@ public final class ActorRenderContext {
+@@ -107,23 +202,34 @@ public final class ActorRenderContext {
                  invalidCondition.accept(reference.identifier(), error);
                  continue;
              }
@@ -175,7 +205,7 @@ index 976b147ffb62102d8091d112d7ee0cfe8c56eb88..34510fb8ef1f09af98986abd16f30cf6
          var materials = new LinkedHashMap<String, String>();
          for (var assignment : controller.materialAssignments()) {
              String material = expressions.eval(materialScope, assignment.expression()).getAsString();
-@@ -135,11 +215,9 @@ public final class ActorRenderContext {
+@@ -135,11 +241,9 @@ public final class ActorRenderContext {
      }
  
      private static Scope arrays(MoLangEngine.CompiledExpressions expressions, Scope scope,
@@ -191,10 +221,10 @@ index 976b147ffb62102d8091d112d7ee0cfe8c56eb88..34510fb8ef1f09af98986abd16f30cf6
          Scope copy = scope.copy();
 diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderBoneOrder.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderBoneOrder.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e5fb7c16aea6dfb4ad533d3a66dbe53588680796
+index 0000000000000000000000000000000000000000..42605991f794c50e0a3ad4baf6feae892938be12
 --- /dev/null
 +++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderBoneOrder.java
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,82 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -220,6 +250,7 @@ index 0000000000000000000000000000000000000000..e5fb7c16aea6dfb4ad533d3a66dbe535
 +import java.util.ArrayDeque;
 +import java.util.ArrayList;
 +import java.util.HashMap;
++import java.util.HashSet;
 +import java.util.LinkedHashSet;
 +import java.util.List;
 +import java.util.Map;
@@ -238,17 +269,23 @@ index 0000000000000000000000000000000000000000..e5fb7c16aea6dfb4ad533d3a66dbe535
 +        var roots = new ArrayList<String>();
 +        var children = new HashMap<String, List<String>>();
 +        var pending = new ArrayDeque<Bone>();
++        var forward = new HashSet<String>();
 +        var names = new ArrayList<String>();
 +        for (var bone : named.values()) {
 +            String name = bone.getName();
 +            names.add(name);
 +            var parent = named.get(BedrockNames.lowercase(bone.getParent()));
 +            if (parent == null || parent == bone) roots.add(name);
-+            else if (children.containsKey(parent.getName())) children.get(parent.getName()).add(name);
-+            else pending.push(bone);
++            else if (!children.containsKey(parent.getName())) {
++                // A forward parent attaches on the reverse pass. Earlier siblings reach it in reverse order.
++                forward.add(name);
++                pending.push(bone);
++            } else if (forward.contains(parent.getName())) {
++                // A child sorted after that parent must wait until the following forward pass.
++                pending.addLast(bone);
++            } else children.get(parent.getName()).add(name);
 +            children.put(name, new ArrayList<>());
 +        }
-+        // Children whose parent was not yet present attach last, in reverse discovery order.
 +        for (var bone : pending) {
 +            var parent = named.get(BedrockNames.lowercase(bone.getParent()));
 +            children.get(parent.getName()).add(bone.getName());
@@ -271,14 +308,15 @@ index 0000000000000000000000000000000000000000..e5fb7c16aea6dfb4ad533d3a66dbe535
 +    }
 +}
 diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderEvaluation.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderEvaluation.java
-index 69792754931d2ee171356749732409e9837466a7..ff9d32cf87cc527dfac7d3ec7534a1098ad02986 100644
+index 69792754931d2ee171356749732409e9837466a7..511cb0cbed3edff6c1c68e648bb389a5427dd3a7 100644
 --- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderEvaluation.java
 +++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderEvaluation.java
-@@ -8,10 +8,13 @@ import net.pistonmaster.cubeconverter.resource.BoneMaterials;
+@@ -8,10 +8,14 @@ import net.pistonmaster.cubeconverter.resource.BoneMaterials;
  
  import java.util.ArrayList;
  import java.util.Collections;
 +import java.util.HashMap;
++import java.util.HashSet;
  import java.util.LinkedHashMap;
  import java.util.List;
  import java.util.Map;
@@ -288,7 +326,7 @@ index 69792754931d2ee171356749732409e9837466a7..ff9d32cf87cc527dfac7d3ec7534a109
  
  /** Evaluate resource names and numeric rules in the host's current actor scope. */
  public final class RenderEvaluation {
-@@ -27,31 +30,166 @@ public final class RenderEvaluation {
+@@ -27,31 +31,197 @@ public final class RenderEvaluation {
      public record Surface(Selection selection, List<String> textures, List<Visibility> visibility,
                            float offsetU, float offsetV, float scaleU, float scaleV, float light) {}
  
@@ -340,72 +378,102 @@ index 69792754931d2ee171356749732409e9837466a7..ff9d32cf87cc527dfac7d3ec7534a109
      /** Replace the array binding for each resource type. Leave textures bound for {@link #textures}. */
      public static <E extends Exception> Selection select(BedrockRenderController controller, Names<E> names,
                                                           Consumer<Map<String, String[]>> bind) throws E {
-+        var pass = prepare(controller, names, bind, false, null);
-+        var selection = pass.select(names, bind);
++        var pass = prepare(controller, names, bind, DEFERRED, null);
++        var selection = pass.select(names, bind, List.of(), List.of());
 +        bind.accept(pass.textureArrays);
 +        return selection;
 +    }
 +
-+    public static final Timing DEFERRED = new Timing(true, Set.of());
++    public static final Timing DEFERRED = new Timing(true, Set.of(), Map.of());
 +
-+    /** Actor-wide texture timing and controller IDs whose base color would write during a read-only draw. */
-+    public record Timing(boolean deferredTextures, Set<String> skippedBaseColors) {
++    /** Actor-wide texture timing, skipped base colors and equivalent expressions for material batching. */
++    public record Timing(boolean deferredTextures, Set<String> skippedBaseColors, Map<String, String> groupKeys) {
 +        public Timing {
 +            skippedBaseColors = Set.copyOf(skippedBaseColors);
++            groupKeys = Map.copyOf(groupKeys);
 +        }
++
++        private String key(String source) { return groupKeys.getOrDefault(source, source); }
 +    }
 +
++    private record MaterialGroup(List<String> expressions) {}
++    private record Shading(float light, SurfaceRules.Coordinates coordinates, Map<String, Tint> colors) {}
++
 +    private record Pass(BedrockRenderController controller, String geometry, Map<String, String[]> textureArrays,
-+                        Map<String, String[]> materialArrays, List<String> earlyTextures, RenderBoneOrder bones) {
-+        <E extends Exception> Selection select(Names<E> names, Consumer<Map<String, String[]>> bind) throws E {
++                        Map<String, String[]> materialArrays, List<String> earlyTextures, RenderBoneOrder bones, Timing timing) {
++        <E extends Exception> Selection select(Names<E> names, Consumer<Map<String, String[]>> bind,
++                List<Pass> passes, List<Visibility> visibility) throws E {
 +            bind.accept(materialArrays);
-+            // Run a winning material expression once, on its first matching bone. Keep
-+            // declaration order in the result so that a later wildcard retains its priority.
-+            var assignments = controller.materialAssignments();
-+            if (assignments.isEmpty()) return new Selection(geometry, Map.of());
-+            var chosen = new HashMap<String, String>();
-+            if (bones != null) {
-+                for (String bone : bones.materials()) {
-+                    var rule = lastMatch(bone, assignments, BedrockRenderController.MaterialAssignment::pattern);
-+                    if (rule != null && !chosen.containsKey(rule.pattern()))
-+                        chosen.put(rule.pattern(), names.evaluate(rule.expression()));
-+                }
-+            }
++            if (bones != null) return new Selection(geometry, resolvedMaterials(names, passes, visibility));
 +            var materials = new LinkedHashMap<String, String>();
-+            for (var assignment : assignments) {
-+                String pattern = assignment.pattern();
-+                if (bones != null && !chosen.containsKey(pattern)) continue;
-+                materials.remove(pattern);
-+                materials.put(pattern, bones == null ? names.evaluate(assignment.expression()) : chosen.get(pattern));
++            for (var assignment : controller.materialAssignments()) {
++                // Callback hosts apply the patterns later. Preserve the final declaration's priority.
++                materials.remove(assignment.pattern());
++                materials.put(assignment.pattern(), names.evaluate(assignment.expression()));
 +            }
 +            return new Selection(geometry, Collections.unmodifiableMap(materials));
 +        }
 +
-+        <E extends Exception> Surface finish(Names<E> names, Consumer<Map<String, String[]>> bind,
-+                Molang.Numbers<E> numbers, BedrockRenderController.UvAnimation uv, Condition<E> condition,
-+                Map<String, Tint> colors, Timing timing) throws E {
-+            float light = numbers.evaluate(controller.lightColorMultiplierExpression());
-+            var coords = SurfaceRules.coordinates(uv, numbers);
-+            if (colors != null) {
-+                for (var entry : controller.colors().entrySet()) {
-+                    if (entry.getKey().equals("color") || bones != null && !active(entry.getKey(), condition)) continue;
-+                    colors.put(entry.getKey(), tint(entry.getValue(), numbers));
++        private <E extends Exception> Map<String, String> resolvedMaterials(Names<E> names, List<Pass> passes,
++                List<Visibility> visibility) throws E {
++            // The client batches by material and visibility expressions across draws of one geometry.
++            // Each draw runs its material once per visible group, at the group's first visible bone.
++            var hidden = new HashSet<String>();
++            if (earlyTextures == null)
++                for (var part : visibility) if (!part.visible()) hidden.add(part.pattern());
++            var selected = new HashMap<String, MaterialGroup>();
++            var values = new HashMap<MaterialGroup, String>();
++            for (String bone : bones.materials()) {
++                var rule = lastMatch(bone, controller.materialAssignments(), BedrockRenderController.MaterialAssignment::pattern);
++                if (rule == null) continue;
++                var terms = new ArrayList<String>(passes.size() * 2);
++                for (var pass : passes) {
++                    if (!geometry.equals(pass.geometry)) continue;
++                    var material = pass == this ? rule : lastMatch(bone, pass.controller.materialAssignments(),
++                            BedrockRenderController.MaterialAssignment::pattern);
++                    var part = lastMatch(bone, pass.controller.partVisibility(), BedrockRenderController.BoneVisibility::pattern);
++                    terms.add(material == null ? null : timing.key(material.expression()));
++                    terms.add(part == null ? null : timing.key(part.expression()));
 +                }
-+                var base = controller.colors().get("color");
-+                if (base != null && !timing.skippedBaseColors().contains(controller.identifier())) {
-+                    // With deferred selection the client runs two complete RGBA samples after the overlay.
-+                    // Both can write variables that the next texture expression reads.
-+                    if (bones != null && earlyTextures == null) tint(base, numbers);
-+                    colors.put("color", tint(base, numbers));
-+                }
++                var group = new MaterialGroup(terms);
++                selected.put(bone, group);
++                if (!hidden.contains(bone) && !values.containsKey(group))
++                    values.put(group, names.evaluate(rule.expression()));
 +            }
++            var materials = new LinkedHashMap<String, String>();
++            for (String bone : bones.visibility()) materials.put(bone, values.getOrDefault(selected.get(bone), ""));
++            return Collections.unmodifiableMap(materials);
++        }
++
++        <E extends Exception> Shading shade(Molang.Numbers<E> numbers, float light,
++                Condition<E> condition) throws E {
++            var coords = SurfaceRules.coordinates(controller.uvAnimation(), numbers);
++            if (controller.colors().isEmpty()) return new Shading(light, coords, Map.of());
++            var colors = new LinkedHashMap<String, Tint>();
++            for (var entry : controller.colors().entrySet()) {
++                if (entry.getKey().equals("color") || bones != null && !active(entry.getKey(), condition)) continue;
++                colors.put(entry.getKey(), tint(entry.getValue(), numbers));
++            }
++            var base = controller.colors().get("color");
++            if (base != null && !timing.skippedBaseColors().contains(controller.identifier())) {
++                // With deferred selection the client runs two complete RGBA samples after the overlay.
++                // Both can write variables that the next texture expression reads.
++                if (bones != null && earlyTextures == null) tint(base, numbers);
++                colors.put("color", tint(base, numbers));
++            }
++            return new Shading(light, coords, Map.copyOf(colors));
++        }
++
++        <E extends Exception> Surface finish(Names<E> names, Consumer<Map<String, String[]>> bind,
++                Shading shading, Condition<E> condition, List<Pass> passes) throws E {
 +            bind.accept(textureArrays);
 +            var images = earlyTextures == null ? textures(controller, names) : earlyTextures;
 +            var visible = visibility(condition);
-+            var selection = select(names, bind);
++            var selection = select(names, bind, passes, visible);
 +            if (!materialArrays.isEmpty() || !textureArrays.isEmpty()) bind.accept(textureArrays);
++            var coords = shading.coordinates();
 +            return new Surface(selection, images, visible, coords.offsetU(), coords.offsetV(),
-+                    coords.scaleU(), coords.scaleV(), light);
++                    coords.scaleU(), coords.scaleV(), shading.light());
 +        }
 +
 +        private static <E extends Exception> Tint tint(BedrockRenderController.Color color,
@@ -447,7 +515,7 @@ index 69792754931d2ee171356749732409e9837466a7..ff9d32cf87cc527dfac7d3ec7534a109
 +    }
 +
 +    private static <E extends Exception> Pass prepare(BedrockRenderController controller, Names<E> names,
-+            Consumer<Map<String, String[]>> bind, boolean early, Function<String, RenderBoneOrder> bones) throws E {
++            Consumer<Map<String, String[]>> bind, Timing timing, Function<String, RenderBoneOrder> bones) throws E {
          // Resolve all references before publishing any group so a cycle cannot leave a partial binding.
 -        var geometries = arrays(controller.geometries(), names);
 -        var textures = arrays(controller.textures(), names);
@@ -465,13 +533,14 @@ index 69792754931d2ee171356749732409e9837466a7..ff9d32cf87cc527dfac7d3ec7534a109
 -        }
 -        if (!materialArrays.isEmpty() || !textures.isEmpty()) bind.accept(textures);
 -        return new Selection(geometry, Collections.unmodifiableMap(materials));
++        boolean early = !timing.deferredTextures();
 +        if (early) bind.accept(textures);
 +        return new Pass(controller, geometry, textures, materials, early ? textures(controller, names) : null,
-+                bones == null ? null : bones.apply(geometry));
++                bones == null ? null : bones.apply(geometry), timing);
      }
  
      public static <E extends Exception> List<String> textures(BedrockRenderController controller, Names<E> names) throws E {
-@@ -74,11 +212,7 @@ public final class RenderEvaluation {
+@@ -74,11 +244,10 @@ public final class RenderEvaluation {
      public static <E extends Exception> Surface evaluate(BedrockRenderController controller, Names<E> names,
              Consumer<Map<String, String[]>> bind, Molang.Numbers<E> numbers,
              BedrockRenderController.UvAnimation uv, Condition<E> condition) throws E {
@@ -480,11 +549,14 @@ index 69792754931d2ee171356749732409e9837466a7..ff9d32cf87cc527dfac7d3ec7534a109
 -                numbers, condition::test, Visibility::new);
 -        return new Surface(selection, textures(controller, names), surface.visibility(),
 -                surface.offsetU(), surface.offsetV(), surface.scaleU(), surface.scaleV(), surface.light());
-+        return prepare(controller, names, bind, false, null).finish(names, bind, numbers, uv, condition, null, DEFERRED);
++        var pass = prepare(controller, names, bind, DEFERRED, null);
++        var shading = new Shading(numbers.evaluate(controller.lightColorMultiplierExpression()),
++                SurfaceRules.coordinates(uv, numbers), Map.of());
++        return pass.finish(names, bind, shading, condition, List.of());
      }
  
      public record Tint(Float red, Float green, Float blue, Float alpha) {}
-@@ -95,21 +229,35 @@ public final class RenderEvaluation {
+@@ -95,21 +264,47 @@ public final class RenderEvaluation {
      public static <E extends Exception> List<Layer> layers(BedrockActorData entity,
              Map<String, BedrockRenderController> controllers, Names<E> names,
              Consumer<Map<String, String[]>> bind, Molang.Numbers<E> numbers) throws E {
@@ -495,7 +567,7 @@ index 69792754931d2ee171356749732409e9837466a7..ff9d32cf87cc527dfac7d3ec7534a109
 +    /**
 +     * Select geometry before animation and finish all active draws afterwards. Read-only controllers
 +     * can also select textures before animation. Always sample the actor once, even if all draws are hidden.
-+     * Supply the traversal order of the selected geometry to resolve assignments before running them.
++     * Supply the traversal order of the selected geometry to resolve material patterns into per-bone values.
 +     * Active damage and fire tints use q.is_hurt and q.is_on_fire. A null lookup preserves
 +     * pattern rules, host-defined array expansion and all tints for hosts that resolve them later.
 +     */
@@ -509,14 +581,26 @@ index 69792754931d2ee171356749732409e9837466a7..ff9d32cf87cc527dfac7d3ec7534a109
              var controller = controllers.get(reference.identifier());
 -            if (controller == null) continue;
 -            var surface = evaluate(controller, names, bind, numbers);
-+            if (controller != null) passes.add(prepare(controller, names, bind, !timing.deferredTextures(), bones));
++            if (controller != null) passes.add(prepare(controller, names, bind, timing, bones));
 +        }
 +        animate.run();
-+        var result = new ArrayList<Layer>();
-+        for (var pass : passes) {
-+            var colors = new LinkedHashMap<String, Tint>();
-+            var surface = pass.finish(names, bind, numbers, pass.controller.uvAnimation(),
-+                    expression -> numbers.evaluate(expression) != 0, colors, timing);
++        Condition<E> condition = expression -> numbers.evaluate(expression) != 0;
++        // Cached draws read all lights, then each UV and tint, before any visibility rule runs.
++        Shading[] cached = null;
++        if (!timing.deferredTextures() && passes.size() > 1) {
++            var lights = new float[passes.size()];
++            for (int i = 0; i < passes.size(); i++)
++                lights[i] = numbers.evaluate(passes.get(i).controller.lightColorMultiplierExpression());
++            cached = new Shading[passes.size()];
++            for (int i = 0; i < passes.size(); i++)
++                cached[i] = passes.get(i).shade(numbers, lights[i], condition);
++        }
++        var result = new ArrayList<Layer>(passes.size());
++        for (int i = 0; i < passes.size(); i++) {
++            var pass = passes.get(i);
++            var shading = cached != null ? cached[i] : pass.shade(numbers,
++                    numbers.evaluate(pass.controller.lightColorMultiplierExpression()), condition);
++            var surface = pass.finish(names, bind, shading, condition, passes);
              if (surface.selection().geometry().isBlank() || surface.textures().isEmpty()
                      || surface.textures().get(0).isBlank()) continue;
 -            var colors = new LinkedHashMap<String, Tint>();
@@ -526,7 +610,7 @@ index 69792754931d2ee171356749732409e9837466a7..ff9d32cf87cc527dfac7d3ec7534a109
 -                        channel(c.blue(), numbers), channel(c.alpha(), numbers)));
 -            }
 -            result.add(new Layer(controller, surface, Map.copyOf(colors)));
-+            result.add(new Layer(pass.controller, surface, Map.copyOf(colors)));
++            result.add(new Layer(pass.controller, surface, shading.colors()));
          }
          return List.copyOf(result);
      }
@@ -584,7 +668,7 @@ index 4dea0196d72a69a82605c3f845e9eca3c049a21c..bb3ea053d81a77325e47fba5287852ca
  
      private void bind(Layer layer) {
 diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Surfaces.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Surfaces.java
-index dbab22e5e1f5a358c7f3e19180ea181855811326..cc710803aebff5ecd2e8be0333fc35ecd61f063b 100644
+index dbab22e5e1f5a358c7f3e19180ea181855811326..2a9a6d82482357520d720d998e1ec03252e0f0a4 100644
 --- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Surfaces.java
 +++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Surfaces.java
 @@ -1,6 +1,7 @@
@@ -595,7 +679,15 @@ index dbab22e5e1f5a358c7f3e19180ea181855811326..cc710803aebff5ecd2e8be0333fc35ec
  import net.pistonmaster.cubeconverter.data.bedrock.controller.BedrockRenderController;
  import net.pistonmaster.cubeconverter.data.bedrock.controller.ModelBindings;
  import net.pistonmaster.cubeconverter.data.bedrock.controller.RenderEvaluation;
-@@ -24,6 +25,7 @@ final class Surfaces {
+@@ -8,7 +9,6 @@ import net.pistonmaster.cubeconverter.molang.runtime.Scope;
+ import net.pistonmaster.cubeconverter.molang.runtime.value.MutableObjectBinding;
+ import net.pistonmaster.cubeconverter.molang.runtime.value.Value;
+ import net.pistonmaster.cubeconverter.resource.ActorMaterials;
+-import net.pistonmaster.cubeconverter.resource.BoneMaterials;
+ 
+ import java.util.ArrayList;
+ import java.util.HashMap;
+@@ -24,6 +24,7 @@ final class Surfaces {
      private final Viewer viewer;
      private final Scope scope;
      private final ActorMaterials materials = new ActorMaterials();
@@ -603,7 +695,7 @@ index dbab22e5e1f5a358c7f3e19180ea181855811326..cc710803aebff5ecd2e8be0333fc35ec
  
      Surfaces(Viewer viewer, Scope scope, BedrockActorData entity, Actor.Resources resources) {
          this.viewer = viewer;
-@@ -35,6 +37,7 @@ final class Surfaces {
+@@ -35,6 +36,7 @@ final class Surfaces {
          for (var controller : resources.render())
              definitions.put(controller.identifier(), controller);
          resources.materials().forEach(materials::add);
@@ -611,7 +703,7 @@ index dbab22e5e1f5a358c7f3e19180ea181855811326..cc710803aebff5ecd2e8be0333fc35ec
      }
  
      private void bind(String name, Map<String, ?> values) {
-@@ -68,16 +71,17 @@ final class Surfaces {
+@@ -68,18 +70,16 @@ final class Surfaces {
          return result;
      }
  
@@ -625,15 +717,16 @@ index dbab22e5e1f5a358c7f3e19180ea181855811326..cc710803aebff5ecd2e8be0333fc35ec
              var surface = layer.surface();
              String geometry = surface.selection().geometry();
 -            var bones = viewer.boneNames(geometry);
-+            var bones = viewer.boneOrder(geometry).visibility();
-             var assignments = new HashMap<String, String>();
+-            var assignments = new HashMap<String, String>();
 -            BoneMaterials.partition(bones, surface.selection().materials()).forEach((id, names) ->
 -                    names.forEach(name -> assignments.put(name, id)));
-+            BoneMaterials.partition(bones, surface.selection().materials()).forEach((id, group) ->
-+                    group.forEach(name -> assignments.put(name, id)));
++            var bones = viewer.boneOrder(geometry).visibility();
              var hidden = bones.stream().filter(name -> !layer.visible(name, true)).toList();
-             result.add(new Layer(geometry, surface.textures(), assignments, hidden, layer.controller().ignoreLighting(),
+-            result.add(new Layer(geometry, surface.textures(), assignments, hidden, layer.controller().ignoreLighting(),
++            result.add(new Layer(geometry, surface.textures(), surface.selection().materials(), hidden, layer.controller().ignoreLighting(),
                      surface.light(), new float[]{surface.offsetU(), surface.offsetV(), surface.scaleU(), surface.scaleV()},
+                     layer.colors()));
+         }
 diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
 index 03d6e770fd8f0a2af94328f10ff550d8f8b9468d..688e9df44dafb1659d9f46f1cfea7d875eadc557 100644
 --- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
@@ -741,10 +834,10 @@ index 052180d53ab74e9775447a0ea146796194d988f9..49d8b46c2371ad1d53c69c8f2f22d866
    exportItem(geometry: string, rotation: string, fitting: string): string;
    exportParts(geometry: string): string;
 diff --git a/demo/src/test/java/net/pistonmaster/cubeconverter/demo/ViewerTest.java b/demo/src/test/java/net/pistonmaster/cubeconverter/demo/ViewerTest.java
-index dd5cdae8d9424f3c4dd7657096135d1ea629b865..0a6b12646be2aa47720c590b73962aff96d1757e 100644
+index dd5cdae8d9424f3c4dd7657096135d1ea629b865..97800d3be2474dcfd8529425d889533207027194 100644
 --- a/demo/src/test/java/net/pistonmaster/cubeconverter/demo/ViewerTest.java
 +++ b/demo/src/test/java/net/pistonmaster/cubeconverter/demo/ViewerTest.java
-@@ -424,6 +424,252 @@ class ViewerTest {
+@@ -424,6 +424,349 @@ class ViewerTest {
                  """));
      }
  
@@ -863,6 +956,58 @@ index dd5cdae8d9424f3c4dd7657096135d1ea629b865..0a6b12646be2aa47720c590b73962aff
 +    }
 +
 +    @Test
++    void materialWritesFollowVisibleGroupsAcrossDrawsOfTheSameModel() {
++        var viewer = new Viewer("""
++                {"minecraft:geometry":[{"description":{"identifier":"geometry.actor"},"bones":[
++                  {"name":"body"},{"name":"bounds"},{"name":"fixed"},{"name":"marker"},{"name":"posed"}]}]}
++                """, 0);
++        viewer.actor("""
++                {"actor":{"minecraft:client_entity":{"description":{"identifier":"demo:ordered",
++                  "geometry":{"default":"geometry.actor"},"textures":{"first":"skin"},
++                  "materials":{"base":"base","glow":"glow"},
++                  "render_controllers":["controller.render.first","controller.render.second"],
++                  "scripts":{"pre_animation":["v.calls=0;v.hidden=0;"]}}}},
++                 "render_controllers":{
++                  "controller.render.first":{"geometry":"Geometry.default","textures":["Texture.first"],
++                    "materials":[{"*":"v.calls=v.calls+1;return v.calls==1?Material.base:Material.glow;"}]},
++                  "controller.render.second":{"geometry":"Geometry.default","textures":["Texture.first"],
++                    "part_visibility":[{"body":"1"},{"bounds":"1"},{"fixed":"v.test=1;return 1;"},{"marker":"0"}],
++                    "materials":[{"marker":"v.hidden=1;return Material.glow;"}]}}}
++                """);
++        var layers = viewer.draw(0, 0, Map.of()).layers();
++        assertEquals(4, viewer.number("v.calls"));
++        assertEquals(0, viewer.number("v.hidden"));
++        assertEquals("base", layers.getFirst().materials().get("body"));
++        assertEquals("base", layers.getFirst().materials().get("bounds"));
++        assertEquals("glow", layers.getFirst().materials().get("posed"));
++        assertEquals(List.of("marker"), layers.getLast().hidden());
++    }
++
++    @Test
++    void equivalentVisibilityAndMaterialExpressionsShareOneSample() {
++        var viewer = new Viewer("""
++                {"minecraft:geometry":[{"description":{"identifier":"geometry.actor"},"bones":[
++                  {"name":"body"},{"name":"bounds"},{"name":"fixed"},{"name":"marker"},{"name":"posed"},
++                  {"name":"tail"},{"name":"head"},{"name":"left"},{"name":"right"}]}]}
++                """, 0);
++        viewer.actor("""
++                {"actor":{"minecraft:client_entity":{"description":{"identifier":"demo:ordered",
++                  "geometry":{"default":"geometry.actor"},"textures":{"first":"skin"},
++                  "materials":{"base":"base"},"render_controllers":["controller.render.test"],
++                  "scripts":{"pre_animation":["v.calls=0;"]}}}},
++                 "render_controllers":{"controller.render.test":{
++                    "geometry":"Geometry.default","textures":["Texture.first"],
++                    "part_visibility":[{"body":"1"},{"bounds":"1.0"},{"fixed":"true"},{"tail":"math.abs(1)"},{"head":"(1)"},
++                      {"left":"v.name='Hi';return 1;"},{"right":"v.name='HI';return 1;"},
++                      {"marker":"v.check=0;return 1;"},{"posed":"v.CHECK=0;return 1;"}],
++                    "materials":[{"*":"v.calls=v.calls+1;return Material.base;"},
++                      {"bounds":"v.calls=v.calls+1;return Material.base;"}]}}}
++                """);
++        viewer.draw(0, 0, Map.of());
++        assertEquals(4, viewer.number("v.calls"));
++    }
++
++    @Test
 +    void overriddenRenderScriptsCannotChangeTheActorOrTheWinningRule() {
 +        var viewer = renderedActor("v.draws=0;return 1;", "1", """
 +                "geometry":"Geometry.default","textures":["Texture.first"],
@@ -902,6 +1047,51 @@ index dd5cdae8d9424f3c4dd7657096135d1ea629b865..0a6b12646be2aa47720c590b73962aff
 +        viewer.draw(0, 0, Map.of());
 +        assertEquals(25431, viewer.number("v.vis"));
 +        assertEquals(12534, viewer.number("v.mat"));
++    }
++
++    @Test
++    void visibilityAttachesChildrenOnlyAfterTheirForwardParentJoinsTheTree() {
++        var viewer = new Viewer("""
++                {"minecraft:geometry":[{"description":{"identifier":"geometry.actor"},"bones":[
++                  {"name":"body","parent":"fixed"},{"name":"marker"},{"name":"posed","parent":"fixed"},
++                  {"name":"fixed","parent":"marker"},{"name":"bounds","parent":"fixed"}]}]}
++                """, 0);
++        viewer.actor("""
++                {"actor":{"minecraft:client_entity":{"description":{"identifier":"demo:ordered",
++                  "geometry":{"default":"geometry.actor"},"textures":{"first":"skin"},
++                  "render_controllers":["controller.render.test"],"scripts":{"scale":"v.order=0;return 1;"}}}},
++                 "render_controllers":{"controller.render.test":{
++                  "geometry":"Geometry.default","textures":["Texture.first"],
++                  "part_visibility":[{"body":"v.order=v.order*10+1;return 1;"},
++                    {"bounds":"v.order=v.order*10+2;return 1;"},{"posed":"v.order=v.order*10+3;return 1;"}]}}}
++                """);
++        viewer.draw(0, 0, Map.of());
++        assertEquals(213, viewer.number("v.order"));
++    }
++
++    @Test
++    void readOnlyTexturesLetAllLayersResolveLightBeforeUvAndVisibility() {
++        for (boolean deferred : List.of(false, true)) {
++            var viewer = new Viewer("""
++                    {"minecraft:geometry":[{"description":{"identifier":"geometry.test"},"bones":[{"name":"arm"}]}]}
++                    """, 0);
++            viewer.actor("""
++                    {"actor":{"minecraft:client_entity":{"description":{"identifier":"demo:ordered",
++                      "geometry":{"default":"geometry.test"},"textures":{"first":"skin"},
++                      "render_controllers":["controller.render.first","controller.render.second"],
++                      "scripts":{"pre_animation":["v.order=0;"],"scale":"%s"}}}},
++                     "render_controllers":{
++                      "controller.render.first":{"geometry":"Geometry.default","textures":["Texture.first"],
++                        "uv_anim":{"offset":["v.order=v.order*10+1;return 0;",0],"scale":[1,1]},
++                        "overlay_color":{"r":"v.order=v.order*10+5;return 0;","g":0,"b":0,"a":0},
++                        "part_visibility":[{"arm":"v.order=v.order*10+2;return 1;"}]},
++                      "controller.render.second":{"geometry":"Geometry.default","textures":["Texture.first"],
++                        "light_color_multiplier":"v.order=v.order*10+3;return 1;",
++                        "uv_anim":{"offset":["v.order=v.order*10+4;return 0;",0],"scale":[1,1]}}}}
++                    """.formatted(deferred ? "v.write=0;return 1;" : "1"));
++            assertEquals(2, viewer.draw(0, 0, Map.of()).layers().size());
++            assertEquals(deferred ? 15234 : 31542, viewer.number("v.order"));
++        }
 +    }
 +
 +    @Test
@@ -997,7 +1187,7 @@ index dd5cdae8d9424f3c4dd7657096135d1ea629b865..0a6b12646be2aa47720c590b73962aff
      @Test
      void renderLayersFollowScriptedArraysVisibilityMaterialsAndUv() {
          var viewer = actorViewer();
-@@ -587,10 +833,28 @@ class ViewerTest {
+@@ -587,10 +930,28 @@ class ViewerTest {
          var options = JsonParser.parseString(host.options()).getAsJsonObject();
          assertTrue(options.get("heldItemIgnoresLighting").getAsBoolean());
          assertEquals(.75f, options.get("heldItemScale").getAsFloat());
@@ -1026,7 +1216,7 @@ index dd5cdae8d9424f3c4dd7657096135d1ea629b865..0a6b12646be2aa47720c590b73962aff
      @Test
      void theHolderRecalculatesItemScaleAfterPreAnimationEvenWhenPaused() {
          var host = actorViewer();
-@@ -599,6 +863,7 @@ class ViewerTest {
+@@ -599,6 +960,7 @@ class ViewerTest {
                   "held_item_scale":"v.scale","enable_attachables":false,
                   "scripts":{"pre_animation":["v.scale=q.is_sneaking ? 2 : 0.5;"]}}}}}
                  """);
@@ -1034,7 +1224,7 @@ index dd5cdae8d9424f3c4dd7657096135d1ea629b865..0a6b12646be2aa47720c590b73962aff
          var initial = host.draw(0, 0, Map.of());
          assertFalse(initial.hideItem());
          assertEquals(.5f, initial.heldItemScale());
-@@ -641,10 +906,10 @@ class ViewerTest {
+@@ -641,10 +1003,10 @@ class ViewerTest {
                   "scripts":{"parent_setup":["v.grip = 2 * q.ground_speed;"]}}}}}
                  """);
          assertEquals(1, height(host, 0, Map.of()));
