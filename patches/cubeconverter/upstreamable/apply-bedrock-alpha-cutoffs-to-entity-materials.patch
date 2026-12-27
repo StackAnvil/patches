@@ -11,8 +11,11 @@ Use resolved ALPHA_TEST and color-mask defines, or the built-in
 material name when a pack omits the material file. Bedrock 1.26.70.3
 kept alpha 128 and discarded 127 on both ordinary and one-sided
 cutouts. The color-mask variants kept alpha 1 but discarded zero.
-Opaque entity textures kept every texel. Keep the existing fallback
-for unrelated materials and leave emissive shading separate.
+Opaque entity textures kept every texel. Blended materials such as
+entity_custom retained the sub-128 samples even with ALPHA_TEST, so
+use the blend factors without imposing the plain cutout threshold.
+Keep the existing fallback for unrelated materials and leave emissive
+shading separate.
 
 Use a loading manager for each canvas. During a material switch an
 opaque placeholder can be visible until the image arrives. Mark the
@@ -20,10 +23,10 @@ canvas busy until the corresponding draws have completed so assistive
 technology and the browser test observe the loaded frame.
 
 diff --git a/demo/e2e/viewer.spec.ts b/demo/e2e/viewer.spec.ts
-index 3884590cfecfe7c08b899dbd5352f05f7f877b78..1b8d08df796a42c3d00aef224c0c81f2cf070aff 100644
+index 3884590cfecfe7c08b899dbd5352f05f7f877b78..5c82e963db7f17fff09fdb24df940e2cb0046075 100644
 --- a/demo/e2e/viewer.spec.ts
 +++ b/demo/e2e/viewer.spec.ts
-@@ -1521,3 +1521,91 @@ test("the viewer resolves atlas aliases and skips zero-weight sound samples", ()
+@@ -1521,3 +1521,110 @@ test("the viewer resolves atlas aliases and skips zero-weight sound samples", ()
    );
    expect(sounds).toEqual({ bell: ["ding", 0.5, 1.25] });
  });
@@ -34,7 +37,7 @@ index 3884590cfecfe7c08b899dbd5352f05f7f877b78..1b8d08df796a42c3d00aef224c0c81f2
 +  const json = (value: unknown) => strToU8(JSON.stringify(value));
 +  const pixel = (alpha: number) =>
 +    new Uint8Array([0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 40, 0, 0, 255, alpha]);
-+  const cases: [string, string, boolean][] = [
++  const cases: [string, string, boolean, string?][] = [
 +    ["low", "entity_alphatest", false], // Hidden by part_visibility for the reference image.
 +    ["high", "entity_alphatest", true],
 +    ["low", "entity_alphatest", false],
@@ -46,6 +49,16 @@ index 3884590cfecfe7c08b899dbd5352f05f7f877b78..1b8d08df796a42c3d00aef224c0c81f2
 +    ["zero", "custom_tint", false],
 +    ["low", "armor_stand", false],
 +    ["zero", "custom_solid", true],
++    ["low", "entity_alphablend", true],
++    ["low", "custom_blend", true, "entity_alphablend"],
++    ["low", "custom_restored", false],
++    ["low", "entity_custom", true, "entity_alphablend"],
++    ["faint", "breeze_wind", true],
++    ["faint", "custom_additive", true],
++    ["faint", "charged_creeper", true, "custom_additive"],
++    ["faint", "wither_boss_armor", true, "custom_additive"],
++    ["low", "custom_charge", true],
++    ["low", "breeze_wind_charge", true, "custom_charge"],
 +  ];
 +  const files = zipSync({
 +    "textures/low.tga": pixel(127),
@@ -75,6 +88,10 @@ index 3884590cfecfe7c08b899dbd5352f05f7f877b78..1b8d08df796a42c3d00aef224c0c81f2
 +        custom_cutout: { defines: ["ALPHA_TEST"] },
 +        "custom_tint:custom_cutout": { "+defines": ["MULTI_COLOR_TINT"] },
 +        "custom_solid:custom_cutout": { "-defines": ["ALPHA_TEST"] },
++        "custom_blend:custom_cutout": { "+states": ["Blending"] },
++        "custom_restored:custom_blend": { "-states": ["Blending"] },
++        "custom_additive:custom_blend": { blendSrc: "One", blendDst: "One" },
++        "custom_charge:custom_blend": { blendSrc: "SourceAlpha", blendDst: "One" },
 +      },
 +    }),
 +    "render.json": json({
@@ -89,9 +106,9 @@ index 3884590cfecfe7c08b899dbd5352f05f7f877b78..1b8d08df796a42c3d00aef224c0c81f2
 +              "Array.look": cases.map(([, m]) => "Material." + m),
 +            },
 +          },
-+          part_visibility: [{ body: "q.variant != 0" }],
-+          textures: ["Array.images[q.variant]"],
-+          materials: [{ "*": "Array.look[q.variant]" }],
++          part_visibility: [{ body: "q.target_y_rotation != 0" }],
++          textures: ["Array.images[q.target_y_rotation]"],
++          materials: [{ "*": "Array.look[q.target_y_rotation]" }],
 +        },
 +      },
 +    }),
@@ -103,23 +120,28 @@ index 3884590cfecfe7c08b899dbd5352f05f7f877b78..1b8d08df796a42c3d00aef224c0c81f2
 +  const layers = page.getByLabel("Rendered layers");
 +  await expect(layers).toContainText("textures/low");
 +  await page.getByRole("button", { name: "Actor inputs" }).click();
-+  const variant = page.getByRole("slider", { name: "Variant" });
++  // Use the wider yaw range to select more than 16 material and texture pairs.
++  const selector = page.getByRole("slider", { name: "Look yaw" });
 +  await expect(canvas).toHaveAttribute("aria-busy", "false");
 +  const empty = await canvas.screenshot();
-+  for (const [texture, material, visible] of cases.slice(1)) {
-+    await variant.press("ArrowRight");
++  const frames = new Map<string, Buffer>();
++  for (const [texture, material, visible, reference] of cases.slice(1)) {
++    await selector.press("ArrowRight");
 +    await expect(layers).toContainText("textures/" + texture);
 +    await expect(layers).toContainText(material);
 +    // An opaque material draws a black placeholder before its texture is ready.
 +    await expect(canvas).toHaveAttribute("aria-busy", "false");
-+    expect((await canvas.screenshot()).equals(empty), material + " with " + texture).toBe(!visible);
++    const frame = await canvas.screenshot();
++    expect.soft(frame.equals(empty), material + " with " + texture).toBe(!visible);
++    if (reference) expect.soft(frame.equals(frames.get(reference)!), material + " matches " + reference).toBe(true);
++    frames.set(material, frame);
 +  }
 +});
 diff --git a/demo/src/scene.ts b/demo/src/scene.ts
-index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..a376d3833f588496829d0dc95e9f2683d604ae85 100644
+index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..2a03818284d7720a679423844e27e2bc815b66f3 100644
 --- a/demo/src/scene.ts
 +++ b/demo/src/scene.ts
-@@ -154,11 +154,11 @@ function surface(
+@@ -154,30 +154,50 @@ function surface(
    url: string | undefined,
    unlit: boolean,
    overlay: boolean,
@@ -133,10 +155,17 @@ index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..a376d3833f588496829d0dc95e9f2683
    if (map) {
      map.colorSpace = T.SRGBColorSpace;
      map.magFilter = map.minFilter = T.NearestFilter;
-@@ -167,12 +167,26 @@ function surface(
+     map.wrapS = map.wrapT = T.RepeatWrapping;
+   }
    const hints = flags ? features : id.toLowerCase();
-   const custom = !!(flags?.blendSource || flags?.blendDestination);
-   const translucent = overlay || custom || /blending|translucent|alphablend/.test(hints);
+-  const custom = !!(flags?.blendSource || flags?.blendDestination);
+-  const translucent = overlay || custom || /blending|translucent|alphablend/.test(hints);
++  const additive = !flags && /^(?:charged_creeper|wither_boss_armor)$/.test(hints);
++  const windCharge = !flags && hints === "breeze_wind_charge";
++  const custom = additive || windCharge || !!(flags?.blendSource || flags?.blendDestination);
++  const blended = custom || /blending|translucent|alphablend/.test(hints)
++    || (!flags && (hints === "entity_custom" || hints === "breeze_wind"));
++  const translucent = overlay || blended;
 +  // Color masks keep every nonzero sample. Plain cutouts start at 128/255.
 +  const cutout = flags
 +    ? flags.defines.includes("ALPHA_TEST")
@@ -148,9 +177,11 @@ index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..a376d3833f588496829d0dc95e9f2683
 +    ? !features.includes("alpha_test")
 +    : /^entity(?:_nocull|_change_color)?$/.test(hints);
 +  let alphaTest = translucent ? 0.001 : 0.1;
-+  if (cutout && mask) alphaTest = 0.001;
++  // A blended material can inherit ALPHA_TEST. Blending still uses samples below 128.
++  if (blended) alphaTest = 0;
++  else if (cutout && mask) alphaTest = 0.001;
 +  else if (cutout && !hints.includes("emissive")) alphaTest = 0.5;
-+  else if (opaque && !translucent) alphaTest = 0;
++  else if (opaque && !overlay) alphaTest = 0;
    const Material =
      unlit || /emissive|unlit/.test(hints) ? T.MeshBasicMaterial : T.MeshLambertMaterial;
    const material = new Material({
@@ -161,7 +192,14 @@ index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..a376d3833f588496829d0dc95e9f2683
      depthWrite: !translucent && !features.includes("disabledepthwrite"),
      side: /disableculling|double_side/.test(hints) ? T.DoubleSide : T.FrontSide,
      blending: custom ? T.CustomBlending : T.NormalBlending,
-@@ -218,7 +232,7 @@ function shade(material: Surface, layer: Layer, frame: Frame) {
+-    blendSrc: factors[flags?.blendSource ?? ""] ?? T.SrcAlphaFactor,
+-    blendDst: factors[flags?.blendDestination ?? ""] ?? T.OneMinusSrcAlphaFactor,
++    blendSrc: additive ? T.OneFactor : factors[flags?.blendSource ?? ""] ?? T.SrcAlphaFactor,
++    blendDst: additive || windCharge ? T.OneFactor : factors[flags?.blendDestination ?? ""] ?? T.OneMinusSrcAlphaFactor,
+     depthTest: !features.includes("disabledepthtest"),
+     depthFunc: depth[flags?.depthFunction ?? ""] ?? T.LessEqualDepth,
+     polygonOffset: true,
+@@ -218,7 +238,7 @@ function shade(material: Surface, layer: Layer, frame: Frame) {
    }
  }
  
@@ -170,7 +208,7 @@ index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..a376d3833f588496829d0dc95e9f2683
    const overrides = new Map<string, string>();
    let signature = "",
      wire = false,
-@@ -274,7 +288,7 @@ function modelGroup(root: T.Group, preview: Preview, draw: () => void, unlit = f
+@@ -274,7 +294,7 @@ function modelGroup(root: T.Group, preview: Preview, draw: () => void, unlit = f
                    face ?? texture ?? (path ? undefined : preview.fallback),
                    unlit || layer.unlit,
                    pass > 0 || l > 0,
@@ -179,7 +217,7 @@ index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..a376d3833f588496829d0dc95e9f2683
                  );
                  material.wireframe = wire;
                  entry = { material, layer: l };
-@@ -389,7 +403,14 @@ export function mount(canvas: HTMLCanvasElement, preview: Preview, initial: Fram
+@@ -389,7 +409,14 @@ export function mount(canvas: HTMLCanvasElement, preview: Preview, initial: Fram
    const draw = () => {
      if (!disposed) renderer.render(scene, camera);
    };
@@ -195,7 +233,7 @@ index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..a376d3833f588496829d0dc95e9f2683
    let attached: ReturnType<typeof modelGroup> | undefined;
    let grip = 0,
      itemActive = true,
-@@ -648,7 +669,7 @@ export function mount(canvas: HTMLCanvasElement, preview: Preview, initial: Fram
+@@ -648,7 +675,7 @@ export function mount(canvas: HTMLCanvasElement, preview: Preview, initial: Fram
        slot = itemSlot;
        attached?.clear();
        attached = part
@@ -204,7 +242,7 @@ index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..a376d3833f588496829d0dc95e9f2683
          : undefined;
        position(latest, base.update(latest));
        draw();
-@@ -682,6 +703,7 @@ export function mount(canvas: HTMLCanvasElement, preview: Preview, initial: Fram
+@@ -682,6 +709,7 @@ export function mount(canvas: HTMLCanvasElement, preview: Preview, initial: Fram
      },
      dispose() {
        disposed = true;
