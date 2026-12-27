@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 12:48:41 +0100
+Subject: [PATCH] fix(export): compose model fitting with item display scales
+
+Scaling an exported item replaced every display vector with a uniform
+factor. Even an identity conversion changed authored scales. Multiply the
+individual axes and leave explicitly authored vectors alone for identity
+scales. Keep imported metadata and editable model state separate from
+the JSON returned to callers.
+
+The element fitter shrinks Bedrock coordinates around Y=0. Java scales
+the result about Y=8. Restore that offset through the display rotation
+and scale so a reduced item stays centered. A projected GUI frame
+already includes this fit, so keep its scale and translation until the
+caller replaces the transform.
+
+A stock Java client showed a centered 96-unit-wide fixture eight pixels
+too low at GUI scale two after correcting only the display scale. The
+tests cover that offset, rotated compensation, independent axes,
+repeated export and the fitted GUI path.
+
+diff --git a/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/GuiFrame.java b/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/GuiFrame.java
+index 1aaee6445a2d288c4f8f1e68dadfb1b2e36af75b..2b101406523cae2b7e47492b23b8d27be7d20302 100644
+--- a/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/GuiFrame.java
++++ b/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/GuiFrame.java
+@@ -39,13 +39,20 @@ final class GuiFrame {
+         max.max(high);
+     }
+ 
++    private double extent() {
++        return Math.max(max.x - min.x, max.y - min.y);
++    }
++
++    boolean hasExtent() {
++        return extent() > 0 && Double.isFinite(extent());
++    }
++
+     ItemDisplayTransform fit(ItemDisplayTransform gui, float modelScale) {
+-        double extent = Math.max(max.x - min.x, max.y - min.y);
+-        if (!(extent > 0) || !Double.isFinite(extent)) return gui;
++        if (!hasExtent()) return gui;
+         // Java scales around the center of the 16-unit square. Centering absorbs constant pivot offsets.
+         var s = gui.scale();
+         double largest = Math.max(Math.abs(s.getX()), Math.max(Math.abs(s.getY()), Math.abs(s.getZ())));
+-        double factor = Math.min(16 / (extent * modelScale), 4 / largest);
++        double factor = Math.min(16 / (extent() * modelScale), 4 / largest);
+         var scale = new Vec3((float) (s.getX() * factor), (float) (s.getY() * factor), (float) (s.getZ() * factor));
+         var center = min.add(max, new Vector3d()).mul(0.5 * modelScale);
+         var origin = view.transformPosition(new Vector3d(0, 8, 0));
+diff --git a/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/ItemExporter.java b/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/ItemExporter.java
+index 509ef488bf1fa9c1677ccba4dcebe353d8fd6f30..157cf32926ea25bd1d911339f5214c87a6fea62d 100644
+--- a/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/ItemExporter.java
++++ b/java-export/src/main/java/net/pistonmaster/cubeconverter/converter/ItemExporter.java
+@@ -191,6 +191,7 @@ public final class ItemExporter {
+         if (diagnostics != null && factor < 1) diagnostics.add(new Diagnostic(Issue.MODEL_SCALED, null, null));
+         scale(model, factor);
+         copyDisplay(geometry, model, frame, factor, diagnostics);
++        model.compensateFit(factor, frame != null && frame.hasExtent());
+         return model;
+     }
+ 
+@@ -238,8 +239,6 @@ public final class ItemExporter {
+     }
+ 
+     private static void scale(final JavaItemModel model, final float scale) {
+-        model.scale(1 / scale);
+-
+         for (final Bone parent : model.bones()) {
+             for (Map.Entry<Integer, Cube> entry : parent.getCubes().entrySet()) {
+                 scale(entry.getValue(), scale);
+diff --git a/java-export/src/main/java/net/pistonmaster/cubeconverter/model/impl/java/JavaItemModel.java b/java-export/src/main/java/net/pistonmaster/cubeconverter/model/impl/java/JavaItemModel.java
+index d855c24b03af33b1703aac405ae918b98f78791f..b21564a5f3ad393605de3c2c37b80b220c52236f 100644
+--- a/java-export/src/main/java/net/pistonmaster/cubeconverter/model/impl/java/JavaItemModel.java
++++ b/java-export/src/main/java/net/pistonmaster/cubeconverter/model/impl/java/JavaItemModel.java
+@@ -15,7 +15,10 @@ import net.pistonmaster.cubeconverter.model.element.Bone;
+ import net.pistonmaster.cubeconverter.model.element.Cube;
+ import net.pistonmaster.cubeconverter.util.element.Direction;
+ import net.pistonmaster.cubeconverter.util.element.Vec2;
++import net.pistonmaster.cubeconverter.util.element.Vec3;
+ import net.pistonmaster.cubeconverter.util.minecraft.Transformation;
++import org.joml.Matrix3f;
++import org.joml.Vector3f;
+ 
+ import java.util.ArrayList;
+ import java.util.EnumMap;
+@@ -38,6 +41,12 @@ public final class JavaItemModel extends Model {
+     private final Map<String, String> materialTextures = new LinkedHashMap<>();
+     private float scale = 1;
+ 
++    @Getter(AccessLevel.NONE)
++    @Setter(AccessLevel.NONE)
++    private Fit fit;
++
++    private record Fit(float originY, JsonObject gui) {}
++
+     @Getter(AccessLevel.NONE)
+     final JavaItemReader imported = new JavaItemReader();
+ 
+@@ -102,23 +111,46 @@ public final class JavaItemModel extends Model {
+         return new JavaBlockModel(json, List.copyOf(sources));
+     }
+ 
++    /** Record the coordinate reduction used for Bedrock elements and any GUI fit that already includes it. */
++    public void compensateFit(float factor, boolean framedGui) {
++        if (!(factor > 0) || !Float.isFinite(factor) || !Float.isFinite(1 / factor))
++            throw new IllegalArgumentException("Expected a positive finite fitting factor");
++        scale = 1 / factor;
++        // Bedrock elements shrink around Y=0. Java's display transform scales around Y=8.
++        fit = new Fit(8 * (1 - factor), framedGui ? display.getAsJsonObject("gui") : null);
++    }
++
+     /** Scale the exported model in all standard item display contexts, preserving authored transforms. */
+     public JsonObject toJsonWithDisplayScale() {
+         var json = toJson();
+-        applyDisplayScale(json, scale);
++        boolean framed = fit != null && fit.gui != null && display.get("gui") == fit.gui;
++        applyDisplayScale(json, scale, fit == null ? 0 : fit.originY, framed);
+         return json;
+     }
+ 
++    /** Multiply each standard display scale by the given factor. Leave rotations and translations alone. */
+     public static void applyDisplayScale(JsonObject model, float scale) {
++        applyDisplayScale(model, scale, 0, false);
++    }
++
++    private static void applyDisplayScale(JsonObject model, float scale, float originY, boolean skipGui) {
+         var contexts = model.has("display") ? model.getAsJsonObject("display") : new JsonObject();
+         for (String name : List.of("firstperson_righthand", "firstperson_lefthand", "thirdperson_righthand",
+                 "thirdperson_lefthand", "head", "gui", "ground", "fixed")) {
++            if (skipGui && name.equals("gui")) continue;
+             var transform = contexts.has(name) ? contexts.getAsJsonObject(name) : new JsonObject();
+-            var vector = new JsonArray(3);
+-            vector.add(scale);
+-            vector.add(scale);
+-            vector.add(scale);
+-            transform.add("scale", vector);
++            if (scale == 1 && originY == 0 && transform.has("scale")) continue;
++            var vector = transform.has("scale") ? GeometryCodecs.VEC3.decode(transform.get("scale")) : new Vec3(1, 1, 1);
++            vector.scale(scale);
++            transform.add("scale", GeometryCodecs.VEC3.encode(vector));
++            if (originY != 0) {
++                var rotation = new Vec3(transform.getAsJsonArray("rotation"));
++                var translation = new Vec3(transform.getAsJsonArray("translation"));
++                var offset = new Matrix3f().rotationXYZ((float) Math.toRadians(rotation.getX()),
++                        (float) Math.toRadians(rotation.getY()), (float) Math.toRadians(rotation.getZ()))
++                        .transform(new Vector3f(0, originY * vector.getY(), 0));
++                transform.add("translation", GeometryCodecs.VEC3.encode(translation.add(offset.x, offset.y, offset.z)));
++            }
+             contexts.add(name, transform);
+         }
+         model.add("display", contexts);
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/model/impl/java/JavaItemModelTest.java b/src/test/java/net/pistonmaster/cubeconverter/model/impl/java/JavaItemModelTest.java
+index b33145ccc8e277f6e3e8141f46760ab86dc1da72..7a766e3d52e2514da2b068adffba613b05462d1f 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/model/impl/java/JavaItemModelTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/model/impl/java/JavaItemModelTest.java
+@@ -1,6 +1,7 @@
+ package net.pistonmaster.cubeconverter.model.impl.java;
+ 
+ import com.google.gson.JsonObject;
++import com.google.gson.JsonParser;
+ import net.pistonmaster.cubeconverter.converter.ItemExportOptions;
+ import net.pistonmaster.cubeconverter.parser.bedrock.geometry.BedrockGeometryParser;
+ import net.pistonmaster.cubeconverter.model.impl.bedrock.BedrockGeometryModel;
+@@ -13,6 +14,75 @@ import static org.junit.jupiter.api.Assertions.*;
+ 
+ class JavaItemModelTest {
+ 
++    @Test
++    void displayScalingComposesWithEditedJavaTransformsAndLeavesTheSourceIntact() {
++        var input = JsonParser.parseString("""
++                {"display":{"fixed":{"scale":[-2,0,0.125],"rotation":[0,45,0],"translation":[1,2,-3]},
++                            "gui":{"scale":[1.123456789,2,1]},"custom":{"scale":[1,2,3]}}}
++                """).getAsJsonObject();
++        var model = JavaItemModel.fromJson(input);
++        var original = input.getAsJsonObject("display");
++        var identity = model.toJsonWithDisplayScale().getAsJsonObject("display");
++        assertEquals(original.get("gui").toString(), identity.get("gui").toString());
++        model.scale(2);
++        var display = model.toJsonWithDisplayScale().getAsJsonObject("display");
++        var fixed = display.getAsJsonObject("fixed");
++        assertEquals(JsonParser.parseString("[-4,0,0.25]"), fixed.get("scale"));
++        assertEquals(JsonParser.parseString("[2,2,2]"), display.getAsJsonObject("head").get("scale"));
++        assertEquals(original.getAsJsonObject("fixed").get("rotation"), fixed.get("rotation"));
++        assertEquals(original.getAsJsonObject("fixed").get("translation"), fixed.get("translation"));
++        assertEquals(original.get("custom"), display.get("custom"));
++        assertEquals(original, model.toJson().get("display"));
++        assertEquals(display, model.toJsonWithDisplayScale().get("display"));
++    }
++
++    @Test
++    void fittedGuiAlreadyAccountsForShrinkingAnOversizedModel() {
++        var source = BedrockGeometryParser.parse("""
++                {"format_version":"1.21.20","minecraft:geometry":[{
++                 "description":{"identifier":"geometry.wide","texture_width":128,"texture_height":128},
++                 "bones":[{"name":"root","cubes":[{"origin":[-48,0,-8],"size":[96,16,16],"uv":[0,0]}]}],
++                 "item_display_transforms":{"gui":{"fit_to_frame":true,"rotation":[0,0,0],"scale":[1,1,1]},
++                    "ground":{"scale":[1,0.5,1.5]}}}]}
++                """).get(0);
++        var item = source.toJavaItemModel("base", ItemExportOptions.MODERN);
++        assertTrue(item.scale() > 1);
++        var output = item.toJsonWithDisplayScale();
++        var element = output.getAsJsonArray("elements").get(0).getAsJsonObject();
++        float width = element.getAsJsonArray("to").get(0).getAsFloat() - element.getAsJsonArray("from").get(0).getAsFloat();
++        float height = element.getAsJsonArray("to").get(1).getAsFloat() - element.getAsJsonArray("from").get(1).getAsFloat();
++        var display = output.getAsJsonObject("display");
++        assertEquals(16, width * display.getAsJsonObject("gui").getAsJsonArray("scale").get(0).getAsFloat(), 0.0001);
++        assertEquals(8, height * display.getAsJsonObject("ground").getAsJsonArray("scale").get(1).getAsFloat(), 0.0001);
++        assertEquals(96, width * display.getAsJsonObject("fixed").getAsJsonArray("scale").get(0).getAsFloat(), 0.0001);
++
++        item.display().add("gui", JsonParser.parseString("{\"scale\":[0.5,1,1]}"));
++        var edited = item.toJsonWithDisplayScale().getAsJsonObject("display").getAsJsonObject("gui");
++        assertEquals(48, width * edited.getAsJsonArray("scale").get(0).getAsFloat(), 0.0001);
++    }
++
++    @Test
++    void displayScalingRestoresTheBedrockOriginBeforeApplyingRotation() {
++        var source = BedrockGeometryParser.parse("""
++                {"format_version":"1.21.20","minecraft:geometry":[{
++                 "description":{"identifier":"geometry.wide","texture_width":128,"texture_height":128},
++                 "bones":[{"name":"root","cubes":[{"origin":[-48,0,-8],"size":[96,16,16],"uv":[0,0]}]}],
++                 "item_display_transforms":{"gui":{"fit_to_frame":false,"rotation":[0,0,0],"scale":[0.125,0.5,1]},
++                    "head":{"rotation":[0,0,90],"scale":[1,0.5,1],"translation":[2,3,4]}}}]}
++                """).get(0);
++        var item = source.toJavaItemModel("base", ItemExportOptions.MODERN);
++        var output = item.toJsonWithDisplayScale();
++        var element = output.getAsJsonArray("elements").get(0).getAsJsonObject();
++        float center = (element.getAsJsonArray("to").get(1).getAsFloat() + element.getAsJsonArray("from").get(1).getAsFloat()) / 2;
++        var gui = output.getAsJsonObject("display").getAsJsonObject("gui");
++        float offset = gui.getAsJsonArray("translation").get(1).getAsFloat();
++        assertEquals(0, (center - 8) * gui.getAsJsonArray("scale").get(1).getAsFloat() + offset, 0.0001);
++        var translation = output.getAsJsonObject("display").getAsJsonObject("head").getAsJsonArray("translation");
++        assertEquals(-2, translation.get(0).getAsFloat(), 0.0001);
++        assertEquals(3, translation.get(1).getAsFloat(), 0.0001);
++        assertEquals(4, translation.get(2).getAsFloat(), 0.0001);
++    }
++
+     @Test
+     void movesBothCornersEquallyForPositiveAndNegativeInflation() {
+         for (float amount : new float[]{0.5F, -0.5F}) {
