@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 03:20:10 +0100
+Subject: [PATCH] fix(render): isolate controller arrays and match bone
+ overrides
+
+Bedrock 1.26.70.3 renders a controller that reuses the same array
+name for its geometry, textures and materials. Resolve each resource
+type separately and validate every group before publishing a binding.
+Keep textures bound for callers that sample the passes separately.
+
+An empty texture array produced no model in the client fixture. Return
+a missing value instead of dividing by zero, and share the documented
+index rules across the API, interpreter and generated code.
+
+Apply literal and wildcard bone patterns without regard to case while
+preserving override order and the model's original bone names. The
+native fixture used a body bone with BODY, B* and later * rules.
+
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderEvaluation.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderEvaluation.java
+index 89097525a0a0cca08e92a7cf6be63ba4f5768b9c..69792754931d2ee171356749732409e9837466a7 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderEvaluation.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/data/bedrock/controller/RenderEvaluation.java
+@@ -27,19 +27,30 @@ public final class RenderEvaluation {
+     public record Surface(Selection selection, List<String> textures, List<Visibility> visibility,
+                           float offsetU, float offsetV, float scaleU, float scaleV, float light) {}
+ 
++    private static <E extends Exception> Map<String, String[]> arrays(List<BedrockRenderController.Array> group,
++                                                                       Names<E> names) throws E {
++        if (group.isEmpty()) return Map.of();
++        var definitions = new LinkedHashMap<String, List<String>>();
++        for (var array : group) definitions.put(RenderArrays.key(array.name()), array.values());
++        return RenderArrays.resolve(definitions, names::evaluate);
++    }
++
++    /** Replace the array binding for each resource type. Leave textures bound for {@link #textures}. */
+     public static <E extends Exception> Selection select(BedrockRenderController controller, Names<E> names,
+                                                          Consumer<Map<String, String[]>> bind) throws E {
+-        var definitions = new LinkedHashMap<String, List<String>>();
+-        for (var group : List.of(controller.geometries(), controller.textures(), controller.materials())) {
+-            for (var array : group) definitions.put(RenderArrays.key(array.name()), array.values());
+-        }
+-        bind.accept(RenderArrays.resolve(definitions, names::evaluate));
++        // Resolve all references before publishing any group so a cycle cannot leave a partial binding.
++        var geometries = arrays(controller.geometries(), names);
++        var textures = arrays(controller.textures(), names);
++        var materialArrays = arrays(controller.materials(), names);
++        bind.accept(geometries);
+         String geometry = names.evaluate(controller.geometryExpression());
++        if (!geometries.isEmpty() || !materialArrays.isEmpty()) bind.accept(materialArrays);
+         var materials = new LinkedHashMap<String, String>();
+         for (var assignment : controller.materialAssignments()) {
+             materials.remove(assignment.pattern());
+             materials.put(assignment.pattern(), names.evaluate(assignment.expression()));
+         }
++        if (!materialArrays.isEmpty() || !textures.isEmpty()) bind.accept(textures);
+         return new Selection(geometry, Collections.unmodifiableMap(materials));
+     }
+ 
+diff --git a/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java b/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
+index 434136e65161adca1fb5d2b28bfacd5908c1f38c..5af9c15813886075001e2cc552bb7f276b136e9a 100644
+--- a/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
++++ b/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
+@@ -143,6 +143,17 @@ class MoLangBytecodeTest {
+         }
+     }
+ 
++    @Test
++    void generatedEmptyArrayAccessEvaluatesTheIndexOnce() throws IOException {
++        final Scope scope = scope(true);
++        final var arrays = new MutableObjectBinding();
++        arrays.set("empty", ArrayValue.of());
++        scope.set("array", arrays);
++        final var program = MoLangEngine.parse("v.n=0; v.x=array.empty[v.n=v.n+1]; return v.n+v.x;");
++        assertTrue(MoLangBytecode.compile((MoLangControlFlow.Lowered) program));
++        assertEquals(1F, MoLangEngine.eval(scope, program).getAsNumber());
++    }
++
+     @Test
+     void generatesStatementsTooLargeForOneMethod() throws IOException {
+         // One statement of 512 terms exceeds HotSpot's method size limit unless its parts get their own methods.
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
+index 2612ac1cc7938e0c705d5794184166c15e7b6080..84ce2b1fdfec120f8dabbf300c7bfa8ff25cead8 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/MoLangControlFlow.java
+@@ -608,11 +608,7 @@ final class MoLangControlFlow {
+     }
+ 
+     private static Value index(final Value source, final float position) {
+-        if (!(source instanceof ArrayValue list)) {
+-            return Value.nil();
+-        }
+-        final Value[] items = list.values();
+-        return items[Math.max(0, (int) position) % items.length];
++        return source instanceof ArrayValue list ? list.get(position) : Value.nil();
+     }
+ 
+     private static boolean equal(final Value first, final Value second) {
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/ExpressionInterpreter.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/ExpressionInterpreter.java
+index c0040f311882f5532d7b9c67060da0abad911dba..7b63eacc5c9e1cc5be26879b376f286e075d9e43 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/ExpressionInterpreter.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/ExpressionInterpreter.java
+@@ -193,13 +193,7 @@ public final class ExpressionInterpreter<T> implements ExpressionVisitor<Value>,
+     public @NotNull Value visitArrayAccess(final @NotNull ArrayAccessExpression expression) {
+         final Value array = expression.array().visit(this);
+         final Value index = expression.index().visit(this);
+-        if (!(array instanceof ArrayValue)) {
+-            return Value.nil();
+-        } else {
+-            final Value[] values = ((ArrayValue) array).values();
+-            final int validIndex = Math.max(0, (int) index.getAsNumber()) % values.length;
+-            return values[validIndex];
+-        }
++        return array instanceof ArrayValue values ? values.get(index) : Value.nil();
+     }
+ 
+     @Override
+diff --git a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/ArrayValue.java b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/ArrayValue.java
+index e22917b63bad72be76ed330870fb254d67e0e731..91d92f1d37ad221bdad691429f1782d1029ca90d 100644
+--- a/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/ArrayValue.java
++++ b/molang/src/main/java/net/pistonmaster/cubeconverter/molang/runtime/value/ArrayValue.java
+@@ -46,7 +46,13 @@ public final class ArrayValue implements Value {
+     }
+ 
+     public @NotNull Value get(final Value index) {
+-        return values[(int) index.getAsNumber()];
++        return get(index.getAsNumber());
++    }
++
++    /** Molang truncates indices, clamps negative values and wraps positive overflow. */
++    public @NotNull Value get(final float index) {
++        if (values.length == 0) return Value.nil();
++        return values[Math.max(0, (int) index) % values.length];
+     }
+ 
+     @Override
+diff --git a/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangCompiledEvaluationTest.java b/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangCompiledEvaluationTest.java
+index 88d83d0fb98fc1cf87c2485bccc879c2633abed0..68c7680fcd40cbeced8d9b0f3b42dbcd86ac9b0f 100644
+--- a/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangCompiledEvaluationTest.java
++++ b/molang/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangCompiledEvaluationTest.java
+@@ -74,6 +74,25 @@ class MoLangCompiledEvaluationTest {
+         "v.a = v.a * 1.5; v.a = v.a - 0.25; return v.a;"
+     );
+ 
++    @Test
++    void truncatesClampsAndWrapsIndicesAndStillEvaluatesAnEmptyArrayIndex() throws Exception {
++        final ArrayValue values = ArrayValue.of(Value.of(4), Value.of(7), Value.of(9));
++        assertEquals(4F, values.get(Value.of(-2)).getAsNumber());
++        assertEquals(7F, values.get(Value.of(4.99F)).getAsNumber());
++        assertEquals(0F, ArrayValue.of().get(Value.of(0)).getAsNumber());
++
++        final var script = MoLangEngine.parse("v.n=0; v.x=array.empty[v.n=v.n+1]; "
++                + "return array.values[-2] + array.values[4.99] + v.n + v.x;");
++        for (final var program : List.of(script, new ArrayList<>(script))) {
++            final Scope scope = Scope.standard();
++            final MutableObjectBinding arrays = new MutableObjectBinding();
++            arrays.set("empty", ArrayValue.of());
++            arrays.set("values", values);
++            scope.set("array", arrays);
++            assertEquals(12F, MoLangEngine.eval(scope, program).getAsNumber());
++        }
++    }
++
+     @Test
+     void compiledClosuresMatchTheInterpreterForLoweredForms() throws Exception {
+         for (final String source : SOURCES) {
+diff --git a/render/src/main/java/net/pistonmaster/cubeconverter/resource/BoneMaterials.java b/render/src/main/java/net/pistonmaster/cubeconverter/resource/BoneMaterials.java
+index 360650c164eb8517a69cefd11dd4b448dbb1ae60..277a51be27078d4d1489e8b400a4f146001a9b87 100644
+--- a/render/src/main/java/net/pistonmaster/cubeconverter/resource/BoneMaterials.java
++++ b/render/src/main/java/net/pistonmaster/cubeconverter/resource/BoneMaterials.java
+@@ -54,7 +54,7 @@ public final class BoneMaterials {
+             if (patternIndex < pattern.length() && pattern.charAt(patternIndex) == '*') {
+                 star = patternIndex++;
+                 retry = boneIndex;
+-            } else if (patternIndex < pattern.length() && pattern.charAt(patternIndex) == bone.charAt(boneIndex)) {
++            } else if (pattern.regionMatches(true, patternIndex, bone, boneIndex, 1)) {
+                 patternIndex++;
+                 boneIndex++;
+             } else if (star != -1) {
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/RenderEvaluationTest.java b/src/test/java/net/pistonmaster/cubeconverter/RenderEvaluationTest.java
+index b70f96f0c27e7b45db6f7c2684c76f0283ceb568..efc9bc3a58e854a5bccea0b3be5e9477b29e1d93 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/RenderEvaluationTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/RenderEvaluationTest.java
+@@ -29,6 +29,28 @@ class RenderEvaluationTest {
+         assertFalse(calls.containsKey("Array.BASE"));
+     }
+ 
++    @Test void resolvesTheSameArrayNameIndependentlyForEachResourceType() {
++        var controller = BedrockControllerParser.parse("""
++                {"render_controllers":{"controller.render.test":{
++                "arrays":{"geometries":{"Array.parts":["Geometry.body"]},
++                          "textures":{"Array.parts":["Texture.skin"],"Array.pass":["Array.parts"]},
++                          "materials":{"Array.parts":["Material.base"]}},
++                "geometry":"Array.parts[0]","textures":["Array.pass[0]"],"materials":[{"*":"Array.parts[0]"}]}}}
++                """).get(0);
++        var arrays = new HashMap<String, String[]>();
++        var result = RenderEvaluation.evaluate(controller, source -> switch (source) {
++            case "Array.parts[0]" -> arrays.get("parts")[0];
++            case "Array.pass[0]" -> arrays.get("pass")[0];
++            default -> source;
++        }, values -> {
++            arrays.clear();
++            arrays.putAll(values);
++        }, Float::parseFloat);
++        assertEquals("Geometry.body", result.selection().geometry());
++        assertEquals("Material.base", result.selection().materials().get("*"));
++        assertEquals(List.of("Texture.skin"), result.textures());
++    }
++
+     @Test void boundsExpansionOfRepeatedReferences() {
+         var document = new JsonObject();
+         var arrays = new JsonObject();
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorLayersTest.java b/src/test/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorLayersTest.java
+index 83c10c9eb1cb6b565f8520cc148c847286ccafe1..3f9f433c949a77e3043df573719b1bade7e1cab6 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorLayersTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/data/bedrock/controller/ActorLayersTest.java
+@@ -30,6 +30,20 @@ class ActorLayersTest {
+         assertNull(tint.alpha());
+     }
+ 
++    @Test void appliesCaseInsensitiveBonePatternsInDeclarationOrder() {
++        var controller = BedrockControllerParser.parse("""
++            {"render_controllers":{"controller.render.a":{"geometry":"geometry.a","textures":["texture.a"],
++             "part_visibility":[{"*":false},{"B*":true},{"BODY_tip":false},{"ARM":true}]}}}
++            """).get(0);
++        var entity = BedrockEntityData.builder("a").controllers(List.of(new BedrockActorData.RenderController("a","1"))).build();
++        var layer = RenderEvaluation.layers(entity, Map.of("a", controller), source -> source, arrays -> {},
++                source -> switch (source) { case "true" -> 1f; case "false" -> 0f; default -> Float.parseFloat(source); }).get(0);
++        assertTrue(layer.visible("body", false));
++        assertFalse(layer.visible("body_Tip", true));
++        assertTrue(layer.visible("arm", false));
++        assertFalse(layer.visible("leg", true));
++    }
++
+     @Test void acceptsNamedAxesAndTruncatesNumericAxes() {
+         var offsets = Map.of("tip", new GeometryQueries.Pivot(2, 4, 6));
+         assertEquals(6, GeometryQueries.pivot(offsets, List.of("tip","z")));
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/resource/ActorMaterialsTest.java b/src/test/java/net/pistonmaster/cubeconverter/resource/ActorMaterialsTest.java
+index 257b36cb8a5c118d5489211c38b73bbb52edb312..26b7f891389ae0b87bcdf5b6ed057930f618839f 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/resource/ActorMaterialsTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/resource/ActorMaterialsTest.java
+@@ -35,7 +35,7 @@ class ActorMaterialsTest {
+     @Test void lastMatchingBoneRuleWins() {
+         var rules = new LinkedHashMap<String,String>();
+         rules.put("*", "base");
+-        rules.put("arm.*", "glow");
++        rules.put("ARM.*", "glow");
+         assertEquals(Map.of("base", Set.of("arm1"), "glow", Set.of("arm.L")),
+                 BoneMaterials.partition(List.of("arm1","arm.L"), rules));
+     }
+diff --git a/src/test/java/net/pistonmaster/cubeconverter/resource/PackResourcesTest.java b/src/test/java/net/pistonmaster/cubeconverter/resource/PackResourcesTest.java
+index 86576f1870d5f0dfeb426390e87a87c1add2d839..850a8298f740287144eb485ce45329fd1d56bfdf 100644
+--- a/src/test/java/net/pistonmaster/cubeconverter/resource/PackResourcesTest.java
++++ b/src/test/java/net/pistonmaster/cubeconverter/resource/PackResourcesTest.java
+@@ -468,11 +468,14 @@ class PackResourcesTest {
+         var pack = resources(PackFiles.of(Map.of("entity/pig.json", bytes("""
+                 {"minecraft:client_entity":{"description":{"identifier":"pig","geometry":{"body":"geometry.pig"},
+                  "textures":{"skin":"textures/pig"},"scripts":{"pre_animation":["v.enabled = 1;"]},
+-                 "render_controllers":[{"controller.render.pig":"0"},{"controller.render.pig":"v.enabled"}]}}}
++                 "render_controllers":[{"controller.render.pig":"0"},{"controller.render.pig":"v.enabled"},
++                         "controller.render.empty"]}}}
+                 """), "render_controllers/pig.json", bytes("""
+                 {"format_version":"1.8.0","render_controllers":{"controller.render.pig":{
+                 "arrays":{"geometries":{"Array.parts":["Geometry.body"]},"textures":{"Array.parts":["Texture.skin"]}},
+-                "geometry":"Array.parts[0]","textures":["Array.parts[0]"]}}}
++                "geometry":"Array.parts[0]","textures":["Array.parts[0]"]},
++                "controller.render.empty":{"arrays":{"textures":{"Array.parts":[]}},
++                "geometry":"Geometry.body","textures":["Array.parts[0]"]}}}
+                 """))));
+         var scope = Scope.standard();
+         var context = new ActorRenderContext(pack.entities().get("minecraft:pig"), new MoLangEngine.CompiledExpressions(), scope);
