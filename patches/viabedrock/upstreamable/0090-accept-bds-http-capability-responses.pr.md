@@ -6,6 +6,7 @@ The newer transport requires JSON metadata and rejects the same endpoint before 
 
 Core now owns the complete HTTP signaling flow used by direct clients and ViaProxy.
 Capability support depends on the response status. It does not require optional server metadata.
+HTTP signaling sends the native `libhttpclient/1.0.0.0` User-Agent, omits `Accept`, and retains optional capability response nonces for login claims.
 SDP answer validation and the transport's identity verification still apply.
 Closing the signaling cancels pending HTTP work and suppresses answer callbacks.
 Certificate validation failures do not downgrade the connection to plaintext.
@@ -17,7 +18,7 @@ Raw traffic, account identifiers, and screenshots remain private.
 ## Verification
 
 - This patch declares its Cloudburst repository and NetherNet compile dependency. Local test prerequisites stay outside the production PR.
-- Loopback tests cover plaintext TLS rejection, empty capability responses, SDP delivery, unsupported endpoints, and invalid answers.
+- Loopback tests cover plaintext TLS rejection, empty capability responses, capability nonce parsing, SDP delivery, native signaling headers, unsupported endpoints, and invalid answers.
 - Core Checkstyle passes.
 - A native client joins strict BDS and retains the connection through walking and jumping.
 - The rebuilt ViaProxy route reaches a visible strict BDS world and retains the configured 120-second capture.

@@ -13,8 +13,12 @@ clients. Use the capability status independently of optional metadata,
 retain SDP and transport identity validation, cancel pending requests on
 close, and reject certificate validation failures instead of downgrading.
 
-Loopback tests cover native-style plaintext TLS rejection, empty capability
-responses, unsupported endpoints, SDP delivery and invalid answers.
+Match the native client's signaling headers: send libhttpclient/1.0.0.0
+as User-Agent and omit Accept on capability probes and SDP offers.
+Expose optional capability response nonces so HTTP joins can send the
+login Nonce claim like native clients. Loopback tests cover native-style
+plaintext TLS rejection, empty capability responses, capability nonces,
+unsupported endpoints, SDP delivery, and headers.
 
 Expose the capability request as requestJoinInfo for server lists and
 version detection, with the same HTTPS-first rule as a join. Public
@@ -61,10 +65,10 @@ index 33e443c190defcd0ce7698775093f41c8f4433b1..7216d562ab272d701cee99d8d54ae456
      compileOnly "com.google.guava:guava:33.8.0-jre"
 diff --git a/src/main/java/net/raphimc/viabedrock/netty/nethernet/BedrockHttpSignaling.java b/src/main/java/net/raphimc/viabedrock/netty/nethernet/BedrockHttpSignaling.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..19c0669985afff8d0daaa1056d6d08204c278ba1
+index 0000000000000000000000000000000000000000..34922bf1fb35dd8b4387f73cb5ee444047c027f1
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/netty/nethernet/BedrockHttpSignaling.java
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,257 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -84,6 +88,8 @@ index 0000000000000000000000000000000000000000..19c0669985afff8d0daaa1056d6d0820
 + */
 +package net.raphimc.viabedrock.netty.nethernet;
 +
++import com.google.gson.JsonElement;
++import com.google.gson.JsonParser;
 +import org.cloudburstmc.netty.channel.nethernet.NetherNetConstants;
 +import org.cloudburstmc.netty.channel.nethernet.signaling.IceServerInfo;
 +import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetClientSignaling;
@@ -108,11 +114,13 @@ index 0000000000000000000000000000000000000000..19c0669985afff8d0daaa1056d6d0820
 +public final class BedrockHttpSignaling implements NetherNetClientSignaling {
 +
 +    private static final Duration TIMEOUT = Duration.ofSeconds(10);
++    private static final String USER_AGENT = "libhttpclient/1.0.0.0";
 +    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(TIMEOUT).version(HttpClient.Version.HTTP_1_1).build();
 +    private final String localNetworkId = Long.toUnsignedString(ThreadLocalRandom.current().nextLong());
 +    private InetSocketAddress address;
 +    private boolean secure;
 +    private boolean closed;
++    private volatile String nonce;
 +    private String connectionId;
 +    private SignalHandler handler;
 +    private FailureHandler failure;
@@ -164,7 +172,7 @@ index 0000000000000000000000000000000000000000..19c0669985afff8d0daaa1056d6d0820
 +
 +    private static CompletableFuture<HttpResponse<String>> joinInfo(final InetSocketAddress address, final boolean secure) {
 +        final HttpRequest request = HttpRequest.newBuilder(uri(address, secure, "/v1/join"))
-+                .timeout(TIMEOUT).header("Accept", "application/json").GET().build();
++                .timeout(TIMEOUT).header("User-Agent", USER_AGENT).GET().build();
 +        return HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString());
 +    }
 +
@@ -176,18 +184,18 @@ index 0000000000000000000000000000000000000000..19c0669985afff8d0daaa1056d6d0820
 +        return cause instanceof SSLException && !certificateFailure(cause);
 +    }
 +
-+    private synchronized CompletableFuture<HttpResponse<Void>> probe(final boolean secure) {
++    private synchronized CompletableFuture<HttpResponse<String>> probe(final boolean secure) {
 +        if (this.closed) {
 +            return CompletableFuture.failedFuture(new IllegalStateException("HTTP signaling is closed"));
 +        }
 +        final HttpRequest request = HttpRequest.newBuilder(uri(this.address, secure, "/v1/join"))
-+                .timeout(TIMEOUT).header("Accept", "application/json").GET().build();
-+        final CompletableFuture<HttpResponse<Void>> future = HTTP.sendAsync(request, HttpResponse.BodyHandlers.discarding());
++                .timeout(TIMEOUT).header("User-Agent", USER_AGENT).GET().build();
++        final CompletableFuture<HttpResponse<String>> future = HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString());
 +        this.pending = future;
 +        return future;
 +    }
 +
-+    private synchronized CompletableFuture<List<IceServerInfo>> acceptProbe(final HttpResponse<?> response, final boolean secure) {
++    private synchronized CompletableFuture<List<IceServerInfo>> acceptProbe(final HttpResponse<String> response, final boolean secure) {
 +        if (this.closed) {
 +            return CompletableFuture.failedFuture(new IllegalStateException("HTTP signaling is closed"));
 +        }
@@ -197,7 +205,30 @@ index 0000000000000000000000000000000000000000..19c0669985afff8d0daaa1056d6d0820
 +        // The capability status determines support. BDS 1.26.51.1 can return an
 +        // empty metadata body, which the native client accepts before posting its offer.
 +        this.secure = secure;
++        this.nonce = parseNonce(response.body());
 +        return CompletableFuture.completedFuture(List.of());
++    }
++
++    /** The nonce returned by the last successful capability probe, if the server supplied one. */
++    public String getNonce() {
++        return this.nonce;
++    }
++
++    private static String parseNonce(final String body) {
++        if (body == null || body.isBlank()) {
++            return null;
++        }
++        try {
++            final JsonElement json = JsonParser.parseString(body);
++            if (!json.isJsonObject()) {
++                return null;
++            }
++            final JsonElement nonce = json.getAsJsonObject().get("nonce");
++            return nonce != null && nonce.isJsonPrimitive() && nonce.getAsJsonPrimitive().isString()
++                    ? nonce.getAsString() : null;
++        } catch (final RuntimeException ignored) {
++            return null;
++        }
 +    }
 +
 +    @Override
@@ -209,7 +240,7 @@ index 0000000000000000000000000000000000000000..19c0669985afff8d0daaa1056d6d0820
 +            throw new IllegalStateException("Connect and register a signal handler before sending an offer");
 +        }
 +        final HttpRequest request = HttpRequest.newBuilder(uri(this.address, this.secure, "/v1/join/" + this.localNetworkId))
-+                .timeout(TIMEOUT).header("Content-Type", "application/sdp").header("Accept", "application/sdp")
++                .timeout(TIMEOUT).header("Content-Type", "application/sdp").header("User-Agent", USER_AGENT)
 +                .POST(HttpRequest.BodyPublishers.ofString(offer)).build();
 +        final CompletableFuture<HttpResponse<String>> future = HTTP.sendAsync(request, HttpResponse.BodyHandlers.ofString());
 +        this.pending = future;
@@ -403,10 +434,10 @@ index cb50fbeb838d13b572eae8bad04ff9017a306809..b15cd6aceb647fd3dafd4960d8472b22
      }
 diff --git a/src/test/java/net/raphimc/viabedrock/netty/nethernet/BedrockHttpSignalingTest.java b/src/test/java/net/raphimc/viabedrock/netty/nethernet/BedrockHttpSignalingTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8098f8eccaa42abb4de5e18affe3ba471bc0b7b2
+index 0000000000000000000000000000000000000000..088e17c9b8dd86f30b48d9c1ea1c200c20210cbc
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/netty/nethernet/BedrockHttpSignalingTest.java
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,297 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -464,6 +495,8 @@ index 0000000000000000000000000000000000000000..8098f8eccaa42abb4de5e18affe3ba47
 +        try (BedrockHttpSignaling signaling = new BedrockHttpSignaling();
 +             PlaintextEndpoint endpoint = new PlaintextEndpoint(server.getAddress())) {
 +            server.createContext("/v1/join", exchange -> {
++                assertEquals("libhttpclient/1.0.0.0", exchange.getRequestHeaders().getFirst("User-Agent"));
++                assertNull(exchange.getRequestHeaders().getFirst("Accept"));
 +                if (exchange.getRequestMethod().equals("GET")) {
 +                    exchange.sendResponseHeaders(200, -1);
 +                } else {
@@ -481,12 +514,32 @@ index 0000000000000000000000000000000000000000..8098f8eccaa42abb4de5e18affe3ba47
 +            signaling.setFailureHandler(failure::complete);
 +            assertTrue(signaling.connect(endpoint.address()).get(15, TimeUnit.SECONDS).isEmpty());
 +            assertFalse(signaling.usesTrickleIce());
++            assertNull(signaling.getNonce());
 +            final String offer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
 +            signaling.sendDescription("", offer);
 +            assertTrue(received.get(5, TimeUnit.SECONDS).endsWith(offer));
 +            assertEquals(1, offers.get());
 +            assertFalse(failure.isDone());
 +            assertThrows(ExecutionException.class, () -> signaling.connect(endpoint.address()).get());
++        } finally {
++            server.stop(0);
++        }
++    }
++
++    @Test
++    void exposesServerNonceFromCapabilityProbe() throws Exception {
++        final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
++        server.createContext("/v1/join", exchange -> {
++            final byte[] body = "{\"nonce\":\"server-nonce\",\"transportLayer\":2}".getBytes(StandardCharsets.UTF_8);
++            exchange.sendResponseHeaders(200, body.length);
++            exchange.getResponseBody().write(body);
++            exchange.close();
++        });
++        server.start();
++        try (BedrockHttpSignaling signaling = new BedrockHttpSignaling();
++             PlaintextEndpoint endpoint = new PlaintextEndpoint(server.getAddress())) {
++            signaling.connect(endpoint.address()).get(15, TimeUnit.SECONDS);
++            assertEquals("server-nonce", signaling.getNonce());
 +        } finally {
 +            server.stop(0);
 +        }
@@ -578,6 +631,8 @@ index 0000000000000000000000000000000000000000..8098f8eccaa42abb4de5e18affe3ba47
 +        try (PlaintextEndpoint endpoint = new PlaintextEndpoint(server.getAddress())) {
 +            final byte[] info = "{\"name\":\"Local world\",\"protocol\":2225}".getBytes(StandardCharsets.UTF_8);
 +            server.createContext("/v1/join", exchange -> {
++                assertEquals("libhttpclient/1.0.0.0", exchange.getRequestHeaders().getFirst("User-Agent"));
++                assertNull(exchange.getRequestHeaders().getFirst("Accept"));
 +                exchange.sendResponseHeaders(200, info.length);
 +                exchange.getResponseBody().write(info);
 +                exchange.close();

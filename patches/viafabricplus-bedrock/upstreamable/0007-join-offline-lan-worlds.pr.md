@@ -14,6 +14,7 @@ Standalone PR preparation requires the social, appearance, and core HTTP identit
 LAN and account-free HTTP connections use core's `AuthData.createSelfSigned`.
 The HTTP offer and game login share the same token and key, including connections without LAN discovery metadata.
 Online account connections retain their authenticated identity.
+HTTP capability response nonces are retained with the signaling session and sent as the login `Nonce` claim.
 
 ## Credit
 
@@ -24,6 +25,7 @@ The adapted files name the source commits and keep their copyright notices.
 
 The full stack replays and builds. The add-on suite passes after the transport changes.
 Discovery and response tests cover advertisement parsing and incomplete native SDP answers.
+The full stack replays and builds, and the add-on suite passes with the nonce claim path included in the signaling session.
 
 Earlier owned BDS 1.26.51.1 controls rejected unsigned HTTP offers and accepted the shared self-signed identity through gameplay.
 The offer and login identities matched, and both signatures validated.
