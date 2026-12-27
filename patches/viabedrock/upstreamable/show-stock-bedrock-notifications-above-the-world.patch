@@ -7,30 +7,35 @@ Bedrock 1.26.60.5 displays raw toast titles and content at the top
 of the screen (0x146bb9120, 0x14523dce0). Its matchmaking controller
 tracks the seconds since queue entry (0x1421f7810, 0x1402131c0).
 
-Reuse the existing timing, translations and toast sound. In Bedrock
-and enhanced presentations without a native UI context, use distinct
-Java boss events for the one-line popup and the live queue timer.
-Update the timer in place without touching real bosses or overwriting
-server action bars. Only the native frontend has the exact layout,
-slide animation and exit button.
+Protocol 2259 ToastRequest sends a title and content independent of
+the visual preset. Keep the queue, timing and translations. Let an
+add-on with Java toasts manage its own animation and sound. Otherwise
+use distinct boss events for the one-line popup and live queue timer
+when the client has no native UI. Updating the timer in place leaves
+real bosses and server action bars alone. Only the native frontend has
+the exact layout, slide animation and exit button.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-index 3e4f5a94bf9d39fd39b60638f73adacfb9348d1a..1e989299f7744c270be0121ae6c6cbc1ad6be3f5 100644
+index a08dc3dab412d8706bbe2d8faa485ae3cab9376b..926ae19a441ae100e7df3f867a41a7a6bc1be358 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-@@ -307,6 +307,11 @@ public final class HudPackets {
+@@ -325,6 +325,15 @@ public final class HudPackets {
          return TextUtil.stringToNbt(user.get(ResourcePackStorage.class).getTexts().translate(bar.name()));
      }
  
-+    static boolean stockNotices(final UserConnection user) {
-+        final ResourcePackStorage resources = user.get(ResourcePackStorage.class);
-+        return resources != null && resources.getPresentation().usesStockBedrock();
++    private static String toastText(final String text) {
++        // Java strings are limited to 32767 UTF-16 units. Keep complete surrogate pairs.
++        if (text.length() <= Short.MAX_VALUE) {
++            return text;
++        }
++        final int end = Character.isHighSurrogate(text.charAt(Short.MAX_VALUE - 1)) ? Short.MAX_VALUE - 1 : Short.MAX_VALUE;
++        return text.substring(0, end);
 +    }
 +
      /**
       * Shows a toast phase through the native HUD frontend. Showing a toast plays random.toast at full volume and pitch,
       * like the native toast manager's UI sound. A toast whose popup does not resolve is skipped.
-@@ -317,15 +322,26 @@ public final class HudPackets {
+@@ -335,15 +344,36 @@ public final class HudPackets {
          }
          final int context = ResourcePackStorage.nativeUiContext(user, hudChannel(user, NativeHudInputs.Kind.TOAST));
          final var resources = user.get(ResourcePackStorage.class);
@@ -42,10 +47,20 @@ index 3e4f5a94bf9d39fd39b60638f73adacfb9348d1a..1e989299f7744c270be0121ae6c6cbc1
 +            notice.show(user, "", "");
 +        }
 +        if (context == 0) {
-+            if (!stockNotices(user) || step.phase() == HudToastUi.Phase.OUT) {
++            if (resources == null || step.phase() == HudToastUi.Phase.OUT) {
 +                return;
 +            }
-+            notice.show(user, step.toast().title(), step.toast().content());
++            final var toast = step.toast();
++            final ChannelStorage channels = user.get(ChannelStorage.class);
++            if (channels != null && channels.hasChannel(StockNotice.TOAST_CHANNEL)) {
++                final PacketWrapper payload = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, user);
++                payload.write(Types.STRING, StockNotice.TOAST_CHANNEL);
++                payload.write(Types.STRING, toastText(toast.title()));
++                payload.write(Types.STRING, toastText(toast.content()));
++                payload.send(BedrockProtocol.class);
++                return; // Java's toast manager supplies its own sound and animation.
++            }
++            notice.show(user, toast.title(), toast.content());
 +        } else {
 +            if (new HudToastUi(step.toast().title(), step.toast().content(), step.phase())
 +                    .resolve(resources.getJsonUiProgram()) == null) {
@@ -65,35 +80,40 @@ index 3e4f5a94bf9d39fd39b60638f73adacfb9348d1a..1e989299f7744c270be0121ae6c6cbc1
          final ClientPlayerEntity player = user.get(EntityTracker.class).getClientPlayer();
          if (step.phase() == HudToastUi.Phase.IN && player != null) {
              final Position3f position = player.position();
-@@ -341,8 +357,7 @@ public final class HudPackets {
+@@ -359,8 +389,7 @@ public final class HudPackets {
              wrapper.cancel();
              final String title = wrapper.read(BedrockTypes.STRING); // title
              final String content = wrapper.read(BedrockTypes.STRING); // content
 -            // Java has no packet for a custom toast, so only a native UI frontend can present one.
 -            if (ResourcePackStorage.nativeUiContext(wrapper.user(), hudChannel(wrapper.user(), NativeHudInputs.Kind.TOAST)) == 0) {
-+            if (!stockNotices(wrapper.user()) && ResourcePackStorage.nativeUiContext(wrapper.user(), hudChannel(wrapper.user(), NativeHudInputs.Kind.TOAST)) == 0) {
++            if (wrapper.user().get(ResourcePackStorage.class) == null || title.isEmpty() && content.isEmpty()) {
                  return;
              }
              presentToast(wrapper.user(), wrapper.user().get(NativeToastQueue.class).add(new NativeToastQueue.Toast(title, content)));
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java
-index 0ff7273c3bf05566d38480a403c39ca9e7f91ff6..1308b19f3eab63d60ee78332887dd0c5fcf65c6c 100644
+index 0ff7273c3bf05566d38480a403c39ca9e7f91ff6..9e77e6e050af37f0e7dc7da8b44975d277c5f3e8 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java
-@@ -55,7 +55,7 @@ public final class MatchmakingPackets {
+@@ -55,10 +55,11 @@ public final class MatchmakingPackets {
              final String destination = wrapper.read(BedrockTypes.STRING); // destination name
              final Options options = wrapper.read(Types.BOOLEAN) // optional options
                      ? new Options(wrapper.read(BedrockTypes.STRING), wrapper.read(Types.BOOLEAN)) : null;
 -            if (ResourcePackStorage.nativeUiContext(wrapper.user(), HudPackets.hudChannel(wrapper.user(), NativeHudInputs.Kind.MATCHMAKING)) == 0) {
-+            if (!HudPackets.stockNotices(wrapper.user()) && ResourcePackStorage.nativeUiContext(wrapper.user(), HudPackets.hudChannel(wrapper.user(), NativeHudInputs.Kind.MATCHMAKING)) == 0) {
++            final ResourcePackStorage resources = wrapper.user().get(ResourcePackStorage.class);
++            if (resources == null) {
                  return;
              }
-             final LanguageTable texts = wrapper.user().get(ResourcePackStorage.class).getTexts();
-@@ -129,10 +129,15 @@ public final class MatchmakingPackets {
+-            final LanguageTable texts = wrapper.user().get(ResourcePackStorage.class).getTexts();
++            final LanguageTable texts = resources.getTexts();
+             final MatchmakingQueue queue = wrapper.user().get(MatchmakingQueue.class);
+             if (state == MatchmakingState.Matchmaking) {
+                 final boolean hidden = queue.enter(texts.translate("matchmaking.toast.inQueue", destination), System.nanoTime());
+@@ -129,10 +130,15 @@ public final class MatchmakingPackets {
  
      private static void presentPopup(final UserConnection user, final HudToastUi.Phase phase, final boolean restart) {
          final int context = ResourcePackStorage.nativeUiContext(user, HudPackets.hudChannel(user, NativeHudInputs.Kind.MATCHMAKING));
 +        final MatchmakingQueue queue = user.get(MatchmakingQueue.class);
-+        if (context == 0 && HudPackets.stockNotices(user) && phase == HudToastUi.Phase.IN) {
++        if (context == 0 && phase == HudToastUi.Phase.IN) {
 +            queue.notice().show(user, queue.title(), queue.timer());
 +            return;
 +        }
@@ -128,19 +148,17 @@ index 43824d0cdcc642fbd6f2b9525cda4efcceb1a108..ed68012ea118245b1cb57cac1213edfc
      public boolean enter(final String title, final long nowNanos) {
          final boolean hidden = !this.queued;
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueue.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueue.java
-index 7759945d9805b046f4a7d4eaf61634249c341f56..a9d5ea937399a41001d24e9e896da009b0c6aafe 100644
+index 7759945d9805b046f4a7d4eaf61634249c341f56..a0abf3d1013fb17c8c94708ba8289cc540d70c58 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueue.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueue.java
-@@ -33,6 +33,8 @@ public final class NativeToastQueue implements StorableObject {
-     public static final int DISPLAY_TICKS = 60;
-     public static final int SLIDE_OUT_TICKS = 8;
+@@ -35,11 +35,17 @@ public final class NativeToastQueue implements StorableObject {
      // The native queue has no limit. This bound only protects the proxy from a server that floods toasts.
-+    private final StockNotice notice = new StockNotice();
-+
      private static final int MAX_QUEUED = 1024;
  
++    private final StockNotice notice = new StockNotice();
++
      private final Deque<Toast> queued = new ArrayDeque<>();
-@@ -40,6 +42,10 @@ public final class NativeToastQueue implements StorableObject {
+     private Toast current;
      private HudToastUi.Phase phase;
      private int elapsed;
  
@@ -153,10 +171,10 @@ index 7759945d9805b046f4a7d4eaf61634249c341f56..a9d5ea937399a41001d24e9e896da009
          if (this.queued.size() >= MAX_QUEUED) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/StockNotice.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/StockNotice.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..eff3b6b31e17d8760f3530a236011fc717d20c32
+index 0000000000000000000000000000000000000000..a9807200f543c57dc8d702079d3742e99823a173
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/StockNotice.java
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,69 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -188,6 +206,8 @@ index 0000000000000000000000000000000000000000..eff3b6b31e17d8760f3530a236011fc7
 +
 +/** A top-of-screen label that leaves the server's titles, action bar and real bosses alone. */
 +public final class StockNotice {
++
++    public static final String TOAST_CHANNEL = "viabedrock:java_toast_v1";
 +
 +    private final UUID id = UUID.randomUUID();
 +    private String shown;
@@ -226,10 +246,10 @@ index 0000000000000000000000000000000000000000..eff3b6b31e17d8760f3530a236011fc7
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/StockNoticeTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/StockNoticeTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..55c758319ab54e555056acdbbb57b9149d02f6d3
+index 0000000000000000000000000000000000000000..257e9e37e8bdd09f76a47b894a63c15f46ec882d
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/StockNoticeTest.java
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,103 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -255,12 +275,54 @@ index 0000000000000000000000000000000000000000..55c758319ab54e555056acdbbb57b914
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import net.raphimc.viabedrock.protocol.data.enums.java.generated.BossEventOperationType;
++import net.raphimc.viabedrock.platform.ViaBedrockConfig.Presentation;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.packet.HudPackets;
 +import org.junit.jupiter.api.Test;
++
++import java.util.List;
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +import static org.mockito.Mockito.*;
 +
 +final class StockNoticeTest {
++
++    @Test
++    void javaToastsUseTheNegotiatedReceiverOrTheirOwnTemporaryBossBar() {
++        final UserConnection user = mock(UserConnection.class);
++        final var channels = new ChannelStorage();
++        final var queue = new NativeToastQueue();
++        when(user.get(ChannelStorage.class)).thenReturn(channels);
++        when(user.get(NativeToastQueue.class)).thenReturn(queue);
++        when(user.get(ResourcePackStorage.class)).thenReturn(ResourcePackStorage.empty(Presentation.JAVA));
++        when(user.get(EntityTracker.class)).thenReturn(mock(EntityTracker.class));
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            final var bar = spy(new PacketWrapperImpl(ClientboundPackets26_4.BOSS_EVENT, null, user));
++            final var remove = spy(new PacketWrapperImpl(ClientboundPackets26_4.BOSS_EVENT, null, user));
++            final var popup = spy(new PacketWrapperImpl(ClientboundPackets26_4.CUSTOM_PAYLOAD, null, user));
++            doNothing().when(bar).send(BedrockProtocol.class);
++            doNothing().when(remove).send(BedrockProtocol.class);
++            doNothing().when(popup).send(BedrockProtocol.class);
++            packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.BOSS_EVENT, user)).thenReturn(bar, remove);
++            packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, user)).thenReturn(popup);
++
++            HudPackets.presentToast(user, queue.add(new NativeToastQueue.Toast("Checkpoint", "Platform B")));
++            verify(bar).send(BedrockProtocol.class);
++            assertTrue(bar.get(Types.TAG, 0).toString().contains("Platform B"));
++            verify(popup, never()).send(BedrockProtocol.class);
++            channels.addChannels(List.of(StockNotice.TOAST_CHANNEL));
++            for (int tick = 0; tick <= NativeToastQueue.DISPLAY_TICKS + NativeToastQueue.SLIDE_OUT_TICKS; tick++) {
++                HudPackets.presentToast(user, queue.tick());
++            }
++            assertEquals(BossEventOperationType.REMOVE.ordinal(), remove.get(Types.VAR_INT, 0));
++            assertEquals(bar.get(Types.UUID, 0), remove.get(Types.UUID, 0));
++            HudPackets.presentToast(user, queue.add(new NativeToastQueue.Toast("§aFinish", "Jump 5")));
++            verify(popup).send(BedrockProtocol.class);
++            assertEquals("§aFinish", popup.get(Types.STRING, 1));
++            assertEquals("Jump 5", popup.get(Types.STRING, 2));
++            verify(remove).send(BedrockProtocol.class);
++        }
++    }
 +
 +    @Test
 +    void queueTimerUpdatesInPlaceAndLeavingOnlyRemovesItsOwnBar() {

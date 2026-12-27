@@ -15,7 +15,7 @@ import {
   type Target,
   type UpstreamablePatch,
 } from "./model.ts";
-import { git, gitCommand } from "./process.ts";
+import { gh, git, gitCommand } from "./process.ts";
 import { projectPrPatch } from "./pr-patch.ts";
 import { errorCode } from "./guards.ts";
 
@@ -26,6 +26,8 @@ interface PatchHealth {
   group: PatchGroup;
   prerequisites: string[];
   prContext: boolean;
+  reason?: string;
+  review?: { url: string; state: ReviewState };
   standalone: Check;
   upstreamStandalone: Check;
   upstreamEquivalent: "present" | "absent" | "not-checked";
@@ -309,13 +311,14 @@ export async function patchHealth(
       advisories: [],
     };
     for (const group of patchGroups) {
-      const entries: Pick<UpstreamablePatch, "file" | "prerequisites">[] =
+      const entries: (Pick<UpstreamablePatch, "file" | "prerequisites"> & { reason?: string })[] =
         group === "setup" ? stack.setup.map((file) => ({ file })) : (stack[group] ?? []);
       for (const entry of entries) {
         const prerequisites = entry.prerequisites?.filter(({ testOnly }) => !testOnly) ?? [];
         project.patches.push({
           file: entry.file,
           group,
+          ...(entry.reason ? { reason: entry.reason } : {}),
           prerequisites: prerequisites.map(
             (dependency) => `${dependency.project}/${dependency.patch}`,
           ),
@@ -331,11 +334,62 @@ export async function patchHealth(
     if (options.upstream) await inspectUpstream(project, target, repository);
     report.projects.push(project);
   }
+  if (options.upstream) await checkDeferredReviews(report);
   return report;
 }
 
 export function healthFailed(report: HealthReport): boolean {
   return report.errors.length > 0 || report.projects.some((project) => project.errors.length > 0);
+}
+
+type ReviewState = "open" | "closed" | "merged" | "unknown";
+
+async function pullState(url: string): Promise<ReviewState> {
+  const endpoint = new URL(url).pathname.replace(/\/pull\/(\d+)$/u, "/pulls/$1");
+  const result = await Effect.runPromise(
+    gh(["api", `repos${endpoint}`, "--jq", 'if .merged then "merged" else .state end'], root),
+  );
+  return result === "merged" || result === "closed" || result === "open" ? result : "unknown";
+}
+
+/** Inspect each linked GitHub PR once. Its status cannot prove that a patch is redundant. */
+export async function checkDeferredReviews(
+  report: HealthReport,
+  lookup: (url: string) => Promise<ReviewState> = pullState,
+): Promise<void> {
+  const states = new Map<string, ReviewState>();
+  for (const project of report.projects) {
+    for (const patch of project.patches) {
+      if (patch.group !== "deferred") continue;
+      const url = patch.reason?.match(
+        /https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*\b/u,
+      )?.[0];
+      if (!url) continue;
+      let state = states.get(url);
+      if (!state) {
+        try {
+          state = await lookup(url);
+        } catch {
+          state = "unknown";
+        }
+        states.set(url, state);
+      }
+      patch.review = { url, state };
+    }
+  }
+}
+
+function reviewAction(project: ProjectHealth, patch: PatchHealth): string {
+  if (project.errors.length > 0) return "Resolve inspection errors first";
+  if (patch.upstreamEquivalent === "present")
+    return "Review the upstream match before retiring the patch";
+  if (patch.prerequisites.length > 0) return `Wait for ${patch.prerequisites.join(", ")}`;
+  if (patch.standalone === "failed") return "Repair application to the pinned base";
+  if (patch.upstreamStandalone === "failed") return "Update the patch for the current upstream tip";
+  if (!patch.prContext) return "Write the missing .pr.md file";
+  if (patch.upstreamStandalone !== "passed" || patch.standalone !== "passed")
+    return "Run the upstream application checks";
+  return `Review the filtered diff and run bun run pr build ${project.project}`;
 }
 
 export function healthMarkdown(report: HealthReport): string {
@@ -348,6 +402,43 @@ export function healthMarkdown(report: HealthReport): string {
     "",
   ];
   for (const error of report.errors) lines.push(`- Error: ${error}`);
+  lines.push(
+    "## First patch for each upstream",
+    "",
+    "| Stack | Upstreamable | Deferred | First patch | Next step |",
+    "| --- | ---: | ---: | --- | --- |",
+  );
+  for (const project of report.projects) {
+    const candidates = project.patches.filter((patch) => patch.group === "upstreamable");
+    const first = candidates[0];
+    const deferred = project.patches.filter((patch) => patch.group === "deferred");
+    const next = first ? reviewAction(project, first) : "No candidate";
+    lines.push(
+      `| ${project.project} | ${candidates.length} | ${deferred.length} | ${first?.file ?? "none"} | ${next} |`,
+    );
+  }
+  lines.push("");
+  const reviews = new Map<string, { state: ReviewState; count: number }>();
+  for (const { patches } of report.projects) {
+    for (const { review } of patches) {
+      if (!review) continue;
+      const { state, url } = review;
+      reviews.set(url, { state, count: (reviews.get(url)?.count ?? 0) + 1 });
+    }
+  }
+  if (reviews.size > 0) {
+    lines.push("## Deferred changes", "");
+    for (const [url, { state, count }] of reviews) {
+      const action = {
+        merged: "Compare the merged change with the pinned base before retiring patches.",
+        closed: "Check for a replacement PR or reconsider deferral.",
+        open: "Keep tracking the linked PR.",
+        unknown: "Check the PR manually.",
+      }[state];
+      lines.push(`- ${url} (${state}, ${count} ${count === 1 ? "patch" : "patches"}). ${action}`);
+    }
+    lines.push("");
+  }
   for (const project of report.projects) {
     lines.push(
       `## ${project.project}`,
@@ -365,6 +456,10 @@ export function healthMarkdown(report: HealthReport): string {
       lines.push(
         `| ${patch.file} | ${patch.group} | ${patch.prerequisites.join(", ") || "none"} | ${patch.group === "upstreamable" ? (patch.prContext ? "present" : "missing") : "n/a"} | ${patch.standalone} | ${patch.upstreamStandalone} | ${patch.upstreamEquivalent} |`,
       );
+    for (const patch of project.patches) {
+      if (patch.group === "deferred" && patch.reason)
+        lines.push("", `- ${patch.file}. ${patch.reason}`);
+    }
     lines.push(
       "",
       ...project.errors.map((error) => `- Error: ${error}`),

@@ -3,7 +3,8 @@
 Reuse converted resource packs when their source content and conversion identity match.
 Keep the cache patch independent of later native rendering features.
 The pinned upstream base already includes the pack-list wire correction from [PR #457](https://github.com/ViaVersionAddons/ViaBedrock/pull/457).
-The active cache proposal is [PR #430](https://github.com/ViaVersionAddons/ViaBedrock/pull/430).
+[PR #430](https://github.com/ViaVersionAddons/ViaBedrock/pull/430) closed without merging on November 3, 2026.
+Before resubmitting, check the [protocol, image codec and archive writer prerequisites](https://github.com/StackAnvil/patches/blob/main/patches/viabedrock/series.json) and rerun `bun run pr check viabedrock --patch 0001-cache-converted-resource-packs.patch`.
 
 ## Review focus
 
@@ -40,13 +41,15 @@ Each save keeps only the archives it just wrote, because loaded packs stay in me
 
 ## Validation
 
-The standalone patch builds and passes its tests and both Checkstyle tasks on the pinned upstream base.
-Tests cover concurrent reuse, eviction ordering, converted and source disk eviction, source changes, metadata restoration, damaged archives, partial writes, transfer order, stale publication and shutdown.
-The first patch still uses Java 17; the full stack adopts Java 25 separately.
+The production patch does not apply on its own to the [pinned ViaBedrock base](https://github.com/ViaVersionAddons/ViaBedrock/commit/94ec00fb2630dbfbe13bfd718f27ee3ad9442ae2).
+The HTTP server, packet handler and provider all need earlier changes.
+After a [clean replay of the full stack](https://github.com/StackAnvil/patches/commit/279c8b559b5a072592ac07ac8b95d550904b1778), 105 focused tests passed on Java 25 with the bundled 1.26.70.3 UI and images.
+The 28 conversion cache tests cover concurrent reuse, reopening the cache, eviction, source changes, metadata restoration, damaged archives and partial writes.
+The remaining tests cover paired chest opening, inventory updates, transfer order, stale publication and shutdown.
 
 Historical full-stack joins against BDS 1.26.51.1 verified reconnect reuse and refreshed output after texture and version changes.
 Those joins used compatible StackAnvil ViaProxy artifacts and included a Fabulously Optimized client.
-They establish those observed flows, not a fresh live comparison of this cleanup.
+The 1.26.70.3 checks above used local fixtures. They did not repeat those live joins.
 
 ## Performance evidence
 

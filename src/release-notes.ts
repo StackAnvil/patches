@@ -1,9 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { Effect } from "effect";
+import { pinnedBedrockRelease } from "./bedrock-release.ts";
 import { getSeries, getTarget, root, targetIds } from "./model.ts";
 import { modpackTarget } from "./modpack.ts";
 import { parsePatchMessage } from "./patch-message.ts";
+import { git } from "./process.ts";
 import {
   fileLink,
   releaseDownloads,
@@ -33,6 +36,9 @@ export interface ReleaseNoteProject {
 export interface ReleaseNotesInput {
   tag: string;
   minecraft: string;
+  bedrock: string;
+  source?: { repository: string; commit: string; runId?: string | undefined };
+  comparison?: { tag: string; url: string; diff: string } | undefined;
   loader: string;
   downloads: Record<ReleaseDownloadId, ReleaseDownload>;
   viaFabricPlus: { build: number; commit: string; version: string };
@@ -57,83 +63,17 @@ function patchCount(project: ReleaseNoteProject): number {
   return project.groups.reduce((total, group) => total + group.patches.length, 0);
 }
 
-function setupLinks(downloads: Record<ReleaseDownloadId, ReleaseDownload>): string[] {
-  return [
-    `- ${fileLink(downloads.addon)} for the Bedrock add-on`,
-    `- ${fileLink(downloads.viafabricplus)} for ViaFabricPlus, the exact upstream build this release is tested with`,
-  ];
-}
-
-/** The release body. Players see what to download first; reference lists fold away. */
-export function releaseNotes({
+/** Keep the full patch history accessible without duplicating it in each store's changelog. */
+export function releasePatchList({
   tag,
-  minecraft,
-  loader,
-  downloads,
-  viaFabricPlus,
   projects,
-}: ReleaseNotesInput): string {
-  const version = tag.replace(/^stack-v/u, "");
+}: Pick<ReleaseNotesInput, "tag" | "projects">): string {
   const lines = [
-    `# StackAnvil ${version}`,
+    `# StackAnvil ${tag} patches`,
     "",
-    `Play Bedrock Edition servers from Minecraft Java Edition ${minecraft}.`,
-    "",
-    "Pick one setup. All of them join the same Bedrock servers.",
-    "",
-    "## Fabric mods",
-    "",
-    "**Recommended.** Runs inside your client and adds the Bedrock Friends, Realms, and LAN menus.",
-    "",
-    "Download both files, then:",
-    "",
-    ...setupLinks(downloads),
-    "",
-    `1. Install Fabric Loader ${loader} for Minecraft Java Edition ${minecraft}.`,
-    "2. Put both files in the client's `mods` folder. Keep only one ViaFabricPlus JAR there.",
-    "3. In **Multiplayer**, add the Bedrock server and set its ViaFabricPlus version to Bedrock.",
-    "",
-    "The add-on already includes ViaBedrock and CubeConverter, so do not add those JARs to `mods`. The add-on is also on [CurseForge](https://www.curseforge.com/minecraft/mc-mods/stackanvil-bedrock-addon-for-viafabricplus).",
-    "",
-    "## Client modpack",
-    "",
-    "A prepared Fabric client with both mods. Import one file and launch.",
-    "",
-    `- ${fileLink(downloads.modpack)}`,
-    "",
-    "1. Import the pack into Modrinth App, Prism Launcher, or ATLauncher.",
-    "2. Launch the new instance and sign in with your Java Edition account.",
-    "3. In **Multiplayer**, add the Bedrock server and set its ViaFabricPlus version to Bedrock.",
-    "",
-    "The pack sets the Minecraft version and Fabric Loader for you, and includes the JARs from this release, including the optional Foundry companion.",
-    "",
-    "## ViaProxy",
-    "",
-    "A separate program beside your normal client. Use it when you cannot install mods.",
-    "",
-    `- ${fileLink(downloads.viaproxy)}`,
-    "",
-    "1. Put the JAR in its own folder and run it.",
-    "2. Enter the Bedrock server address and the server's Bedrock version, then select **Start**.",
-    "3. In Java Edition, open **Multiplayer** and join the address ViaProxy shows.",
-    "",
-    "ViaProxy has no in-game Bedrock menus. Friends, Realms, and LAN worlds need the Fabric mods.",
-    "",
-    "<details>",
-    "<summary><strong>Optional: Bedrock Foundry companion</strong></summary>",
-    "",
-    fileLink(downloads.companion),
-    "",
-    "Adds your [Bedrock Foundry](https://github.com/StackAnvil/BedrockFoundry) servers to the ViaFabricPlus server list. It starts a server when you join it and stops it when you quit the game. Install it beside the Bedrock add-on. The companion includes Bedrock Foundry for x86-64 Windows and Linux. Select **Open Foundry** to set up a server.",
-    "",
-    "</details>",
-    "",
-    "## What changed",
-    "",
-    "StackAnvil builds from patched forks of upstream projects. Setup patches only configure our builds; the rest are changes for the upstream project. Open a patch to read its full commit.",
+    "Each link opens the patch and its commit message at the release revision.",
     "",
   ];
-
   for (const project of projects) {
     const count = patchCount(project);
     if (count === 0) continue;
@@ -141,7 +81,7 @@ export function releaseNotes({
       "<details>",
       `<summary><strong>${projectTitles[project.id] ?? project.id}</strong> · ${count} ${count === 1 ? "patch" : "patches"}</summary>`,
       "",
-      `Upstream base: [\`${project.baseSha.slice(0, 12)}\`](https://github.com/${project.upstream}/commit/${project.baseSha})`,
+      `Based on [\`${project.baseSha.slice(0, 12)}\`](https://github.com/${project.upstream}/commit/${project.baseSha})`,
       "",
     );
     for (const group of project.groups) {
@@ -156,32 +96,132 @@ export function releaseNotes({
     lines.push("</details>", "");
   }
 
-  lines.push(
+  return `${lines.join("\n")}\n`;
+}
+
+function changes(comparison: ReleaseNotesInput["comparison"]): string[] {
+  if (!comparison) return [];
+  const counts = new Map<string, { A: number; D: number; M: number }>();
+  const entries = comparison.diff.split("\0");
+  for (let i = 0; i < entries.length - 1; i += 2) {
+    const status = entries[i];
+    const project = entries[i + 1]?.split("/")[1];
+    if (!project || (status !== "A" && status !== "D" && status !== "M"))
+      throw new Error("Invalid patch file comparison");
+    const count = counts.get(project) ?? { A: 0, D: 0, M: 0 };
+    count[status]++;
+    counts.set(project, count);
+  }
+  const lines = [
+    `[Compare with ${comparison.tag}](${comparison.url}). These counts track patch files, including rebases. A move counts as one removal and one addition.`,
+    "",
+  ];
+  if (counts.size === 0) return [...lines, "No patch files changed.", ""];
+  lines.push("| Stack | Added | Edited | Removed |", "| --- | ---: | ---: | ---: |");
+  for (const [project, count] of counts) {
+    lines.push(`| ${projectTitles[project] ?? project} | ${count.A} | ${count.M} | ${count.D} |`);
+  }
+  return [...lines, ""];
+}
+
+/** Players can choose a release artifact before opening any developer references. */
+export function releaseNotes({
+  tag,
+  minecraft,
+  loader,
+  bedrock,
+  downloads,
+  viaFabricPlus,
+  projects,
+  source,
+  comparison,
+}: ReleaseNotesInput): string {
+  const asset = (file: string) => new URL(file, downloads.modpack.url).href;
+  const count = projects.reduce((total, project) => total + patchCount(project), 0);
+  const lines = [
+    `# StackAnvil ${tag.replace(/^stack-v/u, "")}`,
+    "",
+    `Use **Java Edition ${minecraft}** with a **Bedrock ${bedrock}** server. Choose one setup.`,
+    "",
+    "## Fabric mods",
+    "",
+    `**Recommended for Friends, Realms and LAN.** Install Fabric Loader ${loader}. Put both files in the client's \`mods\` folder.`,
+    "",
+    `- ${fileLink(downloads.addon)} includes ViaBedrock and CubeConverter.`,
+    `- ${fileLink(downloads.viafabricplus)} is ViaFabricPlus ${viaFabricPlus.version}, build #${viaFabricPlus.build}. Keep a single copy.`,
+    "",
+    "In **Multiplayer**, add your server and select Bedrock in ViaFabricPlus. You can also get the add-on on [CurseForge](https://www.curseforge.com/minecraft/mc-mods/stackanvil-bedrock-addon-for-viafabricplus).",
+    "",
+    "## Client modpack",
+    "",
+    `Import ${fileLink(downloads.modpack)} into Modrinth App, Prism Launcher or ATLauncher. It includes Fabric, both mods and the Foundry companion. Launch the instance, sign in and add your server in **Multiplayer**. Select Bedrock in ViaFabricPlus.`,
+    "",
+    "## ViaProxy",
+    "",
+    `To use an unmodified Java client, run ${fileLink(downloads.viaproxy)} in its own folder. Enter the server address, choose Bedrock ${bedrock} and select **Start**. Join the address ViaProxy shows. Friends, Realms and LAN menus require the Fabric mods.`,
+    "",
+    "## What changed",
+    "",
+    ...changes(comparison),
+    `[All ${count} patches and upstream revisions](${asset("patches.md")}) · [Checks and known gaps](${asset("validation.md")}) · [Validation data](${asset("validation.json")})`,
+    "",
+    "These builds are experimental. Test your setup before using it on a production server.",
+    "",
+    "<details>",
+    "<summary><strong>Bedrock Foundry companion</strong></summary>",
+    "",
+    `To launch a local [Bedrock Foundry](https://github.com/StackAnvil/BedrockFoundry) server from the ViaFabricPlus server list, install ${fileLink(downloads.companion)} beside the add-on and select **Open Foundry**. The companion includes Foundry for x86-64 Windows and Linux. It starts the server when you join and stops it when you quit the game.`,
+    "",
+    "</details>",
+    "",
     "<details>",
     "<summary><strong>Libraries for developers</strong></summary>",
     "",
-    "These are libraries, not Fabric mods. Download them only if you build against them.",
+    "Use the [StackAnvil Maven repository](https://github.com/StackAnvil/maven) when building against these libraries. The Fabric add-on already includes them.",
     "",
     `- ${fileLink(downloads.viabedrock)} translates the Bedrock protocol.`,
     `- ${fileLink(downloads.cubeconverter)} converts Bedrock resource packs.`,
     "",
-    "The [StackAnvil Maven repository](https://github.com/StackAnvil/maven) publishes all four StackAnvil builds.",
+    ...(source
+      ? [
+          `Source [${source.commit.slice(0, 12)}](https://github.com/${source.repository}/commit/${source.commit})${source.runId ? ` · [Release workflow](https://github.com/${source.repository}/actions/runs/${source.runId})` : ""}`,
+          "",
+        ]
+      : []),
+    `ViaFabricPlus comes from [Jenkins build #${viaFabricPlus.build}](https://ci.viaversion.com/job/ViaFabricPlus/${viaFabricPlus.build}/) at [\`${viaFabricPlus.commit.slice(0, 12)}\`](https://github.com/ViaVersion/ViaFabricPlus/commit/${viaFabricPlus.commit}). StackAnvil is independent of ViaVersion.`,
     "",
     "</details>",
-    "",
-    "<details>",
-    "<summary><strong>Validation and caveats</strong></summary>",
-    "",
-    "The asset list has `validation.json` and `validation.md` with this release's checks and known coverage gaps. They do not prove native Bedrock parity.",
-    "",
-    "These builds are experimental and include changes that may still be under upstream review. Test them before a long session or a production server.",
-    "",
-    `The ViaFabricPlus JAR is an unchanged copy of [upstream Jenkins build #${viaFabricPlus.build}](https://ci.viaversion.com/job/ViaFabricPlus/${viaFabricPlus.build}/), which builds [\`${viaFabricPlus.commit.slice(0, 12)}\`](https://github.com/ViaVersion/ViaFabricPlus/commit/${viaFabricPlus.commit}) as version ${viaFabricPlus.version}. StackAnvil is independent of ViaVersion.`,
-    "",
-    "</details>",
-  );
-
+  ];
   return `${lines.join("\n")}\n`;
+}
+
+async function patchComparison(repository: string, tag: string) {
+  const previous = process.env["STACKANVIL_PREVIOUS_TAG"];
+  if (!previous) return undefined;
+  if (!/^stack-v\d+\.\d+\.\d+$/u.test(previous) || previous === tag)
+    throw new Error("Invalid previous StackAnvil tag");
+  const diff = await Effect.runPromise(
+    git(
+      [
+        "diff",
+        "--name-status",
+        "-z",
+        "--no-renames",
+        "--diff-filter=ADM",
+        "--end-of-options",
+        `refs/tags/${previous}`,
+        "HEAD",
+        "--",
+        "patches/*/*/*.patch",
+      ],
+      root,
+    ),
+  );
+  return {
+    tag: previous,
+    url: `https://github.com/${repository}/compare/${previous}...${encodeURIComponent(tag)}`,
+    diff,
+  };
 }
 
 async function main(): Promise<void> {
@@ -251,12 +291,16 @@ async function main(): Promise<void> {
 
   const notes = releaseNotes({
     tag,
+    bedrock: await pinnedBedrockRelease(),
+    source: { repository, commit, runId: process.env["GITHUB_RUN_ID"] },
+    comparison: await patchComparison(repository, tag),
     minecraft: pack.minecraft,
     loader: pack.loader,
     downloads,
     viaFabricPlus: viaFabricPlusPin,
     projects,
   });
+  await writeFile(join(assetsDir, "patches.md"), releasePatchList({ tag, projects }));
   await writeFile(join(root, "release-notes.md"), notes);
 }
 

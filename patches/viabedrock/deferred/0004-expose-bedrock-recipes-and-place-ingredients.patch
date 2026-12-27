@@ -10,6 +10,12 @@ tracked network IDs and recipe counts.
 Keep the recipe display separate from slot reconciliation. The server
 decides which predicted transfers become inventory changes.
 
+Pass Java number keys and drop clicks through the same capacity and
+input checks as pickup. The shared planner takes the whole primary
+output to a hotbar slot or drops it from CreatedOutput. It preserves
+the grid if the slot cannot hold every item or Bedrock rejects the
+request. The protocol 2259 stonecutter uses the same output controls.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeFurnaceOptions.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeFurnaceOptions.java
@@ -75,7 +81,7 @@ index 0000000000000000000000000000000000000000..d8a6ed8e3e047680756f1058ffd77fbc
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
-index 3380a908753185f7064504feaf15c5b280baf2b9..5b67045622cb787a1be0900f23f49761b04aed14 100644
+index 9c53a3651396eee3bcfc0a9aa8e44fa099a7f254..11d704373fa8462bd70848fc4e3fbed743a594ce 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
 @@ -28,6 +28,7 @@ import net.raphimc.viabedrock.api.resourcepack.ui.HudActionbarUi;
@@ -102,10 +108,10 @@ index 3380a908753185f7064504feaf15c5b280baf2b9..5b67045622cb787a1be0900f23f49761
      public static JsonObject matchmaking(final String title, final String timer, final HudToastUi.Phase phase) {
          final JsonObject inputs = new JsonObject();
          inputs.addProperty("title", title);
-@@ -228,7 +238,10 @@ public record NativeHudInputs(int context, Kind kind, String inputs, boolean res
+@@ -239,7 +249,10 @@ public record NativeHudInputs(int context, Kind kind, String inputs, boolean res
+                 }
                  yield new HudChatUi(string(inputs, "text"), instances).resolve(program);
              }
-             case SCOREBOARD -> new ScoreboardUi(string(inputs, "title"), rows(inputs)).resolve(program);
 -            case TOAST -> new HudToastUi(string(inputs, "title"), string(inputs, "content"),
 +            case TOAST -> inputs.has("item")
 +                    ? new HudRecipeToastUi(string(inputs, "title"), string(inputs, "longest_text"), string(inputs, "item"),
@@ -1151,296 +1157,6 @@ index 0000000000000000000000000000000000000000..9d5d726a63856424b82265adad582d6f
 +    }
 +
 +}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCraftingOutput.java b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCraftingOutput.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..d4f8f495bae6c5bfc1410d9723a34050f8b1ab43
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeCraftingOutput.java
-@@ -0,0 +1,284 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model.container;
-+
-+import com.viaversion.viaversion.api.connection.UserConnection;
-+import java.util.ArrayList;
-+import java.util.HashSet;
-+import java.util.LinkedHashMap;
-+import java.util.List;
-+import java.util.Map;
-+import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
-+import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.TextProcessingEventOrigin;
-+import net.raphimc.viabedrock.protocol.model.BedrockItem;
-+import net.raphimc.viabedrock.protocol.model.FullContainerName;
-+import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
-+import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
-+import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestSlotInfo;
-+import net.raphimc.viabedrock.protocol.model.recipe.ShapedRecipe;
-+import net.raphimc.viabedrock.protocol.model.recipe.ShapelessRecipe;
-+import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
-+import net.raphimc.viabedrock.protocol.storage.CraftingDataTracker.RecipeMatch;
-+import net.raphimc.viabedrock.protocol.storage.InventoryRequestStorage;
-+import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
-+import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
-+
-+/** Manual output pickup and the separately scoped requests from one native Shift-click. */
-+public final class NativeCraftingOutput {
-+
-+    private NativeCraftingOutput() { }
-+
-+    public static boolean handle(final UserConnection user, final Container owner, final Container grid,
-+                                 final int firstGridSlot, final RecipeMatch match, final int revision,
-+                                 final boolean toInventory, final Runnable updateOutput, final Runnable refreshOutput) {
-+        final var requests = user.get(InventoryRequestTracker.class);
-+        if (!requests.canStartRecipePlacement()) {
-+            return false;
-+        }
-+        final List<BedrockItem> results = switch (match.data().recipe()) {
-+            case ShapedRecipe shaped -> shaped.getResults();
-+            case ShapelessRecipe shapeless -> shapeless.getResults();
-+            default -> List.of();
-+        };
-+        final var inventory = user.get(InventoryTracker.class);
-+        final var items = user.get(ItemRewriter.class);
-+        var step = plan(results, grid, firstGridSlot, match.amounts(), inventory, items, toInventory);
-+        if (step == null) {
-+            return false;
-+        }
-+        final var hud = inventory.getHudContainer();
-+        final var player = inventory.getInventoryContainer();
-+        final var beforeHud = hud.copy();
-+        final var beforePlayer = player.copy();
-+        final var beforeOwner = owner == player ? null : owner.copy();
-+        final var batch = new ArrayList<InventoryRequestStorage>();
-+        final boolean wasPredicting = requests.isPredictingClick();
-+        requests.setPredictingClick(true);
-+        try {
-+            do {
-+                final int id = requests.nextRequestId();
-+                final var request = new ItemStackRequestInfo(id, step.actions(match.data().networkId(), results, id),
-+                        List.of(), TextProcessingEventOrigin.unknown);
-+                final var storage = new InventoryRequestStorage(request, revision, hud.copy(),
-+                        owner == player ? List.of(player.copy()) : List.of(owner.copy(), player.copy()));
-+                step.apply(id);
-+                updateOutput.run();
-+                storage.capturePrediction(inventory);
-+                batch.add(storage);
-+                // Native 1.26.60 queues the remaining stack-sized crafts before sending any response.
-+                step = toInventory ? plan(results, grid, firstGridSlot, match.amounts(), inventory, items, true) : null;
-+            } while (step != null);
-+            requests.sendCraftingBatch(batch);
-+            refreshOutput.run();
-+        } catch (final RuntimeException error) {
-+            hud.setItems(beforeHud.getItems());
-+            player.setItems(beforePlayer.getItems());
-+            if (beforeOwner != null) {
-+                owner.setItems(beforeOwner.getItems());
-+            }
-+            refreshOutput.run();
-+            throw error;
-+        } finally {
-+            requests.setPredictingClick(wasPredicting);
-+        }
-+        return true;
-+    }
-+
-+    private static Step plan(final List<BedrockItem> results, final Container grid, final int firstGridSlot,
-+                             final int[] amounts, final InventoryTracker inventory, final ItemRewriter items,
-+                             final boolean toInventory) {
-+        if (results.isEmpty() || results.size() > 256 || amounts.length == 0) {
-+            return null;
-+        }
-+        for (final var result : results) {
-+            if (result.isEmpty() || items.maxStackSize(result) <= 0) {
-+                return null;
-+            }
-+        }
-+        final var primary = results.getFirst();
-+        final int maximum = Math.min(255, items.maxStackSize(primary));
-+        if (primary.amount() > maximum) {
-+            return null;
-+        }
-+        int crafts = toInventory ? maximum / primary.amount() : 1;
-+        boolean ingredient = false;
-+        for (int index = 0; index < amounts.length; index++) {
-+            final int required = amounts[index];
-+            if (required < 0) {
-+                return null;
-+            }
-+            if (required != 0) {
-+                ingredient = true;
-+                final var item = grid.getItem(firstGridSlot + index);
-+                if (item.isEmpty() || item.netId() == null) {
-+                    return null;
-+                }
-+                crafts = Math.min(crafts, item.amount() / required);
-+            }
-+        }
-+        if (!ingredient || crafts == 0) {
-+            return null;
-+        }
-+        final var player = inventory.getInventoryContainer();
-+        final var primaryStack = primary.copy();
-+        primaryStack.setAmount(maximum);
-+        final var cursor = new Slot(inventory.getHudContainer(), 0);
-+        if (toInventory) {
-+            int capacity = 0;
-+            for (int index = 0; index < player.size(); index++) {
-+                final var previous = player.getItem(index);
-+                final int room = previous.isEmpty() ? maximum
-+                        : previous.netId() != null && items.canMerge(primary, previous) ? maximum - previous.amount() : 0;
-+                if (room > 0 && player.canPlaceItem(index, primaryStack, room)) {
-+                    capacity += room;
-+                }
-+            }
-+            crafts = Math.min(crafts, capacity / primary.amount());
-+            if (crafts == 0) {
-+                return null;
-+            }
-+        } else {
-+            final var previous = cursor.item();
-+            if (primary.amount() > maximum - previous.amount() || !previous.isEmpty()
-+                    && (previous.netId() == null || !items.canMerge(primary, previous))
-+                    || !cursor.container.canPlaceItem(0, primary, primary.amount())) {
-+                return null;
-+            }
-+        }
-+        final var changes = new LinkedHashMap<Slot, BedrockItem>();
-+        final var consumption = new ArrayList<Transfer>();
-+        for (int index = 0; index < amounts.length; index++) {
-+            if (amounts[index] == 0) {
-+                continue;
-+            }
-+            final var slot = new Slot(grid, firstGridSlot + index);
-+            final int count = amounts[index] * crafts;
-+            if (!grid.canDiscardItem(slot.index, count)) {
-+                return null;
-+            }
-+            consumption.add(new Transfer(slot, count));
-+            final var next = slot.item().copy();
-+            next.setAmount(next.amount() - count);
-+            changes.put(slot, next.isEmpty() ? BedrockItem.empty() : next);
-+        }
-+        final var outputs = new ArrayList<Output>();
-+        for (int resultSlot = 0; resultSlot < results.size(); resultSlot++) {
-+            final var result = results.get(resultSlot);
-+            if (resultSlot == 0 && !toInventory) {
-+                final var previous = cursor.item();
-+                final var next = previous.isEmpty() ? result.copy() : previous.copy();
-+                next.setAmount(previous.amount() + result.amount());
-+                changes.put(cursor, next);
-+                outputs.add(new Output(0, List.of(new Transfer(cursor, result.amount())), true, 0));
-+                continue;
-+            }
-+            final int resultMaximum = Math.min(255, items.maxStackSize(result));
-+            final var stack = result.copy();
-+            stack.setAmount(resultMaximum);
-+            int pending = result.amount() * crafts;
-+            while (pending > 0) {
-+                int remaining = Math.min(pending, resultMaximum);
-+                pending -= remaining;
-+                final var placements = new ArrayList<Transfer>();
-+                for (final boolean merge : new boolean[] {true, false}) {
-+                    for (int index = 0; index < player.size() && remaining > 0; index++) {
-+                        final var slot = new Slot(player, index);
-+                        final var previous = changes.getOrDefault(slot, slot.item());
-+                        if (merge ? previous.isEmpty() || previous.netId() == null && !changes.containsKey(slot)
-+                                || !items.canMerge(result, previous) : !previous.isEmpty()) {
-+                            continue;
-+                        }
-+                        final int count = Math.min(remaining, resultMaximum - previous.amount());
-+                        if (count <= 0 || !player.canPlaceItem(index, stack, count)) {
-+                            continue;
-+                        }
-+                        final var next = previous.isEmpty() ? result.copy() : previous.copy();
-+                        next.setAmount(previous.amount() + count);
-+                        changes.put(slot, next);
-+                        placements.add(new Transfer(slot, count));
-+                        remaining -= count;
-+                    }
-+                }
-+                if (resultSlot == 0 && remaining != 0) {
-+                    return null;
-+                }
-+                outputs.add(new Output(resultSlot, List.copyOf(placements), false, remaining));
-+            }
-+        }
-+        return new Step(crafts, List.copyOf(consumption), List.copyOf(outputs), changes);
-+    }
-+
-+    private record Slot(Container container, int index) {
-+
-+        BedrockItem item() {
-+            return this.container.getItem(this.index);
-+        }
-+
-+        ItemStackRequestSlotInfo reference(final int networkId) {
-+            return this.container.requestSlotInfo(this.index, networkId);
-+        }
-+    }
-+
-+    private record Transfer(Slot slot, int count) { }
-+
-+    private record Output(int resultSlot, List<Transfer> placements, boolean cursor, int dropped) { }
-+
-+    private record Step(int crafts, List<Transfer> consumption, List<Output> outputs,
-+                        Map<Slot, BedrockItem> changes) {
-+
-+        List<ItemStackRequestAction> actions(final int recipeId, final List<BedrockItem> results, final int id) {
-+            final var actions = new ArrayList<ItemStackRequestAction>();
-+            final var mutated = new HashSet<Slot>();
-+            actions.add(new ItemStackRequestAction.CraftRecipeAction(recipeId, this.crafts));
-+            // Unlike catalog CraftRecipeAuto, manual CraftRecipe retains one here for a batch.
-+            actions.add(new ItemStackRequestAction.CraftResultsDeprecatedAction(results.stream().map(BedrockItem::copy).toList(), 1));
-+            for (final var transfer : this.consumption) {
-+                actions.add(new ItemStackRequestAction.ConsumeAction(transfer.count, transfer.slot.reference(transfer.slot.item().netId())));
-+                mutated.add(transfer.slot);
-+            }
-+            final var created = new ItemStackRequestSlotInfo(new FullContainerName(ContainerEnumName.CreatedOutputContainer, null), (byte) 50, id);
-+            for (final var output : this.outputs) {
-+                if (results.size() > 1) {
-+                    actions.add(new ItemStackRequestAction.CreateAction(output.resultSlot));
-+                }
-+                for (final var transfer : output.placements) {
-+                    final var slot = transfer.slot;
-+                    final var destination = slot.reference(mutated.contains(slot) ? id : slot.item().isEmpty() ? 0 : slot.item().netId());
-+                    actions.add(output.cursor ? new ItemStackRequestAction.TakeAction(transfer.count, created, destination)
-+                            : new ItemStackRequestAction.PlaceAction(transfer.count, created, destination));
-+                    mutated.add(slot);
-+                }
-+                if (output.dropped != 0) {
-+                    actions.add(new ItemStackRequestAction.DropAction(output.dropped, created, false));
-+                }
-+            }
-+            return List.copyOf(actions);
-+        }
-+
-+        void apply(final int id) {
-+            this.changes.forEach((slot, item) -> {
-+                final var next = item.copy();
-+                if (!next.isEmpty()) {
-+                    next.setNetId(id);
-+                }
-+                slot.container.setItem(slot.index, next);
-+            });
-+        }
-+    }
-+
-+}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeCounter.java b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeRecipeCounter.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..6f265ceda4a4195e62d7064d0a72f90ba12a97ea
@@ -1845,7 +1561,7 @@ index dde3290783fa194db206bc15459ceeb6aa441814..a2e8eacef89bf7bc0bce0cdecb272891
 +
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/CraftingTableContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/CraftingTableContainer.java
-index 2d003b0741ae6ea3658d427e4086cc6e16a22be5..36213a789f62c94ea8f4c749a3f5fcf8e27b5522 100644
+index 2d003b0741ae6ea3658d427e4086cc6e16a22be5..9e5b3c69211e6f265f4f286ad9c1309ecf1e7c1a 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/block/CraftingTableContainer.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/CraftingTableContainer.java
 @@ -22,6 +22,8 @@ import com.viaversion.viaversion.api.minecraft.BlockPosition;
@@ -1878,12 +1594,16 @@ index 2d003b0741ae6ea3658d427e4086cc6e16a22be5..36213a789f62c94ea8f4c749a3f5fcf8
  import java.util.List;
  
  public final class CraftingTableContainer extends Container {
-@@ -104,92 +105,67 @@ public final class CraftingTableContainer extends Container {
-         if (action != ContainerInput.PICKUP && action != ContainerInput.QUICK_MOVE) {
-             return false;
+@@ -101,95 +102,68 @@ public final class CraftingTableContainer extends Container {
+             }
+             return handled;
          }
+-        if (action != ContainerInput.PICKUP && action != ContainerInput.QUICK_MOVE) {
+-            return false;
+-        }
 -        if (action == ContainerInput.PICKUP && button != 0) {
-+        if (action == ContainerInput.PICKUP && (button < 0 || button > 1)) {
++        if (action != ContainerInput.PICKUP && action != ContainerInput.QUICK_MOVE
++                && action != ContainerInput.SWAP && action != ContainerInput.THROW) {
              return false;
          }
  
@@ -1900,7 +1620,7 @@ index 2d003b0741ae6ea3658d427e4086cc6e16a22be5..36213a789f62c94ea8f4c749a3f5fcf8
              return false;
          }
 +        return NativeCraftingOutput.handle(this.user, this, this, 32, match,
-+                revision, action == ContainerInput.QUICK_MOVE, this::updateOutput, this::refreshOutput);
++                revision, action, button, this::updateOutput, this::refreshOutput);
 +    }
 +
 +    public boolean handleRecipePlacement(final CraftingDataStorage recipe,
@@ -2012,7 +1732,7 @@ index 2d003b0741ae6ea3658d427e4086cc6e16a22be5..36213a789f62c94ea8f4c749a3f5fcf8
      }
  
      private static BedrockItem result(final CraftingDataStorage data) {
-@@ -202,18 +178,4 @@ public final class CraftingTableContainer extends Container {
+@@ -202,18 +176,4 @@ public final class CraftingTableContainer extends Container {
          return BedrockItem.empty();
      }
  
@@ -2285,7 +2005,7 @@ index 59ecdd6f4c840d86fef28ef2a8a3fa323ce7aa4e..e55f27333d99b734994e621737daeef7
              return slot - 27;
          } else if (slot >= 32 && slot <= 40) {
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
-index dcbf5187554729b32c90200fbff301a47ccd9311..89c4a3451ac1df4961f9fd7761b29c6e94d450eb 100644
+index dcbf5187554729b32c90200fbff301a47ccd9311..52dbd1c1c8f27e498f189df52ced78131349c9ae 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/player/InventoryContainer.java
 @@ -26,24 +26,38 @@ import com.viaversion.viaversion.api.type.Types;
@@ -2375,7 +2095,7 @@ index dcbf5187554729b32c90200fbff301a47ccd9311..89c4a3451ac1df4961f9fd7761b29c6e
          System.arraycopy(armorItems, 0, combinedItems, 5, armorItems.length);
          System.arraycopy(inventoryItems, 9, combinedItems, 9, 27);
          System.arraycopy(inventoryItems, 0, combinedItems, 36, 9);
-@@ -141,6 +181,78 @@ public class InventoryContainer extends Container {
+@@ -141,6 +181,76 @@ public class InventoryContainer extends Container {
          return (byte) ContainerID.CONTAINER_ID_INVENTORY.getValue();
      }
  
@@ -2425,10 +2145,8 @@ index dcbf5187554729b32c90200fbff301a47ccd9311..89c4a3451ac1df4961f9fd7761b29c6e
 +
 +    private boolean handleCraftingOutput(final int revision, final byte button,
 +            final ContainerInput action) {
-+        if (action != ContainerInput.PICKUP && action != ContainerInput.QUICK_MOVE) {
-+            return false;
-+        }
-+        if (action == ContainerInput.PICKUP && (button < 0 || button > 1)) {
++        if (action != ContainerInput.PICKUP && action != ContainerInput.QUICK_MOVE
++                && action != ContainerInput.SWAP && action != ContainerInput.THROW) {
 +            return false;
 +        }
 +        final CraftingDataTracker.RecipeMatch match = this.user.get(CraftingDataTracker.class)
@@ -2438,7 +2156,7 @@ index dcbf5187554729b32c90200fbff301a47ccd9311..89c4a3451ac1df4961f9fd7761b29c6e
 +        }
 +        final var hud = this.user.get(InventoryTracker.class).getHudContainer();
 +        return NativeCraftingOutput.handle(this.user, this, hud, 28, match,
-+                revision, action == ContainerInput.QUICK_MOVE, this::updateCraftingOutput, this::refreshCraftingOutput);
++                revision, action, button, this::updateCraftingOutput, this::refreshCraftingOutput);
 +    }
 +
 +    private static BedrockItem craftingResult(final CraftingDataStorage data) {
@@ -2563,18 +2281,18 @@ index 84d17e3b7d20f4e8edf1245b10633a7c055a05bb..0e8f147a2a9f93b9aa59bdffbe7aff29
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
-index 245af30395bd1367cf1fa62c12f32e0b1ee54ded..b879f57cb41a244b02c6bd0486a740823e657de6 100644
+index 10d5a473a63607c0f9d94fa965df1f91236bf08a..1d91e5f4133bf48f71452cc017c4c6e072deb7a4 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
-@@ -54,6 +54,7 @@ import net.raphimc.viabedrock.protocol.model.Position3f;
- import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
+@@ -56,6 +56,7 @@ import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
+ import net.raphimc.viabedrock.protocol.rewriter.InventoryTransactionRewriter;
  import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
  import net.raphimc.viabedrock.protocol.storage.NativeContainerUiState;
 +import net.raphimc.viabedrock.protocol.storage.NativeCookingUiState;
  import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
  import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
  import net.raphimc.viabedrock.protocol.storage.EntityTracker;
-@@ -169,6 +170,7 @@ public final class PacketFactory {
+@@ -171,6 +172,7 @@ public final class PacketFactory {
          if (!containerSetContent.isCancelled()) {
              containerSetContent.send(BedrockProtocol.class);
              sendJavaCursorForHudUpdate(user, container);
@@ -2583,10 +2301,10 @@ index 245af30395bd1367cf1fa62c12f32e0b1ee54ded..b879f57cb41a244b02c6bd0486a74082
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
-index feeded6c85415321703b76cdc55887d993d30ee1..b756203441cb6832d26a4d01b4f0e9b0d93d5246 100644
+index 74903b6da80421654aa2a39c2a1f4f0255afaccd..bd92709177d25c1f86e8cd7522c31e0ed051cdfd 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
-@@ -200,6 +200,7 @@ public class BedrockProtocol
+@@ -201,6 +201,7 @@ public class BedrockProtocol
          user.put(new PacketSyncStorage(user));
          user.put(new ChannelStorage());
          user.put(new NativeContainerUiState());
@@ -2594,7 +2312,7 @@ index feeded6c85415321703b76cdc55887d993d30ee1..b756203441cb6832d26a4d01b4f0e9b0
          user.put(new NativeHudTitleState());
          user.put(new NativeHudActionbarState());
          user.put(new NativeToastQueue());
-@@ -226,6 +227,7 @@ public class BedrockProtocol
+@@ -227,6 +228,7 @@ public class BedrockProtocol
          user.put(new InventoryRequestTracker(user));
          user.put(new PlayerInventoryScreenTracker(user));
          user.put(new CraftingDataTracker(user));
@@ -2678,7 +2396,7 @@ index 0000000000000000000000000000000000000000..c3fec14d4a69b40e3bc73ad35d6c9ba4
 +public record InventoryOptions(int leftTab, int rightTab, boolean filtering, int inventoryLayout, int craftingLayout) {
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/ItemRegistry.java b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemRegistry.java
-index f769eb30471c2cb270073f44b9a4a76d90b54060..4b1a8040aae61cee5f501784e26b7c61732bafbe 100644
+index 2e96580809d9afa5090a2865c9712a48bd8fbea3..4840e20fc5c3d5a59c1098e61dbfc531fb55a638 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/model/ItemRegistry.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemRegistry.java
 @@ -254,6 +254,18 @@ public final class ItemRegistry {
@@ -3418,18 +3136,18 @@ index 715b9c69702179a864e1b5f1b59f97a2a198aedc..b02b3a7109a415ac788a49d0ce7f94db
              buffer.release();
          }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-index eb11f2985cef3747bbb8ad576920588c13d360b2..811a349e82ceec015311ebf3aeb2c9be89cf5752 100644
+index 8340dc469bd7ecd9329957e0d12b4d04af8aa828..bd3410c3b023ee3233a4890242b8b3b73214bf93 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
-@@ -25,6 +25,7 @@ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+@@ -24,6 +24,7 @@ import com.viaversion.viaversion.api.minecraft.GameProfile;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
  import com.viaversion.viaversion.api.protocol.packet.State;
- import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
  import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.libs.gson.JsonObject;
  import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
  import com.viaversion.viaversion.util.Pair;
  import java.util.ArrayList;
-@@ -318,7 +319,9 @@ public final class HudPackets {
+@@ -340,7 +341,9 @@ public final class HudPackets {
  
      /**
       * Shows a toast phase through the native HUD frontend. Showing a toast plays random.toast at full volume and pitch,
@@ -3440,7 +3158,7 @@ index eb11f2985cef3747bbb8ad576920588c13d360b2..811a349e82ceec015311ebf3aeb2c9be
       */
      public static void presentToast(final UserConnection user, final NativeToastQueue.Step step) {
          if (step == null) {
-@@ -326,33 +329,51 @@ public final class HudPackets {
+@@ -348,15 +351,33 @@ public final class HudPackets {
          }
          final int context = ResourcePackStorage.nativeUiContext(user, hudChannel(user, NativeHudInputs.Kind.TOAST));
          final var resources = user.get(ResourcePackStorage.class);
@@ -3471,11 +3189,19 @@ index eb11f2985cef3747bbb8ad576920588c13d360b2..811a349e82ceec015311ebf3aeb2c9be
 +            user.get(NativeToastQueue.class).notice().show(user, "", "");
          }
          if (context == 0) {
--            if (!stockNotices(user) || step.phase() == HudToastUi.Phase.OUT) {
-+            if (!(step.toast() instanceof NativeToastQueue.Toast toast) || !stockNotices(user) || step.phase() == HudToastUi.Phase.OUT) {
+-            if (resources == null || step.phase() == HudToastUi.Phase.OUT) {
++            if (!(step.toast() instanceof NativeToastQueue.Toast toast) || resources == null || step.phase() == HudToastUi.Phase.OUT) {
                  return;
              }
--            notice.show(user, step.toast().title(), step.toast().content());
+-            final var toast = step.toast();
+             final ChannelStorage channels = user.get(ChannelStorage.class);
+             if (channels != null && channels.hasChannel(StockNotice.TOAST_CHANNEL)) {
+                 final PacketWrapper payload = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, user);
+@@ -366,25 +387,24 @@ public final class HudPackets {
+                 payload.send(BedrockProtocol.class);
+                 return; // Java's toast manager supplies its own sound and animation.
+             }
+-            notice.show(user, toast.title(), toast.content());
 +            user.get(NativeToastQueue.class).notice().show(user, toast.title(), toast.content());
          } else {
 -            if (new HudToastUi(step.toast().title(), step.toast().content(), step.phase())
@@ -3506,7 +3232,7 @@ index eb11f2985cef3747bbb8ad576920588c13d360b2..811a349e82ceec015311ebf3aeb2c9be
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index de222b5058e0e20e76d328992a4ff9b23f08f03b..e295e6ff1465083959af5308d98719f1488a29ba 100644
+index 732345011b4e2afbdd6b6c0457beaa581ff54e52..de7ea10e6ef98d43e4d820ee3806de5c7b978b22 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -19,6 +19,7 @@ package net.raphimc.viabedrock.protocol.packet;
@@ -3538,18 +3264,18 @@ index de222b5058e0e20e76d328992a4ff9b23f08f03b..e295e6ff1465083959af5308d98719f1
  import net.raphimc.viabedrock.protocol.model.inventory.InventoryTransactionData;
  import net.raphimc.viabedrock.protocol.model.recipe.EnchantData;
 +import net.raphimc.viabedrock.protocol.rewriter.GameTypeRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.ItemDataRewriter;
  import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
  import net.raphimc.viabedrock.protocol.rewriter.InventoryTransactionRewriter;
- import net.raphimc.viabedrock.protocol.storage.*;
-@@ -79,6 +83,7 @@ import net.raphimc.viabedrock.protocol.types.recipe.CraftingDataReader;
- 
- import java.util.ArrayList;
+@@ -82,6 +86,7 @@ import java.util.ArrayList;
+ import java.util.LinkedHashMap;
  import java.util.List;
+ import java.util.Map;
 +import java.util.Set;
+ import java.util.concurrent.ThreadLocalRandom;
  import java.util.logging.Level;
- 
- public final class InventoryPackets {
-@@ -155,11 +160,69 @@ public final class InventoryPackets {
+ import java.util.random.RandomGenerator;
+@@ -160,11 +165,69 @@ public final class InventoryPackets {
          final short javaId = container.translateContainerData(id);
          if (javaId < 0) {
              wrapper.cancel();
@@ -3619,7 +3345,7 @@ index de222b5058e0e20e76d328992a4ff9b23f08f03b..e295e6ff1465083959af5308d98719f1
      }
  
      static void handleContainerClose(final PacketWrapper wrapper) {
-@@ -291,6 +354,9 @@ public final class InventoryPackets {
+@@ -423,6 +486,9 @@ public final class InventoryPackets {
                          container.markServerUpdate();
                          wrapper.user().get(InventoryRequestTracker.class)
                                  .handleAuthoritativeContent(container);
@@ -3629,7 +3355,7 @@ index de222b5058e0e20e76d328992a4ff9b23f08f03b..e295e6ff1465083959af5308d98719f1
                          if (container instanceof StonecutterContainer stonecutter) {
                              stonecutter.refreshInput();
                              wrapper.cancel();
-@@ -298,6 +364,7 @@ public final class InventoryPackets {
+@@ -430,6 +496,7 @@ public final class InventoryPackets {
                          }
                          PacketFactory.writeJavaContainerSetContent(wrapper, container);
                          PacketFactory.sendJavaCursorForHudUpdate(wrapper.user(), container);
@@ -3637,7 +3363,7 @@ index de222b5058e0e20e76d328992a4ff9b23f08f03b..e295e6ff1465083959af5308d98719f1
                      } else {
                          wrapper.cancel();
                      }
-@@ -333,6 +400,12 @@ public final class InventoryPackets {
+@@ -465,6 +532,12 @@ public final class InventoryPackets {
                              wrapper.cancel();
                              return;
                          }
@@ -3650,7 +3376,7 @@ index de222b5058e0e20e76d328992a4ff9b23f08f03b..e295e6ff1465083959af5308d98719f1
                          if (container instanceof StonecutterContainer stonecutter && slot == 3) {
                              stonecutter.refreshInput();
                              wrapper.cancel();
-@@ -357,6 +430,7 @@ public final class InventoryPackets {
+@@ -489,6 +562,7 @@ public final class InventoryPackets {
                          }
                          wrapper.write(
                                  VersionedTypes.V26_4.item, container.getJavaItem(slot)); // item
@@ -3658,7 +3384,7 @@ index de222b5058e0e20e76d328992a4ff9b23f08f03b..e295e6ff1465083959af5308d98719f1
                      } else {
                          wrapper.cancel();
                      }
-@@ -420,6 +494,14 @@ public final class InventoryPackets {
+@@ -552,6 +626,14 @@ public final class InventoryPackets {
                          inventoryTracker.removeDynamicContainer(containerName);
                      }
                  });
@@ -3673,7 +3399,7 @@ index de222b5058e0e20e76d328992a4ff9b23f08f03b..e295e6ff1465083959af5308d98719f1
          protocol.registerClientbound(
                  ClientboundBedrockPackets.CRAFTING_DATA,
                  null,
-@@ -430,7 +512,42 @@ public final class InventoryPackets {
+@@ -562,7 +644,42 @@ public final class InventoryPackets {
                      final CraftingDataReader.Data data = CraftingDataReader.read(wrapper);
                      tracker.updateCraftingDataList(data.recipes(), data.clearRecipes());
                      tracker.updateBrewingReagents(data.brewingReagents(), data.clearRecipes());
@@ -3716,7 +3442,7 @@ index de222b5058e0e20e76d328992a4ff9b23f08f03b..e295e6ff1465083959af5308d98719f1
                  });
          protocol.registerClientbound(
                  ClientboundBedrockPackets.CONTAINER_SET_DATA,
-@@ -587,6 +704,46 @@ public final class InventoryPackets {
+@@ -658,6 +775,46 @@ public final class InventoryPackets {
                  ServerboundPackets26_3.CONTAINER_CLICK,
                  null,
                  ContainerPackets::handleClick);
@@ -3764,7 +3490,7 @@ index de222b5058e0e20e76d328992a4ff9b23f08f03b..e295e6ff1465083959af5308d98719f1
                  ServerboundPackets26_3.CONTAINER_BUTTON_CLICK,
                  null,
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
-index 5f2c0cf1faa41d5e447e9d46cc45c93d50a681e2..343665999c533278eb3c178495e0afdd350c4e68 100644
+index 4ea334dfd2574a9d2a5c443fb1337ec68f476d63..e7e8b6ac59296f99c1485dbda653241d6ae07ad0 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
 @@ -619,6 +619,7 @@ public final class JoinPackets {
@@ -3776,7 +3502,7 @@ index 5f2c0cf1faa41d5e447e9d46cc45c93d50a681e2..343665999c533278eb3c178495e0afdd
          user.get(FogStorage.class).markJoined();
          user.get(FogStorage.class).sendSnapshot();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
-index ed0c4d5b24d3ebb95b145ed9a86673e1bb3e9544..7ea40dcb2887aed8e4a1e34988c6bdcd0e0d4244 100644
+index e563b4f2fd25250907fcc24d4f098986decd5d41..fa1c02a4263c9f43769440c9fb7e434fc09ef2e1 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
 @@ -27,7 +27,20 @@ import net.raphimc.viabedrock.protocol.storage.PlayerInventoryScreenTracker;
@@ -3798,9 +3524,9 @@ index ed0c4d5b24d3ebb95b145ed9a86673e1bb3e9544..7ea40dcb2887aed8e4a1e34988c6bdcd
 +import net.raphimc.viabedrock.api.model.NativeFurnaceOptions;
 +import net.raphimc.viabedrock.protocol.storage.InventoryOptionsStorage;
  import net.raphimc.viabedrock.api.model.NativeContainerStatus;
+ import net.raphimc.viabedrock.api.model.NativeContainerItems;
  import net.raphimc.viabedrock.api.model.NativeContainerMessage;
- import com.viaversion.viaversion.api.protocol.packet.State;
-@@ -238,6 +251,79 @@ public final class MultiStatePackets {
+@@ -239,6 +252,79 @@ public final class MultiStatePackets {
              }
              return;
          }
@@ -3880,7 +3606,7 @@ index ed0c4d5b24d3ebb95b145ed9a86673e1bb3e9544..7ea40dcb2887aed8e4a1e34988c6bdcd
          if (channel.equals(CameraAimAssistActivation.Control.CHANNEL)) {
              if (wrapper.user().getProtocolInfo().getClientState() == State.PLAY) {
                  final var input = Unpooled.wrappedBuffer(wrapper.read(Types.REMAINING_BYTES));
-@@ -300,6 +386,20 @@ public final class MultiStatePackets {
+@@ -301,6 +387,20 @@ public final class MultiStatePackets {
              }
              return;
          }
@@ -3899,9 +3625,9 @@ index ed0c4d5b24d3ebb95b145ed9a86673e1bb3e9544..7ea40dcb2887aed8e4a1e34988c6bdcd
 +            return;
 +        }
          if (channel.equals(NativeContainerMessage.CURRENT_CHANNEL)) {
+             final ChannelStorage channels = wrapper.user().get(ChannelStorage.class);
              if (wrapper.user().getProtocolInfo().getClientState() == State.PLAY
-                     && wrapper.user().get(ChannelStorage.class).hasChannel(channel)
-@@ -345,6 +445,12 @@ public final class MultiStatePackets {
+@@ -348,6 +448,12 @@ public final class MultiStatePackets {
              if (screens != null) {
                  screens.refreshCapability();
              }
@@ -3914,7 +3640,7 @@ index ed0c4d5b24d3ebb95b145ed9a86673e1bb3e9544..7ea40dcb2887aed8e4a1e34988c6bdcd
              if (channels.contains(PlayerInputPermissions.CHANNEL) && wrapper.user().has(PlayerInputStorage.class)) {
                  wrapper.user().get(PlayerInputStorage.class).withdrawRawInput();
              }
-@@ -357,6 +463,11 @@ public final class MultiStatePackets {
+@@ -362,6 +468,11 @@ public final class MultiStatePackets {
                      && wrapper.user().has(NativeContainerUiState.class)) {
                  wrapper.user().get(NativeContainerUiState.class).clearActions();
              }
@@ -3926,7 +3652,7 @@ index ed0c4d5b24d3ebb95b145ed9a86673e1bb3e9544..7ea40dcb2887aed8e4a1e34988c6bdcd
              if (wrapper.user().has(VehiclePredictionStorage.class)) {
                  wrapper.user().get(VehiclePredictionStorage.class).refresh();
              }
-@@ -461,6 +572,12 @@ public final class MultiStatePackets {
+@@ -466,6 +577,12 @@ public final class MultiStatePackets {
              if (screens != null) {
                  screens.refreshCapability();
              }
@@ -3940,10 +3666,10 @@ index ed0c4d5b24d3ebb95b145ed9a86673e1bb3e9544..7ea40dcb2887aed8e4a1e34988c6bdcd
              InventoryPackets.sendIncrementalDragCapability(wrapper.user());
              if (channels.contains(LocatorBarSnapshot.CHANNEL) && wrapper.user().has(PlayerWaypointTracker.class)) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
-index 984af9611eab03702d6ba2850559db67093f9e50..065c745e7e4c07c08c55f7ca4c9b194177d93fa6 100644
+index 6c139fe8b8b5de2c8c0e4693903befd6685abd0e..f022d8a908bdddfa729368e899f3ab6e803d521c 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
-@@ -45,6 +45,7 @@ import net.raphimc.viabedrock.api.model.BlockState;
+@@ -44,6 +44,7 @@ import net.raphimc.viabedrock.api.model.BlockState;
  import net.raphimc.viabedrock.api.model.BedrockBlockState;
  import net.raphimc.viabedrock.api.model.NativeItemNames;
  import net.raphimc.viabedrock.api.model.NativeItemHoverText;
@@ -3951,7 +3677,7 @@ index 984af9611eab03702d6ba2850559db67093f9e50..065c745e7e4c07c08c55f7ca4c9b1941
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ItemVersion;
  import net.raphimc.viabedrock.protocol.model.NativeEquipmentHoverText;
  import net.raphimc.viabedrock.api.model.container.NativeItemStackMatcher;
-@@ -57,6 +58,10 @@ import net.raphimc.viabedrock.api.model.NativeBundleTooltipItems;
+@@ -56,6 +57,10 @@ import net.raphimc.viabedrock.api.model.NativeBundleTooltipItems;
  import net.raphimc.viabedrock.api.model.NativeContainerMessage;
  import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
  import com.viaversion.nbt.tag.ByteArrayTag;
@@ -3962,7 +3688,7 @@ index 984af9611eab03702d6ba2850559db67093f9e50..065c745e7e4c07c08c55f7ca4c9b1941
  import net.raphimc.viabedrock.api.util.TextUtil;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
-@@ -72,9 +77,13 @@ import net.raphimc.viabedrock.protocol.model.SavedItemStack;
+@@ -71,9 +76,13 @@ import net.raphimc.viabedrock.protocol.model.SavedItemStack;
  import net.raphimc.viabedrock.protocol.model.NativeItemDefinitions;
  import net.raphimc.viabedrock.protocol.model.NativeRecipeRegistry;
  import net.raphimc.viabedrock.protocol.model.ItemNameContext;
@@ -3976,7 +3702,7 @@ index 984af9611eab03702d6ba2850559db67093f9e50..065c745e7e4c07c08c55f7ca4c9b1941
  import net.raphimc.viabedrock.protocol.model.ItemCookingProperties;
  import net.raphimc.viabedrock.protocol.model.ItemCooldown;
  import net.raphimc.viabedrock.protocol.model.ItemAnimationData;
-@@ -94,17 +103,20 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+@@ -93,17 +102,20 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  import net.raphimc.viabedrock.protocol.types.array.ArrayType;
  import net.raphimc.viabedrock.protocol.types.inventory.ItemStackRequestResultType;
  import net.raphimc.viabedrock.protocol.types.item.BedrockItemType;
@@ -3998,7 +3724,7 @@ index 984af9611eab03702d6ba2850559db67093f9e50..065c745e7e4c07c08c55f7ca4c9b1941
  import java.util.logging.Level;
  
  public class ItemRewriter extends StoredObject implements NetworkItemStackContext {
-@@ -129,6 +141,8 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -128,6 +140,8 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
      private final Map<String, ClientItem> clientItems;
      private final Int2ObjectMap<IntSortedSet> blockItemValidBlockStates;
      private final Type<BedrockItem> itemType;
@@ -4007,7 +3733,7 @@ index 984af9611eab03702d6ba2850559db67093f9e50..065c745e7e4c07c08c55f7ca4c9b1941
      private final Type<BedrockItem> optionalItemType;
      private final Type<BedrockItem[]> itemArrayType;
      private final Type<BedrockItem> newItemType;
-@@ -225,6 +239,8 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -224,6 +238,8 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
                          this.items.getOrDefault("minecraft:shield", 0),
                          false,
                          this);
@@ -4016,7 +3742,7 @@ index 984af9611eab03702d6ba2850559db67093f9e50..065c745e7e4c07c08c55f7ca4c9b1941
          this.optionalItemType = new OptionalType<>(this.itemType);
          this.itemArrayType = new ArrayType<>(this.itemType, BedrockTypes.UNSIGNED_VAR_INT);
          this.newItemType =
-@@ -641,6 +657,27 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -692,6 +708,27 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
          return keys;
      }
  
@@ -4044,7 +3770,7 @@ index 984af9611eab03702d6ba2850559db67093f9e50..065c745e7e4c07c08c55f7ca4c9b1941
      private ItemNameContext itemNameContext() {
          return new ItemNameContext((block, metadata) -> this.user().get(BlockStateRewriter.class).blockItemNameKey(block, metadata),
                  key -> this.user().get(ResourcePackStorage.class).getTexts().translate(key),
-@@ -727,6 +764,14 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -778,6 +815,14 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
                  (definition, auxiliary) -> this.associatedBlock(blocks, definition, auxiliary));
      }
  
@@ -4059,7 +3785,7 @@ index 984af9611eab03702d6ba2850559db67093f9e50..065c745e7e4c07c08c55f7ca4c9b1941
      public BedrockItem createDefinitionItem(final NativeItemDefinitions.Definition<?> definition, final int metadata, final int amount) {
          final var blocks = this.user().get(BlockStateRewriter.class);
          return this.registry.createDefinitionItem(definition, metadata, amount,
-@@ -769,6 +814,89 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -820,6 +865,89 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
                  ? this.user().get(BlockStateRewriter.class).blockItemRecipeDescriptor(item.blockRuntimeId()) : null);
      }
  
@@ -4149,7 +3875,7 @@ index 984af9611eab03702d6ba2850559db67093f9e50..065c745e7e4c07c08c55f7ca4c9b1941
      public boolean matchesRecipeItem(final String identifier, final int metadata, final BedrockItem item) {
          if (item == null) {
              return false;
-@@ -777,6 +905,37 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -828,6 +956,37 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
          return NativeRecipeDescriptor.resolveName(identifier, metadata, context).matchesStack(item, context, this::recipeDescriptor);
      }
  
@@ -4187,7 +3913,7 @@ index 984af9611eab03702d6ba2850559db67093f9e50..065c745e7e4c07c08c55f7ca4c9b1941
      public ItemRegistry getItemRegistry() {
          return this.registry;
      }
-@@ -799,6 +958,22 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -850,6 +1009,22 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
          return NativeItemStackMatcher.matchesIdentity(query, candidate, blocks::blockState, blocks::restrictionBlocks);
      }
  
@@ -4210,7 +3936,7 @@ index 984af9611eab03702d6ba2850559db67093f9e50..065c745e7e4c07c08c55f7ca4c9b1941
      public boolean canMerge(final BedrockItem source, final BedrockItem destination) {
          if (destination == null || destination.isEmpty() || !this.registry.sameDefinition(source, destination)) {
              return false;
-@@ -843,6 +1018,14 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
+@@ -894,6 +1069,14 @@ public class ItemRewriter extends StoredObject implements NetworkItemStackContex
          return this.itemType;
      }
  
@@ -4240,7 +3966,7 @@ index 80abf34d64a92abacff3be336ca73a438cee5a45..621eec253ec812a219599ba736a381dc
      @Override
      public @NonNull String toString() {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
-index 85c9eaab44c57e3c92cf723147562259ea132ebf..6cb6f51ce7dc014b1ae3ac3a5d69472b790a749b 100644
+index 2335c7356a10eaf7c3d91ac09cc41d624f093dfc..6cb6f51ce7dc014b1ae3ac3a5d69472b790a749b 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CraftingDataTracker.java
 @@ -17,6 +17,7 @@
@@ -4705,12 +4431,6 @@ index 85c9eaab44c57e3c92cf723147562259ea132ebf..6cb6f51ce7dc014b1ae3ac3a5d69472b
          }
 -        return true;
 +        return false;
-+    }
-+
-+    static int[] matchShaped(final ShapedRecipe recipe,
-+            final BedrockItem[] inputs,
-+            final IngredientMatcher matches) {
-+        return matchShaped(recipe, inputs, 3, matches);
      }
  
 -    private boolean matchesShaped(final Container container, final ShapedRecipe recipe) {
@@ -4719,6 +4439,12 @@ index 85c9eaab44c57e3c92cf723147562259ea132ebf..6cb6f51ce7dc014b1ae3ac3a5d69472b
 -        final int width = pattern[0].length;
 -        if (width > 3 || height > 3) {
 -            return false;
++    static int[] matchShaped(final ShapedRecipe recipe,
++            final BedrockItem[] inputs,
++            final IngredientMatcher matches) {
++        return matchShaped(recipe, inputs, 3, matches);
++    }
++
 +    static int[] matchShaped(final ShapedRecipe recipe,
 +            final BedrockItem[] inputs, final int gridWidth,
 +            final IngredientMatcher matches) {
@@ -5122,7 +4848,7 @@ index 85c9eaab44c57e3c92cf723147562259ea132ebf..6cb6f51ce7dc014b1ae3ac3a5d69472b
      }
  
      /**
-@@ -290,4 +910,163 @@ public final class CraftingDataTracker extends StoredObject {
+@@ -290,6 +910,163 @@ public final class CraftingDataTracker extends StoredObject {
  
      private record StonecutterEntry(int inputId, Item output) { }
  
@@ -5283,8 +5009,8 @@ index 85c9eaab44c57e3c92cf723147562259ea132ebf..6cb6f51ce7dc014b1ae3ac3a5d69472b
 +        boolean matches(int index, ItemDescriptor descriptor, BedrockItem item);
 +    }
 +
-+    public record RecipeMatch(CraftingDataStorage data, int[] amounts) { }
-+
+     public record RecipeMatch(CraftingDataStorage data, int[] amounts) { }
+ 
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryOptionsStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryOptionsStorage.java
 new file mode 100644
@@ -5491,24 +5217,10 @@ index 0000000000000000000000000000000000000000..43454e7836fe25c91c8d3283f3db075f
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
-index ef1ae8a9a18c1b346edaeba6c62ad0edf3a00a10..2fa1d501a2590e9cb453229b40f8dec3f41a8a57 100644
+index 618ebdc580a81a3db0cae697c5b2814371868b06..39e55038b4e7fbe25e4cbd4db45cc0d0d6c6cd75 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTracker.java
-@@ -225,6 +225,13 @@ public class InventoryRequestTracker extends StoredObject {
-         return !this.requests.isEmpty() || this.craftedItemSynchronization != null || this.batchChanges != null;
-     }
- 
-+    public boolean canStartRecipePlacement() {
-+        final var inventory = this.user().get(InventoryTracker.class);
-+        final var container = inventory == null ? null : inventory.getCurrentContainer();
-+        return !this.hasPending() && !this.recovery.isActive() && !this.isWaitingForInventoryOpen()
-+                && (container == null || !container.hasIncrementalDrag());
-+    }
-+
-     public boolean isPredictingClick() {
-         return this.predictingClick;
-     }
-@@ -510,6 +517,7 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -547,6 +547,7 @@ public class InventoryRequestTracker extends StoredObject {
              this.transferBatch = null;
              this.craftedItemSynchronization = null;
              this.resetRecovery();
@@ -5516,7 +5228,7 @@ index ef1ae8a9a18c1b346edaeba6c62ad0edf3a00a10..2fa1d501a2590e9cb453229b40f8dec3
              PacketFactory.sendJavaContainerSetContent(this.user(), tracker.getInventoryContainer());
          }
      }
-@@ -573,6 +581,7 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -610,6 +611,7 @@ public class InventoryRequestTracker extends StoredObject {
              this.batchChanges.addAll(changed);
              return;
          }
@@ -5524,7 +5236,7 @@ index ef1ae8a9a18c1b346edaeba6c62ad0edf3a00a10..2fa1d501a2590e9cb453229b40f8dec3
          if (response.result() == ItemStackNetResult.Success) {
              this.drainQueuedInteractions();
          }
-@@ -615,6 +624,7 @@ public class InventoryRequestTracker extends StoredObject {
+@@ -652,6 +654,7 @@ public class InventoryRequestTracker extends StoredObject {
              this.predictingClick = wasPredicting;
              this.batchChanges = null;
          }
@@ -6499,7 +6211,7 @@ index 0000000000000000000000000000000000000000..6b9753420195a058d9f7dc83d9df819c
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueue.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueue.java
-index a9d5ea937399a41001d24e9e896da009b0c6aafe..289dcb6e9fd7c8ba941fefa14cf10ddb1321b92e 100644
+index a0abf3d1013fb17c8c94708ba8289cc540d70c58..b49a15b4637599a9ead9b98a864e2778c78d5cf9 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueue.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/NativeToastQueue.java
 @@ -21,12 +21,14 @@ import com.viaversion.viaversion.api.connection.StorableObject;
@@ -6522,7 +6234,7 @@ index a9d5ea937399a41001d24e9e896da009b0c6aafe..289dcb6e9fd7c8ba941fefa14cf10ddb
  
 @@ -37,35 +39,63 @@ public final class NativeToastQueue implements StorableObject {
  
-     private static final int MAX_QUEUED = 1024;
+     private final StockNotice notice = new StockNotice();
  
 -    private final Deque<Toast> queued = new ArrayDeque<>();
 -    private Toast current;
@@ -8907,7 +8619,7 @@ index 0000000000000000000000000000000000000000..68e592482395d65034f717e8b8e3e4d5
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/container/block/SmithingPreviewTest.java b/src/test/java/net/raphimc/viabedrock/api/model/container/block/SmithingPreviewTest.java
-index d0fd8129291bcecd1508c0150a0620af9d40ba3c..918f3b9760bf18ef83c841bb1fb0bc3f2780af85 100644
+index 57c79d064283764a33ada68e88b1a121404082ff..acf040c9b1442949653daaecfae592e04af54069 100644
 --- a/src/test/java/net/raphimc/viabedrock/api/model/container/block/SmithingPreviewTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/container/block/SmithingPreviewTest.java
 @@ -75,7 +75,7 @@ class SmithingPreviewTest {
@@ -10260,7 +9972,7 @@ index 0000000000000000000000000000000000000000..823c056f61397b4280a3a29af6639463
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java
-index 016053a24f1155a37521d6fb68472ad0feec0788..640d925b2bbb8e6afcdea5a4eac89ce355c05b3a 100644
+index d9c336f70de94be6f16755c3ffd7e9f5cd7d502d..1b600fa6883bd2ebf87b474329f0dbfa8b562463 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/InventoryPacketsTest.java
 @@ -26,6 +26,7 @@ import com.viaversion.viaversion.exception.InformativeException;
@@ -10286,7 +9998,7 @@ index 016053a24f1155a37521d6fb68472ad0feec0788..640d925b2bbb8e6afcdea5a4eac89ce3
  import org.junit.jupiter.api.Test;
  import org.junit.jupiter.api.BeforeAll;
  
-@@ -150,13 +159,48 @@ class InventoryPacketsTest {
+@@ -181,13 +190,48 @@ class InventoryPacketsTest {
          writeCreativeDescriptor(descriptors, 529, fireworkData);
          final PacketWrapper wrapper = new PacketWrapperImpl(0, descriptors, null);
  
@@ -12518,10 +12230,10 @@ index 14ea90c77ca8b2d025105bed5616d061d559047f..00330d30defa34d875f69d98b417a027
          }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/CraftingCursorTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/CraftingCursorTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..20cdab78aada64cd36b86139d22ad332f58c8f21
+index 0000000000000000000000000000000000000000..d406f4890bd8b53486e42c33433c7bc94ec4513c
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/CraftingCursorTest.java
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,401 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -12576,6 +12288,55 @@ index 0000000000000000000000000000000000000000..20cdab78aada64cd36b86139d22ad332
 +import static org.mockito.Mockito.*;
 +
 +class CraftingCursorTest {
++
++    @ParameterizedTest
++    @ValueSource(booleans = {false, true})
++    void numberKeyMovesOneWholeResultToTheChosenHotbarSlotOrLeavesTheGridAlone(final boolean table) {
++        final var fixture = new Fixture(table);
++        final var player = fixture.inventory.getInventoryContainer();
++        player.setItem(3, item(2, 61, 43));
++        try (var packets = mockStatic(PacketFactory.class)) {
++            final var sent = new ArrayList<ItemStackRequestInfo>();
++            PacketFixtures.onInventoryRequest(packets, fixture.user, batch -> sent.addAll(Arrays.asList(batch)));
++            assertFalse(fixture.output.handleClick(0, (short) 0, (byte) 3, ContainerInput.SWAP));
++            assertTrue(sent.isEmpty());
++            assertEquals(2, fixture.ingredient().amount());
++
++            player.setItem(3, item(2, 60, 44));
++            assertTrue(fixture.output.handleClick(0, (short) 0, (byte) 3, ContainerInput.SWAP));
++            assertEquals(1, sent.size());
++            final var request = sent.getFirst();
++            final var take = assertInstanceOf(ItemStackRequestAction.TakeAction.class, request.actions().getLast());
++            assertEquals(player.takeSlotInfo(3, 44), take.destination());
++            assertEquals(4, take.count());
++            assertEquals(64, player.getItem(3).amount());
++            assertTrue(fixture.cursor().isEmpty());
++            assertEquals(1, fixture.ingredient().amount());
++
++            fixture.requests.restoreRejectedRequest(fixture.requests.getRequest(request.requestId()));
++            assertEquals(60, player.getItem(3).amount());
++            assertEquals(2, fixture.ingredient().amount());
++        }
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = {false, true})
++    void droppingTheOutputConsumesOneRecipeAndLeavesTheCursorEmpty(final boolean table) {
++        final var fixture = new Fixture(table);
++        try (var packets = mockStatic(PacketFactory.class)) {
++            final var sent = new ArrayList<ItemStackRequestInfo>();
++            PacketFixtures.onInventoryRequest(packets, fixture.user, batch -> sent.addAll(Arrays.asList(batch)));
++            assertTrue(fixture.output.handleClick(0, (short) 0, (byte) 0, ContainerInput.THROW));
++            assertEquals(1, sent.size());
++            final var request = sent.getFirst();
++            final var drop = assertInstanceOf(ItemStackRequestAction.DropAction.class, request.actions().getLast());
++            assertEquals(ContainerEnumName.CreatedOutputContainer, drop.item().container().name());
++            assertEquals(request.requestId(), drop.item().stackNetworkId());
++            assertEquals(4, drop.count());
++            assertTrue(fixture.cursor().isEmpty());
++            assertEquals(1, fixture.ingredient().amount());
++        }
++    }
 +
 +    @ParameterizedTest
 +    @ValueSource(booleans = {false, true})
@@ -14359,10 +14120,10 @@ index 0000000000000000000000000000000000000000..7716656a15b5fde8ed203bb32af32686
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTrackerTest.java
-index 5785a97883109c81730c8d1e56d4b31c5666aab5..9f0e3b35c8b58f4843c4f43beed908f9046ef2ec 100644
+index d3eb2123d634d3008e486c6a836befb5f78d411d..5da6321ae9df60f54e004017609efbe6cb81d0a0 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTrackerTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryRequestTrackerTest.java
-@@ -334,6 +334,7 @@ class InventoryRequestTrackerTest {
+@@ -384,6 +384,7 @@ class InventoryRequestTrackerTest {
                  (proxy, method, args) -> method.getName().equals("get") ? storage.get(args[0]) : null);
          final InventoryTracker inventory = new InventoryTracker(user);
          storage.put(InventoryTracker.class, inventory);
@@ -14391,10 +14152,10 @@ index fc90ffd75ca6e77908f49ebd7a5d6154d4114f93..9d0abce2a84aa5593775f097f39cc99f
          return new Fixture(user, inventory, requests);
      }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeContainerResponseTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeContainerResponseTest.java
-index 12b160047db3807f013464785bcc43fa71eed25d..ec66624e6e84862f6198f94357f5260c674927fc 100644
+index 1659644c2dcaf961cd3ccb0661602f5cc3b0b52e..a0f9298891f0bb00ae0ead42c94410fda0cf4b3d 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeContainerResponseTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/NativeContainerResponseTest.java
-@@ -347,6 +347,7 @@ final class NativeContainerResponseTest {
+@@ -409,6 +409,7 @@ final class NativeContainerResponseTest {
                      final var requests = new InventoryRequestTracker(user);
                      when(user.get(InventoryTracker.class)).thenReturn(inventory);
                      when(user.get(InventoryRequestTracker.class)).thenReturn(requests);
@@ -14402,7 +14163,7 @@ index 12b160047db3807f013464785bcc43fa71eed25d..ec66624e6e84862f6198f94357f5260c
                      requests.setPredictingClick(true);
                      final var table = new CraftingTableContainer(user, (byte) 6, null, null);
                      if (workstationOpen) {
-@@ -426,6 +427,7 @@ final class NativeContainerResponseTest {
+@@ -488,6 +489,7 @@ final class NativeContainerResponseTest {
              stores.put(ItemRewriter.class, items);
              stores.put(InventoryTransactionRewriter.class, new InventoryTransactionRewriter(this.user));
              when(items.newItemType()).thenReturn(new NetworkItemStackDescriptorType(0, true, NetworkItemStackFixtures.CONTEXT));

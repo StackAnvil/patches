@@ -1,4 +1,4 @@
-import { stackJarSuffix } from "./artifact-names.ts";
+import { cubeModuleNames, stackJarSuffix } from "./artifact-names.ts";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -20,6 +20,12 @@ import { print, printError } from "./output.ts";
 
 const ArtifactManifestSchema = Schema.Struct({
   target: Schema.String,
+  auxiliaryArtifacts: Schema.Struct({
+    name: Schema.Literals(cubeModuleNames),
+    file: Schema.String,
+    sha256: Schema.String,
+    pomSha256: Schema.String,
+  }).pipe(Schema.Array, Schema.optionalKey),
   baseSha: Schema.optionalKey(Schema.String),
   jenkinsBuild: Schema.optionalKey(Schema.Finite),
   apiSha256: Schema.optionalKey(Schema.String),
@@ -66,6 +72,24 @@ export async function prepareReleaseAssets(
     if (names.has(artifact.file)) throw new Error(`Duplicate release asset: ${artifact.file}`);
     names.add(artifact.file);
     await copyFile(join(projectDir, artifact.file), join(outputDir, artifact.file));
+    for (const module of manifest.auxiliaryArtifacts ?? []) {
+      if (
+        project !== "cubeconverter" ||
+        !artifact.file.startsWith("cubeconverter-") ||
+        module.file !== artifact.file.replace(/^cubeconverter-/u, `${module.name}-`)
+      )
+        throw new Error(`Invalid CubeConverter module: ${module.file}`);
+      if (names.has(module.file)) throw new Error(`Duplicate release asset: ${module.file}`);
+      const jar = await readFile(join(projectDir, "maven", module.file));
+      const pom = await readFile(join(projectDir, "maven", module.file.replace(/\.jar$/u, ".pom")));
+      if (
+        createHash("sha256").update(jar).digest("hex") !== module.sha256 ||
+        createHash("sha256").update(pom).digest("hex") !== module.pomSha256
+      )
+        throw new Error(`Build checksum failed for ${module.name}`);
+      names.add(module.file);
+      await writeFile(join(outputDir, module.file), jar);
+    }
     if (project === "viafabricplus-bedrock" || project === "viafabricplus") {
       const manifestName = `${project}-manifest.json`;
       names.add(manifestName);

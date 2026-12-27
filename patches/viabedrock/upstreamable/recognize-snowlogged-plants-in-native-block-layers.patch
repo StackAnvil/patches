@@ -1,0 +1,168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 08:36:33 +0100
+Subject: [PATCH] feat(blocks): recognize snowlogged plants in native block
+ layers
+
+A protocol 2259 world had short grass, fern, firefly bush and bush in
+the second layer of 77 snow cells. The Bedrock 1.26.70.3 client drew
+both in cloned cells. After changing the first layer to the plant or
+air, the second layer could remain but the client never drew it twice
+or left it floating over air.
+
+Keep snow as the Java collision and interaction state. Expose the
+visible plant through the existing native block mirror and skip
+invalid-layer warnings for these pairs during chunk loads and edits.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockView.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockView.java
+index 6c45b2feb449f09cd09887dc9a5b8a5ce3cc61a5..1c18dcfd10be8012ed64f6b033136e31203c9b99 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockView.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeBlockView.java
+@@ -116,6 +116,17 @@ public final class NativeBlockView {
+         return state(this.snapshot, x, y, z, layer);
+     }
+ 
++    /** A plant rendered through snow. Removing the snow can leave a hidden secondary copy. */
++    public SnowloggedPlant snowloggedPlant(final int x, final int y, final int z) {
++        final Snapshot current = this.snapshot;
++        final var primary = state(current, x, y, z, 0);
++        if (primary == null || !"minecraft:snow_layer".equals(primary.identifier())) {
++            return null;
++        }
++        final var secondary = state(current, x, y, z, 1);
++        return secondary == null ? null : SnowloggedPlant.fromIdentifier(secondary.identifier());
++    }
++
+     /** Java liquid state selected from native layers, -1 for no fluid, or null for unknown data. */
+     public Integer fluidJavaId(final int x, final int y, final int z) {
+         final Snapshot current = this.snapshot;
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/SnowloggedPlant.java b/src/main/java/net/raphimc/viabedrock/api/model/SnowloggedPlant.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ee8ba0d2a63733b2d691cd980ec5744d956aa9c9
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/SnowloggedPlant.java
+@@ -0,0 +1,38 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model;
++
++/** Plants observed in the secondary layer beneath a native snow layer. */
++public enum SnowloggedPlant {
++
++    SHORT_GRASS,
++    FERN,
++    FIREFLY_BUSH,
++    BUSH;
++
++    public static SnowloggedPlant fromIdentifier(final String identifier) {
++        return switch (identifier) {
++            case "minecraft:short_grass" -> SHORT_GRASS;
++            case "minecraft:fern" -> FERN;
++            case "minecraft:firefly_bush" -> FIREFLY_BUSH;
++            case "minecraft:bush" -> BUSH;
++            default -> null;
++        };
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+index c0fd9286cdbbd7aabf8e2fdc57ac1cb07bd24c7e..752ac3098e42cca76848efe4b5b8bc29a0247b5b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
+@@ -72,6 +72,7 @@ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import net.raphimc.viabedrock.api.model.NativeBlockIdentifiers;
+ import net.raphimc.viabedrock.api.model.NativeBlockSection;
++import net.raphimc.viabedrock.api.model.SnowloggedPlant;
+ 
+ import io.netty.buffer.Unpooled;
+ import java.util.*;
+@@ -393,7 +394,7 @@ public class ChunkTracker extends StoredObject {
+                         this.mappingDiagnostics.missingWaterloggedBlock(blockState0);
+                     }
+                 } else {
+-                    this.mappingDiagnostics.invalidSecondaryLayer(blockState0, blockState1);
++                    this.checkSecondaryLayer(blockStateRewriter, blockState0, blockState1);
+                 }
+             }
+         }
+@@ -401,6 +402,18 @@ public class ChunkTracker extends StoredObject {
+         return remappedBlockState;
+     }
+ 
++    private void checkSecondaryLayer(final BlockStateRewriter rewriter, final int first, final int second) {
++        final BlockState secondary = rewriter.blockState(second);
++        if (secondary != null && SnowloggedPlant.fromIdentifier(secondary.namespacedIdentifier()) != null) {
++            // The server can restore the plant to the primary layer before clearing its secondary copy.
++            final BlockState primary = rewriter.blockState(first);
++            if (first == second || primary != null && "minecraft:snow_layer".equals(primary.namespacedIdentifier())) {
++                return;
++            }
++        }
++        this.mappingDiagnostics.invalidSecondaryLayer(first, second);
++    }
++
+     int getLightBlockState(final BedrockChunkSection section, final int x, final int y, final int z) {
+         final int nativeState = section.palettes(PaletteType.BLOCKS).get(0).idAt(x, y, z);
+         return this.lightBlockState(nativeState, this.getJavaBlockState(section, x, y, z));
+@@ -1541,7 +1554,7 @@ public class ChunkTracker extends StoredObject {
+                                             this.mappingDiagnostics.missingWaterloggedBlock(blockState0);
+                                         }
+                                     } else {
+-                                        this.mappingDiagnostics.invalidSecondaryLayer(blockState0, blockState1);
++                                        this.checkSecondaryLayer(blockStateRewriter, blockState0, blockState1);
+                                     }
+                                 }
+                             }
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockViewTest.java b/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockViewTest.java
+index fcc8653417feb200f7d44369d647f8daf965c91f..03463036909e65ab64b06018dc5a144c60c06859 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockViewTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/model/NativeBlockViewTest.java
+@@ -32,6 +32,32 @@ import static org.junit.jupiter.api.Assertions.*;
+ 
+ class NativeBlockViewTest {
+ 
++    @Test
++    void rendersTheSecondaryPlantOnlyWhileSnowCoversIt() {
++        final var view = new NativeBlockView();
++        final var position = new BlockPosition(-1, 65, 16);
++        view.accept(new NativeBlockIdentifiers.Reset(0, -64, 384, 0));
++        view.accept(new NativeBlockIdentifiers.Dictionary(0, List.of(
++                new NativeBlockIdentifiers.Name(1, "minecraft:snow_layer", Map.of("height", "0"), -1),
++                new NativeBlockIdentifiers.Name(2, "minecraft:fern", Map.of(), -1),
++                new NativeBlockIdentifiers.Name(3, "minecraft:firefly_bush", Map.of(), -1),
++                new NativeBlockIdentifiers.Name(4, "example:fern", Map.of(), -1))));
++        view.accept(new NativeBlockIdentifiers.Section(0, -1, 4, 1, 0, NativeBlockSection.create(index -> 1)));
++        view.accept(new NativeBlockIdentifiers.Section(0, -1, 4, 1, 1, NativeBlockSection.create(index -> 2)));
++        assertEquals(SnowloggedPlant.FERN, view.snowloggedPlant(-1, 65, 16));
++        assertEquals(-1, view.fluidJavaId(-1, 65, 16));
++
++        view.accept(new NativeBlockIdentifiers.Update(0, position, 0, 2));
++        assertNull(view.snowloggedPlant(-1, 65, 16));
++        view.accept(new NativeBlockIdentifiers.Update(0, position, 0, 0));
++        assertNull(view.snowloggedPlant(-1, 65, 16));
++        view.accept(new NativeBlockIdentifiers.Update(0, position, 0, 1));
++        view.accept(new NativeBlockIdentifiers.Update(0, position, 1, 3));
++        assertEquals(SnowloggedPlant.FIREFLY_BUSH, view.snowloggedPlant(-1, 65, 16));
++        view.accept(new NativeBlockIdentifiers.Update(0, position, 1, 4));
++        assertNull(view.snowloggedPlant(-1, 65, 16));
++    }
++
+     @Test
+     void preservesEveryCellAcrossBitWidthsAndPaletteExpansion() {
+         final Random random = new Random(2193);

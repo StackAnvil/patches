@@ -103,6 +103,24 @@ The runner saves before and after screenshots, logs, and `gameplay-results.json`
 
 After the gameplay cases, the runner restarts the Java client and checks that it rejoins the same Bedrock world. It runs the modpack join even when a gameplay assertion fails, then exits with the recorded failures. The resource pack run also reconnects while it checks cache reuse.
 
+## Real-time control
+
+This optional case uses the plain Java client and a [local Bedrock server](development.md#run-join-integration-tests).
+If your default server uses a different release, set `STACKANVIL_JAVA_BEDROCK_SERVER_HOME` to the compatible installation.
+
+```bash
+bun run lab leases
+bun run test:integration -- --route java-bedrock --plain-only --gameplay-cases realtime-course
+```
+
+The [controller](capture-lab.md#control-a-private-game-from-live-frames) locates the lime wool on the screen and jumps over a red barrier.
+It holds the attack button until it sees blue concrete behind the wool.
+The server measures the jump height and travel distance.
+It confirms that the wool is gone and the blue block remains.
+
+The run saves screenshots and `gameplay-results.json` in a private directory under `.stackanvil/integration/runs/`.
+The `feedback` field reports the frame rate, decision count, longest frame gap and longest response time.
+
 ## Complex gameplay
 
 Run the BDS cases for ranged use, projectile combat, slowing terrain, fluids, creative flight, moving item use, and fishing:

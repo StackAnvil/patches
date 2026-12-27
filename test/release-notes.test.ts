@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { releaseNotes, type ReleaseNotesInput } from "../src/release-notes.ts";
+import { releaseNotes, releasePatchList, type ReleaseNotesInput } from "../src/release-notes.ts";
 import { releaseDownloads } from "../src/release-downloads.ts";
 
 const files = [
@@ -12,10 +12,11 @@ const files = [
   "stackanvil-foundry-companion-0.1.0.jar",
 ];
 
-function notes(): string {
-  const input: ReleaseNotesInput = {
+function example(): ReleaseNotesInput {
+  return {
     tag: "stack-v0.6.9",
     minecraft: "26.3",
+    bedrock: "1.26.60",
     loader: "0.19.5",
     downloads: releaseDownloads("StackAnvil/patches", "stack-v0.6.9", files),
     viaFabricPlus: {
@@ -59,11 +60,10 @@ function notes(): string {
       },
     ],
   };
-  return releaseNotes(input);
 }
 
 test("release notes lead with player downloads and fold developer libraries away", () => {
-  const text = notes();
+  const text = releaseNotes(example());
   expect(text.startsWith("# StackAnvil 0.6.9\n")).toBe(true);
   expect(text).toContain("## Fabric mods");
   expect(text.indexOf("## Client modpack")).toBeLessThan(text.indexOf("## ViaProxy"));
@@ -76,8 +76,17 @@ test("release notes lead with player downloads and fold developer libraries away
   expect(text.slice(0, libraries)).not.toContain("ViaBedrock-0.0.32-StackAnvil.jar");
 });
 
+test("developer links identify the checked-out source and publishing run", () => {
+  const input = example();
+  const commit = "a".repeat(40);
+  const generated = releaseNotes({ ...input, source: { repository: "StackAnvil/patches", commit, runId: "123" } });
+  expect(generated).toContain(`https://github.com/StackAnvil/patches/commit/${commit}`);
+  expect(generated).toContain("https://github.com/StackAnvil/patches/actions/runs/123");
+  expect(releaseNotes(input)).not.toContain("/actions/runs/");
+});
+
 test("each project patch list folds into a counted details block", () => {
-  const text = notes();
+  const text = releasePatchList(example());
   expect(text).toContain("<summary><strong>ViaBedrock</strong> · 3 patches</summary>");
   expect(text).toContain("#### Build setup");
   expect(text).toContain("- [fix(maps): restore map rendering](https://example.test/maps.patch)");
@@ -86,4 +95,77 @@ test("each project patch list folds into a counted details block", () => {
   for (const details of text.split("<details>").slice(1)) {
     expect(details).toContain("</details>");
   }
+});
+
+test("match the client, server line and pinned loader with their downloads", () => {
+  const text = releaseNotes(example());
+  const links = files.filter((file) =>
+    text.includes(
+      `[\`${file}\`](https://github.com/StackAnvil/patches/releases/download/stack-v0.6.9/${file})`,
+    ),
+  );
+  expect(links).toEqual(files);
+  expect(text).toContain("Java Edition 26.3");
+  expect(text).toContain("Bedrock 1.26.60");
+  expect(text).toContain("Fabric Loader 0.19.5");
+  expect(text).toContain("ViaFabricPlus 5.1.4-SNAPSHOT, build #2296");
+  expect(text).not.toContain("Compare with");
+  expect(text).not.toContain("example.test/maps.patch");
+  expect(text).toContain(
+    "[All 3 patches and upstream revisions](https://github.com/StackAnvil/patches/releases/download/stack-v0.6.9/patches.md)",
+  );
+});
+
+test("count patch files per stack and keep renamed paths visible", () => {
+  const comparison = {
+    tag: "stack-v0.6.8",
+    url: "https://example.test/comparison",
+    diff: [
+      "M",
+      "patches/viabedrock/upstreamable/a.patch",
+      "A",
+      "patches/viabedrock/deferred/b.patch",
+      "D",
+      "patches/viabedrock/upstreamable/b.patch",
+      "A",
+      "patches/viabedrock/upstreamable/one more.patch",
+      "D",
+      "patches/viaproxy/upstreamable/c.patch",
+      "",
+    ].join("\0"),
+  };
+  const notes = releaseNotes({ ...example(), comparison });
+  expect(notes).toContain("[Compare with stack-v0.6.8](https://example.test/comparison)");
+  expect(notes).toContain("| ViaBedrock | 2 | 1 | 1 |");
+  expect(notes).toContain("| ViaProxy | 0 | 0 | 1 |");
+  const unchanged = releaseNotes({ ...example(), comparison: { ...comparison, diff: "" } });
+  expect(unchanged).toContain("No patch files changed.");
+});
+
+test("keep every patch and its reason in the full inventory when the changelog is large", () => {
+  const context = example();
+  const projects = [
+    {
+      id: "viaproxy",
+      upstream: "example/upstream",
+      baseSha: "42".repeat(20),
+      groups: [
+        {
+          title: "Deferred",
+          patches: Array.from({ length: 500 }, (_, index) => ({
+            title: `Patch ${index}`,
+            url: `https://example.test/${index}.patch`,
+            reason: "Waiting for the protocol definition.",
+          })),
+        },
+      ],
+    },
+  ];
+  const body = releaseNotes({ ...context, projects });
+  expect(body).toContain("[All 500 patches");
+  expect(body.length).toBeLessThan(5000);
+  const patches = releasePatchList({ ...context, projects });
+  expect(patches).toContain("[Patch 499](https://example.test/499.patch)");
+  expect(patches).toContain("Waiting for the protocol definition.");
+  expect(patches).toContain("https://github.com/example/upstream/commit/" + "42".repeat(20));
 });

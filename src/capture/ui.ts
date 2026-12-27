@@ -8,6 +8,7 @@ import { root } from "../model.ts";
 import { displayEnv } from "../lab/display.ts";
 import { captureUiEnvironment } from "./ui-environment.ts";
 import { createCaptureWaylandBuilder } from "./native.ts";
+import { runFeedback, type FeedbackOptions } from "./feedback.ts";
 import { execFileAsync as execute } from "../process.ts";
 
 export interface WindowInfo {
@@ -303,6 +304,14 @@ export function createCaptureUi(
       throw new Error("Relative pointer motion requires the private Wayland display.");
     const window = await chosenWindow(windowId, client);
     await run(nativeBinary, ["look", window.id, String(dx), String(dy)], root, env);
+  }
+
+  async function feedback(controller: FeedbackOptions, windowId?: string, client: Client = "java") {
+    const env = await uiEnvironment();
+    const socket = env["STACKANVIL_INPUT_SOCKET"];
+    if (env["STACKANVIL_UI_ISOLATED"] !== "1" || !socket)
+      throw new Error("Feedback control requires the private Wayland input service.");
+    return runFeedback(socket, await chosenWindow(windowId, client), controller);
   }
 
   async function click(
@@ -620,5 +629,6 @@ export function createCaptureUi(
     typeText,
     move,
     look,
+    feedback,
   };
 }

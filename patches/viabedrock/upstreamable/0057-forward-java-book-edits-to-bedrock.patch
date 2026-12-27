@@ -11,6 +11,18 @@ server. Live BDS 1.26.51.1 testing confirmed that signing and dropping the
 book succeeds but right-clicking never opens the reader. Packet tests
 cover selected hotbar slots and verify that reading does not mutate items.
 
+Java sends every visible page on save. Compare each page to its Java
+projection so saving a different page cannot overwrite unseen text.
+Keep the suffix on edits and retain pages beyond the Java page limit.
+Protocol 2259 BookEditAction::ReplacePage carries Photo Name separately,
+so send the existing photo with the changed text and preserve it in the
+local book for the next save.
+
+Compare submitted pages with the text Java showed. Preserve untouched
+raw messages and use only the selected version of a filtered page to
+restore text beyond the editor limit. Discard a stale filteredText
+when the player replaces that page.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 index ec80eea33ba92ee6c61fa8d124dbc6f209d1faaa..d76bfd8ce324dc0acb98c950b9cbef6acec366ed 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
@@ -32,7 +44,7 @@ index ec80eea33ba92ee6c61fa8d124dbc6f209d1faaa..d76bfd8ce324dc0acb98c950b9cbef6a
                      inventoryContainer.getSelectedHotbarSlot(), usedItem, itemIdentifier);
              if (transaction == null) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..55e5781c7b3f37d377b5944489facd339f53da94 100644
+index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..5c692797ba8bfbf1ecfd24e09146ae7a73d10e8f 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -18,6 +18,8 @@
@@ -44,7 +56,13 @@ index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..55e5781c7b3f37d377b5944489facd33
  import com.viaversion.nbt.tag.StringTag;
  import com.viaversion.viaversion.api.connection.UserConnection;
  import com.viaversion.viaversion.api.minecraft.BlockPosition;
-@@ -78,6 +80,7 @@ import net.raphimc.viabedrock.protocol.storage.*;
+@@ -73,11 +75,13 @@ import net.raphimc.viabedrock.protocol.data.enums.java.generated.EquipmentSlot;
+ import net.raphimc.viabedrock.protocol.model.BedrockItem;
+ import net.raphimc.viabedrock.protocol.model.FullContainerName;
+ import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
++import net.raphimc.viabedrock.protocol.rewriter.ItemDataRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
+ import net.raphimc.viabedrock.protocol.storage.*;
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
  
  import java.util.ArrayList;
@@ -52,7 +70,7 @@ index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..55e5781c7b3f37d377b5944489facd33
  import java.util.logging.Level;
  
  public final class InventoryPackets {
-@@ -546,6 +549,56 @@ public final class InventoryPackets {
+@@ -546,6 +550,40 @@ public final class InventoryPackets {
                  });
              }
          });
@@ -63,19 +81,19 @@ index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..55e5781c7b3f37d377b5944489facd33
 +                    wrapper.cancel();
 +                    final int slot = wrapper.read(Types.VAR_INT);
 +                    final int pageCount = wrapper.read(Types.VAR_INT);
-+                    if (pageCount < 0 || pageCount > 100) {
++                    if (pageCount < 0 || pageCount > ItemDataRewriter.MAX_BOOK_PAGES) {
 +                        return;
 +                    }
 +                    final List<String> pages = new ArrayList<>(pageCount);
 +                    for (int index = 0; index < pageCount; index++) {
 +                        final String page = wrapper.read(Types.STRING);
-+                        if (page.length() > 1024) {
++                        if (page.length() > ItemDataRewriter.MAX_WRITABLE_PAGE_LENGTH) {
 +                            return;
 +                        }
 +                        pages.add(page);
 +                    }
 +                    final String title = wrapper.read(Types.BOOLEAN) ? wrapper.read(Types.STRING) : null;
-+                    if (title != null && title.length() > 32) {
++                    if (title != null && title.length() > ItemDataRewriter.MAX_BOOK_TITLE_LENGTH) {
 +                        return;
 +                    }
 +
@@ -88,46 +106,57 @@ index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..55e5781c7b3f37d377b5944489facd33
 +                    if (bookId == null || book.identifier() != bookId) {
 +                        return;
 +                    }
-+                    final List<String> previousPages = new ArrayList<>();
-+                    if (book.tag() != null && book.tag().get("pages") instanceof ListTag<?> existingPages) {
-+                        for (final Tag page : existingPages) {
-+                            previousPages.add(page instanceof CompoundTag content ? content.getString("text", "") : "");
-+                        }
-+                    }
-+                    sendBookEdits(wrapper.user(), slot, previousPages, pages, title);
-+                    final CompoundTag updatedTag = book.tag() == null ? new CompoundTag() : book.tag().copy();
-+                    final ListTag<CompoundTag> updatedPages = new ListTag<>(CompoundTag.class);
-+                    for (final String page : pages) {
-+                        final CompoundTag content = new CompoundTag();
-+                        content.put("text", new StringTag(page));
-+                        content.put("photoname", new StringTag(""));
-+                        updatedPages.add(content);
-+                    }
-+                    updatedTag.put("pages", updatedPages);
-+                    book.setTag(updatedTag);
++                    sendBookEdits(wrapper.user(), slot, book, pages, title);
 +                });
          protocol.registerServerbound(ServerboundPackets26_3.SET_CARRIED_ITEM, ServerboundBedrockPackets.MOB_EQUIPMENT, wrapper -> {
              final short slot = wrapper.read(Types.SHORT); // slot
              wrapper.user().get(InventoryTracker.class).getInventoryContainer().setSelectedHotbarSlot((byte) slot, wrapper); // slot
-@@ -571,6 +624,38 @@ public final class InventoryPackets {
+@@ -571,6 +609,67 @@ public final class InventoryPackets {
          });
      }
  
-+    private static void sendBookEdits(final UserConnection user, final int slot,
-+            final List<String> previousPages, final List<String> pages, final String title) {
++    private static void sendBookEdits(final UserConnection user, final int slot, final BedrockItem book,
++            final List<String> pages, final String title) {
++        final CompoundTag tag = book.tag() == null ? new CompoundTag() : book.tag().copy();
++        final ListTag<?> original = tag.get("pages") instanceof ListTag<?> stored ? stored : new ListTag<>(CompoundTag.class);
++        final int visibleCount = Math.min(original.size(), ItemDataRewriter.MAX_BOOK_PAGES);
++        final var translator = user.get(ResourcePackStorage.class).getTexts().lookup();
++        final ClientSettingsStorage settings = user.get(ClientSettingsStorage.class);
++        final boolean filtered = settings != null && settings.textFiltering();
++        final ListTag<CompoundTag> updated = new ListTag<>(CompoundTag.class);
 +        for (int index = 0; index < pages.size(); index++) {
-+            if (index < previousPages.size() && pages.get(index).equals(previousPages.get(index))) {
++            final boolean replace = index < visibleCount;
++            final Tag existing = replace ? original.get(index) : null;
++            final CompoundTag page = existing instanceof CompoundTag content ? content : new CompoundTag();
++            updated.add(page);
++            final var content = ItemDataRewriter.bookPage(page, translator);
++            final String text = filtered ? content.get() : content.raw();
++            final String visible = ItemDataRewriter.writablePageText(text);
++            if (replace && pages.get(index).equals(visible)) {
 +                continue;
 +            }
++
++            // The Java editor only returns the visible prefix. Preserve the rest of the page and its photo.
++            final String edited = pages.get(index) + text.substring(visible.length());
++            final String photo = page.getString("photoname", "");
++            page.put("text", new StringTag(edited));
++            page.remove("filteredText"); // The previous filter result belongs to the old text.
++            page.put("photoname", new StringTag(photo));
 +            final PacketWrapper edit = PacketWrapper.create(ServerboundBedrockPackets.BOOK_EDIT, user);
 +            edit.write(BedrockTypes.VAR_INT, slot);
-+            edit.write(Types.UNSIGNED_BYTE, (short) (index < previousPages.size() ? 0 : 1));
++            edit.write(Types.UNSIGNED_BYTE, (short) (replace ? 0 : 1));
 +            edit.write(BedrockTypes.VAR_INT, index);
-+            edit.write(BedrockTypes.STRING, pages.get(index));
-+            edit.write(BedrockTypes.STRING, ""); // photo name
++            edit.write(BedrockTypes.STRING, edited);
++            edit.write(BedrockTypes.STRING, photo);
 +            edit.sendToServer(BedrockProtocol.class);
 +        }
-+        for (int index = previousPages.size() - 1; index >= pages.size(); index--) {
++        // Pages outside Java's page limit were never available to edit or delete.
++        for (int index = visibleCount; index < original.size(); index++) {
++            if (original.get(index) instanceof CompoundTag page) {
++                updated.add(page);
++            }
++        }
++        for (int index = visibleCount - 1; index >= pages.size(); index--) {
 +            final PacketWrapper edit = PacketWrapper.create(ServerboundBedrockPackets.BOOK_EDIT, user);
 +            edit.write(BedrockTypes.VAR_INT, slot);
 +            edit.write(Types.UNSIGNED_BYTE, (short) 2); // delete page
@@ -143,11 +172,194 @@ index 44ff7421af12f86b8f3e7c675393a3c5b8b4c8da..55e5781c7b3f37d377b5944489facd33
 +            finish.write(BedrockTypes.STRING, user.get(AuthData.class).getXuid());
 +            finish.sendToServer(BedrockProtocol.class);
 +        }
++        tag.put("pages", updated);
++        book.setTag(tag);
 +    }
 +
      private static void addTextToDialog(final UserConnection userConnection, final Dialog dialog, final String text) {
          if (dialog.getInputs().isEmpty()) {
              for (String line : BedrockTextUtils.split(text, "\n")) {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BookEditPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BookEditPacketTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ede87b9a7669fa9ab15d149e109e9d74bd7e989
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BookEditPacketTest.java
+@@ -0,0 +1,175 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.google.common.collect.HashBiMap;
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.nbt.tag.ListTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
++import io.netty.buffer.Unpooled;
++import net.pistonmaster.cubeconverter.resource.LanguageTable;
++import net.raphimc.viabedrock.ConnectionFixtures;
++import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.storage.ClientSettingsStorage;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++class BookEditPacketTest {
++
++    @Test
++    void savingVisiblePagesKeepsHiddenTextAndBedrockPhotosAcrossEdits() throws Exception {
++        final String prefix = "A".repeat(1023);
++        final CompoundTag first = new CompoundTag();
++        first.putString("text", prefix + "🐈tail");
++        final CompoundTag second = new CompoundTag();
++        second.putString("text", "Original");
++        second.putString("photoname", "map");
++        final CompoundTag tag = new CompoundTag();
++        tag.put("pages", new ListTag<>(List.of(first, second)));
++        final BedrockItem book = new BedrockItem(521, (short) 0, (byte) 1, tag);
++        assertEquals(List.of(new Edit(1, "Revised", "map")), save(book, false, prefix, "Revised"));
++        assertEquals(List.of(new Edit(0, "Start🐈tail", "")), save(book, false, "Start", "Revised"));
++        final ListTag<?> pages = (ListTag<?>) book.tag().get("pages");
++        assertEquals("Start🐈tail", ((CompoundTag) pages.get(0)).getString("text"));
++        assertEquals("map", ((CompoundTag) pages.get(1)).getString("photoname"));
++    }
++
++    @Test
++    void savingAnotherPageKeepsTranslatedTextAndReplacesOnlyAnEditedTranslation() throws Exception {
++        final CompoundTag first = new CompoundTag();
++        final String translated = """
++                {"rawtext":[{"rawtext":[{"text":"Fresh "},{"translate":"item.apple.name"}]}]}
++                """;
++        first.putString("text", translated);
++        final CompoundTag tag = new CompoundTag();
++        tag.put("pages", new ListTag<>(List.of(first, new CompoundTag())));
++        final BedrockItem book = new BedrockItem(521, (short) 0, (byte) 1, tag);
++
++        assertEquals(List.of(new Edit(1, "Notes", "")), save(book, false, "Fresh Apple", "Notes"));
++        final ListTag<?> pages = (ListTag<?>) book.tag().get("pages");
++        assertEquals(translated, ((CompoundTag) pages.get(0)).getString("text"));
++        assertEquals(List.of(new Edit(0, "Red apple", "")), save(book, false, "Red apple", "Notes"));
++    }
++
++    @Test
++    void filteredEditsDoNotAppendTheUnfilteredSuffix() throws Exception {
++        final CompoundTag page = new CompoundTag();
++        page.putString("text", "hidden".repeat(220));
++        page.putString("filteredText", "Visible");
++        final CompoundTag tag = new CompoundTag();
++        tag.put("pages", new ListTag<>(List.of(page)));
++        final BedrockItem book = new BedrockItem(521, (short) 0, (byte) 1, tag);
++
++        assertEquals(List.of(), save(book, true, "Visible"));
++        assertEquals(List.of(new Edit(0, "Revised", "")), save(book, true, "Revised"));
++        assertEquals(List.of(), save(book, true, "Revised"));
++    }
++
++    private static List<Edit> save(final BedrockItem book, final boolean filtered, final String... pages) throws Exception {
++        final UserConnection user = mock(UserConnection.class);
++        final var stores = new HashMap<Class<?>, Object>();
++        ConnectionFixtures.bindStorage(user, stores);
++        final ResourcePackStorage packs = mock(ResourcePackStorage.class);
++        when(packs.getTexts()).thenReturn(new LanguageTable(Map.of("item.apple.name", "Apple")));
++        stores.put(ResourcePackStorage.class, packs);
++        final var settings = mock(ClientSettingsStorage.class);
++        when(settings.textFiltering()).thenReturn(filtered);
++        stores.put(ClientSettingsStorage.class, settings);
++        final InventoryTracker inventory = mock(InventoryTracker.class);
++        final InventoryContainer container = mock(InventoryContainer.class);
++        final ItemRewriter items = mock(ItemRewriter.class);
++        final var identifiers = HashBiMap.<String, Integer>create();
++        identifiers.put("minecraft:writable_book", 521);
++        when(items.getItems()).thenReturn(identifiers);
++        stores.put(ItemRewriter.class, items);
++        stores.put(InventoryTracker.class, inventory);
++        when(inventory.getInventoryContainer()).thenReturn(container);
++        when(container.getSelectedHotbarSlot()).thenReturn((byte) 2);
++
++        when(container.getItem(2)).thenReturn(book);
++
++        final TestProtocol protocol = new TestProtocol();
++        final List<Edit> sent = new ArrayList<>();
++        try (var wrappers = mockStatic(PacketWrapper.class)) {
++            wrappers.when(() -> PacketWrapper.create(ServerboundBedrockPackets.BOOK_EDIT, user)).thenAnswer(call -> {
++                final var edit = spy(new PacketWrapperImpl(ServerboundBedrockPackets.BOOK_EDIT, null, user));
++                doAnswer(send -> {
++                    assertEquals(2, edit.get(BedrockTypes.VAR_INT, 0));
++                    assertEquals((short) 0, edit.get(Types.UNSIGNED_BYTE, 0));
++                    sent.add(new Edit(edit.get(BedrockTypes.VAR_INT, 1),
++                            edit.get(BedrockTypes.STRING, 0), edit.get(BedrockTypes.STRING, 1)));
++                    return null;
++                }).when(edit).sendToServer(BedrockProtocol.class);
++                return edit;
++            });
++
++            protocol.save(user, pages);
++        }
++        return sent;
++    }
++
++    private record Edit(int page, String text, String photo) {
++    }
++
++    private static final class TestProtocol extends BedrockProtocol {
++
++        private TestProtocol() {
++            InventoryPackets.register(this);
++        }
++
++        private void save(final UserConnection user, final String... pages) throws Exception {
++            final var input = Unpooled.buffer();
++            try {
++                Types.VAR_INT.writePrimitive(input, 2);
++                Types.VAR_INT.writePrimitive(input, pages.length);
++                for (String page : pages) {
++                    Types.STRING.write(input, page);
++                }
++                input.writeBoolean(false);
++                final var packet = new PacketWrapperImpl(ServerboundPackets26_3.EDIT_BOOK, input, user);
++                final var mapping = this.serverboundMappings.mappedPacket(State.PLAY, packet.getId());
++                mapping.applyType(packet);
++                mapping.handler().handle(packet);
++                assertTrue(packet.isCancelled());
++            } finally {
++                input.release();
++            }
++        }
++
++    }
++
++}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/WrittenBookUsePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/WrittenBookUsePacketTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..f39f24a1109ea2f2999cc64333f8cadaa58b3259

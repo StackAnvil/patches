@@ -26,7 +26,7 @@ export function isTestPath(path: string): boolean {
   );
 }
 
-function diffPaths(section: string): string[] {
+export function diffPaths(section: string): string[] {
   const header = section.split("\n", 1)[0] ?? "";
   const match = /^diff --git ("a\/.*"|a\/.*) ("b\/.*"|b\/.*)$/u.exec(header);
   if (!match) throw new Error(`Unsupported PR diff header: ${header}`);

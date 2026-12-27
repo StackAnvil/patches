@@ -252,6 +252,18 @@ test("pr deps names an earlier patch whose lines a patch needs", async () => {
   );
 }, 600_000);
 
+test("pr deps identifies the earlier patch for a file with spaces in its name", async () => {
+  const { cli, editPatch } = await repositoryFixture();
+  const file = "Data Asset Sources.md";
+  await cli(["stack", "sync", "fixture"]);
+  await editPatch("0001-first.patch", file, lines("a"));
+  await editPatch("0002-second.patch", file, lines("a", { 3: "new source" }));
+
+  expect(await cli(["pr", "deps", "fixture", "--patch", "0002-second.patch"])).toContain(
+    `patches/fixture/upstreamable/0001-first.patch (missing from prerequisites): ${file}`,
+  );
+}, 600_000);
+
 test("generated checkouts in two worktrees borrow objects from one upstream mirror", async () => {
   const { checkout, project } = await repositoryFixture();
   const fixture = join(project, "..");

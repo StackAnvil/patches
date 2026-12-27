@@ -5,6 +5,13 @@ Subject: [PATCH] feat(social): load profile images and achievements
 
 Share image loading and profile data across the social screens.
 
+In Java 26.4.1, TextureManager prepares a replacement, releases the
+previous handle, creates a new handle and closes the prepared state.
+This let a cached server image point at a closed GPU view after a
+Bedrock pack reload. Give the prepared state its own reference so a
+cancelled reload drops only that reference and the last release still
+frees the CPU pixels and the GPU resources.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockFriendsService.java b/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockFriendsService.java
 index 1ddd9d4da0302ca25da78c22dd316e00390ae5d7..24560dcc54f64173194d136c1dbb80f88f39c309 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/features/friends/BedrockFriendsService.java
@@ -1170,10 +1177,10 @@ index 0000000000000000000000000000000000000000..2b077be932e94093ceede4ea63a9d4cb
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockDynamicTexture.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockDynamicTexture.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..cbddec690ec0067de4cd42cf4c5de16c31d6704d
+index 0000000000000000000000000000000000000000..ae0b8ca08f290a56f6dd3d6d39c8156a69f7be72
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockDynamicTexture.java
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,108 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1204,19 +1211,19 @@ index 0000000000000000000000000000000000000000..cbddec690ec0067de4cd42cf4c5de16c
 +import com.mojang.renderpearl.api.textures.GpuTextureView;
 +import java.nio.file.Path;
 +import java.util.function.Supplier;
-+import net.minecraft.client.renderer.texture.ExternalTextureProvider.ExternalTexture;
 +import net.minecraft.client.renderer.texture.TextureHandle;
 +import net.minecraft.client.renderer.texture.TextureProvider;
++import net.minecraft.client.renderer.texture.TextureProvider.IntermediaryResources;
 +import net.minecraft.client.renderer.texture.TextureResources;
 +import net.minecraft.resources.Identifier;
 +import net.minecraft.server.packs.resources.ResourceManager;
 +
 +/** Keeps the CPU copy for animated skins, glyph uploads and emissive masks. */
-+public final class BedrockDynamicTexture implements TextureProvider<ExternalTexture, BedrockDynamicTexture>, TextureHandle, AutoCloseable {
++public final class BedrockDynamicTexture implements TextureProvider<IntermediaryResources, BedrockDynamicTexture>, TextureHandle, AutoCloseable {
 +    private final NativeImage pixels;
 +    private final TextureResources resources;
 +    private long generation;
-+    private int handles;
++    private int references;
 +    private boolean closed;
 +
 +    public BedrockDynamicTexture(final Supplier<String> name, final NativeImage pixels) {
@@ -1239,12 +1246,28 @@ index 0000000000000000000000000000000000000000..cbddec690ec0067de4cd42cf4c5de16c
 +
 +    @Override public GpuTextureView textureView() { return this.resources.textureView(); }
 +    @Override public GpuSampler sampler() { return this.resources.sampler(); }
-+    @Override public ExternalTexture prepareState(final ResourceManager manager, final Identifier id) { return new ExternalTexture(this); }
-+    @Override public ExternalTexture missingState() { return new ExternalTexture(this); }
++    @Override public IntermediaryResources prepareState(final ResourceManager manager, final Identifier id) { return this.prepare(); }
++    @Override public IntermediaryResources missingState() { return this.prepare(); }
++
++    // TextureManager releases the old handle before creating its replacement. The prepared state
++    // keeps the same pixels and GPU view alive across that gap, even if the reload is cancelled.
++    private IntermediaryResources prepare() {
++        this.retain();
++        return this::release;
++    }
++
++    private synchronized void retain() {
++        if (this.closed) throw new IllegalStateException("Bedrock texture is closed");
++        this.references++;
++    }
++
++    private synchronized void release() {
++        if (--this.references == 0) this.close();
++    }
 +
 +    @Override
-+    public BedrockDynamicTexture createTexture(final ExternalTexture state, final Identifier id) {
-+        this.handles++;
++    public BedrockDynamicTexture createTexture(final IntermediaryResources state, final Identifier id) {
++        this.retain();
 +        return this;
 +    }
 +
@@ -1255,11 +1278,11 @@ index 0000000000000000000000000000000000000000..cbddec690ec0067de4cd42cf4c5de16c
 +
 +    @Override
 +    public void releaseTexture(final BedrockDynamicTexture texture) {
-+        if (--this.handles == 0) close();
++        texture.release();
 +    }
 +
 +    @Override
-+    public void close() {
++    public synchronized void close() {
 +        if (this.closed) return;
 +        this.closed = true;
 +        this.resources.close();
@@ -2479,6 +2502,90 @@ index 0000000000000000000000000000000000000000..ec87fb4672b3535c8dbeddad6adefdad
 +        }
 +    }
 +
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockDynamicTextureTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockDynamicTextureTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fe9643bf02ff23aa88a2f608ef9f20b41110beef
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockDynamicTextureTest.java
+@@ -0,0 +1,78 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.mojang.blaze3d.platform.NativeImage;
++import com.mojang.blaze3d.systems.RenderSystem;
++import java.util.concurrent.CompletableFuture;
++import java.util.concurrent.CompletionException;
++import net.minecraft.client.renderer.texture.TextureManager;
++import net.minecraft.client.renderer.texture.TextureResources;
++import net.minecraft.resources.Identifier;
++import net.minecraft.server.packs.resources.PreparableReloadListener;
++import net.minecraft.server.packs.resources.ResourceManager;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class BedrockDynamicTextureTest {
++
++    @Test
++    void reloadKeepsTheRegisteredImageAliveUntilItsLastRelease() {
++        final var resources = mock(ResourceManager.class);
++        final var pixels = mock(NativeImage.class);
++        final var gpu = mock(TextureResources.class);
++        final var id = Identifier.parse("test:server_icon");
++        try (var render = mockStatic(RenderSystem.class, RETURNS_DEEP_STUBS);
++             var textures = mockStatic(TextureResources.class)) {
++            final var missing = mock(TextureResources.class);
++            textures.when(() -> TextureResources.from2dImage(any(), any())).thenReturn(missing);
++            textures.when(() -> TextureResources.from2dImage(any(), any(), any())).thenReturn(missing);
++            textures.when(() -> TextureResources.from2dImage(any(), same(pixels))).thenReturn(gpu);
++            try (var manager = new TextureManager(resources)) {
++                final var image = new BedrockDynamicTexture(id::toString, pixels);
++                manager.registerProvider(id, image);
++                for (final boolean abort : new boolean[]{false, true, false}) {
++                    final var state = new PreparableReloadListener.SharedState(resources);
++                    manager.prepareSharedState(state);
++                    final var barrier = new PreparableReloadListener.PreparationBarrier() {
++                        @Override
++                        public <T> CompletableFuture<T> wait(final T ready) {
++                            return abort ? CompletableFuture.failedFuture(new IllegalStateException("cancel reload"))
++                                : CompletableFuture.completedFuture(ready);
++                        }
++                    };
++                    final var reload = manager.reload(state, Runnable::run, barrier, Runnable::run);
++                    if (abort) assertThrows(CompletionException.class, reload::join);
++                    else reload.join();
++                    assertSame(image, manager.getTexture(id));
++                    verify(gpu, never()).close();
++                    verify(pixels, never()).close();
++                }
++                manager.release(id);
++                verify(gpu).close();
++                verify(pixels).close();
++            }
++        }
++    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/visual/BedrockImageCacheTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/visual/BedrockImageCacheTest.java
 new file mode 100644

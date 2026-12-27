@@ -11,6 +11,27 @@ ui/virtual_container_screen.json selects one to six desktop rows and
 limits virtual_container_items to the actual slot count. Negotiate the
 new host separately so older clients can keep the Java menu.
 
+A protocol 2259 actor can advertise a CONTAINER_SIZE above the six
+rows Java can open. Offer the existing family payload on a separate
+channel for these openings. This lets a client keep ordinary Java
+screens without losing access to high slots. Use the same slot limit
+on both sides and keep virtual containers on their existing route.
+
+A protocol 2259 shop fixture with only single-count items leaves
+the pack's count-one buttons disabled. Keep that view read-only.
+A visible, bound count-one control identifies the input mode, but
+only enabled controls can contribute allowed source slots.
+
+The Snowball Showdown menu pairs a pressed slot action with a global
+shortcut. Keep the shortcut in the original button mappings without
+granting it a slot click or rejecting the accompanying press. Only
+pressed mappings can authorize count-one actions.
+
+The Snowball Showdown challenges screen on protocol 2259 reads item
+descriptions through manual grid cells. Its only button closes the
+screen. Recognize this display-only layout without authorizing any
+slot actions. Keep full coverage checks for ordinary inventories.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerAction.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerAction.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..28153df181afc363ccb689e83dcb9890053b5035
@@ -363,10 +384,10 @@ index 0000000000000000000000000000000000000000..a598655ac6cfdb1314cb9e42817ee791
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8c1f46c852222ce17e1393b9375249f5a2c5a399
+index 0000000000000000000000000000000000000000..c99c74adc73898a58ca9e51951e8bd9e112d6296
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,147 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -406,6 +427,8 @@ index 0000000000000000000000000000000000000000..8c1f46c852222ce17e1393b9375249f5
 +                                     boolean localizeTitle, boolean nativeActions, boolean awaitingContents,
 +                                     List<Integer> data, int containerSlots) {
 +
++    /** Format 3 with actions, restricted to actor menus that exceed the largest Java chest. */
++    public static final String OVERSIZED_CHANNEL = "viabedrock:oversized_container_v1";
 +    public static final String CHANNEL = "viabedrock:native_container_inputs_v1";
 +    public static final String CURRENT_CHANNEL = "viabedrock:native_container_inputs_v2";
 +    public static final String FAMILIES_CHANNEL = "viabedrock:native_container_inputs_v3";
@@ -481,6 +504,10 @@ index 0000000000000000000000000000000000000000..8c1f46c852222ce17e1393b9375249f5
 +        if (conditionTitle.getBytes(StandardCharsets.UTF_8).length > MAX_TITLE_BYTES) {
 +            throw new IllegalArgumentException("Native container title exceeds the payload limit");
 +        }
++    }
++
++    public static boolean exceedsJavaMenu(final ContainerUi.Kind kind, final int slots) {
++        return kind == ContainerUi.Kind.LOGICAL_CHEST && slots > kind.javaContainerSlots(slots);
 +    }
 +
 +    /** The container view that a confirmed program resolves for this message. */
@@ -719,10 +746,10 @@ index 0000000000000000000000000000000000000000..0cd359fba0dfcc411ece8113ee83bf52
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/ContainerUi.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/ContainerUi.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a5c3b04c7708a3782e7ade8247ffe47d28780bdd
+index 0000000000000000000000000000000000000000..c2442eebe44970f6ab0821e707849a85f72dbd4f
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/ui/ContainerUi.java
-@@ -0,0 +1,1001 @@
+@@ -0,0 +1,1016 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -845,17 +872,17 @@ index 0000000000000000000000000000000000000000..a5c3b04c7708a3782e7ade8247ffe47d
 +        if (scene == null || !scene.getAsJsonArray("missing_templates").isEmpty()) {
 +            throw new IllegalArgumentException("Incomplete native inventory program");
 +        }
-+        final Set<Integer> slots = new HashSet<>();
-+        final Set<Integer> referenced = new HashSet<>();
-+        final boolean[] manual = new boolean[1];
-+        collectActions(scene.getAsJsonObject("root"), true, true, false, containerSize, slots, referenced, manual);
-+        return new ActionScope(manual[0] && !slots.isEmpty(), Set.copyOf(slots), Set.copyOf(referenced));
++        final ManualActions actions = new ManualActions();
++        collectActions(scene.getAsJsonObject("root"), true, false, containerSize, actions);
++        // A read-only screen uses manual grid cells for text, with a close button instead of slot input.
++        // Leave incomplete inventories and ordinary item renderers subject to full slot coverage.
++        final boolean readOnly = actions.itemText && actions.closeButton && !actions.itemControls;
++        return new ActionScope(actions.countOne || readOnly, Set.copyOf(actions.slots), Set.copyOf(actions.referenced));
 +    }
 +
-+    private static void collectActions(final JsonObject node, final boolean parentVisible, final boolean parentEnabled,
-+                                       final boolean parentManual, final int containerSize,
-+                                       final Set<Integer> slots, final Set<Integer> referenced, final boolean[] manualSeen) {
-+        final boolean visible = parentVisible && stateFlag(node, "visible", true);
++    private static void collectActions(final JsonObject node, final boolean parentEnabled, final boolean parentManual,
++                                       final int containerSize, final ManualActions actions) {
++        final boolean visible = stateFlag(node, "visible", true);
 +        final boolean enabled = parentEnabled && stateFlag(node, "enabled", true);
 +        final boolean manual = parentManual || stateFlag(node, "inventory_manual", false);
 +        final String collection = JsonUiProgram.string(node, "collection");
@@ -865,18 +892,22 @@ index 0000000000000000000000000000000000000000..a5c3b04c7708a3782e7ade8247ffe47d
 +            if (slot < 0 || slot >= containerSize) {
 +                throw new IllegalArgumentException("Invalid native manual item slot");
 +            }
-+            referenced.add(slot);
++            actions.referenced.add(slot);
++            actions.itemText |= visible && node.has("hover_text");
 +        }
 +        if (!visible) {
 +            return;
 +        }
-+        manualSeen[0] |= manual;
-+        if (node.has("inventory_actions") && enabled) {
++        final boolean button = "button".equals(JsonUiProgram.string(node, "type"));
++        actions.closeButton |= enabled && button && "close".equals(JsonUiProgram.string(node, "inventory_command"));
++        actions.itemControls |= node.has("inventory_actions") || button && node.has("inventory_slot")
++                || "inventory_item_renderer".equals(JsonUiProgram.string(node, "renderer"));
++        if (node.has("inventory_actions") && (enabled || manual)) {
 +            for (final var value : node.getAsJsonArray("inventory_actions")) {
 +                final var action = value.getAsJsonObject();
 +                final String target = action.get("to_button_id").getAsString();
 +                if (!"button.container_auto_place_one".equals(target)) {
-+                    if (manual && !"button.container_slot_hovered".equals(target)) {
++                    if (enabled && manual && !"button.container_slot_hovered".equals(target)) {
 +                        throw new IllegalArgumentException("Unsupported native manual inventory action");
 +                    }
 +                    continue;
@@ -885,16 +916,16 @@ index 0000000000000000000000000000000000000000..a5c3b04c7708a3782e7ade8247ffe47d
 +                        || !node.has("inventory_slot") || !"pressed".equals(JsonUiProgram.string(action, "mapping_type"))) {
 +                    throw new IllegalArgumentException("Unbound native count-one action scope");
 +                }
-+                final int slot = node.get("inventory_slot").getAsBigDecimal().intValueExact();
-+                if (slot < 0 || slot >= containerSize) {
-+                    throw new IllegalArgumentException("Invalid native action slot");
++                // A visible shop with only disabled buttons still owns input.
++                actions.countOne = true;
++                if (enabled) {
++                    actions.slots.add(node.get("inventory_slot").getAsInt());
 +                }
-+                slots.add(slot);
 +            }
 +        }
 +        if (node.has("children")) {
 +            for (final var child : node.getAsJsonArray("children")) {
-+                collectActions(child.getAsJsonObject(), visible, enabled, manual, containerSize, slots, referenced, manualSeen);
++                collectActions(child.getAsJsonObject(), enabled, manual, containerSize, actions);
 +            }
 +        }
 +    }
@@ -1143,6 +1174,15 @@ index 0000000000000000000000000000000000000000..a5c3b04c7708a3782e7ade8247ffe47d
 +                throw new IllegalArgumentException("Invalid container title");
 +            }
 +        }
++    }
++
++    private static final class ManualActions {
++        private final Set<Integer> slots = new HashSet<>();
++        private final Set<Integer> referenced = new HashSet<>();
++        private boolean countOne;
++        private boolean itemText;
++        private boolean closeButton;
++        private boolean itemControls;
 +    }
 +
 +    public record ActionScope(boolean subset, Set<Integer> slots, Set<Integer> referencedSlots) { }
@@ -1465,8 +1505,10 @@ index 0000000000000000000000000000000000000000..a5c3b04c7708a3782e7ade8247ffe47d
 +                if (action != null && node.has("inventory_slot") && ACTIONS.contains(action)) {
 +                    mapping.addProperty("to_button_id", action);
 +                }
-+                if (node.has("inventory_slot") && (ACTIONS.contains(action)
-+                        || this.nativeActions && "button.container_auto_place_one".equals(action))) {
++                // Keep global shortcuts in button_mappings. Only a slot press can authorize a count-one click.
++                final boolean countOne = this.nativeActions && "button.container_auto_place_one".equals(action)
++                        && !"global".equals(JsonUiProgram.string(mapping, "mapping_type"));
++                if (node.has("inventory_slot") && (ACTIONS.contains(action) || countOne)) {
 +                    final JsonObject translated = mapping.deepCopy();
 +                    translated.addProperty("to_button_id", action);
 +                    actions.add(translated);

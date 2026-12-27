@@ -124,6 +124,40 @@ for (const [id, direction] of [["movement-left", -1], ["movement-right", 1]]) {
   });
 }
 
+// The driver sees only the rendered course. Measure the result independently here.
+define("realtime-course", "movement", async (player) => {
+  await prepareArena(player);
+  const dimension = player.dimension;
+  for (let x = -3; x <= 3; x++) {
+    for (let z = 5; z <= 9; z++) blockAt(dimension, x, -1, z).setType("minecraft:stone");
+    blockAt(dimension, x, 0, 3).setType("minecraft:red_concrete");
+    for (let y = 0; y <= 3; y++) blockAt(dimension, x, y, 8).setType("minecraft:black_concrete");
+  }
+  blockAt(dimension, 0, 1, 8).setType("minecraft:lime_wool");
+  blockAt(dimension, 0, 1, 9).setType("minecraft:blue_concrete");
+  giveSelected(player, "minecraft:shears");
+  const yaw = arenaSerial % 2 ? 14 : -14;
+  player.teleport(position(), { rotation: { x: 0, y: yaw } });
+  const fixture = { start: position(), yaw, peak: 0 };
+  const monitor = system.runInterval(() => {
+    if (fixture.closed || !player.isValid) return system.clearRun(monitor);
+    fixture.peak = Math.max(fixture.peak, player.location.y - fixture.start.y);
+  }, 1);
+  return fixture;
+}, (player, fixture) => {
+  fixture.closed = true;
+  const forward = player.location.z - fixture.start.z;
+  const lateral = player.location.x - fixture.start.x;
+  const target = blockAt(player.dimension, 0, 1, 8).typeId;
+  const backing = blockAt(player.dimension, 0, 1, 9).typeId;
+  return {
+    passed: forward > 3.8 && Math.abs(lateral) < 1 && fixture.peak >= 1
+      && target === "minecraft:air" && backing === "minecraft:blue_concrete",
+    observed: { initialYaw: fixture.yaw, finalYaw: player.getRotation().y, forward, lateral, peak: fixture.peak, target, backing },
+    expected: "Cross the barrier, break the wool and leave the blue block intact.",
+  };
+});
+
 define("block-break", "blocks", async (player) => {
   await prepareArena(player);
   blockAt(player.dimension, 0, 1, 2).setType("minecraft:dirt");

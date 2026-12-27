@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 09:12:07 +0100
+Subject: [PATCH] feat(entities): show anger on wolves, endermen and
+ vindicators
+
+The 1.26.70.3 wolf render controller selects the angry coat and the
+enderman scary_face controller opens the mouth while query.is_angry
+holds. A protocol 2259 server toggled the ANGRY flag on both mobs
+without sending a target. Target changes cannot express that state.
+
+Drive the face directly and keep wolves angry until the server clears
+the flag. The wire signal contains no expiration tick. Anger alone
+does not establish that a player stared at the enderman.
+
+The 1.26.70.3 vindicator render controller exposes the arms and held
+item on query.is_angry. Its base controller gives celebration priority.
+A local protocol 2259 server sent ANGRY independently of TARGET and
+also raised the flag one tick after the mob found a survival player.
+Drive Java aggression from that flag, preserve NoAI and let a sparse
+celebration update override the attack pose until the cheering ends.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+index 02e9eb990cdd6bd4a33f594c914b5e4131307c3a..69dc1d435f8221e8f79fc9d2193fd3f9728598e7 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+@@ -329,12 +329,20 @@ public final class EntityMetadataRewriter {
+                     javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.STANDING), VersionedTypes.V26_4.entityDataTypes().booleanType, bedrockFlags.contains(ActorFlags.STANDING)));
+                 }
+ 
++                if (entity.javaType().is(EntityTypes26_4.ENDERMAN)) {
++                    final boolean angry = bedrockFlags.contains(ActorFlags.ANGRY);
++                    javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.CREEPY), VersionedTypes.V26_4.entityDataTypes().booleanType, angry));
++                }
++
+                 if (entity.javaType().is(EntityTypes26_4.WOLF)) {
++                    // Bedrock signals both edges of anger without sending an expiry tick.
++                    final long angerEnd = bedrockFlags.contains(ActorFlags.ANGRY) ? Long.MAX_VALUE : 0L;
++                    javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.ANGER_END_TIME), VersionedTypes.V26_4.entityDataTypes().longType, angerEnd));
+                     // The native wolf animations read is_interested (INTERESTED) for the begging head tilt.
+                     javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.INTERESTED), VersionedTypes.V26_4.entityDataTypes().booleanType, bedrockFlags.contains(ActorFlags.INTERESTED)));
+                 }
+ 
+-                if (entity.javaType().isOrHasParent(EntityTypes26_4.ABSTRACT_RAIDER)) { //TODO: Test
++                if (entity.javaType().isOrHasParent(EntityTypes26_4.ABSTRACT_RAIDER)) {
+                     final boolean isCelebrating = bedrockFlags.contains(ActorFlags.CELEBRATING);
+                     javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.IS_CELEBRATING), VersionedTypes.V26_4.entityDataTypes().booleanType, isCelebrating));
+                 }
+@@ -1229,7 +1237,10 @@ public final class EntityMetadataRewriter {
+         if (entity.entityFlags().contains(ActorFlags.NOAI)) {
+             mobBitMask |= 0x01;
+         }
+-        if (skeletonAiming(entity) || attacksTarget(entity)) {
++        // The vindicator unfolds its arms on anger. Celebrating uses a separate pose even while angry.
++        final boolean attackingVindicator = entity.javaType().is(EntityTypes26_4.VINDICATOR)
++                && entity.entityFlags().contains(ActorFlags.ANGRY) && !entity.entityFlags().contains(ActorFlags.CELEBRATING);
++        if (attackingVindicator || skeletonAiming(entity) || attacksTarget(entity)) {
+             mobBitMask |= 0x04; // Aggressive
+         }
+         final int index = entity.getJavaEntityDataIndex(EntityDataFields.MOB_FLAGS);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/AngryMobMetadataTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/AngryMobMetadataTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..87b53560f22a43bc3e55a82842942987d11c34c7
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/AngryMobMetadataTest.java
+@@ -0,0 +1,98 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.rewriter;
++
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
++import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
++import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
++import org.junit.jupiter.api.Nested;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class AngryMobMetadataTest {
++
++    @Nested
++    class Vindicators extends MobMetadataFixture {
++
++        Vindicators() {
++            super(EntityTypes26_4.VINDICATOR, List.of(EntityDataFields.SHARED_FLAGS, EntityDataFields.SILENT, EntityDataFields.NO_GRAVITY,
++                    EntityDataFields.LIVING_ENTITY_FLAGS, EntityDataFields.MOB_FLAGS, EntityDataFields.IS_CELEBRATING));
++        }
++
++        @Test
++        void vindicatorsUnfoldTheirArmsForAngerAndYieldToTheCelebrationPose() {
++            final Entity mob = this.actor("minecraft:vindicator");
++            assertEquals((byte) 5, this.value(this.update(mob, flags(ActorFlags.NOAI, ActorFlags.ANGRY)), EntityDataFields.MOB_FLAGS));
++            final long celebrating = 1L << (ActorFlags.CELEBRATING.getValue() - 64);
++            final int high = ActorDataIds.RESERVED_092.getValue();
++            final List<EntityData> cheers = this.update(mob, new EntityData(high, EntityDataTypesBedrock.LONG, celebrating));
++            assertEquals(true, this.value(cheers, EntityDataFields.IS_CELEBRATING));
++            assertEquals((byte) 1, this.value(cheers, EntityDataFields.MOB_FLAGS));
++            assertEquals((byte) 5, this.value(this.update(mob, new EntityData(high, EntityDataTypesBedrock.LONG, 0L)), EntityDataFields.MOB_FLAGS));
++            assertEquals((byte) 1, this.value(this.update(mob, flags(ActorFlags.NOAI)), EntityDataFields.MOB_FLAGS));
++        }
++
++    }
++
++    @Nested
++    class Wolves extends MobMetadataFixture {
++
++        Wolves() {
++            super(EntityTypes26_4.WOLF, List.of(EntityDataFields.SHARED_FLAGS, EntityDataFields.SILENT, EntityDataFields.NO_GRAVITY,
++                    EntityDataFields.LIVING_ENTITY_FLAGS, EntityDataFields.MOB_FLAGS, EntityDataFields.BABY, EntityDataFields.FLAGS,
++                    EntityDataFields.INTERESTED, EntityDataFields.ANGER_END_TIME));
++        }
++
++        @Test
++        void calmedWolvesKeepTheirHeadTilt() {
++            final Entity wolf = this.actor("minecraft:wolf");
++            final List<EntityData> angry = this.update(wolf, flags(ActorFlags.ANGRY, ActorFlags.INTERESTED));
++            assertEquals(Long.MAX_VALUE, this.value(angry, EntityDataFields.ANGER_END_TIME));
++
++            final List<EntityData> calm = this.update(wolf, flags(ActorFlags.INTERESTED));
++            assertEquals(0L, this.value(calm, EntityDataFields.ANGER_END_TIME));
++            assertEquals(true, this.value(calm, EntityDataFields.INTERESTED));
++        }
++
++    }
++
++    @Nested
++    class Endermen extends MobMetadataFixture {
++
++        Endermen() {
++            super(EntityTypes26_4.ENDERMAN, List.of(EntityDataFields.SHARED_FLAGS, EntityDataFields.SILENT, EntityDataFields.NO_GRAVITY,
++                    EntityDataFields.LIVING_ENTITY_FLAGS, EntityDataFields.MOB_FLAGS, EntityDataFields.CREEPY));
++        }
++
++        @Test
++        void showsTheScaryFaceWhileAngryWithoutTargetMetadata() {
++            final Entity enderman = this.actor("minecraft:enderman");
++            assertEquals(true, this.value(this.update(enderman, flags(ActorFlags.ANGRY)), EntityDataFields.CREEPY));
++            assertEquals(false, this.value(this.update(enderman, flags()), EntityDataFields.CREEPY));
++        }
++
++    }
++
++}

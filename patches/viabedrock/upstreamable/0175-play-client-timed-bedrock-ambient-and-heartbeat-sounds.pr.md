@@ -14,8 +14,8 @@ The standing block query asks for the tallest collision shape that crosses a fla
 
 `ActorStepSoundsTest` covers the tallest shape, equal tops, the floored minimum corner, plane crossing and the position fallback. `CollisionShapeDataTest` checks the generated table's state and box indices and representative stone, slab, snow and fence states.
 
-The generated table has 35,723 Java 26.3 states and 67,439 boxes. The generator now targets 26.3 and includes the collision-shape dump.
+A local Bedrock 1.26.71.1 server moved three cows along separate paths at height 80. Replaying the same movement on Java 26.4.1 gave 67 step packets per cow. Amethyst and budding amethyst each added 25 chimes. Stone added none. Before the fix, the same replay produced no cow steps or chimes. The lab recorded packets with audio muted.
 
-Powder-snow climbing is not reproduced because the Bedrock entity and equipment component sets are not retained. No in-game step-sound capture was taken, so the tie-break and any per-block native random behavior remain unverified.
+Equal-height ties and per-block random behavior still need a native comparison. Powder-snow climbing needs Bedrock entity and equipment components that the translator does not retain.
 
 [Version-specific evidence](https://github.com/StackAnvil/patches/blob/31cd92c0970f0c7c9f622511ed39d9d101e3e6a8/patches/viabedrock/upstreamable/0175-play-client-timed-bedrock-ambient-and-heartbeat-sounds.patch#L7-L140)

@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 06:10:56 +0100
+Subject: [PATCH] feat(entities): show visible Bedrock mob effect particles
+
+Remote actors can have a visible effect without a MobEffect packet.
+Protocol 2259 captures include packed values 0x2c for absorption and
+0x1614 for regeneration plus absorption. Translate the complete
+VISIBLE_MOB_EFFECTS list when it changes, including an explicit clear.
+Keep effect timers, icons and gameplay attributes independent.
+
+In Bedrock 1.26.70.3 the particle tick at 0x14377e540 reads long field
+131 and calls 0x140c9fac0. That decoder consumes eight 7-bit entries
+from the low end. Bit zero selects the ambient emitter. The other six
+bits identify the effect. Ignore unknown IDs and the unused high byte.
+Java has one ambient flag, so keep ordinary density for a mixed list.
+
+The registry at 0x140c94500 selects spell colors using the 1.20.0
+base-game threshold initialized at 0x141dbe0c5. Reuse particle mappings
+for effects with dedicated emitters. Java controls particle timing,
+motion and placement.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+index 2231030313c229f1bb637f1515205262963581a9..77718bd02132852343b118ab602095fb3690f6cf 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+@@ -796,6 +796,17 @@ public final class EntityMetadataRewriter {
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received DATA_WAITING for non-AREA_EFFECT_CLOUD entity " + entity.type());
+                 }
+             }
++            case VISIBLE_MOB_EFFECTS -> {
++                if (entity.javaType().isOrHasParent(EntityTypes26_4.LIVING_ENTITY)) {
++                    final GameSessionStorage session = user.get(GameSessionStorage.class);
++                    final VisibleMobEffects effects = VisibleMobEffects.decode(readNumber(entityData).longValue(),
++                            session == null ? null : session.getBedrockBaseGameVersion());
++                    javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.EFFECT_PARTICLES),
++                            VersionedTypes.V26_4.entityDataTypes().particlesType, effects.particles()));
++                    javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.EFFECT_AMBIENCE),
++                            VersionedTypes.V26_4.entityDataTypes().booleanType, effects.ambient()));
++                }
++            }
+             case DATA_PARTICLE, EFFECT_COLOR -> {
+                 if (entity.javaType().is(EntityTypes26_4.AREA_EFFECT_CLOUD)) {
+                     final Particle particle = cloudParticle(entity);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/VisibleMobEffects.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/VisibleMobEffects.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..532a87eaba2d9176f6b8d457ac4c4e334143a1b9
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/VisibleMobEffects.java
+@@ -0,0 +1,99 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.rewriter;
++
++import com.viaversion.viaversion.api.minecraft.Particle;
++import com.viaversion.viaversion.api.type.Types;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.model.BaseGameVersion;
++
++import java.util.ArrayList;
++import java.util.List;
++
++record VisibleMobEffects(Particle[] particles, boolean ambient) {
++
++    private static final BaseGameVersion CURRENT_COLORS = BaseGameVersion.parse("1.20.0");
++
++    static VisibleMobEffects decode(final long value, final BaseGameVersion version) {
++        final boolean legacy = version != null && version.isLowerThan(CURRENT_COLORS);
++        final List<Particle> particles = new ArrayList<>();
++        boolean allAmbient = true;
++        // Bedrock packs eight 7-bit entries. The high byte is not another effect.
++        for (long packed = value & 0x00FF_FFFF_FFFF_FFFFL; packed != 0; packed >>>= 7) {
++            final int id = (int) (packed >>> 1) & 0x3F;
++            final String effect = BedrockProtocol.MAPPINGS.getBedrockEffects().inverse().get(id);
++            if (effect == null) {
++                continue;
++            }
++
++            final boolean ambient = (packed & 1) != 0;
++            final Particle particle = particle(effect, ambient, legacy);
++            if (particle != null) {
++                particles.add(particle);
++                allAmbient &= ambient;
++            }
++        }
++        // Java has one ambient flag for the whole list.
++        return new VisibleMobEffects(particles.toArray(Particle[]::new), !particles.isEmpty() && allAmbient);
++    }
++
++    private static Particle particle(final String effect, final boolean ambient, final boolean legacy) {
++        final int color = switch (effect) {
++            case "minecraft:speed" -> legacy ? 0x7CAFC6 : 0x33EBFF;
++            case "minecraft:slowness" -> legacy ? 0x5A6C81 : 0x8BAFE0;
++            case "minecraft:haste" -> 0xD9C043;
++            case "minecraft:mining_fatigue" -> 0x4A4217;
++            case "minecraft:strength" -> legacy ? 0x932423 : 0xFFC700;
++            case "minecraft:instant_health", "minecraft:saturation" -> 0xF82423;
++            case "minecraft:instant_damage" -> legacy ? 0x430A09 : 0xA9656A;
++            case "minecraft:jump_boost" -> legacy ? 0x22FF4C : 0xFDFF84;
++            case "minecraft:nausea" -> 0x551D4A;
++            case "minecraft:regeneration" -> 0xCD5CAB;
++            case "minecraft:resistance" -> legacy ? 0x99453A : 0x9146F0;
++            case "minecraft:fire_resistance" -> legacy ? 0xE49A3A : 0xFF9900;
++            case "minecraft:water_breathing" -> legacy ? 0x2E5299 : 0x98DAC0;
++            case "minecraft:invisibility" -> legacy ? 0x7F8392 : 0xF6F6F6;
++            case "minecraft:blindness" -> 0x1F1F23;
++            case "minecraft:night_vision" -> legacy ? 0x1F1FA1 : 0xC2FF66;
++            case "minecraft:hunger" -> 0x587653;
++            case "minecraft:weakness" -> 0x484D48;
++            case "minecraft:poison" -> legacy ? 0x4E9331 : 0x87A363;
++            case "minecraft:wither" -> legacy ? 0x352A27 : 0x736156;
++            case "minecraft:health_boost" -> 0xF87D23;
++            case "minecraft:absorption" -> 0x2552A5;
++            case "minecraft:levitation" -> 0xCEFFFF;
++            case "minecraft:fatal_poison" -> 0x4E9331;
++            case "minecraft:conduit_power" -> 0x1DC2D1;
++            case "minecraft:slow_falling" -> legacy ? 0xFFEFD1 : 0xF3CFB9;
++            case "minecraft:bad_omen" -> 0x0B6138;
++            case "minecraft:village_hero", "minecraft:darkness" -> 0x44FF44;
++            case "minecraft:breath_of_the_nautilus" -> 0x00FFEE;
++            default -> -1;
++        };
++        if (color == -1) {
++            // Trial effects and freezing use dedicated emitters instead of a colored spell.
++            final var mapping = BedrockProtocol.MAPPINGS.getBedrockToJavaParticles().get(effect + (ambient ? "_ambient" : "_emitter"));
++            return mapping != null ? mapping.particle().copy() : null;
++        }
++
++        final Particle particle = new Particle(BedrockProtocol.MAPPINGS.getJavaParticles().get("minecraft:entity_effect"));
++        particle.add(Types.INT, 0xFF000000 | color);
++        return particle;
++    }
++
++}
+diff --git a/src/main/resources/assets/viabedrock/data/bedrock/entity_data_types.json b/src/main/resources/assets/viabedrock/data/bedrock/entity_data_types.json
+index 5e891a730577116365fbee6e713275ad782a1b45..4365beb35b79079ae8c21a68900599acc2e6ffee 100644
+--- a/src/main/resources/assets/viabedrock/data/bedrock/entity_data_types.json
++++ b/src/main/resources/assets/viabedrock/data/bedrock/entity_data_types.json
+@@ -130,7 +130,7 @@
+   "PLAYER_LAST_DEATH_DIMENSION": null,
+   "PLAYER_HAS_DIED": null,
+   "COLLISION_BOX": null,
+-  "VISIBLE_MOB_EFFECTS": null,
++  "VISIBLE_MOB_EFFECTS": "Int64",
+   "FILTERED_NAME": null,
+   "ENTER_BED_POSITION": null,
+   "SEAT_THIRD_PERSON_CAMERA_RADIUS": null,
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/VisibleMobEffectsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/VisibleMobEffectsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fb90c0d60ae08521344a74e44db7f77f16589662
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/VisibleMobEffectsTest.java
+@@ -0,0 +1,105 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.rewriter;
++
++import com.google.common.collect.ImmutableBiMap;
++import com.viaversion.viaversion.api.minecraft.Particle;
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import net.raphimc.viabedrock.MappingOverrides;
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
++import net.raphimc.viabedrock.protocol.model.BaseGameVersion;
++import net.raphimc.viabedrock.protocol.types.entitydata.EntityDataTypesBedrock;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++
++class VisibleMobEffectsTest extends MobMetadataFixture {
++
++    private final MappingOverrides effects = new MappingOverrides();
++
++    VisibleMobEffectsTest() {
++        super(EntityTypes26_4.COW, List.of(EntityDataFields.EFFECT_PARTICLES, EntityDataFields.EFFECT_AMBIENCE));
++    }
++
++    @BeforeEach
++    void installEffects() throws ReflectiveOperationException {
++        this.effects.set("bedrockEffects", ImmutableBiMap.of("minecraft:speed", 1, "minecraft:regeneration", 10,
++                "minecraft:absorption", 22, "minecraft:trial_omen", 31));
++        this.effects.set("javaParticles", ImmutableBiMap.of("minecraft:entity_effect", 10));
++        this.effects.set("bedrockToJavaParticles", Map.of("minecraft:trial_omen_ambient",
++                new BedrockMappingData.JavaParticle(new Particle(32), 0, 0, 0, 0, 1)));
++    }
++
++    @AfterEach
++    void restoreEffects() throws IllegalAccessException {
++        this.effects.close();
++    }
++
++    @Test
++    void replacesVisibleParticlesWithoutAnEffectPacketAndClearsAmbientState() {
++        final Entity cow = this.actor("minecraft:cow");
++        final List<EntityData> both = this.update(cow, visible(0x1614));
++        final Particle[] colors = (Particle[]) this.value(both, EntityDataFields.EFFECT_PARTICLES);
++        assertEquals(2, colors.length);
++        assertEquals(0xFFCD5CAB, colors[0].getArguments().get(0).getValue());
++        assertEquals(0xFF2552A5, colors[1].getArguments().get(0).getValue());
++        assertEquals(false, this.value(both, EntityDataFields.EFFECT_AMBIENCE));
++
++        final List<EntityData> ambient = this.update(cow, visible(63));
++        final Particle[] omen = (Particle[]) this.value(ambient, EntityDataFields.EFFECT_PARTICLES);
++        assertEquals(1, omen.length);
++        assertEquals(32, omen[0].id());
++        assertEquals(true, this.value(ambient, EntityDataFields.EFFECT_AMBIENCE));
++
++        final List<EntityData> removed = this.update(cow, visible(0));
++        assertEquals(0, ((Particle[]) this.value(removed, EntityDataFields.EFFECT_PARTICLES)).length);
++        assertEquals(false, this.value(removed, EntityDataFields.EFFECT_AMBIENCE));
++    }
++
++    @Test
++    void keepsTheEighthEntryAndSkipsUnknownIdsAndTheReservedByte() {
++        final long packed = 2L << 56 | 45L << 49 | 127L << 7 | 2;
++        final VisibleMobEffects result = VisibleMobEffects.decode(packed, BaseGameVersion.parse("1.19.80"));
++        assertEquals(2, result.particles().length);
++        assertEquals(0xFF7CAFC6, result.particles()[0].getArguments().get(0).getValue());
++        assertEquals(0xFF2552A5, result.particles()[1].getArguments().get(0).getValue());
++        assertEquals(false, result.ambient());
++        assertEquals(0xFF33EBFF, VisibleMobEffects.decode(2, BaseGameVersion.parse("1.20.0")).particles()[0].getArguments().get(0).getValue());
++    }
++
++    @Test
++    void skipsLivingMetadataOnDisplayEntities() {
++        final Entity display = this.actor("example:sign", EntityTypes26_4.ITEM_DISPLAY);
++        assertTrue(this.update(display, visible(44)).isEmpty());
++    }
++
++    private static EntityData visible(final long value) {
++        return new EntityData(ActorDataIds.VISIBLE_MOB_EFFECTS.getValue(), EntityDataTypesBedrock.LONG, value);
++    }
++
++}

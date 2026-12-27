@@ -5,21 +5,59 @@ Subject: [PATCH] fix(block-entities): preserve decorated pot data
 
 Translate Bedrock sherds to the named-side item templates read by the Java 26.3 client, and pass through contained item and loot data. The previous placeholder dropped all decorated pot content.
 
+Use the same side order for inventory pots and placed pots. Bedrock
+1.26.70.3 reads sherds from the item tag at 0x146509d60. Its shared
+decoder at 0x1465094a0 reads up to four strings, keeping each position
+when an earlier side is missing. Translate plain bricks and unavailable
+items to absent templates so they cannot shift the other faces.
+
+Java 26.4 expects four optional item templates in pot_decorations.
+Without this component the inventory shows plain bricks even when the
+placed pot carries patterns.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java
+index 6a26ffcc0e747fe31a17d42eecd65ce4deca8d95..80d27ea9197d7007ec3b8e0fa207065772b2e177 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java
+@@ -47,6 +47,7 @@ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Enchant_Type;
+ import net.raphimc.viabedrock.protocol.model.BedrockItem;
+ import net.raphimc.viabedrock.protocol.model.FireworkData;
++import net.raphimc.viabedrock.protocol.rewriter.blockentity.DecoratedPotBlockEntityRewriter;
+ import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
+ 
+ import java.util.ArrayList;
+@@ -309,6 +310,13 @@ public final class ItemDataRewriter {
+         }
+ 
+         if (bedrockTag != null) {
++            if (identifier.equals("minecraft:decorated_pot") && bedrockTag.get("sherds") instanceof ListTag<?> sherds) {
++                final var decorations = DecoratedPotBlockEntityRewriter.itemDecorations(sherds);
++                if (decorations != null) {
++                    javaItem.dataContainer().set(VersionedTypes.V26_4.structuredDataKeys().potDecorations, decorations);
++                }
++            }
++
+             if (bedrockTag.get("display") instanceof CompoundTag display) {
+                 final Tag[] lore = itemLore(display, user.get(ResourcePackStorage.class).getTexts().lookup());
+                 if (lore != null) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/DecoratedPotBlockEntityRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/DecoratedPotBlockEntityRewriter.java
-index 36ad6b10f683a893c47c2b90448678d76409c607..7c3d00493872a9f60afcfeafa40e7713674b0e3b 100644
+index 36ad6b10f683a893c47c2b90448678d76409c607..02151e80e0bf67ee3904718049ac901a3ce7a290 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/DecoratedPotBlockEntityRewriter.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/DecoratedPotBlockEntityRewriter.java
-@@ -18,42 +18,75 @@
+@@ -18,42 +18,94 @@
  package net.raphimc.viabedrock.protocol.rewriter.blockentity;
  
  import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.nbt.tag.ListTag;
 +import com.viaversion.nbt.tag.NumberTag;
 +import com.viaversion.nbt.tag.StringTag;
-+import com.viaversion.nbt.tag.Tag;
  import com.viaversion.viaversion.api.connection.UserConnection;
  import com.viaversion.viaversion.api.minecraft.blockentity.BlockEntity;
  import com.viaversion.viaversion.api.minecraft.blockentity.BlockEntityImpl;
++import com.viaversion.viaversion.api.minecraft.item.Item;
++import com.viaversion.viaversion.api.minecraft.item.StructuredItem;
++import com.viaversion.viaversion.api.minecraft.item.data.PotDecorations26_3;
  import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.data.BedrockMappingData;
@@ -60,7 +98,7 @@ index 36ad6b10f683a893c47c2b90448678d76409c607..7c3d00493872a9f60afcfeafa40e7713
 -         * this.copy(bedrockTag, javaTag, "LootTable", StringTag.class);
 -         * this.copy(bedrockTag, javaTag, "LootTableSeed", IntTag.class);*/
 +        if (bedrockTag.get("sherds") instanceof ListTag<?> bedrockSherds) {
-+            final CompoundTag sherds = rewriteSherds(bedrockSherds, this::javaSherd);
++            final CompoundTag sherds = rewriteSherds(bedrockSherds, DecoratedPotBlockEntityRewriter::javaSherd);
 +            if (sherds != null) {
 +                javaTag.put("sherds", sherds);
 +            }
@@ -75,27 +113,44 @@ index 36ad6b10f683a893c47c2b90448678d76409c607..7c3d00493872a9f60afcfeafa40e7713
      }
  
 +    static CompoundTag rewriteSherds(final ListTag<?> bedrockSherds, final Function<String, String> itemMapping) {
-+        if (bedrockSherds.size() != SIDES.length) {
-+            return null;
-+        }
 +        final CompoundTag javaSherds = new CompoundTag();
 +        for (int index = 0; index < SIDES.length; index++) {
-+            final Tag sherd = bedrockSherds.get(index);
-+            if (!(sherd instanceof StringTag identifier) || identifier.getValue().isEmpty()) {
-+                continue;
++            final String identifier = sherd(bedrockSherds, index, itemMapping);
++            if (identifier != null) {
++                final CompoundTag item = new CompoundTag();
++                item.putString("id", identifier);
++                javaSherds.put(SIDES[index], item);
 +            }
-+            final String javaIdentifier = itemMapping.apply(identifier.getValue());
-+            if (javaIdentifier == null || javaIdentifier.equals("minecraft:brick")) {
-+                continue;
-+            }
-+            final CompoundTag item = new CompoundTag();
-+            item.putString("id", javaIdentifier);
-+            javaSherds.put(SIDES[index], item);
 +        }
-+        return javaSherds;
++        return javaSherds.isEmpty() ? null : javaSherds;
 +    }
 +
-+    private String javaSherd(final String identifier) {
++    public static PotDecorations26_3 itemDecorations(final ListTag<?> bedrockSherds) {
++        final Item[] sides = new Item[SIDES.length];
++        boolean decorated = false;
++        for (int index = 0; index < sides.length; index++) {
++            final String identifier = sherd(bedrockSherds, index, DecoratedPotBlockEntityRewriter::javaSherd);
++            if (identifier != null) {
++                final Integer id = BedrockProtocol.MAPPINGS.getJavaItems().get(identifier);
++                if (id != null) {
++                    sides[index] = new StructuredItem(id, 1);
++                    decorated = true;
++                }
++            }
++        }
++        return decorated ? new PotDecorations26_3(sides[0], sides[1], sides[2], sides[3]) : null;
++    }
++
++    private static String sherd(final ListTag<?> sherds, final int index, final Function<String, String> itemMapping) {
++        // Bedrock reads each of the four positions independently. Missing sides stay plain.
++        if (index >= sherds.size() || !(sherds.get(index) instanceof StringTag identifier) || identifier.getValue().isEmpty()) {
++            return null;
++        }
++        final String mapped = itemMapping.apply(identifier.getValue());
++        return "minecraft:brick".equals(mapped) ? null : mapped;
++    }
++
++    private static String javaSherd(final String identifier) {
 +        final Map<Integer, BedrockMappingData.JavaItemMapping> metaMappings = BedrockProtocol.MAPPINGS.getBedrockToJavaMetaItems().get(identifier);
 +        if (metaMappings != null) {
 +            final BedrockMappingData.JavaItemMapping mapping = metaMappings.get(null);
@@ -107,12 +162,56 @@ index 36ad6b10f683a893c47c2b90448678d76409c607..7c3d00493872a9f60afcfeafa40e7713
 +    }
 +
  }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriterTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriterTest.java
+index 9a4f5947a421da616d2f585cdb8e41026245765f..267b448227df44a50e955f94fea555796eb6be88 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriterTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriterTest.java
+@@ -17,6 +17,7 @@
+  */
+ package net.raphimc.viabedrock.protocol.rewriter;
+ 
++import com.google.common.collect.ImmutableBiMap;
+ import com.viaversion.nbt.stringified.SNBT;
+ import com.viaversion.nbt.tag.CompoundTag;
+ import com.viaversion.nbt.tag.ListTag;
+@@ -35,6 +36,7 @@ import com.viaversion.viaversion.api.minecraft.item.data.PotionEffect;
+ import com.viaversion.viaversion.api.minecraft.item.data.SuspiciousStewEffect;
+ import com.viaversion.viaversion.api.minecraft.item.data.WritableBook;
+ import com.viaversion.viaversion.api.minecraft.item.data.WrittenBook;
++import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
+ import com.viaversion.viaversion.libs.gson.JsonParser;
+ import net.raphimc.viabedrock.ComponentFixtures;
+ import net.raphimc.viabedrock.MappingOverrides;
+@@ -79,6 +81,23 @@ class ItemDataRewriterTest {
+         }
+     }
+ 
++    @Test
++    void inventoryPotsKeepTheFrontPatternAfterPlainAndUnknownSides() throws Exception {
++        final CompoundTag tag = SNBT.deserializeCompoundTag("{sherds:['minecraft:angler_pottery_sherd','minecraft:brick','pack:missing','minecraft:heart_pottery_sherd','minecraft:brick']}");
++        try (var mappings = new MappingOverrides()) {
++            mappings.set("bedrockToJavaMetaItems", Map.of());
++            mappings.set("javaItems", ImmutableBiMap.of("minecraft:angler_pottery_sherd", 7, "minecraft:brick", 8, "minecraft:heart_pottery_sherd", 9));
++            final var pot = new StructuredItem(1, 1, ComponentFixtures.components());
++            ItemDataRewriter.handleItem(null, "minecraft:decorated_pot", new BedrockItem(-551, (short) 0, (byte) 1, tag), tag, pot);
++
++            final var decorations = pot.dataContainer().get(VersionedTypes.V26_4.structuredDataKeys().potDecorations);
++            assertEquals(7, decorations.back().identifier());
++            assertNull(decorations.left());
++            assertNull(decorations.right());
++            assertEquals(9, decorations.front().identifier());
++        }
++    }
++
+     @Test
+     void loadedAmmunitionPassesItsCompleteStackThroughTheItemConverter() {
+         for (String ammunition : new String[]{"minecraft:arrow", "minecraft:firework_rocket"}) {
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/DecoratedPotBlockEntityRewriterTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/DecoratedPotBlockEntityRewriterTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ac627ed5a09cafdd0b3b8ae2e57711d497b084ec
+index 0000000000000000000000000000000000000000..ff725d79c53bdf7f4212e38fedd2b8ddd6fff4d7
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/DecoratedPotBlockEntityRewriterTest.java
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,57 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -139,7 +238,6 @@ index 0000000000000000000000000000000000000000..ac627ed5a09cafdd0b3b8ae2e57711d4
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
 +import static org.junit.jupiter.api.Assertions.assertFalse;
-+import static org.junit.jupiter.api.Assertions.assertNull;
 +
 +class DecoratedPotBlockEntityRewriterTest {
 +
@@ -160,11 +258,14 @@ index 0000000000000000000000000000000000000000..ac627ed5a09cafdd0b3b8ae2e57711d4
 +    }
 +
 +    @Test
-+    void ignoresIncompleteSherdData() {
++    void keepsTheKnownSidesOfAnIncompletePot() {
 +        final ListTag<StringTag> bedrockSherds = new ListTag<>(StringTag.class);
 +        bedrockSherds.add(new StringTag("minecraft:angler_pottery_sherd"));
 +
-+        assertNull(DecoratedPotBlockEntityRewriter.rewriteSherds(bedrockSherds, identifier -> identifier));
++        final CompoundTag result = DecoratedPotBlockEntityRewriter.rewriteSherds(bedrockSherds, identifier -> identifier);
++
++        assertEquals("minecraft:angler_pottery_sherd", result.getCompoundTag("back").getString("id"));
++        assertEquals(1, result.size());
 +    }
 +
 +}

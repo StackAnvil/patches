@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 04:54:29 +0100
+Subject: [PATCH] feat(items): show shulker box contents in Java tooltips
+
+A Bedrock box in a Java inventory looked empty even when it held
+items. The 1.26.70.3 item definitions and tooltip reader select the
+shulker description and read saved stacks from Items. Use the same
+definition to populate Java's container component. Java can then
+format its own count and overflow lines.
+
+Preserve slot numbers and the original Bedrock stack. Only expand
+outer boxes, so nested saved items cannot build a recursive preview.
+A protocol 2259 inventory fixture covers seven stacks and a lone
+stack in a late slot.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/ItemRegistry.java b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemRegistry.java
+index d4693a40cf8b5449171be7182bf456845c814747..2346cd9d907c679de8b6b35f0b480c9cbacd9880 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/model/ItemRegistry.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/model/ItemRegistry.java
+@@ -212,6 +212,12 @@ public final class ItemRegistry {
+         return item == null || item.isEmpty() || definition == null || definition.identifier().equals("minecraft:air");
+     }
+ 
++    public boolean isShulkerBox(final BedrockItem item) {
++        final var definition = this.definition(item);
++        return definition != null && ((ItemDefinitionProperties) definition.receiver()).secondaryDescription()
++                == BuiltinItemFactories.SecondaryDescription.SHULKER;
++    }
++
+     /** The retained native receiver selects the secondary producer independently of stack count. */
+     public String secondaryDescription(final BedrockItem item, final boolean creative, final ItemDescriptionContext context) {
+         final var definition = this.definition(item);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java
+index 5a99de634e3fcc0b604748505bd3076ca09a35d3..3a26d59e069c75a0df08066bf4c22fd6f9f130df 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriter.java
+@@ -265,6 +265,28 @@ public final class ItemDataRewriter {
+         return new WrittenBook(title, bedrockTag.getString("author", ""), generation, javaPages, true);
+     }
+ 
++    static void handleShulkerBox(final CompoundTag tag, final Item box, final Function<CompoundTag, Item> convert) {
++        final ListTag<CompoundTag> entries = tag.getListTag("Items", CompoundTag.class);
++        if (entries == null || entries.isEmpty()) {
++            return;
++        }
++
++        // A missing item template is null on the wire. A present template must contain a nonempty stack.
++        final Item[] contents = new Item[27];
++        for (final CompoundTag entry : entries) {
++            final int slot = entry.getByte("Slot", (byte) -1);
++            if (slot < 0 || slot >= contents.length) {
++                continue;
++            }
++
++            final Item item = convert.apply(entry);
++            if (item != null && !item.isEmpty()) {
++                contents[slot] = item;
++            }
++        }
++        box.dataContainer().set(VersionedTypes.V26_4.structuredDataKeys().container, contents);
++    }
++
+     static Item[] chargedProjectiles(final CompoundTag bedrockTag, final Function<CompoundTag, Item> convert) {
+         final CompoundTag charged = bedrockTag == null ? null : bedrockTag.getCompoundTag("chargedItem");
+         if (charged == null || charged.getByte("Count") == 0) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+index 8ae3397e4e8dc31885ca8fc649a971da299281ef..6426ec5c6cbeb97fdce2be742ca3e8784b7bc9bf 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/ItemRewriter.java
+@@ -383,6 +383,10 @@ public class ItemRewriter extends StoredObject {
+             AdventureModeBlocks.addPredicates(bedrockItem, javaItem.dataContainer(), blocks::restrictionBlocks, blocks::javaBlockIds,
+                     Boolean.TRUE.equals(this.user().get(GameRulesStorage.class).getGameRule("showTags")));
+         }
++        // Only project the outer box. Never expand a tree of saved containers into nested Java components.
++        if (this.javaItemDepth == 1 && bedrockTag != null && bedrockTag.contains("Items") && this.registry.isShulkerBox(bedrockItem)) {
++            ItemDataRewriter.handleShulkerBox(bedrockTag, javaItem, this::javaItemStack);
++        }
+ 
+         final String tag = BedrockProtocol.MAPPINGS.getBedrockCustomItemTags().get(identifier);
+         if (ITEM_NBT_REWRITERS.containsKey(tag)) {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriterTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriterTest.java
+index 267b448227df44a50e955f94fea555796eb6be88..80f73cc51838b7d55be53b11108624a2d7f9ca0f 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriterTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/ItemDataRewriterTest.java
+@@ -59,6 +59,37 @@ import static org.junit.jupiter.api.Assertions.fail;
+ 
+ class ItemDataRewriterTest {
+ 
++    @Test
++    void shulkerTooltipKeepsSparseContentsAndSkipsMissingOrInvalidSlots() throws Exception {
++        final var items = new ListTag<>(CompoundTag.class);
++        for (final int slot : new int[]{26, 27, 1, 0}) {
++            final var saved = new CompoundTag();
++            saved.putByte("Slot", (byte) slot);
++            items.add(saved);
++        }
++        items.add(new CompoundTag());
++        final var tag = new CompoundTag();
++        tag.put("Items", items);
++        final var original = tag.copy();
++        final var box = new StructuredItem(5, 1, ComponentFixtures.components());
++        final var first = new StructuredItem(6, 12, ComponentFixtures.components());
++        final var last = new StructuredItem(7, 3, ComponentFixtures.components());
++
++        ItemDataRewriter.handleShulkerBox(tag, box, entry -> switch (entry.getByte("Slot", (byte) -1)) {
++            case 26 -> last;
++            case 1 -> null;
++            case 0 -> first;
++            default -> throw new AssertionError("Unexpected item outside the box");
++        });
++
++        final Item[] contents = box.dataContainer().get(VersionedTypes.V26_4.structuredDataKeys().container);
++        assertEquals(12, contents[0].amount());
++        assertNull(contents[1]);
++        assertNull(contents[25]);
++        assertEquals(7, contents[26].identifier());
++        assertEquals(original, tag);
++    }
++
+     @Test
+     void booksStoreEnchantmentsWhileEquipmentAppliesThem() throws Exception {
+         final CompoundTag tag = SNBT.deserializeCompoundTag("{ench:[{id:9s,lvl:3s}]}");

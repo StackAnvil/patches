@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect } from "effect";
 import {
+  checkDeferredReviews,
   healthFailed,
+  healthMarkdown,
+  type HealthReport,
   inspectUpstream,
   patchHealth,
   prerequisiteCycles,
@@ -336,3 +339,88 @@ test("upstream inspection recognizes equivalent patches and rehearses updates wi
     await rm(directory, { recursive: true, force: true });
   }
 }, 120_000);
+
+test("the first upstream patch stays visible when a later one is easier to apply", () => {
+  const first = {
+    file: "needs-core.patch",
+    group: "upstreamable",
+    prerequisites: ["core/prerequisite.patch"],
+    prContext: true,
+    standalone: "not-run",
+    upstreamStandalone: "not-run",
+    upstreamEquivalent: "absent",
+  } satisfies ProjectHealth["patches"][number];
+  const report: HealthReport = {
+    schema: 1,
+    generatedAt: "today",
+    errors: [],
+    projects: [
+      {
+        project: "addon",
+        baseSha: "base",
+        pinnedReplay: "passed",
+        upstreamReplay: "passed",
+        patches: [
+          { ...first, file: "build.patch", group: "setup" },
+          first,
+          {
+            ...first,
+            file: "ready.patch",
+            prerequisites: [],
+            standalone: "passed",
+            upstreamStandalone: "passed",
+          },
+        ],
+        errors: [],
+        advisories: [],
+      },
+    ],
+  };
+  const summary = healthMarkdown(report).split("## addon")[0]!;
+  expect(summary).toContain("needs-core.patch");
+  expect(summary).toContain("Wait for core/prerequisite.patch");
+  expect(summary).not.toContain("ready.patch");
+});
+
+test("shared deferred PRs are checked once and unreadable PRs remain decisions for review", async () => {
+  const patches = ["1", "1", "2", "3", "4"].map(
+    (id, index) =>
+      ({
+        file: `${index}.patch`,
+        group: "deferred",
+        reason: `Covered by [work ${id}](https://github.com/example/core/pull/${id}).`,
+        prContext: false,
+        prerequisites: [],
+        standalone: "not-run",
+        upstreamStandalone: "not-run",
+        upstreamEquivalent: "not-checked",
+      }) satisfies ProjectHealth["patches"][number],
+  );
+  const project: ProjectHealth = {
+    project: "core",
+    baseSha: "base",
+    pinnedReplay: "passed",
+    upstreamReplay: "not-run",
+    patches,
+    errors: [],
+    advisories: [],
+  };
+  const report: HealthReport = { schema: 1, generatedAt: "today", projects: [project], errors: [] };
+  const seen: string[] = [];
+  await checkDeferredReviews(report, async (url) => {
+    seen.push(url);
+    if (url.endsWith("/1")) return "merged";
+    if (url.endsWith("/2")) return "closed";
+    if (url.endsWith("/3")) return "open";
+    throw new Error("unavailable");
+  });
+  const result = healthMarkdown(report);
+  expect(seen).toHaveLength(4);
+  expect(result).toContain("merged, 2 patches");
+  expect(result).toContain("replacement PR");
+  expect(result).toContain("open, 1 patch");
+  expect(result).toContain("unknown, 1 patch");
+  expect(result).toContain("Covered by [work 4]");
+  expect(healthFailed(report)).toBe(false);
+  expect(project.patches.map((patch) => patch.group)).toEqual(Array(5).fill("deferred"));
+});

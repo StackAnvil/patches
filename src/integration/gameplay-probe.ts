@@ -5,7 +5,9 @@ import { Number as Num, Schema } from "effect";
 import { isOneOf, isRecord, parseJson } from "../guards.ts";
 import { root } from "../model.ts";
 import { geyserCaseIds, geyserNegativeControlIds } from "./geyser.ts";
-import { groundItemsMatch } from "./graphics.ts";
+import type { createCaptureUi } from "../capture/ui.ts";
+import { courseController } from "./realtime-course.ts";
+import { groundItemsMatch, hotbarSelection } from "./graphics.ts";
 import { complexGameplayCaseIds, spread } from "./ranged-observation.ts";
 import type { IncomingProjectileObservation } from "./projectile-observation.ts";
 import {
@@ -106,6 +108,7 @@ export const allGameplayCaseIds = [
   ...complexGameplayCaseIds,
   ...geyserCaseIds,
   "offhand-block-place",
+  "realtime-course",
   "native-actor-sweep",
   "native-equipment-variants",
   "native-horse-armor",
@@ -281,27 +284,23 @@ export async function waitForJavaWorldHud(
   pollMs = 100,
 ): Promise<void> {
   const window = await javaWindow(ui);
-  const left = (Math.floor(window.width / 2 / 2) - 92) * 2;
-  const top = (Math.floor(window.height / 2) - 23) * 2;
-  // Opaque pixels from Java 26.3's hotbar_selection sprite. They establish that
-  // the actual world HUD is drawn, rather than a dimension loading/menu screen.
-  const samples = [
-    { x: 3, y: 1, rgb: [246, 246, 246] },
-    { x: 3, y: 2, rgb: [161, 178, 157] },
-    { x: 1, y: 7, rgb: [213, 232, 208] },
-  ];
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!alive()) throw new Error("A game process stopped before Java's world HUD became visible.");
     for (let slot = 0; slot < 9; slot++) {
+      const samples = hotbarSelection(
+        Math.floor(window.width / 2),
+        Math.floor(window.height / 2),
+        slot,
+      );
       const pixels = await Promise.all(
         samples.map(async ({ x, y }) =>
           (
             await ui([
               "ui",
               "pixel",
-              String((left + (slot * 20 + x) * 2 + 0.5) / (window.width - 1)),
-              String((top + y * 2 + 0.5) / (window.height - 1)),
+              String((x * 2 + 0.5) / (window.width - 1)),
+              String((y * 2 + 0.5) / (window.height - 1)),
               "--client",
               "java",
             ])
@@ -879,7 +878,7 @@ async function creativeSelect(
 }
 
 async function driveGameplay(
-  id: GameplayCaseId,
+  id: Exclude<GameplayCaseId, "realtime-course">,
   ui: Ui,
   alive: () => boolean,
   start?: () => Promise<void>,
@@ -1926,6 +1925,8 @@ async function driveGameplay(
   }
 }
 
+type Feedback = ReturnType<typeof createCaptureUi>["feedback"];
+
 export async function runGameplayCases(
   ids: readonly GameplayCaseId[],
   options: {
@@ -1933,6 +1934,7 @@ export async function runGameplayCases(
     serverLog: string;
     clientAlive: () => boolean;
     ui: Ui;
+    feedback?: Feedback;
     artifactDir: string;
     negativeControls?: boolean;
     /** The native Bedrock client draws the cases; skip the Java respawn and HUD checks. */
@@ -1952,6 +1954,7 @@ export async function runGameplayCases(
     cause?: unknown;
     screenshots: string[];
     negativeControl?: GameplayEvent | undefined;
+    feedback?: Awaited<ReturnType<Feedback>> | undefined;
   }[] = [];
   const serverAlive = () => {
     if (!options.server.pid) return false;
@@ -1994,16 +1997,22 @@ export async function runGameplayCases(
       // explicitly after the world is visible, rather than treating that as loading.
       await uiKey(options.ui, "1");
       await capture("before");
-      await driveGameplay(
-        id,
-        options.ui,
-        alive,
-        async () => {
-          options.server.stdin?.write(`scriptevent vbprobe:start ${id} ${run}\n`);
-          await waitForGameplayEvent(id, run, "start", log, alive, 30_000, 25);
-        },
-        capture,
-      );
+      let feedback;
+      if (id === "realtime-course") {
+        if (!options.feedback) throw new Error("The course requires private feedback control.");
+        feedback = await options.feedback(courseController(alive));
+        print(`Feedback: ${JSON.stringify(feedback)}`);
+      } else
+        await driveGameplay(
+          id,
+          options.ui,
+          alive,
+          async () => {
+            options.server.stdin?.write(`scriptevent vbprobe:start ${id} ${run}\n`);
+            await waitForGameplayEvent(id, run, "start", log, alive, 30_000, 25);
+          },
+          capture,
+        );
       if (!options.nativeClient && (id === "offhand-close-cursor" || id === "offhand-remove")) {
         await waitForJavaWorldHud(options.ui, alive);
       }
@@ -2042,7 +2051,14 @@ export async function runGameplayCases(
         );
         print(`PASS negative control ${id}: verification rejected the corrupted fixture.`);
       }
-      results.push({ id, status: "pass", observed: event.observed, screenshots, negativeControl });
+      results.push({
+        id,
+        status: "pass",
+        observed: event.observed,
+        screenshots,
+        negativeControl,
+        feedback,
+      });
       print(`PASS gameplay ${id}: ${JSON.stringify(event.observed)}`);
     } catch (error) {
       const connectionError = await options.connectionError?.();

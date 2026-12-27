@@ -5,6 +5,7 @@ import { constants, existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { Effect, Record as EffectRecord, Schema } from "effect";
 import { parseJson, encodeIndentedJson, optionalEnv, required } from "./guards.ts";
+import { cubeModuleNames } from "./artifact-names.ts";
 import { buildOrder } from "./dependencies.ts";
 import { getTarget, getTargets, listArtifacts, root, type Target } from "./model.ts";
 import { command, scratchEnvironment } from "./process.ts";
@@ -344,6 +345,43 @@ async function publishLocal(
   await writeFile(join(directory, `${stem}.pom`), pom);
 }
 
+const cubeModules = (directory: string) =>
+  cubeModuleNames.filter((name) => existsSync(join(directory, name, "build.gradle")));
+
+/** Include the exact library files used by downstream builds in the release evidence. */
+export async function collectCubeModules(
+  directory: string,
+  repo: string,
+  output: string,
+  version: string,
+) {
+  const modules = [];
+  for (const name of cubeModules(directory)) {
+    const source = join(repo, "org", "oryxel", "cube", name, version);
+    const stem = `${name}-${version}`;
+    const file = `${stem}.jar`;
+    const jar = await readFile(join(source, file));
+    const pom = await readFile(join(source, `${stem}.pom`));
+    const coordinate = coordinates(pom.toString("utf8"));
+    if (
+      coordinate.group !== "org.oryxel.cube" ||
+      coordinate.artifact !== name ||
+      coordinate.version !== version
+    )
+      throw new Error(`Mismatched CubeConverter module POM for ${stem}`);
+    await mkdir(join(output, "maven"), { recursive: true });
+    await writeFile(join(output, "maven", file), jar);
+    await writeFile(join(output, "maven", `${stem}.pom`), pom);
+    modules.push({
+      name,
+      file,
+      sha256: createHash("sha256").update(jar).digest("hex"),
+      pomSha256: createHash("sha256").update(pom).digest("hex"),
+    });
+  }
+  return modules;
+}
+
 const runGradle = Effect.fn("runGradle")(function* (
   id: string,
   { target, environment, assetArguments }: BuildInputs,
@@ -394,20 +432,8 @@ const runGradle = Effect.fn("runGradle")(function* (
       ...versionArgs,
       ...assetArguments,
       ...tasks,
-      ...(id === "cubeconverter" && existsSync(join(dir, "molang", "build.gradle"))
-        ? [
-            ":molang:publishMavenPublicationToStackAnvilRepository",
-            ":molang-modern:publishMavenPublicationToStackAnvilRepository",
-          ]
-        : []),
-      ...(id === "cubeconverter" && existsSync(join(dir, "image-io", "build.gradle"))
-        ? [":image-io:publishMavenPublicationToStackAnvilRepository"]
-        : []),
-      ...(id === "cubeconverter" && existsSync(join(dir, "vv-pack-io", "build.gradle"))
-        ? [
-            ":vv-pack-io:publishMavenPublicationToStackAnvilRepository",
-            ":vv-json-ui:publishMavenPublicationToStackAnvilRepository",
-          ]
+      ...(id === "cubeconverter"
+        ? cubeModules(dir).map((name) => `:${name}:publishMavenPublicationToStackAnvilRepository`)
         : []),
     ],
     dir,
@@ -489,6 +515,10 @@ const buildOne = Effect.fn("buildOne")(function* (
   yield* Effect.promise(() => writeFile(join(output, "pom.xml"), pom));
   yield* Effect.promise(() => publishLocal(artifact, pom, coordinate));
   const bytes = yield* Effect.promise(() => Bun.file(artifact).arrayBuffer());
+  const auxiliaryArtifacts =
+    id === "cubeconverter"
+      ? yield* Effect.promise(() => collectCubeModules(dir, localRepo, output, coordinate.version))
+      : [];
   const manifest = {
     target: id,
     upstream: target.upstream,
@@ -501,7 +531,7 @@ const buildOne = Effect.fn("buildOne")(function* (
     artifacts: [
       { file: name, sha256: createHash("sha256").update(Buffer.from(bytes)).digest("hex") },
     ],
-    auxiliaryArtifacts: [],
+    auxiliaryArtifacts,
   };
   yield* Effect.promise(() =>
     writeFile(join(output, "manifest.json"), `${encodeIndentedJson(manifest)}\n`),

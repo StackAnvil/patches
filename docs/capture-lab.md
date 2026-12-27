@@ -165,6 +165,27 @@ One UI session binds its display once and checks the selected window on every co
 The input service focuses the private window before emitting input, so the runner omits a separate focus process there.
 Desktop input still requires explicit permission.
 
+### Control a private game from live frames
+
+Run the [local obstacle course](bedrock-test-packs.md#real-time-control) to test movement and aiming together.
+The [course controller](../src/integration/realtime-course.ts) uses `createCaptureUi().feedback()`.
+It requires a focused game window on the private display.
+
+Set `fps` from 30 to 60 and `durationMs` from 1 to 10000.
+The helper sends one RGB pixel for each 2 by 2 area of the window.
+The next frame reuses the same buffer.
+Keep both callbacks synchronous.
+
+- Use `guard(frame)` to inspect every frame. Throw an error if the screen changes unexpectedly.
+- Use `decide(frame)` to return the full set of held controls and a single mouse movement.
+  For example, `{ hold: ["w", "space"], look: [8, 0] }` turns right during a forward jump.
+  The loop uses the first frame in each 50 ms interval and skips missed intervals.
+- Return `null` to finish. To stop from outside the loop, abort the supplied `signal` or send another private input command.
+
+The helper releases all held controls before it accepts the next command.
+It also stops if the window moves, changes size, loses focus or closes.
+A lost connection, a stalled frame or an expired session fails the run.
+
 ## Record before and after video
 
 Record a short private video around each action. Start a recording after its client window appears, mark the step, run the action, and stop the recording. The video contains no audio.

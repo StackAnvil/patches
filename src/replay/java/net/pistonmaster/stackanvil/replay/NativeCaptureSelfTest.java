@@ -27,6 +27,8 @@ import org.cloudburstmc.netty.util.nethernet.TokenTrust;
 import org.cloudburstmc.netty.util.nethernet.OperatorIdentity;
 
 import java.nio.file.*;
+import java.net.BindException;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -70,12 +72,25 @@ public final class NativeCaptureSelfTest {
         packHttpClose(200);
         packHttpClose(503);
         captureShutdown();
-        nativeFrontendRetry();
+        nativeFrontendRetry(null);
+        nativeFrontendRetry(InetAddress.ofLiteral("127.0.0.1"));
         if (args.length == 2) smoke(Integer.parseInt(args[0]), Path.of(args[1]));
         System.out.println("PASS native relay JWT claim preservation, trusted multiplayer identity and proof of possession, transport framing, NetherNet reconnect admission, and encrypted chunk-pack export" + (args.length == 2 ? ", local backend reached StartGame" : ""));
     }
 
-    private static void nativeFrontendRetry() throws Exception {
+    private static DatagramSocket occupySignalingPortOnUdp() throws IOException {
+        InetAddress loopback = InetAddress.ofLiteral("127.0.0.1");
+        for (int attempt = 0; attempt < 32; attempt++) {
+            try (ServerSocket available = new ServerSocket(0, 1, loopback)) {
+                return new DatagramSocket(available.getLocalPort(), loopback);
+            } catch (BindException busy) {
+                // Pick another port if a concurrent session already has the UDP socket.
+            }
+        }
+        throw new BindException("No free loopback port for the relay fixture");
+    }
+
+    private static void nativeFrontendRetry(InetAddress iceAddress) throws Exception {
         PrintStream console = System.out;
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         Path directory = Files.createTempDirectory("stackanvil-native-frontend");
@@ -84,17 +99,15 @@ public final class NativeCaptureSelfTest {
         Channel server = null;
         List<Channel> clients = new ArrayList<>();
         System.setOut(new PrintStream(output, true, StandardCharsets.UTF_8));
-        try {
-            int port;
-            try (ServerSocket available = new ServerSocket(0, 1, new InetSocketAddress("127.0.0.1", 0).getAddress())) {
-                port = available.getLocalPort();
-            }
+        // A TCP signaling port can already be in use by another application on UDP.
+        try (DatagramSocket occupied = occupySignalingPortOnUdp()) {
+            int port = occupied.getLocalPort();
             NativeCaptureProxy capture = new NativeCaptureProxy(directory, new InetSocketAddress("127.0.0.1", 9), "offline", loops);
             try {
                 capture.bind(port, InetAddress.ofLiteral("0.0.0.0"));
                 throw new AssertionError("Native capture accepted a wildcard ICE address");
             } catch (IllegalArgumentException expected) { }
-            server = capture.bind(port, InetAddress.ofLiteral("127.0.0.1"));
+            server = capture.bind(port, iceAddress);
             for (boolean requestSettings : List.of(false, true)) {
                 CompletableFuture<Integer> response = new CompletableFuture<>();
                 Channel client = new Bootstrap().group(loops)

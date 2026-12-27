@@ -1,0 +1,419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:35:50 +0100
+Subject: [PATCH] feat(entities): animate mob actions from Bedrock flags
+
+Bedrock 1.26.70.3 drives frog and warden animation controllers with
+action flags. Translate them to Java poses after applying the complete
+metadata update. In protocol 2259 captures two frogs can target the same
+slime while only one eats it. Bind the tongue only during EAT_MOB and
+track its prey through removal and respawn.
+
+Use edges for Java events. The server holds RAM_ATTACK across a goat ram
+and SONIC_BOOM through a warden attack. It keeps a ravager stunned for
+about 40 ticks before a 20-tick roar, which Java starts automatically.
+Repeating a flag must not restart these animations.
+
+On a protocol 2259 server, a camel and camel husk kept STANDING after
+their first dash. Mapping it to the horse rearing bit left that bit on
+while they were idle. The Bedrock 1.26.70.3 camel controller uses
+is_sitting for rest and has_dash_cooldown for dashes. Set the Java pose
+and signed game tick only when SITTING changes so sparse updates do not
+restart the transition.
+
+Both camel types held HAS_DASH_COOLDOWN for 2.7 seconds. Both nautilus
+types held it for 1.95 seconds. These windows match their dash_action
+components within a tick. Let Java start its own dash animation and
+recovery from the server signal, without predicting mount movement.
+
+Send DASH only on the rising edge. Java 26.4.1 starts a fresh cooldown
+even for a false update if the first cooldown has expired. Delaying the
+clear to four seconds in a replay reproduced three cooldowns from two
+launches on all four mount types. Java clears the dash as it lands or
+finishes its burst. The native actor channel still receives both edges.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+index f519960e757efffff8acaa5e9b51ae5947c48cf5..f1fea1bb688bb4dad05ff9106efb49f5747f119b 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/Entity.java
+@@ -60,6 +60,7 @@ import net.raphimc.viabedrock.protocol.data.enums.java.generated.EquipmentSlot;
+ import net.raphimc.viabedrock.protocol.model.EntityProperties;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.rewriter.EntityMetadataRewriter;
++import net.raphimc.viabedrock.protocol.rewriter.MobActionRewriter;
+ import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
+ import net.raphimc.viabedrock.protocol.storage.EntityTracker;
+ import net.raphimc.viabedrock.protocol.storage.VehiclePredictionStorage;
+@@ -463,6 +464,9 @@ public class Entity {
+ 
+     public final void updateEntityData(final EntityData[] entityData, final List<EntityData> javaEntityData) {
+         final boolean wasSaddled = this.isSaddled();
++        final EntityData previousBaseFlags = this.entityData.get(ActorDataIds.RESERVED_0);
++        final EntityData previousActions = this.entityData.get(ActorDataIds.RESERVED_092);
++        final EntityData previousTarget = this.entityData.get(ActorDataIds.TARGET);
+         for (EntityData data : entityData) {
+             final ActorDataIds dataId = ActorDataIds.getByValue(data.id());
+             if (dataId == null) {
+@@ -490,6 +494,8 @@ public class Entity {
+                     : StructuredItem.empty());
+             equipment.send(BedrockProtocol.class);
+         }
++        // The target and action can change in either order in the same packet.
++        MobActionRewriter.update(this, previousBaseFlags, previousActions, previousTarget, javaEntityData);
+         this.finishEntityDataUpdate(javaEntityData);
+         this.onEntityDataChanged();
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+index 0acf984c43e2c76718d419b023d8ae1097cad480..02e9eb990cdd6bd4a33f594c914b5e4131307c3a 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/EntityMetadataRewriter.java
+@@ -226,7 +226,8 @@ public final class EntityMetadataRewriter {
+                     if (bedrockFlags.contains(ActorFlags.EATING)) {
+                         horseFlags |= 0x10;
+                     }
+-                    if (bedrockFlags.contains(ActorFlags.STANDING)) {
++                    // A camel can keep STANDING after a dash. It is not rearing like a horse.
++                    if (bedrockFlags.contains(ActorFlags.STANDING) && !entity.javaType().isOrHasParent(EntityTypes26_4.CAMEL)) {
+                         horseFlags |= 0x20;
+                     }
+                     javaEntityData.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.FLAGS), VersionedTypes.V26_4.entityDataTypes().byteType, horseFlags));
+@@ -860,7 +861,8 @@ public final class EntityMetadataRewriter {
+                     javaEntityData.add(entityTracker.references().update(entity, EntityReferenceTracker.Kind.FISHING_TARGET, targetId));
+                 } else if (showsTargetPose(entity)) {
+                     updateMobFlags(entity, javaEntityData);
+-                } else if (targetId != 0) {
++                } else if (targetId != 0 && !entity.javaType().isOrHasParent(EntityTypes26_4.MOB)) {
++                    // Mobs can acquire a target without a Java target field. A frog uses it only while eating.
+                     ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received TARGET for unsupported entity " + entity.type() + " with non-zero value " + targetId);
+                 }
+             }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/rewriter/MobActionRewriter.java b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/MobActionRewriter.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..01537b6c061aa24df8cedbfbd20ee2ee1281b84b
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/rewriter/MobActionRewriter.java
+@@ -0,0 +1,155 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.rewriter;
++
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
++import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
++import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
++import net.raphimc.viabedrock.protocol.data.enums.java.EntityEvent;
++import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
++import net.raphimc.viabedrock.protocol.packet.WorldPackets;
++import net.raphimc.viabedrock.protocol.storage.EntityReferenceTracker;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++
++import java.util.List;
++
++/** Bedrock advertises persistent actions. Java uses poses for some and one-shot events for others. */
++public final class MobActionRewriter {
++
++    private static final int STANDING = 0;
++    private static final int LONG_JUMPING = 6;
++    private static final int CROAKING = 8;
++    private static final int USING_TONGUE = 9;
++    private static final int SITTING = 10;
++    private static final int ROARING = 11;
++    private static final int SNIFFING = 12;
++    private static final int EMERGING = 13;
++    private static final int DIGGING = 14;
++
++    public static void update(final Entity entity, final EntityData previousBaseFlags, final EntityData previousActions,
++                              final EntityData previousTarget, final List<EntityData> data) {
++        final EntityData baseFlags = entity.entityData().get(ActorDataIds.RESERVED_0);
++        final EntityData actions = entity.entityData().get(ActorDataIds.RESERVED_092);
++        final EntityData target = entity.entityData().get(ActorDataIds.TARGET);
++        if (entity.javaType() == null || baseFlags == previousBaseFlags && actions == previousActions && target == previousTarget) {
++            return;
++        }
++
++        final long before = value(previousActions);
++        final long now = value(actions);
++        switch (entity.javaType()) {
++            case FROG -> {
++                final int oldPose = frogPose(before);
++                final int pose = frogPose(now);
++                updatePose(entity, data, oldPose, pose);
++                // Several frogs can target the same slime while only one eats it.
++                final long oldPrey = oldPose == USING_TONGUE ? value(previousTarget) : 0L;
++                final long prey = pose == USING_TONGUE ? value(target) : 0L;
++                if (oldPrey != prey) {
++                    data.add(entity.user().get(EntityTracker.class).references().update(entity, EntityReferenceTracker.Kind.FROG_TONGUE, prey));
++                }
++            }
++            case WARDEN -> {
++                updatePose(entity, data, wardenPose(before), wardenPose(now));
++                if (active(now & ~before, ActorFlags.SONIC_BOOM)) {
++                    PacketFactory.sendJavaEntityEvent(entity.user(), entity, EntityEvent.SONIC_CHARGE);
++                }
++            }
++            case RAVAGER -> {
++                // Java follows the stun with the roar on its own.
++                if (active(now & ~before, ActorFlags.STUNNED)) {
++                    PacketFactory.sendJavaEntityEvent(entity.user(), entity, EntityEvent.RAVAGER_STUNNED);
++                }
++            }
++            case CAMEL, CAMEL_HUSK, NAUTILUS, ZOMBIE_NAUTILUS -> {
++                // Java starts cooldown on a DASH update even for false. It clears the dash locally.
++                if (active(now & ~before, ActorFlags.HAS_DASH_COOLDOWN)) {
++                    data.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.DASH),
++                            VersionedTypes.V26_4.entityDataTypes().booleanType, true));
++                }
++                if (entity.javaType().isOrHasParent(EntityTypes26_4.CAMEL) && baseFlags != previousBaseFlags) {
++                    updateCamelPose(entity, value(previousBaseFlags), value(baseFlags), data);
++                }
++            }
++            case GOAT -> {
++                if (active(before ^ now, ActorFlags.RAM_ATTACK)) {
++                    PacketFactory.sendJavaEntityEvent(entity.user(), entity, active(now, ActorFlags.RAM_ATTACK) ? EntityEvent.START_RAM : EntityEvent.END_RAM);
++                }
++            }
++        }
++    }
++
++    private static void updateCamelPose(final Entity entity, final long before, final long now, final List<EntityData> data) {
++        if (!active(before ^ now, ActorFlags.SITTING)) {
++            return;
++        }
++        // Java uses the sign for the direction of the transition and the magnitude for its start tick.
++        final boolean sitting = active(now, ActorFlags.SITTING);
++        final long tick = Math.max(1L, WorldPackets.currentJavaGameTime(entity.user()));
++        data.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.POSE),
++                VersionedTypes.V26_4.entityDataTypes().poseType, sitting ? SITTING : STANDING));
++        data.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.LAST_POSE_CHANGE_TICK),
++                VersionedTypes.V26_4.entityDataTypes().longType, sitting ? -tick : tick));
++    }
++
++    private static int frogPose(final long flags) {
++        if (active(flags, ActorFlags.EAT_MOB)) {
++            return USING_TONGUE;
++        }
++        if (active(flags, ActorFlags.JUMP_GOAL_JUMP)) {
++            return LONG_JUMPING;
++        }
++        return active(flags, ActorFlags.CROAKING) ? CROAKING : STANDING;
++    }
++
++    private static int wardenPose(final long flags) {
++        if (active(flags, ActorFlags.EMERGING)) {
++            return EMERGING;
++        }
++        if (active(flags, ActorFlags.DIGGING)) {
++            return DIGGING;
++        }
++        if (active(flags, ActorFlags.ROARING)) {
++            return ROARING;
++        }
++        return active(flags, ActorFlags.SNIFFING) ? SNIFFING : STANDING;
++    }
++
++    private static void updatePose(final Entity entity, final List<EntityData> data, final int before, final int now) {
++        if (before != now) {
++            data.add(new EntityData(entity.getJavaEntityDataIndex(EntityDataFields.POSE), VersionedTypes.V26_4.entityDataTypes().poseType, now));
++        }
++    }
++
++    private static long value(final EntityData data) {
++        return data != null && data.value() instanceof Long value ? value : 0L;
++    }
++
++    private static boolean active(final long flags, final ActorFlags flag) {
++        // Each word stores 64 consecutive flags.
++        return (flags & (1L << (flag.getValue() % Long.SIZE))) != 0;
++    }
++
++    private MobActionRewriter() {
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityReferenceTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityReferenceTracker.java
+index ebebf92b6455960232c19959826715f3680033cb..1009f239f897effd31145658ffd1d8f911f0a148 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityReferenceTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityReferenceTracker.java
+@@ -221,6 +221,10 @@ public final class EntityReferenceTracker {
+     }
+ 
+     private static EntityData metadata(final Entity source, final Kind kind, final Entity target) {
++        if (kind == Kind.FROG_TONGUE) {
++            return new EntityData(source.getJavaEntityDataIndex(kind.field), VersionedTypes.V26_4.entityDataTypes().optionalVarIntType,
++                    target == null ? null : target.javaId());
++        }
+         return kind.uuid
+                 ? new EntityData(source.getJavaEntityDataIndex(kind.field), VersionedTypes.V26_4.entityDataTypes().optionalUUIDType,
+                 target == null ? null : target.javaUuid())
+@@ -238,6 +242,7 @@ public final class EntityReferenceTracker {
+         OWNER(EntityDataFields.OWNERUUID, -1L, true),
+         GUARDIAN_TARGET(EntityDataFields.ATTACK_TARGET, 0L, false),
+         FISHING_TARGET(EntityDataFields.HOOKED_ENTITY, 0L, false),
++        FROG_TONGUE(EntityDataFields.TONGUE_TARGET, 0L, false),
+         WITHER_TARGET_A(EntityDataFields.TARGET_A, -1L, false),
+         WITHER_TARGET_B(EntityDataFields.TARGET_B, -1L, false),
+         WITHER_TARGET_C(EntityDataFields.TARGET_C, -1L, false),
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
+index b6c893abbce7a735e09142d13e8ef5b9ad860c98..47a983887162c4ad1f6f5f05f3163fd3c69a3190 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/EntityReferenceMetadataTest.java
+@@ -61,6 +61,7 @@ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ActorEvent;
++import net.raphimc.viabedrock.protocol.data.enums.java.EntityEvent;
+ import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
+ import net.raphimc.viabedrock.api.resourcepack.ResourcePackFixtures;
+@@ -99,6 +100,7 @@ class EntityReferenceMetadataTest {
+     private final List<NativeProjectileOwnerMessage> owners = new ArrayList<>();
+     private final List<Spawn> spawns = new ArrayList<>();
+     private final List<Link> links = new ArrayList<>();
++    private final List<EntityEvent> events = new ArrayList<>();
+ 
+     @BeforeAll
+     static void initializeTypes() throws Exception {
+@@ -191,6 +193,10 @@ class EntityReferenceMetadataTest {
+                                     } finally {
+                                         buffer.release();
+                                     }
++                                } else if (this.getPacketType() == ClientboundPackets26_4.ENTITY_EVENT) {
++                                    this.resetReader();
++                                    this.read(Types.INT);
++                                    EntityReferenceMetadataTest.this.events.add(EntityEvent.getByValue(this.read(Types.BYTE)));
+                                 } else if (this.getPacketType() == ClientboundPackets26_4.SET_ENTITY_LINK) {
+                                     this.resetReader();
+                                     EntityReferenceMetadataTest.this.links.add(new Link(this.read(Types.INT), this.read(Types.INT)));
+@@ -236,6 +242,114 @@ class EntityReferenceMetadataTest {
+         }
+     }
+ 
++    @Test
++    void frogTongueFollowsOnlyTheCurrentPreyAndDetachesWhenEatingEnds() throws Exception {
++        final List<String> fields = actionFields();
++        this.mappings.set("javaEntityDataFields", Map.of(EntityTypes26_4.FROG, fields));
++        final Entity frog = this.tracker.addEntity(this.actor(EntityTypes26_4.FROG), false);
++        final Entity prey = this.target(-4294967277L, 41);
++        final int tongue = fields.indexOf(EntityDataFields.TONGUE_TARGET);
++        final int pose = fields.indexOf(EntityDataFields.POSE);
++        assertTrue(this.update(frog, ActorDataIds.TARGET, prey.uniqueId()).isEmpty());
++        final long eating = 1L << (ActorFlags.EAT_MOB.getValue() - Long.SIZE);
++        final List<EntityData> eatingData = this.update(frog, ActorDataIds.RESERVED_092, eating);
++        assertEquals(9, this.actionField(eatingData, pose).<Integer>value());
++        assertEquals(41, this.actionField(eatingData, tongue).<Integer>value());
++        assertSame(VersionedTypes.V26_4.entityDataTypes().optionalVarIntType, this.actionField(eatingData, tongue).dataType());
++        this.tracker.removeEntity(prey);
++        assertNull(this.singleUpdate(frog, tongue));
++        final Entity replacement = this.target(prey.uniqueId(), 56);
++        this.tracker.entitySpawned(replacement);
++        assertEquals(56, this.singleUpdate(frog, tongue));
++        final List<EntityData> croaking = this.update(frog, ActorDataIds.RESERVED_092, 1L << (ActorFlags.CROAKING.getValue() - Long.SIZE));
++        assertNull(this.actionField(croaking, tongue).value());
++        assertEquals(8, this.actionField(croaking, pose).<Integer>value());
++        this.tracker.removeEntity(replacement);
++        assertTrue(this.sent.isEmpty());
++        assertEquals(0, this.actionField(this.update(frog, ActorDataIds.RESERVED_092, 0L), pose).<Integer>value());
++    }
++
++    @Test
++    void sustainedActionsStartOnceAndGoatRamsEndWhenTheirFlagClears() throws Exception {
++        final List<String> fields = actionFields();
++        this.mappings.set("javaEntityDataFields", Map.of(EntityTypes26_4.GOAT, fields, EntityTypes26_4.RAVAGER, fields, EntityTypes26_4.WARDEN, fields));
++        final Entity goat = this.actor(EntityTypes26_4.GOAT);
++        final Entity ravager = this.actor(EntityTypes26_4.RAVAGER);
++        final Entity warden = this.actor(EntityTypes26_4.WARDEN);
++        for (final boolean unrelated : new boolean[]{false, true}) {
++            final long extra = unrelated ? 1L << (ActorFlags.SNIFFING.getValue() - Long.SIZE) : 0L;
++            this.update(goat, ActorDataIds.RESERVED_092, extra | 1L << (ActorFlags.RAM_ATTACK.getValue() - Long.SIZE));
++            this.update(ravager, ActorDataIds.RESERVED_092, extra | 1L << (ActorFlags.STUNNED.getValue() - Long.SIZE));
++            this.update(warden, ActorDataIds.RESERVED_092, extra | 1L << (ActorFlags.SONIC_BOOM.getValue() - Long.SIZE));
++        }
++        this.update(goat, ActorDataIds.RESERVED_092, 0L);
++        this.update(ravager, ActorDataIds.RESERVED_092, 1L << (ActorFlags.ROARING.getValue() - Long.SIZE));
++        final var roaring = this.update(warden, ActorDataIds.RESERVED_092, 1L << (ActorFlags.ROARING.getValue() - Long.SIZE));
++        assertEquals(11, this.actionField(roaring, fields.indexOf(EntityDataFields.POSE)).<Integer>value());
++        assertEquals(List.of(EntityEvent.START_RAM, EntityEvent.RAVAGER_STUNNED, EntityEvent.SONIC_CHARGE, EntityEvent.END_RAM), this.events);
++    }
++
++    @Test
++    void camelsChangePoseOncePerTransitionAndNeverRearAfterDashing() throws Exception {
++        final List<String> fields = new ArrayList<>(actionFields());
++        fields.addAll(List.of(EntityDataFields.FLAGS, EntityDataFields.LAST_POSE_CHANGE_TICK));
++        this.mappings.set("javaEntityDataFields", Map.of(EntityTypes26_4.CAMEL, fields, EntityTypes26_4.CAMEL_HUSK, fields, EntityTypes26_4.HORSE, fields));
++        final int pose = fields.indexOf(EntityDataFields.POSE);
++        final int start = fields.indexOf(EntityDataFields.LAST_POSE_CHANGE_TICK);
++        final int flags = fields.indexOf(EntityDataFields.FLAGS);
++        final long sitting = 1L << ActorFlags.SITTING.getValue();
++        final long standing = 1L << ActorFlags.STANDING.getValue();
++        final GameSessionStorage session = this.user.get(GameSessionStorage.class);
++        for (final EntityTypes26_4 type : List.of(EntityTypes26_4.CAMEL, EntityTypes26_4.CAMEL_HUSK)) {
++            final Entity camel = this.actor(type);
++            session.setLevelTime(600L);
++            final var rest = this.update(camel, ActorDataIds.RESERVED_0, sitting);
++            assertEquals(10, this.actionField(rest, pose).<Integer>value());
++            assertEquals(-600L, this.actionField(rest, start).<Long>value());
++
++            session.setLevelTime(860L);
++            final var still = this.update(camel, ActorDataIds.RESERVED_0, sitting | standing);
++            assertTrue(still.stream().noneMatch(entry -> entry.id() == start || entry.id() == pose));
++            final var rise = this.update(camel, ActorDataIds.RESERVED_0, standing);
++            assertEquals(0, this.actionField(rise, pose).<Integer>value());
++            assertEquals(860L, this.actionField(rise, start).<Long>value());
++            assertEquals(0, this.actionField(rise, flags).<Byte>value() & 0x20);
++        }
++        final var rear = this.update(this.actor(EntityTypes26_4.HORSE), ActorDataIds.RESERVED_0, standing);
++        assertEquals(0x20, this.actionField(rear, flags).<Byte>value() & 0x20);
++    }
++
++    @Test
++    void eachMountDashStartsOneCooldownEvenWhenTheClearArrivesLate() throws Exception {
++        final List<String> fields = new ArrayList<>(actionFields());
++        fields.addAll(List.of(EntityDataFields.FLAGS, EntityDataFields.DASH));
++        final int dash = fields.indexOf(EntityDataFields.DASH);
++        final long cooldown = 1L << (ActorFlags.HAS_DASH_COOLDOWN.getValue() - Long.SIZE);
++        for (final EntityTypes26_4 type : List.of(EntityTypes26_4.CAMEL, EntityTypes26_4.CAMEL_HUSK, EntityTypes26_4.NAUTILUS, EntityTypes26_4.ZOMBIE_NAUTILUS)) {
++            this.mappings.set("javaEntityDataFields", Map.of(type, fields));
++            final Entity mount = this.actor(type);
++            final var launch = this.update(mount, ActorDataIds.RESERVED_092, cooldown);
++            assertTrue(this.actionField(launch, dash).<Boolean>value());
++            assertTrue(this.update(mount, ActorDataIds.RESERVED_0, 0).stream().noneMatch(entry -> entry.id() == dash));
++            assertTrue(this.update(mount, ActorDataIds.RESERVED_092, cooldown).stream().noneMatch(entry -> entry.id() == dash));
++            final var end = this.update(mount, ActorDataIds.RESERVED_092, 0);
++            assertTrue(end.stream().noneMatch(entry -> entry.id() == dash));
++            assertTrue(this.actionField(this.update(mount, ActorDataIds.RESERVED_092, cooldown), dash).<Boolean>value());
++        }
++    }
++
++    private static List<String> actionFields() {
++        return List.of(EntityDataFields.SHARED_FLAGS, EntityDataFields.LIVING_ENTITY_FLAGS, EntityDataFields.SILENT,
++                EntityDataFields.NO_GRAVITY, EntityDataFields.MOB_FLAGS, EntityDataFields.BABY, EntityDataFields.IS_CELEBRATING,
++                EntityDataFields.POSE, EntityDataFields.TONGUE_TARGET);
++    }
++
++    private EntityData actionField(final List<EntityData> data, final int index) {
++        final var matching = data.stream().filter(field -> field.id() == index).toList();
++        assertEquals(1, matching.size());
++        return matching.getFirst();
++    }
++
+     @Test
+     void resolvesFishingTargetsWithJavaOffsetAndClearsRemovedTargets() {
+         final Entity hook = this.tracker.addEntity(this.actor(EntityTypes26_4.FISHING_BOBBER), false);

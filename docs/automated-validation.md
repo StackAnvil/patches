@@ -11,7 +11,12 @@ For an offline metadata report, run:
 bun run stack health all --output dist/patch-health.json
 ```
 
-The report lists prerequisites and missing PR context. It rejects production prerequisite cycles and prerequisites absent from their project's series. A test-only prerequisite may point to a later patch.
+Start with the first patch in each stack. The summary shows the queue size
+and the next action. Review production prerequisites before trying to build
+a standalone patch. A later patch that applies cleanly does not take the
+first patch's place.
+
+The detailed report lists prerequisites and missing PR context. It rejects production prerequisite cycles and prerequisites absent from their project's series. A test-only prerequisite may point to a later patch.
 It also verifies the patch subjects, commit bodies, and files through the existing series loader.
 The `--output` path must end in `.json`. The command writes a Markdown summary beside it, such as `dist/patch-health.md`.
 Without `--output`, the command writes JSON to standard output.
@@ -41,6 +46,12 @@ Missing PR context remains advisory until a maintainer prepares that PR.
 Git patch equivalence detects matching changes. It cannot recognize every upstream rewrite or prove semantic equivalence.
 Historical matches that no longer reverse cleanly remain advisory. The upstream rehearsal does not omit those patches.
 An existing production prerequisite remains unresolved until a maintainer reviews and removes it.
+
+With `--upstream`, the report also checks each linked GitHub PR once using
+the GitHub CLI. If the CLI cannot read a PR, its state is unknown. A closed
+PR needs a new deferral decision. For a merged PR, compare the pinned base
+and upstream tip before removing any local change. The report never edits
+the stack.
 
 The scheduled `patch-health.yml` workflow runs every Monday at 07:23 UTC.
 It also accepts manual dispatch. Each run uploads JSON and Markdown reports and adds the Markdown to its job summary.
@@ -121,7 +132,35 @@ The release workflow uses this profile before publication.
 Release preparation requires successful evidence for the exact source revision and artifact set.
 It rejects missing checks, changed commands, dirty source, incomplete runs, and mismatched JAR or manifest checksums.
 The release includes `validation.json` and `validation.md` beside its downloads.
+The CubeConverter build records each supporting library with the SHA-256
+checksums of its JAR and POM. Release preparation checks both files against
+the validated manifest and publishes the library JARs for Maven. The POMs
+stay in the workflow bundle. Players only need the listed client downloads.
+
+Release notes link to the source commit and the workflow run. Match these
+to the tag and to the revision in `validation.json` before you retry a
+failed publication.
+
 The modpack is rebuilt from the verified client JARs during release preparation.
+
+The download instructions use the modpack's Minecraft and Fabric versions,
+the ViaFabricPlus pin and the Bedrock release line from the pinned assets.
+Read `patches.md` in the same release for the patch titles, upstream base
+commits and reasons for deferring or keeping changes downstream.
+
+The release job compares patch files with the nearest older stable StackAnvil
+version in the most recent 100 published releases. A rebase can change a file
+without changing behavior. Moving a patch between groups counts as a removal
+and an addition. If no earlier version is available, the release includes the
+inventory and omits the comparison.
+
+For a manual check, start with the listed client setup and a local server
+on the listed Bedrock line. Move an item between your inventory and each
+half of a double chest. Reconnect and verify the item counts and slots.
+Join again with an unchanged resource pack and check the conversion log
+for cache reuse. Record the exact builds, the first failing step and the
+expected result with the patch. Keep account data and private captures
+out of the report.
 
 Account-based joins and native comparisons remain outside the automatic release gate.
 The report names these limits even after every automatic check passes.
