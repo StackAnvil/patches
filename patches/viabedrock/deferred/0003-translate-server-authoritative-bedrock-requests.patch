@@ -175,6 +175,21 @@ both ends before predicting a swap, drop or merge. Shift-click can
 still use another available destination. A chest replay with an
 unidentified source previously disconnected on the drop key.
 
+Respect the inventory authority bit in StartGame. Client-managed
+storage does not acknowledge ItemStackRequest. Waiting for its response
+timed out even a single pickup and stalled the screen. Keep the same
+permission, quantity, merge, drag and slot checks, but send one normal
+InventoryTransaction for the physical slots that changed. Inventory
+windows alias container zero. A drop adds a World_Interaction source.
+
+Protocol 2259 InventoryAction carries the previous and next descriptor
+for each source and slot. The network stack ID is optional there. Use
+that form for the player inventory and physical storage, including the
+HUD cursor. Keep dynamic contents, logical windows and recipe outputs
+out of that conversion. Publish the new menu state after sending and
+restore the snapshots on failure. Server-managed requests continue to
+require known stack IDs.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
 index c99c74adc73898a58ca9e51951e8bd9e112d6296..98b7ea230593b2c691dbda574ba06c38786e4cd3 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
@@ -571,10 +586,10 @@ index 913255f8f0451862d082539487ce31301a38a36b..d90cc96e7c873b7fbd677a9c1aa3cf83
  
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java b/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
-index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6ebc5b74290 100644
+index 26f1724179e66088c41a14c02bc613533b97d3b5..d7cdf22fec2f456c1f47192d66189a8e5967386e 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/Container.java
-@@ -21,47 +21,1194 @@ import com.viaversion.viaversion.api.connection.UserConnection;
+@@ -21,47 +21,1240 @@ import com.viaversion.viaversion.api.connection.UserConnection;
  import com.viaversion.viaversion.api.minecraft.BlockPosition;
  import com.viaversion.viaversion.api.minecraft.item.Item;
  import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
@@ -729,6 +744,12 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +                        inventoryTracker,
 +                        inventoryRequestTracker);
 +
++        if (LegacyStorageClick.applies(this.user, this)) {
++            if (this instanceof InventoryContainer && javaSlot >= 0 && javaSlot < 5) {
++                return false;
++            }
++            clickContext.legacy = new LegacyStorageClick(inventoryTracker, clickContext.prevCursorContainer);
++        }
 +        clickContext.snapshot(this);
 +
 +        final List<ItemStackRequestAction> itemActions;
@@ -747,10 +768,30 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +                case PICKUP_ALL -> this.handlePickupAllClick(clickContext, javaSlot);
 +                default -> List.of();
 +            };
++            if (clickContext.legacy != null) {
++                final boolean drop = action == ContainerInput.THROW || action == ContainerInput.PICKUP && javaSlot == -999;
++                if (!clickContext.legacy.send(this.user, drop)) {
++                    return false;
++                }
++            }
 +        } finally {
-+            inventoryRequestTracker.setPredictingClick(false);
++            try {
++                if (clickContext.legacy != null) {
++                    clickContext.legacy.rollbackUnlessSent();
++                }
++            } finally {
++                inventoryRequestTracker.setPredictingClick(false);
++            }
 +        }
 +
++        if (clickContext.legacy != null) {
++            // Normal transactions have no ItemStackResponse. Show the prediction until an authoritative slot update arrives.
++            PacketFactory.sendJavaContainerSetContent(this.user, this);
++            if (!(this instanceof InventoryContainer)) {
++                PacketFactory.sendJavaContainerSetContent(this.user, inventoryTracker.getInventoryContainer());
++            }
++            return true;
++        }
 +        return this.sendClickRequest(clickContext, revision, itemActions);
 +    }
 +
@@ -856,7 +897,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            final ClickContext clickContext, final short javaSlot, final byte button) {
 +        final BedrockItem cursorItem = clickContext.inventoryTracker.getHudContainer().getItem(0);
 +        if (javaSlot == -999) {
-+            return this.singletonAction(this.dropCursorItem(clickContext.inventoryTracker, button));
++            return this.singletonAction(this.dropCursorItem(clickContext, button));
 +        }
 +        final SlotRef destination = this.resolveJavaSlot(clickContext.inventoryTracker, javaSlot);
 +        if (destination == null) {
@@ -882,6 +923,9 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            return this.singletonAction(this.handlePickupTake(clickContext, container, bedrockSlot, item.amount(), item));
 +        }
 +        if (cursorBundle != null && ((button == 0 && !item.isEmpty()) || (button == 1 && item.isEmpty()))) {
++            if (clickContext.legacy != null) {
++                return List.of(); // Dynamic bundle contents have no physical source.
++            }
 +            clickContext.snapshot(cursorBundle);
 +            if (button == 0) {
 +                return cursorBundle.insert(container, bedrockSlot);
@@ -892,6 +936,9 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +        }
 +        final BundleContainer slotBundle = BundleContainer.fromItem(this.user, item);
 +        if (slotBundle != null) {
++            if (clickContext.legacy != null && (button == 0 && !cursorItem.isEmpty() || button == 1 && cursorItem.isEmpty())) {
++                return List.of();
++            }
 +            if (button == 0 && !cursorItem.isEmpty()) {
 +                clickContext.snapshot(slotBundle);
 +                return slotBundle.insert(clickContext.inventoryTracker.getHudContainer(), 0);
@@ -936,7 +983,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            final ClickContext clickContext, final Container container, final int bedrockSlot,
 +            final int amountToTake, final BedrockItem item) {
 +        // A request must name the source stack. Leave stacks without a known identity untouched.
-+        if (item.netId() == null || !container.canTakeItem(bedrockSlot, amountToTake)) {
++        if (clickContext.lacksNetworkId(item) || !container.canTakeItem(bedrockSlot, amountToTake)) {
 +            return null;
 +        }
 +
@@ -950,12 +997,16 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +        final BedrockItem finalContainerItem = this.itemAfterRemovingAmount(item, amountToTake);
 +        container.setItem(bedrockSlot, finalContainerItem);
 +
++        if (clickContext.legacy != null) {
++            return null;
++        }
 +        return new ItemStackRequestAction.TakeAction(
 +                amountToTake,
 +                container.takeSlotInfo(bedrockSlot, item.netId()),
 +                cursor.requestSlotInfo(0, cursorItem.isEmpty() ? 0 : cursorItem.netId()));
-+    }
-+
+     }
+ 
+-    public boolean handleClick(final int revision, final short slot, final byte button, final ContainerInput action) {
 +    private ItemStackRequestAction handlePickupPlace(
 +            final ClickContext clickContext,
 +            final Container container,
@@ -970,13 +1021,12 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +                        : Math.min(
 +                                container.maxStackSize(bedrockSlot, item) - item.amount(),
 +                                amt);
-+        if (amountToPlace <= 0 || cursorItem.netId() == null || lacksNetworkId(item)
++        if (amountToPlace <= 0 || clickContext.lacksNetworkId(cursorItem) || clickContext.lacksNetworkId(item)
 +                || !container.canPlaceItem(bedrockSlot, cursorItem, amountToPlace)
 +                || !clickContext.inventoryTracker.getHudContainer().canTakeItem(0, amountToPlace)) {
 +            return null;
 +        }
 +
-+        final int containerNetId = item.isEmpty() ? 0 : item.netId();
 +        BedrockItem finalContainerItem = item.copy();
 +        if (item.isEmpty()) {
 +            finalContainerItem = cursorItem.copy();
@@ -986,14 +1036,16 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +        }
 +        container.setItem(bedrockSlot, finalContainerItem);
 +
-+        final int cursorNetId = cursorItem.netId();
 +        final BedrockItem finalCursorItem = this.itemAfterRemovingAmount(cursorItem, amountToPlace);
 +        clickContext.inventoryTracker.getHudContainer().setItem(0, finalCursorItem);
 +
++        if (clickContext.legacy != null) {
++            return null;
++        }
 +        return new ItemStackRequestAction.PlaceAction(
 +                amountToPlace,
-+                clickContext.inventoryTracker.getHudContainer().requestSlotInfo(0, cursorNetId),
-+                container.requestSlotInfo(bedrockSlot, containerNetId));
++                clickContext.inventoryTracker.getHudContainer().requestSlotInfo(0, cursorItem.netId()),
++                container.requestSlotInfo(bedrockSlot, item.isEmpty() ? 0 : item.netId()));
 +    }
 +
 +    private ItemStackRequestAction handlePickupSwap(
@@ -1003,7 +1055,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            final BedrockItem cursorItem,
 +            final BedrockItem item) {
 +        final Container cursor = clickContext.inventoryTracker.getHudContainer();
-+        if (cursorItem.netId() == null || item.netId() == null
++        if (clickContext.lacksNetworkId(cursorItem) || clickContext.lacksNetworkId(item)
 +                || !container.canPlaceItem(bedrockSlot, cursorItem, cursorItem.amount())
 +                || !cursor.canPlaceItem(0, item, item.amount())
 +                || !container.canTakeItem(bedrockSlot, item.amount())
@@ -1016,6 +1068,9 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +        container.setItem(bedrockSlot, cursorCopy);
 +        clickContext.inventoryTracker.getHudContainer().setItem(0, itemCopy);
 +
++        if (clickContext.legacy != null) {
++            return null;
++        }
 +        return new ItemStackRequestAction.SwapAction(
 +                clickContext.inventoryTracker.getHudContainer().requestSlotInfo(0, cursorItem.netId()),
 +                container.requestSlotInfo(bedrockSlot, item.netId()));
@@ -1045,7 +1100,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +        final BedrockItem item = container.getItem(sourceSlot).copy();
 +        final BedrockItem targetItem = targetContainer.getItem(targetSlot).copy();
 +
-+        if ((item.isEmpty() && targetItem.isEmpty()) || lacksNetworkId(item) || lacksNetworkId(targetItem)) {
++        if ((item.isEmpty() && targetItem.isEmpty()) || clickContext.lacksNetworkId(item) || clickContext.lacksNetworkId(targetItem)) {
 +            return null;
 +        }
 +
@@ -1058,6 +1113,9 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +        container.setItem(sourceSlot, targetItem);
 +        targetContainer.setItem(targetSlot, item);
 +
++        if (clickContext.legacy != null) {
++            return null;
++        }
 +        return swapAction(container, sourceSlot, item, targetContainer, targetSlot, targetItem);
 +    }
 +
@@ -1089,7 +1147,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +        }
 +
 +        BedrockItem sourceItem = source.container().getItem(source.bedrockSlot());
-+        if (sourceItem.netId() == null || !source.container().canTakeItem(source.bedrockSlot(), sourceItem.amount())) {
++        if (clickContext.lacksNetworkId(sourceItem) || !source.container().canTakeItem(source.bedrockSlot(), sourceItem.amount())) {
 +            return List.of();
 +        }
 +
@@ -1114,7 +1172,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +                    if (mergePass) {
 +                        if (destinationItem == null
 +                                || destinationItem.isEmpty()
-+                                || destinationItem.netId() == null
++                                || clickContext.lacksNetworkId(destinationItem)
 +                                || !itemRewriter.canMerge(sourceItem, destinationItem)
 +                                || destinationItem.amount() >= slotMaxStackSize) {
 +                            continue;
@@ -1133,19 +1191,19 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +                        continue;
 +                    }
 +
-+                    final int destNetId =
-+                            destinationItem != null && !destinationItem.isEmpty()
-+                                    ? destinationItem.netId()
-+                                    : 0;
-+
 +                    clickContext.snapshot(source.container());
 +                    clickContext.snapshot(destination.container());
-+                    actions.add(
-+                            new ItemStackRequestAction.PlaceAction(
-+                                    amountToMove,
-+                                    source.container().requestSlotInfo(source.bedrockSlot(), sourceItem.netId()),
-+                                    destination.container().requestSlotInfo(bedrockDestSlot, destNetId)));
-+
++                    if (clickContext.legacy == null) {
++                        final int destNetId =
++                                destinationItem != null && !destinationItem.isEmpty()
++                                        ? destinationItem.netId()
++                                        : 0;
++                        actions.add(
++                                new ItemStackRequestAction.PlaceAction(
++                                        amountToMove,
++                                        source.container().requestSlotInfo(source.bedrockSlot(), sourceItem.netId()),
++                                        destination.container().requestSlotInfo(bedrockDestSlot, destNetId)));
++                    }
 +                    final BedrockItem newSourceItem =
 +                            this.itemAfterRemovingAmount(sourceItem, amountToMove);
 +                    source.container().setItem(source.bedrockSlot(), newSourceItem);
@@ -1173,7 +1231,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +    private ItemStackRequestAction handleThrowClick(
 +            final ClickContext clickContext, final short javaSlot, final byte button) {
 +        if (javaSlot == -999) {
-+            return this.dropCursorItem(clickContext.inventoryTracker, button);
++            return this.dropCursorItem(clickContext, button);
 +        }
 +
 +        final SlotRef source = this.resolveJavaSlot(clickContext.inventoryTracker, javaSlot);
@@ -1188,7 +1246,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            return null;
 +        }
 +
-+        return this.dropItem(container, source.bedrockSlot(), button == 0 ? 1 : item.amount());
++        return this.dropItem(clickContext, container, source.bedrockSlot(), button == 0 ? 1 : item.amount());
 +    }
 +
 +    /** Close after retained input is reconciled. Temporary input containers return items first. */
@@ -1517,7 +1575,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +
 +        final Container cursorContainer = clickContext.inventoryTracker.getHudContainer();
 +        BedrockItem cursor = cursorContainer.getItem(0);
-+        if (cursor.isEmpty() || cursor.netId() == null) {
++        if (cursor.isEmpty() || clickContext.lacksNetworkId(cursor)) {
 +            return List.of();
 +        }
 +        final List<SlotRef> destinations = new ArrayList<>();
@@ -1552,10 +1610,12 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            }
 +
 +            clickContext.snapshot(container);
-+            actions.add(new ItemStackRequestAction.PlaceAction(
-+                    amount,
-+                    cursorContainer.requestSlotInfo(0, cursor.netId()),
-+                    container.requestSlotInfo(slot, existing.isEmpty() ? 0 : existing.netId())));
++            if (clickContext.legacy == null) {
++                actions.add(new ItemStackRequestAction.PlaceAction(
++                        amount,
++                        cursorContainer.requestSlotInfo(0, cursor.netId()),
++                        container.requestSlotInfo(slot, existing.isEmpty() ? 0 : existing.netId())));
++            }
 +            final BedrockItem placed = existing.isEmpty() ? cursor.copy() : existing.copy();
 +            placed.setAmount(existing.amount() + amount);
 +            container.setItem(slot, placed);
@@ -1572,7 +1632,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            final ClickContext clickContext, final short javaSlot) {
 +        final Container cursorContainer = clickContext.inventoryTracker.getHudContainer();
 +        BedrockItem cursor = cursorContainer.getItem(0);
-+        if (cursor.isEmpty() || cursor.netId() == null || javaSlot < 0) {
++        if (cursor.isEmpty() || clickContext.lacksNetworkId(cursor) || javaSlot < 0) {
 +            return List.of();
 +        }
 +
@@ -1587,7 +1647,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            final Container container = source.container();
 +            final int slot = source.bedrockSlot();
 +            final BedrockItem item = container.getItem(slot);
-+            if (item.netId() == null) {
++            if (clickContext.lacksNetworkId(item)) {
 +                continue;
 +            }
 +            final int amount = Math.min(item.amount(),
@@ -1600,10 +1660,12 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +                continue;
 +            }
 +            clickContext.snapshot(container);
-+            actions.add(new ItemStackRequestAction.TakeAction(
-+                    amount,
-+                    container.takeSlotInfo(slot, item.netId()),
-+                    cursorContainer.requestSlotInfo(0, cursor.netId())));
++            if (clickContext.legacy == null) {
++                actions.add(new ItemStackRequestAction.TakeAction(
++                        amount,
++                        container.takeSlotInfo(slot, item.netId()),
++                        cursorContainer.requestSlotInfo(0, cursor.netId())));
++            }
 +            container.setItem(slot, this.itemAfterRemovingAmount(item, amount));
 +            final BedrockItem collected = cursor.copy();
 +            collected.setAmount(cursor.amount() + amount);
@@ -1622,7 +1684,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            return false;
 +        }
 +        final BedrockItem item = container.getItem(destination.bedrockSlot());
-+        if (!item.isEmpty() && item.netId() == null) {
++        if (clickContext.lacksNetworkId(item)) {
 +            return false;
 +        }
 +        return container.canPlaceItem(destination.bedrockSlot(), cursor, 1)
@@ -1643,7 +1705,8 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            final ClickContext clickContext, final SlotRef slot) {
 +        final Container container = slot.container();
 +        if (container == clickContext.inventoryTracker.getArmorContainer()
-+                || container == clickContext.inventoryTracker.getOffhandContainer()) {
++                || container == clickContext.inventoryTracker.getOffhandContainer()
++                || clickContext.legacy != null && container == clickContext.inventoryTracker.getHudContainer()) {
 +            return false;
 +        }
 +        try {
@@ -1664,36 +1727,35 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +    }
 +
 +    private ItemStackRequestAction dropCursorItem(
-+            final InventoryTracker inventoryTracker, final byte button) {
++            final ClickContext clickContext, final byte button) {
++        final InventoryTracker inventoryTracker = clickContext.inventoryTracker;
 +        final BedrockItem cursorItem = inventoryTracker.getHudContainer().getItem(0);
 +        if (cursorItem.isEmpty()) {
 +            return null;
 +        }
 +
-+        return this.dropItem(inventoryTracker.getHudContainer(), 0, button == 0 ? cursorItem.amount() : 1);
++        return this.dropItem(clickContext, inventoryTracker.getHudContainer(), 0, button == 0 ? cursorItem.amount() : 1);
 +    }
 +
-+    protected ItemStackRequestAction dropItem(
-+            final Container container, final int bedrockSlot, final int amountToDrop) {
++    private ItemStackRequestAction dropItem(
++            final ClickContext clickContext, final Container container, final int bedrockSlot, final int amountToDrop) {
 +        if (amountToDrop <= 0 || !container.canDiscardItem(bedrockSlot, amountToDrop)) {
 +            return null;
 +        }
 +        final BedrockItem item = container.getItem(bedrockSlot);
-+        if (item.netId() == null) {
++        if (clickContext.lacksNetworkId(item)) {
 +            return null;
 +        }
 +        final BedrockItem finalContainerItem = this.itemAfterRemovingAmount(item, amountToDrop);
 +        container.setItem(bedrockSlot, finalContainerItem);
 +
++        if (clickContext.legacy != null) {
++            return null;
++        }
 +        return new ItemStackRequestAction.DropAction(
 +                amountToDrop,
 +                container.requestSlotInfo(bedrockSlot, item.netId()),
 +                false);
-+    }
-+
-+    // A request can use zero for an empty slot, but needs an identity for every occupied slot.
-+    private static boolean lacksNetworkId(final BedrockItem item) {
-+        return !item.isEmpty() && item.netId() == null;
 +    }
 +
 +    private List<ItemStackRequestAction> singletonAction(final ItemStackRequestAction action) {
@@ -1752,9 +1814,8 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +        final BedrockItem copy = item.copy();
 +        copy.setAmount(amount);
 +        return copy;
-     }
- 
--    public boolean handleClick(final int revision, final short slot, final byte button, final ContainerInput action) {
++    }
++
 +    protected BedrockItem itemAfterRemovingAmount(
 +            final BedrockItem item, final int amountToRemove) {
 +        if (amountToRemove >= item.amount()) {
@@ -1780,7 +1841,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
          return false;
      }
  
-@@ -76,53 +1223,365 @@ public abstract class Container {
+@@ -76,53 +1269,365 @@ public abstract class Container {
      }
  
      public Item[] getJavaItems() {
@@ -1961,10 +2022,10 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            if (!previous[i].equals(items[i])) {
 +                this.onSlotChanged(i, previous[i], items[i]);
 +            }
-+        }
-+        return true;
-+    }
-+
+         }
+         return true;
+     }
+ 
 +    public FullContainerName getFullContainerName(final int slot) {
 +        return new FullContainerName(ContainerEnumName.LevelEntityContainer, null);
 +    }
@@ -2096,7 +2157,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +        }
 +        if (this.serverUpdates.slots == null || this.items.length != snapshot.items.length) {
 +            return false;
-         }
++        }
 +        final BedrockItem[] restored = snapshot.getItems();
 +        for (int index = 0; index < restored.length; index++) {
 +            if (this.serverUpdates.slots[index] > snapshot.serverRevision()) {
@@ -2112,9 +2173,9 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            return false;
 +        }
 +        this.serverDataRevision++;
-         return true;
-     }
- 
++        return true;
++    }
++
 +    public Integer getData(final int id) {
 +        return this.data.get(id);
 +    }
@@ -2156,7 +2217,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
      public byte containerId() {
          return this.containerId;
      }
-@@ -139,6 +1598,28 @@ public abstract class Container {
+@@ -139,6 +1644,28 @@ public abstract class Container {
          return this.position;
      }
  
@@ -2185,7 +2246,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
      public boolean isValidBlockTag(final String tag) {
          if (tag == null) {
              return false;
-@@ -147,7 +1628,93 @@ public abstract class Container {
+@@ -147,7 +1674,101 @@ public abstract class Container {
          }
      }
  
@@ -2205,6 +2266,7 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +    }
 +
 +    private static final class ClickContext {
++        private LegacyStorageClick legacy;
 +        private Container container;
 +        private int bedrockSlot;
 +        private final InventoryTracker inventoryTracker;
@@ -2225,8 +2287,15 @@ index 26f1724179e66088c41a14c02bc613533b97d3b5..8449f90acf6db1377df719c255cab6eb
 +            this.prevCursorContainer = inventoryTracker.getHudContainer().copy();
 +        }
 +
++        // An authoritative request can name an empty slot with zero. A normal transaction carries both stacks.
++        private boolean lacksNetworkId(final BedrockItem item) {
++            return this.legacy == null && !item.isEmpty() && item.netId() == null;
++        }
++
 +        private void snapshot(final Container container) {
-+            if (this.snapshottedContainers.add(container)) {
++            if (this.legacy != null) {
++                this.legacy.snapshot(container);
++            } else if (this.snapshottedContainers.add(container)) {
 +                this.prevContainers.add(container.copy());
 +            }
 +        }
@@ -2611,6 +2680,127 @@ index 0000000000000000000000000000000000000000..956613054f1f0c3138819133b53be802
 +    }
 +
 +    private record EquipmentItem(String identifier, short aux) { }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/LegacyStorageClick.java b/src/main/java/net/raphimc/viabedrock/api/model/container/LegacyStorageClick.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d52e0442e7018f881d37e4ae8ca82981e29dd3a7
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/container/LegacyStorageClick.java
+@@ -0,0 +1,115 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model.container;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ComplexInventoryTransaction_Type;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerID;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InventorySourceFlags;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InventorySourceType;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.inventory.BedrockInventoryTransaction;
++import net.raphimc.viabedrock.protocol.model.inventory.InventoryActionData;
++import net.raphimc.viabedrock.protocol.model.inventory.InventorySource;
++import net.raphimc.viabedrock.protocol.model.inventory.InventoryTransactionData;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/** Client-authoritative storage clicks send the old and new stack of each changed physical slot. */
++final class LegacyStorageClick {
++
++    private final InventoryTracker inventory;
++    private final Map<Container, Container> before = new LinkedHashMap<>();
++    private boolean sent;
++
++    LegacyStorageClick(final InventoryTracker inventory, final Container cursor) {
++        this.inventory = inventory;
++        this.before.put(inventory.getHudContainer(), cursor);
++    }
++
++    static boolean applies(final UserConnection user, final Container menu) {
++        final GameSessionStorage game = user.get(GameSessionStorage.class);
++        if (game == null || game.isInventoryServerAuthoritative()) {
++            return false;
++        }
++        // Logical windows, crafting results and dynamic bundle contents have no physical container address.
++        return switch (menu.type()) {
++            case INVENTORY -> menu instanceof InventoryContainer;
++            case CONTAINER -> menu instanceof ChestContainer chest && !chest.logical();
++            case HOPPER, DISPENSER, DROPPER, MINECART_HOPPER, MINECART_CHEST, CHEST_BOAT -> true;
++            default -> false;
++        };
++    }
++
++    void snapshot(final Container container) {
++        // A player screen can share the permanent inventory under a temporary window ID.
++        final Container physical = container instanceof InventoryContainer ? this.inventory.getInventoryContainer() : container;
++        this.before.computeIfAbsent(physical, Container::copy);
++    }
++
++    boolean send(final UserConnection user, final boolean drop) {
++        final List<InventoryActionData> actions = new ArrayList<>();
++        for (final var entry : this.before.entrySet()) {
++            final Container container = entry.getKey();
++            final BedrockItem[] previous = entry.getValue().getItems();
++            final BedrockItem[] current = container.getItems();
++            for (int slot = 0; slot < previous.length; slot++) {
++                if (previous[slot].equals(current[slot])) {
++                    continue;
++                }
++                if (container == this.inventory.getHudContainer() && slot != 0) {
++                    return false;
++                }
++                final var source = new InventorySource(InventorySourceType.Container_Inventory,
++                        container.containerId(), InventorySourceFlags.No_Flag);
++                actions.add(new InventoryActionData(source, slot, previous[slot], current[slot]));
++            }
++        }
++        if (drop && actions.size() == 1) {
++            final InventoryActionData source = actions.getFirst();
++            final BedrockItem dropped = source.fromItem().copy();
++            dropped.setAmount(dropped.amount() - source.toItem().amount());
++            actions.add(new InventoryActionData(new InventorySource(InventorySourceType.World_Interaction,
++                    ContainerID.CONTAINER_ID_NONE.getValue(), InventorySourceFlags.No_Flag), 0, BedrockItem.empty(), dropped));
++        }
++        if (actions.size() < 2) {
++            return false;
++        }
++        // Keep the source before the destinations, including a cursor pickup from a chest.
++        actions.sort((a, b) -> Boolean.compare(a.fromItem().amount() < a.toItem().amount(),
++                b.fromItem().amount() < b.toItem().amount()));
++        PacketFactory.sendBedrockInventoryTransaction(user, new BedrockInventoryTransaction(0, List.of(), actions,
++                ComplexInventoryTransaction_Type.NormalTransaction, new InventoryTransactionData.NormalTransactionData()));
++        this.sent = true;
++        return true;
++    }
++
++    void rollbackUnlessSent() {
++        if (!this.sent) {
++            this.before.forEach(Container::restoreItems);
++        }
++    }
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/NativeContainerActionBackend.java b/src/main/java/net/raphimc/viabedrock/api/model/container/NativeContainerActionBackend.java
@@ -6911,7 +7101,7 @@ index 22ad603989c1f6119549adb845c5a332b0b35db0..38975b180b651aaed350417d0fd2df9d
              mobEquipment.write(Types.BYTE, (byte) 1); // slot
              mobEquipment.write(Types.BYTE, (byte) 0); // selected slot
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
-index d8d50e2684e61755c3f79988afbbd5d1c8f25ed9..cbb81f8ed241e5fda7578d6f74836e4c8b42811a 100644
+index d8d50e2684e61755c3f79988afbbd5d1c8f25ed9..10d5a473a63607c0f9d94fa965df1f91236bf08a 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
 @@ -22,6 +22,7 @@ import com.viaversion.viaversion.api.connection.UserConnection;
@@ -6922,7 +7112,7 @@ index d8d50e2684e61755c3f79988afbbd5d1c8f25ed9..cbb81f8ed241e5fda7578d6f74836e4c
  import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
  import com.viaversion.viaversion.api.protocol.packet.Direction;
  import com.viaversion.viaversion.exception.CancelException;
-@@ -29,25 +30,42 @@ import com.viaversion.viaversion.api.type.Types;
+@@ -29,25 +30,44 @@ import com.viaversion.viaversion.api.type.Types;
  import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
  import com.viaversion.viaversion.libs.gson.JsonNull;
  import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
@@ -6947,7 +7137,9 @@ index d8d50e2684e61755c3f79988afbbd5d1c8f25ed9..cbb81f8ed241e5fda7578d6f74836e4c
  import net.raphimc.viabedrock.protocol.data.enums.java.GameEventType;
  import net.raphimc.viabedrock.protocol.data.enums.java.generated.CustomChatCompletionsAction;
  import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.model.inventory.BedrockInventoryTransaction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
++import net.raphimc.viabedrock.protocol.rewriter.InventoryTransactionRewriter;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
 +import net.raphimc.viabedrock.protocol.storage.NativeContainerUiState;
 +import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
@@ -6965,7 +7157,7 @@ index d8d50e2684e61755c3f79988afbbd5d1c8f25ed9..cbb81f8ed241e5fda7578d6f74836e4c
  
  public final class PacketFactory {
  
-@@ -86,8 +104,13 @@ public final class PacketFactory {
+@@ -86,8 +106,13 @@ public final class PacketFactory {
          }
      }
  
@@ -6981,7 +7173,7 @@ index d8d50e2684e61755c3f79988afbbd5d1c8f25ed9..cbb81f8ed241e5fda7578d6f74836e4c
          blockDestruction.write(Types.VAR_INT, id); // id
          blockDestruction.write(Types.BLOCK_POSITION1_14, position); // position
          blockDestruction.write(Types.BYTE, (byte) stage); // destroy stage
-@@ -95,49 +118,146 @@ public final class PacketFactory {
+@@ -95,49 +120,153 @@ public final class PacketFactory {
      }
  
      public static void sendJavaSystemChat(final UserConnection user, final Tag message) {
@@ -7087,6 +7279,13 @@ index d8d50e2684e61755c3f79988afbbd5d1c8f25ed9..cbb81f8ed241e5fda7578d6f74836e4c
  
 -    public static void sendJavaGameEvent(final UserConnection user, final GameEventType event, final float value) {
 -        final PacketWrapper gameEvent = PacketWrapper.create(ClientboundPackets26_4.GAME_EVENT, user);
++    public static void sendBedrockInventoryTransaction(
++            final UserConnection user, final BedrockInventoryTransaction transaction) {
++        final PacketWrapper packet = PacketWrapper.create(ServerboundBedrockPackets.INVENTORY_TRANSACTION, user);
++        packet.write(user.get(InventoryTransactionRewriter.class).getInventoryTransactionType(), transaction);
++        packet.sendToServer(BedrockProtocol.class);
++    }
++
 +    public static void sendBedrockInventoryRequest(
 +            final UserConnection user, final ItemStackRequestInfo[] requests) {
 +        // Callers register requests before or during prediction; capture the final state before sending.
@@ -7141,7 +7340,7 @@ index d8d50e2684e61755c3f79988afbbd5d1c8f25ed9..cbb81f8ed241e5fda7578d6f74836e4c
          containerClose.write(Types.VAR_INT, containerId); // container id
          containerClose.send(BedrockProtocol.class);
      }
-@@ -156,7 +276,8 @@ public final class PacketFactory {
+@@ -156,7 +285,8 @@ public final class PacketFactory {
      }
  
      public static void sendJavaRotateHead(final UserConnection user, final Entity entity) {
@@ -7151,7 +7350,7 @@ index d8d50e2684e61755c3f79988afbbd5d1c8f25ed9..cbb81f8ed241e5fda7578d6f74836e4c
          rotateHead.write(Types.VAR_INT, entity.javaId()); // entity id
          rotateHead.write(Types.BYTE, MathUtil.float2Byte(entity.javaRotation().z())); // head yaw
          rotateHead.send(BedrockProtocol.class);
-@@ -170,34 +291,69 @@ public final class PacketFactory {
+@@ -170,34 +300,69 @@ public final class PacketFactory {
      }
  
      public static void sendJavaBlockChangedAck(final UserConnection user, final int sequence) {
@@ -7230,7 +7429,7 @@ index d8d50e2684e61755c3f79988afbbd5d1c8f25ed9..cbb81f8ed241e5fda7578d6f74836e4c
          loadingScreen.write(BedrockTypes.VAR_INT, type.getValue()); // type
          loadingScreen.write(Types.BOOLEAN, loadingScreenId != null); // has loading screen id
          if (loadingScreenId != null) {
-@@ -208,20 +364,54 @@ public final class PacketFactory {
+@@ -208,20 +373,54 @@ public final class PacketFactory {
  
      public static void writeJavaDisconnect(final PacketWrapper wrapper, final String reason) {
          switch (wrapper.getPacketType().state()) {
@@ -45304,10 +45503,10 @@ index 0000000000000000000000000000000000000000..1d0ce6049990b37f2da17907dac3296d
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryMergeActionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryMergeActionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..76b54ac8d2ae9afd7c807ef676adf4927c3a45ae
+index 0000000000000000000000000000000000000000..9053681c768f05b8721bac5986886eebb262cb2a
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/InventoryMergeActionTest.java
-@@ -0,0 +1,1020 @@
+@@ -0,0 +1,1021 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -46251,6 +46450,7 @@ index 0000000000000000000000000000000000000000..76b54ac8d2ae9afd7c807ef676adf492
 +            when(this.entities.getClientPlayer()).thenReturn(this.player);
 +            when(this.player.gameType()).thenReturn(GameType.Survival);
 +            when(this.game.getLevelGameType()).thenReturn(GameType.Survival);
++            when(this.game.isInventoryServerAuthoritative()).thenReturn(true);
 +            final var info = mock(ProtocolInfo.class);
 +            when(this.user.getProtocolInfo()).thenReturn(info);
 +            // Attribute transport is independent of the permission and prediction paths.
@@ -47938,6 +48138,225 @@ index 0000000000000000000000000000000000000000..270f9c405fb5f67eeef0d65c41abb4a1
 +            this.viaBedrock.close();
 +            this.packets.close();
 +        }
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/LegacyStorageClickTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/LegacyStorageClickTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb418ca5f526bbb400b8c0f6503deb3d77d15bd4
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/LegacyStorageClickTest.java
+@@ -0,0 +1,213 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import net.raphimc.viabedrock.api.model.container.ChestContainer;
++import net.raphimc.viabedrock.api.model.container.Container;
++import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
++import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ComplexInventoryTransaction_Type;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.InventorySourceType;
++import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.inventory.BedrockInventoryTransaction;
++import net.raphimc.viabedrock.protocol.model.inventory.InventoryActionData;
++import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.mockito.MockedStatic;
++
++import java.util.ArrayList;
++import java.util.List;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class LegacyStorageClickTest {
++
++    private final UserConnection user = mock(UserConnection.class);
++    private final InventoryTracker inventory = new InventoryTracker(this.user);
++    private final InventoryRequestTracker requests = new InventoryRequestTracker(this.user);
++    private final ChestContainer chest = new ChestContainer(this.user, (byte) 6, null, null, 27);
++    private final List<BedrockInventoryTransaction> transactions = new ArrayList<>();
++    private MockedStatic<PacketFactory> packets;
++
++    @BeforeEach
++    void start() {
++        when(this.user.get(InventoryTracker.class)).thenReturn(this.inventory);
++        when(this.user.get(InventoryRequestTracker.class)).thenReturn(this.requests);
++        final var game = mock(GameSessionStorage.class);
++        when(game.isInventoryServerAuthoritative()).thenReturn(false);
++        when(this.user.get(GameSessionStorage.class)).thenReturn(game);
++        final var items = mock(ItemRewriter.class);
++        when(this.user.get(ItemRewriter.class)).thenReturn(items);
++        when(items.maxStackSize(any())).thenReturn(64);
++        when(items.canMerge(any(), any())).thenAnswer(call -> !((BedrockItem) call.getArgument(0)).isDifferent(call.getArgument(1)));
++        this.packets = mockStatic(PacketFactory.class);
++        this.packets.when(() -> PacketFactory.sendBedrockInventoryTransaction(eq(this.user), any())).thenAnswer(call -> {
++            this.transactions.add(call.getArgument(1));
++            return null;
++        });
++        this.inventory.setCurrentContainer(this.chest);
++        this.chest.setItem(6, stack(7));
++    }
++
++    @AfterEach
++    void close() {
++        try {
++            this.packets.verify(() -> PacketFactory.sendBedrockInventoryRequest(eq(this.user), any()), never());
++            assertFalse(this.requests.hasPending());
++        } finally {
++            this.packets.close();
++        }
++    }
++
++    @Test
++    void chestPickupAndSplitUseThePhysicalCursorWithoutWaitingForStackResponses() {
++        assertTrue(this.click(this.chest, 6, 0, ContainerInput.PICKUP));
++        assertTrue(this.click(this.chest, 27, 1, ContainerInput.PICKUP));
++        assertTrue(this.click(this.chest, 27, 0, ContainerInput.PICKUP));
++
++        assertEquals(3, this.transactions.size());
++        final var take = this.transactions.getFirst();
++        assertEquals(ComplexInventoryTransaction_Type.NormalTransaction, take.transactionType());
++        assertEquals(0, take.legacyRequestId());
++        assertEquals(2, take.actions().size());
++        assertSlot(take.actions().getFirst(), 6, 6, 7, 0);
++        assertSlot(take.actions().getLast(), 124, 0, 0, 7);
++        assertSlot(this.transactions.get(1).actions().getFirst(), 124, 0, 7, 6);
++        assertSlot(this.transactions.get(1).actions().getLast(), 0, 9, 0, 1);
++        assertSlot(this.transactions.getLast().actions().getFirst(), 124, 0, 6, 0);
++        assertSlot(this.transactions.getLast().actions().getLast(), 0, 9, 1, 7);
++        assertTrue(this.inventory.getHudContainer().getItem(0).isEmpty());
++        assertEquals(7, this.inventory.getInventoryContainer().getItem(9).amount());
++        assertTrue(this.chest.getItem(6).isEmpty());
++    }
++
++    @Test
++    void playerWindowUsesPermanentHotbarSlotsOnceForNumberKeySwaps() {
++        final InventoryContainer items = this.inventory.getInventoryContainer();
++        final var window = new InventoryContainer(this.user, (byte) 17, null, items);
++        items.setItem(9, stack(7));
++        assertTrue(this.click(window, 9, 1, ContainerInput.SWAP));
++        assertEquals(1, this.transactions.size());
++        final var actions = this.transactions.getFirst().actions();
++        assertEquals(2, actions.size());
++        assertSlot(actions.getFirst(), 0, 9, 7, 0);
++        assertSlot(actions.getLast(), 0, 1, 0, 7);
++        assertEquals(7, items.getItem(1).amount());
++    }
++
++    @Test
++    void shiftClickMergesAndMovesTheRemainderInOneTransaction() {
++        final InventoryContainer items = this.inventory.getInventoryContainer();
++        items.setItem(9, stack(63));
++        assertTrue(this.click(this.chest, 6, 0, ContainerInput.QUICK_MOVE));
++        assertEquals(1, this.transactions.size());
++        final var actions = this.transactions.getFirst().actions();
++        assertEquals(3, actions.size());
++        assertSlot(actions.getFirst(), 6, 6, 7, 0);
++        assertEquals(64, items.getItem(9).amount());
++        assertEquals(70, actions.stream().skip(1).mapToInt(action -> action.toItem().amount()).sum());
++    }
++
++    @Test
++    void droppingOneMovesOnlyThatItemIntoTheWorld() {
++        assertTrue(this.click(this.chest, 6, 0, ContainerInput.THROW));
++        final var actions = this.transactions.getFirst().actions();
++        assertEquals(2, actions.size());
++        assertSlot(actions.getFirst(), 6, 6, 7, 6);
++        assertEquals(InventorySourceType.World_Interaction, actions.getLast().source().type());
++        assertEquals(1, actions.getLast().toItem().amount());
++        assertEquals(6, this.chest.getItem(6).amount());
++    }
++
++    @Test
++    void failedWritesRestoreTheCursorAndEveryChangedDestination() {
++        assertTrue(this.click(this.chest, 6, 0, ContainerInput.PICKUP));
++        this.packets.when(() -> PacketFactory.sendBedrockInventoryTransaction(eq(this.user), any()))
++                .thenThrow(new IllegalStateException());
++        assertThrows(IllegalStateException.class, () -> this.click(this.chest, 27, 0, ContainerInput.PICKUP));
++        assertEquals(7, this.inventory.getHudContainer().getItem(0).amount());
++        assertTrue(this.inventory.getInventoryContainer().getItem(9).isEmpty());
++        assertFalse(this.requests.isPredictingClick());
++    }
++
++    @Test
++    void dragWithNoStackIdsDistributesAcrossMenusInOneTransaction() {
++        assertTrue(this.click(this.chest, 6, 0, ContainerInput.PICKUP));
++        assertTrue(this.click(this.chest, -999, 0, ContainerInput.QUICK_CRAFT));
++        assertTrue(this.click(this.chest, 8, 1, ContainerInput.QUICK_CRAFT));
++        assertTrue(this.click(this.chest, 27, 1, ContainerInput.QUICK_CRAFT));
++        assertEquals(1, this.transactions.size());
++
++        assertTrue(this.click(this.chest, -999, 2, ContainerInput.QUICK_CRAFT));
++        assertEquals(2, this.transactions.size());
++        final var distribution = this.transactions.getLast().actions();
++        assertEquals(3, distribution.size());
++        assertSlot(distribution.getFirst(), 124, 0, 7, 1);
++        assertSlot(distribution.get(1), 6, 8, 0, 3);
++        assertSlot(distribution.getLast(), 0, 9, 0, 3);
++        assertTrue(this.click(this.chest, -999, 0, ContainerInput.PICKUP));
++        assertSlot(this.transactions.getLast().actions().getFirst(), 124, 0, 1, 0);
++        assertEquals(InventorySourceType.World_Interaction, this.transactions.getLast().actions().getLast().source().type());
++    }
++
++    @Test
++    void closingWithAnOccupiedCursorSkipsStackRequests() {
++        assertTrue(this.click(this.chest, 6, 0, ContainerInput.PICKUP));
++        this.chest.beginClose();
++
++        assertSame(this.chest, this.inventory.getPendingCloseContainer());
++        this.packets.verify(() -> PacketFactory.sendBedrockContainerClose(eq(this.user), eq((byte) 6), any()));
++        assertEquals(1, this.transactions.size());
++    }
++
++    @Test
++    void unsupportedSlotsAndEmptyClicksKeepTheStorageContents() {
++        assertFalse(this.click(this.chest, 7, 0, ContainerInput.PICKUP));
++        assertTrue(this.click(this.chest, 6, 0, ContainerInput.PICKUP));
++        assertFalse(this.click(this.inventory.getInventoryContainer(), 1, 0, ContainerInput.PICKUP));
++
++        assertEquals(1, this.transactions.size());
++        assertEquals(7, this.inventory.getHudContainer().getItem(0).amount());
++        assertTrue(this.inventory.getHudContainer().getItem(28).isEmpty());
++    }
++
++    private boolean click(final Container menu, final int slot, final int button, final ContainerInput action) {
++        return menu.handleClick(0, (short) slot, (byte) button, action);
++    }
++
++    private static BedrockItem stack(final int amount) {
++        final var item = new BedrockItem(417);
++        item.setAmount(amount);
++        return item;
++    }
++
++    private static void assertSlot(final InventoryActionData change, final int container, final int slot,
++                                   final int before, final int after) {
++        assertEquals(InventorySourceType.Container_Inventory, change.source().type());
++        assertEquals(container, change.source().containerId());
++        assertEquals(slot, change.slot());
++        assertEquals(before, change.fromItem().amount());
++        assertEquals(after, change.toItem().amount());
 +    }
 +
 +}
