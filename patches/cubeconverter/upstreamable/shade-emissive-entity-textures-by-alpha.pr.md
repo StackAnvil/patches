@@ -3,10 +3,10 @@ Transparent red disappeared from emissive models. Opaque samples stayed fully br
 
 Resolve the built-in material states before the pack's own definitions so custom materials inherit the same behavior. Use the texture's alpha to mix unlit and lit colors. The viewer keeps its own scene lighting and doesn't try to reproduce unrelated shader effects.
 
-I checked 24 materials on single faces, mirrored faces, rotated models and empty controls in Bedrock 1.26.70.3. The client drew both sides for `entity_alphatest` and only one for `entity_alphatest_one_sided`. Its glow overlays needed an earlier layer at the same depth.
+I compared the supported states and parent names for all 233 built-in entity materials with Bedrock 1.26.70.3. On 72 materials I also checked single faces, mirrored faces, rotations and empty controls in game. All 576 visibility checks matched. The client drew both sides for `entity_alphatest` and only one for `entity_alphatest_one_sided`. Its glow overlays needed an earlier layer at the same depth.
 
 Across 168 emissive samples, interpolation between the native unlit and lit references predicted each channel within one byte. Emissive cutouts hid transparent black. The invisible variants for endermen, spiders and phantoms showed only alpha 1 through 254.
 
-The browser tests check lighting, face visibility, inherited state changes and depth against the same actor. All 40 browser tests passed in the full stack.
+The browser tests check lighting, face visibility, inherited state changes, depth-only passes and the opacity of explicit and default source-alpha blends on the same actor. All 45 browser tests passed alongside both Java builds and the API check.
 
 Created with GPT-6.3-Astra in Codex.
