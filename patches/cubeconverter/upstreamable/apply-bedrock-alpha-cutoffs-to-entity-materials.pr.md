@@ -1,0 +1,10 @@
+<!-- full-pr-body -->
+A texel with alpha 127 showed up on `entity_alphatest` in the viewer. An opaque entity could lose a texel with alpha 1. Both used the same ten-percent cutoff.
+
+Use the resolved material defines and fall back to built-in names for packs without material files. The browser test switches textures and materials on one actor and compares the canvas with the hidden bone.
+
+I checked the [entity material choices](https://learn.microsoft.com/en-us/minecraft/creator/documents/introductiontoaddentity?view=minecraft-bedrock-stable) with a 24-step TGA alpha ramp in Bedrock 1.26.70.3. Plain, one-sided and glint cutouts switched at 128. Change-color cutouts drew alpha 1, and opaque entity materials drew alpha 0. Emissive lighting and tint reproduction are outside this change.
+
+The standalone Gradle build, TeaVM and TypeScript builds, and all 36 browser tests passed.
+
+Created with GPT-6.3-Astra in Codex.

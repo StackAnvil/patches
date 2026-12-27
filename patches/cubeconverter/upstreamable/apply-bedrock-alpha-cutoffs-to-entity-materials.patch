@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 17:35:35 +0100
+Subject: [PATCH] fix(viewer): apply Bedrock alpha cutoffs to entity materials
+
+The viewer discarded everything below ten percent alpha on an opaque
+pass. That drew texels which should be absent on ordinary entity
+cutouts and left holes in opaque surfaces and color masks.
+
+Use resolved ALPHA_TEST and color-mask defines, or the built-in
+material name when a pack omits the material file. Bedrock 1.26.70.3
+kept alpha 128 and discarded 127 on both ordinary and one-sided
+cutouts. The color-mask variants kept alpha 1 but discarded zero.
+Opaque entity textures kept every texel. Keep the existing fallback
+for unrelated materials and leave emissive shading separate.
+
+diff --git a/demo/e2e/viewer.spec.ts b/demo/e2e/viewer.spec.ts
+index 3884590cfecfe7c08b899dbd5352f05f7f877b78..cd36f6354c55b58e66529a4cb3ec8dfb0fbee1c9 100644
+--- a/demo/e2e/viewer.spec.ts
++++ b/demo/e2e/viewer.spec.ts
+@@ -1521,3 +1521,77 @@ test("the viewer resolves atlas aliases and skips zero-weight sound samples", ()
+   );
+   expect(sounds).toEqual({ bell: ["ding", 0.5, 1.25] });
+ });
++
++test("entity materials apply the Bedrock alpha cutoff to the selected texture", async ({ page }) => {
++  await page.emulateMedia({ reducedMotion: "reduce" });
++  await page.goto("/?example=pip");
++  const json = (value: unknown) => strToU8(JSON.stringify(value));
++  const pixel = (alpha: number) =>
++    new Uint8Array([0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 40, 0, 0, 255, alpha]);
++  const files = zipSync({
++    "textures/low.tga": pixel(127),
++    "textures/high.tga": pixel(128),
++    "textures/faint.tga": pixel(1),
++    "model.json": json({
++      format_version: "1.12.0",
++      "minecraft:geometry": [{
++        description: { identifier: "geometry.mask", texture_width: 1, texture_height: 1 },
++        bones: [{ name: "body", cubes: [{ origin: [-2, 0, -2], size: [4, 4, 4], uv: [0, 0] }] }],
++      }],
++    }),
++    "actor.json": json({
++      "minecraft:client_entity": {
++        description: {
++          identifier: "test:mask",
++          geometry: { default: "geometry.mask" },
++          textures: { low: "textures/low", high: "textures/high", faint: "textures/faint" },
++          materials: {
++            cut: "entity_alphatest",
++            opaque: "entity",
++            mask: "entity_alphatest_change_color",
++            custom: "custom_cutout",
++          },
++          render_controllers: ["controller.render.mask"],
++        },
++      },
++    }),
++    "test.material": json({ materials: { custom_cutout: { defines: ["ALPHA_TEST"] } } }),
++    "render.json": json({
++      render_controllers: {
++        "controller.render.mask": {
++          geometry: "Geometry.default",
++          arrays: {
++            textures: {
++              "Array.images": ["low", "high", "low", "faint", "low", "faint"].map((t) => "Texture." + t),
++            },
++            materials: {
++              "Array.look": ["cut", "cut", "cut", "opaque", "custom", "mask"].map((m) => "Material." + m),
++            },
++          },
++          part_visibility: [{ body: "q.variant != 0" }],
++          textures: ["Array.images[q.variant]"],
++          materials: [{ "*": "Array.look[q.variant]" }],
++        },
++      },
++    }),
++  });
++  await page.locator("input[type=file]").setInputFiles({
++    name: "mask.zip", mimeType: "application/zip", buffer: Buffer.from(files),
++  });
++  const canvas = page.locator("canvas");
++  const layers = page.getByLabel("Rendered layers");
++  await expect(layers).toContainText("textures/low");
++  await page.getByRole("button", { name: "Actor inputs" }).click();
++  const variant = page.getByRole("slider", { name: "Variant" });
++  const empty = await canvas.screenshot();
++  const check = async (label: string, visible: boolean) => {
++    await variant.press("ArrowRight");
++    await expect(layers).toContainText(label);
++    await expect.poll(async () => (await canvas.screenshot()).equals(empty)).toBe(!visible);
++  };
++  await check("textures/high", true);
++  await check("textures/low", false);
++  await check("textures/faint", true);
++  await check("custom_cutout", false);
++  await check("entity_alphatest_change_color", true);
++});
+diff --git a/demo/src/scene.ts b/demo/src/scene.ts
+index 1728f9d08aff2ac368f4cd1ff1d0612d624618ed..36226f16ac1d763da68cd62392c2011ac9b0cd66 100644
+--- a/demo/src/scene.ts
++++ b/demo/src/scene.ts
+@@ -167,12 +167,21 @@ function surface(
+   const hints = flags ? features : id.toLowerCase();
+   const custom = !!(flags?.blendSource || flags?.blendDestination);
+   const translucent = overlay || custom || /blending|translucent|alphablend/.test(hints);
++  // Color masks keep every nonzero sample. Plain cutouts start at 128/255.
++  const cutout = flags
++    ? flags.defines.includes("ALPHA_TEST")
++    : /^entity_alphatest(?:_|$)/.test(hints);
++  const mask = /use_color_mask|change_color|multicolor_tint/.test(hints);
++  let alphaTest = translucent ? 0.001 : 0.1;
++  if (cutout && mask) alphaTest = 0.001;
++  else if (cutout && !hints.includes("emissive")) alphaTest = 0.5;
++  else if (/^entity(?:_nocull|_change_color)?$/.test(id)) alphaTest = 0;
+   const Material =
+     unlit || /emissive|unlit/.test(hints) ? T.MeshBasicMaterial : T.MeshLambertMaterial;
+   const material = new Material({
+     map,
+     transparent: translucent,
+-    alphaTest: translucent ? 0.001 : 0.1,
++    alphaTest,
+     depthWrite: !translucent && !features.includes("disabledepthwrite"),
+     side: /disableculling|double_side/.test(hints) ? T.DoubleSide : T.FrontSide,
+     blending: custom ? T.CustomBlending : T.NormalBlending,
