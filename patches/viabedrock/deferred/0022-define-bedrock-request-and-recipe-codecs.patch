@@ -7,12 +7,18 @@ Decode Bedrock item stack requests, responses and recipes into typed models.
 Keep versioned wire mappings in the codecs so container reconciliation can
 use the same request identities and ingredient data across packet types.
 
+On Bedrock 1.26.70.3 the grindstone uses Cereal variant 14 and action
+16. Local protocol 2259 requests show a signed little-endian
+stack ID, the craft count and a compressed repair cost. The ID can
+refer to the request that placed the input or to a confirmed stack.
+A retained curse changes the cost independently of the craft count.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/model/inventory/ItemStackRequestAction.java b/src/main/java/net/raphimc/viabedrock/protocol/model/inventory/ItemStackRequestAction.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..305557db02c492094b8c0e25df0534d957481d94
+index 0000000000000000000000000000000000000000..b06bf25ae4480af7682e87ee46df9aaa89055056
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/model/inventory/ItemStackRequestAction.java
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,183 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -38,7 +44,7 @@ index 0000000000000000000000000000000000000000..305557db02c492094b8c0e25df0534d9
 +
 +import java.util.List;
 +
-+public sealed interface ItemStackRequestAction permits ItemStackRequestAction.TakeAction, ItemStackRequestAction.PlaceAction, ItemStackRequestAction.SwapAction, ItemStackRequestAction.DropAction, ItemStackRequestAction.DestroyAction, ItemStackRequestAction.ConsumeAction, ItemStackRequestAction.CreateAction, ItemStackRequestAction.BeaconPaymentAction, ItemStackRequestAction.CraftRecipeAction, ItemStackRequestAction.CraftRecipeAutoAction, ItemStackRequestAction.CraftCreativeAction, ItemStackRequestAction.CraftRecipeOptionalAction, ItemStackRequestAction.CraftResultsDeprecatedAction, ItemStackRequestAction.CraftLoomAction {
++public sealed interface ItemStackRequestAction permits ItemStackRequestAction.TakeAction, ItemStackRequestAction.PlaceAction, ItemStackRequestAction.SwapAction, ItemStackRequestAction.DropAction, ItemStackRequestAction.DestroyAction, ItemStackRequestAction.ConsumeAction, ItemStackRequestAction.CreateAction, ItemStackRequestAction.BeaconPaymentAction, ItemStackRequestAction.CraftRecipeAction, ItemStackRequestAction.CraftRecipeAutoAction, ItemStackRequestAction.CraftCreativeAction, ItemStackRequestAction.CraftRecipeOptionalAction, ItemStackRequestAction.CraftResultsDeprecatedAction, ItemStackRequestAction.CraftRepairAndDisenchantAction, ItemStackRequestAction.CraftLoomAction {
 +
 +    ItemStackRequestActionType getType();
 +
@@ -158,6 +164,19 @@ index 0000000000000000000000000000000000000000..305557db02c492094b8c0e25df0534d9
 +        @Override
 +        public ItemStackRequestActionType getType() {
 +            return ItemStackRequestActionType.CraftRecipeOptional;
++        }
++    }
++
++    record CraftRepairAndDisenchantAction(int recipeNetworkId, int numberOfRequestedCrafts, int repairCost) implements ItemStackRequestAction {
++        public CraftRepairAndDisenchantAction {
++            if (numberOfRequestedCrafts < 1 || numberOfRequestedCrafts > 255 || repairCost < 0) {
++                throw new IllegalArgumentException("Invalid grindstone craft request");
++            }
++        }
++
++        @Override
++        public ItemStackRequestActionType getType() {
++            return ItemStackRequestActionType.CraftRepairAndDisenchant;
 +        }
 +    }
 +
@@ -1145,10 +1164,10 @@ index e37cc63fe8e9ac16288e430a102753c881294e6c..0a587c296a2082c0d9815a250b24c245
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/types/inventory/ItemStackActionType.java b/src/main/java/net/raphimc/viabedrock/protocol/types/inventory/ItemStackActionType.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2f552cdcd7efea2db278546b7e2a2f6a03c64b6f
+index 0000000000000000000000000000000000000000..0a2667fe92cfd289e4ba6647c275be52259330a3
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/types/inventory/ItemStackActionType.java
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,133 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1243,6 +1262,11 @@ index 0000000000000000000000000000000000000000..2f552cdcd7efea2db278546b7e2a2f6a
 +        } else if (value instanceof ItemStackRequestAction.CraftRecipeOptionalAction action) {
 +            BedrockTypes.UNSIGNED_VAR_INT.write(buffer, action.recipeNetworkId());
 +            BedrockTypes.INT_LE.write(buffer, action.filteredStringIndex());
++        } else if (value instanceof ItemStackRequestAction.CraftRepairAndDisenchantAction action) {
++            // The grindstone carries the input stack ID, which can still be a negative request ID.
++            BedrockTypes.INT_LE.write(buffer, action.recipeNetworkId());
++            buffer.writeByte(action.numberOfRequestedCrafts());
++            BedrockTypes.VAR_INT.write(buffer, action.repairCost());
 +        } else if (value instanceof ItemStackRequestAction.CraftLoomAction action) {
 +            BedrockTypes.STRING.write(buffer, action.pattern());
 +            buffer.writeByte(action.timesCrafted());
@@ -2271,10 +2295,10 @@ index 0000000000000000000000000000000000000000..f1b4ddee2587967bc44393d3cfa1945e
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/types/inventory/ItemStackCodecTest.java b/src/test/java/net/raphimc/viabedrock/protocol/types/inventory/ItemStackCodecTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..514411ef15c7c2323aa420c5624b868841c7fbd2
+index 0000000000000000000000000000000000000000..07d07d0e4a997c5ec4f80dab450ac0513a6be4d9
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/types/inventory/ItemStackCodecTest.java
-@@ -0,0 +1,240 @@
+@@ -0,0 +1,255 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2323,6 +2347,21 @@ index 0000000000000000000000000000000000000000..514411ef15c7c2323aa420c5624b8688
 +import static org.junit.jupiter.api.Assertions.assertNull;
 +
 +class ItemStackCodecTest {
++
++    @Test
++    void grindstoneWritesTheSignedInputStackIdAndCompressedRepairCost() {
++        final ItemStackActionType type = new ItemStackActionType(
++                new BedrockItemType(0, new Int2ObjectOpenHashMap<>(), false));
++        final ByteBuf buffer = Unpooled.buffer();
++        try {
++            // Protocol 2259, an input just placed in the grindstone and a confirmed pair with one retained curse.
++            type.write(buffer, new ItemStackRequestAction.CraftRepairAndDisenchantAction(-5, 1, 0));
++            type.write(buffer, new ItemStackRequestAction.CraftRepairAndDisenchantAction(6, 1, 1));
++            assertArrayEquals(new byte[]{14, 16, -5, -1, -1, -1, 1, 0, 14, 16, 6, 0, 0, 0, 1, 2}, bytes(buffer));
++        } finally {
++            buffer.release();
++        }
++    }
 +
 +    @Test
 +    void fullContainerNamePreservesOptionalDynamicId() {
