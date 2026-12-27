@@ -17,6 +17,140 @@ bounds and avoid integer overflow in the draw range and accumulated sum.
 BDS animation controllers selected tagged states for each math case,
 including angles that distinguish single and double precision.
 
+TeaVM normally emits JavaScript doubles for float operations. Round
+Molang arithmetic and casts in the browser so that equality checks
+and angle conversions agree with the JVM before selecting a branch.
+
+diff --git a/demo/e2e/viewer.spec.ts b/demo/e2e/viewer.spec.ts
+index 38cd77622377956835f21c0fd57b68bc974caf43..52049362ae66b46e2a788b99e7c4e3afc9c9ace0 100644
+--- a/demo/e2e/viewer.spec.ts
++++ b/demo/e2e/viewer.spec.ts
+@@ -62,8 +62,8 @@ test("pack textures resolve JPEG extensions without guessing another directory",
+   }
+ });
+ 
+-test("compiled poses retain their matrices across animation samples", () => {
+-  const viewer = new Viewer(
++function armViewer() {
++  return new Viewer(
+     JSON.stringify({
+       format_version: "1.12.0",
+       "minecraft:geometry": [
+@@ -75,6 +75,17 @@ test("compiled poses retain their matrices across animation samples", () => {
+     }),
+     0,
+   );
++}
++
++test("Molang uses float intermediates when selecting an animation branch", () => {
++  const viewer = armViewer();
++  expect(viewer.evaluate("math.sin(q.anim_time * 90) == 1 ? 7 : 3", 1)).toBe(7);
++  expect(viewer.evaluate("math.cos(90) < 0", 0)).toBe(1);
++  expect(viewer.evaluate("(16777216 + q.anim_time) - 16777216", 1)).toBe(0);
++});
++
++test("compiled poses retain their matrices across animation samples", () => {
++  const viewer = armViewer();
+   viewer.animate(
+     JSON.stringify({
+       bones: { arm: { position: [0, "q.anim_time * q.ground_speed", 0], scale: 2 } },
+diff --git a/demo/src/compiler/java/net/pistonmaster/cubeconverter/demo/BrowserPlugin.java b/demo/src/compiler/java/net/pistonmaster/cubeconverter/demo/BrowserPlugin.java
+index 3999279db8b23503ffde089b5b01d31d3df1d554..0928fcd6b3c7cc55a54bc53038f44a7d452369c6 100644
+--- a/demo/src/compiler/java/net/pistonmaster/cubeconverter/demo/BrowserPlugin.java
++++ b/demo/src/compiler/java/net/pistonmaster/cubeconverter/demo/BrowserPlugin.java
+@@ -3,13 +3,24 @@ package net.pistonmaster.cubeconverter.demo;
+ import org.teavm.model.ClassHolder;
+ import org.teavm.model.ClassHolderTransformerContext;
+ import org.teavm.model.MethodReference;
++import org.teavm.model.Program;
++import org.teavm.model.ValueType;
++import org.teavm.model.Variable;
+ import org.teavm.model.emit.ProgramEmitter;
++import org.teavm.model.instructions.BinaryInstruction;
++import org.teavm.model.instructions.BinaryOperation;
++import org.teavm.model.instructions.CastNumberInstruction;
++import org.teavm.model.instructions.InvocationType;
+ import org.teavm.model.instructions.InvokeInstruction;
++import org.teavm.model.instructions.NumericOperandType;
+ import org.teavm.vm.spi.TeaVMHost;
+ import org.teavm.vm.spi.TeaVMPlugin;
+ 
+ /** Select portable implementations before TeaVM follows references to JVM-only APIs. */
+ public final class BrowserPlugin implements TeaVMPlugin {
++    private static final MethodReference ROUND_FLOAT = new MethodReference(
++            "net.pistonmaster.cubeconverter.demo.Browser", "roundFloat", ValueType.FLOAT, ValueType.FLOAT);
++
+     @Override
+     public void install(TeaVMHost host) {
+         host.add(this::transform);
+@@ -17,6 +28,9 @@ public final class BrowserPlugin implements TeaVMPlugin {
+ 
+     private void transform(ClassHolder cls, ClassHolderTransformerContext context) {
+         for (var method : cls.getMethods()) {
++            if (cls.getName().startsWith("net.pistonmaster.cubeconverter.molang.") && method.getProgram() != null) {
++                roundMolangFloats(method.getProgram());
++            }
+             if (cls.getName().equals("net.pistonmaster.cubeconverter.resource.EnvironmentSettings")) {
+                 var program = method.getProgram();
+                 if (program == null) continue;
+@@ -55,4 +69,35 @@ public final class BrowserPlugin implements TeaVMPlugin {
+             }
+         }
+     }
++
++    // TeaVM emits double arithmetic for Java floats. Round before the next operation, since
++    // rounding just the exported result cannot repair a comparison or a trigonometric input.
++    private static void roundMolangFloats(Program program) {
++        for (var block : program.getBasicBlocks()) {
++            for (var instruction : block) {
++                Variable result;
++                Variable raw;
++                if (instruction instanceof BinaryInstruction op && op.getOperandType() == NumericOperandType.FLOAT
++                        && op.getOperation() != BinaryOperation.COMPARE_GREATER
++                        && op.getOperation() != BinaryOperation.COMPARE_LESS) {
++                    result = op.getReceiver();
++                    raw = program.createVariable();
++                    op.setReceiver(raw);
++                } else if (instruction instanceof CastNumberInstruction cast && cast.getTargetType() == NumericOperandType.FLOAT) {
++                    result = cast.getReceiver();
++                    raw = program.createVariable();
++                    cast.setReceiver(raw);
++                } else {
++                    continue;
++                }
++                var round = new InvokeInstruction();
++                round.setType(InvocationType.SPECIAL);
++                round.setMethod(ROUND_FLOAT);
++                round.setArguments(raw);
++                round.setReceiver(result);
++                round.setLocation(instruction.getLocation());
++                instruction.insertNext(round);
++            }
++        }
++    }
+ }
+diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Browser.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Browser.java
+index 08c21794b7a1edbc040f7b5fb15921bd719697bd..0850db2bafd61f33cfcfb9e9baad950d021815ab 100644
+--- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Browser.java
++++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Browser.java
+@@ -2,6 +2,7 @@ package net.pistonmaster.cubeconverter.demo;
+ 
+ import net.pistonmaster.cubeconverter.data.bedrock.controller.RenderEvaluation;
+ import net.pistonmaster.cubeconverter.resource.TgaTexture;
++import org.teavm.jso.JSBody;
+ import org.teavm.jso.JSExportClasses;
+ import org.teavm.jso.typedarrays.Int32Array;
+ import org.teavm.jso.JSObject;
+@@ -22,6 +23,9 @@ import java.util.function.Function;
+ public final class Browser {
+     private Browser() {}
+ 
++    @JSBody(params = "value", script = "return Math.fround(value);")
++    static native float roundFloat(float value);
++
+     private static <T> JSObject dictionary(Map<String, T> values, Function<T, JSObject> convert) {
+         JSMapLike<JSObject> result = JSObjects.createWithoutProto();
+         values.forEach((key, value) -> result.set(key, convert.apply(value)));
 diff --git a/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java b/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
 index 3d38b2e8c858456f47bf4fcab2d623a27d46d764..6fc2ef0a340fdb5e9c9fc02d56d813d70b11e18f 100644
 --- a/molang-modern/src/test/java/net/pistonmaster/cubeconverter/molang/MoLangBytecodeTest.java
