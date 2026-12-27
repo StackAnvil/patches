@@ -12,6 +12,11 @@ and retain the first definition of each locator. A link to an earlier
 declaration of the same bone must not create a cycle. Keep rejecting
 explicit cycles in a modern skeleton with distinct bones.
 
+Apply the last nonzero inflation to the earlier cubes once. Preserve
+explicit values from the same declaration and its inherited defaults
+when a later declaration sets inflation to zero. For composed models,
+prefer exact track targets and skip ambiguous folded references.
+
 Bedrock 1.26.70.3 folds ASCII in bone names but addresses locators
 with their original spelling. Validate animation keys using the
 native reader's character set. Visit the original keys in lexical
@@ -106,7 +111,7 @@ index b5e4e455c7523b425eab7a738888ae0477302353..0010de1a2abc210b37f6922d55c42eb9
          if (arguments.size() != 2 || !(arguments.get(0) instanceof String name)) return 0;
          final Pivot pivot = pivots.get(name);
 diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParser.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParser.java
-index 1dbf3069aafcd82824286315e0c129dfc28a3907..4f206ca7cae9dfc96b018e7ce41ff6a8582cac21 100644
+index 1dbf3069aafcd82824286315e0c129dfc28a3907..bf2e42f77b46b950df6313a7e22793ea408daf81 100644
 --- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParser.java
 +++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParser.java
 @@ -14,12 +14,15 @@ import net.pistonmaster.cubeconverter.model.element.Cube;
@@ -120,12 +125,12 @@ index 1dbf3069aafcd82824286315e0c129dfc28a3907..4f206ca7cae9dfc96b018e7ce41ff6a8
  import net.pistonmaster.cubeconverter.util.element.Vec3;
  
  import java.util.ArrayList;
-+import java.util.HashSet;
++import java.util.HashMap;
 +import java.util.LinkedHashMap;
  import java.util.List;
  import java.util.Map;
  import java.util.function.Function;
-@@ -103,14 +106,58 @@ public class BedrockGeometryParser {
+@@ -103,14 +106,78 @@ public class BedrockGeometryParser {
              if (description.has(field)) model.visibleBounds().add(field, description.raw(field).deepCopy());
          }
          if (root.has("cape")) model.cape(root.text("cape"));
@@ -133,19 +138,14 @@ index 1dbf3069aafcd82824286315e0c129dfc28a3907..4f206ca7cae9dfc96b018e7ce41ff6a8
 -            // Legacy pufferfish names its root as its own parent. Modern hierarchies remain strict.
 -            if (name.startsWith("geometry.") && bone.getName().equals(bone.getParent())) bone.setParent("");
 +        var bones = new LinkedHashMap<String, JsonInput>();
-+        var repeated = new HashSet<String>();
++        var repeated = new HashMap<String, List<JsonObject>>();
 +        var input = new JsonInput(root.value(), id, root.context());
 +        for (var entry : input.list("bones", in -> in)) {
 +            String key = BedrockNames.lowercase(entry.get("name", JsonCodecs.TEXT));
-+            var previous = bones.putIfAbsent(key, entry);
-+            if (previous == null) continue;
-+            // Detach only when a second declaration adds to this bone.
-+            if (repeated.add(key)) {
-+                previous = previous.withValue(previous.object().deepCopy());
-+                bones.put(key, previous);
-+            }
-+            mergeBone(previous.object(), entry.object());
++            if (bones.putIfAbsent(key, entry) != null)
++                repeated.computeIfAbsent(key, ignored -> new ArrayList<>()).add(entry.object());
 +        }
++        repeated.forEach((key, more) -> bones.put(key, mergeBone(bones.get(key), more)));
 +        for (var entry : bones.entrySet()) {
 +            var bone = BONE.decode(entry.getValue());
 +            if (!bone.getParent().isEmpty()) {
@@ -154,20 +154,45 @@ index 1dbf3069aafcd82824286315e0c129dfc28a3907..4f206ca7cae9dfc96b018e7ce41ff6a8
 +            }
 +            // Repeated declarations and the legacy pufferfish root can refer to themselves.
 +            if (bone.getName().equals(bone.getParent())
-+                    && (name.startsWith("geometry.") || repeated.contains(entry.getKey())))
++                    && (name.startsWith("geometry.") || repeated.containsKey(entry.getKey())))
 +                bone.setParent("");
              model.bones().add(bone);
          }
          return model;
      }
  
-+    private static void mergeBone(JsonObject bone, JsonObject next) {
-+        // Nonzero bone inflation also resizes previously accumulated cubes. Newly read cubes
-+        // still take their own explicit values, including zero.
-+        var inflate = (next.has("inflate") ? next : bone).get("inflate");
-+        if (inflate != null && inflate.getAsFloat() != 0 && bone.get("cubes") instanceof JsonArray existing) {
-+            for (var cube : existing) cube.getAsJsonObject().add("inflate", inflate);
++    private static JsonInput mergeBone(JsonInput first, List<JsonObject> more) {
++        var bone = first.object().deepCopy();
++        // A nonzero update replaces inflation on earlier cubes. The cubes in its own
++        // declaration inherit it only if they lack an explicit value. A later zero
++        // leaves both ranges intact, so apply the last nonzero update just once.
++        var inflation = bone.get("inflate");
++        int earlier = 0;
++        int inherited = cubeCount(bone);
++        for (var next : more) {
++            int before = cubeCount(bone);
++            appendFields(bone, next);
++            if (bone.has("inflate") && bone.get("inflate").getAsFloat() != 0) {
++                inflation = bone.get("inflate");
++                earlier = before;
++                inherited = cubeCount(bone);
++            }
 +        }
++        if (inflation != null && inflation.getAsFloat() != 0) {
++            var cubes = bone.getAsJsonArray("cubes");
++            for (int i = 0; i < inherited; i++) {
++                var cube = cubes.get(i).getAsJsonObject();
++                if (i < earlier || !cube.has("inflate")) cube.add("inflate", inflation);
++            }
++        }
++        return first.withValue(bone);
++    }
++
++    private static int cubeCount(JsonObject bone) {
++        return bone.get("cubes") instanceof JsonArray cubes ? cubes.size() : 0;
++    }
++
++    private static void appendFields(JsonObject bone, JsonObject next) {
 +        for (var field : next.entrySet()) {
 +            String key = field.getKey();
 +            var value = field.getValue();
@@ -256,7 +281,7 @@ index 0dd726c7eb7e315c85094f61ba5e14bbe7414df7..d913ced90cf9630d4d9b25987bb34fc7
          offsets = GeometryQueries.locatorOffsets(geometry);
          reset();
 diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
-index b090f7b2cdef8f5591986a99e2b827d14ff103d1..08a5b33f8442ca0c65767982a874a6efeefde1c9 100644
+index b090f7b2cdef8f5591986a99e2b827d14ff103d1..843f533c9f26efb16baf6e6ea3d50f8a343c78f7 100644
 --- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
 +++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
 @@ -42,6 +42,7 @@ import net.pistonmaster.cubeconverter.molang.runtime.value.MutableObjectBinding;
@@ -267,7 +292,7 @@ index b090f7b2cdef8f5591986a99e2b827d14ff103d1..08a5b33f8442ca0c65767982a874a6ef
  import net.pistonmaster.cubeconverter.resource.BoneMaterials;
  import net.pistonmaster.cubeconverter.resource.ModelComposition;
  import net.pistonmaster.cubeconverter.resource.PackJson;
-@@ -620,13 +621,42 @@ public final class Viewer {
+@@ -620,13 +621,44 @@ public final class Viewer {
          return new BonePose().set(new Vector3f(), bindAngles(bone), new Vector3f(1), false);
      }
  
@@ -276,7 +301,9 @@ index b090f7b2cdef8f5591986a99e2b827d14ff103d1..08a5b33f8442ca0c65767982a874a6ef
 +            this(geometry, new HashMap<>(), new HashMap<>());
 +            for (var bone : geometry.bones()) {
 +                if (parents.put(bone.getName(), bone) != null) throw new IllegalArgumentException("Duplicate bone");
-+                targets.put(BedrockNames.lowercase(bone.getName()), bone);
++                // Composed parts can introduce distinct names that fold to the same spelling.
++                String key = BedrockNames.lowercase(bone.getName());
++                targets.put(key, targets.containsKey(key) ? null : bone);
 +            }
 +        }
 +
@@ -311,7 +338,7 @@ index b090f7b2cdef8f5591986a99e2b827d14ff103d1..08a5b33f8442ca0c65767982a874a6ef
          }
  
          void scale(float uniform, float x, float y, float z) {
-@@ -634,14 +664,21 @@ public final class Viewer {
+@@ -634,14 +666,20 @@ public final class Viewer {
          }
  
          void apply(AnimationClip animation, float time, float weight) {
@@ -324,16 +351,15 @@ index b090f7b2cdef8f5591986a99e2b827d14ff103d1..08a5b33f8442ca0c65767982a874a6ef
 -                        sample(track.rotation(), time, value.rotation()), sample(track.scale(), time, value.scale()),
 -                        track.entityRelative() && weight != 0, weight);
 +            // Distinct tracks may target the same bone. Apply each one, even across model variants.
-+            var reset = animation.timing().overridePrevious() ? new HashSet<String>() : null;
++            var reset = animation.timing().overridePrevious() ? new HashSet<Bone>() : null;
 +            for (var entry : animation.bones().entrySet()) {
 +                var track = entry.getValue();
 +                String key = BedrockNames.lowercase(entry.getKey());
-+                boolean first = reset != null && reset.add(key);
 +                for (var skeleton : skeletons.values()) {
-+                    var bone = skeleton.targets.get(key);
++                    var bone = skeleton.parents.getOrDefault(entry.getKey(), skeleton.targets.get(key));
 +                    if (bone == null) continue;
 +                    var value = bones.get(bone);
-+                    if (first) value.set(rest(bone));
++                    if (reset != null && reset.add(bone)) value.set(rest(bone));
 +                    value.compose(sample(track.position(), time, skeleton.position(bone, value.position())),
 +                            sample(track.rotation(), time, value.rotation()), sample(track.scale(), time, value.scale()),
 +                            track.entityRelative() && weight != 0, weight);
@@ -341,7 +367,7 @@ index b090f7b2cdef8f5591986a99e2b827d14ff103d1..08a5b33f8442ca0c65767982a874a6ef
              }
          }
  
-@@ -682,9 +719,7 @@ public final class Viewer {
+@@ -682,9 +720,7 @@ public final class Viewer {
              var poses = new LinkedHashMap<String, float[][]>();
              var locators = new LinkedHashMap<String, Map<String, float[]>>();
              for (var geometry : models.values()) {
@@ -379,10 +405,33 @@ index b6d7e31e84bb8c62530ff1a77f7b6599926f0ed1..032233a937a8431eec94c146b66194ec
 +    }
  }
 diff --git a/demo/src/test/java/net/pistonmaster/cubeconverter/demo/ViewerTest.java b/demo/src/test/java/net/pistonmaster/cubeconverter/demo/ViewerTest.java
-index 7f54b3ae936149b6ebf70712c70df72fcc0d2cf2..b23145506115a010ed894fa37e89b19b94fce265 100644
+index 7f54b3ae936149b6ebf70712c70df72fcc0d2cf2..d435beae08936bee0b67140abe4b055a7d45afc5 100644
 --- a/demo/src/test/java/net/pistonmaster/cubeconverter/demo/ViewerTest.java
 +++ b/demo/src/test/java/net/pistonmaster/cubeconverter/demo/ViewerTest.java
-@@ -682,4 +682,70 @@ class ViewerTest {
+@@ -647,6 +647,22 @@ class ViewerTest {
+         assertEquals(original, viewer.exportGeometry("geometry.big"));
+     }
+ 
++    @Test
++    void composedBonesThatDifferOnlyInCaseKeepTheirOwnTracks() {
++        var viewer = new Viewer(PART.replace("\"arm\"", "\"Part.arm\""), 0);
++        viewer.compose(PART, 0, "");
++        viewer.actor("""
++                {"actor":{"minecraft:client_entity":{"description":{"identifier":"demo:test",
++                 "animations":{"base":"animation.base","pose":"animation.pose"},"scripts":{"animate":["base","pose"]}}}},
++                 "clips":{"animation.base":{"bones":{"Part.arm":{"position":[0,1,0]},"part.arm":{"position":[0,2,0]}}},
++                          "animation.pose":{"override_previous_animation":true,"bones":{"Part.arm":{"position":[0,3,0]},
++                            "part.arm":{"position":[0,5,0]},"PART.ARM":{"position":[0,8,0]}}}}}
++                """);
++        var poses = viewer.draw(0, 0, Map.of()).poses().get("geometry.part");
++        assertEquals(3, poses[0][13]);
++        assertEquals(5, poses[1][13]);
++    }
++
+     @Test
+     void repeatedPartsKeepDistinctNamesAndPerElementTransforms() {
+         var viewer = actorViewer();
+@@ -682,4 +698,70 @@ class ViewerTest {
          assertEquals("#top", face.get("texture").getAsString());
          assertEquals(2, face.get("tintindex").getAsInt());
      }
@@ -537,10 +586,10 @@ index 5a897c74f5ec6fdc886b8609cb96aaa48379c19b..e4352be531ce32f990b9c4c3eaff0cd5
 +    }
  }
 diff --git a/src/test/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParentTest.java b/src/test/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParentTest.java
-index 8cf4da432f0303a581c3ae0a3307610d1f79de5a..5f8666fe0b4f3429a42fde182551fe7ed1593767 100644
+index 8cf4da432f0303a581c3ae0a3307610d1f79de5a..be53619d6f2cdcf58feac2ca9a86d171a7d21919 100644
 --- a/src/test/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParentTest.java
 +++ b/src/test/java/net/pistonmaster/cubeconverter/parser/bedrock/geometry/BedrockGeometryParentTest.java
-@@ -20,4 +20,68 @@ class BedrockGeometryParentTest {
+@@ -20,4 +20,82 @@ class BedrockGeometryParentTest {
              assertEquals("root", bones.get(1).getParent());
          }
      }
@@ -607,5 +656,19 @@ index 8cf4da432f0303a581c3ae0a3307610d1f79de5a..5f8666fe0b4f3429a42fde182551fe7e
 +        assertEquals(-5, locators.get("one").offset().getX());
 +        assertEquals(5, locators.get("two").offset().getX());
 +        assertEquals(original, document);
++    }
++
++    @Test
++    void zeroBoneInflationLeavesAccumulatedCubesAndTheirDefaultsIntact() {
++        var bone = BedrockGeometryParser.parse("""
++                {"format_version":"1.12.0","minecraft:geometry":[{"bones":[
++                  {"name":"Trial","inflate":1,"cubes":[{"size":[1,1,1],"inflate":3}]},
++                  {"name":"trial","inflate":2,"cubes":[{"size":[1,1,1]},{"size":[1,1,1],"inflate":0}]},
++                  {"name":"TRIAL","inflate":0,"cubes":[{"size":[1,1,1]}]}]}]}
++                """).get(0).bones().get(0);
++        assertEquals(2, bone.getCubes().get(0).getInflate());
++        assertEquals(2, bone.getCubes().get(1).getInflate());
++        assertEquals(0, bone.getCubes().get(2).getInflate());
++        assertEquals(0, bone.getCubes().get(3).getInflate());
 +    }
  }
