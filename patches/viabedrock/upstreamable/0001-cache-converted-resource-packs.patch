@@ -11,6 +11,11 @@ Write the archive and index atomically. Validate the ZIP before reuse and
 restore converter metadata for each connection so a cache hit produces the
 same mappings as a fresh conversion.
 
+Persist the set of ready item texture variants as well. A protocol 2259
+CubeCraft replay failed before spawn when the disk index rejected
+it_0_acacia_door. The model selector checks key presence, so store only
+ready variants and rebuild old indexes that cannot describe them.
+
 A running proxy can retain a disk descriptor after its ZIP is replaced
 or removed. Reuse its converter metadata but check the archive on the
 conversion worker before advertising it again. Concurrent joins share
@@ -463,10 +468,10 @@ index 0000000000000000000000000000000000000000..50ce17856345cc6666e39f86eb659a58
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConverterDataManifest.java b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConverterDataManifest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8917765058aa56fdf0d0ed3f27af97da46ba2cf8
+index 0000000000000000000000000000000000000000..3524a3690bfc49533c4f92ef705c1dd12baf11fc
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/resourcepack/http/ConverterDataManifest.java
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,124 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -486,6 +491,7 @@ index 0000000000000000000000000000000000000000..8917765058aa56fdf0d0ed3f27af97da
 + */
 +package net.raphimc.viabedrock.api.resourcepack.http;
 +
++import com.viaversion.viaversion.libs.gson.JsonArray;
 +import com.viaversion.viaversion.libs.gson.JsonElement;
 +import com.viaversion.viaversion.libs.gson.JsonObject;
 +import com.viaversion.viaversion.libs.gson.JsonParser;
@@ -502,7 +508,7 @@ index 0000000000000000000000000000000000000000..8917765058aa56fdf0d0ed3f27af97da
 +final class ConverterDataManifest {
 +
 +    static final String SUFFIX = ".converter.json";
-+    private static final int VERSION = 1;
++    private static final int VERSION = 2;
 +    private static final Pattern SHA1 = Pattern.compile("[0-9a-f]{40}");
 +
 +    private ConverterDataManifest() {
@@ -531,12 +537,15 @@ index 0000000000000000000000000000000000000000..8917765058aa56fdf0d0ed3f27af97da
 +        manifest.addProperty("version", VERSION);
 +        final JsonObject scales = new JsonObject();
 +        final JsonObject attachables = new JsonObject();
++        final JsonArray itemVariants = new JsonArray();
 +        final JsonObject missing = new JsonObject();
 +        data.entrySet().stream().sorted(Map.Entry.comparingByKey()).forEach(entry -> {
 +            if (entry.getKey().startsWith("ce_") && entry.getKey().endsWith("_scale") && entry.getValue() instanceof Number scale && Float.isFinite(scale.floatValue())) {
 +                scales.addProperty(entry.getKey(), scale.doubleValue());
 +            } else if (entry.getKey().startsWith("ca_") && entry.getValue() instanceof Boolean ready) {
 +                attachables.addProperty(entry.getKey(), ready);
++            } else if (entry.getKey().startsWith("it_") && Boolean.TRUE.equals(entry.getValue())) {
++                itemVariants.add(entry.getKey());
 +            } else if (entry.getKey().startsWith("model_missing_") && entry.getValue() instanceof String reason) {
 +                missing.addProperty(entry.getKey(), reason);
 +            } else {
@@ -545,6 +554,7 @@ index 0000000000000000000000000000000000000000..8917765058aa56fdf0d0ed3f27af97da
 +        });
 +        manifest.add("entity_scales", scales);
 +        manifest.add("attachable_models", attachables);
++        manifest.add("item_variants", itemVariants);
 +        manifest.add("unresolved_models", missing);
 +        return manifest;
 +    }
@@ -566,6 +576,12 @@ index 0000000000000000000000000000000000000000..8917765058aa56fdf0d0ed3f27af97da
 +                throw new IllegalArgumentException("Invalid converted attachable readiness");
 +            }
 +            data.put(entry.getKey(), entry.getValue().getAsBoolean());
++        }
++        for (JsonElement variant : manifest.getAsJsonArray("item_variants")) {
++            if (!variant.getAsJsonPrimitive().isString() || !variant.getAsString().startsWith("it_")) {
++                throw new IllegalArgumentException("Invalid converted item variant");
++            }
++            data.put(variant.getAsString(), true);
 +        }
 +        for (Map.Entry<String, JsonElement> entry : manifest.getAsJsonObject("unresolved_models").entrySet()) {
 +            if (!entry.getKey().startsWith("model_missing_") || !entry.getValue().getAsJsonPrimitive().isString()) {
@@ -2318,10 +2334,10 @@ index 0000000000000000000000000000000000000000..faba4b03bd13c03ae7cf8557163d8522
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCacheTest.java b/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCacheTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0919076fa6c3376d27e9765efaebb2359976700e
+index 0000000000000000000000000000000000000000..bb780b582f783aaea2f42ee7e853700f0ad5be38
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/resourcepack/http/ConvertedResourcePackCacheTest.java
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,560 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -2536,6 +2552,7 @@ index 0000000000000000000000000000000000000000..0919076fa6c3376d27e9765efaebb235
 +    @Test
 +    void restoresConverterMetadataAcrossMissesAndSharedMemoryAndDiskHits() throws Exception {
 +        final Map<String, Object> expected = Map.of("ce_example:actor_default_scale", 2.5F, "ca_example:armor_default", true,
++                "it_0_acacia_door", true, "it_2_example:icon", true,
 +                "model_missing_entities/example:actor/default_unused", "missing texture textures/unused",
 +                "model_missing_item_textures/example:icon/0", "missing texture textures/absent_icon");
 +        for (ViaBedrockConfig.PackCacheMode mode : List.of(ViaBedrockConfig.PackCacheMode.MEMORY, ViaBedrockConfig.PackCacheMode.DISK)) {
@@ -2624,6 +2641,10 @@ index 0000000000000000000000000000000000000000..0919076fa6c3376d27e9765efaebb235
 +        manifest.getAsJsonObject("entity_scales").addProperty("ce_example_scale", Double.MAX_VALUE);
 +        assertThrows(IllegalArgumentException.class, () -> ConverterDataManifest.decode(manifest));
 +        assertThrows(IllegalArgumentException.class, () -> ConverterDataManifest.encode(Map.of("arbitrary_key", true)));
++        assertThrows(IllegalArgumentException.class, () -> ConverterDataManifest.encode(Map.of("it_1_example:icon", false)));
++        final var invalidVariant = ConverterDataManifest.encode(Map.of());
++        invalidVariant.getAsJsonArray("item_variants").add("ca_example:armor_default");
++        assertThrows(IllegalArgumentException.class, () -> ConverterDataManifest.decode(invalidVariant));
 +    }
 +
 +    @Test
