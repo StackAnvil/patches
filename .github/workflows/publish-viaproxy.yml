@@ -1,0 +1,107 @@
+name: Publish ViaProxy image
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published StackAnvil GitHub release tag (stack-vX.Y.Z)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stackanvil-viaproxy-image
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      packages: write # docker/build-push-action pushes the ViaProxy image to GHCR.
+    env:
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Require a published StackAnvil release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^stack-v[a-zA-Z0-9][a-zA-Z0-9._-]*$ || "$RELEASE_TAG" == stack-vlatest ]]; then
+            echo "::error::Expected a versioned StackAnvil release tag"
+            exit 1
+          fi
+          draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+          if [[ "$draft" != false ]]; then
+            echo "::error::Cannot publish a ViaProxy image for a draft release"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.release_tag }}
+          sparse-checkout: docker/viaproxy
+          persist-credentials: false
+      - name: Download and verify the released ViaProxy JAR
+        id: context
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${RELEASE_TAG#stack-v}
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "ViaProxy-*-StackAnvil.$version.jar" --pattern validation.json --dir artifacts
+          shopt -s nullglob
+          jars=(artifacts/ViaProxy-*.jar)
+          if [[ ${#jars[@]} -ne 1 ]]; then
+            echo "::error::Expected one ViaProxy JAR, found ${#jars[@]}"
+            exit 1
+          fi
+          revision=$(git rev-parse HEAD)
+          digest=$(sha256sum < "${jars[0]}")
+          if ! jq -e --arg revision "$revision" --arg file "viaproxy/${jars[0]##*/}" --arg sha256 "${digest%% *}" '
+            .profile == "release" and .status == "passed" and .dirty == false and
+            .revision == $revision and
+            [.artifacts[] | select(.file == $file) | .sha256] == [$sha256]
+          ' artifacts/validation.json > /dev/null; then
+            echo "::error::Release validation does not match the tagged commit and ViaProxy JAR"
+            exit 1
+          fi
+          mkdir docker-context
+          cp docker/viaproxy/Dockerfile "${jars[0]}" docker-context/
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          {
+            echo "latest=$latest"
+            echo "version=$version"
+            echo "revision=$revision"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@594f3bf4285d9ea8dc53c9a0c9c4092420091003 # v4.4.0
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/stackanvil/viaproxy
+          tags: |
+            type=raw,value=${{ steps.context.outputs.version }}
+            type=raw,value=latest,enable=${{ inputs.release_tag == steps.context.outputs.latest }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.context.outputs.revision }}
+            org.opencontainers.image.title=StackAnvil ViaProxy
+            org.opencontainers.image.description=ViaProxy with the StackAnvil Bedrock patches
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker-context
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
