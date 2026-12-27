@@ -3,6 +3,12 @@ A 96-unit-wide item with an auto-fitted GUI transform covered 96 units in the 16
 
 Compose the scales per axis and preserve the GUI fit. Correct the vertical offset from scaling Bedrock coordinates around the base of an item before applying Java's display transform around its center. The raw export remains available to hosts that handle the fit themselves.
 
-I compared nine hotbar icons on a stock Java client against hand-sized controls. The first fix restored their sizes and exposed an eight-pixel shift at GUI scale two. A regression now covers that offset and a rotated transform. The regular and relocated Gson suites, API comparison and 34 browser tests passed.
+The hotbar fixture uses the same nine inputs in a stock Java client at GUI scale two. On the pinned base, one icon matched its control. With this patch alone, all nine matched the controls in width, height and vertical center.
+
+| Before | After |
+| --- | --- |
+| ![Nine Java hotbar slots with oversized or shifted pink item models](https://github.com/user-attachments/assets/a87b9b73-e002-460e-8b40-1eaddcad1946) | ![The same hotbar with each model centered at its authored or fitted size](https://github.com/user-attachments/assets/4463cc4d-fece-42c2-ae48-19c0f204d231) |
+
+Regression tests cover identity, signed scales, auto-fit and rotated offsets. The regular and relocated Gson suites, API comparison and 34 browser tests passed.
 
 Created with GPT-6.3-Astra in Codex.
