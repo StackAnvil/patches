@@ -1,0 +1,516 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 05:29:51 +0100
+Subject: [PATCH] fix(animation): expose queryable bone bounds and orientations
+
+Use model-space rest data for bone_origin, bone_rotation and bone_aabb.
+Resolve default pivots by case-insensitive bone and axis names. The local
+box includes the pivot and inflated cubes but excludes posed rotation.
+
+Give pre-animation scripts the last complete parented transform, with
+the pivot restored and the actor's scale excluded. Reset the pose when
+seeking or changing actors. Preserve cosine near a quarter turn so the
+Euler branch does not flip on both sides of 90 degrees.
+
+Checked the query registrations with REA and exercised these cases in
+Bedrock 1.26.70.3 with static and animated probe bones. The client
+reports a neutral transform on the first frame and a non-finite rotation
+when a scale axis collapses.
+
+diff --git a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/GeometryQueries.java b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/GeometryQueries.java
+index df7302fd0dc5abb789e02d552fcfd9d3322717b8..c4f2470d4e15dc041fc07e99758b509b60828fbf 100644
+--- a/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/GeometryQueries.java
++++ b/bedrock-json/src/main/java/net/pistonmaster/cubeconverter/model/GeometryQueries.java
+@@ -21,7 +21,10 @@
+ 
+ package net.pistonmaster.cubeconverter.model;
+ 
++import net.pistonmaster.cubeconverter.model.element.Bone;
++import net.pistonmaster.cubeconverter.model.element.GeometryBounds;
+ import net.pistonmaster.cubeconverter.model.impl.bedrock.BedrockGeometryModel;
++import net.pistonmaster.cubeconverter.util.element.Vec3;
+ 
+ import java.util.HashMap;
+ import java.util.List;
+@@ -40,6 +43,31 @@ public final class GeometryQueries {
+         return Map.copyOf(pivots);
+     }
+ 
++    /** Unlike the default pivot query, bone_origin measures Y down from model height 24. */
++    public static Vec3 origin(final Bone bone) {
++        final var pivot = bone.getPivot();
++        return new Vec3(pivot.getX(), 24 - pivot.getY(), pivot.getZ());
++    }
++
++    /** Bedrock stores the rest rotation in radians and converts back to degrees for Molang. */
++    public static Vec3 rotation(final Bone bone) {
++        final var rotation = bone.getRotation().clone();
++        rotation.scale((float) Math.PI / 180);
++        rotation.scale(180 / (float) Math.PI);
++        return rotation;
++    }
++
++    /** The bone-local box includes the pivot and any inflation, before rotation. */
++    public static GeometryBounds bounds(final Bone bone) {
++        final var bounds = GeometryBounds.cubes(List.of(bone));
++        if (bounds == null) return new GeometryBounds(0, 0, 0, 0, 0, 0);
++        final var pivot = bone.getPivot();
++        return new GeometryBounds(
++                Math.min(0, bounds.minX() - pivot.getX()), Math.min(0, pivot.getY() - bounds.maxY()),
++                Math.min(0, bounds.minZ() - pivot.getZ()), Math.max(0, bounds.maxX() - pivot.getX()),
++                Math.max(0, pivot.getY() - bounds.minY()), Math.max(0, bounds.maxZ() - pivot.getZ()));
++    }
++
+     private static String nativeName(final String name) {
+         final char[] characters = name.toCharArray();
+         for (int i = 0; i < characters.length; i++)
+@@ -49,7 +77,7 @@ public final class GeometryQueries {
+ 
+     public static float pivot(final Map<String, Pivot> pivots, final List<?> arguments) {
+         if (arguments.size() != 2 || !(arguments.get(0) instanceof String name)) return 0;
+-        final Pivot pivot = pivots.get(name);
++        final Pivot pivot = pivots.get(nativeName(name));
+         if (pivot == null) return 0;
+         final Object argument = arguments.get(1);
+         final int axis;
+@@ -58,7 +86,7 @@ public final class GeometryQueries {
+             // Native converts float to signed 64-bit, then tests the low unsigned 32 bits.
+             axis = Float.isNaN(value) || value >= 0x1p63F || value < -0x1p63F ? 0 : (int) (long) value;
+         } else if (argument instanceof String axisName) {
+-            axis = switch (axisName) {
++            axis = switch (nativeName(axisName)) {
+                 case "x" -> 0;
+                 case "y" -> 1;
+                 case "z" -> 2;
+diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/BoneQueries.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/BoneQueries.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..597a5c455824e9d191de528f2f6144ddb3ab960d
+--- /dev/null
++++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/BoneQueries.java
+@@ -0,0 +1,120 @@
++package net.pistonmaster.cubeconverter.demo;
++
++import net.pistonmaster.cubeconverter.model.GeometryQueries;
++import net.pistonmaster.cubeconverter.model.element.Bone;
++import net.pistonmaster.cubeconverter.model.impl.bedrock.BedrockGeometryModel;
++import net.pistonmaster.cubeconverter.molang.runtime.value.Function;
++import net.pistonmaster.cubeconverter.molang.runtime.value.JavaValue;
++import net.pistonmaster.cubeconverter.molang.runtime.value.MutableObjectBinding;
++import net.pistonmaster.cubeconverter.molang.runtime.value.Value;
++import net.pistonmaster.cubeconverter.util.element.Vec3;
++import org.joml.Matrix4f;
++import org.joml.Quaternionf;
++import org.joml.Vector3f;
++
++import java.util.HashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++
++/** The queryable model and the last complete pose, before entity and display scaling. */
++final class BoneQueries {
++    private final Map<String, Bone> bones = new HashMap<>();
++    private Map<String, GeometryQueries.Pivot> pivots = Map.of();
++    private BedrockGeometryModel model;
++    private Map<Bone, Matrix4f> pose = Map.of();
++
++    BoneQueries(MutableObjectBinding queries) {
++        queries.set("get_default_bone_pivot", (Function<Object>) (ctx, args) -> {
++            if (args.length() != 2) return Value.nil();
++            var name = args.next().eval();
++            var axis = args.next().eval();
++            if (name == null || !name.isString() || axis == null) return Value.nil();
++            return Value.of(GeometryQueries.pivot(pivots, List.of(name.getAsString(),
++                    axis.isString() ? axis.getAsString() : axis.getAsNumber())));
++        });
++        queries.set("bone_origin", (Function<Object>) (ctx, args) -> {
++            var bone = bone(args);
++            return vector(bone == null ? Vec3.zero() : GeometryQueries.origin(bone));
++        });
++        queries.set("bone_rotation", (Function<Object>) (ctx, args) -> {
++            var bone = bone(args);
++            return vector(bone == null ? Vec3.zero() : GeometryQueries.rotation(bone));
++        });
++        queries.set("bone_aabb", (Function<Object>) (ctx, args) -> bounds(bone(args)));
++        queries.set("bone_orientation_matrix", (Function<Object>) (ctx, args) -> new JavaValue(matrix(bone(args))));
++        queries.set("bone_orientation_trs", (Function<Object>) (ctx, args) -> decompose(matrix(bone(args))));
++    }
++
++    void select(BedrockGeometryModel geometry) {
++        if (geometry == model) return;
++        model = geometry;
++        bones.clear();
++        for (var bone : geometry.bones()) bones.put(bone.getName().toLowerCase(Locale.ROOT), bone);
++        pivots = GeometryQueries.pivots(geometry);
++        reset();
++    }
++
++    void reset() { pose = Map.of(); }
++
++    void capture(BedrockGeometryModel geometry, Map<Bone, Matrix4f> matrices) {
++        if (geometry == model) pose = matrices;
++    }
++
++    private Bone bone(Function.Arguments args) {
++        if (args.length() != 1) return null;
++        var name = args.next().eval();
++        return name != null && name.isString() ? bones.get(name.getAsString().toLowerCase(Locale.ROOT)) : null;
++    }
++
++    private static Value vector(Vec3 v) { return vector(v.getX(), v.getY(), v.getZ()); }
++
++    private static Value vector(float x, float y, float z) {
++        var result = new MutableObjectBinding();
++        result.set("x", Value.of(x));
++        result.set("y", Value.of(y));
++        result.set("z", Value.of(z));
++        result.block();
++        return result;
++    }
++
++    private static Value bounds(Bone bone) {
++        var box = bone == null ? null : GeometryQueries.bounds(bone);
++        var result = new MutableObjectBinding();
++        result.set("min", box == null ? vector(0, 0, 0) : vector(box.minX(), box.minY(), box.minZ()));
++        result.set("max", box == null ? vector(0, 0, 0) : vector(box.maxX(), box.maxY(), box.maxZ()));
++        result.block();
++        return result;
++    }
++
++    private Matrix4f matrix(Bone bone) {
++        if (bone == null || !pose.containsKey(bone)) return new Matrix4f();
++        var pivot = bone.getPivot();
++        return new Matrix4f(pose.get(bone)).translate(pivot.getX(), pivot.getY(), pivot.getZ());
++    }
++
++    private static float modelAngle(float radians) {
++        float degrees = -radians * (180 / (float) Math.PI);
++        return degrees == -180 ? 180 : degrees;
++    }
++
++    private static Value decompose(Matrix4f matrix) {
++        var scale = matrix.getScale(new Vector3f());
++        // A collapsed basis has no rotation. Molang can test these fields for NaN.
++        var angles = matrix.getUnnormalizedRotation(new Quaternionf()).getEulerAnglesZYX(new Vector3f());
++        // At a Y quarter turn the quaternion can lose the sign of the projected basis.
++        // Resolve the X and Z branches from the original columns, including a positive half turn.
++        if (scale.x > 0 && scale.y > 0 && scale.z > 0
++                && Math.abs(matrix.m00()) + Math.abs(matrix.m01()) <= Math.ulp(1F) * scale.x) {
++            angles.x = -(float) Math.atan2(0F - matrix.m12() / scale.y, matrix.m22() / scale.z);
++            angles.z = -(float) Math.atan2(0F - matrix.m01(), matrix.m00());
++        }
++
++        var result = new MutableObjectBinding();
++        result.set("t", vector(matrix.m30(), matrix.m31(), matrix.m32()));
++        result.set("r", vector(modelAngle(angles.x), modelAngle(-angles.y), modelAngle(angles.z)));
++        result.set("s", vector(scale.x, scale.y, scale.z));
++        result.block();
++        return result;
++    }
++}
+diff --git a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
+index 22c64893af9fa472e4e5288c6f8cc08c2a76a371..e87fa5d473fe65bac897f37798f4450d9176d754 100644
+--- a/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
++++ b/demo/src/main/java/net/pistonmaster/cubeconverter/demo/Viewer.java
+@@ -25,7 +25,6 @@ import net.pistonmaster.cubeconverter.data.bedrock.BedrockActorData;
+ import net.pistonmaster.cubeconverter.data.bedrock.BedrockEntityOptions;
+ import net.pistonmaster.cubeconverter.geometry.ModelFit;
+ import net.pistonmaster.cubeconverter.geometry.PoseTransforms;
+-import net.pistonmaster.cubeconverter.model.GeometryQueries;
+ import net.pistonmaster.cubeconverter.model.element.Bone;
+ import net.pistonmaster.cubeconverter.model.element.BoneGeometry;
+ import net.pistonmaster.cubeconverter.model.element.BoneTransforms;
+@@ -91,7 +90,7 @@ public final class Viewer {
+     private ClipPlayer player;
+     private boolean repeat;
+     private boolean following = true;
+-    private Map<String, GeometryQueries.Pivot> pivots;
++    private final BoneQueries boneQueries = new BoneQueries(queries);
+     private final MutableObjectBinding context = new MutableObjectBinding();
+     private BedrockEntityOptions options = BedrockEntityOptions.EMPTY;
+     private String hideHeldItems;
+@@ -141,7 +140,7 @@ public final class Viewer {
+     public void variant(String document, int index) {
+         selected = read(document, index);
+         models.put(selected.identifier(), selected);
+-        resolvePivots();
++        resolveQueryableGeometry();
+     }
+ 
+     List<String> boneNames(String id) {
+@@ -154,17 +153,19 @@ public final class Viewer {
+         options = data.options();
+         hideHeldItems = data.scripts().hideHeldItems();
+         parentSetup = data.scripts().parentSetup();
+-        resolvePivots();
++        boneQueries.reset();
++        boneQueries.select(model);
++        resolveQueryableGeometry();
+     }
+ 
+-    private void resolvePivots() {
++    private void resolveQueryableGeometry() {
+         if (surfaces == null) return;
+         var data = surfaces.entity();
+         String id = options.queryableGeometry();
+         if (id != null) {
+             String alias = id.toLowerCase(Locale.ROOT);
+             if (alias.startsWith("geometry.")) alias = alias.substring(9);
+-            pivots = GeometryQueries.pivots(models.getOrDefault(data.resources().geometries().getOrDefault(alias, id), model));
++            boneQueries.select(models.getOrDefault(data.resources().geometries().getOrDefault(alias, id), model));
+         }
+     }
+ 
+@@ -231,8 +232,8 @@ public final class Viewer {
+         selected = ModelComposition.attach(selected, part, prefix, parent);
+         parts++;
+         models.put(selected.identifier(), selected);
+-        pivots = GeometryQueries.pivots(selected);
+-        resolvePivots();
++        boneQueries.select(selected);
++        resolveQueryableGeometry();
+     }
+ 
+     @JSExport
+@@ -250,15 +251,7 @@ public final class Viewer {
+         model = read(document, index);
+         selected = model;
+         models.put(model.identifier(), model);
+-        pivots = GeometryQueries.pivots(model);
+-        queries.set("get_default_bone_pivot", (Function<Object>) (ctx, args) -> {
+-            if (args.length() != 2) return Value.of(0);
+-            var bone = args.next().eval();
+-            var axis = args.next().eval();
+-            if (bone == null || axis == null) return Value.of(0);
+-            return Value.of(GeometryQueries.pivot(pivots, List.of(bone.getAsString().toLowerCase(Locale.ROOT),
+-                    axis.isString() ? axis.getAsString() : axis.getAsNumber())));
+-        });
++        boneQueries.select(model);
+         scope.set("q", queries);
+         scope.set("query", queries);
+         scope.set("variable", variables);
+@@ -453,6 +446,8 @@ public final class Viewer {
+     public float animate(String body) {
+         actor = null;
+         surfaces = null;
++        boneQueries.reset();
++        boneQueries.select(model);
+         var clip = body.isEmpty() ? null : AnimationClip.read(PackJson.object(body),
+                 1024, 4096, 1024, 3600);
+         player = clip == null ? null : new ClipPlayer(this, clip);
+@@ -547,6 +542,7 @@ public final class Viewer {
+     Frame draw(float time, float speed, Map<String, Float> inputs) {
+         effects.clear();
+         if (time < previous) {
++            boneQueries.reset();
+             if (player != null) player.reset();
+             previous = distance = 0;
+             if (actor != null) actor.reset();
+@@ -677,6 +673,7 @@ public final class Viewer {
+                         if (attachment != null) points.put(name, attachment.get(new float[16]));
+                     });
+                 }
++                boneQueries.capture(geometry, cache);
+                 locators.put(geometry.identifier(), points);
+                 poses.put(geometry.identifier(), matrices);
+             }
+diff --git a/demo/src/test/java/net/pistonmaster/cubeconverter/demo/BoneQueriesTest.java b/demo/src/test/java/net/pistonmaster/cubeconverter/demo/BoneQueriesTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5963defc15eea1e4237a1781b5cc49d9da605ecb
+--- /dev/null
++++ b/demo/src/test/java/net/pistonmaster/cubeconverter/demo/BoneQueriesTest.java
+@@ -0,0 +1,176 @@
++package net.pistonmaster.cubeconverter.demo;
++
++import net.pistonmaster.cubeconverter.model.impl.bedrock.BedrockGeometryModel;
++import net.pistonmaster.cubeconverter.molang.MoLangEngine;
++import net.pistonmaster.cubeconverter.molang.runtime.Scope;
++import net.pistonmaster.cubeconverter.molang.runtime.value.JavaValue;
++import net.pistonmaster.cubeconverter.molang.runtime.value.MutableObjectBinding;
++import net.pistonmaster.cubeconverter.molang.runtime.value.Value;
++import org.joml.Matrix4f;
++import org.junit.jupiter.api.Test;
++
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++class BoneQueriesTest {
++    private static final String GEOMETRY = """
++            {"format_version":"1.12.0","minecraft:geometry":[{
++              "description":{"identifier":"geometry.actor","texture_width":32,"texture_height":32},
++              "bones":[{"name":"base","pivot":[0,8,0]},
++                       {"name":"head","parent":"base","pivot":[2,3,4],"rotation":[10,20,30]},
++                       {"name":"foot","pivot":[0,0,0],"cubes":[{"origin":[1,2,3],"size":[3,4,2],"uv":[0,0]}]}]}]}
++            """;
++
++    @Test
++    void preAnimationReadsRestOriginRotationAndBoneLocalBounds() {
++        var viewer = new Viewer(GEOMETRY, 0);
++        viewer.actor("""
++                {"actor":{"minecraft:client_entity":{"description":{"identifier":"test:actor",
++                  "queryable_geometry":"geometry.actor","scripts":{"pre_animation":[
++                    "v.origin=q.bone_origin('HEAD');",
++                    "v.angle=q.bone_rotation('head');",
++                    "v.bounds=q.bone_aabb('foot');"]}}}}}
++                """);
++        viewer.draw(0, 0, Map.of());
++        assertEquals(2, viewer.number("v.origin.x"));
++        assertEquals(21, viewer.number("v.origin.y"));
++        assertEquals(4, viewer.number("v.origin.z"));
++        assertEquals(3, viewer.number("q.get_default_bone_pivot('HEAD','Y')"));
++        assertEquals(Math.nextDown(10F), viewer.number("v.angle.x"));
++        assertEquals(Math.nextDown(20F), viewer.number("v.angle.y"));
++        assertEquals(30, viewer.number("v.angle.z"), .001F);
++        assertEquals(0, viewer.number("v.bounds.min.x"));
++        assertEquals(-6, viewer.number("v.bounds.min.y"));
++        assertEquals(0, viewer.number("v.bounds.min.z"));
++        assertEquals(4, viewer.number("v.bounds.max.x"));
++        assertEquals(0, viewer.number("v.bounds.max.y"));
++        assertEquals(5, viewer.number("v.bounds.max.z"));
++    }
++
++    @Test
++    void changingActorsClearsThePreviousGeometryAndPose() {
++        var viewer = new Viewer(GEOMETRY, 0);
++        viewer.variant(GEOMETRY.replace("geometry.actor", "geometry.alt").replace("[2,3,4]", "[7,3,4]"), 0);
++        viewer.actor("""
++                {"actor":{"minecraft:client_entity":{"description":{"identifier":"test:alt",
++                  "geometry":{"other":"geometry.alt"},"queryable_geometry":"Geometry.other"}}}}
++                """);
++        viewer.draw(0, 0, Map.of());
++        assertEquals(7, viewer.number("q.bone_origin('head').x"));
++        assertEquals(7, viewer.number("q.bone_orientation_trs('head').t.x"), .001F);
++        viewer.actor("""
++                {"actor":{"minecraft:client_entity":{"description":{"identifier":"test:main"}}}}
++                """);
++        assertEquals(2, viewer.number("q.bone_origin('head').x"));
++        assertEquals(0, viewer.number("q.bone_orientation_trs('head').t.x"));
++        viewer.draw(1, 0, Map.of());
++        viewer.animate("");
++        assertEquals(0, viewer.number("q.bone_orientation_trs('head').t.x"));
++    }
++
++    @Test
++    void orientationIncludesParentsAndIgnoresEntityScale() {
++        var viewer = new Viewer(GEOMETRY, 0);
++        viewer.actor("""
++                {"actor":{"minecraft:client_entity":{"description":{"identifier":"test:actor",
++                  "animations":{"pose":"animation.pose"},"scripts":{"scale":2,"animate":["pose"],
++                    "pre_animation":["v.previous=q.bone_orientation_trs('head');"]}}}},
++                 "clips":{"animation.pose":{"loop":true,"bones":{"base":{"position":[5,7,9]},
++                   "head":{"scale":[2,3,4]}}}}}
++                """);
++        viewer.draw(0, 0, Map.of());
++        assertEquals(0, viewer.number("v.previous.t.x"));
++        assertEquals(1, viewer.number("v.previous.s.y"));
++        viewer.draw(1, 0, Map.of());
++        assertEquals(7, viewer.number("v.previous.t.x"), .001F);
++        assertEquals(10, viewer.number("v.previous.t.y"), .001F);
++        assertEquals(13, viewer.number("v.previous.t.z"), .001F);
++        assertEquals(10, viewer.number("v.previous.r.x"), .001F);
++        assertEquals(20, viewer.number("v.previous.r.y"), .001F);
++        assertEquals(30, viewer.number("v.previous.r.z"), .001F);
++        assertEquals(2, viewer.number("v.previous.s.x"), .001F);
++        assertEquals(3, viewer.number("v.previous.s.y"), .001F);
++        assertEquals(4, viewer.number("v.previous.s.z"), .001F);
++        viewer.draw(0, 0, Map.of());
++        assertEquals(0, viewer.number("v.previous.t.x"));
++    }
++
++    @Test
++    void missingBonesHaveZeroBoundsAndAnIdentityTransform() {
++        var viewer = new Viewer(GEOMETRY, 0);
++        viewer.number("v.b=q.bone_aabb('missing'); v.o=q.bone_origin('missing'); v.p=q.bone_orientation_trs('missing');");
++        assertEquals(0, viewer.number("v.b.min.x??99"));
++        assertEquals(0, viewer.number("v.b.max.y??99"));
++        assertEquals(0, viewer.number("v.o.y??99"));
++        assertEquals(0, viewer.number("v.p.t.x??99"));
++        assertEquals(0, viewer.number("v.p.r.y??99"), 0F);
++        assertEquals(1, viewer.number("v.p.s.z??99"));
++    }
++
++    @Test
++    void theMatrixIncludesThePivotAndAnInheritedRotation() throws Exception {
++        var model = BedrockGeometryModel.fromJson(GEOMETRY).get(0);
++        var head = model.bones().get(1);
++        var functions = new MutableObjectBinding();
++        var binding = new BoneQueries(functions);
++        binding.select(model);
++        var parent = new Matrix4f().rotateZ((float) -Math.PI / 2);
++        binding.capture(model, Map.of(head, parent));
++        var scope = Scope.standard();
++        scope.set("q", functions);
++        var value = (JavaValue) MoLangEngine.eval(scope, "q.bone_orientation_matrix('head')");
++        var matrix = (Matrix4f) value.value();
++        assertEquals(3, matrix.m30(), .001F);
++        assertEquals(-2, matrix.m31(), .001F);
++        assertEquals(4, matrix.m32(), .001F);
++        assertEquals(0, parent.m30());
++    }
++
++    @Test
++    void yQuarterTurnsKeepTheSameEulerBranchAsBedrock() {
++        for (float y : new float[]{89.999F, 90, 90.001F, -90}) {
++            var viewer = new Viewer(GEOMETRY, 0);
++            viewer.animate("""
++                    {"loop":true,"bones":{"base":{"rotation":[0,%s,0]}}}
++                    """.formatted(y));
++            var frame = viewer.draw(0, 0, Map.of());
++            viewer.number("v.p=q.bone_orientation_trs('base');");
++            float angle = Math.abs(y) < 90 ? 0 : 180;
++            assertEquals(angle, viewer.number("v.p.r.x"), .001F);
++            assertEquals(angle, viewer.number("v.p.r.z"), .001F);
++            assertEquals(Math.cos(Math.toRadians(y)), frame.poses().get("geometry.actor")[0][0], 1E-6);
++        }
++    }
++
++    @Test
++    void rotatedBonesKeepInflatedBoundsRelativeToTheirPivot() {
++        var viewer = new Viewer("""
++                {"format_version":"1.12.0","minecraft:geometry":[{
++                 "description":{"identifier":"geometry.actor","texture_width":32,"texture_height":32},
++                 "bones":[{"name":"arm","pivot":[4,2,5],"rotation":[30,0,0],
++                   "cubes":[{"origin":[1,2,3],"size":[3,4,2],"inflate":1,"uv":[0,0]}]}]}]}
++                """, 0);
++        viewer.number("v.b=q.bone_aabb('arm');");
++        assertEquals(-4, viewer.number("v.b.min.x"));
++        assertEquals(-5, viewer.number("v.b.min.y"));
++        assertEquals(-3, viewer.number("v.b.min.z"));
++        assertEquals(1, viewer.number("v.b.max.x"));
++        assertEquals(1, viewer.number("v.b.max.y"));
++        assertEquals(1, viewer.number("v.b.max.z"));
++    }
++
++    @Test
++    void collapsedAxesHaveAZeroScaleAndUndefinedAngles() {
++        var viewer = new Viewer(GEOMETRY, 0);
++        viewer.animate("""
++                {"loop":true,"bones":{"base":{"scale":[0,1,1]}}}
++                """);
++        viewer.draw(0, 0, Map.of());
++        viewer.number("v.p=q.bone_orientation_trs('base');");
++        assertEquals(0, viewer.number("v.p.s.x"));
++        assertEquals(1, viewer.number("v.p.s.y"));
++        assertEquals(1, viewer.number("v.p.s.z"));
++        assertEquals(Value.of(Float.NaN).getAsNumber(), viewer.number("v.p.r.x"));
++    }
++}
+diff --git a/geometry/src/main/java/net/pistonmaster/cubeconverter/geometry/PoseTransforms.java b/geometry/src/main/java/net/pistonmaster/cubeconverter/geometry/PoseTransforms.java
+index b61db8178d78e488fcdeabc8f5a153cdae864092..2b1d1f4636f4a40fe4a070c41ec238f700375ab9 100644
+--- a/geometry/src/main/java/net/pistonmaster/cubeconverter/geometry/PoseTransforms.java
++++ b/geometry/src/main/java/net/pistonmaster/cubeconverter/geometry/PoseTransforms.java
+@@ -12,7 +12,12 @@ public final class PoseTransforms {
+                                    float sx, float sy, float sz, boolean entityRelative) {
+         parent.translate(x, y, z);
+         if (entityRelative) parent.translation(parent.m30(), parent.m31(), parent.m32());
+-        return parent.rotateZYX(rz, ry, rx).scale(sx, sy, sz);
++        // Reconstructing cosine from a rounded sine collapses nearby rotations to one quarter turn.
++        float cx = (float) Math.cos(rx), cy = (float) Math.cos(ry), cz = (float) Math.cos(rz);
++        float ax = (float) Math.sin(rx), ay = (float) Math.sin(ry), az = (float) Math.sin(rz);
++        return parent.mul3x3(cz * cy, az * cy, -ay,
++                cz * ay * ax - az * cx, az * ay * ax + cz * cx, cy * ax,
++                cz * ay * cx + az * ax, az * ay * cx - cz * ax, cy * cx).scale(sx, sy, sz);
+     }
+ 
+     /** Pivot-relative attachment in Y-down renderer coordinates. Returns null for a collapsed scale-free axis. */
