@@ -280,6 +280,12 @@ and places a quick move into CombinedHotbarAndInventory, even when
 both actions land on the same slot. Match the names used by manual
 crafting for both routes. A drop still has no destination.
 
+Allow an actor menu to use the same result destination as a block
+menu. A number key and a quick move can land in the same slot but
+carry different container names. Expose the remaining stack capacity
+for a merchant that can settle several trades in one request. Reuse
+the actor title selection for menus opened outside ContainerOpen.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
 index c99c74adc73898a58ca9e51951e8bd9e112d6296..98b7ea230593b2c691dbda574ba06c38786e4cd3 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
@@ -4061,6 +4067,128 @@ index 0000000000000000000000000000000000000000..63eb82b2c63d80e6b9f61ea2054c5548
 +    }
 +
 +}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/ResultDestination.java b/src/main/java/net/raphimc/viabedrock/api/model/container/ResultDestination.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4ceb6e58e0174bf66a3a61f05a01208296f5042c
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/container/ResultDestination.java
+@@ -0,0 +1,116 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model.container;
++
++import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
++import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
++import net.raphimc.viabedrock.protocol.model.BedrockItem;
++import net.raphimc.viabedrock.protocol.model.FullContainerName;
++import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
++import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestSlotInfo;
++import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++
++import java.util.List;
++
++/** A workstation creates its entire output in one request. Check the destination before consuming anything. */
++public record ResultDestination(Container target, int slot, ContainerInput action) {
++
++    public static ResultDestination find(final InventoryTracker inventory, final BedrockItem result, final int maximum,
++                                         final byte button, final ContainerInput action) {
++        if (result.isEmpty() || result.amount() > maximum || button < 0 || button > (action == ContainerInput.SWAP ? 8 : 1)) {
++            return null;
++        }
++        final int slot = switch (action) {
++            case PICKUP, THROW -> 0;
++            case QUICK_MOVE -> findSpace(inventory.getInventoryContainer(), result, maximum);
++            case SWAP -> button;
++            default -> -1;
++        };
++        if (slot < 0) {
++            return null;
++        }
++        final Container target = action == ContainerInput.QUICK_MOVE || action == ContainerInput.SWAP
++                ? inventory.getInventoryContainer() : inventory.getHudContainer();
++        final BedrockItem current = target.getItem(slot);
++        if (!current.isEmpty() && (action == ContainerInput.THROW || !canMerge(current, result, maximum))) {
++            return null;
++        }
++        return new ResultDestination(target, slot, action);
++    }
++
++    private static int findSpace(final InventoryContainer inventory, final BedrockItem result, final int maximum) {
++        int empty = -1;
++        for (int slot = 0; slot < inventory.size(); slot++) {
++            final BedrockItem current = inventory.getItem(slot);
++            if (current.isEmpty()) {
++                if (empty == -1) {
++                    empty = slot;
++                }
++            } else if (canMerge(current, result, maximum)) {
++                return slot;
++            }
++        }
++        return empty;
++    }
++
++    private static boolean canMerge(final BedrockItem current, final BedrockItem result, final int maximum) {
++        return current.netId() != null && current.netId() != 0 && !current.isDifferent(result)
++                && current.amount() + result.amount() <= maximum;
++    }
++
++    public int space(final int maximum) {
++        return maximum - this.target.getItem(this.slot).amount();
++    }
++
++    public List<Container> snapshots(final Container menu) {
++        return this.target instanceof InventoryContainer ? List.of(menu.copy(), this.target.copy()) : List.of(menu.copy());
++    }
++
++    public ItemStackRequestAction transfer(final int requestId, final int count) {
++        final var source = new ItemStackRequestSlotInfo(new FullContainerName(ContainerEnumName.CreatedOutputContainer, null), (byte) 50, requestId);
++        if (this.action == ContainerInput.THROW) {
++            return new ItemStackRequestAction.DropAction(count, source, false);
++        }
++        final BedrockItem current = this.target.getItem(this.slot);
++        final int netId = current.isEmpty() ? 0 : current.netId();
++        if (this.action == ContainerInput.QUICK_MOVE) {
++            return new ItemStackRequestAction.PlaceAction(count, source, this.target.requestSlotInfo(this.slot, netId));
++        }
++        return new ItemStackRequestAction.TakeAction(count, source, this.target.takeSlotInfo(this.slot, netId));
++    }
++
++    public void predict(final BedrockItem result, final InventoryRequestTracker requests) {
++        if (this.action == ContainerInput.THROW) {
++            return;
++        }
++        final BedrockItem current = this.target.getItem(this.slot);
++        final BedrockItem placed = current.isEmpty() ? result.copy() : current.copy();
++        placed.setAmount(current.amount() + result.amount());
++        // Selecting a hotbar destination must not announce an equipment change before the server creates the item.
++        final boolean wasPredicting = requests.isPredictingClick();
++        requests.setPredictingClick(true);
++        try {
++            this.target.setItem(this.slot, placed);
++        } finally {
++            requests.setPredictingClick(wasPredicting);
++        }
++    }
++
++}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/VirtualContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/VirtualContainer.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..38a04d230af41e48a9e0590818be3fbeb3f9c26b
@@ -4145,10 +4273,10 @@ index 0000000000000000000000000000000000000000..38a04d230af41e48a9e0590818be3fbe
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/AnvilContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/AnvilContainer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9d9547f835d6c804b49d378ffb543a7d1a354315
+index 0000000000000000000000000000000000000000..8361deb464fd45c4515ca33a4e02a926e1ebb79b
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/AnvilContainer.java
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,203 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -4173,6 +4301,7 @@ index 0000000000000000000000000000000000000000..9d9547f835d6c804b49d378ffb543a7d
 +import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
 +
 +import net.raphimc.viabedrock.api.model.container.Container;
++import net.raphimc.viabedrock.api.model.container.ResultDestination;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
@@ -5762,10 +5891,10 @@ index ef56d8eff9d3ddcfebfbea853eb8460f7941601c..fb9ec7c35bb6ccb71c7671d9ab113daf
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneContainer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b2a9687baf2b37006f3461b728fb2e6aef567076
+index 0000000000000000000000000000000000000000..b5a2b3e854987d37424873d889bda49a291dfb77
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/GrindstoneContainer.java
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,166 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -5790,6 +5919,7 @@ index 0000000000000000000000000000000000000000..b2a9687baf2b37006f3461b728fb2e6a
 +import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
 +
 +import net.raphimc.viabedrock.api.model.container.Container;
++import net.raphimc.viabedrock.api.model.container.ResultDestination;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
@@ -6221,131 +6351,12 @@ index 0000000000000000000000000000000000000000..7fb87dfe2d262eeeae2e991d8de4bf94
 +    }
 +
 +}
-diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/ResultDestination.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/ResultDestination.java
-new file mode 100644
-index 0000000000000000000000000000000000000000..d519989d006ae0673dac7e300de51c7b1469c77d
---- /dev/null
-+++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/ResultDestination.java
-@@ -0,0 +1,113 @@
-+/*
-+ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
-+ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
-+ *
-+ * This program is free software: you can redistribute it and/or modify
-+ * it under the terms of the GNU General Public License as published by
-+ * the Free Software Foundation, either version 3 of the License, or
-+ * (at your option) any later version.
-+ *
-+ * This program is distributed in the hope that it will be useful,
-+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
-+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-+ * GNU General Public License for more details.
-+ *
-+ * You should have received a copy of the GNU General Public License
-+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
-+ */
-+package net.raphimc.viabedrock.api.model.container.block;
-+
-+import net.raphimc.viabedrock.api.model.container.Container;
-+import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
-+import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
-+import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
-+import net.raphimc.viabedrock.protocol.model.BedrockItem;
-+import net.raphimc.viabedrock.protocol.model.FullContainerName;
-+import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
-+import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestSlotInfo;
-+import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
-+import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
-+
-+import java.util.List;
-+
-+/** A workstation creates its entire output in one request. Check the destination before consuming anything. */
-+record ResultDestination(Container target, int slot, ContainerInput action) {
-+
-+    static ResultDestination find(final InventoryTracker inventory, final BedrockItem result, final int maximum,
-+                                  final byte button, final ContainerInput action) {
-+        if (result.isEmpty() || result.amount() > maximum || button < 0 || button > (action == ContainerInput.SWAP ? 8 : 1)) {
-+            return null;
-+        }
-+        final int slot = switch (action) {
-+            case PICKUP, THROW -> 0;
-+            case QUICK_MOVE -> findSpace(inventory.getInventoryContainer(), result, maximum);
-+            case SWAP -> button;
-+            default -> -1;
-+        };
-+        if (slot < 0) {
-+            return null;
-+        }
-+        final Container target = action == ContainerInput.QUICK_MOVE || action == ContainerInput.SWAP
-+                ? inventory.getInventoryContainer() : inventory.getHudContainer();
-+        final BedrockItem current = target.getItem(slot);
-+        if (!current.isEmpty() && (action == ContainerInput.THROW || !canMerge(current, result, maximum))) {
-+            return null;
-+        }
-+        return new ResultDestination(target, slot, action);
-+    }
-+
-+    private static int findSpace(final InventoryContainer inventory, final BedrockItem result, final int maximum) {
-+        int empty = -1;
-+        for (int slot = 0; slot < inventory.size(); slot++) {
-+            final BedrockItem current = inventory.getItem(slot);
-+            if (current.isEmpty()) {
-+                if (empty == -1) {
-+                    empty = slot;
-+                }
-+            } else if (canMerge(current, result, maximum)) {
-+                return slot;
-+            }
-+        }
-+        return empty;
-+    }
-+
-+    private static boolean canMerge(final BedrockItem current, final BedrockItem result, final int maximum) {
-+        return current.netId() != null && current.netId() != 0 && !current.isDifferent(result)
-+                && current.amount() + result.amount() <= maximum;
-+    }
-+
-+    List<Container> snapshots(final Container menu) {
-+        return this.target instanceof InventoryContainer ? List.of(menu.copy(), this.target.copy()) : List.of(menu.copy());
-+    }
-+
-+    ItemStackRequestAction transfer(final int requestId, final int count) {
-+        final var source = new ItemStackRequestSlotInfo(new FullContainerName(ContainerEnumName.CreatedOutputContainer, null), (byte) 50, requestId);
-+        if (this.action == ContainerInput.THROW) {
-+            return new ItemStackRequestAction.DropAction(count, source, false);
-+        }
-+        final BedrockItem current = this.target.getItem(this.slot);
-+        final int netId = current.isEmpty() ? 0 : current.netId();
-+        if (this.action == ContainerInput.QUICK_MOVE) {
-+            return new ItemStackRequestAction.PlaceAction(count, source, this.target.requestSlotInfo(this.slot, netId));
-+        }
-+        return new ItemStackRequestAction.TakeAction(count, source, this.target.takeSlotInfo(this.slot, netId));
-+    }
-+
-+    void predict(final BedrockItem result, final InventoryRequestTracker requests) {
-+        if (this.action == ContainerInput.THROW) {
-+            return;
-+        }
-+        final BedrockItem current = this.target.getItem(this.slot);
-+        final BedrockItem placed = current.isEmpty() ? result.copy() : current.copy();
-+        placed.setAmount(current.amount() + result.amount());
-+        // Selecting a hotbar destination must not announce an equipment change before the server creates the item.
-+        final boolean wasPredicting = requests.isPredictingClick();
-+        requests.setPredictingClick(true);
-+        try {
-+            this.target.setItem(this.slot, placed);
-+        } finally {
-+            requests.setPredictingClick(wasPredicting);
-+        }
-+    }
-+
-+}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/SmithingContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/SmithingContainer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4a06716f6ab2f27205f4aca3d7dc5fd2236d0f6d
+index 0000000000000000000000000000000000000000..58359ebabc46637458d2264cde4948f9bb08022d
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/SmithingContainer.java
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,270 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -6371,6 +6382,7 @@ index 0000000000000000000000000000000000000000..4a06716f6ab2f27205f4aca3d7dc5fd2
 +import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
 +
 +import net.raphimc.viabedrock.api.model.container.Container;
++import net.raphimc.viabedrock.api.model.container.ResultDestination;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
@@ -11770,7 +11782,7 @@ index 0000000000000000000000000000000000000000..5d569d617b1663cb52ea93eee09f6522
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPresentation.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPresentation.java
-index 40aaa568622ed5a20b07f9664b642ddf59bb46d1..b71baf2a79eec2637e2e3cc884e94a8ed9611701 100644
+index 40aaa568622ed5a20b07f9664b642ddf59bb46d1..23878150c175c50846ee593d4ab97aa2f773ea04 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPresentation.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ContainerPresentation.java
 @@ -18,10 +18,12 @@
@@ -11816,19 +11828,22 @@ index 40aaa568622ed5a20b07f9664b642ddf59bb46d1..b71baf2a79eec2637e2e3cc884e94a8e
  
  final class ContainerPresentation {
  
-@@ -50,8 +57,9 @@ final class ContainerPresentation {
+@@ -50,10 +57,10 @@ final class ContainerPresentation {
      }
  
      static ContainerTitle containerTitle(final UserConnection user, final ContainerType type, final Entity actor,
 -                                                final BedrockBlockEntity blockEntity, final TextComponent fallback) {
 -        if (type == ContainerType.CONTAINER && actor != null) {
+-            final String filtered = actorTitle(actor, ActorDataIds.FILTERED_NAME);
+-            final String name = filtered.isEmpty() ? actorTitle(actor, ActorDataIds.NAME) : filtered;
 +                                                final BedrockBlockEntity blockEntity, final String fallback) {
 +        // Native chest minecart menus use the actor's literal name like generic actor containers.
 +        if ((type == ContainerType.CONTAINER || type == ContainerType.MINECART_CHEST) && actor != null) {
-             final String filtered = actorTitle(actor, ActorDataIds.FILTERED_NAME);
-             final String name = filtered.isEmpty() ? actorTitle(actor, ActorDataIds.NAME) : filtered;
++            final String name = actorTitle(actor, "");
              if (!name.isEmpty()) {
-@@ -62,7 +70,27 @@ final class ContainerPresentation {
+                 return new ContainerTitle(TextUtil.stringToTextComponent(user.get(ResourcePackStorage.class).getTexts().translate(name)), name, true);
+             }
+@@ -62,7 +69,36 @@ final class ContainerPresentation {
              final String raw = customName.getValue();
              return new ContainerTitle(TextUtil.stringToTextComponent(user.get(ResourcePackStorage.class).getTexts().translate(raw)), raw, false);
          }
@@ -11854,10 +11869,19 @@ index 40aaa568622ed5a20b07f9664b642ddf59bb46d1..b71baf2a79eec2637e2e3cc884e94a8e
 +            return -1;
 +        }
 +        return size;
++    }
++
++    static String actorTitle(final Entity actor, final String fallback) {
++        final String filtered = actorTitle(actor, ActorDataIds.FILTERED_NAME);
++        if (!filtered.isEmpty()) {
++            return filtered;
++        }
++        final String name = actorTitle(actor, ActorDataIds.NAME);
++        return name.isEmpty() ? fallback : name;
      }
  
      private static String actorTitle(final Entity actor, final ActorDataIds field) {
-@@ -88,21 +116,53 @@ final class ContainerPresentation {
+@@ -88,21 +124,53 @@ final class ContainerPresentation {
              case HOPPER, MINECART_HOPPER -> size == 5 ? ContainerUi.Kind.HOPPER : null;
              case DISPENSER -> size == 9 ? ContainerUi.Kind.DISPENSER : null;
              case DROPPER -> size == 9 ? ContainerUi.Kind.DROPPER : null;
@@ -11895,13 +11919,13 @@ index 40aaa568622ed5a20b07f9664b642ddf59bb46d1..b71baf2a79eec2637e2e3cc884e94a8e
 +        final boolean families = allFamilies || oversized;
 +        final boolean virtual = kind == ContainerUi.Kind.VIRTUAL_CONTAINER;
 +        if (virtual && !channels.hasChannel(NativeContainerMessage.VIRTUAL_CHANNEL)) {
++            return;
++        }
++        if (kind == null || workstations && (!channels.hasChannel(NativeContainerMessage.WORKSTATIONS_CHANNEL)
++                || !channels.hasChannel(NativeContainerData.CHANNEL)) || !workstations && !families && !kind.legacy()) {
              return;
          }
 -        final boolean nativeActions = channels.hasChannel(NativeContainerMessage.CURRENT_CHANNEL)
-+        if (kind == null || workstations && (!channels.hasChannel(NativeContainerMessage.WORKSTATIONS_CHANNEL)
-+                || !channels.hasChannel(NativeContainerData.CHANNEL)) || !workstations && !families && !kind.legacy()) {
-+            return;
-+        }
 +        final boolean nativeActions = !workstations && (oversized || channels.hasChannel(NativeContainerMessage.CURRENT_CHANNEL))
                  && channels.hasChannel(NativeContainerStatus.CHANNEL)
 -                && !wrapper.user().get(GameSessionStorage.class).isInventoryServerAuthoritative()
@@ -11916,7 +11940,7 @@ index 40aaa568622ed5a20b07f9664b642ddf59bb46d1..b71baf2a79eec2637e2e3cc884e94a8e
              return;
          }
          final var resources = wrapper.user().get(ResourcePackStorage.class);
-@@ -113,20 +173,68 @@ final class ContainerPresentation {
+@@ -113,20 +181,68 @@ final class ContainerPresentation {
          }
          final var state = wrapper.user().get(NativeContainerUiState.class);
          final var ui = resources.getContainerUi();
