@@ -21,6 +21,16 @@ also resolves the target before processing the transaction.
 The official 1.26.70.3 client sent StartUsingItem on each timed use
 in the local protocol 2259 comparison. Keep food admission separate.
 
+Protocol 2259 CompletedUsingItem identifies the used item with a
+signed short. BDS 1.26.71.1 sent identical IDs and methods to Java
+and 1.26.70.3 for bread, milk, honey, potion and golden apple.
+Milk used method -1 and still returned the bucket via inventory sync.
+
+Compare the completed ID to the active food before ending FEED.
+A delayed response for another item must not stop that animation
+or release the held restart. Preserve the queued restart if another
+completion arrives before the next input tick.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
 index 5cd6cbc93fae5edb76e24caa2d9720c6e3d3bb3d..c9a97da0f51e70919cb96b29166d289276618666 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
@@ -79,10 +89,10 @@ index 5cd6cbc93fae5edb76e24caa2d9720c6e3d3bb3d..c9a97da0f51e70919cb96b29166d2892
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..cc82ad048458d6022be14b9fbeb99819f2c67b68
+index 0000000000000000000000000000000000000000..0b1749f126d5e1267900bbde704c562ced32bae0
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeed.java
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,108 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -157,13 +167,17 @@ index 0000000000000000000000000000000000000000..cc82ad048458d6022be14b9fbeb99819
 +     * the consumed stack, with a new stack network id, right after the completion, and a restart built from the stack
 +     * before it is ignored.
 +     *
-+     * @return whether a restart was held
++     * @param itemId the signed runtime ID from CompletedUsingItem
++     * @return whether Java should finish the current use
 +     */
-+    public boolean complete() {
++    public boolean complete(final int itemId) {
++        if (this.queuedRestart != null || this.active() && (this.data >> 16) != itemId) {
++            return false;
++        }
 +        final Runnable held = this.restart;
 +        this.stop();
 +        this.queuedRestart = held;
-+        return held != null;
++        return held == null;
 +    }
 +
 +    /** Returns the restart queued by the last completion once, or null. */
@@ -347,7 +361,7 @@ index 4b71797a0020ede9839a96cc6c803ec07a56c4b2..4c6b18ffe668221b03d18a6c759cb6bd
      }
  
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
-index 52a929ad3eeb28a6cdfea40f1abf796ecb43eb18..ead638bfb93e5f212f7cfb02d8c0384fecb6c36f 100644
+index 52a929ad3eeb28a6cdfea40f1abf796ecb43eb18..36bd338eaced74a1b99eb89dea46eae2f2918798 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InteractionPackets.java
 @@ -49,14 +49,18 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
@@ -573,8 +587,8 @@ index 52a929ad3eeb28a6cdfea40f1abf796ecb43eb18..ead638bfb93e5f212f7cfb02d8c0384f
 +                return;
 +            }
 +            final ClientPlayerEntity player = wrapper.user().get(EntityTracker.class).getClientPlayer();
-+            if (player.foodUseFeed().complete()) {
-+                // Java already completed this use locally and started the next one; this completion must not end it.
++            if (!player.foodUseFeed().complete(usedItemId)) {
++                // A late completion must not end another use or discard a queued restart.
 +                wrapper.cancel();
 +                return;
              }
@@ -715,10 +729,10 @@ index 3fa07c098b6f9526e0c03905496faba18ffd7ca0..5ae20714a8ce57cb3123b53be6107ef9
                          identifier, new ItemAnimationData(animation.useDurationTicks(), this.registry.tags(bedrockItem),
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeedTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeedTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a53686f4b8b70e7143fe77db52e79623ed7ae804
+index 0000000000000000000000000000000000000000..cb4a04783174b1cff608dcb66470ebf900a72923
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/FoodUseFeedTest.java
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,104 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -773,8 +787,9 @@ index 0000000000000000000000000000000000000000..a53686f4b8b70e7143fe77db52e79623
 +        final List<Integer> sent = new ArrayList<>();
 +        feed.holdRestart(() -> sent.add(heldCount[0]));
 +        assertNull(feed.takeQueuedRestart());
-+        assertTrue(feed.complete());
++        assertFalse(feed.complete(0x105));
 +        assertFalse(feed.active());
++        assertFalse(feed.complete(0x105)); // Duplicate before the next input tick.
 +        heldCount[0] = 5;
 +        assertEquals(List.of(), sent);
 +        feed.takeQueuedRestart().run();
@@ -788,11 +803,11 @@ index 0000000000000000000000000000000000000000..a53686f4b8b70e7143fe77db52e79623
 +        feed.start(0x1050000);
 +        feed.holdRestart(() -> {
 +        });
-+        assertTrue(feed.complete());
++        assertFalse(feed.complete(0x105));
 +        feed.stop();
 +        assertNull(feed.takeQueuedRestart());
 +        feed.start(0x1050000);
-+        assertFalse(feed.complete());
++        assertTrue(feed.complete(0x105));
 +    }
 +
 +    @Test
@@ -965,10 +980,10 @@ index 0000000000000000000000000000000000000000..951a808fa880c7d508adeefc248dd7e9
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedItemUsePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedItemUsePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..245f1be1d69ceeb3f1a818526a6bb560e7a419c3
+index 0000000000000000000000000000000000000000..a553a7d094bda4db3c3762ee9cbcaaa739b84e6f
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/CompletedItemUsePacketTest.java
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,117 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -999,6 +1014,7 @@ index 0000000000000000000000000000000000000000..245f1be1d69ceeb3f1a818526a6bb560
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.java.EntityEvent;
++import net.raphimc.viabedrock.protocol.data.enums.java.generated.InteractionHand;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
@@ -1039,7 +1055,11 @@ index 0000000000000000000000000000000000000000..245f1be1d69ceeb3f1a818526a6bb560
 +                stores.put(InventoryTracker.class, inventory);
 +                final BedrockItem held = new BedrockItem(matching ? itemId : itemId + 1);
 +                held.setAmount(8);
-+                inventory.getInventoryContainer().setItem(0, held);
++                final InteractionHand hand = itemId < 0 ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
++                player.setItemUseHand(hand);
++                final var container = hand == InteractionHand.OFF_HAND ? inventory.getOffhandContainer() : inventory.getInventoryContainer();
++                container.setItem(0, held);
++                player.foodUseFeed().start(held.identifier() << 16);
 +                final var input = Unpooled.buffer();
 +                final var output = Unpooled.buffer();
 +                try {
@@ -1049,7 +1069,9 @@ index 0000000000000000000000000000000000000000..245f1be1d69ceeb3f1a818526a6bb560
 +                    new TestProtocol().translate(packet);
 +                    final boolean completes = matching && useMethod >= 0 && useMethod <= 16;
 +                    assertEquals(!completes, packet.isCancelled());
-+                    assertEquals(8, inventory.getInventoryContainer().getSelectedHotbarItem().amount());
++                    assertEquals(8, container.getItem(0).amount());
++                    assertEquals(completes ? InteractionHand.MAIN_HAND : hand, player.itemUseHand());
++                    assertEquals(!completes, player.foodUseFeed().active());
 +                    assertFalse(input.isReadable());
 +                    if (completes) {
 +                        packet.writeToBuffer(output);
