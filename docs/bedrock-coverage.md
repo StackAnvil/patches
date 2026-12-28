@@ -17,6 +17,8 @@ Read the [source guide](bedrock-development-sources.md) before using evidence fr
 
 The add-on offers two presets when you join a Bedrock server. Choose **Java feel** for Java click timing, crosshair targeting, camera movement, item lighting, the riding bar and inventory screens. To use Bedrock placement with the Java preset, enable **Bedrock item use timing and edge placement**. Server camera commands still control the view. If a shop exceeds the 54 slots of a Java chest, the add-on uses the pack screen to keep all offers accessible. Choose **Bedrock feel** for the native presentation.
 
+In **Java feel**, right-click a grouped recipe to choose an ingredient or color. Large groups can span several buttons. The Bedrock server controls which recipes you unlock. To rename a map, Shift-right-click the cartography table's output slot.
+
 For Java 26.4.1 through ViaProxy, set `presentation` in the proxy's `viabedrock.yml`. Restart ViaProxy, reconnect and accept the converted resource pack. The add-on can still handle features that it advertises.
 
 | Mode | Result on Java |
