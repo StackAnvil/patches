@@ -131,6 +131,8 @@ public final class NativeCaptureSelfTest {
                                         // Protocol 2259 requires a recovery profile after the throttle fields.
                                         if (packet.readableBytes() != 11 || packet.getUnsignedByte(packet.writerIndex() - 1) != 0) {
                                             response.completeExceptionally(new AssertionError("Expected the default SCTP recovery profile"));
+                                        } else if (packet.readUnsignedShortLE() != 1 || packet.readUnsignedShortLE() != PacketCompressionAlgorithm.ZLib.getValue()) {
+                                            response.completeExceptionally(new AssertionError("Expected zlib for batches of one byte or more"));
                                         } else {
                                             response.complete(id);
                                         }
@@ -272,7 +274,7 @@ public final class NativeCaptureSelfTest {
         try {
             for (EmbeddedChannel channel : List.of(sender, receiver)) {
                 NativeCaptureProxy.pipeline(channel);
-                channel.pipeline().addBefore("batch", "compression", new CompressionCodec(PacketCompressionAlgorithm.ZLib, 0));
+                channel.pipeline().addBefore("batch", "compression", new CompressionCodec(PacketCompressionAlgorithm.ZLib, 1));
             }
             Random random = new Random(2193);
             // Exercise compressible and incompressible batches at different sizes.
@@ -290,6 +292,10 @@ public final class NativeCaptureSelfTest {
                         && compression != (PacketCompressionAlgorithm.None.getValue() & 255)) {
                     io.netty.util.ReferenceCountUtil.release(wire);
                     throw new AssertionError("NetherNet batch unexpectedly uses Bedrock AES");
+                }
+                if (size == 128 && compression != PacketCompressionAlgorithm.ZLib.getValue()) {
+                    io.netty.util.ReferenceCountUtil.release(wire);
+                    throw new AssertionError("The compressible batch did not exercise zlib");
                 }
                 receiver.writeInbound(wire);
                 ByteBuf decoded = receiver.readInbound();
