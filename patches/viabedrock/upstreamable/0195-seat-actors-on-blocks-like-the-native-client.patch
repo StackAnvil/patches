@@ -49,12 +49,7 @@ whole component for serialization (0x140bb77e0, 0x140bbe650,
 0x143aa0af0, 0x143ab1810) or use only the block position (0x14b3533b0).
 The seat rotation lock that does clamp riders uses actor data 57/58/60
 on actors riding other actors, not block seats. So the limit and emote
-stay unused. The
-seat function also calls 0x140bab930 first, which was not identified.
-It also resets fall distance and the local replay history, which have
-no Java client state.
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+stay unused.
 
 In 1.26.70.3 the block seat handler at 0x143ef3b80 delegates to
 0x144014bd0. It checks PassengerComponent (0x98e40c0e) through
@@ -62,6 +57,14 @@ In 1.26.70.3 the block seat handler at 0x143ef3b80 delegates to
 block seat. Clear the rider's current and pending links before
 moving it. Update Java's old passenger list first so the previous
 mount cannot override the seat. A later explicit ride still wins.
+
+After assigning the seat, 0x144015040 clears fall distance and
+0x14401510d resets ReplayStateComponent via 0x143c2d150. Drop
+retained player prediction frames so corrections cannot restore a
+pre-seat position. Ignore non-finite offsets and yaw before updating
+a mount, its history or the Java position, including on spawn.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
 index f7c057d779a792257150b46b82e60f9f930c052d..30cbd966105efcd4d130e34f297f4389d19f6f4a 100644
@@ -102,7 +105,7 @@ index 1cad646bdf19a56a990aa9950b9bb590ed4a1e3f..ddb508177f842f6f71238600febfc694
          HudVisibilityPackets.register(this);
          FogPackets.register(this);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index 967b7f12da363d92f216a98c56c5ae0ac154b5b5..53e834e650817b3c2769ad4739c544870ba7b52a 100644
+index 967b7f12da363d92f216a98c56c5ae0ac154b5b5..16d0db48bd384f4c907f1db9826a7964de1c036d 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 @@ -197,7 +197,7 @@ public final class EntityPackets {
@@ -110,7 +113,7 @@ index 967b7f12da363d92f216a98c56c5ae0ac154b5b5..53e834e650817b3c2769ad4739c54487
              final EntityProperties entityProperties = wrapper.read(BedrockTypes.ENTITY_PROPERTIES); // entity properties
              final EntityLink[] links = wrapper.read(BedrockTypes.ENTITY_LINK_ARRAY); // entity links
 -            wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of blocks
-+            final PassengerOfBlocks seat = wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of blocks
++            final PassengerOfBlocks seat = PassengerOfBlockPackets.readSeat(wrapper); // passenger of blocks
  
              final Entity entity;
              final EntityTypes26_4 javaEntityType = BedrockProtocol.MAPPINGS.getBedrockToJavaEntities().get(type);
@@ -141,7 +144,7 @@ index 967b7f12da363d92f216a98c56c5ae0ac154b5b5..53e834e650817b3c2769ad4739c54487
              wrapper.write(Types.BYTE, MathUtil.float2Byte(entity.javaRotation().y())); // yaw
              wrapper.write(Types.BYTE, MathUtil.float2Byte(entity.javaRotation().z())); // head yaw
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
-index 47f75611779941dd8561eb13e193cb1c94ed0563..27e8a7b87134f00e8d3a2302efb3001a8feb28b2 100644
+index 47f75611779941dd8561eb13e193cb1c94ed0563..61d995a55779be260854bbc6bcee337e9a639bc1 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
 @@ -48,6 +48,7 @@ import net.raphimc.viabedrock.protocol.model.BedrockItem;
@@ -157,7 +160,7 @@ index 47f75611779941dd8561eb13e193cb1c94ed0563..27e8a7b87134f00e8d3a2302efb3001a
              }
              final EntityLink[] links = wrapper.read(BedrockTypes.ENTITY_LINK_ARRAY); // entity links
 -            wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of blocks
-+            final PassengerOfBlocks seat = wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of blocks
++            final PassengerOfBlocks seat = PassengerOfBlockPackets.readSeat(wrapper); // passenger of blocks
              final String deviceId = wrapper.read(BedrockTypes.STRING); // device id
              final int buildPlatform = wrapper.read(BedrockTypes.INT_LE); // build platform
  
@@ -202,10 +205,10 @@ index 47f75611779941dd8561eb13e193cb1c94ed0563..27e8a7b87134f00e8d3a2302efb3001a
              wrapper.cancel();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1dc249228e0d4f2af4c2bf706b283b3a4ad2ee9b
+index 0000000000000000000000000000000000000000..97bec3d93c3bd98c3335e1303d18cbdbcf2308ca
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,118 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -225,6 +228,7 @@ index 0000000000000000000000000000000000000000..1dc249228e0d4f2af4c2bf706b283b3a
 + */
 +package net.raphimc.viabedrock.protocol.packet;
 +
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import net.raphimc.viabedrock.api.model.entity.Entity;
@@ -235,6 +239,7 @@ index 0000000000000000000000000000000000000000..1dc249228e0d4f2af4c2bf706b283b3a
 +import net.raphimc.viabedrock.protocol.model.PassengerOfBlocks;
 +import net.raphimc.viabedrock.protocol.model.Position3f;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +
 +/**
@@ -253,7 +258,7 @@ index 0000000000000000000000000000000000000000..1dc249228e0d4f2af4c2bf706b283b3a
 +        protocol.registerClientbound(ClientboundBedrockPackets.SET_PASSENGER_OF_BLOCK, ClientboundPackets26_4.ENTITY_POSITION_SYNC, wrapper -> {
 +            final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
 +            final long passengerUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // passenger
-+            final PassengerOfBlocks seat = wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of block data
++            final PassengerOfBlocks seat = readSeat(wrapper); // passenger of block data
 +
 +            final Entity entity = entityTracker.getEntityByUid(passengerUniqueId);
 +            if (seat == null || entity == null) {
@@ -264,6 +269,10 @@ index 0000000000000000000000000000000000000000..1dc249228e0d4f2af4c2bf706b283b3a
 +            InteractionPackets.sendPassengerUpdates(wrapper, entityTracker);
 +
 +            if (entity == entityTracker.getClientPlayer()) {
++                final PlayerPredictionStorage predictions = wrapper.user().get(PlayerPredictionStorage.class);
++                if (predictions != null) {
++                    predictions.clearHistory();
++                }
 +                wrapper.setPacketType(ClientboundPackets26_4.PLAYER_POSITION);
 +                entityTracker.getClientPlayer().writePlayerPositionPacketToClient(wrapper, Relative.NONE, true);
 +                return;
@@ -286,6 +295,18 @@ index 0000000000000000000000000000000000000000..1dc249228e0d4f2af4c2bf706b283b3a
 +            PacketFactory.sendJavaRotateHead(wrapper.user(), entity);
 +            PacketFactory.sendJavaEntityMotion(wrapper.user(), entity, Position3f.ZERO);
 +        });
++    }
++
++    static PassengerOfBlocks readSeat(final PacketWrapper wrapper) {
++        final PassengerOfBlocks seat = wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS);
++        if (seat == null) {
++            return null;
++        }
++        final Position3f offset = seat.offset();
++        if (!Float.isFinite(offset.x()) || !Float.isFinite(offset.y()) || !Float.isFinite(offset.z()) || !Float.isFinite(seat.rotation())) {
++            return null;
++        }
++        return seat;
 +    }
 +
 +    /** Applies the actor state that the native client sets when the actor starts riding the block. */
@@ -346,10 +367,10 @@ index fe675744e5ec09cca1dde0f204ff2d3ff35d3e74..67e7c2b5f0b87182499ceb4945b7c865
              return;
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..42fa9a5b9084c876c2fb997b4aac6ea0c6bde001
+index 0000000000000000000000000000000000000000..0903ca850cdbbd2491e78938f15da4e77dd8321c
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,224 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -393,6 +414,7 @@ index 0000000000000000000000000000000000000000..42fa9a5b9084c876c2fb997b4aac6ea0
 +import net.raphimc.viabedrock.protocol.model.PassengerOfBlocks;
 +import net.raphimc.viabedrock.protocol.model.Position3f;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
 +
@@ -446,6 +468,24 @@ index 0000000000000000000000000000000000000000..42fa9a5b9084c876c2fb997b4aac6ea0
 +    }
 +
 +    @Test
++    void invalidSeatCoordinatesCannotDetachOrMoveTheRider() throws Exception {
++        final var context = new Context();
++        final Entity actor = new Entity(context.user, UNIQUE_ID, 3, "minecraft:pig", 41, UUID.randomUUID(), EntityTypes26_4.PIG);
++        actor.setPosition(new Position3f(1, 2, 3));
++        when(context.tracker.getEntityByUid(UNIQUE_ID)).thenReturn(actor);
++
++        try (var packets = mockStatic(PacketFactory.class)) {
++            assertNull(context.translate(new PassengerOfBlocks(SEAT.position(), new Position3f(Float.NaN, 0, 0),
++                    SEAT.rotation(), SEAT.rotationLimit(), SEAT.emote())));
++            assertNull(context.translate(new PassengerOfBlocks(SEAT.position(), SEAT.offset(),
++                    Float.POSITIVE_INFINITY, SEAT.rotationLimit(), SEAT.emote())));
++            verify(context.tracker, never()).detachForBlockSeat(actor);
++            assertEquals(new Position3f(1, 2, 3), actor.position());
++            packets.verifyNoInteractions();
++        }
++    }
++
++    @Test
 +    void leavingTheSeatKeepsTheActorInPlace() throws Exception {
 +        final var context = new Context();
 +        final Entity actor = new Entity(context.user, UNIQUE_ID, 3, "minecraft:pig", 41, UUID.randomUUID(), EntityTypes26_4.PIG);
@@ -466,6 +506,11 @@ index 0000000000000000000000000000000000000000..42fa9a5b9084c876c2fb997b4aac6ea0
 +        doNothing().when(player).writePlayerPositionPacketToClient(any(), any(), anyBoolean());
 +        when(context.tracker.getEntityByUid(UNIQUE_ID)).thenReturn(player);
 +        when(context.tracker.getClientPlayer()).thenReturn(player);
++        final var predictions = new PlayerPredictionStorage();
++        predictions.configureHistory(10);
++        predictions.remember(27, null);
++        when(context.user.get(PlayerPredictionStorage.class)).thenReturn(predictions);
++        assertTrue(predictions.acceptsCorrectionTick(27));
 +
 +        final ByteBuf output = context.translate(SEAT);
 +        try {
@@ -473,6 +518,7 @@ index 0000000000000000000000000000000000000000..42fa9a5b9084c876c2fb997b4aac6ea0
 +        } finally {
 +            output.release();
 +        }
++        assertFalse(predictions.acceptsCorrectionTick(27));
 +        verify(player).setPosition(new Position3f(10.5F, 64.25F, -2.5F));
 +        verify(player).setRotation(new Position3f(15F, 270F, 270F));
 +        verify(player).writePlayerPositionPacketToClient(any(), same(Relative.NONE), eq(true));
