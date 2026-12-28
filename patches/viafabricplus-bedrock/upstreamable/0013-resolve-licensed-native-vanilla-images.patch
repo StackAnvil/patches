@@ -989,10 +989,10 @@ index 0000000000000000000000000000000000000000..a7b71a3c725140a8c0b48958142a8b5a
 +    private record Entry(NativeActorLibrary.Archive archive, long weight) { }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResources.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResources.java
-index ac764f93f2aa0cf114758fa2c9bf8080fc0d1f1d..1d41cdbdd0b1195da2e8a2be2da9716a1b15980c 100644
+index ac764f93f2aa0cf114758fa2c9bf8080fc0d1f1d..a6a792a5ed6b95ed067d977df104c3e33cf04408 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResources.java
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResources.java
-@@ -34,36 +34,70 @@ import net.raphimc.viabedrock.api.resourcepack.BedrockResourcePackPayloads;
+@@ -34,36 +34,81 @@ import net.raphimc.viabedrock.api.resourcepack.BedrockResourcePackPayloads;
  import java.io.IOException;
  import java.nio.charset.StandardCharsets;
  import java.util.List;
@@ -1031,19 +1031,14 @@ index ac764f93f2aa0cf114758fa2c9bf8080fc0d1f1d..1d41cdbdd0b1195da2e8a2be2da9716a
 +    }
 +
 +    Optional<NativeActorLibrary.Archive> resolve(final ResourceManager resources) throws IOException {
-+        final Snapshot cached = this.snapshot;
-+        if (cached != null && cached.resources == resources) return cached.result();
-+        Snapshot result;
-+        try {
-+            final Source source = source(resources);
-+            result = source == null ? new Snapshot(resources, null, null, null) : decode(resources, source, cached);
-+        } catch (IOException | RuntimeException invalid) {
-+            result = new Snapshot(resources, null, null, new IOException("Could not read accepted native resources", invalid));
++        final Snapshot ready = this.snapshot;
++        if (ready != null && ready.resources == resources) return ready.result();
++        // Reload workers ask at the same time. Each decode of its own would hold another copy of every pack.
++        synchronized (this) {
++            return this.read(resources);
          }
 -        if (snapshot.error != null) throw snapshot.error;
 -        return snapshot.layers;
-+        this.snapshot = result;
-+        return result.result();
      }
  
 -    private static List<NativeActorLibrary.Layer> read(final ResourceManager resources) throws IOException {
@@ -1055,14 +1050,30 @@ index ac764f93f2aa0cf114758fa2c9bf8080fc0d1f1d..1d41cdbdd0b1195da2e8a2be2da9716a
 -            return resource == null ? null : resource.get();
 -        });
 -        return BedrockResourcePackPayloads.decode(sources);
++    private Optional<NativeActorLibrary.Archive> read(final ResourceManager resources) throws IOException {
++        final Snapshot cached = this.snapshot;
++        if (cached != null && cached.resources == resources) return cached.result();
++        Snapshot result;
++        try {
++            final Source source = source(resources);
++            result = source == null ? new Snapshot(resources, null, null, null) : decode(resources, source, cached);
++        } catch (IOException | RuntimeException invalid) {
++            result = new Snapshot(resources, null, null, new IOException("Could not read accepted native resources", invalid));
++        }
++        this.snapshot = result;
++        return result.result();
++    }
++
 +    /** Reuses the archive decoded for the same source pack instance, which belongs to one resource generation. */
 +    public static Optional<NativeActorLibrary.Archive> archive(final Source source) throws IOException {
 +        final var generation = current;
-+        final Snapshot cached = generation.snapshot;
-+        if (cached != null && cached.pack == source.pack()) return cached.result();
-+        final Snapshot result = decode(null, source, cached);
-+        generation.snapshot = result;
-+        return result.result();
++        synchronized (generation) {
++            final Snapshot cached = generation.snapshot;
++            if (cached != null && cached.pack == source.pack()) return cached.result();
++            final Snapshot result = decode(null, source, cached);
++            generation.snapshot = result;
++            return result.result();
++        }
 +    }
 +
 +    private static Snapshot decode(final ResourceManager resources, final Source source, final Snapshot cached) {
@@ -1082,7 +1093,7 @@ index ac764f93f2aa0cf114758fa2c9bf8080fc0d1f1d..1d41cdbdd0b1195da2e8a2be2da9716a
      }
  
      /** The highest server pack whose pack.mcmeta indexes accepted Bedrock packs, or null when none does. */
-@@ -86,12 +120,17 @@ public final class BedrockAcceptedResources {
+@@ -86,12 +131,17 @@ public final class BedrockAcceptedResources {
          return null;
      }
  
@@ -2080,17 +2091,20 @@ index 0000000000000000000000000000000000000000..37aa72ca1b6c0bf152ce775b3e56de65
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java
-index 03dafa9b571b321119765b9e555cef2c944ef4f4..2fba1a702a0fc3ca5a5005374f4ab3de8aafd1a6 100644
+index 03dafa9b571b321119765b9e555cef2c944ef4f4..afccb794720bc065e9cf25f1fbdeef2bc596ebb9 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java
-@@ -42,11 +42,15 @@ import java.io.ByteArrayInputStream;
+@@ -41,12 +41,18 @@ import org.junit.jupiter.api.Test;
+ import java.io.ByteArrayInputStream;
  import java.io.IOException;
  import java.io.InputStream;
++import java.io.UncheckedIOException;
  import java.lang.reflect.Proxy;
 +import java.time.Duration;
  import java.util.List;
  import java.util.Optional;
  import java.util.UUID;
++import java.util.concurrent.CompletableFuture;
 +import java.util.concurrent.CountDownLatch;
 +import java.util.concurrent.TimeUnit;
  import java.util.concurrent.atomic.AtomicInteger;
@@ -2099,7 +2113,7 @@ index 03dafa9b571b321119765b9e555cef2c944ef4f4..2fba1a702a0fc3ca5a5005374f4ab3de
  
  import static org.junit.jupiter.api.Assertions.*;
  
-@@ -57,6 +61,41 @@ class BedrockAcceptedResourcesTest {
+@@ -57,6 +63,82 @@ class BedrockAcceptedResourcesTest {
          BedrockAcceptedResources.clear();
      }
  
@@ -2128,6 +2142,47 @@ index 03dafa9b571b321119765b9e555cef2c944ef4f4..2fba1a702a0fc3ca5a5005374f4ab3de
 +    }
 +
 +    @Test
++    void consumersWhichAskDuringADecodeShareIt() throws Exception {
++        final var owner = payloadResource(PackSource.SERVER, payloads((byte) 5), new AtomicInteger());
++        final var reads = new AtomicInteger();
++        final var started = new CountDownLatch(1);
++        final var again = new CountDownLatch(1);
++        final var resume = new CountDownLatch(1);
++        final var slow = (PackResources) Proxy.newProxyInstance(PackResources.class.getClassLoader(), new Class<?>[]{PackResources.class},
++                (proxy, method, args) -> {
++                    if (method.getName().equals("getResource")) {
++                        if (reads.incrementAndGet() == 1) {
++                            started.countDown();
++                            resume.await();
++                        } else {
++                            again.countDown();
++                        }
++                    }
++                    return method.invoke(owner.source(), args);
++                });
++        final var manager = resources(List.of(new Resource(slow, () -> new ByteArrayInputStream(new byte[0]))));
++        final var first = CompletableFuture.supplyAsync(() -> layersOf(manager));
++        try {
++            assertTrue(started.await(10, TimeUnit.SECONDS));
++            final var second = CompletableFuture.supplyAsync(() -> layersOf(manager));
++            assertFalse(again.await(1, TimeUnit.SECONDS), "The second consumer read the packs again");
++            resume.countDown();
++            assertSame(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
++            assertEquals(1, reads.get());
++        } finally {
++            resume.countDown();
++        }
++    }
++
++    private static List<NativeActorLibrary.Layer> layersOf(final ResourceManager manager) {
++        try {
++            return BedrockAcceptedResources.layers(manager);
++        } catch (final IOException failure) {
++            throw new UncheckedIOException(failure);
++        }
++    }
++
++    @Test
 +    void lateActorReadsCannotPopulateTheReloadedManager() throws Exception {
 +        final var content = archive((byte) 1);
 +        final var manager = resources(List.of(resource(PackSource.SERVER, content, new AtomicInteger())));
@@ -2141,7 +2196,7 @@ index 03dafa9b571b321119765b9e555cef2c944ef4f4..2fba1a702a0fc3ca5a5005374f4ab3de
      @Test
      void sharesTheHighestAcceptedArchiveBetweenActorAndEffectConsumers() throws Exception {
          final var lowerOpens = new AtomicInteger();
-@@ -82,7 +121,8 @@ class BedrockAcceptedResourcesTest {
+@@ -82,7 +164,8 @@ class BedrockAcceptedResourcesTest {
          final var manager = resources(List.of(resource(PackSource.SERVER, archive((byte) 1), opens)));
          final var first = BedrockAcceptedResources.layers(manager);
          BedrockAcceptedResources.clear();
