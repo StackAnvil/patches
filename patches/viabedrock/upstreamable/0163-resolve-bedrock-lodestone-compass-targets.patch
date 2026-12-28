@@ -69,6 +69,17 @@ broadcast.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
+For protocol 2259, 0x146aa9a87 in Bedrock 1.26.70.3 initializes the
+invalid handle to zero. Query 0x146a8e960 and broadcast 0x146a8eae0
+skip it. On a valid handle the client marks a record pending and
+sends action 0 only once. In paired sessions each client sent two
+queries across binding, destruction, replacement and rebinding.
+
+ReadPositionTrackingRecord at 0x146a8bfb0 requires byte version and
+status fields and an int dimension. Only a position list replaces
+coordinates. Destroy and NotFound change the status without clearing
+the coordinates, so a later sparse update can reuse them.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 index cc08d2ea1cb07fbd9b07520320db4822790fec19..99bb9b8acd267dfd09f557e9144b4c73917e2412 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
@@ -210,10 +221,10 @@ index d60b130e4e3239c5bfab6dc92c15c49753f691a1..b92d16e009bee2633118eee9208b870d
          if (!isEmpty(bedrockItem.canBreak()) || !isEmpty(bedrockItem.canPlace())) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PositionTrackingStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PositionTrackingStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0f678b640a49af22853f7a851a4dbbd91bdf6aa1
+index 0000000000000000000000000000000000000000..ff7da82683e751d1c6dcff9d28de30053d59876b
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PositionTrackingStorage.java
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,141 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -233,11 +244,10 @@ index 0000000000000000000000000000000000000000..0f678b640a49af22853f7a851a4dbbd9
 + */
 +package net.raphimc.viabedrock.protocol.storage;
 +
++import com.viaversion.nbt.tag.ByteTag;
 +import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.nbt.tag.IntTag;
 +import com.viaversion.nbt.tag.ListTag;
-+import com.viaversion.nbt.tag.NumberTag;
-+import com.viaversion.nbt.tag.Tag;
 +import com.viaversion.viaversion.api.connection.StoredObject;
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.minecraft.GlobalBlockPosition;
@@ -286,6 +296,9 @@ index 0000000000000000000000000000000000000000..0f678b640a49af22853f7a851a4dbbd9
 +     * target, so the Java needle spins like the native one without a valid record.
 +     */
 +    public LodestoneTracker tracker(final int handle) {
++        if (handle == 0) {
++            return new LodestoneTracker(null, true);
++        }
 +        Record record = this.records.get(handle);
 +        if (record == null) {
 +            record = Record.PENDING;
@@ -310,12 +323,12 @@ index 0000000000000000000000000000000000000000..0f678b640a49af22853f7a851a4dbbd9
 +            next = Record.fromTag(data, previous);
 +        } else if (type == PositionTrackingDBServerBroadcastPacketPayload_Action.Destroy
 +                || type == PositionTrackingDBServerBroadcastPacketPayload_Action.NotFound) {
-+            next = Record.INVALID;
++            next = new Record(previous.x(), previous.y(), previous.z(), null);
 +        } else {
 +            return false;
 +        }
 +        this.records.put(handle, next);
-+        return !next.equals(previous);
++        return !next.equals(previous) && (next.dimension() != null || previous.dimension() != null);
 +    }
 +
 +    private static void sendQuery(final UserConnection user, final int handle) {
@@ -325,46 +338,40 @@ index 0000000000000000000000000000000000000000..0f678b640a49af22853f7a851a4dbbd9
 +        request.scheduleSendToServer(BedrockProtocol.class);
 +    }
 +
-+    private record Record(boolean valid, GlobalBlockPosition position) {
++    private record Record(int x, int y, int z, Dimension dimension) {
 +
-+        private static final Record PENDING = new Record(false, null);
-+        private static final Record INVALID = new Record(false, null);
++        private static final Record PENDING = new Record(0, 0, 0, null);
 +
 +        GlobalBlockPosition target() {
-+            return this.valid ? this.position : null;
++            return this.dimension == null ? null : new GlobalBlockPosition(this.dimension.getKey(), this.x, this.y, this.z);
 +        }
 +
-+        /** Native records ignore an update whose version is not 1. */
 +        static Record fromTag(final CompoundTag data, final Record previous) {
-+            if (data == null || !(data.get("version") instanceof NumberTag version) || version.asByte() != RECORD_VERSION) {
++            if (data == null || !(data.get("version") instanceof ByteTag version) || version.asByte() != RECORD_VERSION) {
 +                return previous;
 +            }
-+            final int[] position = new int[3];
-+            if (data.get("pos") instanceof ListTag<?> list) {
-+                for (int i = 0; i < Math.min(3, list.size()); i++) {
-+                    final Tag entry = list.get(i);
-+                    if (entry instanceof IntTag value) {
-+                        position[i] = value.asInt();
-+                    }
-+                }
++            final int dimensionId = data.get("dim") instanceof IntTag dim ? dim.asInt() : 0;
++            final int status = data.get("status") instanceof ByteTag value ? value.asByte() : 0;
++            final Dimension dimension = status == STATUS_VALID ? Dimension.getByValue(dimensionId) : null;
++            // Only a list replaces the coordinates. Invalidation clears the target but retains its position.
++            if (!(data.get("pos") instanceof ListTag<?> list)) {
++                return new Record(previous.x(), previous.y(), previous.z(), dimension);
 +            }
-+            final int dimensionId = data.get("dim") instanceof NumberTag dim ? dim.asInt() : 0;
-+            final int status = data.get("status") instanceof NumberTag value ? value.asByte() : 0;
-+            final Dimension dimension = Dimension.getByValue(dimensionId);
-+            if (status != STATUS_VALID || dimension == null) {
-+                return INVALID;
-+            }
-+            return new Record(true, new GlobalBlockPosition(dimension.getKey(), position[0], position[1], position[2]));
++            return new Record(coordinate(list, 0), coordinate(list, 1), coordinate(list, 2), dimension);
++        }
++
++        private static int coordinate(final ListTag<?> list, final int index) {
++            return list.size() > index && list.get(index) instanceof IntTag value ? value.asInt() : 0;
 +        }
 +    }
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/PositionTrackingStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/PositionTrackingStorageTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f238feb38566f7c9f59f2842ee5cf870822bfef8
+index 0000000000000000000000000000000000000000..5ee3246a62de35bcbb34bcccbffe8886e3025994
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/PositionTrackingStorageTest.java
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,151 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -406,6 +413,40 @@ index 0000000000000000000000000000000000000000..f238feb38566f7c9f59f2842ee5cf870
 +
 +    private final List<Integer> requests = new ArrayList<>();
 +    private final PositionTrackingStorage storage = new PositionTrackingStorage(null, this.requests::add);
++
++    @Test
++    void updateWithoutCoordinatesReusesTheLastPositionAfterInvalidation() {
++        this.storage.tracker(7);
++        this.storage.handleBroadcast(UPDATE, 7, record(1, 0, 12, 64, 34, 2));
++        this.storage.handleBroadcast(DESTROY, 7, new CompoundTag());
++        final CompoundTag data = record(1, 0, 0, 0, 0, 1);
++        data.remove("pos");
++        assertTrue(this.storage.handleBroadcast(UPDATE, 7, data));
++        assertEquals(new GlobalBlockPosition("minecraft:the_nether", 12, 64, 34), this.storage.tracker(7).position());
++    }
++
++    @Test
++    void zeroHandleNeverQueriesOrAcquiresTarget() {
++        assertNull(this.storage.tracker(0).position());
++        assertTrue(this.requests.isEmpty());
++        assertFalse(this.storage.handleBroadcast(UPDATE, 0, record(1, 0, 1, 2, 3, 0)));
++        assertNull(this.storage.tracker(0).position());
++    }
++
++    @Test
++    void wrongNumericTagTypesCannotRedirectOrInvalidateTheCompass() {
++        this.storage.tracker(7);
++        final CompoundTag data = record(1, 0, 12, 64, 34, 2);
++        data.putInt("version", 1);
++        assertFalse(this.storage.handleBroadcast(UPDATE, 7, data));
++        assertNull(this.storage.tracker(7).position());
++
++        data.put("version", new ByteTag((byte) 1));
++        data.put("dim", new ByteTag((byte) 2));
++        data.putInt("status", 2);
++        assertTrue(this.storage.handleBroadcast(UPDATE, 7, data));
++        assertEquals(new GlobalBlockPosition("minecraft:overworld", 12, 64, 34), this.storage.tracker(7).position());
++    }
 +
 +    @Test
 +    void unknownHandleIsQueriedOnceAndSpinsUntilResolved() {

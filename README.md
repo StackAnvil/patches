@@ -89,7 +89,7 @@ bun run pr check viabedrock
 bun run stack sync viabedrock
 ```
 
-When an upstream PR is ready, add a non-empty `.pr.md` file beside the first upstreamable patch, using the same base filename. `bun run pr body <project>` combines that file with the patch commit description. A maintainer can use `bun run pr sync <project>` to update the StackAnvil fork branch and open or update the single draft PR. It checks both descriptions before pushing.
+When an upstream PR is ready, add a non-empty `.pr.md` file beside the first upstreamable patch, using the same base filename. `bun run pr body <project>` combines that file with the patch commit description. A maintainer can run `bun run pr sync <project>` to check both descriptions, push the StackAnvil fork branch, and open the PR for review or update the existing PR.
 The sync command adds the project's default PR assignees when your GitHub account has access. Run `bun run pr assign <project>` to update assignees without pushing the branch.
 
 ## Builds and licenses

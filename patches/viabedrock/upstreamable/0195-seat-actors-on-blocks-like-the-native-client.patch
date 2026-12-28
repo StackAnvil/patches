@@ -49,12 +49,28 @@ whole component for serialization (0x140bb77e0, 0x140bbe650,
 0x143aa0af0, 0x143ab1810) or use only the block position (0x14b3533b0).
 The seat rotation lock that does clamp riders uses actor data 57/58/60
 on actors riding other actors, not block seats. So the limit and emote
-stay unused. The
-seat function also calls 0x140bab930 first, which was not identified.
-It also resets fall distance and the local replay history, which have
-no Java client state.
+stay unused.
+
+In 1.26.70.3 the block seat handler at 0x143ef3b80 delegates to
+0x144014bd0. It checks PassengerComponent (0x98e40c0e) through
+0x141bb26c0 and calls 0x141bc0c60 when riding before applying the
+block seat. Clear the rider's current and pending links before
+moving it. Update Java's old passenger list first so the previous
+mount cannot override the seat. A later explicit ride still wins.
+
+After assigning the seat, 0x144015040 clears fall distance and
+0x14401510d resets ReplayStateComponent via 0x143c2d150. Drop
+retained player prediction frames so corrections cannot restore a
+pre-seat position. Ignore non-finite offsets and yaw before updating
+a mount, its history or the Java position, including on spawn.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Bedrock 1.26.70.3 clears interpolation at 0x144014bd0. In a Java 26.4.1
+replay, a sheep moving from x=2.5 to -1.5 still crossed x=1.167 and
+-0.167 on two successive ticks. Send the position sync first, then
+identify its actor by UUID for clients that can finish it immediately.
+Leave the stock Java path unchanged for everyone else.
 
 diff --git a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
 index f7c057d779a792257150b46b82e60f9f930c052d..30cbd966105efcd4d130e34f297f4389d19f6f4a 100644
@@ -95,26 +111,26 @@ index 1cad646bdf19a56a990aa9950b9bb590ed4a1e3f..ddb508177f842f6f71238600febfc694
          HudVisibilityPackets.register(this);
          FogPackets.register(this);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index 9ce315a3d58f7d8a9084060ccbc941ce1568962a..df237f18167a42659c7ad7b8944da6555874f580 100644
+index 967b7f12da363d92f216a98c56c5ae0ac154b5b5..16d0db48bd384f4c907f1db9826a7964de1c036d 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-@@ -196,7 +196,7 @@ public final class EntityPackets {
+@@ -197,7 +197,7 @@ public final class EntityPackets {
              final EntityData[] entityData = wrapper.read(BedrockTypes.ENTITY_DATA_ARRAY); // entity data
              final EntityProperties entityProperties = wrapper.read(BedrockTypes.ENTITY_PROPERTIES); // entity properties
              final EntityLink[] links = wrapper.read(BedrockTypes.ENTITY_LINK_ARRAY); // entity links
 -            wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of blocks
-+            final PassengerOfBlocks seat = wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of blocks
++            final PassengerOfBlocks seat = PassengerOfBlockPackets.readSeat(wrapper); // passenger of blocks
  
              final Entity entity;
              final EntityTypes26_4 javaEntityType = BedrockProtocol.MAPPINGS.getBedrockToJavaEntities().get(type);
-@@ -224,14 +224,22 @@ public final class EntityPackets {
+@@ -225,14 +225,22 @@ public final class EntityPackets {
              }
              entity.setPosition(position);
              entity.setRotation(rotation);
 +            final Position3f velocity;
 +            if (seat != null) {
 +                // The native client seats the actor right after creating it, which also stops its motion.
-+                PassengerOfBlockPackets.seat(entity, seat);
++                PassengerOfBlockPackets.seat(entityTracker, entity, seat);
 +                velocity = Position3f.ZERO;
 +            } else {
 +                velocity = motion;
@@ -134,7 +150,7 @@ index 9ce315a3d58f7d8a9084060ccbc941ce1568962a..df237f18167a42659c7ad7b8944da655
              wrapper.write(Types.BYTE, MathUtil.float2Byte(entity.javaRotation().y())); // yaw
              wrapper.write(Types.BYTE, MathUtil.float2Byte(entity.javaRotation().z())); // head yaw
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
-index 1eb1ab2d2ab05061902996eb1ae29101aed18edc..4224f530ab9706e590ae0191209ee4a4ea6b743c 100644
+index 47f75611779941dd8561eb13e193cb1c94ed0563..61d995a55779be260854bbc6bcee337e9a639bc1 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
 @@ -48,6 +48,7 @@ import net.raphimc.viabedrock.protocol.model.BedrockItem;
@@ -145,16 +161,16 @@ index 1eb1ab2d2ab05061902996eb1ae29101aed18edc..4224f530ab9706e590ae0191209ee4a4
  import net.raphimc.viabedrock.protocol.model.Position3f;
  import net.raphimc.viabedrock.protocol.model.SkinData;
  import net.raphimc.viabedrock.protocol.provider.SkinProvider;
-@@ -108,7 +109,7 @@ public final class OtherPlayerPackets {
+@@ -103,7 +104,7 @@ public final class OtherPlayerPackets {
                  return;
              }
              final EntityLink[] links = wrapper.read(BedrockTypes.ENTITY_LINK_ARRAY); // entity links
 -            wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of blocks
-+            final PassengerOfBlocks seat = wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of blocks
++            final PassengerOfBlocks seat = PassengerOfBlockPackets.readSeat(wrapper); // passenger of blocks
              final String deviceId = wrapper.read(BedrockTypes.STRING); // device id
              final int buildPlatform = wrapper.read(BedrockTypes.INT_LE); // build platform
  
-@@ -119,6 +120,17 @@ public final class OtherPlayerPackets {
+@@ -114,6 +115,17 @@ public final class OtherPlayerPackets {
              // AddPlayer does not seed the separate absolute/delta actor movement cache.
              entity.retainSpatialUpdate(Position3f.ZERO, Position3f.ZERO,
                      entity.lastReceivedMovementFlags(), entity.lastReceivedInterpolationTicks());
@@ -162,7 +178,7 @@ index 1eb1ab2d2ab05061902996eb1ae29101aed18edc..4224f530ab9706e590ae0191209ee4a4
 +            final Position3f velocity;
 +            if (seat != null) {
 +                // The native client seats the player right after creating it, which also stops its motion.
-+                PassengerOfBlockPackets.seat(entity, seat);
++                PassengerOfBlockPackets.seat(entityTracker, entity, seat);
 +                javaPosition = entity.javaPosition();
 +                velocity = Position3f.ZERO;
 +            } else {
@@ -172,7 +188,7 @@ index 1eb1ab2d2ab05061902996eb1ae29101aed18edc..4224f530ab9706e590ae0191209ee4a4
              entity.updateName(username);
              wrapper.user().get(PlayerListStorage.class).setGameType(uuid, abilities.entityUniqueId(), gameType);
  
-@@ -138,13 +150,13 @@ public final class OtherPlayerPackets {
+@@ -133,13 +145,13 @@ public final class OtherPlayerPackets {
              wrapper.write(Types.VAR_INT, entity.javaId()); // entity id
              wrapper.write(Types.UUID, uuid); // uuid
              wrapper.write(Types.VAR_INT, EntityTypes26_4.PLAYER.getId()); // type id
@@ -195,10 +211,10 @@ index 1eb1ab2d2ab05061902996eb1ae29101aed18edc..4224f530ab9706e590ae0191209ee4a4
              wrapper.cancel();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fd126d38020f2156f552b3898668debd5869f8fd
+index 0000000000000000000000000000000000000000..0873fa86bab05d3457d5ef82f7184a5c916d2306
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPackets.java
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,130 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -218,6 +234,7 @@ index 0000000000000000000000000000000000000000..fd126d38020f2156f552b3898668debd
 + */
 +package net.raphimc.viabedrock.protocol.packet;
 +
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import net.raphimc.viabedrock.api.model.entity.Entity;
@@ -227,7 +244,9 @@ index 0000000000000000000000000000000000000000..fd126d38020f2156f552b3898668debd
 +import net.raphimc.viabedrock.protocol.data.enums.java.Relative;
 +import net.raphimc.viabedrock.protocol.model.PassengerOfBlocks;
 +import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +
 +/**
@@ -237,6 +256,7 @@ index 0000000000000000000000000000000000000000..fd126d38020f2156f552b3898668debd
 + */
 +public final class PassengerOfBlockPackets {
 +
++    private static final String BLOCK_SEAT = "viabedrock:block_seat";
 +    private static final int INTERPOLATION_STEP_TICKS = 3;
 +
 +    private PassengerOfBlockPackets() {
@@ -246,16 +266,21 @@ index 0000000000000000000000000000000000000000..fd126d38020f2156f552b3898668debd
 +        protocol.registerClientbound(ClientboundBedrockPackets.SET_PASSENGER_OF_BLOCK, ClientboundPackets26_4.ENTITY_POSITION_SYNC, wrapper -> {
 +            final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
 +            final long passengerUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // passenger
-+            final PassengerOfBlocks seat = wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS); // passenger of block data
++            final PassengerOfBlocks seat = readSeat(wrapper); // passenger of block data
 +
 +            final Entity entity = entityTracker.getEntityByUid(passengerUniqueId);
 +            if (seat == null || entity == null) {
 +                wrapper.cancel();
 +                return;
 +            }
-+            seat(entity, seat);
++            seat(entityTracker, entity, seat);
++            InteractionPackets.sendPassengerUpdates(wrapper, entityTracker);
 +
 +            if (entity == entityTracker.getClientPlayer()) {
++                final PlayerPredictionStorage predictions = wrapper.user().get(PlayerPredictionStorage.class);
++                if (predictions != null) {
++                    predictions.clearHistory();
++                }
 +                wrapper.setPacketType(ClientboundPackets26_4.PLAYER_POSITION);
 +                entityTracker.getClientPlayer().writePlayerPositionPacketToClient(wrapper, Relative.NONE, true);
 +                return;
@@ -277,11 +302,34 @@ index 0000000000000000000000000000000000000000..fd126d38020f2156f552b3898668debd
 +            wrapper.write(Types.BOOLEAN, entity.isOnGround()); // on ground
 +            PacketFactory.sendJavaRotateHead(wrapper.user(), entity);
 +            PacketFactory.sendJavaEntityMotion(wrapper.user(), entity, Position3f.ZERO);
++
++            // Java interpolates even a single position step. Let the add-on finish this exact move before the next tick.
++            final ChannelStorage channels = wrapper.user().get(ChannelStorage.class);
++            if (channels != null && channels.hasChannel(BLOCK_SEAT)) {
++                wrapper.send(BedrockProtocol.class);
++                wrapper.clearPacket();
++                wrapper.setPacketType(ClientboundPackets26_4.CUSTOM_PAYLOAD);
++                wrapper.write(Types.STRING, BLOCK_SEAT);
++                wrapper.write(Types.UUID, entity.javaUuid());
++            }
 +        });
 +    }
 +
++    static PassengerOfBlocks readSeat(final PacketWrapper wrapper) {
++        final PassengerOfBlocks seat = wrapper.read(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS);
++        if (seat == null) {
++            return null;
++        }
++        final Position3f offset = seat.offset();
++        if (!Float.isFinite(offset.x()) || !Float.isFinite(offset.y()) || !Float.isFinite(offset.z()) || !Float.isFinite(seat.rotation())) {
++            return null;
++        }
++        return seat;
++    }
++
 +    /** Applies the actor state that the native client sets when the actor starts riding the block. */
-+    public static void seat(final Entity entity, final PassengerOfBlocks seat) {
++    public static void seat(final EntityTracker entityTracker, final Entity entity, final PassengerOfBlocks seat) {
++        entityTracker.detachForBlockSeat(entity);
 +        entity.setRotation(rotation(entity.rotation(), seat));
 +        entity.setPosition(position(seat));
 +    }
@@ -309,12 +357,38 @@ index 06514dfb03ca4b6658ca99dc8c331168b9057764..557a3b6be7346d552fc84f7cae029b3e
          protocol.cancelClientbound(ClientboundBedrockPackets.PLAY_AUDIO_CONTENT); // Signed audio content requires the Bedrock content service
          protocol.cancelClientbound(ClientboundBedrockPackets.SET_HEALTH); // Seems to do nothing meaningful
          protocol.cancelClientbound(ClientboundBedrockPackets.GUI_DATA_PICK_ITEM); // Java shows the selected item name when the hotbar slot changes
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
+index fe675744e5ec09cca1dde0f204ff2d3ff35d3e74..67e7c2b5f0b87182499ceb4945b7c865861606cb 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/EntityTracker.java
+@@ -205,6 +205,21 @@ public class EntityTracker extends StoredObject {
+                 || link.toEntityUniqueId() == uniqueId);
+     }
+ 
++    /** A block seat supersedes the rider's link without requesting a vehicle exit or moving its other passengers. */
++    public void detachForBlockSeat(final Entity passenger) {
++        this.pendingEntityLinks.remove(passenger.uniqueId());
++        if (passenger.mountEntityRuntimeId() == -1) {
++            return;
++        }
++
++        final Entity vehicle = this.getEntityByRid(passenger.mountEntityRuntimeId());
++        if (vehicle != null) {
++            vehicle.removePassenger(passenger.uniqueId());
++            this.passengerUpdates.add(vehicle.uniqueId());
++        }
++        passenger.setMountEntityRuntimeId(-1);
++    }
++
+     public void applyEntityLink(final EntityLink link) {
+         if (link.type() == null) {
+             return;
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..b257ff7c76c1b6a75ebae5b2fd0f75414f495105
+index 0000000000000000000000000000000000000000..5374fd229136218700f15f55b5825b0b86439af2
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PassengerOfBlockPacketsTest.java
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,255 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -350,14 +424,20 @@ index 0000000000000000000000000000000000000000..b257ff7c76c1b6a75ebae5b2fd0f7541
 +import net.raphimc.viabedrock.api.util.PacketFactory;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.PlayerActionPacketFactory;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ActorLinkType;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PassengerOfBlockArguments_EmoteType;
 +import net.raphimc.viabedrock.protocol.data.enums.java.Relative;
++import net.raphimc.viabedrock.protocol.model.EntityLink;
 +import net.raphimc.viabedrock.protocol.model.PassengerOfBlocks;
 +import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
 +import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.PlayerPredictionStorage;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
 +
++import java.util.List;
 +import java.util.UUID;
 +
 +import static org.junit.jupiter.api.Assertions.*;
@@ -408,6 +488,24 @@ index 0000000000000000000000000000000000000000..b257ff7c76c1b6a75ebae5b2fd0f7541
 +    }
 +
 +    @Test
++    void invalidSeatCoordinatesCannotDetachOrMoveTheRider() throws Exception {
++        final var context = new Context();
++        final Entity actor = new Entity(context.user, UNIQUE_ID, 3, "minecraft:pig", 41, UUID.randomUUID(), EntityTypes26_4.PIG);
++        actor.setPosition(new Position3f(1, 2, 3));
++        when(context.tracker.getEntityByUid(UNIQUE_ID)).thenReturn(actor);
++
++        try (var packets = mockStatic(PacketFactory.class)) {
++            assertNull(context.translate(new PassengerOfBlocks(SEAT.position(), new Position3f(Float.NaN, 0, 0),
++                    SEAT.rotation(), SEAT.rotationLimit(), SEAT.emote())));
++            assertNull(context.translate(new PassengerOfBlocks(SEAT.position(), SEAT.offset(),
++                    Float.POSITIVE_INFINITY, SEAT.rotationLimit(), SEAT.emote())));
++            verify(context.tracker, never()).detachForBlockSeat(actor);
++            assertEquals(new Position3f(1, 2, 3), actor.position());
++            packets.verifyNoInteractions();
++        }
++    }
++
++    @Test
 +    void leavingTheSeatKeepsTheActorInPlace() throws Exception {
 +        final var context = new Context();
 +        final Entity actor = new Entity(context.user, UNIQUE_ID, 3, "minecraft:pig", 41, UUID.randomUUID(), EntityTypes26_4.PIG);
@@ -428,6 +526,11 @@ index 0000000000000000000000000000000000000000..b257ff7c76c1b6a75ebae5b2fd0f7541
 +        doNothing().when(player).writePlayerPositionPacketToClient(any(), any(), anyBoolean());
 +        when(context.tracker.getEntityByUid(UNIQUE_ID)).thenReturn(player);
 +        when(context.tracker.getClientPlayer()).thenReturn(player);
++        final var predictions = new PlayerPredictionStorage();
++        predictions.configureHistory(10);
++        predictions.remember(27, null);
++        when(context.user.get(PlayerPredictionStorage.class)).thenReturn(predictions);
++        assertTrue(predictions.acceptsCorrectionTick(27));
 +
 +        final ByteBuf output = context.translate(SEAT);
 +        try {
@@ -435,9 +538,66 @@ index 0000000000000000000000000000000000000000..b257ff7c76c1b6a75ebae5b2fd0f7541
 +        } finally {
 +            output.release();
 +        }
++        assertFalse(predictions.acceptsCorrectionTick(27));
 +        verify(player).setPosition(new Position3f(10.5F, 64.25F, -2.5F));
 +        verify(player).setRotation(new Position3f(15F, 270F, 270F));
 +        verify(player).writePlayerPositionPacketToClient(any(), same(Relative.NONE), eq(true));
++    }
++
++    @Test
++    void blockSeatSupersedesCurrentAndPendingRides() throws Exception {
++        final var context = new Context();
++        final var tracker = new EntityTracker(context.user);
++        when(context.user.get(EntityTracker.class)).thenReturn(tracker);
++        final var vehicle = tracker.addEntity(11, 101, "minecraft:pig", EntityTypes26_4.PIG);
++        final var passenger = tracker.addEntity(UNIQUE_ID, 102, "minecraft:pig", EntityTypes26_4.PIG);
++        final var other = tracker.addEntity(13, 103, "minecraft:pig", EntityTypes26_4.PIG);
++        tracker.applyEntityLink(new EntityLink(11, UNIQUE_ID, ActorLinkType.Riding, false, false, 0F));
++        tracker.applyEntityLink(new EntityLink(11, 13, ActorLinkType.Passenger, false, false, 0F));
++        tracker.drainPassengerUpdates();
++        tracker.applyEntityLink(new EntityLink(12, UNIQUE_ID, ActorLinkType.Riding, false, false, 0F));
++
++        try (var packets = mockStatic(PacketFactory.class);
++             var actions = mockStatic(PlayerActionPacketFactory.class)) {
++            context.translate(SEAT).release();
++            assertEquals(-1, passenger.mountEntityRuntimeId());
++            assertEquals(1, vehicle.passengers().size());
++            assertEquals(other.uniqueId(), vehicle.passengers().getFirst());
++            actions.verify(() -> PlayerActionPacketFactory.sendJavaSetPassengers(context.user, vehicle));
++        }
++        final var late = tracker.addEntity(12, 104, "minecraft:pig", EntityTypes26_4.PIG);
++        assertTrue(late.passengers().isEmpty());
++        assertEquals(-1, passenger.mountEntityRuntimeId());
++        assertEquals(101, other.mountEntityRuntimeId());
++    }
++
++    @Test
++    void negotiatedSeatSnapFollowsThePositionOfTheSameActor() throws Exception {
++        final var context = new Context();
++        final var actor = new Entity(context.user, UNIQUE_ID, 3, "minecraft:pig", 41, UUID.randomUUID(), EntityTypes26_4.PIG);
++        actor.setPosition(new Position3f(1, 2, 3));
++        actor.setRotation(new Position3f(-20F, 10F, 30F));
++        when(context.tracker.getEntityByUid(UNIQUE_ID)).thenReturn(actor);
++        final var channels = new ChannelStorage();
++        channels.addChannels(List.of("viabedrock:block_seat"));
++        when(context.user.get(ChannelStorage.class)).thenReturn(channels);
++        final var packet = spy(new PacketWrapperImpl(ClientboundBedrockPackets.SET_PASSENGER_OF_BLOCK, null, context.user));
++        packet.write(BedrockTypes.VAR_LONG, UNIQUE_ID);
++        packet.write(BedrockTypes.OPTIONAL_PASSENGER_OF_BLOCKS, SEAT);
++        packet.resetReader();
++        doAnswer(call -> {
++            assertEquals(ClientboundPackets26_4.ENTITY_POSITION_SYNC, packet.getPacketType());
++            assertEquals(41, packet.get(Types.VAR_INT, 0));
++            assertEquals(10.5D, packet.get(Types.DOUBLE, 0));
++            return null;
++        }).when(packet).send(BedrockProtocol.class);
++        try (var packets = mockStatic(PacketFactory.class)) {
++            context.protocol.translate(packet);
++        }
++        verify(packet).send(BedrockProtocol.class);
++        assertEquals(ClientboundPackets26_4.CUSTOM_PAYLOAD, packet.getPacketType());
++        assertEquals("viabedrock:block_seat", packet.get(Types.STRING, 0));
++        assertEquals(actor.javaUuid(), packet.get(Types.UUID, 0));
 +    }
 +
 +    private static final class Context {

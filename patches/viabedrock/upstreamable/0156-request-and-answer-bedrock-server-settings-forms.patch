@@ -55,6 +55,29 @@ builder and its custom input decoding.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
+Packet 310 uses screen mask 0x40000 in Bedrock 1.26.70.3 at
+0x1479f9dc0. The regular form path at 0x140ef80dd and settings path
+at 0x14159a20b pass different flags to the shared controller. A Java
+CLEAR_DIALOG sent without an outstanding modal form dismissed an
+edited server settings form and lost the reply for ID 114. Only
+forward the close when it answers a modal form.
+
+Use one response path for normal and settings form controls. A stale
+button index previously reached the server and a nonnumeric selection
+could throw after clearing the active form. Reject missing or invalid
+button choices, out-of-range options and nonfinite slider values. Send
+the same UserClosed cancellation used for invalid action text instead
+of inventing a choice. Preserve valid input values and defaults.
+
+The 1.26.70.3 response paths at 0x1466217a0, 0x1466219e0 and
+0x1466227d0 submit an index, form values or a boolean respectively.
+
+In Bedrock 1.26.70.3 the controller at 0x1465c05f0 routes parser and
+validation failures through 0x14698bbe0. Show the translated error
+notice with gui.ok and keep the request ID active until dismissal.
+The close path at 0x1465c1270 cancels unloaded forms. Avoid copying
+untrusted form contents or parser exception text into client logs.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/ServerSettingsFormMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/ServerSettingsFormMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..871227b095fa0f58cf1573263c6b8a97b5b4ab5d
@@ -138,10 +161,10 @@ index 0000000000000000000000000000000000000000..871227b095fa0f58cf1573263c6b8a97
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java
-index bf3ee1b21ba931a54273cbd7cdce6e52f094f116..3640e0e97548ceccc9cc46e07def60f65a75fa5f 100644
+index bf3ee1b21ba931a54273cbd7cdce6e52f094f116..a9749ffe9cba2d875eca9515459cfa891826daaa 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/FormPackets.java
-@@ -27,6 +27,7 @@ import com.viaversion.viaversion.libs.gson.JsonPrimitive;
+@@ -27,9 +27,13 @@ import com.viaversion.viaversion.libs.gson.JsonPrimitive;
  import net.raphimc.viabedrock.api.resourcepack.ui.ServerFormUi;
  import net.raphimc.viabedrock.api.resourcepack.ui.FormText;
  import net.raphimc.viabedrock.api.model.NativeFormMessage;
@@ -149,7 +172,104 @@ index bf3ee1b21ba931a54273cbd7cdce6e52f094f116..3640e0e97548ceccc9cc46e07def60f6
  
  import com.viaversion.nbt.tag.CompoundTag;
  import com.viaversion.nbt.tag.ByteArrayTag;
-@@ -210,8 +211,13 @@ final class FormPackets {
++import com.viaversion.nbt.tag.ByteTag;
++import com.viaversion.nbt.tag.IntTag;
++import com.viaversion.nbt.tag.NumberTag;
+ import com.viaversion.nbt.tag.ListTag;
+ import com.viaversion.nbt.tag.StringTag;
+ import com.viaversion.viaversion.api.connection.UserConnection;
+@@ -63,7 +67,6 @@ import net.lenni0451.mcstructs_bedrock.forms.types.ActionForm;
+ import net.lenni0451.mcstructs_bedrock.forms.types.CustomForm;
+ import net.lenni0451.mcstructs_bedrock.forms.types.ModalForm;
+ import net.lenni0451.mcstructs_bedrock.text.utils.BedrockTextUtils;
+-import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.util.TextUtil;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+@@ -73,7 +76,6 @@ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+ import java.util.ArrayList;
+ import java.util.List;
+-import java.util.logging.Level;
+ 
+ final class FormPackets {
+ 
+@@ -107,21 +109,8 @@ final class FormPackets {
+         }
+ 
+         final ResourcePackStorage resourcePackStorage = wrapper.user().get(ResourcePackStorage.class);
+-        final Form form;
+-        try {
+-            form = FormSerializer.deserialize(FormText.resolve(JsonParser.parseString(data).getAsJsonObject(),
+-                    resourcePackStorage.getTexts()::translate).toString());
+-        } catch (final Throwable e) { // Bedrock client shows error modal form
+-            ViaBedrock.getPlatform()
+-                    .getLogger()
+-                    .log(
+-                            Level.WARNING,
+-                            "Error while deserializing form data: " + data,
+-                            e);
+-            wrapper.cancel();
+-            return;
+-        }
+-        form.setTranslator(resourcePackStorage.getTexts()::translate);
++        // A failed parse still owns this ID until the player dismisses the error notice.
++        final Form form = readForm(resourcePackStorage, data);
+         if (form instanceof ActionForm actionForm) {
+             // ActionForm does not propagate its translator to element labels.
+             for (final FormElement element : actionForm.getElements()) {
+@@ -130,6 +119,39 @@ final class FormPackets {
+         }
+         inventoryTracker.closeContainerForForm();
+         inventoryTracker.setCurrentForm(IntObjectPair.of(id, form));
++        writeForm(wrapper, id, form);
++    }
++
++    private static Form readForm(final ResourcePackStorage packs, final String data) {
++        final Form form;
++        try {
++            form = FormSerializer.deserialize(FormText.resolve(JsonParser.parseString(data).getAsJsonObject(),
++                    packs.getTexts()::translate).toString());
++        } catch (final Exception invalid) {
++            // A parser exception can include private form text. Keep it out of the log and the dialog.
++            return null;
++        }
++        if (form != null) {
++            form.setTranslator(packs.getTexts()::translate);
++        }
++        return form;
++    }
++
++    private static void writeForm(final PacketWrapper wrapper, final int id, final Form form) {
++        final InventoryTracker inventoryTracker = wrapper.user().get(InventoryTracker.class);
++        final ResourcePackStorage resourcePackStorage = wrapper.user().get(ResourcePackStorage.class);
++        if (form == null) {
++            final var texts = resourcePackStorage.getTexts();
++            final CompoundTag exit = new CompoundTag();
++            exit.putBoolean("exit", true);
++            final var action = new CustomAllAction(Identifier.of("viabedrock", "form/" + id), exit);
++            final var notice = new NoticeDialog(TextUtil.stringToTextComponent(texts.get("serverUI.errorTitle")),
++                    true, false, AfterAction.CLOSE, new ArrayList<>(), new ArrayList<>(),
++                    new ActionButton(new StringComponent(texts.get("gui.ok")), DIALOG_BUTTON_WIDTH, action));
++            addTextToDialog(wrapper.user(), notice, texts.translate("serverUI.errorDescription", "Expected a valid form object."));
++            writeDialog(wrapper, notice);
++            return;
++        }
+         final int context = ResourcePackStorage.nativeUiContext(wrapper.user(), NativeFormMessage.CHANNEL);
+         final boolean nativeCustom = form instanceof CustomForm && context != 0;
+         final JsonObject formData = JsonParser.parseString(FormSerializer.serialize(form)).getAsJsonObject();
+@@ -153,6 +175,10 @@ final class FormPackets {
+         final Dialog dialog = createFormDialog(wrapper.user(), id, form,
+                 presentation != null && !presentation.buttons().isEmpty() ? presentation : null);
+ 
++        writeDialog(wrapper, dialog);
++    }
++
++    private static void writeDialog(final PacketWrapper wrapper, final Dialog dialog) {
+         wrapper.write(
+                 Types.TRUSTED_COMPOUND_TAG_HOLDER,
+                 Holder.of(
+@@ -210,8 +236,13 @@ final class FormPackets {
  
      static Dialog createFormDialog(final UserConnection user, final int id, final Form form,
              final ServerFormUi.Presentation presentation) {
@@ -164,7 +284,7 @@ index bf3ee1b21ba931a54273cbd7cdce6e52f094f116..3640e0e97548ceccc9cc46e07def60f6
          final CompoundTag exitButtonAdditions = new CompoundTag();
          exitButtonAdditions.putBoolean("exit", true);
          final ActionButton exitButton =
-@@ -480,6 +486,128 @@ final class FormPackets {
+@@ -480,6 +511,192 @@ final class FormPackets {
          }
      }
  
@@ -182,23 +302,17 @@ index bf3ee1b21ba931a54273cbd7cdce6e52f094f116..3640e0e97548ceccc9cc46e07def60f6
 +            return;
 +        }
 +        final ResourcePackStorage resourcePackStorage = wrapper.user().get(ResourcePackStorage.class);
-+        final Form form;
-+        try {
-+            form = FormSerializer.deserialize(FormText.resolve(JsonParser.parseString(data).getAsJsonObject(),
-+                    resourcePackStorage.getTexts()::translate).toString());
-+        } catch (final Throwable e) {
-+            ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Error while deserializing server settings form: " + data, e);
++        final Form form = readForm(resourcePackStorage, data);
++        if (!(form instanceof CustomForm customForm)) {
 +            wrapper.cancel();
 +            return;
 +        }
 +        final String formInputs = FormSerializer.serialize(form);
-+        if (!(form instanceof CustomForm customForm)
-+                || formInputs.getBytes(StandardCharsets.UTF_8).length > NativeFormMessage.MAX_PAYLOAD_BYTES
++        if (formInputs.getBytes(StandardCharsets.UTF_8).length > NativeFormMessage.MAX_PAYLOAD_BYTES
 +                || !settings.receive(id, customForm)) {
 +            wrapper.cancel();
 +            return;
 +        }
-+        customForm.setTranslator(resourcePackStorage.getTexts()::translate);
 +        wrapper.write(Types.STRING, ServerSettingsFormMessage.CHANNEL);
 +        wrapper.write(ServerSettingsFormMessage.TYPE, new ServerSettingsFormMessage(
 +                resourcePackStorage.getUiContextGeneration(), id, formInputs));
@@ -246,11 +360,10 @@ index bf3ee1b21ba931a54273cbd7cdce6e52f094f116..3640e0e97548ceccc9cc46e07def60f6
 +            return true;
 +        }
 +        settings.close();
-+        if (payload.getBoolean("closed", false)) {
++        if (payload.getBoolean("closed", false) || !applyCustomInputs(form, payload)) {
 +            sendFormCancel(wrapper.user(), formId);
 +            return true;
 +        }
-+        applyCustomInputs(form, payload);
 +        final PacketWrapper response = PacketWrapper.create(ServerboundBedrockPackets.MODAL_FORM_RESPONSE, wrapper.user());
 +        response.write(BedrockTypes.UNSIGNED_VAR_INT, formId); // id
 +        response.write(Types.BOOLEAN, true); // has response
@@ -269,24 +382,95 @@ index bf3ee1b21ba931a54273cbd7cdce6e52f094f116..3640e0e97548ceccc9cc46e07def60f6
 +        response.sendToServer(BedrockProtocol.class);
 +    }
 +
-+    static void applyCustomInputs(final CustomForm customForm, final CompoundTag payload) {
-+        for (int elementIndex = 0; elementIndex < customForm.getElements().length; elementIndex++) {
-+            final String inputKey = String.valueOf(elementIndex);
-+            if (!payload.contains(inputKey)) {
++    /** Treat a malformed submission like a dismissed form. Never infer the first button from an absent choice. */
++    static String modalResponse(final Form form, final CompoundTag payload, final List<Integer> textLimits) {
++        if (payload == null || payload.getBoolean("exit", false)) {
++            return null;
++        }
++        if (form instanceof ActionForm && payload.contains("text_values")) {
++            return actionTextResponse(payload, textLimits);
++        }
++        if (form instanceof CustomForm custom) {
++            return applyCustomInputs(custom, payload) ? formResponse(custom) : null;
++        }
++        if (!(payload.get("button_id") instanceof IntTag selected) || selected.asInt() < 0) {
++            return null;
++        }
++        final int index = selected.asInt();
++        if (form instanceof ModalForm modal) {
++            if (index > 1) {
++                return null;
++            }
++            modal.setClickedButton(index);
++        } else if (form instanceof ActionForm action) {
++            int buttons = 0;
++            for (FormElement element : action.getElements()) {
++                if (element instanceof ButtonFormElement) {
++                    buttons++;
++                }
++            }
++            if (index >= buttons) {
++                return null;
++            }
++            action.setClickedButton(index);
++        } else {
++            return null;
++        }
++        return formResponse(form);
++    }
++
++    private static boolean applyCustomInputs(final CustomForm customForm, final CompoundTag payload) {
++        final FormElement[] elements = customForm.getElements();
++        for (int i = 0; i < elements.length; i++) {
++            final String key = String.valueOf(i);
++            if (!payload.contains(key)) {
 +                continue;
 +            }
-+            final FormElement element = customForm.getElements()[elementIndex];
++            final FormElement element = elements[i];
 +            if (element instanceof CheckboxFormElement checkbox) {
-+                checkbox.setChecked(payload.getBoolean(inputKey));
++                if (!(payload.get(key) instanceof ByteTag)) {
++                    return false;
++                }
++                checkbox.setChecked(payload.getBoolean(key));
 +            } else if (element instanceof DropdownFormElement dropdown) {
-+                dropdown.setSelected(Integer.parseInt(payload.getString(inputKey)));
++                final int choice = optionIndex(payload, key);
++                if (choice < 0 || choice >= dropdown.getOptions().length) {
++                    return false;
++                }
++                dropdown.setSelected(choice);
 +            } else if (element instanceof SliderFormElement slider) {
-+                slider.setCurrent(payload.getFloat(inputKey));
++                if (!(payload.get(key) instanceof NumberTag number)) {
++                    return false;
++                }
++                final float value = number.asFloat();
++                if (!Float.isFinite(value) || value < slider.getMin() || value > slider.getMax()) {
++                    return false;
++                }
++                slider.setCurrent(value);
 +            } else if (element instanceof StepSliderFormElement stepSlider) {
-+                stepSlider.setSelected(Integer.parseInt(payload.getString(inputKey)));
++                final int choice = optionIndex(payload, key);
++                if (choice < 0 || choice >= stepSlider.getSteps().length) {
++                    return false;
++                }
++                stepSlider.setSelected(choice);
 +            } else if (element instanceof TextFieldFormElement textField) {
-+                textField.setValue(payload.getString(inputKey));
++                if (!(payload.get(key) instanceof StringTag text)) {
++                    return false;
++                }
++                textField.setValue(text.getValue());
 +            }
++        }
++        return true;
++    }
++
++    private static int optionIndex(final CompoundTag payload, final String key) {
++        if (!(payload.get(key) instanceof StringTag choice)) {
++            return -1;
++        }
++        try {
++            return Integer.parseInt(choice.getValue());
++        } catch (final NumberFormatException ignored) {
++            return -1;
 +        }
 +    }
 +
@@ -294,10 +478,21 @@ index bf3ee1b21ba931a54273cbd7cdce6e52f094f116..3640e0e97548ceccc9cc46e07def60f6
       * Native clients write a whole-number slider value without a fraction, such as {@code 6}. The forms library
       * serializes the Java float as {@code 6.0}, which servers that compare or parse the raw value can reject.
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index 4e9133c9e923734bab1d0a81fe05238417580b7f..80cd54b20056b800909b3809038ddce90001e13b 100644
+index 4e9133c9e923734bab1d0a81fe05238417580b7f..293b7585ad487a8187264ed1c0c7bea463016f38 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-@@ -232,6 +232,8 @@ public final class InventoryPackets {
+@@ -39,10 +39,8 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets
+ import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
+ import io.netty.buffer.ByteBufUtil;
+ import net.lenni0451.mcstructs_bedrock.forms.Form;
+-import net.lenni0451.mcstructs_bedrock.forms.elements.*;
+ import net.lenni0451.mcstructs_bedrock.forms.types.ActionForm;
+ import net.lenni0451.mcstructs_bedrock.forms.types.CustomForm;
+-import net.lenni0451.mcstructs_bedrock.forms.types.ModalForm;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.CommandBlockOpen;
+ import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
+@@ -232,11 +230,16 @@ public final class InventoryPackets {
                  ClientboundBedrockPackets.MODAL_FORM_REQUEST,
                  ClientboundPackets26_4.SHOW_DIALOG,
                  FormPackets::handleModalFormRequest);
@@ -305,8 +500,18 @@ index 4e9133c9e923734bab1d0a81fe05238417580b7f..80cd54b20056b800909b3809038ddce9
 +                FormPackets::handleServerSettingsResponse);
          protocol.registerClientbound(ClientboundBedrockPackets.CLOSE_FORM, ClientboundPackets26_4.CLEAR_DIALOG, wrapper -> {
              final InventoryTracker inventoryTracker = wrapper.user().get(InventoryTracker.class);
-             if (inventoryTracker.getCurrentForm() != null) {
-@@ -362,6 +364,9 @@ public final class InventoryPackets {
+-            if (inventoryTracker.getCurrentForm() != null) {
+-                inventoryTracker.closeCurrentForm();
++            if (inventoryTracker.getCurrentForm() == null) {
++                // CLEAR_DIALOG would also dismiss an unrelated Java dialog, including the server settings editor.
++                wrapper.cancel();
++                return;
+             }
++            inventoryTracker.closeCurrentForm();
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.PLAYER_HOTBAR, ClientboundPackets26_4.SET_HELD_SLOT, wrapper -> {
+             final InventoryContainer inventoryContainer = wrapper.user().get(InventoryTracker.class).getInventoryContainer();
+@@ -362,6 +365,9 @@ public final class InventoryPackets {
              if (DataDrivenUiPackets.handleResponse(wrapper, id, payload)) {
                  return;
              }
@@ -316,10 +521,53 @@ index 4e9133c9e923734bab1d0a81fe05238417580b7f..80cd54b20056b800909b3809038ddce9
              final InventoryTracker inventoryTracker = wrapper.user().get(InventoryTracker.class);
              if (inventoryTracker.getCurrentForm() == null) {
                  wrapper.cancel();
-@@ -414,24 +419,7 @@ public final class InventoryPackets {
-             } else if (form instanceof ActionForm actionForm) {
-                 actionForm.setClickedButton(payload.getInt("button_id"));
-             } else if (form instanceof CustomForm customForm) {
+@@ -375,7 +381,7 @@ public final class InventoryPackets {
+                 return;
+             }
+ 
+-            if ((form instanceof CustomForm || form instanceof ActionForm) && payload.getBoolean("fallback", false)) {
++            if (payload != null && (form instanceof CustomForm || form instanceof ActionForm) && payload.getBoolean("fallback", false)) {
+                 inventoryTracker.setCurrentFormTextLimits(List.of());
+                 wrapper.cancel();
+                 final Dialog dialog = FormPackets.createFormDialog(wrapper.user(), formId, form, null);
+@@ -387,59 +393,16 @@ public final class InventoryPackets {
+             }
+             final List<Integer> textLimits = inventoryTracker.getCurrentFormTextLimits();
+             inventoryTracker.setCurrentForm(null);
+-            if (form instanceof ActionForm && payload.contains("text_values")) {
+-                // A native action form submits its authored text values as a JSON string array.
+-                final String response = FormPackets.actionTextResponse(payload, textLimits);
+-                wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, formId); // id
+-                wrapper.write(Types.BOOLEAN, response != null); // has response
+-                if (response != null) {
+-                    wrapper.write(BedrockTypes.STRING, response + '\n'); // response
+-                }
+-                wrapper.write(Types.BOOLEAN, response == null); // has cancel reason
+-                if (response == null) {
+-                    wrapper.write(Types.BYTE, (byte) ModalFormCancelReason.UserClosed.getValue()); // cancel reason
+-                }
+-                return;
++            final String response = FormPackets.modalResponse(form, payload, textLimits);
++            wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, formId); // id
++            wrapper.write(Types.BOOLEAN, response != null); // has response
++            if (response != null) {
++                wrapper.write(BedrockTypes.STRING, response + '\n'); // response
+             }
+-            if (payload.contains("exit") && payload.getBoolean("exit")) {
+-                wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, formId); // id
+-                wrapper.write(Types.BOOLEAN, false); // has response
+-                wrapper.write(Types.BOOLEAN, true); // has cancel reason
++            wrapper.write(Types.BOOLEAN, response == null); // has cancel reason
++            if (response == null) {
+                 wrapper.write(Types.BYTE, (byte) ModalFormCancelReason.UserClosed.getValue()); // cancel reason
+-                return;
+             }
+-
+-            if (form instanceof ModalForm modalForm) {
+-                modalForm.setClickedButton(payload.getInt("button_id"));
+-            } else if (form instanceof ActionForm actionForm) {
+-                actionForm.setClickedButton(payload.getInt("button_id"));
+-            } else if (form instanceof CustomForm customForm) {
 -                for (int elementIndex = 0; elementIndex < customForm.getElements().length; elementIndex++) {
 -                    final String inputKey = String.valueOf(elementIndex);
 -                    if (!payload.contains(inputKey)) {
@@ -338,10 +586,17 @@ index 4e9133c9e923734bab1d0a81fe05238417580b7f..80cd54b20056b800909b3809038ddce9
 -                        textField.setValue(payload.getString(inputKey));
 -                    }
 -                }
-+                FormPackets.applyCustomInputs(customForm, payload);
-             } else {
-                 throw new IllegalArgumentException("Unhandled form type: " + form.getClass().getSimpleName());
-             }
+-            } else {
+-                throw new IllegalArgumentException("Unhandled form type: " + form.getClass().getSimpleName());
+-            }
+-
+-            wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, formId); // id
+-            wrapper.write(Types.BOOLEAN, true); // has response
+-            wrapper.write(BedrockTypes.STRING, FormPackets.formResponse(form) + '\n'); // response
+-            wrapper.write(Types.BOOLEAN, false); // has cancel reason
+         });
+         protocol.registerServerbound(ServerboundPackets26_3.CONTAINER_CLOSE, ServerboundBedrockPackets.CONTAINER_CLOSE, new PacketHandlers() {
+             @Override
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ServerSettingsFormStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ServerSettingsFormStorage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..f6847cc25bb1fc67052a28ba4d78fa50f3eaf1bb
@@ -413,10 +668,10 @@ index 0000000000000000000000000000000000000000..f6847cc25bb1fc67052a28ba4d78fa50
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerSettingsFormTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerSettingsFormTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..238335344c75473a6a92caee156fdd3989a409ea
+index 0000000000000000000000000000000000000000..336c9b48f1ca2fc264490da92538a19e80bb99d5
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerSettingsFormTest.java
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,248 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -441,17 +696,30 @@ index 0000000000000000000000000000000000000000..238335344c75473a6a92caee156fdd39
 +import com.viaversion.viaversion.api.protocol.Protocol;
 +import com.viaversion.viaversion.api.protocol.packet.PacketType;
 +import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
 +import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.libs.fastutil.ints.IntObjectPair;
++import com.viaversion.viaversion.libs.mcstructs.converter.impl.v1_21_5.NbtConverter_v1_21_5;
++import com.viaversion.viaversion.libs.mcstructs.dialog.body.PlainMessageBody;
++import com.viaversion.viaversion.libs.mcstructs.dialog.impl.NoticeDialog;
++import com.viaversion.viaversion.libs.mcstructs.dialog.serializer.DialogSerializer;
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import io.netty.buffer.Unpooled;
++import net.lenni0451.mcstructs_bedrock.forms.serializer.FormSerializer;
 +import net.raphimc.viabedrock.api.model.ServerSettingsFormMessage;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ModalFormCancelReason;
 +import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
 +import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
 +import net.raphimc.viabedrock.protocol.storage.ServerSettingsFormStorage;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
 +
 +import java.util.ArrayList;
 +import java.util.List;
@@ -465,8 +733,14 @@ index 0000000000000000000000000000000000000000..238335344c75473a6a92caee156fdd39
 +    private static final String FORM = "{\"type\":\"custom_form\",\"title\":\"Server\",\"content\":[{\"type\":\"toggle\",\"text\":\"PvP\",\"default\":false}]}";
 +
 +    @Test
-+    void settingsScreenRequestsOneFormAndAnswersItOnceWithItsId() {
++    void settingsScreenSurvivesUnrelatedModalCloseAndAnswersOnceWithItsId() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        InventoryPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.CLOSE_FORM),
++                eq(ClientboundPackets26_4.CLEAR_DIALOG), handler.capture());
 +        final var user = mock(UserConnection.class);
++        when(user.get(InventoryTracker.class)).thenReturn(new InventoryTracker(user));
 +        final var settings = new ServerSettingsFormStorage();
 +        final var channels = mock(ChannelStorage.class);
 +        final var resources = mock(ResourcePackStorage.class, RETURNS_DEEP_STUBS);
@@ -494,6 +768,11 @@ index 0000000000000000000000000000000000000000..238335344c75473a6a92caee156fdd39
 +            assertEquals(new ServerSettingsFormMessage(3, 7, message.form()), message);
 +            assertNull(this.response(user, 8, FORM), "one settings screen shows one form");
 +
++            final var close = new PacketWrapperImpl(ClientboundBedrockPackets.CLOSE_FORM, null, user);
++            handler.getValue().handle(close);
++            assertTrue(close.isCancelled(), "clearing a Java dialog here would discard the settings edits");
++            assertTrue(sent.isEmpty());
++
 +            final var values = new CompoundTag();
 +            values.putBoolean("0", true);
 +            values.putBoolean("exit", true);
@@ -515,6 +794,111 @@ index 0000000000000000000000000000000000000000..238335344c75473a6a92caee156fdd39
 +            assertEquals(9, cancelled.get(BedrockTypes.UNSIGNED_VAR_INT, 0));
 +            assertTrue(cancelled.get(Types.BOOLEAN, 1));
 +            assertEquals((byte) ModalFormCancelReason.UserClosed.getValue(), cancelled.get(Types.BYTE, 0));
++        }
++    }
++
++    @Test
++    void customChoicesKeepTheirIndicesAndRejectNonfiniteSliderValues() throws Exception {
++        final var form = FormSerializer.deserialize("""
++                {"type":"custom_form","title":"Choices","content":[
++                  {"type":"dropdown","text":"Color","options":["Red","Blue"],"default":0},
++                  {"type":"step_slider","text":"Size","steps":["S","M","L"],"default":0},
++                  {"type":"slider","text":"Count","min":1,"max":10,"default":1,"step":1}
++                ]}
++                """);
++        final var values = new CompoundTag();
++        values.putString("0", "1");
++        values.putString("1", "2");
++        values.putFloat("2", 6F);
++        assertEquals("[1,2,6]", FormPackets.modalResponse(form, values, List.of()));
++        values.putFloat("2", Float.NaN);
++        assertNull(FormPackets.modalResponse(form, values, List.of()));
++        values.putFloat("2", 5F);
++        values.putString("1", "3");
++        assertNull(FormPackets.modalResponse(form, values, List.of()));
++    }
++
++    @Test
++    void invalidDocumentShowsNoticeAndCancelsOnlyItsOwnRequestOnDismissal() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        InventoryPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerServerbound(eq(ServerboundPackets26_3.CUSTOM_CLICK_ACTION),
++                eq(ServerboundBedrockPackets.MODAL_FORM_RESPONSE), handler.capture());
++        final var user = mock(UserConnection.class);
++        final var inventory = new InventoryTracker(user);
++        when(user.get(InventoryTracker.class)).thenReturn(inventory);
++        when(user.get(ResourcePackStorage.class)).thenReturn(new ResourcePackStorage(List.of()));
++        for (String invalid : List.of("{", "[]", "{\"type\":\"unknown\"}")) {
++            final var input = Unpooled.buffer();
++            try {
++                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(input, 17);
++                BedrockTypes.STRING.write(input, invalid);
++                final var request = new PacketWrapperImpl(100, input, user);
++                FormPackets.handleModalFormRequest(request);
++                assertFalse(request.isCancelled());
++                final var dialog = assertInstanceOf(NoticeDialog.class, DialogSerializer.V1_21_6.getDirectCodec().deserialize(
++                        NbtConverter_v1_21_5.INSTANCE, request.get(Types.TRUSTED_COMPOUND_TAG_HOLDER, 0).value()).get());
++                assertEquals("serverUI.errorTitle", dialog.getTitle().asUnformattedString());
++                assertEquals("serverUI.errorDescription", ((PlainMessageBody) dialog.getBody().getFirst()).getContents().asUnformattedString());
++                assertTrue(inventory.isFormBlocked());
++                final var exit = new CompoundTag();
++                exit.putBoolean("exit", true);
++                for (int id : List.of(16, 17, 17)) {
++                    final var click = new PacketWrapperImpl(0, null, user);
++                    click.write(Types.STRING, "viabedrock:form/" + id);
++                    click.write(Types.CUSTOM_CLICK_ACTION_TAG, exit);
++                    click.resetReader();
++                    final boolean expected = id == 17 && inventory.isFormBlocked();
++                    handler.getValue().handle(click);
++                    if (expected) {
++                        assertFalse(click.isCancelled());
++                        assertEquals(17, click.get(BedrockTypes.UNSIGNED_VAR_INT, 0));
++                        assertFalse(click.get(Types.BOOLEAN, 0));
++                        assertTrue(click.get(Types.BOOLEAN, 1));
++                        assertEquals((byte) ModalFormCancelReason.UserClosed.getValue(), click.get(Types.BYTE, 0));
++                    } else {
++                        assertTrue(click.isCancelled());
++                    }
++                    assertEquals(id == 16, inventory.isFormBlocked());
++                }
++            } finally {
++                input.release();
++            }
++        }
++    }
++
++    @Test
++    void malformedChoicesCancelOnceInsteadOfSelectingTheFirstButtonOrThrowing() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        InventoryPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerServerbound(eq(ServerboundPackets26_3.CUSTOM_CLICK_ACTION),
++                eq(ServerboundBedrockPackets.MODAL_FORM_RESPONSE), handler.capture());
++        final var user = mock(UserConnection.class);
++        final var inventory = new InventoryTracker(user);
++        when(user.get(InventoryTracker.class)).thenReturn(inventory);
++
++        final String action = """
++                {"type":"form","title":"Color","content":"","buttons":[{"text":"Red"}]}
++                """;
++        final String custom = """
++                {"type":"custom_form","title":"Color","content":[{"type":"dropdown","text":"Color","options":["Red","Blue"],"default":0}]}
++                """;
++        final var payload = new CompoundTag();
++        payload.putString("0", "broken");
++        payload.putInt("button_id", 1);
++        for (String source : List.of(action, custom)) {
++            inventory.setCurrentForm(IntObjectPair.of(8, FormSerializer.deserialize(source)));
++            final var packet = new PacketWrapperImpl(0, null, user);
++            packet.write(Types.STRING, "viabedrock:form/8");
++            packet.write(Types.CUSTOM_CLICK_ACTION_TAG, payload);
++            packet.resetReader();
++            handler.getValue().handle(packet);
++            assertFalse(packet.get(Types.BOOLEAN, 0));
++            assertTrue(packet.get(Types.BOOLEAN, 1));
++            assertEquals((byte) ModalFormCancelReason.UserClosed.getValue(), packet.get(Types.BYTE, 0));
++            assertNull(inventory.getCurrentForm());
 +        }
 +    }
 +
