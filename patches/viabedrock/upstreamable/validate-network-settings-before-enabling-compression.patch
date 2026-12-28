@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:56:09 +0100
+Subject: [PATCH] fix(login): validate network settings before enabling
+ compression
+
+Protocol 2259 requires all eleven bytes. Retail 1.26.70.3 reads the recovery profile separately from the throttle flag at 0x143ee2e40 and resets both throttle inputs when disabled. Decode those fields before changing the pipeline. Reject unknown compression algorithms instead of treating them as the uncompressed sentinel.
+
+Keep the negotiated values with the connection. Applying native SCTP recovery presets still depends on transport support. Check the big-endian network request across all login identity paths.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/LoginPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/LoginPackets.java
+index b0e263373ea8468014dbb50c3bbdfd58b08441c9..8fa881d9ba3a65aaf8e598f69ef8ceaec22ebb3d 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/LoginPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/LoginPackets.java
+@@ -38,11 +38,11 @@ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.AuthenticationType;
+-import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PacketCompressionAlgorithm;
+ import net.raphimc.viabedrock.protocol.provider.NettyPipelineProvider;
+ import net.raphimc.viabedrock.protocol.provider.SkinProvider;
+ import net.raphimc.viabedrock.protocol.storage.AuthData;
+ import net.raphimc.viabedrock.protocol.storage.HandshakeStorage;
++import net.raphimc.viabedrock.protocol.storage.NetworkSettingsStorage;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
+ import javax.crypto.KeyAgreement;
+@@ -63,10 +63,9 @@ public final class LoginPackets {
+             final HandshakeStorage handshakeStorage = wrapper.user().get(HandshakeStorage.class);
+             final AuthData authData = wrapper.user().get(AuthData.class);
+ 
+-            final int threshold = wrapper.read(BedrockTypes.UNSIGNED_SHORT_LE); // compression threshold
+-            final PacketCompressionAlgorithm algorithm = PacketCompressionAlgorithm.getByValue(wrapper.read(BedrockTypes.UNSIGNED_SHORT_LE), PacketCompressionAlgorithm.None); // compression algorithm
+-            Via.getManager().getProviders().get(NettyPipelineProvider.class).enableCompression(wrapper.user(), algorithm, threshold);
+-            wrapper.read(Types.BYTE); // SCTP Recovery Profile
++            final NetworkSettingsStorage settings = NetworkSettingsStorage.decode(wrapper.read(Types.REMAINING_BYTES));
++            wrapper.user().put(settings);
++            Via.getManager().getProviders().get(NettyPipelineProvider.class).enableCompression(wrapper.user(), settings.compressionAlgorithm(), settings.compressionThreshold());
+ 
+             boolean isSelfSigned;
+             try {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/NetworkSettingsStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/NetworkSettingsStorage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0a2a04bd33454ceed7d7d9508dc3bb0e521560c3
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/NetworkSettingsStorage.java
+@@ -0,0 +1,50 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PacketCompressionAlgorithm;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SctpRecoveryProfile;
++
++import java.nio.ByteBuffer;
++import java.nio.ByteOrder;
++
++public record NetworkSettingsStorage(int compressionThreshold, PacketCompressionAlgorithm compressionAlgorithm,
++                                     boolean throttleEnabled, int throttleThreshold, float throttleScalar,
++                                     SctpRecoveryProfile recoveryProfile) implements StorableObject {
++
++    public static NetworkSettingsStorage decode(final byte[] payload) {
++        if (payload.length != 11) {
++            throw new IllegalArgumentException("Expected 11 bytes of network settings, received " + payload.length);
++        }
++
++        final ByteBuffer input = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
++        final int threshold = Short.toUnsignedInt(input.getShort());
++        final PacketCompressionAlgorithm algorithm = PacketCompressionAlgorithm.getByValue(Short.toUnsignedInt(input.getShort()));
++        if (algorithm == null) {
++            throw new IllegalArgumentException("Unknown Bedrock compression algorithm");
++        }
++
++        final boolean enabled = input.get() != 0;
++        final int throttle = Byte.toUnsignedInt(input.get());
++        final float scalar = input.getFloat();
++        final SctpRecoveryProfile profile = SctpRecoveryProfile.getByValue(Byte.toUnsignedInt(input.get()));
++        return new NetworkSettingsStorage(threshold, algorithm, enabled, enabled ? throttle : 0, enabled ? scalar : 0F, profile);
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/LoginIdentityTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/LoginIdentityTest.java
+index 4628292c9bc3fef6f90f26f0fb7edb1b858a6844..813b79bf86dc76a25bb5bd3e8152c710356d01cf 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/LoginIdentityTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/LoginIdentityTest.java
+@@ -32,6 +32,8 @@ import io.netty.buffer.Unpooled;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.platform.ViaBedrockConfig;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ import net.raphimc.viabedrock.protocol.provider.SkinProvider;
+ import net.raphimc.viabedrock.protocol.storage.AuthData;
+ import net.raphimc.viabedrock.protocol.storage.HandshakeStorage;
+@@ -71,7 +73,7 @@ final class LoginIdentityTest {
+             Long clientRandomId = null;
+             for (final AuthData supplied : new AuthData[]{legacy, early, null}) {
+                 final var user = new UserConnectionImpl(null, true);
+-                user.put(new HandshakeStorage(2193, "127.0.0.1", 19132));
++                user.put(new HandshakeStorage(ProtocolConstants.BEDROCK_PROTOCOL_VERSION, "127.0.0.1", 19132));
+                 if (supplied != null) {
+                     user.put(supplied);
+                 }
+@@ -79,7 +81,18 @@ final class LoginIdentityTest {
+                 try {
+                     Types.STRING.write(input, username);
+                     Types.UUID.write(input, UUID.randomUUID());
+-                    protocol.transform(Direction.SERVERBOUND, State.LOGIN, new PacketWrapperImpl(ServerboundLoginPackets.HELLO, input, user));
++                    final var hello = new PacketWrapperImpl(ServerboundLoginPackets.HELLO, input, user);
++                    protocol.transform(Direction.SERVERBOUND, State.LOGIN, hello);
++                    assertSame(ServerboundBedrockPackets.REQUEST_NETWORK_SETTINGS, hello.getPacketType());
++                    final var request = Unpooled.buffer();
++                    try {
++                        hello.writeToBuffer(request);
++                        assertEquals(193, Types.VAR_INT.readPrimitive(request));
++                        assertEquals(ProtocolConstants.BEDROCK_PROTOCOL_VERSION, request.readInt());
++                        assertFalse(request.isReadable());
++                    } finally {
++                        request.release();
++                    }
+                     final AuthData actual = user.get(AuthData.class);
+                     if (supplied != null) {
+                         assertSame(supplied, actual);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/NetworkSettingsPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/NetworkSettingsPacketTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae2af1fc6962b9d1dbf770c5589e1843db879c9b
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/NetworkSettingsPacketTest.java
+@@ -0,0 +1,86 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.Via;
++import com.viaversion.viaversion.api.ViaManager;
++import com.viaversion.viaversion.api.platform.providers.ViaProviders;
++import com.viaversion.viaversion.api.protocol.ProtocolManager;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.connection.UserConnectionImpl;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PacketCompressionAlgorithm;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SctpRecoveryProfile;
++import net.raphimc.viabedrock.protocol.provider.NettyPipelineProvider;
++import net.raphimc.viabedrock.protocol.storage.NetworkSettingsStorage;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class NetworkSettingsPacketTest {
++
++    @Test
++    void recoveryProfileFollowsTheThrottleFieldsEvenWhenThrottlingIsDisabled() {
++        final byte[] settings = {(byte) 255, (byte) 255, 1, 0, 1, (byte) 200, 0, 0, 0, 63, 2};
++        assertEquals(new NetworkSettingsStorage(65535, PacketCompressionAlgorithm.Snappy, true, 200, 0.5F, SctpRecoveryProfile.Balanced),
++                NetworkSettingsStorage.decode(settings));
++
++        settings[4] = 0;
++        settings[10] = 1;
++        assertEquals(new NetworkSettingsStorage(65535, PacketCompressionAlgorithm.Snappy, false, 0, 0F, SctpRecoveryProfile.Fast),
++                NetworkSettingsStorage.decode(settings));
++        settings[10] = 0;
++        assertEquals(SctpRecoveryProfile.Default, NetworkSettingsStorage.decode(settings).recoveryProfile());
++    }
++
++    @Test
++    void missingRecoveryProfileDoesNotChangeTheCompressionPipeline() {
++        final var input = Unpooled.wrappedBuffer(new byte[]{1, 0, 0, 0, 1, 12, 0, 0, 0, 63});
++        final var pipeline = mock(NettyPipelineProvider.class);
++        final var manager = mock(ViaManager.class);
++        final var providers = new ViaProviders();
++        providers.register(NettyPipelineProvider.class, pipeline);
++        when(manager.getProviders()).thenReturn(providers);
++        when(manager.getProtocolManager()).thenReturn(mock(ProtocolManager.class));
++        try (var via = mockStatic(Via.class)) {
++            via.when(Via::getManager).thenReturn(manager);
++            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.NETWORK_SETTINGS, input, new UserConnectionImpl(null, true));
++            final var protocol = new TestProtocol();
++            assertThrows(IllegalArgumentException.class, () -> protocol.receive(packet));
++            verifyNoInteractions(pipeline);
++        } finally {
++            input.release();
++        }
++    }
++
++    private static final class TestProtocol extends BedrockProtocol {
++
++        private TestProtocol() {
++            LoginPackets.register(this);
++        }
++
++        private void receive(final PacketWrapperImpl packet) throws Exception {
++            this.clientboundMappings.mappedPacket(State.PLAY, packet.getId()).handler().handle(packet);
++        }
++    }
++
++}
