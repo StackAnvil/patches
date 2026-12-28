@@ -48,6 +48,12 @@ Limit local painting to full textures with known scale and preserve
 the server's other pixels. Keep the upload history per map and reset
 it when the origin, dimension, scale or lock state changes.
 
+Sample the row just north of the texture for the initial slope.
+The 1.26.70.3 terrain loop at 0x1444dd4f0 permits Z = -1 but only
+writes inside the texture. At 0x1444de42e it sign-extends each
+world height and divides by the square of the scale step before
+accumulation. This matters for zoomed maps across sea level.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/MapDecorationsMessage.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..f13bebe5579be75816526ee52d66b2f23d75f14c
@@ -1045,10 +1051,10 @@ index 2f071100083d7fa2de1147143e6f7c1e4cafb233..b6446b3b9ab262e3242723c8c55c5e7e
  }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0b17907114c972da65ab4552540f535c57143a4a
+index 0000000000000000000000000000000000000000..ed6c4d0ef9573af041ddca5fd13100e938624f3c
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/MapTerrain.java
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,405 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1129,9 +1135,9 @@ index 0000000000000000000000000000000000000000..0b17907114c972da65ab4552540f535c
 +        final MapTerrain terrain = new MapTerrain(chunks, user.get(BlockStateRewriter.class));
 +        for (int x = Math.max(0, centerX - radius + 1); x < Math.min(SIDE, centerX + radius); x++) {
 +            float previous = Float.NaN;
-+            for (int z = Math.max(0, centerZ - radius - 1); z < Math.min(SIDE, centerZ + radius); z++) {
++            for (int z = Math.max(-1, centerZ - radius - 1); z < Math.min(SIDE, centerZ + radius); z++) {
 +                final int index = z * SIDE + x;
-+                if (sent.get(index) || pixels[index] != 0 && pixels[index] != 0xFF000000) {
++                if (z >= 0 && (sent.get(index) || pixels[index] != 0 && pixels[index] != 0xFF000000)) {
 +                    continue;
 +                }
 +
@@ -1147,7 +1153,8 @@ index 0000000000000000000000000000000000000000..0b17907114c972da65ab4552540f535c
 +                final int distance = (x - centerX) * (x - centerX) + (z - centerZ) * (z - centerZ);
 +                final float slope = (height - previous) * 4F / (step + 4) + (parity - 0.5F) * 0.4F;
 +                previous = height;
-+                if (distance >= radius * radius || distance > (radius - 2) * (radius - 2) && parity == 0) {
++                // The row north of the texture contributes height only.
++                if (z < 0 || distance >= radius * radius || distance > (radius - 2) * (radius - 2) && parity == 0) {
 +                    continue;
 +                }
 +
@@ -1175,10 +1182,11 @@ index 0000000000000000000000000000000000000000..0b17907114c972da65ab4552540f535c
 +                if (surface < 0) {
 +                    return Float.NaN;
 +                }
-+                height += surface;
++                // Bedrock divides each signed world elevation before accumulating the pixel.
++                height += (this.chunks.getMinY() + surface) / (step * step);
 +            }
 +        }
-+        return (float) height / count;
++        return height;
 +    }
 +
 +    private int surface(final BedrockChunkSection[] sections, final int x, final int z, final int index) {
@@ -1776,10 +1784,10 @@ index 0000000000000000000000000000000000000000..44de98cbd7d9f0b6642cd1902b31cbd4
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d8705e72f945367b84e399b1d858495d55371593
+index 0000000000000000000000000000000000000000..c50daaa5faecefd2fb76456130331b58ac71ed00
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/MapTerrainTest.java
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,154 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1817,6 +1825,8 @@ index 0000000000000000000000000000000000000000..d8705e72f945367b84e399b1d858495d
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
 +
++import java.util.BitSet;
++import java.util.List;
 +import java.util.Map;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -1826,19 +1836,8 @@ index 0000000000000000000000000000000000000000..d8705e72f945367b84e399b1d858495d
 +
 +    @Test
 +    void blankMapReturnsOnlyNewTerrainInPixelOrderAndPreservesServerColors() {
-+        final var user = mock(UserConnection.class);
 +        final var chunks = mock(ChunkTracker.class);
-+        final var states = mock(BlockStateRewriter.class);
-+        final var entities = mock(EntityTracker.class);
-+        final var player = mock(ClientPlayerEntity.class);
-+        when(user.get(ChunkTracker.class)).thenReturn(chunks);
-+        when(user.get(BlockStateRewriter.class)).thenReturn(states);
-+        when(user.get(EntityTracker.class)).thenReturn(entities);
-+        when(entities.getClientPlayer()).thenReturn(player);
-+        when(player.position()).thenReturn(Position3f.ZERO);
-+        when(chunks.getDimension()).thenReturn(Dimension.OVERWORLD);
-+        when(states.blockState(1)).thenReturn(new BlockState("stone", Map.of()));
-+        when(states.blockState(2)).thenReturn(new BlockState("dirt", Map.of()));
++        final var user = playerAtOrigin(chunks);
 +        final var section = new BedrockChunkSectionImpl(true);
 +        final var blocks = new BedrockDataPalette();
 +        blocks.addId(0);
@@ -1876,6 +1875,70 @@ index 0000000000000000000000000000000000000000..d8705e72f945367b84e399b1d858495d
 +            maps.paintMissingPixels(9L, locked, new int[16384]);
 +            verifyNoMoreInteractions(request);
 +        }
++    }
++
++    @Test
++    void firstRowUsesTerrainJustNorthOfTheMapWithoutUploadingIt() {
++        final var chunks = mock(ChunkTracker.class);
++        final var user = playerAtOrigin(chunks);
++        final var section = new BedrockChunkSectionImpl(true);
++        final var blocks = new BedrockDataPalette();
++        blocks.addId(0);
++        blocks.setIdAt(0, 6, 0, 1);
++        section.addPalette(PaletteType.BLOCKS, blocks);
++        when(chunks.getChunk(0, 0)).thenReturn(new BedrockChunk(0, 0, new BedrockChunkSection[]{section}));
++        final var north = new BedrockChunkSectionImpl(true);
++        final var previous = new BedrockDataPalette();
++        previous.addId(0);
++        previous.setIdAt(0, 4, 15, 2);
++        north.addPalette(PaletteType.BLOCKS, previous);
++        when(chunks.getChunk(0, -1)).thenReturn(new BedrockChunk(0, -1, new BedrockChunkSection[]{north}));
++
++        final var map = new MapTracker.MapData((byte) 0, false, new BlockPosition(0, 0, 64), (byte) 0, List.of());
++        final int[] pixels = new int[16384];
++        final var changed = MapTerrain.paint(user, map, pixels, new BitSet());
++        assertEquals(1, changed.cardinality());
++        assertEquals(0xFF707070, pixels[64]);
++    }
++
++    @Test
++    void zoomedMapTruncatesEachWorldHeightBeforeAddingTheColumnSamples() {
++        final var chunks = mock(ChunkTracker.class);
++        final var user = playerAtOrigin(chunks);
++        when(chunks.getMinY()).thenReturn(-64);
++        final var section = new BedrockChunkSectionImpl(true);
++        final var blocks = new BedrockDataPalette();
++        blocks.addId(0);
++        for (int x = 0; x < 2; x++) {
++            for (int z = 0; z < 8; z++) {
++                blocks.setIdAt(x, 6 + z / 2, z, 1);
++            }
++        }
++        section.addPalette(PaletteType.BLOCKS, blocks);
++        when(chunks.getChunk(0, 0)).thenReturn(new BedrockChunk(0, 0, new BedrockChunkSection[]{section}));
++
++        final var map = new MapTracker.MapData((byte) 0, false, new BlockPosition(0, 0, 0), (byte) 1, List.of());
++        final int[] pixels = new int[16384];
++        MapTerrain.paint(user, map, pixels, new BitSet());
++        assertEquals(0xFF606060, pixels[8384]);
++        assertEquals(0xFF606060, pixels[8512]);
++        assertEquals(0xFF707070, pixels[8640]);
++    }
++
++    private static UserConnection playerAtOrigin(final ChunkTracker chunks) {
++        final var user = mock(UserConnection.class);
++        final var states = mock(BlockStateRewriter.class);
++        final var entities = mock(EntityTracker.class);
++        final var player = mock(ClientPlayerEntity.class);
++        when(user.get(ChunkTracker.class)).thenReturn(chunks);
++        when(user.get(BlockStateRewriter.class)).thenReturn(states);
++        when(user.get(EntityTracker.class)).thenReturn(entities);
++        when(entities.getClientPlayer()).thenReturn(player);
++        when(player.position()).thenReturn(Position3f.ZERO);
++        when(chunks.getDimension()).thenReturn(Dimension.OVERWORLD);
++        when(states.blockState(1)).thenReturn(new BlockState("stone", Map.of()));
++        when(states.blockState(2)).thenReturn(new BlockState("dirt", Map.of()));
++        return user;
 +    }
 +
 +}
