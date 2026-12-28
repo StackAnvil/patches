@@ -8,12 +8,14 @@ Bedrock 1.26.70.3 installs the AddItemActor stack at +0x3e8. The event override 
 
 Keep the translated stack on the dropped entity so updates follow its lifetime, preserve components and use the registered Bedrock limit. Emit fresh item metadata only when the effective count changes.
 
+Use the current tracked amount for Java pickup animations. Protocol 2259 TakeItemActor carries only runtime IDs. The 1.26.70.3 handler at 0x1479d9fa0 reads the dropped stack at +0x3e8 and also accepts arrow and trident actors. In BDS 1.26.71.1 captures, taking three diamonds from nine emitted event 69 with six remaining. Only the final pickup emitted TakeItemActor, followed by RemoveActor. A recovered arrow and a thrown trident each emitted TakeItemActor without a dropped stack.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntity.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..266871534d1afe124a3a3f4cf41e1f460c6c48a5
+index 0000000000000000000000000000000000000000..22c6b45297a92fb7934c6ffc26a7b36d70ea4ab7
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntity.java
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,57 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -51,6 +53,10 @@ index 0000000000000000000000000000000000000000..266871534d1afe124a3a3f4cf41e1f46
 +        this.maximum = maximum > 0 ? maximum : 255;
 +    }
 +
++    public int pickupAmount() {
++        return this.stack.isEmpty() ? 0 : this.stack.amount();
++    }
++
 +    /** Return new metadata only when the effective count changes. Never mutate the item in an earlier packet. */
 +    public Item updateStackSize(final int data) {
 +        final int amount = Math.min(data & 0xFF, this.maximum);
@@ -68,7 +74,7 @@ index 0000000000000000000000000000000000000000..266871534d1afe124a3a3f4cf41e1f46
 +
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index 8021b99eb891978125f2982d0b808f9ad3b2359c..d72bc9d973781423cfe9dfa56941bf4a2b2c4d0d 100644
+index 8021b99eb891978125f2982d0b808f9ad3b2359c..09f94285893ff26afddb07dc6d5d3247770014d9 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 @@ -48,6 +48,7 @@ import net.raphimc.viabedrock.api.model.RemotePlayerMovement;
@@ -117,6 +123,30 @@ index 8021b99eb891978125f2982d0b808f9ad3b2359c..d72bc9d973781423cfe9dfa56941bf4a
                  case LEASH_DESTROYED -> {
                      wrapper.cancel();
                      dropLeash(wrapper.user(), entity);
+@@ -1017,13 +1031,21 @@ public final class EntityPackets {
+ 
+             final Entity itemEntity = entityTracker.getEntityByRid(itemEntityRuntimeId);
+             final Entity collectorEntity = entityTracker.getEntityByRid(collectorEntityRuntimeId);
+-            if (itemEntity == null || collectorEntity == null || itemEntity.javaType() != EntityTypes26_4.ITEM) {
++            if (itemEntity == null || collectorEntity == null) {
++                wrapper.cancel();
++                return;
++            }
++            final int amount = itemEntity instanceof DroppedItemEntity drop ? drop.pickupAmount() : switch (itemEntity.javaType()) {
++                case ARROW, TRIDENT -> 1;
++                default -> 0;
++            };
++            if (amount <= 0) {
+                 wrapper.cancel();
+                 return;
+             }
+             wrapper.write(Types.VAR_INT, itemEntity.javaId()); // item entity id
+             wrapper.write(Types.VAR_INT, collectorEntity.javaId()); // collector entity id
+-            wrapper.write(Types.VAR_INT, 0); // amount
++            wrapper.write(Types.VAR_INT, amount); // amount
+         });
+         protocol.registerClientboundTransition(ClientboundBedrockPackets.SYNC_ENTITY_PROPERTY,
+             State.CONFIGURATION, SYNC_ENTITY_PROPERTY_HANDLER,
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntityTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/DroppedItemEntityTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..9a9b3b9711064ca5014ab8e123c30edc658dc9dc
@@ -162,6 +192,107 @@ index 0000000000000000000000000000000000000000..9a9b3b9711064ca5014ab8e123c30edc
 +        assertEquals(1, spawn.amount());
 +        assertEquals(3, first.amount());
 +        assertTrue(drop.updateStackSize(0).isEmpty());
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/TakeItemEntityTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/TakeItemEntityTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..70450e227c55aff1fb920910e63444310998561e
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/TakeItemEntityTest.java
+@@ -0,0 +1,95 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.data.StructuredDataContainer;
++import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
++import com.viaversion.viaversion.api.minecraft.item.StructuredItem;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.entity.DroppedItemEntity;
++import net.raphimc.viabedrock.api.model.entity.Entity;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class TakeItemEntityTest {
++
++    @Test
++    void pickupUsesTheRemainingCountAfterPartialCollection() throws Exception {
++        final var stack = new StructuredItem(7, 9, new StructuredDataContainer());
++        final var drop = new DroppedItemEntity(null, 10, 11, 42, stack, 64);
++        drop.updateStackSize(6);
++        final var packet = take(drop);
++        assertEquals(ClientboundPackets26_4.TAKE_ITEM_ENTITY, packet.getPacketType());
++        assertEquals(42, packet.get(Types.VAR_INT, 0));
++        assertEquals(93, packet.get(Types.VAR_INT, 1));
++        assertEquals(6, packet.get(Types.VAR_INT, 2));
++        drop.updateStackSize(0);
++        assertTrue(take(drop).isCancelled());
++    }
++
++    @Test
++    void arrowsAndTridentsAreSinglePickupsButUnrelatedActorsAreIgnored() throws Exception {
++        final Entity actor = mock(Entity.class);
++        when(actor.javaId()).thenReturn(32);
++        for (final var type : new EntityTypes26_4[]{EntityTypes26_4.ARROW, EntityTypes26_4.TRIDENT}) {
++            when(actor.javaType()).thenReturn(type);
++            assertEquals(1, take(actor).get(Types.VAR_INT, 2));
++        }
++        when(actor.javaType()).thenReturn(EntityTypes26_4.PIG);
++        assertTrue(take(actor).isCancelled());
++        assertTrue(take(null).isCancelled());
++    }
++
++    private static PacketWrapperImpl take(final Entity entity) throws Exception {
++        final var user = mock(UserConnection.class);
++        final var tracker = mock(EntityTracker.class);
++        final var collector = mock(Entity.class);
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        when(tracker.getEntityByRid(11)).thenReturn(entity);
++        when(tracker.getEntityByRid(12)).thenReturn(collector);
++        when(collector.javaId()).thenReturn(93);
++        final var protocol = new BedrockProtocol() {
++            PacketWrapperImpl handle() throws Exception {
++                final var input = Unpooled.wrappedBuffer(new byte[]{11, 12});
++                try {
++                    final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.TAKE_ITEM_ENTITY, input, user);
++                    final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
++                    mapping.applyType(packet);
++                    mapping.handler().handle(packet);
++                    assertEquals(0, input.readableBytes());
++                    return packet;
++                } finally {
++                    input.release();
++                }
++            }
++        };
++        EntityPackets.register(protocol);
++        return protocol.handle();
 +    }
 +
 +}
