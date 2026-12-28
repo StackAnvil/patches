@@ -61,22 +61,40 @@ a copy so a rejected edit cannot change the cached server sign.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
+Closing a Java editor can race a block replacement. Check that the
+current block is still a sign before sending BlockActorData and
+reject unknown text slots instead of overwriting the back. Preserve
+the empty source fallback for newly placed signs whose block state
+is known before their actor data arrives.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-index e6d85c4a6524774ecedc4751267038ac3d4e06dc..17859dad355bfb7e7903c75a2c74227f40425ee2 100644
+index e6d85c4a6524774ecedc4751267038ac3d4e06dc..e4a1b0e251629fb36fc50857215187da87f9a528 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
-@@ -618,9 +618,7 @@ public final class WorldPackets {
- 
+@@ -614,30 +614,21 @@ public final class WorldPackets {
+             for (int i = 0; i < 4; i++) {
+                 lines.add(wrapper.read(Types.STRING)); // line
+             }
+-            final boolean front = wrapper.read(Types.VAR_INT) == 1; // front
+-
++            final int slot = wrapper.read(Types.VAR_INT);
              final String tag = blockStateRewriter.tag(chunkTracker.getBlockState(position));
-             final BedrockBlockEntity signBlockEntity = (CustomBlockTags.HANGING_SIGN.equals(tag) || CustomBlockTags.SIGN.equals(tag)) ? chunkTracker.getBlockEntity(position) : null;
+-            final BedrockBlockEntity signBlockEntity = (CustomBlockTags.HANGING_SIGN.equals(tag) || CustomBlockTags.SIGN.equals(tag)) ? chunkTracker.getBlockEntity(position) : null;
 -            final CompoundTag signTag = signBlockEntity != null ? signBlockEntity.tag() : new CompoundTag();
 -            SignBlockEntityRewriter.upgradeData(signTag);
 -            SignBlockEntityRewriter.sanitizeData(signTag);
-+            final CompoundTag signTag = SignBlockEntityRewriter.edit(wrapper.user(), signBlockEntity, front, lines);
-             if (CustomBlockTags.SIGN.equals(tag)) {
-                 signTag.putString("id", "Sign");
-             } else if (CustomBlockTags.HANGING_SIGN.equals(tag)) {
-@@ -630,14 +628,8 @@ public final class WorldPackets {
+-            if (CustomBlockTags.SIGN.equals(tag)) {
+-                signTag.putString("id", "Sign");
+-            } else if (CustomBlockTags.HANGING_SIGN.equals(tag)) {
+-                signTag.putString("id", "HangingSign");
++            if ((slot != 0 && slot != 1) || (!CustomBlockTags.SIGN.equals(tag) && !CustomBlockTags.HANGING_SIGN.equals(tag))) {
++                wrapper.cancel();
++                return;
+             }
++            final BedrockBlockEntity signBlockEntity = chunkTracker.getBlockEntity(position);
++            final CompoundTag signTag = SignBlockEntityRewriter.edit(wrapper.user(), signBlockEntity, slot == 1, lines);
++            signTag.putString("id", CustomBlockTags.SIGN.equals(tag) ? "Sign" : "HangingSign");
+             signTag.putInt("x", position.x());
              signTag.putInt("y", position.y());
              signTag.putInt("z", position.z());
  
@@ -277,6 +295,105 @@ index 9067ade251cc4548eae76769171b4c3e05ab9574..53a94e74993f80410756d02863b16d00
      }
  
  }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SignUpdatePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SignUpdatePacketTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..649c12f8bd41323d456f11742d4ceea5d19e06de
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SignUpdatePacketTest.java
+@@ -0,0 +1,93 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.nbt.tag.CompoundTag;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
++import io.netty.buffer.Unpooled;
++import net.pistonmaster.cubeconverter.resource.LanguageTable;
++import net.raphimc.viabedrock.api.chunk.BedrockBlockEntity;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.generated.bedrock.CustomBlockTags;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import java.util.Map;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class SignUpdatePacketTest {
++
++    @Test
++    void closingAfterReplacementDoesNotSendSignDataToTheNewBlock() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        WorldPackets.register(protocol);
++        final var capture = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerServerbound(eq(ServerboundPackets26_3.SIGN_UPDATE),
++                eq(ServerboundBedrockPackets.BLOCK_ENTITY_DATA), capture.capture());
++        final var user = mock(UserConnection.class);
++        final var packs = mock(ResourcePackStorage.class);
++        when(packs.getTexts()).thenReturn(new LanguageTable(Map.of()));
++        when(user.get(ResourcePackStorage.class)).thenReturn(packs);
++        final var chunks = mock(ChunkTracker.class);
++        final var states = mock(BlockStateRewriter.class);
++        when(user.get(ChunkTracker.class)).thenReturn(chunks);
++        when(user.get(BlockStateRewriter.class)).thenReturn(states);
++        final var position = new BlockPosition(-3, 70, 5);
++        when(chunks.getBlockState(position)).thenReturn(12);
++        when(states.tag(12)).thenReturn(CustomBlockTags.HANGING_SIGN);
++        when(chunks.getBlockEntity(position)).thenReturn(new BedrockBlockEntity(position, new CompoundTag()));
++        final var handler = capture.getValue();
++        final var saved = edit(handler, user, position, 0);
++        assertFalse(saved.isCancelled());
++        final var tag = (CompoundTag) saved.get(BedrockTypes.NETWORK_TAG, 0);
++        assertEquals("HangingSign", tag.getString("id"));
++        assertTrue(tag.getCompoundTag("BackText").getString("Text").startsWith("Market"));
++        assertTrue(edit(handler, user, position, 2).isCancelled());
++        when(states.tag(12)).thenReturn(null);
++        assertTrue(edit(handler, user, position, 1).isCancelled());
++    }
++
++    private static PacketWrapperImpl edit(final PacketHandler handler, final UserConnection user, final BlockPosition position, final int slot) throws Exception {
++        final var bytes = Unpooled.buffer();
++        try {
++            Types.BLOCK_POSITION1_14.write(bytes, position);
++            for (final String line : new String[]{"Market", "Fruit", "", ""}) {
++                Types.STRING.write(bytes, line);
++            }
++            Types.VAR_INT.write(bytes, slot);
++            final var packet = new PacketWrapperImpl(ServerboundPackets26_3.SIGN_UPDATE, bytes, user);
++            handler.handle(packet);
++            return packet;
++        } finally {
++            bytes.release();
++        }
++    }
++
++}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriterTest.java b/src/test/java/net/raphimc/viabedrock/protocol/rewriter/blockentity/SignBlockEntityRewriterTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..bb14cd762b98371c98ee085a2aa2a5271dbba5a3
