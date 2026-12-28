@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 15:11:06 +0100
+Subject: [PATCH] fix(commands): preserve valid overloads across broken palette
+ references
+
+Bound command table counts by the minimum bytes per entry. Check hard enum, subcommand, postfix and constraint references before indexing. Leave unresolved parameters out of the command tree instead of advertising invented arguments.
+
+Resolve soft enums before filtering. Keep a single merged definition for repeated command names, and skip unknown permissions rather than guessing access. A protocol 2259 fixture reproduces the previous out-of-bounds read alongside valid overloads.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/types/model/CommandDataArrayType.java b/src/main/java/net/raphimc/viabedrock/protocol/types/model/CommandDataArrayType.java
+index 0bdb7eff675c12ee9885ba80e1436c35d3115c0e..e419a7a217ab5f53cfa633cb87ecf78a2e50afa7 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/types/model/CommandDataArrayType.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/types/model/CommandDataArrayType.java
+@@ -46,18 +46,16 @@ public class CommandDataArrayType extends Type<CommandData[]> {
+         final String[] subCommandLiterals = BedrockTypes.STRING_ARRAY.read(buffer); // sub command literals
+         final String[] postFixLiterals = BedrockTypes.STRING_ARRAY.read(buffer); // post fix literals
+ 
+-        final CommandData.EnumData[] enumPalette = new CommandData.EnumData[BedrockTypes.UNSIGNED_VAR_INT.read(buffer)];
++        final CommandData.EnumData[] enumPalette = new CommandData.EnumData[readCount(buffer, 2)];
+         final Map<String, CommandData.EnumData> enumPaletteMap = new HashMap<>(enumPalette.length);
+         for (int i = 0; i < enumPalette.length; i++) {
+             final String name = BedrockTypes.STRING.read(buffer); // name
+-            final int count = BedrockTypes.UNSIGNED_VAR_INT.read(buffer); // values count
++            final int count = readCount(buffer, 4); // values count
+             final Set<String> values = new HashSet<>(count);
+             for (int j = 0; j < count; j++) {
+                 final long index = buffer.readUnsignedIntLE(); // value
+                 if (index >= 0 && index < enumLiterals.length) {
+                     values.add(enumLiterals[Math.toIntExact(index)]);
+-                } else {
+-                    values.add("default");
+                 }
+             }
+ 
+@@ -71,11 +69,11 @@ public class CommandDataArrayType extends Type<CommandData[]> {
+             enumPalette[i] = enumData;
+         }
+ 
+-        final CommandData.SubCommandData[] subCommands = new CommandData.SubCommandData[BedrockTypes.UNSIGNED_VAR_INT.read(buffer)];
++        final CommandData.SubCommandData[] subCommands = new CommandData.SubCommandData[readCount(buffer, 2)];
+         final Map<String, CommandData.SubCommandData> subCommandMap = new HashMap<>(subCommands.length);
+         for (int i = 0; i < subCommands.length; i++) {
+             final String name = BedrockTypes.STRING.read(buffer); // name
+-            final int count = BedrockTypes.UNSIGNED_VAR_INT.read(buffer); // values count
++            final int count = readCount(buffer, 2); // values count
+             final Map<String, Integer> values = new HashMap<>(count);
+             for (int j = 0; j < count; j++) {
+                 final int index = BedrockTypes.UNSIGNED_VAR_INT.read(buffer); // value
+@@ -96,13 +94,13 @@ public class CommandDataArrayType extends Type<CommandData[]> {
+         }
+ 
+         final List<Consumer<CommandData.EnumData[]>> softEnumResolvers = new ArrayList<>();
+-        final CommandData[] commands = new CommandData[BedrockTypes.UNSIGNED_VAR_INT.read(buffer)];
+-        final Map<String, CommandData> commandMap = new HashMap<>(commands.length);
+-        for (int i = 0; i < commands.length; i++) {
++        final int commandCount = readCount(buffer, 11);
++        final Map<String, CommandData> commandMap = new LinkedHashMap<>();
++        for (int i = 0; i < commandCount; i++) {
+             final String name = BedrockTypes.STRING.read(buffer); // name
+             final String description = BedrockTypes.STRING.read(buffer); // description
+             final int flags = buffer.readUnsignedShortLE(); // flags
+-            final byte permission = (byte) CommandPermissionLevel.getByName(BedrockTypes.STRING.read(buffer)).getValue(); // permission
++            final CommandPermissionLevel permission = CommandPermissionLevel.getByName(BedrockTypes.STRING.read(buffer)); // permission
+             final int aliasIndex = buffer.readIntLE(); // alias
+             final boolean validAliasPointer = aliasIndex >= 0 && aliasIndex < enumPalette.length;
+             final CommandData.EnumData alias;
+@@ -112,15 +110,15 @@ public class CommandDataArrayType extends Type<CommandData[]> {
+                 alias = null;
+             }
+ 
+-            final int subCommandCount = BedrockTypes.UNSIGNED_VAR_INT.read(buffer);
++            final int subCommandCount = readCount(buffer, 4);
+             for (int j = 0; j < subCommandCount; j++) {
+                 buffer.readUnsignedIntLE(); // subcommand index?
+             }
+ 
+-            final CommandData.OverloadData[] overloads = new CommandData.OverloadData[BedrockTypes.UNSIGNED_VAR_INT.read(buffer)];
++            final CommandData.OverloadData[] overloads = new CommandData.OverloadData[readCount(buffer, 2)];
+             for (int j = 0; j < overloads.length; j++) {
+                 final boolean chaining = buffer.readBoolean();
+-                final CommandData.OverloadData.ParamData[] params = new CommandData.OverloadData.ParamData[BedrockTypes.UNSIGNED_VAR_INT.read(buffer)];
++                final CommandData.OverloadData.ParamData[] params = new CommandData.OverloadData.ParamData[readCount(buffer, 7)];
+                 for (int k = 0; k < params.length; k++) {
+                     final String paramName = BedrockTypes.STRING.read(buffer); // name
+                     final int param = buffer.readIntLE(); // param
+@@ -137,19 +135,26 @@ public class CommandDataArrayType extends Type<CommandData[]> {
+                         softEnumResolvers.add(softEnumPalette -> {
+                             if (index >= 0 && index < softEnumPalette.length) {
+                                 params[finalK] = new CommandData.OverloadData.ParamData(paramName, optional, paramFlags, null, softEnumPalette[index], null, null);
+-                            } else {
+-                                params[finalK] = new CommandData.OverloadData.ParamData(paramName, optional, paramFlags, CommandRegistry_HardNonTerminal.Id, null, null, null);
+                             }
+                         });
+                         continue;
+                     } else if ((param & FLAG_POSTFIX) != 0) {
+                         final int index = param & ~FLAG_POSTFIX;
++                        if (index < 0 || index >= postFixLiterals.length) {
++                            continue;
++                        }
+                         postfix = postFixLiterals[index];
+                     } else if ((param & FLAG_ENUM) != 0) {
+                         final int index = param & ~FLAG_ENUM & ~FLAG_VALID;
++                        if (index < 0 || index >= enumPalette.length) {
++                            continue;
++                        }
+                         enumData = enumPalette[index];
+                     } else if ((param & FLAG_SUB_COMMAND) != 0) {
+                         final int index = param & ~FLAG_SUB_COMMAND & ~FLAG_VALID;
++                        if (index < 0 || index >= subCommands.length) {
++                            continue;
++                        }
+                         subCommandData = subCommands[index];
+                     } else if ((param & FLAG_VALID) != 0) {
+                         type = CommandRegistry_HardNonTerminal.getByValue(param);
+@@ -160,21 +165,22 @@ public class CommandDataArrayType extends Type<CommandData[]> {
+                 overloads[j] = new CommandData.OverloadData(chaining, params);
+             }
+ 
+-            final CommandData commandData;
++            if (permission == null) {
++                continue;
++            }
+             if (commandMap.containsKey(name)) {
+                 final CommandData oldCommandData = commandMap.get(name);
+                 final CommandData.EnumData newAlias = validAliasPointer ? alias : oldCommandData.alias();
+                 final CommandData.OverloadData[] newOverloads = new CommandData.OverloadData[oldCommandData.overloads().length + overloads.length];
+                 System.arraycopy(oldCommandData.overloads(), 0, newOverloads, 0, oldCommandData.overloads().length);
+                 System.arraycopy(overloads, 0, newOverloads, oldCommandData.overloads().length, overloads.length);
+-                commandMap.put(name, commandData = new CommandData(name, oldCommandData.description(), oldCommandData.flags(), oldCommandData.permission(), newAlias, newOverloads));
++                commandMap.put(name, new CommandData(name, oldCommandData.description(), oldCommandData.flags(), oldCommandData.permission(), newAlias, newOverloads));
+             } else {
+-                commandMap.put(name, commandData = new CommandData(name, description, flags, permission, alias, overloads));
++                commandMap.put(name, new CommandData(name, description, flags, (byte) permission.getValue(), alias, overloads));
+             }
+-            commands[i] = commandData;
+         }
+ 
+-        final CommandData.EnumData[] softEnumPalette = new CommandData.EnumData[BedrockTypes.UNSIGNED_VAR_INT.read(buffer)];
++        final CommandData.EnumData[] softEnumPalette = new CommandData.EnumData[readCount(buffer, 2)];
+         final Map<String, CommandData.EnumData> softEnumPaletteMap = new HashMap<>(softEnumPalette.length);
+         for (int i = 0; i < softEnumPalette.length; i++) {
+             final String name = BedrockTypes.STRING.read(buffer); // name
+@@ -192,11 +198,14 @@ public class CommandDataArrayType extends Type<CommandData[]> {
+         }
+         softEnumResolvers.forEach(c -> c.accept(softEnumPalette));
+ 
+-        final int enumFlagsCount = BedrockTypes.UNSIGNED_VAR_INT.read(buffer); // enum flags count
++        final int enumFlagsCount = readCount(buffer, 9); // enum flags count
+         for (int i = 0; i < enumFlagsCount; i++) {
+             final int valueIndex = buffer.readIntLE(); // value index
+             final int enumIndex = buffer.readIntLE(); // enum index
+             final byte[] constraints = BedrockTypes.BYTE_ARRAY.read(buffer); // constraints
++            if (valueIndex < 0 || valueIndex >= enumLiterals.length || enumIndex < 0 || enumIndex >= enumPalette.length) {
++                continue;
++            }
+             final String valueKey = enumLiterals[valueIndex];
+             final CommandData.EnumData enumData = enumPalette[enumIndex];
+             final Set<Byte> constraintsSet = enumData.values().get(valueKey);
+@@ -207,7 +216,27 @@ public class CommandDataArrayType extends Type<CommandData[]> {
+             }
+         }
+ 
+-        return commands;
++        // Soft enums resolve after the command table. Drop only the overloads with unresolved references.
++        final List<CommandData> commands = new ArrayList<>(commandMap.size());
++        for (final CommandData command : commandMap.values()) {
++            final CommandData.OverloadData[] valid = Arrays.stream(command.overloads())
++                    .filter(overload -> !Arrays.asList(overload.parameters()).contains(null))
++                    .toArray(CommandData.OverloadData[]::new);
++            if (valid.length == command.overloads().length) {
++                commands.add(command);
++            } else if (valid.length != 0) {
++                commands.add(new CommandData(command.name(), command.description(), command.flags(), command.permission(), command.alias(), valid));
++            }
++        }
++        return commands.toArray(CommandData[]::new);
++    }
++
++    private static int readCount(final ByteBuf buffer, final int minimumEntryBytes) {
++        final int count = BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(buffer);
++        if (count < 0 || count > buffer.readableBytes() / minimumEntryBytes) {
++            throw new IllegalArgumentException("Command entry count exceeds remaining data");
++        }
++        return count;
+     }
+ 
+     @Override
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/CommandsStorageTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/CommandsStorageTest.java
+index 280fd50e26d625dd6b5d2dc53afdfb0d9ff0f6ad..54fe785b6e14b1e8d5f859aa9b00c6b46c47abb1 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/CommandsStorageTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/CommandsStorageTest.java
+@@ -29,6 +29,7 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.CommandRegistry_HardNo
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import org.junit.jupiter.api.Test;
+ 
++import java.util.Map;
+ import java.util.Set;
+ 
+ import static org.junit.jupiter.api.Assertions.assertEquals;
+@@ -63,6 +64,63 @@ class CommandsStorageTest {
+         }
+     }
+ 
++    @Test
++    void invalidReferencesDoNotHideValidOverloadsOrReplaceMissingLiteralsWithDefault() {
++        final ByteBuf packet = Unpooled.buffer();
++        try {
++            BedrockTypes.STRING_ARRAY.write(packet, new String[]{"north"});
++            packet.writeZero(2); // Empty subcommand and postfix literals
++            packet.writeByte(1);
++            BedrockTypes.STRING.write(packet, "direction");
++            packet.writeByte(2).writeIntLE(0).writeIntLE(-1);
++            packet.writeByte(0).writeByte(2);
++            for (int i = 0; i < 2; i++) {
++                BedrockTypes.STRING.write(packet, "probe");
++                BedrockTypes.STRING.write(packet, "");
++                packet.writeShortLE(0);
++                BedrockTypes.STRING.write(packet, "Any");
++                packet.writeIntLE(-1).writeByte(0);
++                if (i == 0) {
++                    packet.writeByte(5);
++                    writeOverload(packet, "missing", 0x300001);
++                    writeOverload(packet, "postfix", 0x1000001);
++                    writeOverload(packet, "chain", 0x8100001);
++                    writeOverload(packet, "soft", 0x4100001);
++                    writeOverload(packet, "direction", 0x300000);
++                } else {
++                    packet.writeByte(1);
++                    writeOverload(packet, "poi", 0x100058);
++                }
++            }
++            packet.writeByte(0).writeByte(3);
++            packet.writeIntLE(-1).writeIntLE(0).writeByte(0);
++            packet.writeIntLE(0).writeIntLE(1).writeByte(0);
++            packet.writeIntLE(0).writeIntLE(0).writeByte(1).writeByte(2);
++
++            final var commands = BedrockTypes.COMMAND_DATA_ARRAY.read(packet);
++            assertEquals(1, commands.length);
++            final var overloads = commands[0].overloads();
++            assertEquals(2, overloads.length);
++            assertEquals(Map.of("north", Set.of((byte) 2)), overloads[0].parameters()[0].enumData().values());
++            assertEquals(CommandRegistry_HardNonTerminal.PoiType, overloads[1].parameters()[0].type());
++            assertEquals(0, packet.readableBytes());
++        } finally {
++            packet.release();
++        }
++    }
++
++    @Test
++    void rejectsImpossibleEnumCountsBeforeAllocatingThePalette() {
++        final ByteBuf packet = Unpooled.buffer();
++        try {
++            packet.writeZero(3);
++            BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(packet, -1);
++            assertThrows(IllegalArgumentException.class, () -> BedrockTypes.COMMAND_DATA_ARRAY.read(packet));
++        } finally {
++            packet.release();
++        }
++    }
++
+     private static void writeOverload(final ByteBuf packet, final String name, final int symbol) {
+         packet.writeBoolean(false).writeByte(1);
+         BedrockTypes.STRING.write(packet, name);
