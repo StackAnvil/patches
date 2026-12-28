@@ -382,6 +382,16 @@ pages fit (0x141681e5d) and send the spread plus the full page count
 block and the open menu. Keep the right page on a matching echo only
 if the book still contains that page.
 
+In 1.26.70.3 TakeAnvilResult at 0x147def160 checks model slot
++0xa0 before sending AnvilDamage. The implementation at 0x147e4eaf0
+reads the player inventory manager at +0xaf8 and calls slot +8,
+the same authority check used for armor wear. BDS 1.26.71.1 took
+repair and rename results without packet 141 under server authority.
+
+When the player takes a result under client inventory authority,
+send the anvil position once. A blocked or repeated click must not
+trigger wear. Leave the actual block change to the server.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
 index c99c74adc73898a58ca9e51951e8bd9e112d6296..98b7ea230593b2c691dbda574ba06c38786e4cd3 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
@@ -4341,10 +4351,10 @@ index 0000000000000000000000000000000000000000..38a04d230af41e48a9e0590818be3fbe
 +}
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/container/block/AnvilContainer.java b/src/main/java/net/raphimc/viabedrock/api/model/container/block/AnvilContainer.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..8361deb464fd45c4515ca33a4e02a926e1ebb79b
+index 0000000000000000000000000000000000000000..7f88cbf8da35840c12764c3834a64c9737ce958b
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/container/block/AnvilContainer.java
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,214 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -4366,11 +4376,14 @@ index 0000000000000000000000000000000000000000..8361deb464fd45c4515ca33a4e02a926
 +
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.libs.mcstructs.text.TextComponent;
 +
 +import net.raphimc.viabedrock.api.model.container.Container;
 +import net.raphimc.viabedrock.api.model.container.ResultDestination;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerEnumName;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.ContainerType;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.TextProcessingEventOrigin;
@@ -4381,9 +4394,11 @@ index 0000000000000000000000000000000000000000..8361deb464fd45c4515ca33a4e02a926
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
 +import net.raphimc.viabedrock.protocol.storage.InventoryRequestStorage;
 +import net.raphimc.viabedrock.protocol.storage.InventoryRequestTracker;
 +import net.raphimc.viabedrock.protocol.storage.InventoryTracker;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +
 +import java.util.ArrayList;
 +import java.util.List;
@@ -4496,6 +4511,12 @@ index 0000000000000000000000000000000000000000..8361deb464fd45c4515ca33a4e02a926
 +        }
 +        destination.predict(result, requests);
 +        PacketFactory.sendBedrockInventoryRequest(this.user, new ItemStackRequestInfo[] {request});
++        final GameSessionStorage game = this.user.get(GameSessionStorage.class);
++        if (this.position != null && game != null && !game.isInventoryServerAuthoritative()) {
++            final PacketWrapper damage = PacketWrapper.create(ServerboundBedrockPackets.ANVIL_DAMAGE, this.user);
++            damage.write(BedrockTypes.BLOCK_POSITION, this.position);
++            damage.sendToServer(BedrockProtocol.class);
++        }
 +        return true;
 +    }
 +
@@ -44976,10 +44997,10 @@ index 0000000000000000000000000000000000000000..1d24bb47286b6d64e6b9443876780669
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/AnvilRequestTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/AnvilRequestTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..af31c06d4e4decfb0769d90b5883a00e00b5d681
+index 0000000000000000000000000000000000000000..fd9a5663e06c6d713c86095a61a5c688ecbfe8c4
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/AnvilRequestTest.java
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,181 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -45001,16 +45022,23 @@ index 0000000000000000000000000000000000000000..af31c06d4e4decfb0769d90b5883a00e
 +
 +import com.viaversion.nbt.tag.CompoundTag;
 +import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import net.raphimc.viabedrock.api.model.container.block.AnvilContainer;
 +import net.raphimc.viabedrock.api.util.PacketFactory;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.TextProcessingEventOrigin;
 +import net.raphimc.viabedrock.protocol.data.enums.java.generated.ContainerInput;
 +import net.raphimc.viabedrock.protocol.model.BedrockItem;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
 +import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.AfterEach;
 +import org.junit.jupiter.api.BeforeEach;
 +import org.junit.jupiter.api.Test;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.ValueSource;
 +import org.mockito.MockedStatic;
 +
 +import java.util.List;
@@ -45024,7 +45052,7 @@ index 0000000000000000000000000000000000000000..af31c06d4e4decfb0769d90b5883a00e
 +    private final UserConnection user = mock(UserConnection.class);
 +    private final InventoryTracker inventory = new InventoryTracker(this.user);
 +    private final InventoryRequestTracker requests = new InventoryRequestTracker(this.user);
-+    private final AnvilContainer menu = new AnvilContainer(this.user, (byte) 6, null, null);
++    private final AnvilContainer menu = new AnvilContainer(this.user, (byte) 6, null, new BlockPosition(-3, 80, 7));
 +    private MockedStatic<PacketFactory> packets;
 +
 +    @BeforeEach
@@ -45044,6 +45072,28 @@ index 0000000000000000000000000000000000000000..af31c06d4e4decfb0769d90b5883a00e
 +    @AfterEach
 +    void close() {
 +        this.packets.close();
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = {false, true})
++    void takingTheResultSignalsWearOnlyForClientManagedAnvils(final boolean serverManaged) {
++        final GameSessionStorage game = mock(GameSessionStorage.class);
++        when(this.user.get(GameSessionStorage.class)).thenReturn(game);
++        when(game.isInventoryServerAuthoritative()).thenReturn(serverManaged);
++        this.repairSword();
++        final PacketWrapper damage = mock(PacketWrapper.class);
++        try (var wrappers = mockStatic(PacketWrapper.class)) {
++            wrappers.when(() -> PacketWrapper.create(ServerboundBedrockPackets.ANVIL_DAMAGE, this.user)).thenReturn(damage);
++            assertTrue(this.menu.handleClick(0, (short) 2, (byte) 0, ContainerInput.PICKUP));
++            assertFalse(this.menu.handleClick(1, (short) 2, (byte) 0, ContainerInput.PICKUP));
++            if (serverManaged) {
++                verifyNoInteractions(damage);
++            } else {
++                verify(damage).write(BedrockTypes.BLOCK_POSITION, new BlockPosition(-3, 80, 7));
++                verify(damage).sendToServer(BedrockProtocol.class);
++                verifyNoMoreInteractions(damage);
++            }
++        }
 +    }
 +
 +    @Test
