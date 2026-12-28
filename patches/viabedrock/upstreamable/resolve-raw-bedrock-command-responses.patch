@@ -13,8 +13,14 @@ inserting a blank chat line. For ordinary command messages 0x1427292b0
 builds a translation component. Its resolver at 0x142930840 calls the
 same language service as chat. Keep unknown percent arguments literal.
 
+For malformed command rawtext, 1.26.70.3 checks the parser result
+at 0x1427540bd and skips insertion on failure. Do not copy the JSON
+or the ignored message ID into chat. Retain the successful entries
+around it and suppress an empty result. Keep literal fallback for
+book and sign text separate from command output.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
-index 8ddff55dd79fabec70258dbee2197f2f063846db..fb31f57f31983187520f7041e90f6ef59314cc81 100644
+index 8ddff55dd79fabec70258dbee2197f2f063846db..dac634d7ad6ff75acdf70e994ec619f867d8afaf 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ChatPackets.java
 @@ -30,7 +30,6 @@ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets
@@ -33,7 +39,7 @@ index 8ddff55dd79fabec70258dbee2197f2f063846db..fb31f57f31983187520f7041e90f6ef5
  import java.util.logging.Level;
  
  public final class ChatPackets {
-@@ -254,23 +252,28 @@ public final class ChatPackets {
+@@ -254,23 +252,39 @@ public final class ChatPackets {
                  return;
              }
  
@@ -48,17 +54,30 @@ index 8ddff55dd79fabec70258dbee2197f2f063846db..fb31f57f31983187520f7041e90f6ef5
 -                wrapper.read(BedrockTypes.OPTIONAL_STRING); // raw message
 +                final String rawMessage = wrapper.read(BedrockTypes.OPTIONAL_STRING);
  
-                 message.append(successful ? "§r" : "§c");
+-                message.append(successful ? "§r" : "§c");
 -                message.append(BedrockTranslator.translate(messageId, translator, parameters));
-+                message.append(rawMessage == null ? texts.translate(messageId, List.of(parameters))
-+                        : TextUtil.resolveRawText(rawMessage, texts.lookup()));
-                 if (i != messageCount - 1) {
+-                if (i != messageCount - 1) {
++                final String line;
++                if (rawMessage == null) {
++                    line = texts.translate(messageId, List.of(parameters));
++                } else {
++                    try {
++                        final RootBedrockComponent component = BedrockComponentSerializer.deserialize(rawMessage);
++                        TextUtil.setTranslator(component, texts.lookup());
++                        line = component.asString();
++                    } catch (final RuntimeException malformed) {
++                        // The raw response supersedes the message ID even when decoding fails.
++                        continue;
++                    }
++                }
++                if (!message.isEmpty()) {
                      message.append("\n");
                  }
++                message.append(successful ? "§r" : "§c").append(line);
              }
              wrapper.read(BedrockTypes.OPTIONAL_STRING); // data set
  
-+            if (messageCount == 0) {
++            if (message.isEmpty()) {
 +                wrapper.cancel();
 +                return;
 +            }
@@ -66,7 +85,7 @@ index 8ddff55dd79fabec70258dbee2197f2f063846db..fb31f57f31983187520f7041e90f6ef5
          });
          protocol.registerClientboundTransition(ClientboundBedrockPackets.AVAILABLE_COMMANDS,
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BedrockTextTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BedrockTextTest.java
-index dea203a2d032504962298707396937de05302746..a2602697360fbbd475958275c7061b99ac3d2ab9 100644
+index dea203a2d032504962298707396937de05302746..2aa6606d5dd0acea29bfad98fa85052ef8085186 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/BedrockTextTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BedrockTextTest.java
 @@ -28,13 +28,17 @@ import com.viaversion.viaversion.api.type.Types;
@@ -87,7 +106,7 @@ index dea203a2d032504962298707396937de05302746..a2602697360fbbd475958275c7061b99
  import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
  import net.raphimc.viabedrock.protocol.storage.ClientSettingsStorage;
  import net.raphimc.viabedrock.protocol.storage.JukeboxPopupQueue;
-@@ -98,6 +102,42 @@ final class BedrockTextTest {
+@@ -98,6 +102,53 @@ final class BedrockTextTest {
          assertEquals(TextUtil.stringToNbt("Safe %not.a.key"), packet.get(Types.TAG, 0));
      }
  
@@ -102,7 +121,18 @@ index dea203a2d032504962298707396937de05302746..a2602697360fbbd475958275c7061b99
 +        assertEquals(TextUtil.stringToNbt("§rSafe Apple\n§cSafe %missing"), packet.get(Types.TAG, 0));
 +    }
 +
++    @Test
++    void malformedCommandRawTextNeverLeaksJsonOrTheIgnoredMessageId() throws Exception {
++        final var packet = this.commandOutputWithRaw(new String[]{null, "{\"rawtext\":", null}, "first", "ignored", "last");
++        assertEquals(TextUtil.stringToNbt("§rSafe first\n§cSafe last"), packet.get(Types.TAG, 0));
++        assertTrue(this.commandOutputWithRaw(new String[]{"broken"}, "ignored").isCancelled());
++    }
++
 +    private PacketWrapper commandOutput(final String... arguments) throws Exception {
++        return this.commandOutputWithRaw(new String[arguments.length], arguments);
++    }
++
++    private PacketWrapper commandOutputWithRaw(final String[] raw, final String... arguments) throws Exception {
 +        final var input = Unpooled.buffer();
 +        try {
 +            BedrockTypes.COMMAND_ORIGIN_DATA.write(input, new CommandOriginData(CommandOriginType.Player, UUID.randomUUID(), ""));
@@ -113,7 +143,7 @@ index dea203a2d032504962298707396937de05302746..a2602697360fbbd475958275c7061b99
 +                BedrockTypes.STRING.write(input, "key");
 +                input.writeBoolean(i == 0);
 +                BedrockTypes.STRING_ARRAY.write(input, new String[]{arguments[i]});
-+                BedrockTypes.OPTIONAL_STRING.write(input, null);
++                BedrockTypes.OPTIONAL_STRING.write(input, raw[i]);
 +            }
 +            BedrockTypes.OPTIONAL_STRING.write(input, "unrelated data");
 +            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.COMMAND_OUTPUT, input, this.user);
