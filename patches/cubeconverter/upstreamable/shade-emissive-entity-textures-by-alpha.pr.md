@@ -7,6 +7,6 @@ I compared the supported states and parent names for all 233 built-in entity mat
 
 Across 168 emissive samples, interpolation between the native unlit and lit references predicted each channel within one byte. Emissive cutouts hid transparent black. The invisible variants for endermen, spiders and phantoms showed only alpha 1 through 254.
 
-The browser tests check lighting, face visibility, inherited state changes, depth-only passes and the opacity of explicit and default source-alpha blends on the same actor. All 45 browser tests passed alongside both Java builds and the API check.
+The browser tests check lighting, face visibility, inherited state changes, depth-only passes and the opacity of explicit and default source-alpha blends on the same actor. All 48 browser tests passed on the combined patch stack. Both Java builds and the API check passed.
 
 Created with GPT-6.3-Astra in Codex.
