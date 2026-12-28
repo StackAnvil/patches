@@ -5,6 +5,7 @@ import com.viaversion.viaversion.api.Via;
 import net.raphimc.viabedrock.api.model.BedrockBlockState;
 import net.raphimc.viabedrock.protocol.BedrockProtocol;
 import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
+import net.raphimc.viabedrock.protocol.storage.EntityTracker;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import net.pistonmaster.stackanvil.replay.PrivateFiles;
@@ -160,6 +161,12 @@ final class ReplaySceneDiagnostics {
                     || !connection.getProtocolInfo().getPipeline().contains(BedrockProtocol.class)) continue;
             BlockStateRewriter blocks = connection.get(BlockStateRewriter.class);
             if (blocks == null) continue;
+            var tracker = connection.get(EntityTracker.class);
+            var player = tracker == null ? null : tracker.getClientPlayer();
+            if (player != null) {
+                String feature = player.currentStructureFeature();
+                if (feature.length() <= 256) state.put("currentStructureFeature", feature);
+            }
             state.put("nativeAirRuntimeId", blocks.bedrockId(BedrockBlockState.AIR));
             state.put("nativeVanillaPaletteSize", BedrockProtocol.MAPPINGS.getBedrockBlockStates().size());
             state.put("coreCodeSource", BedrockProtocol.class.getProtectionDomain().getCodeSource().getLocation().toString());
