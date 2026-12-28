@@ -59,6 +59,13 @@ test("repeated private input stays on one owned display and revalidates its wind
   expect(f.calls.filter((call) => call.args[0] === "key")).toHaveLength(0);
 });
 
+test("pick block sends a middle button hold without moving the crosshair", async () => {
+  const f = fixture(isolated);
+  await f.ui.command(["ui", "button-hold", "middle", "120", "--client", "java"]);
+  expect(f.calls.at(-1)?.args).toEqual(["button-hold", window.id, "middle", "120"]);
+  expect(f.calls.some((call) => call.args[0] === "move")).toBe(false);
+});
+
 test("private pointer movement positions the selected window without pressing a button", async () => {
   const f = fixture(isolated);
   await f.ui.command(["ui", "move", "0.5", "0.25", "--client", "java"]);
@@ -112,7 +119,7 @@ test("native desktop clicks retain the selected button and require authorization
   });
   await expectRejection(f.ui.click(0.5, 0.5, window.id, "java", false, "right"));
   expect(f.calls.filter((call) => ["focus", "click"].includes(call.args[0] ?? ""))).toHaveLength(0);
-  for (const button of ["left", "right"] as const) {
+  for (const button of ["left", "right", "middle"] as const) {
     await f.ui.click(0.5, 0.5, window.id, "java", true, button);
     expect(f.calls.at(-1)?.args).toEqual(["click", window.id, "426", "239", button]);
   }
@@ -239,7 +246,7 @@ test("invalid drag paths and duration bounds emit no native calls", async () => 
   );
   for (const args of [
     ["right", "200", "0.5", "0.5", "0.6"],
-    ["middle", "200", "0.5", "0.5", "0.6", "0.5"],
+    ["side", "200", "0.5", "0.5", "0.6", "0.5"],
     ["left", "200", "0.5", "0.5"],
     ["left", "1001", "0", "0", "1", "1"],
   ]) {

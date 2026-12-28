@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:49:30 +0100
+Subject: [PATCH] fix(player): apply complete adventure settings atomically
+
+Read the five required protocol 2259 AdventureSettings flags as a
+single update. Retail 1.26.70.3 copies them at 0x143efc583. The old
+handler changed mining permission before reading the last two flags,
+so a truncated packet could lift an immutable world restriction.
+
+Retain the complete settings for the session. Do not equate the
+auto jump or name tag fields with Java preferences. The verified
+mining rule continues to use the effective PrivilegedBuilder grant.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index fea4aab9bbc381925a4a263de1984adff2d4d566..0930e175b99df1a70ef8e91dd9a4c1576e72315b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -571,11 +571,12 @@ public final class ClientPlayerPackets {
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_ADVENTURE_SETTINGS, null, wrapper -> {
+             wrapper.cancel();
+-            wrapper.read(Types.BOOLEAN); // no player vs mobs
+-            wrapper.read(Types.BOOLEAN); // no mobs vs player
+-            wrapper.user().get(GameSessionStorage.class).setImmutableWorld(wrapper.read(Types.BOOLEAN)); // immutable world
+-            wrapper.read(Types.BOOLEAN); // show name tags
+-            wrapper.read(Types.BOOLEAN); // auto jump
++            final byte[] flags = wrapper.read(Types.REMAINING_BYTES);
++            if (flags.length != 5) {
++                return;
++            }
++            wrapper.user().get(GameSessionStorage.class).setAdventureSettings(new GameSessionStorage.AdventureSettings(
++                    flags[0] != 0, flags[1] != 0, flags[2] != 0, flags[3] != 0, flags[4] != 0));
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.OPEN_SIGN, ClientboundPackets26_4.OPEN_SIGN_EDITOR, new PacketHandlers() {
+             @Override
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+index 5e05e0b62302472a08b09b9919e0437fe88458ef..20a16952bb8d7e7efa9cd25a26bb793702d4f09e 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+@@ -65,7 +65,7 @@ public class GameSessionStorage extends StoredObject {
+     private boolean soundServerAuthoritative;
+ 
+     private volatile ServerStats serverStats;
+-    private boolean immutableWorld;
++    private AdventureSettings adventureSettings;
+     private TextComponent deathMessage;
+     private String deathMessageSource;
+ 
+@@ -283,11 +283,15 @@ public class GameSessionStorage extends StoredObject {
+     }
+ 
+     public boolean isImmutableWorld() {
+-        return this.immutableWorld;
++        return this.adventureSettings != null && this.adventureSettings.immutableWorld();
+     }
+ 
+-    public void setImmutableWorld(final boolean immutableWorld) {
+-        this.immutableWorld = immutableWorld;
++    public AdventureSettings getAdventureSettings() {
++        return this.adventureSettings;
++    }
++
++    public void setAdventureSettings(final AdventureSettings adventureSettings) {
++        this.adventureSettings = adventureSettings;
+     }
+ 
+     public String getDeathMessageSource() {
+@@ -306,6 +310,9 @@ public class GameSessionStorage extends StoredObject {
+         this.deathMessage = deathMessage;
+     }
+ 
++    public record AdventureSettings(boolean noPlayerVsMobs, boolean noMobsVsPlayer, boolean immutableWorld, boolean showNameTags, boolean autoJump) {
++    }
++
+     public record ServerStats(float serverTime, float networkTime) {
+     }
+ 
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
+index 73bde7ddc16e3b4fce18c77d5b8e10ae204cc4e3..9bbfeefaaceba4822770bf9024a4a7e48e229daf 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
+@@ -312,6 +312,22 @@ final class PlayerGameTypePacketTest {
+         assertEquals(1, fixture.sent.size());
+     }
+ 
++    @Test
++    void truncatedAdventureSettingsCannotEnableMining() throws Exception {
++        final var fixture = new Fixture();
++        final var position = new BlockPosition(4, 70, 5);
++        final var input = Unpooled.wrappedBuffer(new byte[]{0, 0, 1, 1, 1, 0, 0, 0, 0});
++        try {
++            fixture.translate(ClientboundBedrockPackets.UPDATE_ADVENTURE_SETTINGS, input.readSlice(5));
++            assertFalse(ClientPlayerPackets.mayMine(fixture.user, fixture.local, position));
++            fixture.translate(ClientboundBedrockPackets.UPDATE_ADVENTURE_SETTINGS, input);
++            assertEquals(new GameSessionStorage.AdventureSettings(false, false, true, true, true), fixture.user.get(GameSessionStorage.class).getAdventureSettings());
++            assertFalse(ClientPlayerPackets.mayMine(fixture.user, fixture.local, position));
++        } finally {
++            input.release();
++        }
++    }
++
+     @Test
+     void immutableWorldHonorsBuilderGrantsAndHigherLayerRevocations() throws Exception {
+         final var fixture = new Fixture();
+@@ -328,6 +344,7 @@ final class PlayerGameTypePacketTest {
+             assertFalse(ClientPlayerPackets.mayMine(fixture.user, fixture.local, position));
+ 
+             fixture.translate(ClientboundBedrockPackets.UPDATE_ADVENTURE_SETTINGS, input);
++            assertEquals(new GameSessionStorage.AdventureSettings(true, true, false, true, true), fixture.user.get(GameSessionStorage.class).getAdventureSettings());
+             assertTrue(ClientPlayerPackets.mayMine(fixture.user, fixture.local, position));
+         } finally {
+             input.release();

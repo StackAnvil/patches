@@ -68,7 +68,7 @@ impl Decision {
                 input.release_key(code)?;
             }
         }
-        for button in [Button::Left, Button::Right] {
+        for button in [Button::Left, Button::Right, Button::Middle] {
             match (
                 input.buttons.contains(&Input::button_code(button)),
                 buttons.contains(&button),

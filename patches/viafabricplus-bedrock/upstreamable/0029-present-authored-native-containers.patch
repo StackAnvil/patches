@@ -126,6 +126,19 @@ button highlights on hover without exposing the stack's raw label.
 Preserve authored hover text and only fall back to a Java tooltip
 when a manual menu actually draws that slot's item.
 
+On a protocol 2259 replay of the Snowball Showdown daily cards,
+resolving the full inventory on pointer movement stalled the render
+thread for over a second. Keep the resolved controls while scrolling
+and update layout and hit testing together. Still resolve new slot
+or presentation data. Use the release position when the last drag
+sample and button release arrived in the same frame.
+
+In the same fixture, dragging still spent most of its time solving
+unchanged controls. Move only the scroll content and thumb in the
+solved layout, then update input geometry and any virtual rows.
+
+After a viewport resize, use the same clamped position for input as for drawing. In a 300-unit list enlarged from 100 to 150, the first wheel step must move from 150 to 132 instead of staying at the bottom.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 212801ae787bebfb8ad3cdf2f7dd11282b3ff0a7..837f1db7a3fb6a293eddef2b0393aa7c32e2cb7b 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -1533,10 +1546,10 @@ index 0000000000000000000000000000000000000000..985b2c9849d77600b0ca6fc2fcf79976
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c3a485e534289cc43a1445bfbb2886fd24b6ca67
+index 0000000000000000000000000000000000000000..1b98ac812c262550656a1dc15baaf37e6baaa124
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/BedrockNativeContainerScreen.java
-@@ -0,0 +1,2897 @@
+@@ -0,0 +1,2916 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -2435,6 +2448,27 @@ index 0000000000000000000000000000000000000000..c3a485e534289cc43a1445bfbb2886fd
 +        return this.tooltipData;
 +    }
 +
++    private void applyScroll(final boolean released) {
++        try {
++            this.scrollAnimation(released);
++            if (this.stale()) {
++                this.refresh();
++            } else if (this.scroll.moved()) {
++                // Reuse the current controls unless scrolling brought new collection rows into view.
++                final long now = this.animationTime();
++                this.lifecycle.advance(now);
++                final boolean layoutChanged = this.lifecycle.animations().layoutRevision() != this.layoutRevision;
++                final boolean visualChanged = this.nativeInput.visualRevision() != this.nativeInputRevision;
++                if (!this.partialLayout(now, this.pointerX, this.pointerY, layoutChanged, visualChanged)) {
++                    this.layout(now, this.pointerX, this.pointerY);
++                }
++                if (this.updateWindows()) this.refresh();
++            }
++        } catch (final RuntimeException error) {
++            this.fallback(error);
++        }
++    }
++
 +    private void scrollAnimation(final boolean released) {
 +        final var target = this.scroll.animationTarget();
 +        if (target == null || this.lifecycle == null) return;
@@ -2493,6 +2527,7 @@ index 0000000000000000000000000000000000000000..c3a485e534289cc43a1445bfbb2886fd
 +        if (this.solver == null || this.solvedScene != this.scene || this.solvedWidth != this.width || this.solvedHeight != this.height) return false;
 +        final var animations = this.lifecycle.animations();
 +        if (layoutChanged && animations.structureRevision() != this.structureRevision) return false;
++        if (this.scroll.moved() && !this.scroll.apply(this.solver)) return false;
 +        if (this.authoredController()) this.nativeInput.prepare(this.scene);
 +        final var cursor = new NativeUiCursorPlacement((float) this.pointerX, (float) this.pointerY, true);
 +        NativeUiLayout.Box root = null;
@@ -3356,8 +3391,7 @@ index 0000000000000000000000000000000000000000..c3a485e534289cc43a1445bfbb2886fd
 +        if (!this.current()) return false;
 +        if (this.waitingForPreference()) return true;
 +        if (!this.scroll.wheel(this.root, x, y, horizontal, vertical)) return super.mouseScrolled(x, y, horizontal, vertical);
-+        this.scrollAnimation(true);
-+        this.refreshSafely();
++        this.applyScroll(true);
 +        return true;
 +    }
 +
@@ -3414,8 +3448,7 @@ index 0000000000000000000000000000000000000000..c3a485e534289cc43a1445bfbb2886fd
 +        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && this.scroll.press(this.root, event.x(), event.y())) {
 +            // Scroll capture does not replace the authored controller's held-state callback.
 +            if (componentEvent != null) this.bookkeepingEvents(componentEvent);
-+            this.scrollAnimation(false);
-+            this.refreshSafely();
++            this.applyScroll(false);
 +            return true;
 +        }
 +        final String input = componentSource;
@@ -4002,8 +4035,7 @@ index 0000000000000000000000000000000000000000..c3a485e534289cc43a1445bfbb2886fd
 +        if (this.capturedButtons.contains(event.button())) return true;
 +        if (!this.current()) return false;
 +        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && this.scroll.drag(this.root, event.x(), event.y())) {
-+            this.scrollAnimation(false);
-+            this.refreshSafely();
++            this.applyScroll(false);
 +            return true;
 +        }
 +        return this.actionScope.subset() || super.mouseDragged(event, dx, dy);
@@ -4071,8 +4103,8 @@ index 0000000000000000000000000000000000000000..c3a485e534289cc43a1445bfbb2886fd
 +        }
 +        if (this.consumedReleases.contains(event.button())) return true;
 +        if (!this.current()) return false;
-+        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && this.scroll.release()) {
-+            this.scrollAnimation(true);
++        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && this.scroll.release(this.root, event.x(), event.y())) {
++            this.applyScroll(true);
 +            return true;
 +        }
 +        return this.actionScope.subset() || super.mouseReleased(event);
@@ -6073,10 +6105,10 @@ index 0000000000000000000000000000000000000000..44d90f0a3a28086674f341907125c26c
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerScroll.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerScroll.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f1032521190be945643e42b7a38a393635bdec00
+index 0000000000000000000000000000000000000000..49b73be50f8d10433c7e84aaf3f9773ef2cf597e
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerScroll.java
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,181 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -6114,8 +6146,10 @@ index 0000000000000000000000000000000000000000..f1032521190be945643e42b7a38a3936
 +    private String dragging;
 +    private NativeUiScene.Node animationTarget;
 +    private float grab;
++    private boolean moved;
 +
 +    Map<NativeUiScene.Node, Float> offsets(final NativeUiScene.Node root) {
++        this.moved = false;
 +        final String target = this.paths.get(this.animationTarget);
 +        this.paths.clear();
 +        final Map<NativeUiScene.Node, Float> result = new IdentityHashMap<>();
@@ -6123,6 +6157,15 @@ index 0000000000000000000000000000000000000000..f1032521190be945643e42b7a38a3936
 +        this.animationTarget = this.paths.entrySet().stream().filter(entry -> entry.getValue().equals(target))
 +            .map(Map.Entry::getKey).findFirst().orElse(null);
 +        return result;
++    }
++
++    boolean moved() { return this.moved; }
++
++    boolean apply(final NativeUiLayout solver) {
++        final Float offset = this.positions.get(this.paths.get(this.animationTarget));
++        if (offset == null || !solver.scrollTo(this.animationTarget, offset)) return false;
++        this.moved = false;
++        return true;
 +    }
 +
 +    NativeUiScene.Node animationTarget() { return this.animationTarget; }
@@ -6204,15 +6247,26 @@ index 0000000000000000000000000000000000000000..f1032521190be945643e42b7a38a3936
 +        return null;
 +    }
 +
++    boolean release(final NativeUiLayout.Box root, final double x, final double y) {
++        // Java may deliver button release before a frame has sampled the last pointer motion.
++        return this.drag(root, x, y) && this.release();
++    }
++
 +    boolean release() {
 +        if (this.dragging == null) return false;
 +        this.dragging = null;
 +        return true;
 +    }
 +
-+    private float offset(final NativeUiLayout.Box view) { return this.positions.getOrDefault(this.paths.get(view.node()), 0F); }
++    private float offset(final NativeUiLayout.Box view) {
++        return Math.min(NativeUiScroll.maximum(view), this.positions.getOrDefault(this.paths.get(view.node()), 0F));
++    }
 +    private void set(final NativeUiLayout.Box view, final float offset) {
-+        this.positions.put(this.paths.get(view.node()), Math.clamp(offset, 0, NativeUiScroll.maximum(view)));
++        final float next = Math.clamp(offset, 0, NativeUiScroll.maximum(view));
++        if (next != this.offset(view)) {
++            this.positions.put(this.paths.get(view.node()), next);
++            this.moved = true;
++        }
 +    }
 +
 +    private NativeUiLayout.Box find(final NativeUiLayout.Box box, final String path) {
@@ -12044,10 +12098,10 @@ index 0000000000000000000000000000000000000000..84d3733d9fa94f52840c0febaea631d3
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerScrollTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerScrollTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..c8e4dfc2310c28f9d5f085c902b3c4dad25e4e63
+index 0000000000000000000000000000000000000000..4b72f9d2e3e618321bac99d49e8fec53e1083212
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/container/NativeContainerScrollTest.java
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,83 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -12099,6 +12153,22 @@ index 0000000000000000000000000000000000000000..c8e4dfc2310c28f9d5f085c902b3c4da
 +        assertTrue(scroll.release());
 +        assertFalse(scroll.drag(root, 115, 10));
 +        assertFalse(scroll.release());
++        assertTrue(scroll.wheel(root, 10, 10, 0, 1));
++        root = layout(scroll, 150);
++        assertEquals(-132, root.children().getFirst().children().getFirst().bounds().y());
++    }
++
++    @Test
++    void releasePlacesTheThumbAndContentEvenWithoutAnIntermediateDragFrame() {
++        final var scroll = new NativeContainerScroll();
++        var root = layout(scroll, 100);
++        assertTrue(scroll.press(root, 115, 10));
++        assertTrue(scroll.release(root, 135, 60));
++        root = layout(scroll, 100);
++        assertEquals(-150F, root.children().getFirst().children().getFirst().bounds().y(), .001F);
++        assertEquals(50F, root.children().getLast().children().getFirst().bounds().y(), .001F);
++        assertFalse(scroll.drag(root, 115, 80));
++        assertFalse(scroll.release(root, 115, 10));
 +    }
 +
 +    private static NativeUiLayout.Box layout(final NativeContainerScroll scroll, final int height) {

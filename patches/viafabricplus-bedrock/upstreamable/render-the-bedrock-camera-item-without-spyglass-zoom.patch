@@ -1,0 +1,447 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:31:50 +0100
+Subject: [PATCH] feat(camera): render the Bedrock camera item without spyglass
+ zoom
+
+The retail 1.26.70.3 client uses letterboxing during item use and
+animates a shutter and photo frame on release. A script can grant a
+camera even when the ordinary give command rejects it. A held camera
+on BDS 1.26.71.1 produced ordinary use and release transactions without
+a CreatePhoto or PhotoTransfer on this path.
+
+Check the retained Bedrock identifier before suppressing Java scoping.
+Keep a real spyglass unchanged. Advance the overlay even when hidden
+and cancel it on equipment changes. Draw a plain paper border with the
+native dimensions without reading back or saving the player's screen.
+
+The HUD camera_renderer factory at 0x145e60bd0 selects the table at
+0x1507641b0. Slot +0x80 at 0x14e647290 advances the three phases and
+calls 0x14e6478a0 for bars and 0x14e647bd0 for the frame. Use the item
+component defaults at 0x143224d20 parsed by 0x14887d410.
+
+Hide the first-person hand while the camera is in use, as observed in
+the held 1.26.70.3 control. Use the same phases in authored UI controls
+with their own bounds and opacity. The unsupported-renderer test uses
+an unknown name now that camera_renderer is handled.
+
+Consume a passed camera block interaction before Java can start a second use in air. With BDS 1.26.71.1 and a camera aimed at a stone floor, retail 1.26.70.3 sent only block uses and spawned a tripod. The spyglass mapping previously started a shutter immediately after the placement transaction.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraItem.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraItem.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8edd3681637917e0da1873c0956d92cc5c56d43d
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraItem.java
+@@ -0,0 +1,100 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.camera;
++
++import com.viaversion.viafabricplus.bedrock.appearance.BedrockItemMetadata;
++import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.core.component.DataComponents;
++import net.minecraft.world.item.ItemStack;
++
++/** The camera item uses a spyglass on Java but keeps the player's ordinary field of view. */
++public final class BedrockCameraItem {
++    private static final float BAR_TICKS = 5F;
++    private static final float SHUTTER_TICKS = 3.33F;
++    private static final float PHOTO_TICKS = 20F;
++    private static final float SLIDE_TICKS = 5F;
++
++    private boolean aiming;
++    private long started;
++    private boolean showingPhoto;
++
++    public static boolean camera(final ItemStack stack) {
++        return BedrockInputPermissions.isBedrockConnection() && !stack.isEmpty()
++                && "minecraft:camera".equals(BedrockItemMetadata.get(stack.get(DataComponents.CUSTOM_DATA)).identifier());
++    }
++
++    public void draw(final GuiGraphicsExtractor graphics, final int width, final int height, final float alpha) {
++        final var player = Minecraft.getInstance().player;
++        final boolean equipped = player != null && player.isAlive() && camera(player.getMainHandItem());
++        final Frame frame = advance(equipped, equipped && player.isUsingItem() && camera(player.getUseItem()), System.nanoTime());
++        if (alpha <= 0 || frame == Frame.EMPTY || width <= 0 || height <= 0) return;
++        final int opacity = Math.round(Math.min(1F, alpha) * 255) << 24;
++        if (frame.photo > 0) {
++            final int size = Math.round(height * 0.8F);
++            final int left = (width - size) / 2;
++            final int top = height - size - 22 + Math.round(height * (1F - frame.photo));
++            final int edge = Math.max(1, size / 16);
++            final int bottom = top + size + Math.round(height * (1F - frame.photo));
++            final int paper = opacity | 0xEDEDED;
++            graphics.fill(left, top, left + size, top + edge, paper);
++            graphics.fill(left, top + edge, left + edge, bottom, paper);
++            graphics.fill(left + size - edge, top + edge, left + size, bottom, paper);
++            graphics.fill(left + edge, bottom - size / 6, left + size - edge, bottom, paper);
++        }
++        final int bars = Math.round(height * frame.bars);
++        if (bars > 0) {
++            graphics.fill(0, 0, width, bars, opacity);
++            graphics.fill(0, height - bars, width, height, opacity);
++        }
++    }
++
++    public void reset() {
++        this.aiming = false;
++        this.showingPhoto = false;
++    }
++
++    Frame advance(final boolean equipped, final boolean using, final long now) {
++        if (!equipped) {
++            reset();
++            return Frame.EMPTY;
++        }
++        if (using != aiming) {
++            aiming = using;
++            showingPhoto = !aiming;
++            started = now;
++        }
++        if (!aiming && !showingPhoto) return Frame.EMPTY;
++        final float ticks = (now - started) / 50_000_000F;
++        if (aiming) return new Frame(0.08F * Math.min(1F, ticks / BAR_TICKS), 0);
++        if (ticks < SHUTTER_TICKS) return new Frame(0.5F * (1F - ticks / SHUTTER_TICKS), 1);
++        final float remaining = PHOTO_TICKS - (ticks - SHUTTER_TICKS);
++        if (remaining > 0) return new Frame(0, Math.min(1F, remaining / SLIDE_TICKS));
++        showingPhoto = false;
++        return Frame.EMPTY;
++    }
++
++    record Frame(float bars, float photo) {
++        static final Frame EMPTY = new Frame(0, 0);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinCameraItemHands.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinCameraItemHands.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ad90f22cbff2c6363ef09e3bd9abf80981cf8203
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinCameraItemHands.java
+@@ -0,0 +1,43 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.mojang.blaze3d.vertex.PoseStack;
++import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraItem;
++import net.minecraft.client.renderer.FirstPersonHandsAndItemsRenderer;
++import net.minecraft.client.renderer.SubmitNodeCollector;
++import net.minecraft.client.renderer.state.level.FirstPersonHandsAndItemsRenderState;
++import net.minecraft.client.renderer.state.level.PlayerRenderState;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++@Mixin(FirstPersonHandsAndItemsRenderer.class)
++public abstract class MixinCameraItemHands {
++    @Inject(method = "submitHandsWithItems", at = @At("HEAD"), cancellable = true, require = 1)
++    private void hideCameraHands(final float partialTick, final PoseStack poses, final SubmitNodeCollector collector,
++                                 final PlayerRenderState player, final FirstPersonHandsAndItemsRenderState items,
++                                 final CallbackInfo ci) {
++        if (player.avatarRenderState.isUsingItem && BedrockCameraItem.camera(items.mainHandItem)) ci.cancel();
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinCameraItemHud.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinCameraItemHud.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..90afeaa7edc6524eae7e2ceb5d1b3d75c6f28a09
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinCameraItemHud.java
+@@ -0,0 +1,42 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraItem;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.client.gui.Hud;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Unique;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++@Mixin(Hud.class)
++public abstract class MixinCameraItemHud {
++    @Unique
++    private final BedrockCameraItem bedrockCameraItem = new BedrockCameraItem();
++
++    @Inject(method = "extractRenderState", at = @At("HEAD"), require = 1)
++    private void drawCameraItem(final GuiGraphicsExtractor graphics, final CallbackInfo ci) {
++        this.bedrockCameraItem.draw(graphics, graphics.guiWidth(), graphics.guiHeight(), ((Hud) (Object) this).isHidden() ? 0F : 1F);
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinCameraItemPlayer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinCameraItemPlayer.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c7253e4b4a56f31f537e659254d0d502abeaa32
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinCameraItemPlayer.java
+@@ -0,0 +1,36 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.injection.mixin.features.render;
++
++import com.llamalad7.mixinextras.injector.ModifyReturnValue;
++import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraItem;
++import net.minecraft.world.entity.player.Player;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.injection.At;
++
++@Mixin(Player.class)
++public abstract class MixinCameraItemPlayer {
++    @ModifyReturnValue(method = "isScoping", at = @At("RETURN"), require = 1)
++    private boolean preserveCameraView(final boolean scoping) {
++        return scoping && !BedrockCameraItem.camera(((Player) (Object) this).getUseItem());
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockItemUse.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockItemUse.java
+index 24b1527e1e8d88113c7a3ac59ebf152636395eb9..5d59a540605a369e295c5eeb592574b0d66732ba 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockItemUse.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockItemUse.java
+@@ -21,6 +21,7 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.input;
+ 
++import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraItem;
+ import com.viaversion.viafabricplus.bedrock.inventory.TrapdoorPlacement;
+ import com.viaversion.viafabricplus.bedrock.appearance.BedrockItemMetadata;
+ import com.viaversion.viafabricplus.bedrock.settings.base.FeelFeature;
+@@ -231,6 +232,10 @@ public final class BedrockItemUse {
+     public static InteractionResult blockResult(final InteractionResult result, final InteractionHand hand) {
+         final var player = Minecraft.getInstance().player;
+         if (held && hand == InteractionHand.MAIN_HAND && player != null && result == InteractionResult.PASS) {
++            // A camera block use places a tripod. Falling through would also take a handheld photo.
++            if (BedrockCameraItem.camera(player.getMainHandItem())) {
++                return InteractionResult.CONSUME;
++            }
+             // Paper cannot predict placement. Pace retries without reporting a successful prediction.
+             final var data = player.getMainHandItem().get(DataComponents.CUSTOM_DATA);
+             pacedAttempt |= data != null && data.copyTag().getBooleanOr(ItemDataRewriter.BEDROCK_BLOCK_PLACER_TAG, false);
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
+index afaa939e65f75eee4bce02ce60f96268fdf4a4d0..9c30647c65980d2fd9529a1f128b5b96fc35a682 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiRenderer.java
+@@ -22,6 +22,7 @@
+ package com.viaversion.viafabricplus.bedrock.screen.ui;
+ 
+ import com.mojang.serialization.JsonOps;
++import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraItem;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
+ import java.util.concurrent.ThreadLocalRandom;
+ import java.util.IdentityHashMap;
+@@ -47,6 +48,7 @@ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ public final class NativeUiRenderer implements NativeUiLayout.Metrics {
+     /** Bedrock's two-color fill, used by vanilla screen backgrounds and The Hive's form panels. */
+     public static final String GRADIENT_RENDERER = "gradient_renderer";
++    private static final String CAMERA_RENDERER = "camera_renderer";
+     private static final String HOTBAR_RENDERER = "hotbar_renderer";
+     private static final String HOTBAR_SLOTS_RENDERER = "hotbar_slots_renderer";
+     private static final String HOTBAR_COOLDOWN_RENDERER = "hotbar_cooldown_renderer";
+@@ -69,9 +71,10 @@ public final class NativeUiRenderer implements NativeUiLayout.Metrics {
+             || renderer.equals(JUMP_RENDERER) || renderer.equals(DASH_RENDERER)
+             || renderer.equals(HEART_RENDERER) || renderer.equals(MOUNT_HEART_RENDERER)
+             || renderer.equals(HUNGER_RENDERER) || renderer.equals(BUBBLES_RENDERER) || renderer.equals(BedrockMobEffects.RENDERER)
+-            || renderer.equals(ARMOR_RENDERER) || renderer.equals(GRADIENT_RENDERER);
++            || renderer.equals(CAMERA_RENDERER) || renderer.equals(ARMOR_RENDERER) || renderer.equals(GRADIENT_RENDERER);
+     }
+ 
++    private final BedrockCameraItem camera = new BedrockCameraItem();
+     private final NativeUiActorPortraits portraits = new NativeUiActorPortraits();
+     private final Font font;
+     private final NativeUiImages images;
+@@ -85,7 +88,7 @@ public final class NativeUiRenderer implements NativeUiLayout.Metrics {
+         this.images = images;
+     }
+ 
+-    public void reset() { this.texts.clear(); this.wrapped.clear(); this.hunger.clear(); this.hearts.clear(); }
++    public void reset() { this.texts.clear(); this.wrapped.clear(); this.hunger.clear(); this.hearts.clear(); this.camera.reset(); }
+     public void retain(final List<NativeUiScene.Node> roots) {
+         final Set<NativeUiScene.Node> live = Collections.newSetFromMap(new IdentityHashMap<>());
+         for (final var root : roots) collect(root, live);
+@@ -153,6 +156,16 @@ public final class NativeUiRenderer implements NativeUiLayout.Metrics {
+                 case HOTBAR_RENDERER -> NativeUiHotbar.slot(graphics, draw.box(), draw.alpha(), this.images);
+                 case HOTBAR_SLOTS_RENDERER -> NativeUiHotbar.slots(graphics, draw.box(), draw.alpha(), this.images);
+                 case HOTBAR_COOLDOWN_RENDERER -> NativeUiHotbar.cooldown(graphics, draw.box(), draw.alpha());
++                case CAMERA_RENDERER -> {
++                    final var bounds = draw.box().bounds();
++                    graphics.pose().pushMatrix();
++                    try {
++                        graphics.pose().translate(bounds.x(), bounds.y());
++                        this.camera.draw(graphics, Math.round(bounds.width()), Math.round(bounds.height()), draw.alpha());
++                    } finally {
++                        graphics.pose().popMatrix();
++                    }
++                }
+                 case GRADIENT_RENDERER -> gradient(graphics, draw.box(), draw.alpha());
+                 case JUMP_RENDERER, DASH_RENDERER -> NativeUiRidingBar.draw(graphics, draw.box(), draw.alpha(), this.images,
+                     node.string("renderer", "").equals(DASH_RENDERER));
+diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
+index 6012fe3c69c4e7e12bfee7d64e6fdd425b30a378..d2e49d14da5309feaf16afcb4b3fd3f70144e5ca 100644
+--- a/src/main/resources/viafabricplus-bedrock.mixins.json
++++ b/src/main/resources/viafabricplus-bedrock.mixins.json
+@@ -228,6 +228,9 @@
+     "features.render.MixinBedrockFirstPersonBobbing",
+     "features.render.MixinBedrockFirstPersonProjection",
+     "features.render.MixinBedrockCameraFov",
++    "features.render.MixinCameraItemHands",
++    "features.render.MixinCameraItemHud",
++    "features.render.MixinCameraItemPlayer",
+     "features.render.MixinBedrockDeathCameraEffects",
+     "features.render.MixinBedrockDeathBlockOutline",
+     "features.screen.DeathScreenAccess",
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraItemTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraItemTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac8adfba91e5c14ffa6ca3173e116233ea0d2072
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraItemTest.java
+@@ -0,0 +1,47 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.camera;
++
++import static org.junit.jupiter.api.Assertions.*;
++
++import org.junit.jupiter.api.Test;
++
++final class BedrockCameraItemTest {
++    @Test
++    void releaseOpensTheShutterAndSlidesThePhotoOffScreen() {
++        final var camera = new BedrockCameraItem();
++        camera.advance(true, true, 0);
++        assertEquals(0.08F, camera.advance(true, true, 500_000_000L).bars());
++        assertEquals(0.5F, camera.advance(true, false, 600_000_000L).bars());
++        assertEquals(1F, camera.advance(true, false, 900_000_000L).photo());
++        assertEquals(0.666F, camera.advance(true, false, 1_600_000_000L).photo(), 0.001F);
++        assertEquals(BedrockCameraItem.Frame.EMPTY, camera.advance(true, false, 1_800_000_000L));
++    }
++
++    @Test
++    void switchingAwayWhileAimingDoesNotTriggerAShutterWhenReequipped() {
++        final var camera = new BedrockCameraItem();
++        camera.advance(true, true, 0);
++        camera.advance(false, false, 500_000_000L);
++        assertEquals(BedrockCameraItem.Frame.EMPTY, camera.advance(true, false, 600_000_000L));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneTest.java
+index c406790a02dd67d9cae88ed0c18502b0f11c8e8f..3d4d879f8d35b121207d56bf5db51141c10fcb20 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneTest.java
+@@ -53,7 +53,7 @@ final class NativeUiSceneTest {
+     void failureIdentifiesTheSameRendererWhenItsParentBecomesVisibleWithoutExposingText() {
+         final String scene = """
+                 {"format":1,"root":{"name":"chest.small_chest_screen","children":[{},{"visible":false,"children":[
+-                  {"type":"custom","renderer":"camera_renderer","text":"private title","name":"https://private.example"}
++                  {"type":"custom","renderer":"unrecognized_renderer","text":"private title","name":"https://private.example"}
+                 ]}]}}
+                 """;
+         final var root = NativeUiScene.parse(scene, Set.of()).root();
+@@ -61,9 +61,9 @@ final class NativeUiSceneTest {
+         final var revealed = assertThrows(IllegalArgumentException.class, () -> NativeUiScene.validateVisibleControls(root, Set.of()));
+         final var initial = assertThrows(IllegalArgumentException.class, () -> NativeUiScene.parse(scene.replace("false", "true"), Set.of()));
+         assertEquals(initial.getMessage(), revealed.getMessage());
+-        assertTrue(initial.getMessage().contains("renderer=camera_renderer host=chest.small_chest_screen path=root/children[1]/children[0]"));
++        assertTrue(initial.getMessage().contains("renderer=unrecognized_renderer host=chest.small_chest_screen path=root/children[1]/children[0]"));
+         assertFalse(initial.getMessage().contains("private"));
+-        NativeUiScene.validateVisibleControls(root, Set.of("camera_renderer"));
++        NativeUiScene.validateVisibleControls(root, Set.of("unrecognized_renderer"));
+     }
+ 
+     @Test

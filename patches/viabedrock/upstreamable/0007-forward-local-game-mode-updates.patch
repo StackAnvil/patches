@@ -14,16 +14,35 @@ otherwise remote spectator visibility and interaction state remain stale.
 Bind cached modes to both profile and actor identity, preserving list
 refreshes and clearing removed or replaced actors.
 
-Send only changed remote modes. Keep the existing local profile/event
-updates and Java effective-mode fallback separate from native aim rules.
+Send only changed remote modes. Resolve Java effective-mode fallback
+separately from native aim rules.
 
 Player-list refreshes use the local actor's authoritative mode rather than
 the remote spawn cache. A protocol-2225 observer replay showed a Creative
 local profile recreated as Survival before the first explicit mode event.
 Keep the remote fallback and identity cache unchanged.
 
+Protocol 2259 SetDefaultGameType accepts 0, 1, 2, 5 and 6. Ignore
+unknown values instead of switching inheriting spectators to survival.
+The retail 1.26.70.3 handler at 0x143ef70a0 changes the level default
+but dispatches the local refresh only for mode 5 (Default). Keep the
+Java fallback for inherited Undefined actors and send local updates
+only when the effective mode changes. Reapplying an explicit mode
+also resets local abilities and invalidates vehicle prediction.
+
+Distinguish unknown game type values from the valid Undefined value
+(-1) on packets 62 and 151. Protocol 2259 GameType does not define 3,
+4 or values above 6. Falling back to Undefined for malformed input
+can silently move a spectator into the level default mode. Reject
+invalid Java requests before indexing the game mode array or
+emitting profile and ability changes.
+
+The retail client dispatches SetPlayerGameType at 0x1479d99e0.
+In a Java 26.4.1 test, switching to spectator and back sent values
+6 and 0 to BDS 1.26.71.1. Both came back in UpdatePlayerGameType.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index fa6f3adc0e7a10d81f88c6783b704280bed69e77..5785b6f1cc52f335e75085be59c520dc6ebdcc71 100644
+index fa6f3adc0e7a10d81f88c6783b704280bed69e77..98d44b954ccc9ce660c3c4267895965f7cb681a8 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 @@ -30,6 +30,7 @@ import net.raphimc.viabedrock.ViaBedrock;
@@ -34,7 +53,31 @@ index fa6f3adc0e7a10d81f88c6783b704280bed69e77..5785b6f1cc52f335e75085be59c520dc
  import net.raphimc.viabedrock.api.util.BitSets;
  import net.raphimc.viabedrock.api.util.EnumUtil;
  import net.raphimc.viabedrock.api.util.MathUtil;
-@@ -208,8 +209,24 @@ public final class ClientPlayerPackets {
+@@ -192,51 +193,84 @@ public final class ClientPlayerPackets {
+                 default -> throw new IllegalStateException("Unhandled RewindType: " + rewindType);
+             }
+         });
+-        protocol.registerClientbound(ClientboundBedrockPackets.SET_PLAYER_GAME_TYPE, null, new PacketHandlers() {
+-            @Override
+-            protected void register() {
+-                handler(wrapper -> {
+-                    wrapper.cancel();
+-                    wrapper.user().get(EntityTracker.class).getClientPlayer().setGameType(GameType.getByValue(wrapper.read(BedrockTypes.VAR_INT), GameType.Undefined)); // game type
+-                });
+-                handler(CLIENT_PLAYER_GAME_MODE_INFO_UPDATE);
+-                handler(CLIENT_PLAYER_GAME_MODE_UPDATE);
++        protocol.registerClientbound(ClientboundBedrockPackets.SET_PLAYER_GAME_TYPE, null, wrapper -> {
++            wrapper.cancel();
++            final GameType gameType = GameType.getByValue(wrapper.read(BedrockTypes.VAR_INT));
++            if (gameType == null) {
++                return;
+             }
++            wrapper.user().get(EntityTracker.class).getClientPlayer().setGameType(gameType);
++            CLIENT_PLAYER_GAME_MODE_INFO_UPDATE.handle(wrapper);
++            CLIENT_PLAYER_GAME_MODE_UPDATE.handle(wrapper);
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.SET_DEFAULT_GAME_TYPE, null, new PacketHandlers() {
+             @Override
              protected void register() {
                  handler(wrapper -> {
                      wrapper.cancel();
@@ -43,9 +86,11 @@ index fa6f3adc0e7a10d81f88c6783b704280bed69e77..5785b6f1cc52f335e75085be59c520dc
 +                    final GameSessionStorage gameSession = wrapper.user().get(GameSessionStorage.class);
 +                    final GameType previousDefault = gameSession.getLevelGameType();
 +                    final GameType nextDefault = GameType.getByValue(wrapper.read(BedrockTypes.VAR_INT), GameType.Undefined); // game type
++                    if (nextDefault == GameType.Undefined || nextDefault == previousDefault) {
++                        return;
++                    }
 +                    gameSession.setLevelGameType(nextDefault);
 +                    final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
-+                    clientPlayer.updateJavaGameMode();
 +                    final var updates = wrapper.user().get(PlayerListStorage.class).getGameModeUpdates(previousDefault, nextDefault);
 +                    updates.remove(clientPlayer.javaUuid());
 +                    if (!updates.isEmpty()) {
@@ -58,10 +103,15 @@ index fa6f3adc0e7a10d81f88c6783b704280bed69e77..5785b6f1cc52f335e75085be59c520dc
 +                        });
 +                        playerInfoUpdate.send(BedrockProtocol.class);
 +                    }
++                    if (clientPlayer.javaGameMode() != GameTypeRewriter.getEffectiveGameMode(clientPlayer.gameType(), nextDefault)) {
++                        clientPlayer.updateJavaGameMode();
++                        CLIENT_PLAYER_GAME_MODE_INFO_UPDATE.handle(wrapper);
++                        CLIENT_PLAYER_GAME_MODE_UPDATE.handle(wrapper);
++                    }
                  });
-                 handler(CLIENT_PLAYER_GAME_MODE_INFO_UPDATE);
-                 handler(CLIENT_PLAYER_GAME_MODE_UPDATE);
-@@ -217,7 +234,7 @@ public final class ClientPlayerPackets {
+-                handler(CLIENT_PLAYER_GAME_MODE_INFO_UPDATE);
+-                handler(CLIENT_PLAYER_GAME_MODE_UPDATE);
+             }
          });
          protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_PLAYER_GAME_TYPE, ClientboundPackets26_4.PLAYER_INFO_UPDATE, wrapper -> {
              final GameSessionStorage gameSession = wrapper.user().get(GameSessionStorage.class);
@@ -69,10 +119,15 @@ index fa6f3adc0e7a10d81f88c6783b704280bed69e77..5785b6f1cc52f335e75085be59c520dc
 +            final EntityTracker tracker = wrapper.user().get(EntityTracker.class);
              final PlayerListStorage playerList = wrapper.user().get(PlayerListStorage.class);
  
-             final GameType gameType = GameType.getByValue(wrapper.read(BedrockTypes.VAR_INT), GameType.Undefined); // game type
-@@ -225,18 +242,27 @@ public final class ClientPlayerPackets {
+-            final GameType gameType = GameType.getByValue(wrapper.read(BedrockTypes.VAR_INT), GameType.Undefined); // game type
++            final GameType gameType = GameType.getByValue(wrapper.read(BedrockTypes.VAR_INT)); // game type
+             final long entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // entity unique id
              wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // tick
  
++            if (gameType == null) {
++                wrapper.cancel();
++                return;
++            }
              final Pair<UUID, String> playerListEntry = playerList.getPlayer(entityUniqueId);
 -            if (playerListEntry == null) {
 +            if (playerListEntry == null || !(tracker.getEntityByUid(entityUniqueId) instanceof PlayerEntity player)
@@ -103,6 +158,51 @@ index fa6f3adc0e7a10d81f88c6783b704280bed69e77..5785b6f1cc52f335e75085be59c520dc
                  CLIENT_PLAYER_GAME_MODE_UPDATE.handle(wrapper);
              }
          });
+@@ -603,24 +637,27 @@ public final class ClientPlayerPackets {
+                 clientPlayer.addAuthInputData(flying ? PlayerAuthInputData.StartFlying : PlayerAuthInputData.StopFlying);
+             }
+         });
+-        protocol.registerServerbound(ServerboundPackets26_3.CHANGE_GAME_MODE, ServerboundBedrockPackets.SET_PLAYER_GAME_TYPE, new PacketHandlers() {
+-            @Override
+-            protected void register() {
+-                handler(wrapper -> {
+-                    final GameMode gameMode = GameMode.values()[wrapper.read(Types.VAR_INT)]; // game mode
+-                    final GameType gameType = switch (gameMode) {
+-                        case SURVIVAL -> GameType.Survival;
+-                        case CREATIVE -> GameType.Creative;
+-                        case ADVENTURE -> GameType.Adventure;
+-                        case SPECTATOR -> GameType.Spectator;
+-                        default -> throw new IllegalStateException("Unhandled GameMode: " + gameMode);
+-                    };
+-                    wrapper.write(BedrockTypes.VAR_INT, gameType.getValue()); // game type
+-                    wrapper.user().get(EntityTracker.class).getClientPlayer().setGameType(gameType);
+-                });
+-                handler(CLIENT_PLAYER_GAME_MODE_INFO_UPDATE);
+-                handler(CLIENT_PLAYER_GAME_MODE_UPDATE);
++        protocol.registerServerbound(ServerboundPackets26_3.CHANGE_GAME_MODE, ServerboundBedrockPackets.SET_PLAYER_GAME_TYPE, wrapper -> {
++            final int mode = wrapper.read(Types.VAR_INT);
++            if (mode < 0 || mode >= GameMode.values().length) {
++                wrapper.cancel();
++                return;
++            }
++            final GameType gameType = switch (GameMode.values()[mode]) {
++                case SURVIVAL -> GameType.Survival;
++                case CREATIVE -> GameType.Creative;
++                case ADVENTURE -> GameType.Adventure;
++                case SPECTATOR -> GameType.Spectator;
++                default -> null;
++            };
++            if (gameType == null) {
++                wrapper.cancel();
++                return;
+             }
++            wrapper.write(BedrockTypes.VAR_INT, gameType.getValue());
++            wrapper.user().get(EntityTracker.class).getClientPlayer().setGameType(gameType);
++            CLIENT_PLAYER_GAME_MODE_INFO_UPDATE.handle(wrapper);
++            CLIENT_PLAYER_GAME_MODE_UPDATE.handle(wrapper);
+         });
+         protocol.registerServerbound(ServerboundPackets26_3.PUNCH, ServerboundBedrockPackets.ANIMATE, wrapper -> {
+             final GameSessionStorage gameSession = wrapper.user().get(GameSessionStorage.class);
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
 index 898ba329e13fea5763492b836cee36240ee72fa6..59bb46f9b87a7f7600c2c0b3d3aff99a81beb855 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/HudPackets.java
@@ -279,10 +379,10 @@ index 0000000000000000000000000000000000000000..a26eb005d087f458eb3433d00c84ec9c
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..72056974b427016f85820143cae10b8e98c8d7cc
+index 0000000000000000000000000000000000000000..067b22b1b76aad553855f533cffce9f7827746e7
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerGameTypePacketTest.java
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,416 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -314,6 +414,7 @@ index 0000000000000000000000000000000000000000..72056974b427016f85820143cae10b8e
 +import com.viaversion.viaversion.api.protocol.packet.State;
 +import com.viaversion.viaversion.api.type.Types;
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import io.netty.buffer.Unpooled;
 +import io.netty.buffer.ByteBuf;
@@ -386,7 +487,7 @@ index 0000000000000000000000000000000000000000..72056974b427016f85820143cae10b8e
 +    }
 +
 +    @Test
-+    void defaultPacketsRefreshOnlyChangedRemoteProfilesAndPreserveLocalEvents() throws Exception {
++    void defaultPacketsRefreshInheritedProfilesWithoutReapplyingAnExplicitLocalMode() throws Exception {
 +        final var fixture = new Fixture();
 +        final UUID inherited = UUID.randomUUID();
 +        final UUID undefined = UUID.randomUUID();
@@ -397,20 +498,18 @@ index 0000000000000000000000000000000000000000..72056974b427016f85820143cae10b8e
 +        fixture.local.setGameType(GameType.Survival);
 +
 +        fixture.updateDefault(GameType.Spectator);
-+        assertEquals(List.of(Map.of(inherited, GameMode.SPECTATOR, undefined, GameMode.SPECTATOR),
-+                Map.of(fixture.local.javaUuid(), GameMode.SURVIVAL)), fixture.profileUpdates());
++        assertEquals(List.of(Map.of(inherited, GameMode.SPECTATOR, undefined, GameMode.SPECTATOR)), fixture.profileUpdates(0));
 +        assertEquals(GameMode.SURVIVAL, fixture.local.javaGameMode());
 +
 +        fixture.sent.clear();
 +        fixture.updateDefault(GameType.Survival);
-+        assertEquals(List.of(Map.of(inherited, GameMode.SURVIVAL, undefined, GameMode.SURVIVAL),
-+                Map.of(fixture.local.javaUuid(), GameMode.SURVIVAL)), fixture.profileUpdates());
++        assertEquals(List.of(Map.of(inherited, GameMode.SURVIVAL, undefined, GameMode.SURVIVAL)), fixture.profileUpdates(0));
 +
 +        fixture.players.removePlayer(inherited);
 +        fixture.players.removePlayer(undefined);
 +        fixture.sent.clear();
 +        fixture.updateDefault(GameType.Creative);
-+        assertEquals(List.of(Map.of(fixture.local.javaUuid(), GameMode.SURVIVAL)), fixture.profileUpdates());
++        assertTrue(fixture.sent.isEmpty());
 +    }
 +
 +    @Test
@@ -430,12 +529,54 @@ index 0000000000000000000000000000000000000000..72056974b427016f85820143cae10b8e
 +        assertFalse(packet.isCancelled());
 +        assertEquals(fixture.local.javaUuid(), packet.get(Types.UUID, 0));
 +        assertEquals(GameMode.SURVIVAL, fixture.local.javaGameMode());
-+        assertTrue(fixture.profileUpdates().isEmpty());
++        assertTrue(fixture.profileUpdates(1).isEmpty());
 +
 +        fixture.sent.clear();
 +        fixture.updateDefault(GameType.Spectator);
 +        assertEquals(GameMode.SPECTATOR, fixture.local.javaGameMode());
-+        assertEquals(List.of(Map.of(fixture.local.javaUuid(), GameMode.SPECTATOR)), fixture.profileUpdates());
++        assertEquals(List.of(Map.of(fixture.local.javaUuid(), GameMode.SPECTATOR)), fixture.profileUpdates(1));
++    }
++
++    @Test
++    void unknownAndRepeatedDefaultsLeaveInheritedSpectatorModeIntact() throws Exception {
++        final var fixture = new Fixture();
++        fixture.updatePlayer(10, GameType.Default);
++        fixture.updateDefault(GameType.Spectator);
++        fixture.sent.clear();
++        fixture.updateDefault(GameType.Spectator);
++        fixture.updateDefault(GameType.Undefined);
++        assertEquals(GameMode.SPECTATOR, fixture.local.javaGameMode());
++        assertTrue(fixture.sent.isEmpty());
++    }
++
++    @Test
++    void unknownModesLeaveSpectatorsUnchangedAndSendNoRequest() throws Exception {
++        final var fixture = new Fixture();
++        fixture.local.setGameType(GameType.Spectator);
++        fixture.sent.clear();
++        final var input = Unpooled.buffer();
++        try {
++            BedrockTypes.VAR_INT.write(input, 3);
++            assertTrue(fixture.translate(ClientboundBedrockPackets.SET_PLAYER_GAME_TYPE, input).isCancelled());
++            assertEquals(GameMode.SPECTATOR, fixture.local.javaGameMode());
++
++            input.clear();
++            BedrockTypes.VAR_INT.write(input, 7);
++            BedrockTypes.VAR_LONG.write(input, 10L);
++            BedrockTypes.UNSIGNED_VAR_LONG.write(input, 17L);
++            assertTrue(fixture.translate(ClientboundBedrockPackets.UPDATE_PLAYER_GAME_TYPE, input).isCancelled());
++            assertEquals(GameMode.SPECTATOR, fixture.local.javaGameMode());
++
++            input.clear();
++            Types.VAR_INT.write(input, 4);
++            final var packet = new PacketWrapperImpl(ServerboundPackets26_3.CHANGE_GAME_MODE, input, fixture.user);
++            fixture.protocol.changeMode(packet);
++            assertTrue(packet.isCancelled());
++            assertTrue(fixture.sent.isEmpty());
++            assertEquals(GameMode.SPECTATOR, fixture.local.javaGameMode());
++        } finally {
++            input.release();
++        }
 +    }
 +
 +    @Test
@@ -609,7 +750,7 @@ index 0000000000000000000000000000000000000000..72056974b427016f85820143cae10b8e
 +            return result;
 +        }
 +
-+        private List<Map<UUID, GameMode>> profileUpdates() {
++        private List<Map<UUID, GameMode>> profileUpdates(final int expectedEvents) {
 +            final var profiles = new ArrayList<Map<UUID, GameMode>>();
 +            int events = 0;
 +            for (final byte[] bytes : this.sent) {
@@ -637,7 +778,7 @@ index 0000000000000000000000000000000000000000..72056974b427016f85820143cae10b8e
 +                    input.release();
 +                }
 +            }
-+            assertEquals(1, events);
++            assertEquals(expectedEvents, events);
 +            return profiles;
 +        }
 +    }
@@ -646,6 +787,10 @@ index 0000000000000000000000000000000000000000..72056974b427016f85820143cae10b8e
 +        private TestProtocol() {
 +            ClientPlayerPackets.register(this);
 +            HudPackets.register(this);
++        }
++
++        private void changeMode(final PacketWrapper packet) throws Exception {
++            this.serverboundMappings.mappedPacket(State.PLAY, packet.getId()).handler().handle(packet);
 +        }
 +
 +        private PacketMapping clientbound(final PacketWrapper packet) {

@@ -14,6 +14,12 @@ Leave the authoritative block and count updates to Bedrock.
 
 The Bedrock 1.26.70.3 local actor sets a flag at 0x1435b7773 for event 74. The pending input path at 0x1420e1ad6 checks the flag and calls 0x147971e90 to clear the repeat. Stop held crossbow repeats on that signal and retire local prediction with the key release.
 
+Bedrock 1.26.70.3 repeated a 0.15 second duration-only component
+after the normal air delay and a 1.5 second one after its full cycle.
+On a local 1.26.71.1 server, releasing early sent one release. Finishing
+first did not. Advance these uses on simulation ticks, including on
+Java carriers that have no native Java use animation.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index c250363b97b00f2985013fc0e6d87a916304469a..098d4981aef41cd40e8ba2ddfa09b607c34cdb7e 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -34,6 +40,31 @@ index c250363b97b00f2985013fc0e6d87a916304469a..098d4981aef41cd40e8ba2ddfa09b607
          PayloadTypeRegistry.serverboundPlay().register(CommandBlockEditPayload.TYPE, CommandBlockEditPayload.CODEC);
          PayloadTypeRegistry.serverboundPlay().register(CommandMinecartEditPayload.TYPE, CommandMinecartEditPayload.CODEC);
          BedrockCommandBlockScreen.register();
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemMetadata.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemMetadata.java
+index 4017923c559987cad68cb5b3509b816362f86fec..6321dbd39e43fcdb1d0bbb52958527b9c7acc7b7 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemMetadata.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockItemMetadata.java
+@@ -28,8 +28,8 @@ import net.raphimc.viabedrock.protocol.model.ItemAnimationData;
+ import net.raphimc.viabedrock.protocol.rewriter.ItemDataRewriter;
+ 
+ /** Decodes immutable native item components once, independently of live item use state. */
+-public record BedrockItemMetadata(String identifier, ItemAnimationData animation, Boolean retainsAirUse, boolean releaseOnStop) {
+-    private static final BedrockItemMetadata EMPTY = new BedrockItemMetadata(null, ItemAnimationData.EMPTY, null, false);
++public record BedrockItemMetadata(String identifier, ItemAnimationData animation, Boolean retainsAirUse, boolean releaseOnStop, Integer timedUseTicks) {
++    private static final BedrockItemMetadata EMPTY = new BedrockItemMetadata(null, ItemAnimationData.EMPTY, null, false, null);
+     // Weak keys use identity comparison and avoid hashing the full tag on every render query.
+     // Values contain only immutable strings/numbers, never the component or its NBT tree.
+     private static final Map<CustomData, BedrockItemMetadata> CACHE = new MapMaker().weakKeys().makeMap();
+@@ -54,7 +54,8 @@ public record BedrockItemMetadata(String identifier, ItemAnimationData animation
+         return new BedrockItemMetadata(identifier, new ItemAnimationData(useDuration, tags, swingTicks, kinetic,
+                 animation.getBooleanOr("wearable_armor", false)),
+                 tag.getBoolean(ItemDataRewriter.BEDROCK_AIR_USE_TAG).orElse(null),
+-                tag.getBoolean(ItemDataRewriter.BEDROCK_USE_RELEASE_TAG).orElse(false));
++                tag.getBoolean(ItemDataRewriter.BEDROCK_USE_RELEASE_TAG).orElse(false),
++                tag.getInt(ItemDataRewriter.BEDROCK_TIMED_USE_TAG).orElse(null));
+     }
+ 
+     public static void clear() {
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinTrapDoorBlock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinTrapDoorBlock.java
 index 82db187e28120a52e6679fb36e475462ed7e8864..eda72b300c1020fda277c4fca2288b095fe79a7e 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/block/MixinTrapDoorBlock.java
@@ -434,10 +465,10 @@ index 0000000000000000000000000000000000000000..3175154554b19273a9c8d16ba32c1e59
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockItemUse.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockItemUse.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d5652ce6e1002acbd468912a9b986de81c271306
+index 0000000000000000000000000000000000000000..1d24d8b01529509fd06cbfe5d10a3dd2f772e3e8
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/BedrockItemUse.java
-@@ -0,0 +1,461 @@
+@@ -0,0 +1,468 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -502,7 +533,7 @@ index 0000000000000000000000000000000000000000..d5652ce6e1002acbd468912a9b986de8
 +    private static Boolean pendingAirPredicate;
 +    private static boolean pendingAirItem;
 +    private static boolean pendingFoodUse;
-+    private static String pendingReleaseDefinition;
++    private static BedrockItemMetadata pendingRelease;
 +    private static ItemStack predictedItem = ItemStack.EMPTY;
 +    private static final ItemUseState INPUT = new ItemUseState();
 +    private static Position3f cursor;
@@ -515,7 +546,14 @@ index 0000000000000000000000000000000000000000..d5652ce6e1002acbd468912a9b986de8
 +        PayloadTypeRegistry.serverboundPlay().register(ItemUsePredictionPayload.TYPE, ItemUsePredictionPayload.CODEC);
 +        PayloadTypeRegistry.serverboundPlay().register(BlockUsePredictionPayload.TYPE, BlockUsePredictionPayload.CODEC);
 +        PayloadTypeRegistry.serverboundPlay().register(BlockUsePredictionPayload.AIR_TYPE, BlockUsePredictionPayload.AIR_CODEC);
-+        ClientTickEvents.START_CLIENT_TICK.register(client -> refresh());
++        ClientTickEvents.START_CLIENT_TICK.register(client -> {
++            refresh();
++            // The frame callback also refreshes input. Only simulation ticks advance item duration.
++            if (client.player != null && INPUT.timedUseActive()) {
++                final var item = client.player.getMainHandItem();
++                INPUT.tickUse(client.player.getInventory().getSelectedSlot(), BedrockItemMetadata.get(item.get(DataComponents.CUSTOM_DATA)).identifier());
++            }
++        });
 +        PayloadTypeRegistry.clientboundPlay().register(ChargeFinishedPayload.TYPE, ChargeFinishedPayload.CODEC);
 +        ClientPlayConnectionEvents.INIT.register((listener, client) -> {
 +            reset();
@@ -566,8 +604,8 @@ index 0000000000000000000000000000000000000000..d5652ce6e1002acbd468912a9b986de8
 +
 +    public static void beginItemPrediction(final InteractionHand hand, final ItemStack item) {
 +        final var metadata = BedrockItemMetadata.get(item.get(DataComponents.CUSTOM_DATA));
-+        pendingReleaseDefinition = hand == InteractionHand.MAIN_HAND && bedrockConnection() && metadata.releaseOnStop()
-+            ? metadata.identifier() : null;
++        pendingRelease = hand == InteractionHand.MAIN_HAND && bedrockConnection()
++            && (metadata.releaseOnStop() || metadata.timedUseTicks() != null) ? metadata : null;
 +        predictedItem = hand == InteractionHand.MAIN_HAND && bedrockConnection()
 +            && ClientPlayNetworking.canSend(ItemUsePredictionPayload.TYPE) ? item.copy() : ItemStack.EMPTY;
 +    }
@@ -586,10 +624,10 @@ index 0000000000000000000000000000000000000000..d5652ce6e1002acbd468912a9b986de8
 +
 +    public static void airResult(final InteractionHand hand) {
 +        final var player = Minecraft.getInstance().player;
-+        if (hand == InteractionHand.MAIN_HAND && pendingReleaseDefinition != null && player != null && bedrockConnection()) {
-+            INPUT.armRelease(player.getInventory().getSelectedSlot(), pendingReleaseDefinition);
++        if (hand == InteractionHand.MAIN_HAND && pendingRelease != null && player != null && bedrockConnection()) {
++            INPUT.armRelease(player.getInventory().getSelectedSlot(), pendingRelease.identifier(), pendingRelease.timedUseTicks());
 +        }
-+        pendingReleaseDefinition = null;
++        pendingRelease = null;
 +        if (hand == InteractionHand.MAIN_HAND && pendingAirPredicate != null && bedrockConnection()) {
 +            final ItemStack other = player.getOffhandItem();
 +            final var consumable = other.get(DataComponents.CONSUMABLE);
@@ -895,7 +933,7 @@ index 0000000000000000000000000000000000000000..d5652ce6e1002acbd468912a9b986de8
 +        pendingAirPredicate = null;
 +        pendingAirItem = false;
 +        pendingFoodUse = false;
-+        pendingReleaseDefinition = null;
++        pendingRelease = null;
 +        predictedItem = ItemStack.EMPTY;
 +    }
 +}
@@ -947,10 +985,10 @@ index 0000000000000000000000000000000000000000..69199387f64d8c1c935a7dc04c0bf6a9
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/input/ItemUseState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/input/ItemUseState.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e5d8f5c7c620ab2fd99373db02bacc5767445417
+index 0000000000000000000000000000000000000000..07f41861580cf4a9c569c610a70346853bf51551
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/input/ItemUseState.java
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,274 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -988,6 +1026,7 @@ index 0000000000000000000000000000000000000000..e5d8f5c7c620ab2fd99373db02bacc57
 +    private static final long MOVING_ANCHOR_NANOS = 180_000_000L;
 +    private int releaseSlot = -1;
 +    private String releaseDefinition;
++    private int remainingUseTicks;
 +    private boolean airActive;
 +    private boolean offhandFood;
 +    private boolean airAttempted;
@@ -1002,7 +1041,7 @@ index 0000000000000000000000000000000000000000..e5d8f5c7c620ab2fd99373db02bacc57
 +    private boolean loadedCrossbowHold;
 +
 +    public boolean canAttempt(final long now) {
-+        return !this.airAttempted || now - this.airStartedAt > AIR_DELAY_NANOS;
++        return this.remainingUseTicks == 0 && (!this.airAttempted || now - this.airStartedAt > AIR_DELAY_NANOS);
 +    }
 +
 +    public boolean admitAirUse(final long now, final InteractionHand hand) {
@@ -1157,18 +1196,37 @@ index 0000000000000000000000000000000000000000..e5d8f5c7c620ab2fd99373db02bacc57
 +        this.blockDelayed = false;
 +    }
 +
-+    /** A native shooter can remain active even when its Java carrier has no use cycle. */
-+    public void armRelease(final int slot, final String definition) {
++    /** A Java carrier may not start a use cycle. Shooters wait for release, timed uses can finish first. */
++    public void armRelease(final int slot, final String definition, final Integer durationTicks) {
 +        this.releaseSlot = slot;
-+        this.releaseDefinition = definition;
++        this.releaseDefinition = durationTicks != null && durationTicks <= 0 ? null : definition;
++        this.remainingUseTicks = durationTicks == null ? 0 : Math.max(0, durationTicks);
++    }
++
++    public boolean timedUseActive() {
++        return this.remainingUseTicks > 0;
++    }
++
++    public void tickUse(final int slot, final String definition) {
++        if (this.remainingUseTicks > 0 && (--this.remainingUseTicks == 0 || !this.matchesRelease(slot, definition))) {
++            this.clearRelease();
++        }
++    }
++
++    private boolean matchesRelease(final int slot, final String definition) {
++        return this.releaseDefinition != null && this.releaseSlot == slot && this.releaseDefinition.equals(definition);
 +    }
 +
 +    public boolean takeRelease(final int slot, final String definition) {
-+        final boolean matches = this.releaseDefinition != null && this.releaseSlot == slot
-+            && this.releaseDefinition.equals(definition);
++        final boolean matches = this.matchesRelease(slot, definition);
++        this.clearRelease();
++        return matches;
++    }
++
++    private void clearRelease() {
 +        this.releaseSlot = -1;
 +        this.releaseDefinition = null;
-+        return matches;
++        this.remainingUseTicks = 0;
 +    }
 +
 +    /**
@@ -1202,12 +1260,11 @@ index 0000000000000000000000000000000000000000..e5d8f5c7c620ab2fd99373db02bacc57
 +    public void clear() {
 +        this.release();
 +        this.airAttempted = false;
-+        this.releaseSlot = -1;
-+        this.releaseDefinition = null;
++        this.clearRelease();
 +    }
 +}
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index 1b6e22eab42804662b773b544f95abceeddd3dd2..edaaebda87849386ab2be79d131743d47efe1320 100644
+index fa8260fc9ad052fb2eb29636527aeaa4662faf05..d4d8af08fa05bb61cde1c6ecf07cfa7d6c9627b4 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
 @@ -106,6 +106,10 @@
@@ -1790,10 +1847,10 @@ index 0000000000000000000000000000000000000000..6a884f27b7707c5dcb109137bc66f512
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/input/ItemUseStateTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/input/ItemUseStateTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3ce5ff62e93357e3929d57db9f5ebe41840bfc90
+index 0000000000000000000000000000000000000000..4227d80c5c3fc5b3a2d6046e6702e7750ae5d2f9
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/input/ItemUseStateTest.java
-@@ -0,0 +1,447 @@
+@@ -0,0 +1,484 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -1854,9 +1911,46 @@ index 0000000000000000000000000000000000000000..3ce5ff62e93357e3929d57db9f5ebe41
 +    }
 +
 +    @Test
++    void shortTimedUsesRepeatOnlyAfterTheAirDeadlineAndLongUsesWaitForCompletion() {
++        final var input = new ItemUseState();
++        assertTrue(input.admitAirUse(0, InteractionHand.MAIN_HAND));
++        input.airResult(false, true, true);
++        input.armRelease(0, "fixture:short", 3);
++        for (int tick = 0; tick < 3; tick++) input.tickUse(0, "fixture:short");
++        assertFalse(input.frameReady(200_000_000L));
++        assertTrue(input.frameReady(200_000_001L));
++        assertFalse(input.takeRelease(0, "fixture:short"), "completed uses do not release again");
++
++        assertTrue(input.admitAirUse(250_000_000L, InteractionHand.MAIN_HAND));
++        input.armRelease(0, "fixture:long", 30);
++        for (int tick = 0; tick < 29; tick++) input.tickUse(0, "fixture:long");
++        assertFalse(input.frameReady(1_700_000_000L));
++        input.tickUse(0, "fixture:long");
++        assertTrue(input.frameReady(1_750_000_000L));
++    }
++
++    @Test
++    void stoppingATimedUseReleasesOnlyTheOriginalUnfinishedCycle() {
++        final var input = new ItemUseState();
++        input.armRelease(0, "fixture:short", 3);
++        input.tickUse(0, "fixture:short");
++        input.release();
++        assertTrue(input.takeRelease(0, "fixture:short"));
++        assertFalse(input.takeRelease(0, "fixture:short"));
++        assertFalse(input.timedUseActive());
++
++        input.armRelease(0, "fixture:long", 30);
++        input.tickUse(1, "fixture:long");
++        assertFalse(input.timedUseActive());
++        assertFalse(input.takeRelease(0, "fixture:long"));
++        input.armRelease(0, "fixture:instant", 0);
++        assertFalse(input.takeRelease(0, "fixture:instant"));
++    }
++
++    @Test
 +    void nativeReleaseSurvivesRouteRetirementAndIsConsumedOnce() {
 +        final var input = new ItemUseState();
-+        input.armRelease(0, "fixture:shooter");
++        input.armRelease(0, "fixture:shooter", null);
 +        input.release();
 +        assertTrue(input.takeRelease(0, "fixture:shooter"));
 +        assertFalse(input.takeRelease(0, "fixture:shooter"));
@@ -1865,12 +1959,12 @@ index 0000000000000000000000000000000000000000..3ce5ff62e93357e3929d57db9f5ebe41
 +    @Test
 +    void nativeReleaseCannotTargetAReplacedSlotDefinitionOrSession() {
 +        final var input = new ItemUseState();
-+        input.armRelease(0, "fixture:shooter");
++        input.armRelease(0, "fixture:shooter", null);
 +        assertFalse(input.takeRelease(1, "fixture:shooter"));
 +        assertFalse(input.takeRelease(0, "fixture:shooter"));
-+        input.armRelease(0, "fixture:shooter");
++        input.armRelease(0, "fixture:shooter", null);
 +        assertFalse(input.takeRelease(0, "fixture:other"));
-+        input.armRelease(0, "fixture:shooter");
++        input.armRelease(0, "fixture:shooter", null);
 +        input.clear();
 +        assertFalse(input.takeRelease(0, "fixture:shooter"));
 +    }

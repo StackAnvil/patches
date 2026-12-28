@@ -42,6 +42,10 @@ Invalidate queued HUD updates on disconnect and release the overlays on
 the client thread. Disconnecting the Snowball Showdown replay on 26.4.1
 could clear the image cache in the middle of a scoreboard draw.
 
+Start wheel, page and focus movement at the displayed offset. A larger viewport can reduce the maximum below the saved position, consuming the first upward input on an already clamped view.
+
+Apply the final pointer coordinates to captured sliders and scrollbars. The same quick release seen in the protocol 2259 challenge list can otherwise leave a form at the old value or dispatch the next click to the wrong row.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index da4a499e915d7c53ee8690d6700bae0b336f46e5..8a3f3337af87d4530af6001dc33be5aa14a00ef7 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -6143,10 +6147,10 @@ index 0023fc7189335735625f9d41d7cd8133e64968dd..ca30d131503effa2175780ba20fadc14
              throw new IllegalArgumentException("Unsupported native UI control " + identifier(type)
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreen.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreen.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..1c3df2e2297e4ace6c72f514bd8fad56fb42c9f9
+index 0000000000000000000000000000000000000000..6c5057d01494273b20b98157c2ad0129fdcec965
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreen.java
-@@ -0,0 +1,1128 @@
+@@ -0,0 +1,1135 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -6498,7 +6502,19 @@ index 0000000000000000000000000000000000000000..1c3df2e2297e4ace6c72f514bd8fad56
 +
 +    private Map<NativeUiScene.Node, Boolean> interactive(final double x, final double y) {
 +        final Map<NativeUiScene.Node, Boolean> result = new IdentityHashMap<>();
-+        for (final var draw : this.draws((int) x, (int) y)) if (draw.enabled() && draw.alpha() > 0) result.put(draw.box().node(), true);
++        // Wheel input can pass through a pane's own controls, but not a separate overlay.
++        NativeUiScene.Node hit = null;
++        for (final var draw : this.draws((int) x, (int) y).reversed()) {
++            if (!draw.enabled() || draw.alpha() <= 0) continue;
++            final var box = draw.box();
++            boolean uncovered = hit == null;
++            if (!uncovered && box.node().scroll()) {
++                final var content = NativeUiScroll.descendant(box, box.node().string("scroll_content", ""));
++                uncovered = find(content == null ? box : content, hit) != null;
++            }
++            result.put(box.node(), uncovered);
++            if (hit == null && box.node().interactive() && box.visibleBounds().contains(x, y)) hit = box.node();
++        }
 +        return result;
 +    }
 +
@@ -6555,23 +6571,24 @@ index 0000000000000000000000000000000000000000..1c3df2e2297e4ace6c72f514bd8fad56
 +    }
 +
 +    private boolean scrolled(final double x, final double y, final double horizontal, final double vertical) {
-+        for (final NativeInput input : this.inputs.values()) {
-+            if (input instanceof MultilineInput && input.widget().mouseScrolled(x, y, horizontal, vertical)) return true;
-+        }
++        // Only the frontmost editor gets first refusal before its surrounding pane scrolls.
++        if (!this.inputs.isEmpty() && super.getChildAt(x, y).orElse(null) instanceof MultilineInput editor
++            && editor.mouseScrolled(x, y, horizontal, vertical)) return true;
 +        // A touchpad can send many deltas between frames. Hit-test once at a stationary pointer,
 +        // but clamp each delta separately so reversing at an edge starts moving immediately.
 +        if (this.wheelTarget == null || this.wheelX != x || this.wheelY != y) {
 +            this.finishWheel();
-+            this.wheelTarget = scrolling(this.root, x, y, this.interactive(x, y));
++            this.wheelTarget = this.scrollTarget(this.root, x, y, this.interactive(x, y), false);
 +            this.wheelX = x;
 +            this.wheelY = y;
 +        }
 +        final var target = this.wheelTarget;
 +        if (target == null) return super.mouseScrolled(x, y, horizontal, vertical);
 +        final double delta = NativeUiScroll.horizontal(target) && horizontal != 0 ? horizontal : vertical;
-+        final float previous = this.scroll.getOrDefault(target.node(), 0F);
++        final float maximum = NativeUiScroll.maximum(target);
++        final float previous = Math.min(maximum, this.scroll.getOrDefault(target.node(), 0F));
 +        final float next = Math.clamp(previous - (float) delta * target.node().number("scroll_speed", 18),
-+            0, NativeUiScroll.maximum(target));
++            0, maximum);
 +        if (next != previous) {
 +            if (this.wheelOrigin == null || this.wheelOrigin.view().node() != target.node())
 +                this.wheelOrigin = new NativeUiLayout.ScrollOrigin(target, previous);
@@ -6593,11 +6610,14 @@ index 0000000000000000000000000000000000000000..1c3df2e2297e4ace6c72f514bd8fad56
 +            for (final var draw : this.draws((int) event.x(), (int) event.y()).reversed()) {
 +                final var box = draw.box();
 +                if (!draw.enabled() || draw.alpha() <= 0 || !box.visibleBounds().contains(event.x(), event.y())
-+                    || !box.node().has("input")) continue;
++                    || !box.node().interactive()) continue;
++                // Let the frontmost control handle the click before capturing a slider underneath.
++                if (!box.node().has("input")) break;
 +                final int index = inputIndex(box.node());
-+                if (!this.controller.inputs().isSlider(index)) continue;
++                if (!this.controller.inputs().isSlider(index)) break;
 +                final var owner = sliderOwner(this.root, box.node(), null);
 +                if (owner == null) continue;
++                this.setFocused(this.actions.getOrDefault(owner.node(), this.actions.get(box.node())));
 +                this.inputDrag = new InputDrag(index, owner);
 +                this.slide(this.inputDrag, event.x(), event.y());
 +                this.setDragging(true);
@@ -6605,7 +6625,7 @@ index 0000000000000000000000000000000000000000..1c3df2e2297e4ace6c72f514bd8fad56
 +            }
 +        }
 +        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
-+            final var target = scrollbar(this.root, event.x(), event.y(), this.interactive(event.x(), event.y()));
++            final var target = this.scrollTarget(this.root, event.x(), event.y(), this.interactive(event.x(), event.y()), true);
 +            if (target != null) {
 +                final var model = NativeUiScroll.model(target, this.scroll.getOrDefault(target.node(), 0F));
 +                final float pointer = model.pointer(event.x(), event.y());
@@ -6644,13 +6664,11 @@ index 0000000000000000000000000000000000000000..1c3df2e2297e4ace6c72f514bd8fad56
 +    }
 +
 +    private boolean released(final MouseButtonEvent event) {
-+        if (this.inputDrag != null && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
++        if (event.button() == InputConstants.MOUSE_BUTTON_LEFT && (this.inputDrag != null || this.drag != null)) {
++            // A release can arrive before the next frame samples the last pointer motion.
++            this.dragged(event, 0, 0);
++            if (this.drag != null) this.animations.event(this.drag.node, "scrollbar.released", this.animationTime());
 +            this.inputDrag = null;
-+            this.setDragging(false);
-+            return true;
-+        }
-+        if (this.drag != null && event.button() == InputConstants.MOUSE_BUTTON_LEFT) {
-+            this.animations.event(this.drag.node, "scrollbar.released", this.animationTime());
 +            this.drag = null;
 +            this.setDragging(false);
 +            return true;
@@ -6667,29 +6685,21 @@ index 0000000000000000000000000000000000000000..1c3df2e2297e4ace6c72f514bd8fad56
 +        return null;
 +    }
 +
-+    private NativeUiLayout.Box scrollbar(final NativeUiLayout.Box box, final double x, final double y,
-+                                            final Map<NativeUiScene.Node, Boolean> interactive) {
++    private NativeUiLayout.Box scrollTarget(final NativeUiLayout.Box box, final double x, final double y,
++                                             final Map<NativeUiScene.Node, Boolean> interactive, final boolean trackOnly) {
 +        if (!interactive.containsKey(box.node()) || !box.clip().contains(x, y)) return null;
-+        for (int i = box.children().size() - 1; i >= 0; i--) {
-+            final var target = this.scrollbar(box.children().get(i), x, y, interactive);
-+            if (target != null) return target;
++        // Nested panes take precedence. Among siblings, match paint order, including ties.
++        NativeUiLayout.Box front = null;
++        for (final var child : box.children()) {
++            final var target = this.scrollTarget(child, x, y, interactive, trackOnly);
++            if (target != null && (front == null || target.layer() >= front.layer())) front = target;
 +        }
-+        if (box.node().scroll()) {
-+            final var model = NativeUiScroll.model(box, this.scroll.getOrDefault(box.node(), 0F));
-+            if (model != null && model.maximum() > 0 && interactive.containsKey(model.originalThumb().node())
-+                && model.containsTrack(x, y)) return box;
-+        }
-+        return null;
-+    }
-+
-+    private static NativeUiLayout.Box scrolling(final NativeUiLayout.Box box, final double x, final double y,
-+                                                   final Map<NativeUiScene.Node, Boolean> interactive) {
-+        if (!interactive.containsKey(box.node()) || !box.clip().contains(x, y)) return null;
-+        for (int i = box.children().size() - 1; i >= 0; i--) {
-+            final var target = scrolling(box.children().get(i), x, y, interactive);
-+            if (target != null) return target;
-+        }
-+        return box.node().scroll() && box.bounds().contains(x, y) && NativeUiScroll.maximum(box) > 0 ? box : null;
++        if (front != null || !box.node().scroll()) return front;
++        if (!trackOnly) return interactive.get(box.node()) && box.bounds().contains(x, y)
++            && NativeUiScroll.maximum(box) > 0 ? box : null;
++        final var model = NativeUiScroll.model(box, this.scroll.getOrDefault(box.node(), 0F));
++        return model != null && model.maximum() > 0 && interactive.getOrDefault(model.originalThumb().node(), false)
++            && model.containsTrack(x, y) ? box : null;
 +    }
 +
 +    @Override
@@ -6790,7 +6800,7 @@ index 0000000000000000000000000000000000000000..1c3df2e2297e4ace6c72f514bd8fad56
 +            if (target != null) {
 +                final float page = NativeUiScroll.horizontal(target) ? target.scrollViewport().width() : target.scrollViewport().height();
 +                final float maximum = NativeUiScroll.maximum(target);
-+                final float previous = this.scroll.getOrDefault(target.node(), 0F);
++                final float previous = Math.min(maximum, this.scroll.getOrDefault(target.node(), 0F));
 +                final float value = switch (event.key()) {
 +                    case InputConstants.KEY_HOME -> 0;
 +                    case InputConstants.KEY_END -> maximum;
@@ -6860,8 +6870,9 @@ index 0000000000000000000000000000000000000000..1c3df2e2297e4ace6c72f514bd8fad56
 +                    : Math.max(0, start + extent - viewportStart - viewportExtent);
 +                if (delta != 0) {
 +                    this.scrollAnimation(box.node(), true);
-+                    this.scroll.put(box.node(), Math.clamp(this.scroll.getOrDefault(box.node(), 0F) + delta,
-+                        0, NativeUiScroll.maximum(box)));
++                    final float maximum = NativeUiScroll.maximum(box);
++                    final float previous = Math.min(maximum, this.scroll.getOrDefault(box.node(), 0F));
++                    this.scroll.put(box.node(), Math.clamp(previous + delta, 0, maximum));
 +                    this.layout();
 +                }
 +            }
@@ -7679,10 +7690,10 @@ index 0000000000000000000000000000000000000000..ecc427ef0bcfa19daf628a17cbaa6b80
 +    fragColor = texture(Sampler0, texCoord0).rrrr * vertexColor * ColorModulator;
 +}
 diff --git a/src/main/resources/viafabricplus-bedrock.accesswidener b/src/main/resources/viafabricplus-bedrock.accesswidener
-index 1e737b8b3acdf86df4aee72087fdbdb156c45e35..a2e18665792dc7d5d795f57bde0601936834e530 100644
+index ecffdb9beadda6a9879cf72657bbc4a2302cbd68..d8c00af5a52221fb904616885c73b73e9c3516a7 100644
 --- a/src/main/resources/viafabricplus-bedrock.accesswidener
 +++ b/src/main/resources/viafabricplus-bedrock.accesswidener
-@@ -7,12 +7,15 @@ accessible class net/minecraft/world/entity/EntityFluidInteraction$Tracker
+@@ -7,13 +7,16 @@ accessible class net/minecraft/world/entity/EntityFluidInteraction$Tracker
  accessible method net/minecraft/world/entity/EntityFluidInteraction$CurrentAccumulator <init> ()V
  accessible class net/minecraft/world/entity/EntityFluidInteraction$CurrentAccumulator
  
@@ -7698,11 +7709,12 @@ index 1e737b8b3acdf86df4aee72087fdbdb156c45e35..a2e18665792dc7d5d795f57bde060193
  accessible field net/minecraft/world/entity/LivingEntity lastKineticHitFeedbackTime J
  accessible field net/minecraft/world/entity/animal/wolf/Wolf isShaking Z
  accessible field net/minecraft/world/entity/animal/wolf/Wolf shakeAnim F
+ accessible field net/minecraft/world/entity/animal/wolf/Wolf shakeAnimO F
  accessible field net/minecraft/world/entity/animal/sheep/Sheep eatAnimationTick I
 +accessible field net/minecraft/client/gui/screens/inventory/AbstractContainerScreen isQuickCrafting Z
 +accessible field net/minecraft/client/renderer/rendertype/RenderType nonOitPipeline Lcom/mojang/blaze3d/pipeline/RenderPipeline;
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index 6cc717bf4c7f42a52a644fcd04bdf97e0eedf8f6..4a4cdd684bf1fa4dfddb25ce88e3d5a07dafd7d1 100644
+index 8be8afaf68e483b0024a29ac3866f6b3af2d7f50..3775168286588b736fcb5ab1cf77022c7f246c3a 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
 @@ -9,6 +9,7 @@
@@ -7713,7 +7725,7 @@ index 6cc717bf4c7f42a52a644fcd04bdf97e0eedf8f6..4a4cdd684bf1fa4dfddb25ce88e3d5a0
      "compat.emf.MixinEmfModelRoots",
      "features.render.MixinNativeFluidMesh",
      "features.render.MixinNativeFluidNeighbors",
-@@ -182,6 +183,15 @@
+@@ -183,6 +184,15 @@
      "features.render.MixinBedrockModelPartTransforms",
      "features.render.MixinPlayerSkinWidget",
      "features.render.MixinGuiSkinRenderer",
@@ -7729,7 +7741,7 @@ index 6cc717bf4c7f42a52a644fcd04bdf97e0eedf8f6..4a4cdd684bf1fa4dfddb25ce88e3d5a0
      "features.input.MixinKeyboardInput",
      "features.input.MixinLocalPlayerInput",
      "features.input.MixinClientInput",
-@@ -246,7 +256,13 @@
+@@ -247,7 +257,13 @@
      "features.render.MixinBedrockCameraFade",
      "features.entities.MixinClientEntityTracking",
      "features.entities.MixinMinecraftProjectileOwners",
@@ -11966,10 +11978,10 @@ index 0000000000000000000000000000000000000000..8fabf62918ed4861dea1f0e3051904e7
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiLayoutTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiLayoutTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..88e2941ac4b7a2eb7ce277197e0f6cdd2997dffe
+index 0000000000000000000000000000000000000000..f6f7a1ebb6fdd5cb875264ce84d539c47ed39ca7
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiLayoutTest.java
-@@ -0,0 +1,1289 @@
+@@ -0,0 +1,1302 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -12971,6 +12983,17 @@ index 0000000000000000000000000000000000000000..88e2941ac4b7a2eb7ce277197e0f6cdd
 +        assertFalse(model.containsTrack(121, model.start() + 5));
 +        assertEquals(model.thumb(), model.originalThumb().bounds());
 +        assertEquals(model.thumb().height(), model.originalThumb().children().getFirst().bounds().height(), .001F);
++        final var pointer = new NativeUiCursorPlacement(12, 15, true);
++        final var reference = new NativeUiLayout(_ -> new NativeUiLayout.Size(0, 0));
++        for (final float offset : new float[]{111.25F, 197.5F, 0F, 200F}) {
++            assertTrue(solver.scrollTo(scene.root(), offset));
++            final var expected = reference.layout(scene.root(), 320, 100, Map.of(scene.root(), offset));
++            final var actual = solver.reposition(pointer);
++            assertEquals(expected.children().getFirst(), actual.children().getFirst());
++            assertEquals(NativeUiScroll.model(expected, offset).originalThumb().bounds().y(),
++                NativeUiScroll.model(actual, offset).originalThumb().bounds().y(), .001F);
++        }
++        assertEquals(100F, scroll.get(scene.root()));
 +        scroll.put(scene.root(), 200F);
 +        final var resized = solver.layout(scene.root(), 320, 150, scroll);
 +        final var resizedModel = NativeUiScroll.model(resized, 200);
@@ -12978,6 +13001,8 @@ index 0000000000000000000000000000000000000000..88e2941ac4b7a2eb7ce277197e0f6cdd
 +        assertEquals(150, resizedModel.offset());
 +        assertEquals(75, resizedModel.thumb().height());
 +        assertEquals(75, resizedModel.thumb().y());
++        assertTrue(solver.scrollTo(scene.root(), 50F));
++        assertEquals(reference.layout(scene.root(), 320, 150, Map.of(scene.root(), 50F)), solver.reposition(pointer));
 +    }
 +
 +    @Test
@@ -13261,10 +13286,10 @@ index 0000000000000000000000000000000000000000..88e2941ac4b7a2eb7ce277197e0f6cdd
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiMultilineInputTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiMultilineInputTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..dace59aa46c38c5dec4124ae4a8f1aaa0e8025df
+index 0000000000000000000000000000000000000000..a2d053940ddf37a9c4001d8f53884fee8814bce1
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiMultilineInputTest.java
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,259 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -13420,6 +13445,35 @@ index 0000000000000000000000000000000000000000..dace59aa46c38c5dec4124ae4a8f1aaa
 +            assertEquals("\n", input.selectedText());
 +            input.extractWidgetRenderState(graphics);
 +            verify(graphics).textHighlight(22, 20, 70, 29, true);
++        });
++    }
++
++    @Test
++    void wheelOnlyScrollsTheExposedPartOfAnEditor() throws Exception {
++        withGame((game, font) -> {
++            final String scene = """
++                {"format":1,"root":{"type":"panel","size":[100,36],"anchor_from":"top_left","anchor_to":"top_left",
++                  "children":[
++                    {"type":"edit_box","name":"editor","input":{"index":0},"enabled_newline":true,
++                     "anchor_from":"top_left","anchor_to":"top_left","size":[100,18]},
++                    {"type":"button","name":"overlay","action":1,"layer":5,
++                     "anchor_from":"top_left","anchor_to":"top_left","size":[50,18]}
++                  ]}}
++                """;
++            final var controller = mock(NativeUiController.class);
++            final var values = mock(NativeUiController.Inputs.class);
++            when(controller.inputs()).thenReturn(values);
++            when(controller.title()).thenReturn("");
++            when(controller.current()).thenReturn(true);
++            when(controller.root()).thenReturn(NativeUiScene.parse(scene, Set.of()).root());
++            when(values.maxLength(0)).thenReturn(100);
++            when(values.text(0)).thenReturn("aa\nbb\ncc\ndd");
++            when(values.placeholder(0)).thenReturn("");
++            final var screen = new NativeUiSceneScreen(controller);
++            screen.width = 200; screen.height = 100; screen.init();
++            assertFalse(screen.mouseScrolled(10, 5, 0, -2));
++            assertTrue(screen.mouseScrolled(75, 5, 0, -2));
++            screen.removed();
 +        });
 +    }
 +
@@ -14313,10 +14367,10 @@ index 0000000000000000000000000000000000000000..f45e8cb7779538f479f24153b67c6541
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreenInteractionTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreenInteractionTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e13c22a841c96b12e7b98474f81cdfc2448dec86
+index 0000000000000000000000000000000000000000..4040827047420266547a701cbdb7009d4ed0586e
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/ui/NativeUiSceneScreenInteractionTest.java
-@@ -0,0 +1,970 @@
+@@ -0,0 +1,1012 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -14792,12 +14846,12 @@ index 0000000000000000000000000000000000000000..e13c22a841c96b12e7b98474f81cdfc2
 +        });
 +    }
 +
-+    @Test
-+    void refreshingRepeatedScrollPanesKeepsTheirIndependentClickTargets() throws Exception {
++    private static Controller repeatedPanes(final boolean overlapping) {
 +        final var children = new JsonArray();
 +        for (int pane = 0; pane < 2; pane++) {
 +            final var group = control("panel", 90, 70, 0);
-+            group.getAsJsonArray("offset").set(0, new JsonPrimitive(pane * 100));
++            group.getAsJsonArray("offset").set(0, new JsonPrimitive(overlapping ? 0 : pane * 100));
++            if (overlapping && pane == 0) group.addProperty("layer", 20);
 +            final var scroll = control("scroll_view", 90, 70, 0);
 +            scroll.addProperty("scroll_view_port", "viewport");
 +            scroll.addProperty("scroll_content", "items");
@@ -14831,7 +14885,22 @@ index 0000000000000000000000000000000000000000..e13c22a841c96b12e7b98474f81cdfc2
 +        final var envelope = new JsonObject();
 +        envelope.addProperty("format", 1);
 +        envelope.add("root", root);
-+        final var controller = new Controller(NativeUiController.Activation.STAY, NativeUiScene.parse(envelope.toString(), Set.of()).root());
++        return new Controller(NativeUiController.Activation.STAY, NativeUiScene.parse(envelope.toString(), Set.of()).root());
++    }
++
++    @Test
++    void wheelScrollsTheFrontPaneEvenWhenDeclaredFirst() throws Exception {
++        final var controller = repeatedPanes(true);
++        withScreen(controller, (game, screen) -> {
++            assertTrue(screen.mouseScrolled(10, 10, 0, -100));
++            assertTrue(screen.mouseClicked(event(10, 5), false));
++            assertEquals(List.of(2), controller.responses);
++        });
++    }
++
++    @Test
++    void refreshingRepeatedScrollPanesKeepsTheirIndependentClickTargets() throws Exception {
++        final var controller = repeatedPanes(false);
 +        controller.replaceRootOnRefresh = true;
 +        withScreen(controller, (game, screen) -> {
 +            assertTrue(screen.mouseScrolled(10, 10, 0, -1));
@@ -15010,7 +15079,7 @@ index 0000000000000000000000000000000000000000..e13c22a841c96b12e7b98474f81cdfc2
 +        });
 +    }
 +
-+    private static Controller scrollingButtons() {
++    private static Controller scrollingButtons(final JsonObject... overlays) {
 +        final var items = named(control("stack_panel", 192, 400, 0), "items");
 +        final var buttons = new JsonArray();
 +        for (int index = 0; index < 4; index++) {
@@ -15037,10 +15106,37 @@ index 0000000000000000000000000000000000000000..e13c22a841c96b12e7b98474f81cdfc2
 +        root.addProperty("scrollbar_track", "track");
 +        root.addProperty("scrollbar_box", "thumb");
 +        root.add("children", children(stack));
++        for (final var overlay : overlays) root.getAsJsonArray("children").add(overlay);
 +        final var envelope = new JsonObject();
 +        envelope.addProperty("format", 1);
 +        envelope.add("root", root);
 +        return new Controller(NativeUiController.Activation.STAY, NativeUiScene.parse(envelope.toString(), Set.of()).root());
++    }
++
++    @Test
++    void buttonOverTheScrollbarReceivesTheClickWithoutScrolling() throws Exception {
++        final var overlay = named(control("button", 200, 20, 80), "overlay");
++        overlay.addProperty("action", 4);
++        overlay.addProperty("layer", 20);
++        final var controller = scrollingButtons(overlay);
++        withScreen(controller, (game, screen) -> {
++            screen.mouseScrolled(196, 90, 0, -100);
++            assertTrue(screen.mouseClicked(event(196, 90), false));
++            screen.mouseReleased(event(196, 90));
++            assertTrue(screen.mouseClicked(event(50, 50), false));
++            assertEquals(List.of(4, 0), controller.responses);
++        });
++    }
++
++    @Test
++    void scrollbarReleaseMovesTheHitTargetWithoutADragFrame() throws Exception {
++        final var controller = scrollingButtons();
++        withScreen(controller, (game, screen) -> {
++            assertTrue(screen.mouseClicked(event(196, 10), false));
++            assertTrue(screen.mouseReleased(event(196, 90)));
++            assertTrue(screen.mouseClicked(event(50, 50), false));
++            assertEquals(List.of(3), controller.responses);
++        });
 +    }
 +
 +    @Test

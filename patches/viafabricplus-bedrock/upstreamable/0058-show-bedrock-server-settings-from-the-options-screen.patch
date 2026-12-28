@@ -4,7 +4,7 @@ Date: Sun, 29 Nov 2026 21:31:14 +0100
 Subject: [PATCH] feat(forms): show Bedrock server settings from the options
  screen
 
-The native 1.26.60.5 client requests the server settings form each time
+The native 1.26.70.3 client requests the server settings form each time
 it builds its settings screen. It shows the custom form inside that
 screen. When the player leaves, it answers once with the values, or
 with UserClosed when the form was never loaded. ViaBedrock translates
@@ -34,8 +34,8 @@ or tabs to host the form, so the row stays.
 
 Submitting follows the native close rule. The settings screen builds
 its form controller with the submit-on-close flag set (REA: call at
-0x14525763d, flag +0xd88), and the controller submits when its form
-model holds a loaded, non-null form (+0xe9, set by 0x1450db650);
+0x14159a20b, flag +0xd88), and the controller submits when its form
+model holds a loaded, non-null form (+0xe9, set by 0x1465bd940);
 otherwise it sends UserClosed. The add-on treats an opened form as
 loaded. Whether native also submits a form that the player never
 viewed depends on when the settings screen loads the model, which the
@@ -46,8 +46,17 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 Show server settings and return from them through gui.setScreen.
 setScreenAndShow draws one frame without the level, the same flash that
-native forms showed in 60 fps lab recordings. BDS sends no server
-settings, so unit tests cover the path.
+native forms showed in 60 fps lab recordings.
+
+On 26.4.1, resizing the options screen only repositions existing
+controls. Rebuilding the screen appends duplicate rows to its persistent
+layout. Append the new button to the existing grid on the client thread
+and reposition it on receipt. Hide the button when the form is consumed.
+
+The 2259 client sends ServerSettingsRequest at 0x1409089a8 and through
+0x142e3a480. The response handler at 0x1479f01c0 saves the ID and JSON.
+Controller close at 0x1465c1270 chooses between the values and the
+UserClosed reason.
 
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index b8351d8a813820d74370b634f7ff9890996a9373..1856056a6922910813bedc859b3b810616e09ece 100644
@@ -71,10 +80,10 @@ index b8351d8a813820d74370b634f7ff9890996a9373..1856056a6922910813bedc859b3b8106
          BedrockNativeUiHurt.register();
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinOptionsScreenServerSettings.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinOptionsScreenServerSettings.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..45c5c0e0c356cd68102460d6987ad989daefc6ec
+index 0000000000000000000000000000000000000000..61ba121e9834c5545242a62f851495b44878f4f3
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/misc/MixinOptionsScreenServerSettings.java
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,60 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -122,9 +131,12 @@ index 0000000000000000000000000000000000000000..45c5c0e0c356cd68102460d6987ad989
 +
 +    @Inject(method = "init", at = @At(value = "INVOKE", target = "Lnet/minecraft/client/gui/layouts/HeaderAndFooterLayout;addToContents(Lnet/minecraft/client/gui/layouts/LayoutElement;)Lnet/minecraft/client/gui/layouts/LayoutElement;"))
 +    private void addServerSettings(final CallbackInfo ci, @Local final GridLayout.RowHelper rows) {
-+        BedrockServerSettings.open(this);
-+        final var button = BedrockServerSettings.button(this);
-+        if (button != null) rows.addChild(button, 2);
++        // The layout survives resize. Append just the new row once the asynchronous reply arrives.
++        BedrockServerSettings.open(this, button -> {
++            rows.addChild(button, 2);
++            this.addRenderableWidget(button);
++            this.repositionElements();
++        });
 +    }
 +
 +    @Inject(method = "onClose", at = @At("HEAD"))
@@ -235,10 +247,10 @@ index e8e91914db04f007f5613f07950445574e0470b5..ae11833639824b3f3fc55ffd562e22b8
  }
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockServerSettings.java b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockServerSettings.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f6f9ef8ab656cbd566c1511b00ebbdebced4e2df
+index 0000000000000000000000000000000000000000..a86f3619fe327018976aac81d7b914ae0d14dada
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockServerSettings.java
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,157 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -269,6 +281,7 @@ index 0000000000000000000000000000000000000000..f6f9ef8ab656cbd566c1511b00ebbdeb
 +import com.viaversion.viaversion.libs.gson.JsonObject;
 +import com.viaversion.viaversion.libs.gson.JsonParser;
 +import java.util.Optional;
++import java.util.function.Consumer;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 +import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
@@ -291,6 +304,7 @@ index 0000000000000000000000000000000000000000..f6f9ef8ab656cbd566c1511b00ebbdeb
 +public final class BedrockServerSettings {
 +    static final Component FALLBACK_TITLE = Component.translatable("screen.viafabricplus.bedrock_server_settings");
 +    private static Screen settings;
++    private static Consumer<Button> addRow;
 +    private static ClientPacketListener owner;
 +    private static ServerSettingsFormMessage form;
 +    private static boolean answered;
@@ -305,22 +319,17 @@ index 0000000000000000000000000000000000000000..f6f9ef8ab656cbd566c1511b00ebbdeb
 +    }
 +
 +    /** Requests the form once for each settings screen of a Bedrock world. Later layout passes reuse that request. */
-+    public static void open(final Screen screen) {
++    public static void open(final Screen screen, final Consumer<Button> addButton) {
 +        if (settings == screen) return;
 +        final Minecraft client = Minecraft.getInstance();
 +        final ClientPacketListener listener = client.getConnection();
 +        if (client.level == null || listener == null || !BedrockInputPermissions.isBedrockConnection()) return;
 +        settings = screen;
++        addRow = addButton;
 +        owner = listener;
 +        form = null;
 +        answered = false;
 +        listener.send(new ServerboundCustomClickActionPacket(Identifier.parse(ServerSettingsFormMessage.REQUEST_IDENTIFIER), Optional.empty()));
-+    }
-+
-+    /** The row that opens the received form, or null while no unanswered form belongs to this screen. */
-+    public static Button button(final Screen screen) {
-+        if (screen != settings || form == null || answered || !BedrockNativeForms.current(owner)) return null;
-+        return Button.builder(title(form), _ -> show(screen)).width(310).build();
 +    }
 +
 +    /** Answers an unopened form when its settings screen closes. */
@@ -328,6 +337,7 @@ index 0000000000000000000000000000000000000000..f6f9ef8ab656cbd566c1511b00ebbdeb
 +        if (screen != settings) return;
 +        if (form != null && !answered) respond(owner, form.formId(), closed());
 +        settings = null;
++        addRow = null;
 +        owner = null;
 +        form = null;
 +    }
@@ -337,7 +347,11 @@ index 0000000000000000000000000000000000000000..f6f9ef8ab656cbd566c1511b00ebbdeb
 +        client.execute(() -> {
 +            if (listener != owner || settings == null || form != null || !BedrockNativeForms.current(listener)) return;
 +            form = message;
-+            if (client.gui.screen() == settings) settings.resize(settings.width, settings.height);
++            final Screen screen = settings;
++            addRow.accept(Button.builder(title(message), button -> {
++                button.setVisible(false);
++                show(screen);
++            }).width(310).build());
 +        });
 +    }
 +
@@ -453,7 +467,7 @@ index c5c9d204e58b080fb0374a1b53f69ddea6f1eb87..fd4f59e4ff7609e3403ef5f1060d7f52
    "bedrock_character_slots.viafabricplus.default_limb": "Default",
    "bedrock_character_slots.viafabricplus.limb_left": "Left",
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index 21a78b0d34396de87881c8458ecc4d85e8257a40..dbef8de5f60aeee5b5cbffcc74ae8a53d163272a 100644
+index 910d238a88dec6be15585965aa3cfdc21fb03cd0..73984c888177a7d068cc43e4a87c574b168c41f6 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
 @@ -6,6 +6,7 @@
@@ -466,10 +480,10 @@ index 21a78b0d34396de87881c8458ecc4d85e8257a40..dbef8de5f60aeee5b5cbffcc74ae8a53
      "features.render.MixinDownloadedPackSourceProgress",
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockServerSettingsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockServerSettingsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..3e9bb103f00fdec27b73d98ac0983ef42e2a3ecf
+index 0000000000000000000000000000000000000000..a7bd0f1d89db652dbfb365c661836be8f63d5a68
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/screen/form/BedrockServerSettingsTest.java
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,133 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -504,6 +518,7 @@ index 0000000000000000000000000000000000000000..3e9bb103f00fdec27b73d98ac0983ef4
 +import net.minecraft.SharedConstants;
 +import net.minecraft.client.Minecraft;
 +import net.minecraft.client.gui.Gui;
++import net.minecraft.client.gui.components.Button;
 +import net.minecraft.client.gui.screens.Screen;
 +import net.minecraft.client.multiplayer.ClientLevel;
 +import net.minecraft.client.multiplayer.ClientPacketListener;
@@ -521,23 +536,27 @@ index 0000000000000000000000000000000000000000..3e9bb103f00fdec27b73d98ac0983ef4
 +    @Test
 +    void settingsScreenRequestsOnceAndAnswersAnUnopenedFormAsClosed() throws Exception {
 +        final var screen = mock(Screen.class);
++        final var rows = new ArrayDeque<Button>();
 +        try (final var fixture = new Fixture(); final var singleton = MinecraftFixture.use(fixture.game)) {
-+            BedrockServerSettings.open(screen);
-+            BedrockServerSettings.open(screen);
++            BedrockServerSettings.open(screen, rows::add);
++            BedrockServerSettings.open(screen, rows::add);
 +            assertEquals("viabedrock:server_settings", fixture.sent().getFirst().id().toString());
-+            assertNull(BedrockServerSettings.button(screen));
++            assertTrue(rows.isEmpty());
 +
 +            BedrockServerSettings.accept(fixture.owner, new ServerSettingsFormMessage(0, 7, FORM));
 +            BedrockServerSettings.accept(fixture.owner, new ServerSettingsFormMessage(0, 8, FORM));
 +            while (!fixture.queue.isEmpty()) fixture.queue.removeFirst().run();
-+            assertEquals("Realm Rules", BedrockServerSettings.button(screen).getMessage().getString());
++            assertEquals(1, rows.size());
++            assertEquals("Realm Rules", rows.removeFirst().getMessage().getString());
 +
 +            BedrockServerSettings.close(screen);
 +            final var answers = fixture.sent();
 +            assertEquals(1, answers.size(), "one answer for the first form of this screen");
 +            assertEquals("viabedrock:server_settings/7", answers.getFirst().id().toString());
 +            assertTrue(((CompoundTag) answers.getFirst().payload().orElseThrow()).getBooleanOr("closed", false));
-+            assertNull(BedrockServerSettings.button(screen));
++            BedrockServerSettings.accept(fixture.owner, new ServerSettingsFormMessage(0, 9, FORM));
++            while (!fixture.queue.isEmpty()) fixture.queue.removeFirst().run();
++            assertTrue(rows.isEmpty());
 +        } finally {
 +            BedrockServerSettings.close(screen);
 +        }

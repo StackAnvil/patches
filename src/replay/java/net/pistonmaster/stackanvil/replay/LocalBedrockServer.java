@@ -27,16 +27,18 @@ import java.util.List;
 
 /** Transport setup for local recorders and replay servers. */
 final class LocalBedrockServer {
+    private static final int COMPRESSION_THRESHOLD = 1;
+
     private LocalBedrockServer() {}
 
     static void sendNetworkSettings(ChannelHandlerContext ctx) {
         ByteBuf settings = ctx.alloc().buffer();
         Types.VAR_INT.writePrimitive(settings, 143);
-        settings.writeShortLE(0).writeShortLE(PacketCompressionAlgorithm.ZLib.getValue());
+        settings.writeShortLE(COMPRESSION_THRESHOLD).writeShortLE(PacketCompressionAlgorithm.ZLib.getValue());
         settings.writeBoolean(false).writeByte(0).writeFloatLE(0);
         settings.writeByte(SctpRecoveryProfile.Default.getValue());
         ctx.writeAndFlush(settings);
-        ctx.pipeline().addBefore("batch", "compression", new CompressionCodec(PacketCompressionAlgorithm.ZLib, 0));
+        ctx.pipeline().addBefore("batch", "compression", new CompressionCodec(PacketCompressionAlgorithm.ZLib, COMPRESSION_THRESHOLD));
     }
 
     static ServerBootstrap bootstrap(EventLoopGroup loops, String name,

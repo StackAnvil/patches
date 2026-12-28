@@ -17,6 +17,10 @@ Read the [source guide](bedrock-development-sources.md) before using evidence fr
 
 The add-on offers two presets when you join a Bedrock server. Choose **Java feel** for Java click timing, crosshair targeting, camera movement, item lighting, the riding bar and inventory screens. To use Bedrock placement with the Java preset, enable **Bedrock item use timing and edge placement**. Server camera commands still control the view. If a shop exceeds the 54 slots of a Java chest, the add-on uses the pack screen to keep all offers accessible. Choose **Bedrock feel** for the native presentation.
 
+In **Java feel**, right-click a grouped recipe to choose an ingredient or color. Large groups can span several buttons. The Bedrock server controls which recipes you unlock.
+
+To rename a map, Shift-right-click the cartography table's output slot. Unlocked Overworld maps can fill blank pixels from loaded terrain. Blocks with unknown colors or biome tints can leave gaps until the server supplies those pixels.
+
 For Java 26.4.1 through ViaProxy, set `presentation` in the proxy's `viabedrock.yml`. Restart ViaProxy, reconnect and accept the converted resource pack. The add-on can still handle features that it advertises.
 
 | Mode | Result on Java |
@@ -155,6 +159,12 @@ Release fixes and successful local controls do not close an unmatched report.
 Record the client build, mods, server, input path, and reproduction with a new result.
 
 ## Validation and evidence
+
+Four protocol 2259 names need no packet handler.
+The [1.26.70.3 client scan](../rea-notes.json) found 244 packet classes among 248 IDs.
+`KeepAlive` (0) and `ScriptCustomEvent` (117) have no packet class or payload schema.
+IDs 200 and 299 mark the ends of the title-specific range.
+For latency checks, use `NetworkStackLatency` (115). Java keepalives stay on the Java connection.
 
 Use [automated validation](automated-validation.md) for build and release checks.
 Use the [capture lab](capture-lab.md) and [server replay](server-replay.md) for runtime comparisons.

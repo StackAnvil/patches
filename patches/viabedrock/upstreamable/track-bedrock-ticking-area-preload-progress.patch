@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 12:17:52 +0100
+Subject: [PATCH] feat(join): track Bedrock ticking area preload progress
+
+Bedrock 1.26.70.3 handles the protocol 2259 waiting flag in
+0x1479c9b40. It switches only between terrain loading (2) and
+ticking area preload (0x20000). Both progress label paths at
+0x141c24ac0 and 0x141c27a00 choose the ticking area message for
+that state.
+
+Expose the wait to the client during initial terrain loading. Clear
+it on spawn or dimension change and ignore late status messages.
+The flag describes progress and does not delay spawn or change the
+loading screen acknowledgement.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+index a11b7e693a634bbb673d1e4ec4527f879e6117d5..5cd6cbc93fae5edb76e24caa2d9720c6e3d3bb3d 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+@@ -84,6 +84,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+     // Initial spawn and respawning
+     private boolean initiallySpawned;
++    private volatile boolean waitingForTickingAreas;
+     private LastDeathLocation lastDeathLocation = LastDeathLocation.NONE;
+     private DimensionChangeInfo dimensionChangeInfo;
+     private boolean showingCredits;
+@@ -562,6 +563,16 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+     public void setInitiallySpawned() {
+         this.initiallySpawned = true;
++        this.waitingForTickingAreas = false;
++    }
++
++    public boolean isWaitingForTickingAreas() {
++        return this.waitingForTickingAreas;
++    }
++
++    public void setWaitingForTickingAreas(final boolean waiting) {
++        // Only initial terrain loading can enter the preload wait. Ignore late packets during play.
++        this.waitingForTickingAreas = waiting && !this.initiallySpawned && this.dimensionChangeInfo == null;
+     }
+ 
+     public boolean showingCredits() {
+@@ -578,6 +589,9 @@ public class ClientPlayerEntity extends PlayerEntity {
+ 
+     public void setDimensionChangeInfo(final DimensionChangeInfo dimensionChangeInfo) {
+         this.dimensionChangeInfo = dimensionChangeInfo;
++        if (dimensionChangeInfo != null) {
++            this.waitingForTickingAreas = false;
++        }
+         this.refreshVehiclePrediction();
+     }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index 3c033678983fb81a660ec68fabeb76007ffbbff3..d219f8d684540f6960d16771b5d10985098d4990 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -129,6 +129,14 @@ public final class JoinPackets {
+     };
+ 
+     public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.TICKING_AREAS_LOAD_STATUS, null, wrapper -> {
++            wrapper.cancel();
++            final boolean waiting = wrapper.read(Types.BOOLEAN);
++            final ClientPlayerEntity player = wrapper.user().get(EntityTracker.class).getClientPlayer();
++            if (player != null) {
++                player.setWaitingForTickingAreas(waiting);
++            }
++        });
+         protocol.registerClientboundTransition(ClientboundBedrockPackets.PLAY_STATUS,
+             State.LOGIN, (PacketHandler) wrapper -> {
+                 final int rawStatus = wrapper.read(Types.INT); // status
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/TickingAreaLoadStatusTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/TickingAreaLoadStatusTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8700d0ae2612ddb9101bfde94d9cc270336bf202
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/TickingAreaLoadStatusTest.java
+@@ -0,0 +1,83 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.*;
++
++final class TickingAreaLoadStatusTest {
++
++    @Test
++    void preloadCanResumeTerrainButCannotReopenAfterSpawn() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        JoinPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.TICKING_AREAS_LOAD_STATUS), isNull(), handler.capture());
++        final var user = mock(UserConnection.class);
++        final var entities = mock(EntityTracker.class);
++        when(user.get(EntityTracker.class)).thenReturn(entities);
++        receive(handler.getValue(), user, true);
++        final var player = new ClientPlayerEntity(user, 1, UUID.randomUUID(), new PlayerAbilities(1, (byte) 0, (byte) 0));
++        when(entities.getClientPlayer()).thenReturn(player);
++        assertFalse(player.isWaitingForTickingAreas());
++        receive(handler.getValue(), user, true);
++        receive(handler.getValue(), user, true);
++        assertTrue(player.isWaitingForTickingAreas());
++        receive(handler.getValue(), user, false);
++        assertFalse(player.isWaitingForTickingAreas());
++        receive(handler.getValue(), user, true);
++        player.setDimensionChangeInfo(new ClientPlayerEntity.DimensionChangeInfo(14L));
++        assertFalse(player.isWaitingForTickingAreas());
++        receive(handler.getValue(), user, true);
++        assertFalse(player.isWaitingForTickingAreas());
++        player.setDimensionChangeInfo(null);
++        receive(handler.getValue(), user, true);
++        player.setInitiallySpawned();
++        assertFalse(player.isWaitingForTickingAreas());
++        receive(handler.getValue(), user, true);
++        assertFalse(player.isWaitingForTickingAreas());
++    }
++
++    private static void receive(final PacketHandler handler, final UserConnection user, final boolean waiting) throws Exception {
++        final var bytes = Unpooled.buffer().writeBoolean(waiting);
++        try {
++            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.TICKING_AREAS_LOAD_STATUS, bytes, user);
++            handler.handle(packet);
++            assertTrue(packet.isCancelled());
++            assertFalse(bytes.isReadable());
++        } finally {
++            bytes.release();
++        }
++    }
++
++}

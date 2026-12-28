@@ -10,6 +10,12 @@ of view before world projection.
 Keep the fade overlay independent of HUD visibility. Clear the active camera
 state on disconnect so a new session cannot inherit the last view.
 
+Honor stop across missing commands even when camera shake is disabled.
+When the rendering clock lags behind the sender and its queue is still
+full, resume from the supplied snapshot instead of overflowing the queue.
+Bedrock 1.26.70.3 dispatches stop separately from the two add queues
+at 0x1479e7ce0 and 0x14647c020.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 208b0a2a35f0aea9a0d747910f2da715f52e41b9..f9e0bcff7d463ce0ccbec105a6986df62074ede4 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -443,10 +449,10 @@ index 0000000000000000000000000000000000000000..8fc6b2fb862efb18d0f4fdbfea338514
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraShake.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraShake.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..388b0b8ba0e0863f81c9d47441b061e553b85888
+index 0000000000000000000000000000000000000000..4de7e724951d54962244e7d90a0355f547202ab1
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraShake.java
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,68 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -485,10 +491,13 @@ index 0000000000000000000000000000000000000000..388b0b8ba0e0863f81c9d47441b061e5
 +    public static void accept(final CameraShakeState state) {
 +        if (state.sequence() <= sequence) return;
 +        advance();
-+        if (state.command() != null && state.sequence() == sequence + 1) {
-+            if (state.command().stop() || enabled())
-+                TIMELINE.apply(state.command(), state.snapshot().seed());
-+        } else if (enabled()) {
++        if (!enabled() || (state.command() != null && state.command().stop())) {
++            TIMELINE.clear();
++        } else if (state.command() != null && state.sequence() == sequence + 1
++                && TIMELINE.snapshot().events().size() < CameraShakeState.MAX_EVENTS) {
++            TIMELINE.apply(state.command(), state.snapshot().seed());
++        } else {
++            // A delayed client may still hold events that expired before the server added this one.
 +            TIMELINE.restore(state.snapshot());
 +            TIMELINE.advance(state.elapsed());
 +        }
@@ -1447,10 +1456,10 @@ index db2a9ad4823739ae01f9c7b0a6e184e7a38b7ac2..a02625f9e469b40ab00a8fb37320179e
    "bedrock_settings.viafabricplus.hide_own_captions": "Hide captions for your sounds",
    "bedrock_settings.viafabricplus.hide_ambient_captions": "Hide ambient and weather captions",
 diff --git a/src/main/resources/viafabricplus-bedrock.mixins.json b/src/main/resources/viafabricplus-bedrock.mixins.json
-index dccad669461c7c7ac9ed2ff28c8140e1c7ac62e9..9f11046f051c989f4484ee39e69d03a8c70071bb 100644
+index 2861e0fc8898fb564267e3dddfc525e80bf359ed..6a0369ab952b6d25a5ca81a3b56f7b8694418206 100644
 --- a/src/main/resources/viafabricplus-bedrock.mixins.json
 +++ b/src/main/resources/viafabricplus-bedrock.mixins.json
-@@ -170,6 +170,13 @@
+@@ -171,6 +171,13 @@
      "features.render.MixinBedrockHandEquippedTransform",
      "features.render.MixinBedrockFirstPersonBobbing",
      "features.render.MixinBedrockFirstPersonProjection",
@@ -1464,7 +1473,7 @@ index dccad669461c7c7ac9ed2ff28c8140e1c7ac62e9..9f11046f051c989f4484ee39e69d03a8
      "features.render.MixinBedrockHandItemLifecycle",
      "features.render.MixinBedrockModelPartTransforms",
      "features.render.MixinPlayerSkinWidget",
-@@ -196,11 +203,13 @@
+@@ -197,11 +204,13 @@
      "features.sound.MixinBedrockSoundEngine",
      "features.sound.JOrbisStaticCodeBookAccess",
      "features.sound.MixinJOrbisCodeBook",
@@ -1584,6 +1593,88 @@ index 0000000000000000000000000000000000000000..21f9e5325071d2cf4cc5fb8fd088d5ab
 +
 +    private static CameraPositionState command(final long sequence, final Mode mode, final CameraPose.Vector position, final float duration) {
 +        return new CameraPositionState(sequence, 0, true, mode, position, 0, 0, duration, CameraEase.LINEAR, true, false);
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraShakeTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraShakeTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..416d42ac19de87359db273796d342853b11634d3
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraShakeTest.java
+@@ -0,0 +1,76 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.camera;
++
++import com.viaversion.viafabricplus.bedrock.ViaFabricPlusBedrock;
++import java.util.Collections;
++import java.util.List;
++import net.raphimc.viabedrock.api.model.CameraShakeState;
++import net.raphimc.viabedrock.api.model.CameraShakeState.Command;
++import net.raphimc.viabedrock.api.model.CameraShakeState.Event;
++import net.raphimc.viabedrock.api.model.CameraShakeState.Snapshot;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.when;
++
++final class BedrockCameraShakeTest {
++    private static final Event EVENT = new Event(0, 1, 60);
++    private static final Snapshot ACTIVE = new Snapshot(1, 0, 1, 0, List.of(EVENT));
++
++    @AfterEach
++    void clear() {
++        BedrockCameraShake.clear();
++    }
++
++    @Test
++    void missedUpdateWhileDisabledDoesNotLeaveMotionAfterStop() {
++        try (final var entry = mockStatic(ViaFabricPlusBedrock.class)) {
++            final var addon = mock(ViaFabricPlusBedrock.class, RETURNS_DEEP_STUBS);
++            entry.when(ViaFabricPlusBedrock::impl).thenReturn(addon);
++            when(addon.settings().allowCameraShake().isActive()).thenReturn(true, false, true);
++            BedrockCameraShake.accept(new CameraShakeState(1, 0, ACTIVE, null));
++            assertEquals(1, BedrockCameraShake.advance().snapshot().positional());
++            BedrockCameraShake.accept(new CameraShakeState(3, 0, Snapshot.EMPTY, new Command(true, 0, 0, 0)));
++            BedrockCameraShake.accept(new CameraShakeState(2, 0, ACTIVE, null));
++            assertTrue(BedrockCameraShake.advance().snapshot().events().isEmpty());
++        }
++    }
++
++    @Test
++    void delayedClientResumesFromSnapshotWhenExpiredEventsStillFillLocalQueue() {
++        try (final var entry = mockStatic(ViaFabricPlusBedrock.class)) {
++            final var addon = mock(ViaFabricPlusBedrock.class, RETURNS_DEEP_STUBS);
++            entry.when(ViaFabricPlusBedrock::impl).thenReturn(addon);
++            when(addon.settings().allowCameraShake().isActive()).thenReturn(true);
++            final var full = new Snapshot(2, 0, 1, 0, Collections.nCopies(CameraShakeState.MAX_EVENTS, EVENT));
++            BedrockCameraShake.accept(new CameraShakeState(1, 0, full, null));
++            BedrockCameraShake.accept(new CameraShakeState(2, 0, ACTIVE, new Command(false, 0, 1, 60)));
++            assertEquals(1, BedrockCameraShake.advance().snapshot().events().size());
++        }
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockDeathCameraTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockDeathCameraTest.java

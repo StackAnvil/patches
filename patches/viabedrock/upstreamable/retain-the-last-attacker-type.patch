@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 16:48:15 +0100
+Subject: [PATCH] feat(player): retain the last attacker type
+
+Protocol 2259 SetLastHurtBy carries a compressed signed ActorType. Bedrock 1.26.70.3 at 0x1479f1180 copies it to the local player without resolving an entity. The client level returns true at slot +0x9e8 (0x142b24f00), so the resend branch only runs outside that client path.
+
+Keep the raw value with the player, including unknown types. The regression uses the Pillager and Piglin payloads from BDS captures and checks that truncated updates leave the last complete value intact.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+index 5cd6cbc93fae5edb76e24caa2d9720c6e3d3bb3d..febc2367a97392d251419c1fe73606e1279c4b1b 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/ClientPlayerEntity.java
+@@ -87,6 +87,7 @@ public class ClientPlayerEntity extends PlayerEntity {
+     private volatile boolean waitingForTickingAreas;
+     private LastDeathLocation lastDeathLocation = LastDeathLocation.NONE;
+     private DimensionChangeInfo dimensionChangeInfo;
++    private Integer lastHurtByActorType;
+     private boolean showingCredits;
+     private boolean wasInsideUnloadedChunk;
+     private int respawnTeleportId;
+@@ -575,6 +576,15 @@ public class ClientPlayerEntity extends PlayerEntity {
+         this.waitingForTickingAreas = waiting && !this.initiallySpawned && this.dimensionChangeInfo == null;
+     }
+ 
++    /** The server supplies a signed actor type, not an attacker runtime ID. */
++    public Integer lastHurtByActorType() {
++        return this.lastHurtByActorType;
++    }
++
++    public void setLastHurtByActorType(final int type) {
++        this.lastHurtByActorType = type;
++    }
++
+     public boolean showingCredits() {
+         return this.showingCredits;
+     }
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index cd05961ccbf6d8b59de9f7281a8dd2d15ac53283..9662fd919f42504600574a504cc1fc1c574fb630 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -274,6 +274,14 @@ public final class ClientPlayerPackets {
+     }
+ 
+     public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.SET_LAST_HURT_BY, null, wrapper -> {
++            wrapper.cancel();
++            final int type = wrapper.read(BedrockTypes.VAR_INT);
++            final ClientPlayerEntity player = wrapper.user().get(EntityTracker.class).getClientPlayer();
++            if (player != null) {
++                player.setLastHurtByActorType(type);
++            }
++        });
+         protocol.registerClientbound(ClientboundBedrockPackets.SET_HEALTH, null, wrapper -> {
+             wrapper.cancel();
+             final int requested = wrapper.read(BedrockTypes.VAR_INT);
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/DeathMessagePacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/DeathMessagePacketsTest.java
+index 7410a10d8b420e355300921748caf77e86511464..0c7a051b1d5ff91bfd807f461d5cf5ad53af098f 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/DeathMessagePacketsTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/DeathMessagePacketsTest.java
+@@ -26,6 +26,7 @@ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import com.viaversion.viaversion.api.protocol.packet.State;
+ import com.viaversion.viaversion.api.protocol.packet.mapping.PacketMapping;
+ import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.exception.InformativeException;
+ import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
+ import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
+ import io.netty.buffer.ByteBuf;
+@@ -69,6 +70,26 @@ import static org.mockito.Mockito.*;
+ 
+ final class DeathMessagePacketsTest {
+ 
++    @Test
++    void lastHurtByReplacesTheLocalActorTypeOnlyAfterCompleteInput() throws Exception {
++        try (var fixture = new Fixture()) {
++            doCallRealMethod().when(fixture.player).setLastHurtByActorType(anyInt());
++            when(fixture.player.lastHurtByActorType()).thenCallRealMethod();
++            assertNull(fixture.player.lastHurtByActorType());
++            fixture.receive(ClientboundBedrockPackets.SET_LAST_HURT_BY, buffer -> buffer.writeBytes(new byte[]{(byte) 0xE4, 0x2D}));
++            assertEquals(2930, fixture.player.lastHurtByActorType());
++            final var failure = assertThrows(InformativeException.class, () -> fixture.receive(ClientboundBedrockPackets.SET_LAST_HURT_BY, buffer -> buffer.writeByte(0x80)));
++            assertInstanceOf(IndexOutOfBoundsException.class, failure.getCause());
++            assertEquals(2930, fixture.player.lastHurtByActorType());
++            fixture.receive(ClientboundBedrockPackets.SET_LAST_HURT_BY, buffer -> buffer.writeBytes(new byte[]{(byte) 0xF6, 0x05}));
++            assertEquals(379, fixture.player.lastHurtByActorType());
++            fixture.receive(ClientboundBedrockPackets.SET_LAST_HURT_BY, buffer -> buffer.writeByte(1));
++            assertEquals(-1, fixture.player.lastHurtByActorType());
++            assertTrue(fixture.messages.isEmpty());
++            assertTrue(fixture.nativeTexts.isEmpty());
++        }
++    }
++
+     @Test
+     void setHealthPreservesFractionalHealthAndLimitsHealingToTheCurrentMaximum() throws Exception {
+         try (var fixture = new Fixture()) {
+@@ -230,6 +251,8 @@ final class DeathMessagePacketsTest {
+         private Fixture() throws Exception {
+             final var entities = mock(EntityTracker.class);
+             final var info = mock(ProtocolInfo.class);
++            when(info.protocolVersion()).thenReturn(ProtocolConstants.JAVA_VERSION);
++            when(info.serverProtocolVersion()).thenReturn(ProtocolConstants.JAVA_VERSION);
+             when(this.user.getProtocolInfo()).thenReturn(info);
+             when(info.getServerState()).thenReturn(State.PLAY);
+             this.rules = rules(this.user);

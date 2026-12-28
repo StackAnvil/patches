@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:41:02 +0100
+Subject: [PATCH] feat(protocol): retain Bedrock server and network timings
+
+Protocol 2259 ServerStatsPacketPayload puts ServerTime before
+NetworkTime. The 1.26.70.3 client dispatches packet 192 through
+slot 0x310 to 0x143efbac0. It forwards those floats to separate
+client setters at 0x147976790 and 0x1479767b0.
+
+Publish the pair together in game session storage for consumers of
+server diagnostics. A truncated update must not combine old network
+timing with a new server time. Neither value is a round-trip ping.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
+index 272d72b9ac9f7a13ae3b1568030476abd692a9f7..ab5eb78497ca67b9de52a68e29e452b3cd8ae524 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PlayPackets.java
+@@ -42,6 +42,12 @@ import java.util.UUID;
+ public final class PlayPackets {
+ 
+     public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.SERVER_STATS, null, wrapper -> {
++            wrapper.cancel();
++            final float serverTime = wrapper.read(BedrockTypes.FLOAT_LE);
++            final float networkTime = wrapper.read(BedrockTypes.FLOAT_LE);
++            wrapper.user().get(GameSessionStorage.class).setServerStats(new GameSessionStorage.ServerStats(serverTime, networkTime));
++        });
+         protocol.registerClientbound(ClientboundBedrockPackets.SET_DIFFICULTY, ClientboundPackets26_4.CHANGE_DIFFICULTY, wrapper -> {
+             final int value = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
+             if (value < 0 || value > Difficulty.Hard.getValue()) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+index 44c7922cf250d10ebfc9120d95026531bf21cc4e..5e05e0b62302472a08b09b9919e0437fe88458ef 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/GameSessionStorage.java
+@@ -64,6 +64,7 @@ public class GameSessionStorage extends StoredObject {
+     private boolean blockBreakingServerAuthoritative;
+     private boolean soundServerAuthoritative;
+ 
++    private volatile ServerStats serverStats;
+     private boolean immutableWorld;
+     private TextComponent deathMessage;
+     private String deathMessageSource;
+@@ -273,6 +274,14 @@ public class GameSessionStorage extends StoredObject {
+         this.soundServerAuthoritative = soundServerAuthoritative;
+     }
+ 
++    public ServerStats getServerStats() {
++        return this.serverStats;
++    }
++
++    public void setServerStats(final ServerStats serverStats) {
++        this.serverStats = serverStats;
++    }
++
+     public boolean isImmutableWorld() {
+         return this.immutableWorld;
+     }
+@@ -297,4 +306,7 @@ public class GameSessionStorage extends StoredObject {
+         this.deathMessage = deathMessage;
+     }
+ 
++    public record ServerStats(float serverTime, float networkTime) {
++    }
++
+ }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerStatsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerStatsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfe7510cb2a6ed8086b24610e6cdff472bea2f03
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ServerStatsTest.java
+@@ -0,0 +1,68 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.exception.InformativeException;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.ByteBuf;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class ServerStatsTest {
++
++    @Test
++    void publishesOnlyCompleteTimingPairs() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        PlayPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.SERVER_STATS), isNull(), handler.capture());
++        final var user = mock(UserConnection.class);
++        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
++        final var session = mock(GameSessionStorage.class, CALLS_REAL_METHODS);
++        when(user.get(GameSessionStorage.class)).thenReturn(session);
++        assertNull(session.getServerStats());
++
++        final ByteBuf bytes = Unpooled.buffer();
++        try {
++            bytes.writeFloatLE(14.25F).writeFloatLE(3.5F);
++            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.SERVER_STATS, bytes, user);
++            handler.getValue().handle(packet);
++            assertTrue(packet.isCancelled());
++            assertFalse(bytes.isReadable());
++            assertEquals(new GameSessionStorage.ServerStats(14.25F, 3.5F), session.getServerStats());
++
++            bytes.writeFloatLE(28F);
++            final var partial = new PacketWrapperImpl(ClientboundBedrockPackets.SERVER_STATS, bytes, user);
++            assertThrows(InformativeException.class, () -> handler.getValue().handle(partial));
++            assertEquals(new GameSessionStorage.ServerStats(14.25F, 3.5F), session.getServerStats());
++        } finally {
++            bytes.release();
++        }
++    }
++
++}

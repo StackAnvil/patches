@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:10:54 +0100
+Subject: [PATCH] fix(settings): synchronize Bedrock text filtering
+
+Bedrock login precedes the Java settings packet and advertises filtering off. Apply a pending opt-in on join, then send only changes during play. Never overwrite the graphics mode from Java chat settings.
+
+Protocol 2259 UpdateClientOptions uses two optional values. In Bedrock 1.26.70.3 the sender at 0x140d909b0 sets only the second presence byte. The writer at 0x1460a73f0 orders graphics before filtering and 0x1460d27a0 writes the boolean when present.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
+index d8d50e2684e61755c3f79988afbbd5d1c8f25ed9..d85ed5df1c493e28a4b9db908bc93930c1b3b8b7 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
++++ b/src/main/java/net/raphimc/viabedrock/api/util/PacketFactory.java
+@@ -206,6 +206,14 @@ public final class PacketFactory {
+         loadingScreen.sendToServer(BedrockProtocol.class);
+     }
+ 
++    public static void sendBedrockTextFiltering(final UserConnection user, final boolean enabled) {
++        final PacketWrapper packet = PacketWrapper.create(ServerboundBedrockPackets.UPDATE_CLIENT_OPTIONS, user);
++        packet.write(Types.BOOLEAN, false); // no graphics mode change
++        packet.write(Types.BOOLEAN, true); // filter profanity change present
++        packet.write(Types.BOOLEAN, enabled); // filter profanity
++        packet.sendToServer(BedrockProtocol.class);
++    }
++
+     public static void writeJavaDisconnect(final PacketWrapper wrapper, final String reason) {
+         switch (wrapper.getPacketType().state()) {
+             case LOGIN -> wrapper.write(Types.COMPONENT, reason != null ? TextUtil.stringToGson(reason) : JsonNull.INSTANCE);
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index 850902757d291ac09f8a67c0a5e166a88645f308..91d26ac8aa063cc0eee0a8ebeafb90c2e6fd3b82 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -565,7 +565,12 @@ public final class JoinPackets {
+ 
+     private static void finishJoin(final UserConnection user) {
+         handleJavaClientGameJoin(user);
+-        user.get(ChunkRadiusNegotiation.class).start(user.get(ClientSettingsStorage.class).viewDistance());
++        final ClientSettingsStorage settings = user.get(ClientSettingsStorage.class);
++        // Bedrock login advertises filtering off before Java sends its configuration.
++        if (settings.textFiltering()) {
++            PacketFactory.sendBedrockTextFiltering(user, true);
++        }
++        user.get(ChunkRadiusNegotiation.class).start(settings.viewDistance());
+         PacketFactory.sendBedrockLoadingScreen(user, ServerboundLoadingScreenPacketType.StartLoadingScreen, null);
+     }
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
+index abbd896d8e657b2bb9fcd84302bf4fc7c228b29a..a1a822128e3ced53803242b583f0fc3c76f5712c 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MultiStatePackets.java
+@@ -177,6 +177,10 @@ public final class MultiStatePackets {
+         final boolean textFiltering = wrapper.read(Types.BOOLEAN); // text filtering
+         final boolean allowsListing = wrapper.read(Types.BOOLEAN); // allows listing
+         final int particleStatus = wrapper.read(Types.VAR_INT); // particle status
++        final ClientSettingsStorage previous = wrapper.user().get(ClientSettingsStorage.class);
++        if (previous.textFiltering() != textFiltering && wrapper.user().getProtocolInfo().getServerState() == State.PLAY) {
++            PacketFactory.sendBedrockTextFiltering(wrapper.user(), textFiltering);
++        }
+         wrapper.user().put(new ClientSettingsStorage(locale, viewDistance, chatVisibility, chatColors, skinParts, mainHand, textFiltering, allowsListing, particleStatus));
+ 
+         wrapper.write(BedrockTypes.VAR_INT, wrapper.user().get(ChunkRadiusNegotiation.class).updateRequest(viewDistance)); // radius
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientOptionsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientOptionsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..30b51c1ae409df3822f0df9437eee4a5a071c5a9
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientOptionsTest.java
+@@ -0,0 +1,94 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.Via;
++import com.viaversion.viaversion.api.ViaManager;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.connection.UserConnectionImpl;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_2to26_3.packet.ServerboundPackets26_3;
++import io.netty.buffer.ByteBufUtil;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.ChunkRadiusNegotiation;
++import net.raphimc.viabedrock.protocol.storage.ClientSettingsStorage;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.mockito.Mockito.*;
++
++final class ClientOptionsTest {
++
++    @Test
++    void filteringChangesLeaveGraphicsAloneAndRepeatedSettingsSendNoExtraUpdates() throws Exception {
++        try (var via = mockStatic(Via.class);
++             var packets = mockStatic(PacketWrapper.class)) {
++            via.when(Via::getManager).thenReturn(mock(ViaManager.class, RETURNS_DEEP_STUBS));
++            final var user = new UserConnectionImpl(null, true);
++            user.put(new ChunkRadiusNegotiation(user));
++            user.put(new ClientSettingsStorage("en_us", 12, 0, true, (short) 127, 1, false, true, 0));
++            final var enabled = spy(new PacketWrapperImpl(ServerboundBedrockPackets.UPDATE_CLIENT_OPTIONS, null, user));
++            final var disabled = spy(new PacketWrapperImpl(ServerboundBedrockPackets.UPDATE_CLIENT_OPTIONS, null, user));
++            doNothing().when(enabled).sendToServer(BedrockProtocol.class);
++            doNothing().when(disabled).sendToServer(BedrockProtocol.class);
++            packets.when(() -> PacketWrapper.create(ServerboundBedrockPackets.UPDATE_CLIENT_OPTIONS, user)).thenReturn(enabled, disabled);
++
++            user.getProtocolInfo().setServerState(State.CONFIGURATION);
++            settings(user, true, 12);
++            settings(user, false, 12);
++            packets.verifyNoInteractions();
++            user.getProtocolInfo().setServerState(State.PLAY);
++            settings(user, true, 12);
++            settings(user, true, 8);
++            settings(user, false, 8);
++
++            verify(enabled).sendToServer(BedrockProtocol.class);
++            verify(disabled).sendToServer(BedrockProtocol.class);
++            assertEquals("c302000101", wire(enabled));
++            assertEquals("c302000100", wire(disabled));
++        }
++    }
++
++    private static String wire(final PacketWrapper packet) throws Exception {
++        final var data = Unpooled.buffer();
++        try {
++            packet.writeToBuffer(data);
++            return ByteBufUtil.hexDump(data);
++        } finally {
++            data.release();
++        }
++    }
++
++    private static void settings(final UserConnectionImpl user, final boolean filtering, final int radius) throws Exception {
++        final var data = Unpooled.buffer();
++        try {
++            Types.STRING.write(data, "en_us");
++            data.writeByte(radius).writeByte(0).writeBoolean(true).writeByte(127).writeByte(1);
++            data.writeBoolean(filtering).writeBoolean(true).writeByte(0);
++            MultiStatePackets.CLIENT_SETTINGS_HANDLER.handle(new PacketWrapperImpl(ServerboundPackets26_3.CLIENT_INFORMATION, data, user));
++            assertEquals(filtering, user.get(ClientSettingsStorage.class).textFiltering());
++        } finally {
++            data.release();
++        }
++    }
++
++}

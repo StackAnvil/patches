@@ -419,6 +419,7 @@ impl Input {
         match button {
             Button::Left => 272,
             Button::Right => 273,
+            Button::Middle => 274,
         }
     }
 
