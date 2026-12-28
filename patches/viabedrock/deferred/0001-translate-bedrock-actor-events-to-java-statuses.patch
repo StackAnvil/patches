@@ -21,6 +21,12 @@ Its event override at 0x1433915e0 returns for 65. The local player
 dispatches to 0x1435b777f and other mobs use slot +0x280, so retain
 those effects.
 
+Clear pending death particles when an accepted UpdateAttributes restores
+positive health, just as for SetHealth. Use the effective clamped value
+so unrelated or suppressed updates cannot revive an actor. Bedrock
+1.26.70.3 handles SPAWN_ALIVE at 0x14378465f by restoring health and
+clearing the death state.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeFishingEvent.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeFishingEvent.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..3949eecd1b83cd3d9b4699e2a9221a27fa1a8739
@@ -289,7 +295,7 @@ index 14d60304441ef8826134201d57ff639f4a92f919..7ac8d2c2fc1482d6cf8c7a60018f71de
          levelSoundEvent.send(BedrockProtocol.class, false);
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
-index e130d0de5058a264b3331f51cca95d16d79145e2..6ea237661101bc3744c7bcc95bf2af565e8025d7 100644
+index e130d0de5058a264b3331f51cca95d16d79145e2..6c047a8f1f1d123004549d2940a1ac7159b74945 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
 @@ -27,8 +27,10 @@ import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
@@ -327,7 +333,16 @@ index e130d0de5058a264b3331f51cca95d16d79145e2..6ea237661101bc3744c7bcc95bf2af56
          final Set<String> effectsToRemove = new HashSet<>();
          for (EntityEffect effect : this.effects.values()) {
              if (effect.duration().get() != -1 && effect.duration().decrementAndGet() <= 0) {
-@@ -176,11 +187,41 @@ public class LivingEntity extends Entity {
+@@ -97,7 +108,7 @@ public class LivingEntity extends Entity {
+                     continue;
+                 }
+             }
+-            this.attributes.put(attribute.name(), attribute);
++            this.storeAttribute(attribute);
+             underwaterChanged |= attribute.name().equals("minecraft:underwater_movement");
+             flightChanged |= attribute.name().equals("minecraft:air_drag_modifier") || attribute.name().equals("minecraft:friction_modifier");
+             if (!this.translateAttribute(attribute, javaAttributes, attributeCount, javaEntityData)) {
+@@ -176,15 +187,48 @@ public class LivingEntity extends Entity {
          this.effects.clear();
      }
  
@@ -362,12 +377,20 @@ index e130d0de5058a264b3331f51cca95d16d79145e2..6ea237661101bc3744c7bcc95bf2af56
      }
  
      public void setHealth(final float health) {
-+        if (health > 0F) {
-+            // A respawned or healed actor has no pending death animation.
+-        this.attributes.put("minecraft:health", this.attributes.get("minecraft:health").withValue(health));
++        this.storeAttribute(this.attributes.get("minecraft:health").withValue(health));
+         this.refreshVehiclePrediction();
+     }
+ 
++    private void storeAttribute(final EntityAttribute attribute) {
++        this.attributes.put(attribute.name(), attribute);
++        if (this.deathTicks >= 0 && attribute.name().equals("minecraft:health") && !this.isDead()) {
 +            this.deathTicks = -1;
 +        }
-         this.attributes.put("minecraft:health", this.attributes.get("minecraft:health").withValue(health));
-         this.refreshVehiclePrediction();
++    }
++
+     public Map<String, EntityAttribute> attributes() {
+         return this.attributes;
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 index eb351068f132b102ca3fcfc9d16b74ccc7bbdde5..5a959d6f4091dbc75a0c6856c3e31b6c338b4ff5 100644
@@ -927,10 +950,10 @@ index 0000000000000000000000000000000000000000..0f22ba25ea9c370a1467d53e6664aab4
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/entity/LivingEntityDeathCloudTest.java b/src/test/java/net/raphimc/viabedrock/api/model/entity/LivingEntityDeathCloudTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9de0cd4899531b1f1495ae29237023c5ba5ee716
+index 0000000000000000000000000000000000000000..6c2bf3f8eb1c335c14d46991d3cf89a62126339b
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/entity/LivingEntityDeathCloudTest.java
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,72 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -951,10 +974,16 @@ index 0000000000000000000000000000000000000000..9de0cd4899531b1f1495ae29237023c5
 +package net.raphimc.viabedrock.api.model.entity;
 +
 +import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import net.raphimc.viabedrock.protocol.model.EntityAttribute;
 +import org.junit.jupiter.api.Test;
 +
 +import static org.junit.jupiter.api.Assertions.assertFalse;
 +import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.doReturn;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.spy;
 +
 +class LivingEntityDeathCloudTest {
 +
@@ -977,6 +1006,21 @@ index 0000000000000000000000000000000000000000..9de0cd4899531b1f1495ae29237023c5
 +        entity.tickDeathCloud();
 +        entity.setHealth(20F);
 +        for (int tick = 0; tick < LivingEntity.DEATH_CLOUD_TICKS * 2; tick++) {
++            assertFalse(entity.tickDeathCloud());
++        }
++    }
++
++    @Test
++    void restoredHealthAttributeCancelsThePendingDeathCloud() {
++        final var entity = spy(new LivingEntity(null, 1, 2, "minecraft:pig", 3, null, EntityTypes26_4.PIG));
++        doReturn(true).when(entity).translateAttribute(any(), any(), any(), any());
++        entity.setHealth(0F);
++        entity.startDeath();
++        entity.tickDeathCloud();
++        entity.updateAttributes(new EntityAttribute[]{new EntityAttribute("minecraft:health", 5F, 0F, 20F)}, mock(PacketWrapper.class));
++
++        assertFalse(entity.isDead());
++        for (int tick = 0; tick < LivingEntity.DEATH_CLOUD_TICKS; tick++) {
 +            assertFalse(entity.tickDeathCloud());
 +        }
 +    }
