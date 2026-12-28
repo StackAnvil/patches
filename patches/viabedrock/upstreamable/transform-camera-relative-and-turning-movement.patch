@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 16:24:38 +0100
+Subject: [PATCH] feat(input): transform camera-relative and turning movement
+
+Keep physical direction flags and the raw vector separate from movement. BDS 1.26.71.1 and Bedrock 1.26.70.3 sent forward motion for camera-relative walking, while player-relative lateral input turned ten degrees in place. Twelve diagonal ticks retained movement and turned 77.57 degrees. Share the keyboard transform with rendering clients that receive the control scheme.
+
+Publish a scheme change as soon as the packet arrives. Waiting until
+the next tick let the old pointer target override a teleport in the
+same batch. In 1.26.70.3 the head leads the body by one input tick
+during keyboard turns. Both pointer modes report the current head
+angle plus a full turn for the body.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/CameraMovement.java b/src/main/java/net/raphimc/viabedrock/api/model/CameraMovement.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..04561b19b6638d17cab38ee28bee525033ed209d
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/CameraMovement.java
+@@ -0,0 +1,85 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Control_Scheme;
++import net.raphimc.viabedrock.protocol.model.Position2f;
++
++/** Transforms a normalized keyboard vector without changing the physical direction flags. */
++public final class CameraMovement {
++
++    private CameraMovement() {
++    }
++
++    public static Position2f movement(final Integer scheme, final Position2f keys, final float playerYaw, final float viewYaw) {
++        if (scheme == null || keys.x() == 0F && keys.y() == 0F) {
++            return keys;
++        }
++        return switch (Control_Scheme.getByValue(scheme, Control_Scheme.locked_player_relative_strafe)) {
++            case camera_relative -> new Position2f(0F, (float) Math.hypot(keys.x(), keys.y()));
++            case camera_relative_strafe -> {
++                final double angle = Math.toRadians(viewYaw - playerYaw);
++                final float sin = (float) Math.sin(angle);
++                final float cos = (float) Math.cos(angle);
++                yield new Position2f(keys.x() * cos - keys.y() * sin, keys.x() * sin + keys.y() * cos);
++            }
++            case player_relative -> keys.y() == 0F ? new Position2f(0F, 0F) : keys;
++            default -> keys;
++        };
++    }
++
++    public static float yaw(final Integer scheme, final Position2f keys, final float playerYaw, final float viewYaw) {
++        if (scheme == null || keys.x() == 0F && keys.y() == 0F) {
++            return playerYaw;
++        }
++        return switch (Control_Scheme.getByValue(scheme, Control_Scheme.locked_player_relative_strafe)) {
++            case camera_relative -> wrap(viewYaw - (float) Math.toDegrees(Math.atan2(keys.x(), keys.y())));
++            case player_relative -> {
++                // A lateral key turns in place. A diagonal keeps its movement and turns more slowly.
++                final float step = keys.y() == 0F ? 10F : 6.464466F;
++                yield wrap(playerYaw - Math.signum(keys.x()) * step);
++            }
++            default -> playerYaw;
++        };
++    }
++
++    private static float wrap(final float degrees) {
++        return degrees - 360F * (float) Math.floor((degrees + 180F) / 360F);
++    }
++
++    /** The body follows a keyboard turn one input frame after the head. */
++    public static final class Heading {
++        private float previous = Float.NaN;
++
++        public void reset() {
++            this.previous = Float.NaN;
++        }
++
++        public float advance(final int scheme, final Position2f keys, final float yaw) {
++            final float last = this.previous;
++            this.previous = yaw;
++            return switch (Control_Scheme.getByValue(scheme, Control_Scheme.locked_player_relative_strafe)) {
++                case camera_relative -> Float.isFinite(last) && (keys.x() != 0F || keys.y() != 0F) ? last : yaw;
++                case player_relative -> Float.isFinite(last) && keys.x() != 0F ? last : yaw;
++                case camera_relative_strafe, player_relative_strafe -> yaw + 360F;
++                default -> yaw;
++            };
++        }
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 0930e175b99df1a70ef8e91dd9a4c1576e72315b..cd05961ccbf6d8b59de9f7281a8dd2d15ac53283 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -35,6 +35,7 @@ import net.raphimc.viabedrock.api.model.HoveredActor;
+ import net.raphimc.viabedrock.api.model.BedrockBlockState;
+ import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.api.model.BorderBlockAnimation;
++import net.raphimc.viabedrock.api.model.CameraMovement;
+ import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
+ import net.raphimc.viabedrock.api.model.NativeActorAttack;
+ import net.raphimc.viabedrock.api.model.entity.AbstractHorseEntity;
+@@ -1008,10 +1009,17 @@ public final class ClientPlayerPackets {
+                 velocity = new Position3f(dx * 0.91F, dy * 0.98F, dz * 0.91F);
+             }
+ 
++            final CameraRotationProvider camera = Via.getManager().getProviders().get(CameraRotationProvider.class);
++            final Position2f view = camera.cameraRotation(wrapper.user(), clientPlayer.rotation());
++            final CameraEffectsStorage effects = wrapper.user().get(CameraEffectsStorage.class);
++            final Integer scheme = vehicle == null && effects != null ? effects.movementScheme() : null;
++            final Position2f directions = MathUtil.calculateMovementDirections(clientPlayer.authInputData(), inputScale);
++            final Position2f movement = CameraMovement.movement(scheme, directions, clientPlayer.rotation().y(), view.y());
+             wrapper.write(BedrockTypes.FLOAT_LE, clientPlayer.rotation().x()); // pitch
+-            wrapper.write(BedrockTypes.FLOAT_LE, clientPlayer.rotation().y()); // yaw
++            final float bodyYaw = scheme == null || scheme == 0 ? clientPlayer.rotation().y() : effects.heading().advance(scheme, directions, clientPlayer.rotation().y());
++            wrapper.write(BedrockTypes.FLOAT_LE, bodyYaw); // yaw
+             wrapper.write(BedrockTypes.POSITION_3F, inputPosition); // predicted player or vehicle position
+-            wrapper.write(BedrockTypes.POSITION_2F, ItemUseModifiers.apply(MathUtil.calculateMovementDirections(clientPlayer.authInputData(), inputScale), itemUseScale)); // move vector
++            wrapper.write(BedrockTypes.POSITION_2F, ItemUseModifiers.apply(movement, itemUseScale)); // move vector
+             wrapper.write(BedrockTypes.FLOAT_LE, clientPlayer.rotation().z()); // head yaw
+             if (Via.getManager().getProviders().get(EmoteProvider.class).isEmoting(wrapper.user())) {
+                 clientPlayer.addAuthInputData(PlayerAuthInputData.Emoting);
+@@ -1023,7 +1031,6 @@ public final class ClientPlayerPackets {
+             wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, InputMode.Mouse.getValue()); // input mode
+             wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, ClientPlayMode.Screen.getValue()); // play mode
+             wrapper.write(BedrockTypes.VAR_INT, NewInteractionModel.Touch.getValue()); // interaction mode
+-            final CameraRotationProvider camera = Via.getManager().getProviders().get(CameraRotationProvider.class);
+             final Position2f interactRotation = camera.renderedRotation(wrapper.user(), clientPlayer.rotation());
+             wrapper.write(BedrockTypes.FLOAT_LE, CameraRotation.cameraStep(interactRotation.x())); // interact pitch
+             wrapper.write(BedrockTypes.FLOAT_LE, CameraRotation.interactYaw(interactRotation.y())); // interact yaw
+@@ -1053,7 +1060,6 @@ public final class ClientPlayerPackets {
+             wrapper.write(BedrockTypes.POSITION_2F, vehicle != null
+                     ? MathUtil.calculateMovementDirections(clientPlayer.authInputData(), 1F)
+                     : new Position2f(0F, 0F)); // analog move vector
+-            final Position2f view = camera.cameraRotation(wrapper.user(), clientPlayer.rotation());
+             wrapper.write(BedrockTypes.POSITION_3F, MathUtil.calculateCameraOrientation(view.y(), view.x())); // camera orientation
+             wrapper.write(BedrockTypes.POSITION_2F, playerInput.rawInput().movement()); // raw move vector
+ 
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
+index 519f15ec5f0c4abe8547b88f1c14eebbcc03f91f..e6a4640f884e91a5e383aa33e9819c37418832d5 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/CameraEffectsStorage.java
+@@ -33,6 +33,7 @@ import net.raphimc.viabedrock.api.model.CameraAimAssistMessage;
+ import net.raphimc.viabedrock.api.model.CameraAimAssistView;
+ import net.raphimc.viabedrock.protocol.model.CameraAimAssistBridge;
+ import net.raphimc.viabedrock.api.model.CameraEase;
++import net.raphimc.viabedrock.api.model.CameraMovement;
+ import net.raphimc.viabedrock.api.model.CameraFollowState;
+ import net.raphimc.viabedrock.api.model.CameraFadeState;
+ import net.raphimc.viabedrock.api.model.CameraFadeTimeline;
+@@ -61,6 +62,7 @@ public final class CameraEffectsStorage extends StoredObject {
+     private final CameraAimAssistActivation aimActivation = new CameraAimAssistActivation();
+     private final CameraAimAssistBridge aimAssistBridge = new CameraAimAssistBridge();
+     private Integer controlScheme;
++    private final CameraMovement.Heading heading = new CameraMovement.Heading();
+     private final CameraAimAssistRegistry aimAssist = new CameraAimAssistRegistry();
+     private final LongSupplier nanoTime;
+     private final CameraFadeTimeline fade = new CameraFadeTimeline();
+@@ -114,11 +116,21 @@ public final class CameraEffectsStorage extends StoredObject {
+         return this.controlScheme;
+     }
+ 
++    public CameraMovement.Heading heading() {
++        return this.heading;
++    }
++
++    public Integer movementScheme() {
++        return this.controlScheme != null && this.canSend(CameraAimAssistMessage.CHANNEL) ? this.controlScheme : null;
++    }
++
+     public void setControlScheme(final int scheme) {
+         if (scheme < 0 || scheme > 255) {
+             throw new IllegalArgumentException("Invalid control scheme byte");
+         }
+         this.controlScheme = scheme;
++        this.heading.reset();
++        this.sendAimAssist(false);
+     }
+ 
+     /** Called once per connection tick, separately from camera effects advanced by packet handlers. */
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/CameraMovementTest.java b/src/test/java/net/raphimc/viabedrock/api/model/CameraMovementTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7bdf0034559245e0f05e9f67d4cd5104cd5def12
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/api/model/CameraMovementTest.java
+@@ -0,0 +1,65 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model;
++
++import net.raphimc.viabedrock.protocol.model.Position2f;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++final class CameraMovementTest {
++
++    @Test
++    void keyboardTurnsLeadBodyRotationUntilReleaseOrReset() {
++        final var heading = new CameraMovement.Heading();
++        final Position2f right = new Position2f(-1, 0);
++        final Position2f idle = new Position2f(0, 0);
++        heading.advance(3, idle, 0);
++        assertEquals(0F, heading.advance(3, right, 10));
++        assertEquals(10F, heading.advance(3, right, 20));
++        assertEquals(20F, heading.advance(3, idle, 20));
++        heading.reset();
++        assertEquals(90F, heading.advance(1, right, 90));
++        assertEquals(270F, heading.advance(2, right, -90));
++    }
++
++    @Test
++    void rightTurnsTowardTheCameraRelativeDirectionOrStrafesWithoutChangingHeading() {
++        final Position2f right = new Position2f(-1, 0);
++        assertEquals(-180F, CameraMovement.yaw(1, right, 90, 90));
++        assertEquals(new Position2f(0, 1), CameraMovement.movement(1, right, -180, 90));
++        final Position2f strafe = CameraMovement.movement(2, right, -90, 90);
++        assertEquals(1F, strafe.x(), 0.00001F);
++        assertEquals(0F, strafe.y(), 0.00001F);
++        assertEquals(right, CameraMovement.movement(4, right, -90, 90));
++    }
++
++    @Test
++    void playerRelativeTurnsInPlaceButKeepsDiagonalMovement() {
++        final Position2f right = new Position2f(-1, 0);
++        assertEquals(new Position2f(0, 0), CameraMovement.movement(3, right, 0, 90));
++        final Position2f diagonal = new Position2f(0.70710677F, 0.70710677F);
++        float yaw = 0;
++        for (int tick = 0; tick < 12; tick++) {
++            yaw = CameraMovement.yaw(3, diagonal, yaw, 90);
++        }
++        assertEquals(-77.57F, yaw, 0.01F);
++        assertEquals(diagonal, CameraMovement.movement(3, diagonal, yaw, 90));
++    }
++
++}
