@@ -38,6 +38,13 @@ server accepted a prediction on tick eight. Accumulate the reported
 rate only for held attacks on the same empty frame. Abort on missing
 input and leave block updates and frame drops to the server.
 
+Extinguish fire through the supporting block. In protocol 2259 captures
+against BDS 1.26.71.1, Bedrock 1.26.70.3 sent StartDestroyBlock on the
+top face below fire and soul fire, then aborted on release. Predicting
+a break at the flame instead emitted playerBreakBlock on the server
+in both survival and creative. Close the gesture on the next input
+without predicting damage to the support. Let the server report air.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerMiningInput.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerMiningInput.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..6a486225ad9f2669102d31c26d98bbae21664adf
@@ -492,7 +499,7 @@ index b06bf25ae4480af7682e87ee46df9aaa89055056..6c6c59c3150236d914ab5c8c2b3c9eef
              implements ItemStackRequestAction {
          @Override
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index f8c6898bb08c7a1ae6b3b4d2fe3d7eaa540b08f4..73c03205ce56a2ca25bafa1af449f9981c70e718 100644
+index f8c6898bb08c7a1ae6b3b4d2fe3d7eaa540b08f4..31bdbbf9bcbb8b1d51af728269830035a2a1a665 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 @@ -19,6 +19,9 @@ package net.raphimc.viabedrock.protocol.packet;
@@ -531,7 +538,7 @@ index f8c6898bb08c7a1ae6b3b4d2fe3d7eaa540b08f4..73c03205ce56a2ca25bafa1af449f998
              return;
          }
  
-@@ -291,6 +301,135 @@ public final class ClientPlayerPackets {
+@@ -291,6 +301,157 @@ public final class ClientPlayerPackets {
          wrapper.write(BedrockTypes.OPTIONAL_POSITION_3F, null);
      }
  
@@ -545,6 +552,28 @@ index f8c6898bb08c7a1ae6b3b4d2fe3d7eaa540b08f4..73c03205ce56a2ca25bafa1af449f998
 +        } else {
 +            clientPlayer.addNextAuthInputBlockAction(new ClientPlayerEntity.AuthInputBlockAction(PlayerActionType.AbortDestroyBlock, position, direction.ordinal()));
 +        }
++    }
++
++    static boolean tryExtinguishFire(final ClientPlayerEntity player, final BlockPosition position,
++                                      final ChunkTracker chunks, final BlockStateRewriter blocks) {
++        final var state = blocks.blockState(chunks.getBlockState(position));
++        if (state == null || !("minecraft:fire".equals(state.namespacedIdentifier()) || "minecraft:soul_fire".equals(state.namespacedIdentifier()))) {
++            return false;
++        }
++        final BlockPosition support = position.getRelative(Direction.DOWN.blockFace());
++        if (chunks.getBlockState(support) == chunks.bedrockAirId()) {
++            return false;
++        }
++
++        // Bedrock extinguishes fire on Start. Predicting a break fires a block-break event instead.
++        player.takeInstantBreak();
++        player.discardCompletedBlockBreaking();
++        player.setBlockBreakingInfo(null);
++        player.addAuthInputBlockAction(new ClientPlayerEntity.AuthInputBlockAction(
++                PlayerActionType.StartDestroyBlock, support, Direction.UP.ordinal()));
++        player.addNextAuthInputBlockAction(new ClientPlayerEntity.AuthInputBlockAction(
++                PlayerActionType.AbortDestroyBlock, support, Direction.UP.ordinal()));
++        return true;
 +    }
 +
 +    static void queueStartDestroyAction(final ClientPlayerEntity clientPlayer,
@@ -667,7 +696,7 @@ index f8c6898bb08c7a1ae6b3b4d2fe3d7eaa540b08f4..73c03205ce56a2ca25bafa1af449f998
      public static void register(final BedrockProtocol protocol) {
          protocol.registerClientbound(ClientboundBedrockPackets.SET_HEALTH, null, wrapper -> {
              wrapper.cancel();
-@@ -666,45 +805,58 @@ public final class ClientPlayerPackets {
+@@ -666,45 +827,61 @@ public final class ClientPlayerPackets {
  
              final boolean isMining = action == PlayerActionAction.START_DESTROY_BLOCK || action == PlayerActionAction.ABORT_DESTROY_BLOCK || action == PlayerActionAction.STOP_DESTROY_BLOCK || action == PlayerActionAction.CHANGE_DESTROY_DIRECTION;
              if (isMining && !mayMine(wrapper.user(), clientPlayer, position)) {
@@ -683,15 +712,20 @@ index f8c6898bb08c7a1ae6b3b4d2fe3d7eaa540b08f4..73c03205ce56a2ca25bafa1af449f998
 -
              switch (action) {
                  case START_DESTROY_BLOCK -> {
-                     wrapper.user().get(BlockInteractionSoundTracker.class).startMining(position);
+-                    wrapper.user().get(BlockInteractionSoundTracker.class).startMining(position);
                      clientPlayer.sendSwingPacketToServer();
                      clientPlayer.cancelNextSwingPacket();
 -                    clientPlayer.setBlockBreakingInfo(new ClientPlayerEntity.BlockBreakingInfo(position, direction));
 -                    // TODO: Handle instant breaking
-                     // TODO: Test breaking fire
+-                    // TODO: Test breaking fire
 -                    // TODO: The java client keeps spamming swing packets while waiting for the block break cooldown. Those need to be cancelled
 -
 -                    clientPlayer.addAuthInputBlockAction(new ClientPlayerEntity.AuthInputBlockAction(PlayerActionType.StartDestroyBlock, position, direction.ordinal()));
++                    if (tryExtinguishFire(clientPlayer, position, chunkTracker, wrapper.user().get(BlockStateRewriter.class))) {
++                        PacketFactory.sendJavaBlockUpdate(wrapper.user(), position, chunkTracker.getJavaBlockState(position));
++                        break;
++                    }
++                    wrapper.user().get(BlockInteractionSoundTracker.class).startMining(position);
 +                    final boolean creative = clientPlayer.javaGameMode() == GameMode.CREATIVE;
 +                    queueStartDestroyAction(clientPlayer, position, direction, creative);
 +                    if (!creative && clientPlayer.blockBreakingInfo() != null && clientPlayer.blockBreakingInfo().instantBreak()) {
@@ -739,7 +773,7 @@ index f8c6898bb08c7a1ae6b3b4d2fe3d7eaa540b08f4..73c03205ce56a2ca25bafa1af449f998
                      }
  
                      chunkTracker.handleBlockChange(position, 0, chunkTracker.bedrockAirId());
-@@ -731,6 +883,15 @@ public final class ClientPlayerPackets {
+@@ -731,6 +908,15 @@ public final class ClientPlayerPackets {
          protocol.registerServerbound(ServerboundPackets26_3.ATTACK, ServerboundBedrockPackets.INVENTORY_TRANSACTION, wrapper -> {
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
              final int entityId = wrapper.read(Types.VAR_INT); // entity id
@@ -755,7 +789,7 @@ index f8c6898bb08c7a1ae6b3b4d2fe3d7eaa540b08f4..73c03205ce56a2ca25bafa1af449f998
              final Entity entity = entityTracker.getEntityByJid(entityId);
              if (entity == null) {
                  wrapper.cancel();
-@@ -902,6 +1063,8 @@ public final class ClientPlayerPackets {
+@@ -902,6 +1088,8 @@ public final class ClientPlayerPackets {
                  // Held sneak is state, not a one-shot transition. Java releases it when the death screen opens.
                  clientPlayer.setSneaking(clientPlayer.inputFlags().contains(InputFlag.SHIFT));
                  clientPlayer.setShieldBlockingHand(null);
@@ -764,7 +798,7 @@ index f8c6898bb08c7a1ae6b3b4d2fe3d7eaa540b08f4..73c03205ce56a2ca25bafa1af449f998
                  wrapper.cancel();
                  return;
              }
-@@ -1032,6 +1195,8 @@ public final class ClientPlayerPackets {
+@@ -1032,6 +1220,8 @@ public final class ClientPlayerPackets {
              if (Via.getManager().getProviders().get(EmoteProvider.class).isEmoting(wrapper.user())) {
                  clientPlayer.addAuthInputData(PlayerAuthInputData.Emoting);
              }
@@ -773,7 +807,7 @@ index f8c6898bb08c7a1ae6b3b4d2fe3d7eaa540b08f4..73c03205ce56a2ca25bafa1af449f998
              wrapper.write(BedrockTypes.UNSIGNED_VAR_INT, clientPlayer.authInputData().size()); // input flags count
              for (PlayerAuthInputData inputData : clientPlayer.authInputData()) {
                  wrapper.write(BedrockTypes.VAR_INT, inputData.getValue()); // input flag
-@@ -1046,8 +1211,23 @@ public final class ClientPlayerPackets {
+@@ -1046,8 +1236,23 @@ public final class ClientPlayerPackets {
              predictionStorage.remember(clientPlayer.age(), predictions.clockFrame());
              wrapper.write(BedrockTypes.UNSIGNED_VAR_LONG, (long) clientPlayer.age()); // tick
              wrapper.write(BedrockTypes.POSITION_3F, velocity); // delta
@@ -799,7 +833,7 @@ index f8c6898bb08c7a1ae6b3b4d2fe3d7eaa540b08f4..73c03205ce56a2ca25bafa1af449f998
              final boolean hasBlockActions = clientPlayer.authInputData().contains(PlayerAuthInputData.PerformBlockActions);
              wrapper.write(Types.BOOLEAN, hasBlockActions);
              if (hasBlockActions) {
-@@ -1072,8 +1252,7 @@ public final class ClientPlayerPackets {
+@@ -1072,8 +1277,7 @@ public final class ClientPlayerPackets {
              wrapper.write(BedrockTypes.POSITION_3F, MathUtil.calculateCameraOrientation(clientPlayer.rotation().y(), clientPlayer.rotation().x())); // camera orientation
              wrapper.write(BedrockTypes.POSITION_2F, playerInput.rawInput().movement()); // raw move vector
  
@@ -809,7 +843,7 @@ index f8c6898bb08c7a1ae6b3b4d2fe3d7eaa540b08f4..73c03205ce56a2ca25bafa1af449f998
          });
          protocol.registerServerbound(ServerboundPackets26_3.PLAYER_ABILITIES, null, wrapper -> {
              wrapper.cancel();
-@@ -1112,18 +1291,21 @@ public final class ClientPlayerPackets {
+@@ -1112,18 +1316,21 @@ public final class ClientPlayerPackets {
                  return;
              }
  
@@ -1079,10 +1113,10 @@ index 0a2667fe92cfd289e4ba6647c275be52259330a3..ea5242d4efa04ea8c8886ec0765eb04f
              BedrockTypes.UNSIGNED_VAR_INT.write(buffer, action.recipeNetworkId());
              buffer.writeByte(action.numberOfRequestedCrafts());
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPacketsTest.java
-index d480e06f62000031d192ad773366b8d37df6d99c..bbc33d69df28b462190dd0fd7b5362ee025f81eb 100644
+index d480e06f62000031d192ad773366b8d37df6d99c..472f3b00faa58c7831b75ecaf3663f8722e13c35 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPacketsTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPacketsTest.java
-@@ -17,6 +17,8 @@
+@@ -17,9 +17,12 @@
   */
  package net.raphimc.viabedrock.protocol.packet;
  
@@ -1091,7 +1125,11 @@ index d480e06f62000031d192ad773366b8d37df6d99c..bbc33d69df28b462190dd0fd7b5362ee
  import com.viaversion.viaversion.api.connection.UserConnection;
  import com.viaversion.viaversion.api.minecraft.BlockPosition;
  import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
-@@ -32,14 +34,19 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.api.model.BlockState;
+ import net.raphimc.viabedrock.api.model.VehiclePrediction;
+ import net.raphimc.viabedrock.api.model.VehiclePredictionContext;
+ import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+@@ -32,22 +35,149 @@ import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.data.enums.Direction;
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerActionType;
  import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerAuthInputData;
@@ -1103,6 +1141,8 @@ index d480e06f62000031d192ad773366b8d37df6d99c..bbc33d69df28b462190dd0fd7b5362ee
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestAction;
 +import net.raphimc.viabedrock.protocol.model.inventory.ItemStackRequestInfo;
  import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import net.raphimc.viabedrock.protocol.rewriter.BlockStateRewriter;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
  import org.junit.jupiter.api.Test;
  
  import java.lang.reflect.Proxy;
@@ -1111,10 +1151,36 @@ index d480e06f62000031d192ad773366b8d37df6d99c..bbc33d69df28b462190dd0fd7b5362ee
  
  import static org.junit.jupiter.api.Assertions.assertEquals;
  import static org.junit.jupiter.api.Assertions.assertFalse;
-@@ -48,6 +55,101 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.junit.jupiter.api.Assertions.assertNull;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
  
  class ClientPlayerPacketsTest {
  
++    @Test
++    void extinguishingFireTargetsTheSupportWithoutBreakingEitherBlock() {
++        final BlockPosition flame = new BlockPosition(3, 64, 5);
++        final BlockPosition support = new BlockPosition(3, 63, 5);
++        final ChunkTracker chunks = mock(ChunkTracker.class);
++        final BlockStateRewriter blocks = mock(BlockStateRewriter.class);
++        when(chunks.getBlockState(flame)).thenReturn(1);
++        when(chunks.getBlockState(support)).thenReturn(2);
++        for (String name : List.of("minecraft:fire", "minecraft:soul_fire")) {
++            final ClientPlayerEntity player = player();
++            when(blocks.blockState(1)).thenReturn(BlockState.fromString(name));
++            assertTrue(ClientPlayerPackets.tryExtinguishFire(player, flame, chunks, blocks));
++            assertEquals(List.of(new ClientPlayerEntity.AuthInputBlockAction(
++                    PlayerActionType.StartDestroyBlock, support, Direction.UP.ordinal())), player.authInputBlockActions());
++            player.completeAuthInputFrame();
++            assertEquals(List.of(new ClientPlayerEntity.AuthInputBlockAction(
++                    PlayerActionType.AbortDestroyBlock, support, Direction.UP.ordinal())), player.authInputBlockActions());
++            assertNull(player.blockBreakingInfo());
++        }
++        when(blocks.blockState(1)).thenReturn(BlockState.fromString("minecraft:torch"));
++        assertFalse(ClientPlayerPackets.tryExtinguishFire(player(), flame, chunks, blocks));
++    }
++
 +    @Test
 +    void creativeMiningPredictsTheBreakWithoutQueuingCreativeAction() {
 +        final BlockPosition position = new BlockPosition(3, 64, 5);
