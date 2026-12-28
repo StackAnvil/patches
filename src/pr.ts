@@ -306,7 +306,6 @@ export const syncPr = Effect.fn("syncPr")(function* (
       upstreamable.title,
       "--body-file",
       bodyFile,
-      "--draft",
     ],
     root,
   );
