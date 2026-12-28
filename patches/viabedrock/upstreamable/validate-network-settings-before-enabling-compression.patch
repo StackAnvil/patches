@@ -8,6 +8,8 @@ Protocol 2259 requires all eleven bytes. Retail 1.26.70.3 reads the recovery pro
 
 Keep the negotiated values with the connection. Applying native SCTP recovery presets still depends on transport support. Check the big-endian network request across all login identity paths.
 
+Exercise the rest of the 2259 login exchange through the registered handlers. Check the big-endian network version, exact request length, self-signed identity and client properties. A malformed handshake must not activate the pipeline or produce a reply. A signed server handshake gets an empty client acknowledgement.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/LoginPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/LoginPackets.java
 index b0e263373ea8468014dbb50c3bbdfd58b08441c9..8fa881d9ba3a65aaf8e598f69ef8ceaec22ebb3d 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/LoginPackets.java
@@ -139,10 +141,10 @@ index 4628292c9bc3fef6f90f26f0fb7edb1b858a6844..813b79bf86dc76a25bb5bd3e8152c710
                          assertSame(supplied, actual);
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/NetworkSettingsPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/NetworkSettingsPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..ae2af1fc6962b9d1dbf770c5589e1843db879c9b
+index 0000000000000000000000000000000000000000..8f8576ac02e4c51e3967cf8c878c53e34d13e0ea
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/NetworkSettingsPacketTest.java
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,159 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -166,17 +168,29 @@ index 0000000000000000000000000000000000000000..ae2af1fc6962b9d1dbf770c5589e1843
 +import com.viaversion.viaversion.api.ViaManager;
 +import com.viaversion.viaversion.api.platform.providers.ViaProviders;
 +import com.viaversion.viaversion.api.protocol.ProtocolManager;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 +import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.libs.gson.JsonParser;
 +import com.viaversion.viaversion.connection.UserConnectionImpl;
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.jsonwebtoken.Jwts;
++import io.jsonwebtoken.JwtException;
 +import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++import net.raphimc.viabedrock.protocol.storage.AuthData;
++import net.raphimc.viabedrock.protocol.storage.HandshakeStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PacketCompressionAlgorithm;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.SctpRecoveryProfile;
 +import net.raphimc.viabedrock.protocol.provider.NettyPipelineProvider;
 +import net.raphimc.viabedrock.protocol.storage.NetworkSettingsStorage;
 +import org.junit.jupiter.api.Test;
++
++import java.util.Base64;
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +import static org.mockito.Mockito.*;
@@ -214,6 +228,67 @@ index 0000000000000000000000000000000000000000..ae2af1fc6962b9d1dbf770c5589e1843
 +            verifyNoInteractions(pipeline);
 +        } finally {
 +            input.release();
++        }
++    }
++
++    @Test
++    void settingsProduceOneFramedLoginAndOnlyValidHandshakesGetAnEmptyReply() throws Exception {
++        final var pipeline = mock(NettyPipelineProvider.class);
++        final var manager = mock(ViaManager.class);
++        final var providers = new ViaProviders();
++        providers.register(NettyPipelineProvider.class, pipeline);
++        when(manager.getProviders()).thenReturn(providers);
++        when(manager.getProtocolManager()).thenReturn(mock(ProtocolManager.class));
++        final var input = Unpooled.buffer();
++        final var wire = Unpooled.buffer();
++        try (var via = mockStatic(Via.class);
++             var packets = mockStatic(PacketWrapper.class)) {
++            via.when(Via::getManager).thenReturn(manager);
++            final var protocol = new TestProtocol();
++            final var user = new UserConnectionImpl(null, true);
++            final var auth = AuthData.createSelfSigned("Player");
++            auth.setSkinJwt("client.properties.test");
++            user.put(auth);
++            user.put(new HandshakeStorage(ProtocolConstants.BEDROCK_PROTOCOL_VERSION, "localhost", 19132));
++            for (final var type : new ServerboundBedrockPackets[]{ServerboundBedrockPackets.LOGIN, ServerboundBedrockPackets.CLIENT_TO_SERVER_HANDSHAKE}) {
++                packets.when(() -> PacketWrapper.create(type, user)).thenAnswer(call -> {
++                    final var reply = spy(new PacketWrapperImpl(type, null, user));
++                    doAnswer(send -> {
++                        reply.writeToBuffer(wire);
++                        return null;
++                    }).when(reply).sendToServer(BedrockProtocol.class);
++                    return reply;
++                });
++            }
++
++            input.writeShortLE(256).writeZero(9);
++            protocol.receive(new PacketWrapperImpl(ClientboundBedrockPackets.NETWORK_SETTINGS, input, user));
++            assertEquals(1, Types.VAR_INT.readPrimitive(wire));
++            assertEquals(2259, wire.readInt());
++            assertEquals(BedrockTypes.UNSIGNED_VAR_INT.readPrimitive(wire), wire.readableBytes());
++            final var info = JsonParser.parseString(BedrockTypes.ASCII_STRING.read(wire)).getAsJsonObject();
++            assertEquals(2, info.get("AuthenticationType").getAsInt());
++            assertEquals(auth.getMultiplayerToken(), info.get("Token").getAsString());
++            assertEquals(auth.getSkinJwt(), BedrockTypes.ASCII_STRING.read(wire));
++            assertFalse(wire.isReadable());
++
++            final var server = Jwts.SIG.ES384.keyPair().build();
++            final String publicKey = Base64.getEncoder().encodeToString(server.getPublic().getEncoded());
++            BedrockTypes.STRING.write(input, "incomplete");
++            assertThrows(JwtException.class, () -> protocol.receive(new PacketWrapperImpl(ClientboundBedrockPackets.SERVER_TO_CLIENT_HANDSHAKE, input, user)));
++            verify(pipeline, never()).enableEncryption(any(), any());
++            assertFalse(wire.isReadable());
++
++            BedrockTypes.STRING.write(input, Jwts.builder().header().add("x5u", publicKey).and()
++                    .claim("salt", Base64.getEncoder().encodeToString(new byte[16])).signWith(server.getPrivate(), Jwts.SIG.ES384).compact());
++            protocol.receive(new PacketWrapperImpl(ClientboundBedrockPackets.SERVER_TO_CLIENT_HANDSHAKE, input, user));
++            verify(pipeline).enableEncryption(eq(user), notNull());
++            assertEquals(4, Types.VAR_INT.readPrimitive(wire));
++            assertFalse(wire.isReadable());
++            assertFalse(input.isReadable());
++        } finally {
++            input.release();
++            wire.release();
 +        }
 +    }
 +
