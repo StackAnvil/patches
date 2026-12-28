@@ -158,6 +158,12 @@ Record the client build, mods, server, input path, and reproduction with a new r
 
 ## Validation and evidence
 
+Four protocol 2259 names need no packet handler.
+The [1.26.70.3 client scan](../rea-notes.json) found 244 packet classes among 248 IDs.
+`KeepAlive` (0) and `ScriptCustomEvent` (117) have no packet class or payload schema.
+IDs 200 and 299 mark the ends of the title-specific range.
+For latency checks, use `NetworkStackLatency` (115). Java keepalives stay on the Java connection.
+
 Use [automated validation](automated-validation.md) for build and release checks.
 Use the [capture lab](capture-lab.md) and [server replay](server-replay.md) for runtime comparisons.
 Choose focused cases from the [gameplay guide](bedrock-complex-gameplay.md) and [test packs](bedrock-test-packs.md).
