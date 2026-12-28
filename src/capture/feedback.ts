@@ -12,7 +12,7 @@ export interface Frame {
 }
 
 interface Controls {
-  /** Complete set of held key names and mouse buttons (left or right). */
+  /** Complete set of held key names and mouse buttons (left, right or middle). */
   hold?: readonly string[];
   /** A relative motion applied once, even when several frames share a tick. */
   look?: readonly [number, number];

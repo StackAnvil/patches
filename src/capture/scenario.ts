@@ -1,5 +1,6 @@
 import { Schema } from "effect";
 import {
+  MouseButtonSchema,
   checkDrag,
   checkFps,
   checkHold,
@@ -9,7 +10,6 @@ import {
   checkText,
 } from "./ui.ts";
 
-const MouseButton = Schema.Literals(["left", "right"]);
 const StepSchema = Schema.Union([
   Schema.Struct({ action: Schema.Literal("mark"), label: Schema.String }),
   Schema.Struct({ action: Schema.Literal("wait"), ms: Schema.Finite }),
@@ -18,20 +18,24 @@ const StepSchema = Schema.Union([
     action: Schema.Literals(["click", "doubleClick"]),
     x: Schema.Finite,
     y: Schema.Finite,
-    button: Schema.optionalKey(MouseButton),
+    button: Schema.optionalKey(MouseButtonSchema),
   }),
   Schema.Struct({
     action: Schema.Literal("mouseHold"),
     x: Schema.Finite,
     y: Schema.Finite,
-    button: MouseButton,
+    button: MouseButtonSchema,
     ms: Schema.Finite,
   }),
-  Schema.Struct({ action: Schema.Literal("buttonHold"), button: MouseButton, ms: Schema.Finite }),
+  Schema.Struct({
+    action: Schema.Literal("buttonHold"),
+    button: MouseButtonSchema,
+    ms: Schema.Finite,
+  }),
   Schema.Struct({
     action: Schema.Literal("drag"),
     points: Schema.Array(Schema.Struct({ x: Schema.Finite, y: Schema.Finite })),
-    button: MouseButton,
+    button: MouseButtonSchema,
     ms: Schema.Finite,
   }),
   Schema.Struct({ action: Schema.Literal("type"), text: Schema.String }),

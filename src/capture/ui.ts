@@ -28,6 +28,15 @@ const WindowListSchema = Schema.Struct({
   width: Schema.Finite,
   height: Schema.Finite,
 }).pipe(Schema.Array, Schema.mutable);
+export const MouseButtonSchema = Schema.Literals(["left", "right", "middle"]);
+type MouseButton = typeof MouseButtonSchema.Type;
+
+function mouseButton(value: string | undefined): MouseButton {
+  if (!Schema.is(MouseButtonSchema)(value))
+    throw new Error("Use left, right or middle mouse button.");
+  return value;
+}
+
 export type Client = "bedrock" | "java";
 export interface DragPoint {
   x: number;
@@ -320,7 +329,7 @@ export function createCaptureUi(
     windowId?: string,
     client?: Client,
     allowFocus = false,
-    button: "left" | "right" = "left",
+    button: MouseButton = "left",
     durationMs?: number,
     doubleClick = false,
   ): Promise<void> {
@@ -394,7 +403,7 @@ export function createCaptureUi(
   }
 
   async function buttonHold(
-    button: "left" | "right",
+    button: MouseButton,
     durationMs: number,
     windowId?: string,
     client?: Client,
@@ -433,7 +442,7 @@ export function createCaptureUi(
 
   async function drag(
     points: readonly DragPoint[],
-    button: "left" | "right",
+    button: MouseButton,
     dwellMs: number,
     windowId?: string,
     client?: Client,
@@ -530,25 +539,21 @@ export function createCaptureUi(
       }
       case "click":
       case "double-click": {
-        if (input[2] && !input[2].startsWith("--") && input[2] !== "left" && input[2] !== "right") {
-          throw new Error("Use left or right mouse button.");
-        }
+        const button = input[2] && !input[2].startsWith("--") ? mouseButton(input[2]) : "left";
         await click(
           Number(input[0]),
           Number(input[1]),
           windowId,
           client,
           allowFocus,
-          input[2] === "right" ? "right" : "left",
+          button,
           undefined,
           action === "double-click",
         );
         return "";
       }
       case "mouse-hold": {
-        const button = input[2];
-        if (button !== "left" && button !== "right")
-          throw new Error("Use left or right mouse button.");
+        const button = mouseButton(input[2]);
         await click(
           Number(input[0]),
           Number(input[1]),
@@ -561,18 +566,15 @@ export function createCaptureUi(
         return "";
       }
       case "button-hold": {
-        const button = input[0];
-        if (button !== "left" && button !== "right")
-          throw new Error("Use left or right mouse button.");
+        const button = mouseButton(input[0]);
         await buttonHold(button, Number(input[1]), windowId, client, allowFocus);
         return "";
       }
       case "drag": {
         const flag = input.findIndex((value) => value.startsWith("--"));
         const values = flag === -1 ? input : input.slice(0, flag);
-        const [button, dwell, ...coordinates] = values;
-        if (button !== "left" && button !== "right")
-          throw new Error("Use left or right mouse button.");
+        const [target, dwell, ...coordinates] = values;
+        const button = mouseButton(target);
         if (coordinates.length % 2)
           throw new Error("Supply an x and y coordinate for each drag point.");
         const points = Array.from({ length: coordinates.length / 2 }, (_, index) => ({

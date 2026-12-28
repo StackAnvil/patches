@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::Result;
 
-pub const USAGE: &str = "Usage: capture-wayland serve SOCKET|list|active|pixel ID X Y|move ID X Y|look ID DX DY|screenshot ID FILE|record ID FPS FILE|focus ID|resize ID WIDTH HEIGHT [X Y]|click|double-click ID X Y [left|right]|mouse-hold ID X Y BUTTON MS|button-hold ID BUTTON MS|type ID TEXT|key|double-key ID NAME|key-hold ID NAME MS|drag ID BUTTON DWELL_MS X0 Y0 X1 Y1 ...|timeline ID MS:press|release:left|right|KEY ...";
+pub const USAGE: &str = "Usage: capture-wayland serve SOCKET|list|active|pixel ID X Y|move ID X Y|look ID DX DY|screenshot ID FILE|record ID FPS FILE|focus ID|resize ID WIDTH HEIGHT [X Y]|click|double-click ID X Y [left|right|middle]|mouse-hold ID X Y BUTTON MS|button-hold ID BUTTON MS|type ID TEXT|key|double-key ID NAME|key-hold ID NAME MS|drag ID BUTTON DWELL_MS X0 Y0 X1 Y1 ...|timeline ID MS:press|release:left|right|middle|KEY ...";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
@@ -30,6 +30,7 @@ impl Point {
 pub enum Button {
     Left,
     Right,
+    Middle,
 }
 
 impl Button {
@@ -37,7 +38,8 @@ impl Button {
         match value {
             "left" => Ok(Self::Left),
             "right" => Ok(Self::Right),
-            _ => Err("Use left or right mouse button".into()),
+            "middle" => Ok(Self::Middle),
+            _ => Err("Use left, right or middle mouse button".into()),
         }
     }
 }
@@ -52,7 +54,7 @@ pub enum TimelineInput {
 impl TimelineInput {
     pub(crate) fn parse(target: &str) -> Result<Self> {
         match target {
-            "left" | "right" => Ok(Self::Button(Button::parse(target)?)),
+            "left" | "right" | "middle" => Ok(Self::Button(Button::parse(target)?)),
             key if !key.is_empty()
                 && key
                     .bytes()
@@ -60,7 +62,7 @@ impl TimelineInput {
             {
                 Ok(Self::Key(key.to_owned()))
             }
-            _ => Err("Use left, right or one key name as an input target".into()),
+            _ => Err("Use left, right, middle or one key name as an input target".into()),
         }
     }
 }
@@ -464,8 +466,8 @@ mod tests {
         for text in ["validthenINVALID", "valid\n", "é"] {
             parse(&["type", "12", text]).expect_err("parser accepted invalid text");
         }
-        parse(&["button-hold", "12", "middle", "100"])
-            .expect_err("parser accepted a middle button hold");
+        parse(&["button-hold", "12", "side", "100"])
+            .expect_err("parser accepted an unsupported button hold");
         parse(&["resize", "12", "640", "360", "1"])
             .expect_err("parser accepted an incomplete resize position");
         assert_eq!(
@@ -486,10 +488,10 @@ mod tests {
         let parsed = parse(&[
             "timeline",
             "7",
-            "0:press:right",
+            "0:press:middle",
             "500:press:2",
             "580:release:2",
-            "1300:release:right",
+            "1300:release:middle",
         ])
         .unwrap();
         let Command::Timeline { events, .. } = parsed else {
@@ -501,16 +503,16 @@ mod tests {
                 .map(|event| (event.at, event.press, event.input.clone()))
                 .collect::<Vec<_>>(),
             [
-                (0, true, TimelineInput::Button(Button::Right)),
+                (0, true, TimelineInput::Button(Button::Middle)),
                 (500, true, TimelineInput::Key("2".into())),
                 (580, false, TimelineInput::Key("2".into())),
-                (1300, false, TimelineInput::Button(Button::Right)),
+                (1300, false, TimelineInput::Button(Button::Middle)),
             ]
         );
         for invalid in [
             &["timeline", "7"][..],
-            &["timeline", "7", "500:press:right", "100:release:right"],
-            &["timeline", "7", "0:hold:right"],
+            &["timeline", "7", "500:press:middle", "100:release:middle"],
+            &["timeline", "7", "0:hold:middle"],
             &["timeline", "7", "0:press:Shift+a"],
             &["timeline", "7", "10001:press:left"],
         ] {

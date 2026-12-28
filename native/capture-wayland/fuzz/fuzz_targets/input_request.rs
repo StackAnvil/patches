@@ -220,6 +220,7 @@ fn button(button: Button) -> String {
     match button {
         Button::Left => "left",
         Button::Right => "right",
+        Button::Middle => "middle",
     }
     .to_owned()
 }

@@ -47,7 +47,7 @@ The output must use scale 1 with no rotation. Absolute input requires one active
 | `move`                  | `ID X Y`                             | Move the pointer without pressing a button                            |
 | `look`                  | `ID DX DY`                           | Send one relative pointer motion of up to 2000 pixels on each axis    |
 | `resize`                | `ID WIDTH HEIGHT [X Y]`              | Resize, with optional placement on an isolated display                |
-| `click`, `double-click` | `ID X Y [left\|right]`               | One or two clicks                                                     |
+| `click`, `double-click` | `ID X Y [left\|right\|middle]`               | One or two clicks                                                     |
 | `mouse-hold`            | `ID X Y BUTTON MS`                   | Move, press, hold, and release                                        |
 | `button-hold`           | `ID BUTTON MS`                       | Press, hold, and release without moving                               |
 | `key`, `double-key`     | `ID NAME`                            | One or two key sequences, such as `Control+b`                         |
@@ -58,7 +58,7 @@ The output must use scale 1 with no rotation. Absolute input requires one active
 
 Hold durations range from 1 to 10000 ms.
 Drags accept 2 to 64 points, with 1 to 1000 ms per point and a total hold of at most 10000 ms.
-Timelines accept 1 to 32 events in time order that end by 10000 ms. `INPUT` is `left`, `right`, or a key name.
+Timelines accept 1 to 32 events in time order that end by 10000 ms. `INPUT` is `left`, `right`, `middle`, or a key name.
 Window sizes range from 640 by 360 to 16384 by 16384 pixels.
 Placement requires `STACKANVIL_UI_ISOLATED=1` and must fit the display.
 
