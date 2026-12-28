@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:02:55 +0100
+Subject: [PATCH] fix(world): separate the compass target from personal
+ respawns
+
+Bedrock 1.26.70.3 handles packet 43 at 0x143ef3cf0. The world
+branch passes the first block position to 0x1420a0ee0. The personal
+branch keeps the position, dimension and spawn block separately.
+
+Send the initial world target from protocol 2259 level settings
+when Java joins and restore it after dimension changes. A player
+spawn must not retarget the compass. Keep a missing bed distinct
+from a missing personal spawn. BDS 1.26.71.1 sent a personal reset
+with dimension 3 and two INT_MIN triples at login. With spawnpoint
+it sent the requested point and just the second triple was absent.
+
+Avoid wrapping coordinates in Java packed block positions. The BDS
+start packet can contain an unresolved default height of 32767.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+index 947cf5ee4116700e8fa6c61049b8d0af602190df..9970276bf7edff5c3358a92401d2989de1e2e683 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/JoinPackets.java
+@@ -262,7 +262,7 @@ public final class JoinPackets {
+                 final boolean hardcore = wrapper.read(Types.BOOLEAN); // hardcore
+                 final Difficulty difficulty = Difficulty.getByValue(wrapper.read(BedrockTypes.VAR_INT), Difficulty.Unknown); // difficulty
+                 wrapper.user().get(GameSessionStorage.class).setDifficulty(difficulty);
+-                wrapper.read(BedrockTypes.BLOCK_POSITION); // default spawn position
++                wrapper.user().put(new SpawnPositionStorage(wrapper.read(BedrockTypes.BLOCK_POSITION))); // default spawn position
+                 wrapper.read(Types.BOOLEAN); // achievements disabled
+                 final EditorWorldType editorWorldType = EditorWorldType.getByValue(wrapper.read(BedrockTypes.VAR_INT)); // world editor type
+                 wrapper.read(Types.BOOLEAN); // created in world editor
+@@ -621,6 +621,7 @@ public final class JoinPackets {
+         joinGame.write(Types.BOOLEAN, false); // online mode
+         joinGame.write(Types.BOOLEAN, false); // enforces secure chat
+         joinGame.send(BedrockProtocol.class);
++        user.get(SpawnPositionStorage.class).sendWorldSpawn(user);
+         user.get(PlayerWaypointTracker.class).markJoined();
+         user.get(NativeSkinStorage.class).markJoined();
+         user.get(EntityTracker.class).markNativeActorsJoined();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+index 245f8a97a086c8ed9599f3ad806121edcb64aaeb..67ec2f5ba08c2d771b0a102f05d29b88604afc8b 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldPackets.java
+@@ -144,22 +144,17 @@ public final class WorldPackets {
+                 wrapper.cancel();
+                 return;
+             }
+-            final BlockPosition compassPosition = wrapper.read(BedrockTypes.BLOCK_POSITION); // compass position
+-            final Dimension dimension = Dimension.getByValue(wrapper.read(BedrockTypes.VAR_INT)); // dimension
+-            if (dimension == null) {
++            final BlockPosition position = wrapper.read(BedrockTypes.BLOCK_POSITION);
++            final int dimension = wrapper.read(BedrockTypes.VAR_INT);
++            final BlockPosition block = wrapper.read(BedrockTypes.BLOCK_POSITION);
++            final SpawnPositionStorage spawns = wrapper.user().get(SpawnPositionStorage.class);
++            if (type == SpawnPositionType.PlayerRespawn) {
++                spawns.setPlayerSpawn(dimension, position, block);
++                wrapper.cancel();
++            } else if (type == SpawnPositionType.WorldSpawn && spawns.setWorldSpawn(Dimension.getByValue(dimension), position)) {
++                spawns.writeWorldSpawn(wrapper);
++            } else {
+                 wrapper.cancel();
+-                return;
+-            }
+-            wrapper.read(BedrockTypes.BLOCK_POSITION); // spawn position
+-
+-            switch (type) {
+-                case WorldSpawn -> {
+-                    wrapper.write(Types.GLOBAL_POSITION, new GlobalBlockPosition(dimension.getKey(), compassPosition.x(), compassPosition.y(), compassPosition.z()));
+-                    wrapper.write(Types.FLOAT, 0F); // yaw
+-                    wrapper.write(Types.FLOAT, 0F); // pitch
+-                }
+-                case PlayerRespawn -> wrapper.cancel();
+-                default -> throw new IllegalStateException("Unhandled SpawnPositionType: " + type);
+             }
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.CHANGE_DIMENSION, ClientboundPackets26_4.RESPAWN, wrapper -> {
+@@ -207,6 +202,7 @@ public final class WorldPackets {
+ 
+             writeRespawn(wrapper, dimension, clientPlayer, gameSession.isFlatGenerator());
+             wrapper.send(BedrockProtocol.class);
++            wrapper.user().get(SpawnPositionStorage.class).sendWorldSpawn(wrapper.user());
+             wrapper.cancel();
+             newEntityTracker.markNativeActorsJoined();
+             clientPlayer.sendStepHeight();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/SpawnPositionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/SpawnPositionStorage.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8e897a7eedcaee62e1d581a08372322887bd10d
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/SpawnPositionStorage.java
+@@ -0,0 +1,84 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.storage;
++
++import com.viaversion.viaversion.api.connection.StorableObject;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.minecraft.GlobalBlockPosition;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.data.enums.Dimension;
++
++public final class SpawnPositionStorage implements StorableObject {
++
++    private static final BlockPosition UNSET = new BlockPosition(Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE);
++    private GlobalBlockPosition worldSpawn;
++    private PlayerSpawn playerSpawn;
++
++    public SpawnPositionStorage(final BlockPosition initialSpawn) {
++        this.setWorldSpawn(Dimension.OVERWORLD, initialSpawn);
++    }
++
++    public PlayerSpawn playerSpawn() {
++        return this.playerSpawn;
++    }
++
++    public void setPlayerSpawn(final int dimensionId, final BlockPosition position, final BlockPosition block) {
++        if (dimensionId == 3 && UNSET.equals(position) && UNSET.equals(block)) {
++            this.playerSpawn = null;
++            return;
++        }
++        final Dimension dimension = Dimension.getByValue(dimensionId);
++        if (dimension != null && !UNSET.equals(position)) {
++            this.playerSpawn = new PlayerSpawn(dimension, position, UNSET.equals(block) ? null : block);
++        }
++    }
++
++    public boolean setWorldSpawn(final Dimension dimension, final BlockPosition position) {
++        // Java packs X and Z into 26 bits and Y into 12. BDS can send an unresolved Y of 32767 on join.
++        if (dimension == null || position.x() < -33554432 || position.x() >= 33554432
++                || position.z() < -33554432 || position.z() >= 33554432
++                || position.y() < -2048 || position.y() >= 2048) {
++            return false;
++        }
++        this.worldSpawn = new GlobalBlockPosition(dimension.getKey(), position.x(), position.y(), position.z());
++        return true;
++    }
++
++    public void sendWorldSpawn(final UserConnection user) {
++        if (this.worldSpawn == null) {
++            return;
++        }
++        final PacketWrapper packet = PacketWrapper.create(ClientboundPackets26_4.SET_DEFAULT_SPAWN_POSITION, user);
++        this.writeWorldSpawn(packet);
++        packet.send(BedrockProtocol.class);
++    }
++
++    public void writeWorldSpawn(final PacketWrapper packet) {
++        packet.write(Types.GLOBAL_POSITION, this.worldSpawn);
++        packet.write(Types.FLOAT, 0F); // yaw
++        packet.write(Types.FLOAT, 0F); // pitch
++    }
++
++    public record PlayerSpawn(Dimension dimension, BlockPosition position, BlockPosition block) {
++    }
++
++}
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/SpawnPositionTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/SpawnPositionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..27d6220066b0127998cae6daa94ec10b45fa7364
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/SpawnPositionTest.java
+@@ -0,0 +1,101 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.minecraft.GlobalBlockPosition;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.Dimension;
++import net.raphimc.viabedrock.protocol.storage.SpawnPositionStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class SpawnPositionTest {
++
++    private static final BlockPosition UNSET = new BlockPosition(Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE);
++
++    @Test
++    void personalSpawnAndResetLeaveTheCompassPointIntact() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var spawns = new SpawnPositionStorage(new BlockPosition(398, 59, 398));
++        when(user.get(SpawnPositionStorage.class)).thenReturn(spawns);
++        final var protocol = mock(BedrockProtocol.class);
++        WorldPackets.register(protocol);
++        final var capture = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.SET_SPAWN_POSITION),
++                eq(ClientboundPackets26_4.SET_DEFAULT_SPAWN_POSITION), capture.capture());
++        final var handler = capture.getValue();
++
++        final var personal = new BlockPosition(-9, 76, 25);
++        final var bed = new BlockPosition(-10, 76, 25);
++        assertTrue(receive(user, handler, 0, personal, 0, bed).isCancelled());
++        assertEquals(new SpawnPositionStorage.PlayerSpawn(Dimension.OVERWORLD, personal, bed), spawns.playerSpawn());
++        assertCompass(user, spawns, new GlobalBlockPosition("minecraft:overworld", 398, 59, 398));
++
++        final var target = new BlockPosition(16, 82, -17);
++        final var world = receive(user, handler, 1, target, 0, UNSET);
++        assertFalse(world.isCancelled());
++        final var expected = new GlobalBlockPosition("minecraft:overworld", 16, 82, -17);
++        assertEquals(expected, world.get(Types.GLOBAL_POSITION, 0));
++        assertEquals(personal, spawns.playerSpawn().position());
++        assertTrue(receive(user, handler, 0, UNSET, 3, UNSET).isCancelled());
++        assertNull(spawns.playerSpawn());
++        assertTrue(receive(user, handler, 1, new BlockPosition(0, 32767, 0), 0, UNSET).isCancelled());
++        assertCompass(user, spawns, expected);
++    }
++
++    private static void assertCompass(final UserConnection user, final SpawnPositionStorage spawns, final GlobalBlockPosition expected) {
++        try (var packets = mockStatic(PacketWrapper.class)) {
++            final var packet = mock(PacketWrapper.class);
++            packets.when(() -> PacketWrapper.create(ClientboundPackets26_4.SET_DEFAULT_SPAWN_POSITION, user)).thenReturn(packet);
++            spawns.sendWorldSpawn(user);
++            verify(packet).write(Types.GLOBAL_POSITION, expected);
++            verify(packet).send(BedrockProtocol.class);
++        }
++    }
++
++    private static PacketWrapper receive(final UserConnection user, final PacketHandler handler, final int type,
++                                         final BlockPosition position, final int dimension, final BlockPosition block) throws Exception {
++        final var bytes = Unpooled.buffer();
++        try {
++            BedrockTypes.VAR_INT.write(bytes, type);
++            BedrockTypes.BLOCK_POSITION.write(bytes, position);
++            BedrockTypes.VAR_INT.write(bytes, dimension);
++            BedrockTypes.BLOCK_POSITION.write(bytes, block);
++            final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.SET_SPAWN_POSITION, bytes, user);
++            handler.handle(packet);
++            assertFalse(bytes.isReadable());
++            return packet;
++        } finally {
++            bytes.release();
++        }
++    }
++
++}
