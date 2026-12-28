@@ -392,6 +392,13 @@ When the player takes a result under client inventory authority,
 send the anvil position once. A blocked or repeated click must not
 trigger wear. Leave the actual block change to the server.
 
+Protocol 2259 ContainerRegistryCleanupPacketPayload allows at most
+1000 removed names. Reject larger batches before changing the registry.
+Bedrock 1.26.70.3 forwards the batch at 0x143ef49b1. Java embeds the
+contents in the holder item instead of reading them from the registry.
+Refresh each visible holder after the batch so nested contents disappear
+and a reused dynamic ID starts empty.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
 index c99c74adc73898a58ca9e51951e8bd9e112d6296..98b7ea230593b2c691dbda574ba06c38786e4cd3 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeContainerMessage.java
@@ -12556,7 +12563,7 @@ index 01f581d48da9f14f85033248b218f2769d75f386..52a929ad3eeb28a6cdfea40f1abf796e
                  default -> {
                      ViaBedrock.getPlatform().getLogger().log(Level.WARNING, "Received unsupported inventory transaction type: " + inventoryTransaction.transactionType());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
-index 1cca170479ffd410a5ce5e07c2a609e2d4339a90..1b044d5dfd734d0d2cb763e9872cd19743d998c9 100644
+index 1cca170479ffd410a5ce5e07c2a609e2d4339a90..94d3e5b08d8ab097cdb98c9a2f45fd24efba8ae1 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InventoryPackets.java
 @@ -17,15 +17,21 @@
@@ -12612,7 +12619,7 @@ index 1cca170479ffd410a5ce5e07c2a609e2d4339a90..1b044d5dfd734d0d2cb763e9872cd197
  import net.raphimc.viabedrock.api.model.container.player.InventoryContainer;
  import net.raphimc.viabedrock.api.model.entity.Entity;
  import net.raphimc.viabedrock.api.util.PacketFactory;
-@@ -57,409 +61,889 @@ import net.raphimc.viabedrock.api.util.TextUtil;
+@@ -57,409 +61,906 @@ import net.raphimc.viabedrock.api.util.TextUtil;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
@@ -12639,8 +12646,10 @@ index 1cca170479ffd410a5ce5e07c2a609e2d4339a90..1b044d5dfd734d0d2cb763e9872cd197
  
  import java.util.ArrayList;
 +import java.util.LinkedHashMap;
++import java.util.LinkedHashSet;
  import java.util.List;
 +import java.util.Map;
++import java.util.Set;
 +import java.util.concurrent.ThreadLocalRandom;
  import java.util.logging.Level;
 +import java.util.random.RandomGenerator;
@@ -12986,7 +12995,11 @@ index 1cca170479ffd410a5ce5e07c2a609e2d4339a90..1b044d5dfd734d0d2cb763e9872cd197
 +        final UserConnection user = wrapper.user();
 +        final GameSessionStorage game = user.get(GameSessionStorage.class);
 +        if (game.isInventoryServerAuthoritative()) {
-+            wrapper.cancel();
+             wrapper.cancel();
+-            final InventoryTracker inventoryTracker = wrapper.user().get(InventoryTracker.class);
+-            final FullContainerName[] removedContainers = wrapper.read(BedrockTypes.FULL_CONTAINER_NAME_ARRAY); // removed containers
+-            for (FullContainerName containerName : removedContainers) {
+-                inventoryTracker.removeDynamicContainer(containerName);
 +            return;
 +        }
 +
@@ -12997,11 +13010,7 @@ index 1cca170479ffd410a5ce5e07c2a609e2d4339a90..1b044d5dfd734d0d2cb763e9872cd197
 +        final var player = user.get(EntityTracker.class).getClientPlayer();
 +        if (cause == null || !damagesArmor(cause) || player.gameType() == GameType.Spectator
 +                || GameTypeRewriter.isCreativeMode(player.gameType(), game.getLevelGameType())) {
-             wrapper.cancel();
--            final InventoryTracker inventoryTracker = wrapper.user().get(InventoryTracker.class);
--            final FullContainerName[] removedContainers = wrapper.read(BedrockTypes.FULL_CONTAINER_NAME_ARRAY); // removed containers
--            for (FullContainerName containerName : removedContainers) {
--                inventoryTracker.removeDynamicContainer(containerName);
++            wrapper.cancel();
 +            return;
 +        }
 +
@@ -13082,8 +13091,7 @@ index 1cca170479ffd410a5ce5e07c2a609e2d4339a90..1b044d5dfd734d0d2cb763e9872cd197
 +            default -> true;
 +        };
 +    }
- 
--        protocol.registerServerbound(ServerboundPackets26_3.CONTAINER_CLICK, null, wrapper -> {
++
 +    private static BedrockItem damagedArmor(final BedrockItem current, final int damage) {
 +        final BedrockItem copy = current.copy();
 +        if (copy.tag() == null) {
@@ -13092,7 +13100,8 @@ index 1cca170479ffd410a5ce5e07c2a609e2d4339a90..1b044d5dfd734d0d2cb763e9872cd197
 +        copy.tag().putInt("Damage", damage);
 +        return copy;
 +    }
-+
+ 
+-        protocol.registerServerbound(ServerboundPackets26_3.CONTAINER_CLICK, null, wrapper -> {
 +    private static void applyArmorChanges(final PacketWrapper wrapper, final Container armor,
 +                                          final Map<SharedTypes_Legacy_ArmorSlot, BedrockItem> updates) {
 +        if (updates.isEmpty()) {
@@ -13435,8 +13444,23 @@ index 1cca170479ffd410a5ce5e07c2a609e2d4339a90..1b044d5dfd734d0d2cb763e9872cd197
 +                    final FullContainerName[] removedContainers =
 +                            wrapper.read(
 +                                    BedrockTypes.FULL_CONTAINER_NAME_ARRAY); // removed containers
-+                    for (FullContainerName containerName : removedContainers) {
-+                        inventoryTracker.removeDynamicContainer(containerName);
++                    if (removedContainers.length > 1000) {
++                        throw new IllegalArgumentException("Invalid removed container count " + removedContainers.length);
++                    }
++                    final Set<Container> holders = new LinkedHashSet<>();
++                    for (final FullContainerName containerName : removedContainers) {
++                        final BundleContainer bundle = inventoryTracker.getDynamicContainer(containerName);
++                        if (bundle != null) {
++                            final Container holder = bundle.javaHoldingContainer();
++                            if (holder != null) {
++                                holders.add(holder);
++                            }
++                            inventoryTracker.removeDynamicContainer(containerName);
++                        }
++                    }
++                    // Java stores nested contents on the visible item. Rebuild it after the entire batch.
++                    for (final Container holder : holders) {
++                        PacketFactory.sendJavaContainerSetContent(wrapper.user(), holder);
 +                    }
 +                });
 +        protocol.registerClientbound(
@@ -13630,14 +13654,14 @@ index 1cca170479ffd410a5ce5e07c2a609e2d4339a90..1b044d5dfd734d0d2cb763e9872cd197
 +                    final int windowId = wrapper.read(Types.VAR_INT);
 +                    final boolean enabled = wrapper.read(Types.BOOLEAN);
 +                    if (windowId < 0 || windowId > 255 || slot < 0 || slot >= 9) {
-+                        wrapper.cancel();
-+                        return;
-+                    }
-+                    final Container container = wrapper.user().get(InventoryTracker.class).getContainerServerbound((byte) windowId);
-+                    if (!(container instanceof CrafterContainer) || container.position() == null || !container.getItem(slot).isEmpty()) {
                          wrapper.cancel();
                          return;
                      }
++                    final Container container = wrapper.user().get(InventoryTracker.class).getContainerServerbound((byte) windowId);
++                    if (!(container instanceof CrafterContainer) || container.position() == null || !container.getItem(slot).isEmpty()) {
++                        wrapper.cancel();
++                        return;
++                    }
 +                    wrapper.write(BedrockTypes.INT_LE, container.position().x());
 +                    wrapper.write(BedrockTypes.INT_LE, container.position().y());
 +                    wrapper.write(BedrockTypes.INT_LE, container.position().z());
@@ -13834,7 +13858,7 @@ index 1cca170479ffd410a5ce5e07c2a609e2d4339a90..1b044d5dfd734d0d2cb763e9872cd197
          protocol.registerServerbound(
                  ServerboundPackets26_3.EDIT_BOOK,
                  null,
-@@ -496,29 +980,51 @@ public final class InventoryPackets {
+@@ -496,29 +997,51 @@ public final class InventoryPackets {
                          PacketFactory.sendJavaContainerSetContent(wrapper.user(), inventory);
                      }
                  });
@@ -13907,7 +13931,7 @@ index 1cca170479ffd410a5ce5e07c2a609e2d4339a90..1b044d5dfd734d0d2cb763e9872cd197
      }
  
      private static boolean trySendBookEdits(final UserConnection user, final int slot, final BedrockItem book,
-@@ -593,7 +1099,33 @@ public final class InventoryPackets {
+@@ -593,7 +1116,33 @@ public final class InventoryPackets {
          return true;
      }
  
@@ -45184,10 +45208,10 @@ index 0000000000000000000000000000000000000000..fd9a5663e06c6d713c86095a61a5c688
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/BundleHolderPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/BundleHolderPacketTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..e7e3906a66447d0c77f20a7cda01d26443218bb4
+index 0000000000000000000000000000000000000000..7c839f023bf9e393f4ec5f291f027d3b140cf041
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/BundleHolderPacketTest.java
-@@ -0,0 +1,462 @@
+@@ -0,0 +1,517 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -45325,6 +45349,43 @@ index 0000000000000000000000000000000000000000..e7e3906a66447d0c77f20a7cda01d264
 +        assertEquals(306, contents[36].identifier());
 +        assertEquals(5, contents[36].amount());
 +        assertEquals(1, inner.serverRevision());
++    }
++
++    @Test
++    void registryCleanupRefreshesTheVisibleRootOnceAfterRemovingNestedBundles() throws Exception {
++        final Fixture f = new Fixture();
++        final BundleContainer outer = f.register(0);
++        f.inventory.getInventoryContainer().setItem(9, bundle(0));
++        outer.setItem(0, bundle(1));
++        outer.setItem(1, bundle(2));
++        f.register(1).setItem(0, item(306, 2, 40));
++        f.register(2).setItem(0, item(306, 3, 41));
++        f.register(3);
++
++        try (var packets = mockStatic(PacketFactory.class)) {
++            packets.when(() -> PacketFactory.sendJavaContainerSetContent(f.user, f.inventory.getInventoryContainer())).thenAnswer(call -> {
++                assertNull(f.inventory.getDynamicContainer(name(1)));
++                assertNull(f.inventory.getDynamicContainer(name(2)));
++                return null;
++            });
++            f.cleanup(name(1), name(2), name(1), name(3), name(99));
++            f.cleanup(name(1));
++            packets.verify(() -> PacketFactory.sendJavaContainerSetContent(f.user, f.inventory.getInventoryContainer()));
++            packets.verifyNoMoreInteractions();
++        }
++        assertSame(outer, f.inventory.getDynamicContainer(name(0)));
++        assertNull(f.inventory.getDynamicContainer(name(3)));
++        assertTrue(f.register(1).getItem(0).isEmpty());
++    }
++
++    @Test
++    void oversizedRegistryCleanupLeavesThePreviousContentsIntact() {
++        final Fixture f = new Fixture();
++        final BundleContainer existing = f.register(1);
++        final FullContainerName[] removed = new FullContainerName[1001];
++        Arrays.fill(removed, name(1));
++        assertThrows(IllegalArgumentException.class, () -> f.cleanup(removed));
++        assertSame(existing, f.inventory.getDynamicContainer(name(1)));
 +    }
 +
 +    @Test
@@ -45551,6 +45612,11 @@ index 0000000000000000000000000000000000000000..e7e3906a66447d0c77f20a7cda01d264
 +                new Class<?>[]{UserConnection.class}, (proxy, method, args) -> method.getName().equals("get") ? this.stores.get(args[0]) : null);
 +        private final InventoryTracker inventory = new InventoryTracker(this.user) {
 +            @Override
++            public void removeDynamicContainer(final FullContainerName name) {
++                Fixture.this.registry.remove(name);
++            }
++
++            @Override
 +            public BundleContainer getDynamicContainer(final FullContainerName name) {
 +                return Fixture.this.registry.get(name);
 +            }
@@ -45613,6 +45679,19 @@ index 0000000000000000000000000000000000000000..e7e3906a66447d0c77f20a7cda01d264
 +                this.protocol.clientbound(packet);
 +                assertFalse(input.isReadable());
 +                return packet;
++            } finally {
++                input.release();
++            }
++        }
++
++        private void cleanup(final FullContainerName... names) throws Exception {
++            final ByteBuf input = Unpooled.buffer();
++            try {
++                BedrockTypes.FULL_CONTAINER_NAME_ARRAY.write(input, names);
++                final PacketWrapper packet = new PacketWrapperImpl(ClientboundBedrockPackets.CONTAINER_REGISTRY_CLEANUP, input, this.user);
++                this.protocol.clientbound(packet);
++                assertTrue(packet.isCancelled());
++                assertFalse(input.isReadable());
 +            } finally {
 +                input.release();
 +            }
