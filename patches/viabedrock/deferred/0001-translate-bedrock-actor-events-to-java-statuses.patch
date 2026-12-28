@@ -39,6 +39,14 @@ support varies by actor type and gives love the wrong count. Bedrock
 1.26.70.3 handles 8 and 79 in the wolf override at 0x142f08d50. Keep
 those status bytes away from unrelated Java entity handlers.
 
+Honor the golem offer duration. In 1.26.70.3 the goal at 0x144507a10
+forwards its deadline interval, event 19 stores it at 0x147d37886 and
+event 20 removes it. OfferFlowerTickSystem decrements positive values
+at 0x14624e0f0. Rendering at 0x145f4275f skips only zero and absent
+values. Java 26.4.1 status 11 always starts 400 ticks. Refresh longer
+offers before Java times out and stop shorter ones on the supplied
+tick. Only sheep handle event 10 (0x1451b5c10).
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeFishingEvent.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeFishingEvent.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..3949eecd1b83cd3d9b4699e2a9221a27fa1a8739
@@ -307,7 +315,7 @@ index 14d60304441ef8826134201d57ff639f4a92f919..7ac8d2c2fc1482d6cf8c7a60018f71de
          levelSoundEvent.send(BedrockProtocol.class, false);
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
-index e130d0de5058a264b3331f51cca95d16d79145e2..6c047a8f1f1d123004549d2940a1ac7159b74945 100644
+index e130d0de5058a264b3331f51cca95d16d79145e2..b2617458e974bb4ed097e3fbe907460efff1a9b4 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/LivingEntity.java
 @@ -27,8 +27,10 @@ import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
@@ -321,7 +329,7 @@ index e130d0de5058a264b3331f51cca95d16d79145e2..6c047a8f1f1d123004549d2940a1ac71
  import net.raphimc.viabedrock.protocol.data.enums.java.UpdateMobEffectFlag;
  import net.raphimc.viabedrock.protocol.data.generated.java.Attributes;
  import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
-@@ -43,7 +45,12 @@ import java.util.logging.Level;
+@@ -43,7 +45,14 @@ import java.util.logging.Level;
  
  public class LivingEntity extends Entity {
  
@@ -331,11 +339,31 @@ index e130d0de5058a264b3331f51cca95d16d79145e2..6c047a8f1f1d123004549d2940a1ac71
      protected final Map<String, EntityAttribute> attributes = new HashMap<>();
 +    /** Ticks since the Bedrock death event while the death cloud is pending, otherwise -1. */
 +    private int deathTicks = -1;
++    private int flowerTicks;
++    private int flowerRefreshTicks;
      protected final Map<String, EntityEffect> effects = new HashMap<>();
  
      public LivingEntity(final UserConnection user, final long uniqueId, final long runtimeId, final String type, final int javaId, final UUID javaUuid, final EntityTypes26_4 javaType) {
-@@ -55,6 +62,10 @@ public class LivingEntity extends Entity {
+@@ -51,10 +60,28 @@ public class LivingEntity extends Entity {
+         this.attributes.put("minecraft:health", new EntityAttribute("minecraft:health", 20F, 0, 20F));
+     }
+ 
++    public EntityEvent offerFlower(final int ticks) {
++        this.flowerTicks = ticks;
++        this.flowerRefreshTicks = 399; // Java status 11 lasts 400 ticks.
++        return ticks == 0 ? EntityEvent.STOP_OFFER_FLOWER : EntityEvent.OFFER_FLOWER;
++    }
++
+     @Override
      public void tick() {
++        if (this.flowerTicks != 0) {
++            // Bedrock decrements only positive timers. An explicit stop also removes a persistent offer.
++            if (this.flowerTicks > 0 && --this.flowerTicks == 0) {
++                PacketFactory.sendJavaEntityEvent(this.user, this, EntityEvent.STOP_OFFER_FLOWER);
++            } else if (--this.flowerRefreshTicks == 0 && this.flowerTicks != 1) {
++                PacketFactory.sendJavaEntityEvent(this.user, this, this.offerFlower(this.flowerTicks));
++            }
++        }
          super.tick();
  
 +        if (this.tickDeathCloud()) {
@@ -345,7 +373,7 @@ index e130d0de5058a264b3331f51cca95d16d79145e2..6c047a8f1f1d123004549d2940a1ac71
          final Set<String> effectsToRemove = new HashSet<>();
          for (EntityEffect effect : this.effects.values()) {
              if (effect.duration().get() != -1 && effect.duration().decrementAndGet() <= 0) {
-@@ -97,7 +108,7 @@ public class LivingEntity extends Entity {
+@@ -97,7 +124,7 @@ public class LivingEntity extends Entity {
                      continue;
                  }
              }
@@ -354,7 +382,7 @@ index e130d0de5058a264b3331f51cca95d16d79145e2..6c047a8f1f1d123004549d2940a1ac71
              underwaterChanged |= attribute.name().equals("minecraft:underwater_movement");
              flightChanged |= attribute.name().equals("minecraft:air_drag_modifier") || attribute.name().equals("minecraft:friction_modifier");
              if (!this.translateAttribute(attribute, javaAttributes, attributeCount, javaEntityData)) {
-@@ -176,15 +187,48 @@ public class LivingEntity extends Entity {
+@@ -176,15 +203,48 @@ public class LivingEntity extends Entity {
          this.effects.clear();
      }
  
@@ -405,7 +433,7 @@ index e130d0de5058a264b3331f51cca95d16d79145e2..6c047a8f1f1d123004549d2940a1ac71
          return this.attributes;
      }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index b680218633bcd0f8c59b3c7c404f0c47ed44893e..1c75d3ad713027a92bf54c85a29d592534495c92 100644
+index b680218633bcd0f8c59b3c7c404f0c47ed44893e..cdb747dbbbbc8a6e3c0e11c00c99db7238584e82 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 @@ -20,6 +20,7 @@ package net.raphimc.viabedrock.protocol.packet;
@@ -542,7 +570,23 @@ index b680218633bcd0f8c59b3c7c404f0c47ed44893e..1c75d3ad713027a92bf54c85a29d5925
                      }
                  }
                  case SQUID_FLEEING -> {
-@@ -853,9 +916,17 @@ public final class EntityPackets {
+@@ -818,6 +881,15 @@ public final class EntityPackets {
+                     wrapper.write(Types.STRING, NativeKineticHit.CHANNEL);
+                     wrapper.write(NativeKineticHit.TYPE, new NativeKineticHit(entityRuntimeId, entity.nativeLifetime(), data));
+                 }
++                case START_OFFER_FLOWER, STOP_OFFER_FLOWER -> {
++                    if (!(entity instanceof LivingEntity living) || entity.javaType() != EntityTypes26_4.IRON_GOLEM) {
++                        wrapper.cancel();
++                        return;
++                    }
++                    final EntityEvent status = living.offerFlower(event == ActorEvent.START_OFFER_FLOWER ? data : 0);
++                    wrapper.write(Types.INT, entity.javaId()); // entity id
++                    wrapper.write(Types.BYTE, status.getValue()); // event
++                }
+                 case ACTOR_GROW_UP -> {
+                     final EntityData horns = entity.entityData().get(ActorDataIds.GOAT_HORN_COUNT);
+                     // Bedrock initializes goats with both horns and restores them on growth.
+@@ -853,9 +925,17 @@ public final class EntityPackets {
                      dropLeash(wrapper.user(), entity);
                  }
                  default -> {
@@ -563,17 +607,15 @@ index b680218633bcd0f8c59b3c7c404f0c47ed44893e..1c75d3ad713027a92bf54c85a29d5925
                  }
              }
          });
-@@ -1360,6 +1431,28 @@ public final class EntityPackets {
+@@ -1360,6 +1440,26 @@ public final class EntityPackets {
          return new Position3f(feet.x(), feet.y() + actorBoxDimension(entity, ActorDataIds.RESERVED_054, 0F) * 0.85F, feet.z());
      }
  
 +    static EntityEvent javaEntityEvent(final ActorEvent event, final EntityTypes26_4 javaEntityType) {
 +        return switch (event) {
 +            case SHAKE_WETNESS -> javaEntityType.is(EntityTypes26_4.WOLF) ? EntityEvent.SHAKE_WETNESS : null;
-+            case EAT_GRASS -> EntityEvent.EAT_GRASS;
++            case EAT_GRASS -> javaEntityType.is(EntityTypes26_4.SHEEP) ? EntityEvent.EAT_GRASS : null;
 +            case ZOMBIE_CONVERTING -> EntityEvent.ZOMBIE_CONVERTING;
-+            case START_OFFER_FLOWER -> EntityEvent.OFFER_FLOWER;
-+            case STOP_OFFER_FLOWER -> EntityEvent.STOP_OFFER_FLOWER;
 +            case VILLAGER_ANGRY -> EntityEvent.VILLAGER_ANGRY;
 +            case VILLAGER_HAPPY -> EntityEvent.VILLAGER_HAPPY;
 +            case WITCH_HAT_MAGIC -> EntityEvent.WITCH_HAT_MAGIC;
@@ -1053,18 +1095,21 @@ index 0000000000000000000000000000000000000000..6c2bf3f8eb1c335c14d46991d3cf89a6
 +
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorEventEffectsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorEventEffectsTest.java
-index 36a697eb0db3f3b64e648dedf3d3cd7d1a7944da..250feef776f5108a6b871caac60d8728b298d5f5 100644
+index 36a697eb0db3f3b64e648dedf3d3cd7d1a7944da..4a134e424f9b47056890e6fc54a2738e728db4d6 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorEventEffectsTest.java
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/ActorEventEffectsTest.java
-@@ -38,6 +38,7 @@ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+@@ -36,8 +36,10 @@ import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
+ import net.raphimc.viabedrock.api.util.PacketFactory;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.java.EntityEvent;
  import net.raphimc.viabedrock.protocol.data.enums.java.GameEventType;
  import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
 +import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
  import net.raphimc.viabedrock.protocol.storage.EntityTracker;
  import net.raphimc.viabedrock.protocol.storage.GameSessionStorage;
  import net.raphimc.viabedrock.protocol.model.BaseGameVersion;
-@@ -49,6 +50,7 @@ import org.junit.jupiter.api.Test;
+@@ -49,6 +51,7 @@ import org.junit.jupiter.api.Test;
  
  import java.util.List;
  import java.util.Map;
@@ -1072,7 +1117,7 @@ index 36a697eb0db3f3b64e648dedf3d3cd7d1a7944da..250feef776f5108a6b871caac60d8728
  import java.util.concurrent.atomic.AtomicInteger;
  
  import static org.junit.jupiter.api.Assertions.assertEquals;
-@@ -59,6 +61,53 @@ import static org.mockito.Mockito.*;
+@@ -59,6 +62,53 @@ import static org.mockito.Mockito.*;
  
  class ActorEventEffectsTest {
  
@@ -1126,6 +1171,48 @@ index 36a697eb0db3f3b64e648dedf3d3cd7d1a7944da..250feef776f5108a6b871caac60d8728
      @Test
      void guardianCurseShowsOneSilentApparitionAndPlaysTheBedrockSoundOnlyForTheLocalPlayer() throws Exception {
          final var user = mock(UserConnection.class);
+@@ -79,6 +129,41 @@ class ActorEventEffectsTest {
+         verify(local).playSound("elderguardian.curse");
+     }
+ 
++    @Test
++    void flowerOffersUseTheLatestDurationAndStopOnExpiryOrCancellation() throws Exception {
++        final var user = mock(UserConnection.class);
++        final var entities = mock(EntityTracker.class);
++        final var golem = new LivingEntity(user, 1, 7, "minecraft:iron_golem", 42, UUID.randomUUID(), EntityTypes26_4.IRON_GOLEM);
++        when(user.get(EntityTracker.class)).thenReturn(entities);
++        when(entities.getEntityByRid(7L)).thenReturn(golem);
++        try (var packets = mockStatic(PacketFactory.class)) {
++            assertEquals((byte) 11, actorEvent(user, 7, 19, 2).get(Types.BYTE, 0));
++            golem.tick();
++            assertEquals((byte) 11, actorEvent(user, 7, 19, 3).get(Types.BYTE, 0));
++            golem.tick();
++            golem.tick();
++            packets.verifyNoInteractions();
++            golem.tick();
++            packets.verify(() -> PacketFactory.sendJavaEntityEvent(user, golem, EntityEvent.STOP_OFFER_FLOWER));
++            packets.clearInvocations();
++
++            assertEquals((byte) 11, actorEvent(user, 7, 19, 450).get(Types.BYTE, 0));
++            for (int i = 0; i < 401; i++) {
++                golem.tick();
++            }
++            packets.verify(() -> PacketFactory.sendJavaEntityEvent(user, golem, EntityEvent.OFFER_FLOWER));
++            assertEquals((byte) 34, actorEvent(user, 7, 20, 5).get(Types.BYTE, 0));
++            for (int i = 0; i < 50; i++) {
++                golem.tick();
++            }
++            packets.verifyNoMoreInteractions();
++            assertEquals((byte) 34, actorEvent(user, 7, 19, 0).get(Types.BYTE, 0));
++            assertTrue(actorEvent(user, 7, 10).isCancelled());
++            when(entities.getEntityByRid(7L)).thenReturn(new LivingEntity(user, 1, 7, "minecraft:sheep", 42, UUID.randomUUID(), EntityTypes26_4.SHEEP));
++            assertTrue(actorEvent(user, 7, 19, 5).isCancelled());
++        }
++    }
++
+     @Test
+     void feedingUsesTheRegisteredItemForSoundAndOnlySpawnsCrumbsForFood() throws Exception {
+         Class.forName(StructuredDataKey.class.getName());
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/EntityPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/EntityPacketsTest.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..45b7cf0db7bb64aa30f255e564eb76852ef6ddbd
