@@ -27,6 +27,17 @@ ServerboundMatchmakingCancel packet (356) and leaves the queue without a
 confirmation. A frontend sends the same request on
 viabedrock:matchmaking_exit_v1, which does nothing outside the queue.
 
+Decode both optional fields within MatchmakingStateOptions separately.
+The 2259 schemas mark the options block and each of its members
+optional. Bedrock 1.26.70.3 checks the outer presence byte at +0x88,
+retrieves the optional name at +0x58, and combines the local flag at
++0x80 with presence at +0x81 in 0x1479ebe60. Previously a name-only
+cancellation left four bytes unread for Alex and lost the player's name.
+
+Reject unknown state codes and names that exceed the protocol limits
+before dismissing a valid queue. Cover absent, name-only, local-only
+and combined options with the registered packet handler.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
 index 4c634340e58e5939785d7d267ac46a81482254eb..f2df4680452712cdeac3e44d1fbca6f52f3636fe 100644
 --- a/src/main/java/net/raphimc/viabedrock/api/model/NativeHudInputs.java
@@ -196,10 +207,10 @@ index b403824ba8d5f57935ec06c44ab58c360b61ea7d..4e6a6584e282c6ebbf0b5887fd4c5c4a
      //RESOURCE_PACKS_READY_FOR_VALIDATION(MinecraftPacketIds.ResourcePacksReadyForValidation.getValue()),
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..9d032fc7f0f4b4411d82401628e6eb2e510dbd3c
+index 0000000000000000000000000000000000000000..c7419775f9c8501a56d67eab4c0105f4bc9e0453
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPackets.java
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,170 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -253,10 +264,26 @@ index 0000000000000000000000000000000000000000..9d032fc7f0f4b4411d82401628e6eb2e
 +    public static void register(final BedrockProtocol protocol) {
 +        protocol.registerClientbound(ClientboundBedrockPackets.MATCHMAKING_STATE, null, wrapper -> {
 +            wrapper.cancel();
-+            final MatchmakingState state = MatchmakingState.getByValue(wrapper.read(Types.UNSIGNED_BYTE), MatchmakingState.Idle);
-+            final String destination = wrapper.read(BedrockTypes.STRING); // destination name
-+            final Options options = wrapper.read(Types.BOOLEAN) // optional options
-+                    ? new Options(wrapper.read(BedrockTypes.STRING), wrapper.read(Types.BOOLEAN)) : null;
++            final int rawState = wrapper.read(Types.UNSIGNED_BYTE);
++            final MatchmakingState state = MatchmakingState.getByValue(rawState);
++            if (state == null) {
++                throw new IllegalArgumentException("Invalid matchmaking state: " + rawState);
++            }
++            final String destination = wrapper.read(BedrockTypes.STRING);
++            if (destination.length() > 100) {
++                throw new IllegalArgumentException("Matchmaking destination exceeds 100 characters");
++            }
++            final Options options;
++            if (wrapper.read(Types.BOOLEAN)) {
++                // Both members of the optional options object are independently optional.
++                final String player = wrapper.read(Types.BOOLEAN) ? wrapper.read(BedrockTypes.STRING) : "";
++                if (player.length() > 40) {
++                    throw new IllegalArgumentException("Matchmaking player name exceeds 40 characters");
++                }
++                options = new Options(player, wrapper.read(Types.BOOLEAN) && wrapper.read(Types.BOOLEAN));
++            } else {
++                options = null;
++            }
 +            if (ResourcePackStorage.nativeUiContext(wrapper.user(), NativeHudInputs.CHANNEL) == 0) {
 +                return;
 +            }
@@ -527,10 +554,10 @@ index fc2fa2baacfc7b34017703a703026a2e2282ac76..61c11b551f56646756fcdd9903d84084
          final var nodes = new ArrayList<JsonObject>();
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..66d359debe6e8e8e4b231e8aad80e8a79ca5e4d3
+index 0000000000000000000000000000000000000000..3c9424799ab252f5a37c6e240e38089d8f929c57
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/MatchmakingPacketsTest.java
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,175 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -550,21 +577,60 @@ index 0000000000000000000000000000000000000000..66d359debe6e8e8e4b231e8aad80e8a7
 + */
 +package net.raphimc.viabedrock.protocol.packet;
 +
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
 +import net.pistonmaster.cubeconverter.resource.LanguageTable;
 +import net.raphimc.viabedrock.api.io.NbtUtf8;
 +import net.raphimc.viabedrock.api.resourcepack.ResourcePack;
 +import net.raphimc.viabedrock.api.resourcepack.ResourcePackFixtures;
 +import net.raphimc.viabedrock.api.resourcepack.content.InMemoryContent;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.MatchmakingState;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.MatchmakingQueue;
++import net.raphimc.viabedrock.protocol.storage.NativeToastQueue;
++import net.raphimc.viabedrock.protocol.storage.ResourcePackStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
 +
 +import java.util.List;
 +import java.util.UUID;
 +
 +import static org.junit.jupiter.api.Assertions.assertEquals;
 +import static org.junit.jupiter.api.Assertions.assertNull;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.*;
 +
 +final class MatchmakingPacketsTest {
++
++    @Test
++    void cancellationReadsEachOptionalFieldIndependently() throws Exception {
++        final var fixture = new Fixture();
++        fixture.receive(3, "Parkour", null, null);
++        fixture.receive(3, "Parkour", "Alex", null);
++        fixture.receive(3, "Parkour", null, true);
++        fixture.receive(3, "Parkour", "Sam", false);
++        final var messages = inOrder(fixture.toasts);
++        for (String message : List.of("The queue was canceled", "Alex canceled the queue", "You left the queue", "Sam canceled the queue")) {
++            messages.verify(fixture.toasts).add(new NativeToastQueue.Toast(message, ""));
++        }
++    }
++
++    @Test
++    void malformedStateCannotDismissAnActiveQueue() throws Exception {
++        final var fixture = new Fixture();
++        fixture.queue.enter("Parkour", 0);
++        assertThrows(IllegalArgumentException.class, () -> fixture.receive(255, "", null, null));
++        assertThrows(IllegalArgumentException.class, () -> fixture.receive(2, "x".repeat(101), null, null));
++        assertThrows(IllegalArgumentException.class, () -> fixture.receive(3, "", "x".repeat(41), false));
++        assertTrue(fixture.queue.inQueue());
++        verifyNoInteractions(fixture.toasts);
++    }
 +
 +    @Test
 +    void stateToastsUseTheNativeKeysAndArguments() throws Exception {
@@ -617,6 +683,53 @@ index 0000000000000000000000000000000000000000..66d359debe6e8e8e4b231e8aad80e8a7
 +                + "\",\"version\":[1,0,0],\"name\":\"Matchmaking texts\"}}");
 +        content.put("texts/en_US.lang", NbtUtf8.encode(lang));
 +        return new ResourcePack(content);
++    }
++
++    private static final class Fixture {
++
++        private final UserConnection user = mock(UserConnection.class);
++        private final MatchmakingQueue queue = new MatchmakingQueue();
++        private final NativeToastQueue toasts = mock(NativeToastQueue.class);
++        private final PacketHandler handler;
++
++        private Fixture() throws Exception {
++            final var resources = mock(ResourcePackStorage.class);
++            final var channels = mock(ChannelStorage.class);
++            when(channels.hasChannel(anyString())).thenReturn(true);
++            when(this.user.get(ChannelStorage.class)).thenReturn(channels);
++            when(resources.getUiContextGeneration()).thenReturn(1);
++            final var language = texts();
++            when(resources.getTexts()).thenReturn(language);
++            when(this.user.get(ResourcePackStorage.class)).thenReturn(resources);
++            when(this.user.get(MatchmakingQueue.class)).thenReturn(this.queue);
++            when(this.user.get(NativeToastQueue.class)).thenReturn(this.toasts);
++            final var protocol = mock(BedrockProtocol.class);
++            MatchmakingPackets.register(protocol);
++            final var registered = ArgumentCaptor.forClass(PacketHandler.class);
++            verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.MATCHMAKING_STATE), isNull(), registered.capture());
++            this.handler = registered.getValue();
++        }
++
++        private void receive(final int state, final String destination, final String player, final Boolean local) throws Exception {
++            final var payload = Unpooled.buffer();
++            try {
++                payload.writeByte(state);
++                BedrockTypes.STRING.write(payload, destination);
++                payload.writeBoolean(true).writeBoolean(player != null);
++                if (player != null) {
++                    BedrockTypes.STRING.write(payload, player);
++                }
++                payload.writeBoolean(local != null);
++                if (local != null) {
++                    payload.writeBoolean(local);
++                }
++                this.handler.handle(new PacketWrapperImpl(ClientboundBedrockPackets.MATCHMAKING_STATE, payload, this.user));
++                assertEquals(0, payload.readableBytes());
++            } finally {
++                payload.release();
++            }
++        }
++
 +    }
 +
 +}
