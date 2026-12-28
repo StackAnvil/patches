@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:54:59 +0100
+Subject: [PATCH] fix(entities): snap actors to Bedrock block seats
+
+Bedrock 1.26.70.3 clears interpolation and resets fall distance at 0x144014bd0. Java 26.4.1 took three ticks to move a rider into place in a SetPassengerOfBlock replay.
+
+Finish the previous position sync for the marked UUID and reset both rotation samples. Use the existing Java target so the marker never supplies a second position. Ignore stale connections, missing actors, and riders that have linked to another vehicle.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index d96e74ebbf1fab524fbe9854d5bff5b2c031228b..ca6cfa2e00c84fc3b79902d25cc8c6e751fdebaf 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -50,6 +50,7 @@ import com.viaversion.viafabricplus.bedrock.render.NativeCustomEntitySamplerPayl
+ import com.viaversion.viafabricplus.bedrock.render.NativeActorPayload;
+ import com.viaversion.viafabricplus.bedrock.render.NativeActorBoundsPayload;
+ import com.viaversion.viafabricplus.bedrock.render.ArrowShakePayload;
++import com.viaversion.viafabricplus.bedrock.render.BlockSeatPayload;
+ import com.viaversion.viafabricplus.bedrock.render.SpawnBodyYawPayload;
+ import com.viaversion.viafabricplus.bedrock.render.NativeActorIdentityPayload;
+ import com.viaversion.viafabricplus.bedrock.render.NativeActorQueryPayload;
+@@ -259,6 +260,7 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+         ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> client.execute(BedrockActorState::clear));
+         ArrowShakePayload.register();
+         SpawnBodyYawPayload.register();
++        BlockSeatPayload.register();
+         PayloadTypeRegistry.clientboundPlay().register(NativeActorBoundsPayload.TYPE, NativeActorBoundsPayload.CODEC);
+         ClientPlayConnectionEvents.INIT.register((listener, client) ->
+             ClientPlayNetworking.registerReceiver(NativeActorBoundsPayload.TYPE,
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f9f65e0471a44a313fae94ec368169b4d891bb79
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayload.java
+@@ -0,0 +1,78 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.render;
++
++import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import java.util.UUID;
++import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
++import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
++import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.entity.Interaction;
++import net.minecraft.world.entity.LivingEntity;
++
++/** Finish the preceding position sync without interpolating the actor into its block seat. */
++public record BlockSeatPayload(UUID uuid) implements CustomPacketPayload {
++    private static final Type<BlockSeatPayload> TYPE = new Type<>(Identifier.parse("viabedrock:block_seat"));
++    static final StreamCodec<RegistryFriendlyByteBuf, BlockSeatPayload> CODEC = CustomPacketPayload.codec(
++            (payload, buffer) -> buffer.writeUUID(payload.uuid),
++            buffer -> new BlockSeatPayload(buffer.readUUID()));
++
++    public static void register() {
++        PayloadTypeRegistry.clientboundPlay().register(TYPE, CODEC);
++        ClientPlayConnectionEvents.INIT.register((listener, client) ->
++                ClientPlayNetworking.registerReceiver(TYPE, (payload, context) -> {
++                    if (client.getConnection() == listener && client.level != null && BedrockInputPermissions.isBedrockConnection()) {
++                        payload.apply(client.level.getEntity(payload.uuid));
++                    }
++                }));
++    }
++
++    void apply(final Entity actor) {
++        if (actor == null || !this.uuid.equals(actor.getUUID()) || actor.isRemoved() || actor.isPassenger()) return;
++        final var interpolation = actor.getInterpolation();
++        final var target = interpolation.target();
++        final float yaw = target == null ? actor.getYRot() : target.yRot();
++        interpolation.cancel();
++        if (target == null) actor.setOldPosAndRot();
++        else actor.snapTo(target.position(), yaw, target.xRot());
++        actor.resetFallDistance();
++        actor.lerpHeadTo(yaw);
++        actor.setYHeadRot(yaw);
++        if (actor instanceof LivingEntity living) {
++            living.yHeadRotO = yaw;
++            living.yBodyRot = yaw;
++            living.yBodyRotO = yaw;
++        } else if (actor instanceof Interaction proxy) {
++            SpawnBodyYawPayload.clear(proxy);
++        }
++    }
++
++    @Override
++    public Type<BlockSeatPayload> type() {
++        return TYPE;
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayload.java
+index a4943e6864f8348c2dae14e5acff648d70124de3..7de2c6646efd0c414eefe8c015365fecc7d931df 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayload.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/SpawnBodyYawPayload.java
+@@ -70,6 +70,10 @@ public record SpawnBodyYawPayload(UUID uuid, float yaw) implements CustomPacketP
+         }
+     }
+ 
++    static void clear(final Interaction proxy) {
++        CUSTOM.remove(proxy);
++    }
++
+     static void discardTurnedActors() {
+         CUSTOM.entrySet().removeIf(entry -> entry.getKey().isRemoved() || entry.getKey().getYRot() != entry.getValue().facing);
+     }
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayloadTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayloadTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f3d60f31658ac9710f9ebabb7edb7c48ce731d02
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BlockSeatPayloadTest.java
+@@ -0,0 +1,89 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.render;
++
++import io.netty.buffer.Unpooled;
++import java.util.UUID;
++import net.minecraft.SharedConstants;
++import net.minecraft.core.PositionAndRotation;
++import net.minecraft.core.RegistryAccess;
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.server.Bootstrap;
++import net.minecraft.world.entity.Interaction;
++import net.minecraft.world.entity.InterpolationHandler;
++import net.minecraft.world.entity.LivingEntity;
++import net.minecraft.world.phys.Vec3;
++import org.junit.jupiter.api.BeforeAll;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class BlockSeatPayloadTest {
++
++    @BeforeAll
++    static void initializeGame() {
++        SharedConstants.tryDetectVersion();
++        Bootstrap.bootStrap();
++    }
++
++    @Test
++    void finishesThePendingMoveAndReplacesThePreviousBodyAndHeadAngles() {
++        final var actor = mock(LivingEntity.class);
++        final var uuid = UUID.randomUUID();
++        when(actor.getUUID()).thenReturn(uuid);
++        final var interpolation = mock(InterpolationHandler.class);
++        when(actor.getInterpolation()).thenReturn(interpolation);
++        final var position = new Vec3(-1.5, 110.1, 5.5);
++        when(interpolation.target()).thenReturn(PositionAndRotation.of(position, 90F, -20F));
++        new BlockSeatPayload(UUID.randomUUID()).apply(actor);
++        verifyNoInteractions(interpolation);
++
++        final var buffer = new RegistryFriendlyByteBuf(Unpooled.buffer(), RegistryAccess.EMPTY);
++        try {
++            buffer.writeUUID(uuid);
++            BlockSeatPayload.CODEC.decode(buffer).apply(actor);
++        } finally {
++            buffer.release();
++        }
++        verify(interpolation).cancel();
++        verify(actor).snapTo(position, 90F, -20F);
++        verify(actor).setYHeadRot(90F);
++        verify(actor).resetFallDistance();
++        assertEquals(90F, actor.yHeadRotO);
++        assertEquals(90F, actor.yBodyRotO);
++        assertEquals(90F, actor.yBodyRot);
++    }
++
++    @Test
++    void alreadySnappedProxyDropsItsIndependentSpawnAngle() {
++        final var actor = mock(Interaction.class);
++        final var uuid = UUID.randomUUID();
++        when(actor.getUUID()).thenReturn(uuid);
++        when(actor.getYRot()).thenReturn(90F);
++        when(actor.getInterpolation()).thenReturn(InterpolationHandler.NO_OP);
++        new SpawnBodyYawPayload(uuid, 20F).apply(actor);
++        assertEquals(20F, SpawnBodyYawPayload.customYaw(actor));
++        new BlockSeatPayload(uuid).apply(actor);
++        assertEquals(90F, SpawnBodyYawPayload.customYaw(actor));
++    }
++}
