@@ -14,7 +14,7 @@ export interface PrPatch {
 const testDirectory =
   /^(?:tests?|__tests__|testFixtures|integrationTest|functionalTest|fixtures|__snapshots__)$/u;
 
-export function isTestPath(path: string): boolean {
+function isTestPath(path: string): boolean {
   // Below src/<source set>/, directories are packages or resources, such as a tool's test package.
   const sourceSet = /(?:^|\/)src\/([^/]+)\//u.exec(path)?.[1];
   return (
@@ -183,6 +183,27 @@ function restoreUpstreamTestBlocks(hunk: string[]): { lines: string[]; restored:
   return { lines, restored };
 }
 
+// Setup brands the last line of gradle.properties. Drop it only when it is
+// trailing context, so a nearby Java version change applies to the upstream file.
+function withoutLocalVersionContext(section: string): string {
+  const parts = section.split(/(?=^@@ )/mu);
+  const last = parts.pop() ?? "";
+  const context = /^ maven_version=\S+-StackAnvil\n$/u;
+  const lines = last.split(/(?<=\n)/u);
+  if (!context.test(lines.at(-1) ?? "")) return section;
+  const header = /^@@ -(\d+),(\d+) \+(\d+),(\d+) @@/u;
+  if (!header.test(last)) return section;
+  lines.pop();
+  const hunk = lines
+    .join("")
+    .replace(
+      header,
+      (_, start, before, target, after) =>
+        `@@ -${start},${Number(before) - 1} +${target},${Number(after) - 1} @@`,
+    );
+  return parts.join("").replace(/^index .*\n/mu, "") + hunk;
+}
+
 function filterGradleDiff(section: string): { diff: string; omittedTests: boolean } {
   const parts = section.split(/(?=^@@ )/mu);
   const header = parts.shift() ?? "";
@@ -303,6 +324,8 @@ export function projectPrPatch(patch: string, project?: string): PrPatch {
       const filtered = filterGradleDiff(section);
       omittedTests ||= filtered.omittedTests;
       if (filtered.diff) retained.push(filtered.diff);
+    } else if (paths.every((path) => path === "gradle.properties")) {
+      retained.push(withoutLocalVersionContext(section));
     } else retained.push(section);
   }
   if (retained.length === 0)

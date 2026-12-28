@@ -28,6 +28,8 @@ Cold preparation overlaps independent layers on two bounded workers, with at mos
 
 ## Validation and remaining limits
 
+`PreparedUiImagesTest` compares generated images with the decoder output and checks that stale, corrupt or oversized catalogs fall back to ordinary conversion.
+
 Prepared UI layers retain normalized image bytes and compact declarations in a versioned, checksummed cache. The limits are 64 MiB in memory, 512 MiB on disk and 128 entries. Identity uses sorted names and contents, while application preserves the current source order. Programs share private image bytes and copy exported arrays. Translations, fonts and mutable state remain local to each program. Disabled pack caching bypasses this cache.
 
 The build prepares fixed bundled TGA images with the production decoder and PNG writer. An optional catalog matches complete source bytes by SHA-256, so changed server textures use ordinary conversion. Runtime admission, layer order, metadata and ownership remain unchanged. Missing or damaged catalogs also use ordinary conversion. The catalog holds at most 32768 images and 64 MiB of encoded bytes; the current verified source produces 2997 images in a 3.21 MB resource. Packaging checks the source-bundle digest, each payload checksum and dimensions in the core, proxy and nested add-on. Generated licensed images remain build outputs.

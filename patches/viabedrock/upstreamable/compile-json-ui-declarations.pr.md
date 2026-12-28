@@ -4,4 +4,4 @@ Instantiate two collection cells from one template. Change a scoped binding in o
 
 ## Local regression coverage
 
-`PreparedUiImagesTest`, `UiBitmapFontsTest`, `UiFontGlyphsTest`
+`UiBitmapFontsTest`, `UiFontGlyphsTest`

@@ -196,18 +196,20 @@ async function mergeTree(directory: string, mergeBase: string, ours: string, the
   }
 }
 
-const treeOf = (directory: string, commit: string) =>
-  runGit(["rev-parse", `${commit}^{tree}`], directory);
+const commitMessage = (directory: string, commit: string) =>
+  runGit(["log", "-1", "--format=%B", commit], directory);
 
 /**
- * Whether `side` makes the same change as `base`. An earlier patch can shift the context and
+ * Whether `side` keeps the message and change from `base`. An earlier patch can shift the context and
  * blob hashes of a later one without changing it, so this replays base's change on side's
  * parent and compares the trees instead of the patch text.
  */
 async function sameChange(directory: string, side: string, base: string): Promise<boolean> {
-  return (
-    (await mergeTree(directory, `${base}^`, `${side}^`, base)) === (await treeOf(directory, side))
-  );
+  if (side === base) return true;
+  const replayed = await mergeTree(directory, `${base}^`, `${side}^`, base);
+  if (!replayed) return false;
+  const actual = await runGit(["log", "-1", "--format=%T%x00%B", side], directory);
+  return actual === `${replayed}\0${await commitMessage(directory, base)}`;
 }
 
 /** Creates a commit of `tree` on `parent` with the author and message of `source`. */
@@ -242,30 +244,21 @@ async function mergeCommit(
   }
   if (await sameChange(directory, theirs, base)) return ours;
   if (await sameChange(directory, ours, base)) return theirs;
-  // Both sides changed the patch. Rebase base's change into their context, so that the
-  // difference to their commit is only their edit, then apply that edit to our commit.
-  const replayed = await mergeTree(directory, `${base}^`, `${theirs}^`, base);
-  const replayedCommit =
-    replayed === undefined ? undefined : await commitTree(directory, replayed, `${theirs}^`, base);
-  const combined =
-    replayedCommit === undefined
-      ? undefined
-      : await mergeTree(directory, replayedCommit, ours, theirs);
-  if (combined === undefined)
+  // Merge the snapshots immediately before and after the patch. Using one
+  // side's parent can erase a line the other side moved out of an earlier patch.
+  const parentTree = await mergeTree(directory, `${base}^`, `${ours}^`, `${theirs}^`);
+  const combined = await mergeTree(directory, base, ours, theirs);
+  if (!parentTree || !combined)
     throw new Error(`Both sides changed ${file}, and their edits overlap.`);
-  const message = (commit: string) => runGit(["log", "-1", "--format=%B", commit], directory);
+  const oursMessage = await commitMessage(directory, ours);
   const chosen = choose(
-    await message(base),
-    await message(ours),
-    await message(theirs),
+    await commitMessage(directory, base),
+    oursMessage,
+    await commitMessage(directory, theirs),
     `the commit message of ${file}`,
   );
-  return commitTree(
-    directory,
-    combined,
-    `${ours}^`,
-    chosen === (await message(ours)) ? ours : theirs,
-  );
+  const parent = await commitTree(directory, parentTree, `${ours}^`, ours);
+  return commitTree(directory, combined, parent, chosen === oursMessage ? ours : theirs);
 }
 
 interface Plan {
