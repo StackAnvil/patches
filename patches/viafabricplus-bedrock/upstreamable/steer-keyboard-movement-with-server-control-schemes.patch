@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 16:24:30 +0100
+Subject: [PATCH] feat(input): steer keyboard movement with server control
+ schemes
+
+Apply the negotiated scheme after permission filtering and raw input capture. Use the detached view for camera-relative motion. For the two strafe modes, Bedrock 1.26.70.3 projects the pointer onto the player plane at 0x140e64f80. Keep the last heading for rays that miss.
+
+On BDS 1.26.71.1 both detached strafe modes keep pitch level while the pointer moves. Track a bounded pointer while Java holds the mouse, use the same point for projection and HUD rendering, and suppress normal mouse look only while this control is active.
+
+Record keyboard steering with the input poll. Otherwise a movement correction restores the keys without the heading change, losing turns on replay.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java
+index 09eb0faf9901c029b57427e514783fc2871be249..54049e1bc91184df58a298655ab3dfd3418020f7 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraAimAssist.java
+@@ -80,6 +80,7 @@ public final class BedrockCameraAimAssist {
+ 
+     public static void clear() {
+         STATE.clear();
++        BedrockCameraControls.resetPointer();
+         sentView = -1;
+         sentAllowed = false;
+     }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControls.java b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControls.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..af450ad68656754c6366ba54fc05426c60083854
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControls.java
+@@ -0,0 +1,144 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.camera;
++
++import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
++import com.viaversion.viafabricplus.bedrock.movement.replay.PhysicalReplayContext;
++import net.minecraft.client.Minecraft;
++import net.minecraft.client.gui.GuiGraphicsExtractor;
++import net.minecraft.client.player.LocalPlayer;
++import net.minecraft.world.phys.Vec2;
++import net.minecraft.world.phys.Vec3;
++import net.raphimc.viabedrock.api.model.CameraMovement;
++import net.raphimc.viabedrock.api.model.CameraPose;
++import net.raphimc.viabedrock.api.model.PlayerInputPermissions;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.Control_Scheme;
++import net.raphimc.viabedrock.protocol.model.Position2f;
++
++public final class BedrockCameraControls {
++    private static final Pointer POINTER = new Pointer();
++
++    private BedrockCameraControls() { }
++
++    public static boolean usesPointer() {
++        final var view = BedrockCameraAimAssist.view();
++        if (view == null || view.controlScheme() == null) return false;
++        final var scheme = Control_Scheme.getByValue(view.controlScheme());
++        if (scheme != Control_Scheme.camera_relative_strafe && scheme != Control_Scheme.player_relative_strafe) return false;
++        final var client = Minecraft.getInstance();
++        return client.player != null && !client.player.isPassenger() && client.gui.screen() == null
++                && BedrockCameraPosition.detachedView() != null && BedrockInputPermissions.current().allows(PlayerInputPermissions.Control.CAMERA);
++    }
++
++    // A grabbed mouse reports unbounded coordinates. Discard excess motion at each edge.
++    static final class Pointer {
++        private double x, y, previousX, previousY;
++        private boolean active;
++
++        void reset() {
++            this.active = false;
++        }
++
++        void update(final double mouseX, final double mouseY) {
++            this.x = this.active ? Math.clamp(this.x + (mouseX - this.previousX), 0D, 1D) : .5;
++            this.y = this.active ? Math.clamp(this.y + (mouseY - this.previousY), 0D, 1D) : .5;
++            this.previousX = mouseX;
++            this.previousY = mouseY;
++            this.active = true;
++        }
++
++        double x() { return this.x; }
++        double y() { return this.y; }
++    }
++
++    private static void samplePointer() {
++        final var client = Minecraft.getInstance();
++        final var window = client.getWindow();
++        POINTER.update(client.mouseHandler.getScaledXPos(window) / window.getGuiScaledWidth(),
++                client.mouseHandler.getScaledYPos(window) / window.getGuiScaledHeight());
++    }
++
++    static void resetPointer() {
++        POINTER.reset();
++    }
++
++    public static void drawPointer(final GuiGraphicsExtractor graphics) {
++        samplePointer();
++        final var window = Minecraft.getInstance().getWindow();
++        final int x = Math.min((int) (POINTER.x() * window.getGuiScaledWidth()), window.getGuiScaledWidth() - 1);
++        final int y = Math.min((int) (POINTER.y() * window.getGuiScaledHeight()), window.getGuiScaledHeight() - 1);
++        graphics.fill(x - 4, y - 1, x + 5, y + 2, 0xFF000000);
++        graphics.fill(x - 1, y - 4, x + 2, y + 5, 0xFF000000);
++        graphics.fill(x - 3, y, x + 4, y + 1, 0xFFFFFFFF);
++        graphics.fill(x, y - 3, x + 1, y + 4, 0xFFFFFFFF);
++    }
++
++    public static Vec2 apply(final LocalPlayer player, final Vec2 keys) {
++        final var view = BedrockCameraAimAssist.view();
++        final boolean pointer = usesPointer();
++        if (!pointer) POINTER.reset();
++        if (view == null || view.controlScheme() == null || player.isPassenger()) return keys;
++        final var scheme = Control_Scheme.getByValue(view.controlScheme());
++        if (scheme == null || scheme == Control_Scheme.locked_player_relative_strafe) return keys;
++        final CameraPose pose = BedrockCameraPosition.detachedView();
++        final float cameraYaw = pose == null ? player.getYRot() : 180F - pose.orientation().angles().y() / CameraPose.DEGREES;
++        final var input = new Position2f(keys.x, keys.y);
++        if (BedrockInputPermissions.current().allows(PlayerInputPermissions.Control.CAMERA)) {
++            float yaw = CameraMovement.yaw(view.controlScheme(), input, player.getYRot(), cameraYaw);
++            if (pointer) {
++                samplePointer();
++                final var window = Minecraft.getInstance().getWindow();
++                final double x = (2 * POINTER.x() - 1) * window.getGuiScaledWidth() / window.getGuiScaledHeight();
++                yaw = pointerYaw(pose, player.getEyePosition(), x, 1 - 2 * POINTER.y(), yaw);
++            }
++            if (pointer || yaw != player.getYRot()) {
++                final float heading = yaw;
++                PhysicalReplayContext.applyInputRotation(() -> {
++                    if (pointer) player.setXRot(0);
++                    player.setYRot(heading);
++                    player.setYHeadRot(heading);
++                });
++            }
++        }
++        final var movement = CameraMovement.movement(view.controlScheme(), input, player.getYRot(), cameraYaw);
++        return new Vec2(movement.x(), movement.y());
++    }
++
++    // Unproject the pointer onto the horizontal plane through the player's eye before movement.
++    static float pointerYaw(final CameraPose pose, final Vec3 eye, final double x, final double y, final float fallback) {
++        final var angles = pose.orientation().angles();
++        final float pitch = -angles.x() / CameraPose.DEGREES;
++        final float yaw = 180F - angles.y() / CameraPose.DEGREES;
++        final double scale = Math.tan(Math.toRadians(pose.fov()) / 2);
++        final var ray = Vec3.directionFromRotation(pitch, yaw)
++                .add(Vec3.directionFromRotation(0, yaw + 90).scale(x * scale))
++                .add(Vec3.directionFromRotation(pitch - 90, yaw).scale(y * scale));
++        if (Math.abs(ray.y) < 1E-6) return fallback;
++        final var origin = pose.position();
++        final double distance = (eye.y - origin.y()) / ray.y;
++        if (distance < 0 || !Double.isFinite(distance)) return fallback;
++        final double dx = origin.x() + distance * ray.x - eye.x;
++        final double dz = origin.z() + distance * ray.z - eye.z;
++        if (dx * dx + dz * dz < 1E-10) return fallback;
++        return (float) Math.toDegrees(Math.atan2(-dx, dz));
++    }
++}
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinKeyboardInput.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinKeyboardInput.java
+index e2efe63da369e2fdf69d12f6be59e4035cb9e558..e115558411df4d8adf3807af0d57a37772de30c2 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinKeyboardInput.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinKeyboardInput.java
+@@ -21,6 +21,7 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.injection.mixin.features.input;
+ 
++import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraControls;
+ import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
+ import net.minecraft.client.Minecraft;
+ import net.minecraft.client.player.ClientInput;
+@@ -38,5 +39,6 @@ public abstract class MixinKeyboardInput extends ClientInput {
+         final var player = Minecraft.getInstance().player;
+         this.keyPresses = BedrockInputPermissions.filter(this.keyPresses, player != null && player.isPassenger());
+         this.moveVector = BedrockInputPermissions.movement(this.keyPresses);
++        if (player != null) this.moveVector = BedrockCameraControls.apply(player, this.moveVector);
+     }
+ }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinMouseHandler.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinMouseHandler.java
+index 5d4b1158ab2bbd676262d1c3e43dea529ceef9b4..2ad56df4316bd64db1d23e1f4978c9f7362e01df 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinMouseHandler.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/input/MixinMouseHandler.java
+@@ -21,6 +21,7 @@
+ 
+ package com.viaversion.viafabricplus.bedrock.injection.mixin.features.input;
+ 
++import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraControls;
+ import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
+ import net.minecraft.client.MouseHandler;
+ import net.minecraft.util.SmoothDouble;
+@@ -38,7 +39,7 @@ public abstract class MixinMouseHandler {
+     @Shadow @Final private SmoothDouble smoothTurnY;
+     @Inject(method = "turnPlayer", at = @At("HEAD"), cancellable = true)
+     private void applyCameraPermission(final double deltaTime, final CallbackInfo ci) {
+-        if (!BedrockInputPermissions.current().allows(PlayerInputPermissions.Control.CAMERA)) {
++        if (BedrockCameraControls.usesPointer() || !BedrockInputPermissions.current().allows(PlayerInputPermissions.Control.CAMERA)) {
+             this.smoothTurnX.reset();
+             this.smoothTurnY.reset();
+             ci.cancel();
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHudVisibility.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHudVisibility.java
+index 576029e8564f41a1d9af588c08a60139e8335c63..4c6eb2a8640892fb821a92c2cd8e9713bdb19ba4 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHudVisibility.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinBedrockHudVisibility.java
+@@ -28,6 +28,7 @@ import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+ import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+ import com.viaversion.viafabricplus.bedrock.hud.BedrockHotbar;
+ import com.viaversion.viafabricplus.bedrock.hud.BedrockMobEffects;
++import com.viaversion.viafabricplus.bedrock.camera.BedrockCameraControls;
+ import com.viaversion.viafabricplus.bedrock.input.BedrockInputPermissions;
+ import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
+ import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
+@@ -60,7 +61,14 @@ public abstract class MixinBedrockHudVisibility {
+ 
+     @Inject(method = "extractCrosshair", at = @At("HEAD"), cancellable = true)
+     private void hideCrosshair(final CallbackInfo ci) {
+-        if (BedrockHudVisibility.hidden(HudElement.Crosshair)) ci.cancel();
++        if (BedrockHudVisibility.hidden(HudElement.Crosshair) || BedrockCameraControls.usesPointer()) ci.cancel();
++    }
++
++    @Inject(method = "extractRenderState", at = @At("TAIL"))
++    private void drawStrafePointer(final GuiGraphicsExtractor graphics, final CallbackInfo ci) {
++        if (BedrockCameraControls.usesPointer() && !((Hud) (Object) this).isHidden() && !BedrockHudVisibility.hidden(HudElement.Crosshair)) {
++            BedrockCameraControls.drawPointer(graphics);
++        }
+     }
+ 
+     @WrapOperation(method = "extractItemHotbar", at = @At(value = "INVOKE", target =
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContext.java b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContext.java
+index b16dc2ae81fbc53e362e94f3ec3a3fd695337a85..f9601b79c2fa58d6af8cace7f054f8c04865a9da 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContext.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContext.java
+@@ -245,6 +245,20 @@ public final class PhysicalReplayContext {
+         return state != null ? state.step : RECORDING.get();
+     }
+ 
++    /** Keyboard steering changes the player's heading inside the input poll, before travel. */
++    public static void applyInputRotation(final Runnable rotation) {
++        final PhysicalStep recording = RECORDING.get();
++        if (recording != null) recording.inputRotation = rotation;
++        rotation.run();
++    }
++
++    private record Poll(PhysicalInput input, Runnable rotation) {
++        void restore(final ClientInput target) {
++            this.input.restore(target);
++            if (this.rotation != null) this.rotation.run();
++        }
++    }
++
+     private static void pollValue(final ClientInput input, final Runnable livePoll) {
+         final State state = current();
+         if (state != null) {
+@@ -255,7 +269,10 @@ public final class PhysicalReplayContext {
+         } else {
+             livePoll.run();
+             final PhysicalStep recording = RECORDING.get();
+-            if (recording != null) recording.inputs.add(PhysicalInput.capture(input));
++            if (recording != null) {
++                recording.inputs.add(new Poll(PhysicalInput.capture(input), recording.inputRotation));
++                recording.inputRotation = null;
++            }
+         }
+     }
+ 
+@@ -268,7 +285,8 @@ public final class PhysicalReplayContext {
+         private final Map<Entity, PhysicalItemUse> itemUse = new IdentityHashMap<>();
+         private final Map<FoodData, Boolean> foodEligibility = new IdentityHashMap<>();
+         private final Map<LivingEntity, Map<EquipmentSlot, ItemStack>> equipment = new IdentityHashMap<>();
+-        private final List<PhysicalInput> inputs = new ArrayList<>();
++        private Runnable inputRotation;
++        private final List<Poll> inputs = new ArrayList<>();
+         private final Set<ClientInput> earlyInputs = Collections.newSetFromMap(new IdentityHashMap<>());
+         private final Map<Entity, PhysicalCollisionCache.Snapshot> collisionInputs = new IdentityHashMap<>();
+         private final Map<Entity, PhysicalCollisionCache> collisions = new IdentityHashMap<>();
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControlsTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControlsTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..21f44278623992cd7cd0d3587645786a95fd9062
+--- /dev/null
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/camera/BedrockCameraControlsTest.java
+@@ -0,0 +1,56 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.camera;
++
++import net.minecraft.world.phys.Vec3;
++import net.raphimc.viabedrock.api.model.CameraPose;
++import net.raphimc.viabedrock.api.model.CameraPositionState;
++import org.junit.jupiter.api.Test;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++final class BedrockCameraControlsTest {
++    @Test
++    void pointerLeavesTheEdgeImmediatelyAndReentersAtCenter() {
++        final var pointer = new BedrockCameraControls.Pointer();
++        pointer.update(4, -3);
++        pointer.update(6, -4);
++        assertEquals(1, pointer.x());
++        assertEquals(0, pointer.y());
++        pointer.update(5.75, -3.875);
++        assertEquals(.75, pointer.x());
++        assertEquals(.125, pointer.y());
++        pointer.reset();
++        pointer.update(-8, 3);
++        assertEquals(.5, pointer.x());
++        assertEquals(.5, pointer.y());
++    }
++
++    @Test
++    void strafeAimsAtThePointerAndKeepsHeadingWhenTheRayMisses() {
++        final var view = CameraPose.fromDegrees(new CameraPose.Vector(0, 5, 0), 45, 0, 90, CameraPositionState.Mode.FREE.ordinal());
++        final var player = new Vec3(5, 0, 5);
++        assertEquals(90F, BedrockCameraControls.pointerYaw(view, player, 0, 0, 12), .01F);
++        assertEquals(45F, BedrockCameraControls.pointerYaw(view, player, 0, 1D / 3D, 12), .01F);
++        assertEquals(12F, BedrockCameraControls.pointerYaw(view, player, 0, 1.1, 12));
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContextTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContextTest.java
+index 3422981431a7435fb5d1c9aa4885fb2c1611abd6..1424c11a51182b95dddd3fe1bed87bd6520817b9 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContextTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/movement/replay/PhysicalReplayContextTest.java
+@@ -131,6 +131,24 @@ final class PhysicalReplayContextTest {
+         assertEquals(1, polls.get());
+     }
+ 
++    @Test
++    void replaysKeyboardTurnsAtTheirInputPollWithoutTurningAgainOnRelease() {
++        final TestInput input = new TestInput();
++        final AtomicInteger yaw = new AtomicInteger();
++        final var step = new PhysicalReplayContext.PhysicalStep(44, Set.of(), null, List.of(), () -> {
++            PhysicalReplayContext.poll(input, () -> PhysicalReplayContext.applyInputRotation(() -> yaw.set(10)));
++            assertEquals(10, yaw.get());
++            yaw.set(15);
++            PhysicalReplayContext.poll(input, () -> { });
++            assertEquals(15, yaw.get());
++        });
++        step.record();
++        yaw.set(0);
++        try (var ignored = PhysicalReplayContext.enter(null, null, Set.of())) {
++            step.replay();
++        }
++    }
++
+     @Test
+     void failsBeforePollingHardwareWhenPhysicsRequestsAnUnrecordedInput() {
+         final TestInput input = new TestInput();
