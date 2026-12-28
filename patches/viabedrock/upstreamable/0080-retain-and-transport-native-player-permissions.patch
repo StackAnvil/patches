@@ -15,6 +15,13 @@ When the raw-input capability is withdrawn, restore the latest standard
 input and retire raw button edges. Re-registering the channel alone must
 not reactivate an old sample. New raw data can re-enable that route.
 
+Bedrock 1.26.70.3 replaces the input lock mask at 0x1479d8480 via
+0x14647c270. Direction and jump restrictions can change separately
+while a key stays down. Java only sends changed standard controls.
+Always filter the last standard sample again on permission changes,
+including unlocks. Keep raw input separate so a key consumed by
+the client cannot start movement when a server lock is lifted.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerInput.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerInput.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..b0eb0a125ce153456e43eadec13b4c02bb498218
@@ -270,10 +277,15 @@ index f51cfe9a729e1755be1f0c336e08bc35240aaa5a..751a276a718825fb5a5a360bf3bec8b1
          user.put(new PlayerWaypointTracker(user));
          user.put(new ScoreboardTracker());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-index 09461b02c55655bfb3c43f8889f062a7b954a2e8..5607d924ebea940c8ed20c918678150cb2e1cd54 100644
+index 09461b02c55655bfb3c43f8889f062a7b954a2e8..5212d357c2064eddc99e27f4bfbd9917fd428a58 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
-@@ -40,6 +40,7 @@ import net.raphimc.viabedrock.api.util.MathUtil;
+@@ -35,11 +35,11 @@ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
+ import net.raphimc.viabedrock.api.util.BitSets;
+-import net.raphimc.viabedrock.api.util.EnumUtil;
+ import net.raphimc.viabedrock.api.util.MathUtil;
  import net.raphimc.viabedrock.api.util.PacketFactory;
  import net.raphimc.viabedrock.protocol.BedrockProtocol;
  import net.raphimc.viabedrock.protocol.ActorSwingPacketFactory;
@@ -281,18 +293,20 @@ index 09461b02c55655bfb3c43f8889f062a7b954a2e8..5607d924ebea940c8ed20c918678150c
  import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
  import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
-@@ -576,7 +577,9 @@ public final class ClientPlayerPackets {
+@@ -576,8 +576,10 @@ public final class ClientPlayerPackets {
          protocol.registerServerbound(ServerboundPackets26_3.PLAYER_INPUT, null, wrapper -> {
              wrapper.cancel();
              final ClientPlayerEntity clientPlayer = wrapper.user().get(EntityTracker.class).getClientPlayer();
 -            final Set<InputFlag> inputFlags = EnumUtil.getEnumSetFromBitmask(InputFlag.class, wrapper.read(Types.BYTE), InputFlag::ordinal); // input flags
+-            clientPlayer.setInputFlags(inputFlags);
 +            final byte flags = wrapper.read(Types.BYTE); // input flags
-+            wrapper.user().get(PlayerInputStorage.class).recordStandardInput(new PlayerInput(flags & 127));
-+            final Set<InputFlag> inputFlags = EnumUtil.getEnumSetFromBitmask(InputFlag.class, flags, InputFlag::ordinal);
-             clientPlayer.setInputFlags(inputFlags);
++            final PlayerInputStorage storage = wrapper.user().get(PlayerInputStorage.class);
++            storage.recordStandardInput(new PlayerInput(flags & 127));
++            clientPlayer.setInputFlags(storage.standardInputFlags());
          });
          protocol.registerServerbound(ServerboundPackets26_3.CLIENT_TICK_END, ServerboundBedrockPackets.PLAYER_AUTH_INPUT, wrapper -> {
-@@ -608,6 +611,8 @@ public final class ClientPlayerPackets {
+             final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
+@@ -608,6 +610,8 @@ public final class ClientPlayerPackets {
                  return;
              }
  
@@ -301,7 +315,7 @@ index 09461b02c55655bfb3c43f8889f062a7b954a2e8..5607d924ebea940c8ed20c918678150c
              clientPlayer.addAuthInputData(PlayerAuthInputData.BlockBreakingDelayEnabled);
              if (clientPlayer.isOnGround()) {
                  clientPlayer.addAuthInputData(PlayerAuthInputData.VerticalCollision);
-@@ -628,17 +633,11 @@ public final class ClientPlayerPackets {
+@@ -628,17 +632,11 @@ public final class ClientPlayerPackets {
                  clientPlayer.addAuthInputData(PlayerAuthInputData.Right);
              }
              if (clientPlayer.inputFlags().contains(InputFlag.JUMP)) {
@@ -320,7 +334,7 @@ index 09461b02c55655bfb3c43f8889f062a7b954a2e8..5607d924ebea940c8ed20c918678150c
              if (clientPlayer.inputFlags().contains(InputFlag.SHIFT) && !prevInputFlags.contains(InputFlag.SHIFT)) {
                  clientPlayer.setSneaking(true);
              }
-@@ -734,7 +733,7 @@ public final class ClientPlayerPackets {
+@@ -734,7 +732,7 @@ public final class ClientPlayerPackets {
                      ? MathUtil.calculateMovementDirections(clientPlayer.authInputData(), false)
                      : new Position2f(0F, 0F)); // analog move vector
              wrapper.write(BedrockTypes.POSITION_3F, MathUtil.calculateCameraOrientation(clientPlayer.rotation().y(), clientPlayer.rotation().x())); // camera orientation
@@ -331,7 +345,7 @@ index 09461b02c55655bfb3c43f8889f062a7b954a2e8..5607d924ebea940c8ed20c918678150c
              clientPlayer.authInputBlockActions().clear();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/InputPermissionPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/InputPermissionPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..a7d4c86715f570733f735aa18fd4a37a0a3dfa53
+index 0000000000000000000000000000000000000000..02b8a852b8bcd467ff6dad04f4e6a5b177aa56b3
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/InputPermissionPackets.java
 @@ -0,0 +1,48 @@
@@ -374,7 +388,7 @@ index 0000000000000000000000000000000000000000..a7d4c86715f570733f735aa18fd4a37a
 +            final PlayerInputStorage storage = wrapper.user().get(PlayerInputStorage.class);
 +            storage.setPermissions(permissions);
 +            final var player = wrapper.user().get(EntityTracker.class).getClientPlayer();
-+            player.setInputFlags(player.inputFlags());
++            player.setInputFlags(storage.standardInputFlags());
 +            storage.sendSnapshot();
 +        });
 +    }
@@ -454,10 +468,10 @@ index 27fe403366ed7138ea9190d0fd80b4511dbf029b..8f11bd505a59de13744f845c984445c1
                  ViaBedrockUtilityInterface.confirmPresence(wrapper.user());
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerInputStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerInputStorage.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..470e9e0ab407ae68efbe49b006cde071df6c582e
+index 0000000000000000000000000000000000000000..437fba2bfa24c6ffcfeb3a1d45f13b39d53ea9bf
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerInputStorage.java
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,137 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -484,8 +498,10 @@ index 0000000000000000000000000000000000000000..470e9e0ab407ae68efbe49b006cde071
 +import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
 +import net.raphimc.viabedrock.api.model.PlayerInput;
 +import net.raphimc.viabedrock.api.model.PlayerInputPermissions;
++import net.raphimc.viabedrock.api.util.EnumUtil;
 +import net.raphimc.viabedrock.protocol.BedrockProtocol;
 +import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.PlayerAuthInputData;
++import net.raphimc.viabedrock.protocol.data.enums.java.InputFlag;
 +
 +import java.nio.charset.StandardCharsets;
 +import java.util.EnumSet;
@@ -515,6 +531,11 @@ index 0000000000000000000000000000000000000000..470e9e0ab407ae68efbe49b006cde071
 +
 +    public PlayerInput rawInput() {
 +        return this.rawInput;
++    }
++
++    /** Reapply permission changes to the last Java controls, even when held keys produce no new input packet. */
++    public Set<InputFlag> standardInputFlags() {
++        return EnumUtil.getEnumSetFromBitmask(InputFlag.class, this.standardInput.flags(), InputFlag::ordinal);
 +    }
 +
 +    public void recordStandardInput(final PlayerInput input) {
@@ -590,10 +611,10 @@ index 0000000000000000000000000000000000000000..470e9e0ab407ae68efbe49b006cde071
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/api/model/PlayerInputPermissionsTest.java b/src/test/java/net/raphimc/viabedrock/api/model/PlayerInputPermissionsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d82b520435e85cf1af26e8dcd99f47e7e78d8d6a
+index 0000000000000000000000000000000000000000..b4de419f315fe391b55ef1a8d01f1ceb7737005c
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/api/model/PlayerInputPermissionsTest.java
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,159 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -613,19 +634,27 @@ index 0000000000000000000000000000000000000000..d82b520435e85cf1af26e8dcd99f47e7
 + */
 +package net.raphimc.viabedrock.api.model;
 +
-+import com.viaversion.viaversion.api.type.Types;
-+import io.netty.buffer.Unpooled;
-+import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
-+import org.junit.jupiter.api.Test;
 +import com.viaversion.viaversion.api.connection.UserConnection;
-+import net.raphimc.viabedrock.protocol.storage.PlayerInputStorage;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import io.netty.buffer.Unpooled;
 +import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
-+import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
 +import net.raphimc.viabedrock.protocol.data.enums.java.InputFlag;
-+import java.util.HashMap;
-+import java.util.EnumSet;
-+import java.util.UUID;
++import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
++import net.raphimc.viabedrock.protocol.packet.InputPermissionPackets;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import net.raphimc.viabedrock.protocol.storage.PlayerInputStorage;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++
 +import java.lang.reflect.Proxy;
++import java.util.EnumSet;
++import java.util.HashMap;
++import java.util.UUID;
 +
 +import static net.raphimc.viabedrock.api.model.PlayerInputPermissions.Control.*;
 +import static org.junit.jupiter.api.Assertions.*;
@@ -692,7 +721,7 @@ index 0000000000000000000000000000000000000000..d82b520435e85cf1af26e8dcd99f47e7
 +    }
 +
 +    @Test
-+    void replacingPermissionsFiltersHeldAuthInputWithoutMutatingItsPreviousSample() {
++    void unlockingRestoresHeldStandardInputWithoutReplayingRawButtons() throws Exception {
 +        final var stored = new HashMap<Class<?>, Object>();
 +        final var user = (UserConnection) Proxy.newProxyInstance(
 +            getClass().getClassLoader(), new Class<?>[]{UserConnection.class},
@@ -701,18 +730,47 @@ index 0000000000000000000000000000000000000000..d82b520435e85cf1af26e8dcd99f47e7
 +        stored.put(PlayerInputStorage.class, storage);
 +        final var player = new ClientPlayerEntity(user, 1, UUID.randomUUID(),
 +            new PlayerAbilities(1, (byte) 0, (byte) 0));
-+        final var held = EnumSet.allOf(InputFlag.class);
++        final var tracker = new EntityTracker(user);
++        tracker.addEntity(player, false);
++        stored.put(EntityTracker.class, tracker);
++        final var protocol = new TestProtocol();
++        final var held = EnumSet.of(InputFlag.FORWARD, InputFlag.JUMP);
++        storage.recordStandardInput(new PlayerInput(InputFlag.FORWARD.getBit() | InputFlag.JUMP.getBit()));
 +        player.setInputFlags(held);
 +        final var previousSample = player.inputFlags();
-+        storage.setPermissions(new PlayerInputPermissions(FORWARD.mask() | JUMP.mask()));
-+        player.setInputFlags(player.inputFlags());
-+        assertEquals(7, previousSample.size());
-+        assertEquals(7, held.size());
-+        assertFalse(player.inputFlags().contains(InputFlag.FORWARD));
-+        assertFalse(player.inputFlags().contains(InputFlag.JUMP));
-+        storage.setPermissions(PlayerInputPermissions.NONE);
-+        player.setInputFlags(held);
++        protocol.update(user, FORWARD.mask() | JUMP.mask());
++        assertEquals(held, previousSample);
++        assertTrue(player.inputFlags().isEmpty());
++
++        storage.recordRawInput(new PlayerInput(InputFlag.SHIFT.getBit()));
++        protocol.update(user, JUMP.mask());
++        assertEquals(EnumSet.of(InputFlag.FORWARD), player.inputFlags());
++        protocol.update(user, 0);
 +        assertEquals(held, player.inputFlags());
++
++        protocol.update(user, MOVEMENT.mask());
++        storage.recordStandardInput(PlayerInput.NONE);
++        player.setInputFlags(EnumSet.noneOf(InputFlag.class));
++        protocol.update(user, 0);
++        assertTrue(player.inputFlags().isEmpty());
++    }
++
++    private static final class TestProtocol extends BedrockProtocol {
++        private TestProtocol() {
++            InputPermissionPackets.register(this);
++        }
++
++        private void update(final UserConnection user, final int locks) throws Exception {
++            final var input = Unpooled.buffer();
++            try {
++                BedrockTypes.UNSIGNED_VAR_INT.writePrimitive(input, locks);
++                final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.UPDATE_CLIENT_INPUT_LOCKS, input, user);
++                this.clientboundMappings.mappedPacket(State.PLAY, packet.getId()).handler().handle(packet);
++                assertFalse(input.isReadable());
++            } finally {
++                input.release();
++            }
++        }
 +    }
 +
 +}
