@@ -191,14 +191,23 @@ test("replay reports the first patch that no longer applies, even inside a hook'
   }
 }, 60_000);
 
-test.each(["oreui/oreui-core", "bedrock-audio", "persona"])(
-  "changes in libs/%s check the consuming add-on",
-  (library) => {
-    expect(
-      affectedProjects(
-        [`libs/${library}/src/main/java/Example.java`],
-        ["viaproxy", "viafabricplus-bedrock"],
-      ),
-    ).toEqual(["viafabricplus-bedrock"]);
-  },
-);
+test.each([
+  "oreui/oreui-core",
+  "bedrock-audio",
+  "persona",
+  "bedrock-particles",
+  "json-ui",
+  "bedrock-assets",
+])("changes in libs/%s check the consuming add-on", (library) => {
+  expect(
+    affectedProjects(
+      [`libs/${library}/src/main/java/Example.java`],
+      ["viaproxy", "viafabricplus-bedrock"],
+    ),
+  ).toEqual(["viafabricplus-bedrock"]);
+});
+
+test("NetherNet changes check both clients and the shared ViaBedrock adapter", () => {
+  const targets = ["viabedrock", "viafabricplus-bedrock", "viaproxy"];
+  expect(affectedProjects(["libs/nethernet/build.gradle"], targets)).toEqual(targets);
+});

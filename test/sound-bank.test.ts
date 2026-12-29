@@ -2,9 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bundleBedrockAssets } from "../scripts/bundle-bedrock-assets.ts";
+import { bundleBedrockAssets } from "../libs/bedrock-assets/bun/index.ts";
 import { archiveEntries } from "../src/bedrock-assets.ts";
-import { decodeOpusSound, decodeSoundBank, encodeOpusSound, resample } from "../src/sound-bank.ts";
+import { decodeOpusSound, decodeSoundBank, encodeOpusSound, resample } from "../libs/bedrock-assets/bun/sound-bank.ts";
 
 /** Builds a single-stream FSB5 bank like the Java library's BedrockSoundBankTest at 48 kHz. */
 function soundBank(codec: number, channels: number, samples: number, metadata: Buffer, encoded: Buffer) {

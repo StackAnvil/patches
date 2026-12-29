@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
+import { assetZip } from "../libs/bedrock-assets/bun/index.ts";
 import { archiveEntries, verifyBuiltinAssets } from "./bedrock-assets.ts";
-import { xzArchive } from "./xz.ts";
+import { xzArchive } from "../libs/bedrock-assets/bun/xz.ts";
 import { nestedJarLimit, zipEntries } from "./zip.ts";
 import { Number as Num } from "effect";
 

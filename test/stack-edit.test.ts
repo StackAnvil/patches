@@ -58,8 +58,9 @@ async function stackFixture(conflicting = false) {
   await cp(join(projectRoot, "src"), join(project, "src"), { recursive: true });
   await mkdir(join(project, "scripts"));
   await cp(
-    join(projectRoot, "scripts", "bundle-bedrock-assets.ts"),
-    join(project, "scripts", "bundle-bedrock-assets.ts"),
+    join(projectRoot, "libs", "bedrock-assets", "bun"),
+    join(project, "libs", "bedrock-assets", "bun"),
+    { recursive: true },
   );
   await symlink(join(projectRoot, "node_modules"), join(project, "node_modules"));
   await writeFile(

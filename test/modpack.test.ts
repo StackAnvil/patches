@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, join, relative } from "node:path";
 import { expect, test } from "bun:test";
 import { Effect } from "effect";
-import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
+import { assetZip } from "../libs/bedrock-assets/bun/index.ts";
 import { companionProject, javaTarget } from "../src/client-artifacts.ts";
 import { bundleModpack, modpackTarget } from "../src/modpack.ts";
 import { root } from "../src/model.ts";

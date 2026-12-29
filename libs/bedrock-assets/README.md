@@ -1,0 +1,52 @@
+# bedrock-assets
+
+Read prepared Bedrock resource bundles and verify the protocol version, file paths and checksums.
+
+## Gradle setup
+
+Use Java 25. Add these entries to `build.gradle.kts`.
+
+```kotlin
+repositories {
+    mavenCentral()
+    maven("https://stackanvil-maven.pistonmaster.net/") {
+        content { includeModule("net.pistonmaster.stackanvil", "bedrock-assets") }
+    }
+}
+
+dependencies {
+    implementation("net.pistonmaster.stackanvil:bedrock-assets:0.1.0")
+}
+```
+
+## Load a bundle from an in-memory archive map
+
+```java
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.util.Map;
+import net.pistonmaster.stackanvil.assets.BedrockAssets;
+
+class LoadAssets {
+    static Map<String, byte[]> load(byte[] manifest, String protocolVersion,
+            Map<String, byte[]> archives, Map<String, byte[]> ui) throws IOException {
+        return BedrockAssets.readFiles(BedrockAssets.json(manifest), protocolVersion, name -> {
+            byte[] data = archives.get(name);
+            if (data == null) throw new IOException("Missing archive " + name);
+            return new ByteArrayInputStream(data);
+        }, ui::get);
+    }
+}
+```
+
+## Host responsibilities
+
+Supply licensed game files. The [Bun preparation code](bun/index.ts) builds the bundle through the [repository script](../../scripts/bundle-bedrock-assets.ts). The Java artifact contains the reader only. Key archives by resource name, including `BedrockAssets.CORE_IMAGES` when needed. Restrict resource lookups to the bundle.
+
+## Run the tests
+
+From the repository root, run
+
+```sh
+bash libs/bedrock-assets/gradlew -p libs/bedrock-assets check
+```

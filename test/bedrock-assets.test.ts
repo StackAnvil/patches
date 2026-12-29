@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
+import { assetZip } from "../libs/bedrock-assets/bun/index.ts";
 import {
   archiveEntries,
   builtinAssetsResource,
@@ -12,7 +12,7 @@ import {
   verifyEmbeddedBuiltinAssets,
 } from "../src/bedrock-assets.ts";
 import { builtinImageBundle } from "../src/bedrock-images.ts";
-import { xzArchive } from "../src/xz.ts";
+import { xzArchive } from "../libs/bedrock-assets/bun/xz.ts";
 
 const directories: string[] = [];
 afterEach(async () => {

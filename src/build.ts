@@ -238,6 +238,31 @@ export async function buildEnvironment(version: string): Promise<NodeJS.ProcessE
   };
 }
 
+function libraryArguments(repository: string, id: string): string[] {
+  const libraries =
+    id === "viafabricplus-bedrock"
+      ? [
+          "nethernet",
+          "bedrock-assets",
+          "bedrock-particles",
+          "json-ui",
+          "persona",
+          "bedrock-audio",
+          "oreui",
+        ]
+      : id === "viabedrock" || id === "viaproxy"
+        ? ["nethernet"]
+        : [];
+  return [
+    ...libraries.flatMap((name) => ["--include-build", join(repository, "libs", name)]),
+    ...libraries.flatMap((name) =>
+      name === "oreui"
+        ? [":oreui:oreui-core:check", ":oreui:oreui-minecraft:check"]
+        : [`:${name}:check`],
+    ),
+  ];
+}
+
 interface BuildInputs {
   target: Target;
   environment: NodeJS.ProcessEnv;
@@ -276,20 +301,7 @@ export async function prepareBuildInputs(
         gradleArguments: [
           ...assetArguments,
           ...shaperArguments,
-          ...(id === "viafabricplus-bedrock"
-            ? [
-                "--include-build",
-                join(repository, "libs", "oreui"),
-                "--include-build",
-                join(repository, "libs", "bedrock-audio"),
-                "--include-build",
-                join(repository, "libs", "persona"),
-                ":persona:check",
-                ":bedrock-audio:check",
-                ":oreui:oreui-core:check",
-                ":oreui:oreui-minecraft:check",
-              ]
-            : []),
+          ...libraryArguments(repository, id),
         ],
       });
   }

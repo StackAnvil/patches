@@ -4,4 +4,4 @@ Scroll a collection while a child control animates. Compare its visible bounds w
 
 ## Local regression coverage
 
-`NativeUiAnimationsTest`, `NativeUiCursorPlacementTest`, `NativeUiImageRegionsTest`
+`NativeUiAnimationsTest`, `NativeUiCursorPlacementTest`, `NativeUiImageRegionsTest` in `libs/json-ui`

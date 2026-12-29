@@ -29,7 +29,12 @@ export function affectedProjects(files: readonly string[], ids: readonly string[
       .flatMap((file) => /^patches\/([^/]+)(?:\/|$)/u.exec(file)?.[1] ?? [])
       .filter((id) => ids.includes(id)),
   );
-  if (files.some((file) => file.startsWith("libs/"))) changed.add("viafabricplus-bedrock");
+  if (files.some((file) => file.startsWith("libs/nethernet/"))) {
+    changed.add("viabedrock");
+    changed.add("viaproxy");
+  }
+  if (files.some((file) => file.startsWith("libs/") && !file.startsWith("libs/bedrock-replay/")))
+    changed.add("viafabricplus-bedrock");
   return ids.filter((id) => changed.has(id));
 }
 

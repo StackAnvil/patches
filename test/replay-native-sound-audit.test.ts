@@ -17,7 +17,7 @@ test.skipIf(!built)("keeps level requests separate from PCM starts and bounds pr
     const jar = await artifact("viaproxy");
     await writeFile(join(directory, "stackanvil-replay-directory.txt"), directory);
     await execute("javac", ["-cp", jar, "-d", directory,
-      join(root, "src/replay/java/net/pistonmaster/stackanvil/replay/PrivateFiles.java"),
+      join(root, "libs/bedrock-replay/src/main/java/net/pistonmaster/stackanvil/replay/PrivateFiles.java"),
       join(root, "src/replay/fabric/net/pistonmaster/stackanvil/replay/fabric/NativeSoundAudit.java"),
       join(root, "test/fixtures/NativeSoundAuditSelfTest.java")]);
     const result = await execute("java", ["-cp", `${directory}${delimiter}${jar}`,
