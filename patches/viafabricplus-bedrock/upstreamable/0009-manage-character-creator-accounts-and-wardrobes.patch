@@ -23,6 +23,12 @@ cache. Keep remote downloads on demand so an advertisement alone
 cannot initiate marketplace requests. A stale or empty advertisement
 can no longer suppress playback for a returning profile.
 
+Remote emotes belong to the player entity that received them.
+Bedrock 1.26.70.3 dispatches Emote through the current runtime actor
+at 0x1479d69c0. Java can reuse a profile UUID when that actor leaves
+and rejoins. On remote player unload, retire its playback, queued work,
+outstanding download token and chat state. Keep shared assets cached.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 0d52ee882d559adf59bc4752e14c5076c6a7a2d4..650b991c43fe064b6016edf230e3c90b7112b825 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -229,10 +235,10 @@ index 36402b334c2e92c575e4ce7d5ab52f54e8be2338..0190cf70e9d0c5f00b8d869d66ff2004
      static String format(final String template, final String player) {
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..4de2ccb198d7ac6c8429ab490429caf7c806acf5
+index 0000000000000000000000000000000000000000..6a102aeff19fb87767c39406289c09c11f56a48b
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,598 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -267,7 +273,9 @@ index 0000000000000000000000000000000000000000..4de2ccb198d7ac6c8429ab490429caf7
 +import net.minecraft.client.KeyMapping;
 +import net.minecraft.client.Minecraft;
 +import net.minecraft.client.multiplayer.ClientPacketListener;
++import net.minecraft.client.player.RemotePlayer;
 +import net.minecraft.network.Connection;
++import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientEntityEvents;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 +import net.fabricmc.fabric.api.client.networking.v1.ServerboundPlayChannelEvents;
@@ -348,6 +356,9 @@ index 0000000000000000000000000000000000000000..4de2ccb198d7ac6c8429ab490429caf7
 +                    }
 +                }));
 +        });
++        ClientEntityEvents.ENTITY_UNLOAD.register((entity, level) -> {
++            if (entity instanceof RemotePlayer) removePlayer(entity.getUUID());
++        });
 +        ClientPlayConnectionEvents.DISCONNECT.register((listener, client) -> {
 +            if (networkConnection == listener.getConnection()) clearConnection(null, null);
 +        });
@@ -378,6 +389,14 @@ index 0000000000000000000000000000000000000000..4de2ccb198d7ac6c8429ab490429caf7
 +        final Connection network = listener == null ? null : listener.getConnection();
 +        final UserConnection current = ViaFabricPlus.api().userConnection();
 +        if (network != networkConnection || current != connection) clearConnection(network, current);
++    }
++
++    static void removePlayer(final UUID player) {
++        PLAYING.remove(player);
++        NATIVE_NAMES.remove(player);
++        REQUESTS.remove(player);
++        ANNOUNCEMENTS.remove(player);
++        PENDING.removeIf(pending -> pending.player().equals(player));
 +    }
 +
 +    private static void clearConnection(final Connection network, final UserConnection current) {
@@ -8036,10 +8055,10 @@ index 0000000000000000000000000000000000000000..630267394a3dec80895516839cefcf1d
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteChannelLifecycleTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteChannelLifecycleTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..f2cdcda66fb1b26b6e26c4cc011b8d5ace964fa8
+index 0000000000000000000000000000000000000000..287fdf7fdb6badb0ed8347210cfa9603c99982e5
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteChannelLifecycleTest.java
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,149 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -8158,13 +8177,21 @@ index 0000000000000000000000000000000000000000..f2cdcda66fb1b26b6e26c4cc011b8d5a
 +            final UserConnection user = ViaFabricPlus.api().userConnection();
 +            assets.when(() -> BedrockEmotes.isBuiltin(hinted.toString())).thenReturn(true);
 +            assets.when(() -> BedrockEmotes.isBuiltin(played.toString())).thenReturn(true);
-+            assets.when(() -> BedrockEmotes.loadBuiltin(hinted)).thenReturn(CompletableFuture.completedFuture(emote));
++            final var delayed = new CompletableFuture<BedrockEmotes.Emote>();
++            assets.when(() -> BedrockEmotes.loadBuiltin(hinted)).thenReturn(delayed);
 +            assets.when(() -> BedrockEmotes.loadBuiltin(played)).thenReturn(CompletableFuture.completedFuture(emote));
 +            try {
 +                BedrockEmotePlayback.available(user, new UUID[]{hinted, hinted, UUID.randomUUID()});
 +                assertFalse(BedrockEmotePlayback.playing(remote));
 +                BedrockEmotePlayback.receive(user, remote, played, 20, 2);
 +                assertTrue(BedrockEmotePlayback.playing(remote));
++                BedrockEmotePlayback.removePlayer(remote);
++                assertFalse(BedrockEmotePlayback.playing(remote));
++
++                BedrockEmotePlayback.receive(user, remote, hinted, 20, 2);
++                BedrockEmotePlayback.removePlayer(remote);
++                delayed.complete(new BedrockEmotes.Emote(hinted, animation, emote.messages()));
++                assertFalse(BedrockEmotePlayback.playing(remote));
 +                assets.verify(() -> BedrockEmotes.loadBuiltin(hinted), times(1));
 +            } finally {
 +                when(client.getConnection()).thenReturn(null);
