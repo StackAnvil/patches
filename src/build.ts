@@ -241,7 +241,7 @@ export async function buildEnvironment(version: string): Promise<NodeJS.ProcessE
 interface BuildInputs {
   target: Target;
   environment: NodeJS.ProcessEnv;
-  assetArguments: string[];
+  gradleArguments: string[];
 }
 
 /**
@@ -264,7 +264,7 @@ export async function prepareBuildInputs(
     const target = required(targets[id], `The ${id} target`);
     const environment = await buildEnvironment(target.java).catch(report);
     // Only the add-on's setup patch embeds the shaper, so PR builds do not need it.
-    // The build installs missing Maven resources before the slower asset checks.
+    // Use this checkout (or the committed verification snapshot) for the composite build.
     const shaperArguments = await prepareOreUiShaper(id, repository).catch(report);
     const assetArguments = await builtinAssetArguments(id, repository, {
       shareCoreResources: true,
@@ -273,7 +273,18 @@ export async function prepareBuildInputs(
       inputs.set(id, {
         target,
         environment,
-        assetArguments: [...assetArguments, ...shaperArguments],
+        gradleArguments: [
+          ...assetArguments,
+          ...shaperArguments,
+          ...(id === "viafabricplus-bedrock"
+            ? [
+                "--include-build",
+                join(repository, "libs", "oreui"),
+                ":oreui:oreui-core:check",
+                ":oreui:oreui-minecraft:check",
+              ]
+            : []),
+        ],
       });
   }
   if (problems.size > 0)
@@ -380,7 +391,7 @@ export async function collectCubeModules(
 
 const runGradle = Effect.fn("runGradle")(function* (
   id: string,
-  { target, environment, assetArguments }: BuildInputs,
+  { target, environment, gradleArguments }: BuildInputs,
   built: Map<string, Coordinates>,
   buildId: string,
   dir: string,
@@ -426,7 +437,7 @@ const runGradle = Effect.fn("runGradle")(function* (
         ? [`-PstackanvilLibDataChannelVersion=${libDataChannelVersion}`]
         : []),
       ...versionArgs,
-      ...assetArguments,
+      ...gradleArguments,
       ...tasks,
       ...(id === "cubeconverter"
         ? cubeModules(dir).map((name) => `:${name}:publishMavenPublicationToStackAnvilRepository`)

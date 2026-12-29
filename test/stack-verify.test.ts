@@ -65,9 +65,9 @@ test.skipIf(process.platform !== "win32")(
       process.env["GIT_CONFIG_GLOBAL"] = "/dev/null";
       process.env["GIT_CONFIG_NOSYSTEM"] = "1";
       delete process.env["GIT_CONFIG_COUNT"];
-      expect(
-        await Effect.runPromise(git(["config", "--get", "core.longpaths"], directory)),
-      ).toBe("true");
+      expect(await Effect.runPromise(git(["config", "--get", "core.longpaths"], directory))).toBe(
+        "true",
+      );
       expect(await runVerifyGit(["config", "--get", "core.longpaths"], directory)).toBe("true");
     } finally {
       if (saved.global === undefined) delete process.env["GIT_CONFIG_GLOBAL"];
@@ -190,3 +190,12 @@ test("replay reports the first patch that no longer applies, even inside a hook'
     await rm(directory, { recursive: true, force: true });
   }
 }, 60_000);
+
+test("an OreUI-only change checks the consuming add-on", () => {
+  expect(
+    affectedProjects(
+      ["libs/oreui/oreui-core/src/main/java/Text.java"],
+      ["viaproxy", "viafabricplus-bedrock"],
+    ),
+  ).toEqual(["viafabricplus-bedrock"]);
+});

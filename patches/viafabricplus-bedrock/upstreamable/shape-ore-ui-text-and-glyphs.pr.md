@@ -1,6 +1,6 @@
 ## Purpose
 
-Use the published [OreUI](https://github.com/StackAnvil/oreui) core and Minecraft libraries for layout, text and GPU drawing.
+Use the published [OreUI](https://github.com/StackAnvil/patches/tree/main/libs/oreui) core and Minecraft libraries for layout, text and GPU drawing.
 The add-on supplies GUI access and the local asset bundle. It embeds both JARs without duplicating Minecraft's dependencies.
 
 ## Verification
