@@ -191,11 +191,14 @@ test("replay reports the first patch that no longer applies, even inside a hook'
   }
 }, 60_000);
 
-test("an OreUI-only change checks the consuming add-on", () => {
-  expect(
-    affectedProjects(
-      ["libs/oreui/oreui-core/src/main/java/Text.java"],
-      ["viaproxy", "viafabricplus-bedrock"],
-    ),
-  ).toEqual(["viafabricplus-bedrock"]);
-});
+test.each(["oreui/oreui-core", "bedrock-audio"])(
+  "changes in libs/%s check the consuming add-on",
+  (library) => {
+    expect(
+      affectedProjects(
+        [`libs/${library}/src/main/java/Example.java`],
+        ["viaproxy", "viafabricplus-bedrock"],
+      ),
+    ).toEqual(["viafabricplus-bedrock"]);
+  },
+);
