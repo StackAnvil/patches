@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:42:41 +0100
+Subject: [PATCH] fix(protocol): reject malformed block events
+
+Protocol 2259 BlockEventPacketPayload ends after the position and two compressed integers. Reject truncated payloads and trailing bytes before reading the block or writing any Java event fields. This also keeps extra bytes out of chest, gateway and spawner events.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+index 4d5603614de6f0e8b73ba6dcacb625bd18516aa3..79eb9582ffa1b0ddf2c426626d1b70a01d08381d 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/WorldEffectPackets.java
+@@ -754,12 +754,25 @@ public final class WorldEffectPackets {
+             }
+         });
+         protocol.registerClientbound(ClientboundBedrockPackets.BLOCK_EVENT, ClientboundPackets26_4.BLOCK_EVENT, wrapper -> {
++            final BlockPosition position;
++            final int type;
++            final int data;
++            try {
++                position = wrapper.read(BedrockTypes.BLOCK_POSITION);
++                type = wrapper.read(BedrockTypes.VAR_INT);
++                data = wrapper.read(BedrockTypes.VAR_INT);
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    wrapper.cancel();
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                wrapper.cancel();
++                return;
++            }
++
++            wrapper.write(Types.BLOCK_POSITION1_14, position);
+             final ChunkTracker chunkTracker = wrapper.user().get(ChunkTracker.class);
+             final BlockStateRewriter blockStateRewriter = wrapper.user().get(BlockStateRewriter.class);
+-            final BlockPosition position = wrapper.passthroughAndMap(BedrockTypes.BLOCK_POSITION, Types.BLOCK_POSITION1_14); // position
+-            final int type = wrapper.read(BedrockTypes.VAR_INT); // event type
+-            final int data = wrapper.read(BedrockTypes.VAR_INT); // event data
+-
+             final int blockState = chunkTracker.getBlockState(position);
+             final String tag = blockStateRewriter.tag(blockState);
+             if (tag == null) {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockEventPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockEventPacketTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..52bfb8dff135f0d0afea04b5343ea4afdf11a628
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/BlockEventPacketTest.java
+@@ -0,0 +1,73 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.storage.ChunkTracker;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
++
++final class BlockEventPacketTest {
++
++    @Test
++    void incompleteAndExtendedBlockEventsNeverReachTheWorld() throws Exception {
++        Class.forName(StructuredDataKey.class.getName());
++        final var protocol = mock(BedrockProtocol.class);
++        WorldEffectPackets.register(protocol);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.BLOCK_EVENT), eq(ClientboundPackets26_4.BLOCK_EVENT), handler.capture());
++        final var user = mock(UserConnection.class);
++        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
++        final var chunks = mock(ChunkTracker.class);
++        when(user.get(ChunkTracker.class)).thenReturn(chunks);
++
++        final var input = Unpooled.buffer();
++        try {
++            BedrockTypes.BLOCK_POSITION.write(input, new BlockPosition(-95, 111, 4));
++            BedrockTypes.VAR_INT.write(input, 1);
++            BedrockTypes.VAR_INT.write(input, 1);
++            final int length = input.readableBytes();
++            input.writeByte(0);
++            for (int size = 0; size <= length + 1; size++) {
++                if (size == length) {
++                    continue;
++                }
++                final var packet = new PacketWrapperImpl(ClientboundPackets26_4.BLOCK_EVENT, input.slice(0, size), user);
++                handler.getValue().handle(packet);
++                assertTrue(packet.isCancelled());
++            }
++            verifyNoInteractions(chunks);
++        } finally {
++            input.release();
++        }
++    }
++
++}
