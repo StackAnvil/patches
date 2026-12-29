@@ -82,6 +82,19 @@ final class MapPixelsTest {
     }
 
     @Test
+    void paintsACandleButLooksThroughTheSameCandleOnCake() {
+        final int[] pixels = new int[128 * 128];
+        MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
+            if (x != 0 || z < -1 || z > 1) return Float.NaN;
+            final int cover = MapPixels.color(z == 0 ? "red_candle" : "red_candle_cake");
+            colors[0] = cover == MapPixels.TRANSPARENT ? MapPixels.color("granite") : cover;
+            return cover == MapPixels.TRANSPARENT ? 118 : 120;
+        });
+        assertEquals(0xFF333399, pixels[64 * 128 + 64]);
+        assertEquals(0xFF364C6A, pixels[65 * 128 + 64]);
+    }
+
+    @Test
     void paintsWheatAndDryGrassAcrossAChangeInElevation() {
         final int[] pixels = new int[128 * 128];
         MapPixels.paint(0, 0, 0, 0, 0, pixels, new BitSet(), (x, z, step, colors) -> {
