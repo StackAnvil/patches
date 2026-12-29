@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation(platform("net.pistonmaster.stackanvil:bedrock-bom:0.1.0"))
+    implementation(platform("net.pistonmaster.stackanvil:bedrock-bom:0.2.0"))
     implementation("net.pistonmaster.stackanvil:bedrock-actors")
     implementation("net.pistonmaster.stackanvil:bedrock-animation")
 }
@@ -31,7 +31,7 @@ Add the same repository URL to your Maven repositories. Import the BOM under `de
     <dependency>
       <groupId>net.pistonmaster.stackanvil</groupId>
       <artifactId>bedrock-bom</artifactId>
-      <version>0.1.0</version>
+      <version>0.2.0</version>
       <type>pom</type>
       <scope>import</scope>
     </dependency>
@@ -41,11 +41,10 @@ Add the same repository URL to your Maven repositories. Import the BOM under `de
 
 ## Verify a release
 
-Update [versions.properties](versions.properties) with the stable coordinates before releasing a new BOM. From the repository root, check the catalog and run the standalone checks for each changed library.
+Set stable versions in [versions.properties](versions.properties). List public dependencies in [dependencies.properties](../dependencies.properties). Use a comma between dependency names.
 
-```sh
-bash libs/bedrock-bom/gradlew -p libs/bedrock-bom check
-bash libs/bedrock-actors/gradlew -p libs/bedrock-actors -I "$PWD/libs/standalone.gradle" check
-```
+From the repository root, run `bun run libs check`. It builds the libraries, checks their dependencies and stages local Maven publications. A separate consumer compiles the Java examples and resolves every BOM entry with Gradle metadata and Maven POMs. The consumer uses the published OreUI native resources. CI builds those resources separately for six platforms.
 
-CI checks the resolved compile and runtime dependencies and scans compiled classes for host references. The OreUI Minecraft adapter requires the game and is exempt.
+The check rejects dependency cycles and incompatible binary changes against the latest stable BOM. It also checks class references and resolved dependencies for host APIs. The OreUI Minecraft adapter requires the game and is exempt from the host API check.
+
+Run `bun run libs versions` to write `libs/build/releases.properties`. Each development version includes a fingerprint of production files and dependencies. A public dependency change also updates the libraries that expose it. Changes to tests and documentation alone keep the same version. The Maven importer skips versions that already exist.

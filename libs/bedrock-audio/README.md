@@ -22,8 +22,12 @@ dependencies {
 ```java
 import net.pistonmaster.stackanvil.audio.BedrockAudio;
 
-BedrockAudio audio = BedrockAudio.decode(bytes);
-byte[] pcm = audio.pcm();
+class BedrockaudioExample {
+    static void decode(byte[] bytes) throws Exception {
+        BedrockAudio audio = BedrockAudio.decode(bytes);
+        byte[] pcm = audio.pcm();
+    }
+}
 ```
 
 The decoder reads the file header because bundled Opus files keep their original `.fsb` paths.
@@ -40,6 +44,6 @@ The stack build uses the local Gradle project. The add-on handles WAV, Vorbis, r
 
 Run `./gradlew publishToMavenLocal` for a standalone consumer. The local coordinate is
 `net.pistonmaster.stackanvil:bedrock-audio:0.3.0-local`. Gradle includes Concentus at runtime.
-CI stages tested builds with version `0.3.0-dev.<tree>`. Run `git rev-parse HEAD:libs/bedrock-audio` to get the tree ID.
+From the repository root, run `bun run libs versions`. Read the `bedrock-audio` entry in `libs/build/releases.properties` for the development version.
 
 See [LICENSE](LICENSE) and the [third-party notices](src/main/resources/META-INF/licenses/).

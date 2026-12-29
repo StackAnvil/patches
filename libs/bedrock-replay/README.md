@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-replay:0.3.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-replay:0.4.0")
 }
 ```
 
@@ -36,6 +36,8 @@ class InspectReplay {
 ```
 
 ## Host responsibilities
+
+Use `PhysicalSteps` for live corrections and deferred physics. Run `apply` after the rewind and record each due step in the current frame.
 
 Save a matching world snapshot with `ReplayCheckpoints` and restore it on seek. Advance from that checkpoint to the requested time.
 

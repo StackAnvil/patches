@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-fonts:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-fonts:0.2.0")
 }
 ```
 
@@ -32,6 +32,8 @@ class FontsExample {
 ```
 
 ## Host responsibilities
+
+Use `BitmapAtlas.image` to reject oversized images before allocating the raster. The host owns glyph selection and drawing.
 
 Choose the font from the active pack stack, cache its coverage and supply a fallback for missing glyphs. The host draws the text.
 

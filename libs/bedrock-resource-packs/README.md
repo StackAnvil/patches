@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-resource-packs:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-resource-packs:0.2.0")
 }
 ```
 
@@ -33,6 +33,8 @@ class PacksExample {
 ```
 
 ## Host responsibilities
+
+Share an `ArchiveCache` across readers. Provide a byte count for each decoded archive and bypass the cache for oversized encoded inputs.
 
 Negotiate pack IDs and enforce download budgets before allocating buffers. Feed chunks into `PackDownload` and call `verify()` before loading an archive. The server pack has highest priority in this example.
 

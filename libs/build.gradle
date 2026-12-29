@@ -1,0 +1,149 @@
+import java.security.MessageDigest
+
+plugins { id 'java' }
+
+apply from: 'dependencies.gradle'
+def versions = new Properties()
+file('bedrock-bom/versions.properties').withInputStream { versions.load(it) }
+def modules = versions.stringPropertyNames().findAll { it != 'bedrock-bom' }.sort()
+def groupId = 'net.pistonmaster.stackanvil'
+def aggregated = providers.gradleProperty('aggregate').isPresent()
+
+// Include source builds only in the first invocation. The consumer must resolve actual publications.
+if (aggregated) {
+    tasks.register('stageAll') {
+        gradle.includedBuilds.each { build ->
+            if (build.name == 'oreui') {
+                dependsOn build.task(':oreui-core:check'), build.task(':oreui-minecraft:check')
+                dependsOn build.task(':oreui-core:publishAllPublicationsToStagingRepository')
+                dependsOn build.task(':oreui-minecraft:publishAllPublicationsToStagingRepository')
+            } else {
+                dependsOn build.task(':check')
+                dependsOn build.task(':publishAllPublicationsToStagingRepository')
+            }
+        }
+    }
+}
+
+tasks.register('releaseManifest') {
+    doLast {
+        def hashes = [:]
+        def lines = []
+        libraryOrder.each { name ->
+            def digest = MessageDigest.getInstance('SHA-256')
+            def add = { text -> digest.update(text.getBytes('UTF-8')); digest.update((byte) 0) }
+            def base = versions.getProperty(name == 'oreui' ? 'oreui-core' : name)
+            if (!base) throw new GradleException("Missing release for $name")
+            def source = file(name)
+            def production = fileTree(source) {
+                include 'src/main/**', '*/src/main/**', 'oreui-native/*.cmake*', 'oreui-native/CMakeLists.txt',
+                        'oreui-native/*.patch', 'oreui-native/source.json', 'versions.properties'
+            }
+            production.files.sort().each { input ->
+                add(source.toPath().relativize(input.toPath()).toString().replace(File.separator, '/'))
+                digest.update(input.bytes)
+            }
+            fileTree(source) { include 'build.gradle', '*/build.gradle' }.files.sort().each { build ->
+                build.readLines().collect { it.trim() }.findAll {
+                    it ==~ /(?:api|implementation|compileOnly|runtimeOnly)\b.*/
+                }.each { add(it) }
+            }
+            publicDependencies[name]?.sort()?.each { dep -> add(dep); add(versions[dep]); add(hashes[dep]) }
+            hashes[name] = digest.digest().encodeHex().toString()
+            lines.add(name + '=' + base + '-dev.' + hashes[name])
+        }
+        def manifest = layout.buildDirectory.file('releases.properties').get().asFile
+        manifest.parentFile.mkdirs()
+        manifest.text = lines.join('\n') + '\n'
+    }
+}
+
+if (aggregated) return
+
+def pomOnly = providers.gradleProperty('pomOnly').isPresent()
+repositories {
+    versions.stringPropertyNames().sort().each { name ->
+        if (name != 'oreui-native') {
+            maven {
+                url = file((name.startsWith('oreui-') ? 'oreui' : name) + '/build/maven')
+                content { notForConfigurations('baseline', 'previousBom'); includeModule groupId, name }
+                if (pomOnly) metadataSources { mavenPom(); ignoreGradleMetadataRedirection() }
+            }
+        }
+    }
+    maven { url = 'https://stackanvil-maven.pistonmaster.net/'; content { includeModule groupId, 'oreui-native' } }
+    mavenCentral()
+    maven { url = 'https://repo.opencollab.dev/maven-snapshots'; content { includeGroup 'org.cloudburstmc.netty'; includeGroup 'dev.opencollab' } }
+}
+configurations { managed; japicmp; baseline; previousBom }
+dependencies {
+    previousBom "$groupId:bedrock-bom:latest.release@pom"
+    japicmp 'com.github.siom79.japicmp:japicmp:0.23.1:jar-with-dependencies'
+    managed platform("$groupId:bedrock-bom:" + versions['bedrock-bom'])
+    implementation platform("$groupId:bedrock-bom:" + versions['bedrock-bom'])
+    modules.each { name ->
+        managed("$groupId:$name") { transitive = false }
+        if (!name.startsWith('oreui-')) implementation "$groupId:$name"
+    }
+}
+
+tasks.register('verifyPlatform') {
+    doLast {
+        def expected = modules.collect { it + '-' + versions[it] + '.jar' } as Set
+        def actual = configurations.managed.files*.name as Set
+        if (expected != actual) throw new GradleException("Mismatched BOM: missing ${expected - actual}, unexpected ${actual - expected}")
+        println "Verified ${expected.size()} managed artifacts"
+    }
+}
+
+def examples = layout.buildDirectory.dir('examples')
+def exampleFiles = fileTree('.') { include '*/README.md' }
+tasks.register('extractExamples') {
+    inputs.files(exampleFiles)
+    outputs.dir(examples)
+    doLast {
+        def directory = examples.get().asFile
+        delete directory
+        directory.mkdirs()
+        exampleFiles.files.sort().each { readme ->
+            def snippets = (readme.text =~ /(?s)```java\R(.*?)```/)
+            snippets.eachWithIndex { match, index ->
+                new File(directory, readme.parentFile.name + index + '.java').text = match[1]
+            }
+        }
+    }
+}
+sourceSets.main.java.srcDir(tasks.named('extractExamples'))
+compileJava.options.release = 25
+check.dependsOn verifyPlatform, compileJava
+
+// Compare each artifact to its last stable release, never to a development snapshot.
+def publicRepository = 'https://stackanvil-maven.pistonmaster.net/'
+repositories.maven {
+    url = publicRepository
+    content { onlyForConfigurations('baseline', 'previousBom'); includeGroup groupId }
+}
+interface JavaTools { @Inject ExecOperations getExecOperations() }
+def javaExec = objects.newInstance(JavaTools).execOperations
+tasks.register('binaryCompatibility') {
+    group = 'verification'
+    doLast {
+        def pom = new groovy.xml.XmlSlurper().parse(configurations.previousBom.singleFile)
+        pom.dependencyManagement.dependencies.dependency.each { dep ->
+            def name = dep.artifactId.text()
+            if (!modules.contains(name)) throw new GradleException("Removed library $name")
+            project.dependencies.add('baseline', groupId + ':' + name + ':' + dep.version.text() + '@jar')
+        }
+        if (pom.dependencyManagement.dependencies.dependency.isEmpty()) throw new GradleException("The released BOM has no constraints")
+        def current = configurations.managed.files.collectEntries { [(it.name.replaceFirst(/-\d+\.\d+\.\d+\.jar$/, '')): it] }
+        def previous = configurations.baseline.incoming.artifacts.artifacts.toList().sort { it.id.componentIdentifier.module }
+        def oldJars = previous.collect { it.file.absolutePath }
+        def newJars = previous.collect { current[it.id.componentIdentifier.module].absolutePath }
+        javaExec.javaexec {
+            classpath = configurations.japicmp
+            mainClass = 'japicmp.JApiCmp'
+            args '--old', oldJars.join(';'), '--new', newJars.join(';'), '--only-incompatible',
+                    '--ignore-missing-classes', '--error-on-binary-incompatibility'
+        }
+    }
+}

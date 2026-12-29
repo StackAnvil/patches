@@ -17,7 +17,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:json-ui:0.4.0")
+    implementation("net.pistonmaster.stackanvil:json-ui:0.5.0")
 }
 ```
 
@@ -41,6 +41,8 @@ class PanelLayout {
 ```
 
 ## Host responsibilities
+
+Use `CollectionWindow` to combine retained and visible indices. Supply a path check and a parser to `UiDocuments` for each resource layer.
 
 Use `UiFactory` to create exclusive instances and retire them by ID when their animations finish.
 

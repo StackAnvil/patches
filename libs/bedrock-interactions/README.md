@@ -15,7 +15,7 @@ repositories {
 }
 
 dependencies {
-    implementation("net.pistonmaster.stackanvil:bedrock-interactions:0.1.0")
+    implementation("net.pistonmaster.stackanvil:bedrock-interactions:0.2.0")
 }
 ```
 
@@ -34,6 +34,8 @@ class InteractionsExample {
 ```
 
 ## Host responsibilities
+
+Pass the physical actor bounds to `PickingReach.actor`. Use `PickingReach.block` for the separate block-center check.
 
 Supply the block coordinates, eye, ray endpoint and pitch in degrees. Check reach and collision against the current world and send the resulting interaction.
 
