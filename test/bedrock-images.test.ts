@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { assetZip, writeArchives } from "../scripts/bundle-bedrock-assets.ts";
+import { assetZip, writeArchives } from "../libs/bedrock-assets/bun/index.ts";
 import {
   builtinImageBundle,
   builtinImagesResource,

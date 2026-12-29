@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { unxzArchive, xzArchive } from "../src/xz.ts";
+import { unxzArchive, xzArchive } from "../libs/bedrock-assets/bun/xz.ts";
 
 const payload = Buffer.from("native resource ".repeat(64));
 

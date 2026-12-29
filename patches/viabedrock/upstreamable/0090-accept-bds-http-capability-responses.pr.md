@@ -4,7 +4,7 @@ The pinned BDS 1.26.51.1 endpoint returns `200 OK` with an empty body to `GET /v
 The official 26.51 client accepts that response, posts its SDP offer, and reaches a playable world.
 The newer transport requires JSON metadata and rejects the same endpoint before sending an offer.
 
-Core now owns the complete HTTP signaling flow used by direct clients and ViaProxy.
+ViaBedrock exposes the shared HTTP signaling implementation from `libs/nethernet` to direct clients and ViaProxy.
 Capability support depends on the response status. It does not require optional server metadata.
 HTTP signaling sends the native `libhttpclient/1.0.0.0` User-Agent, omits `Accept`, and retains optional capability response nonces for login claims.
 SDP answer validation and the transport's identity verification still apply.

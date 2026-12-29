@@ -4,4 +4,4 @@ Advertise two LAN worlds on different ports. Remove one advertisement and verify
 
 ## Local regression coverage
 
-`BedrockLanDiscoveryTest`
+`BedrockLanDiscoveryTest` in `libs/nethernet`

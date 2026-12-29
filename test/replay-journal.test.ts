@@ -75,8 +75,8 @@ describe("private Bedrock packet journals", () => {
       const file = join(directory, "scene.sbr");
       await writeFile(file, bytes);
       await execute("javac", ["-d", directory,
-        join(import.meta.dir, "../src/replay/java/net/pistonmaster/stackanvil/replay/PrivateFiles.java"),
-        join(import.meta.dir, "../src/replay/java/net/pistonmaster/stackanvil/replay/PacketJournal.java"),
+        join(import.meta.dir, "../libs/bedrock-replay/src/main/java/net/pistonmaster/stackanvil/replay/PrivateFiles.java"),
+        join(import.meta.dir, "../libs/bedrock-replay/src/main/java/net/pistonmaster/stackanvil/replay/PacketJournal.java"),
         join(import.meta.dir, "fixtures/LongJournalSelfTest.java")]);
       await execute("java", ["-cp", directory, "net.pistonmaster.stackanvil.replay.LongJournalSelfTest", file]);
     } finally {
@@ -122,8 +122,8 @@ describe("private Bedrock packet journals", () => {
         "}",
       ].join("\n"));
       await execute("javac", ["-d", directory,
-        join(import.meta.dir, "../src/replay/java/net/pistonmaster/stackanvil/replay/PrivateFiles.java"),
-        join(import.meta.dir, "../src/replay/java/net/pistonmaster/stackanvil/replay/PacketJournal.java"),
+        join(import.meta.dir, "../libs/bedrock-replay/src/main/java/net/pistonmaster/stackanvil/replay/PrivateFiles.java"),
+        join(import.meta.dir, "../libs/bedrock-replay/src/main/java/net/pistonmaster/stackanvil/replay/PacketJournal.java"),
         selfTest]);
       const { stdout } = await execute("java", ["-cp", directory, "net.pistonmaster.stackanvil.replay.CeilingJournalSelfTest", file]);
       expect(stdout.trim()).toBe("PASS journal entry ceiling rejects the first extra append and preserves the prefix");

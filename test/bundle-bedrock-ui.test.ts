@@ -7,8 +7,8 @@ import { createHash } from "node:crypto";
 import { builtinAssetsResource } from "../src/bedrock-assets.ts";
 import { inflateRawSync } from "node:zlib";
 import { builtinUiResource, builtinUiManifest, verifyBuiltinUi, verifyBuiltinUiContents, verifyEmbeddedBuiltinUi } from "../src/bedrock-ui.ts";
-import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
-import { xzArchive } from "../src/xz.ts";
+import { assetZip } from "../libs/bedrock-assets/bun/index.ts";
+import { xzArchive } from "../libs/bedrock-assets/bun/xz.ts";
 import { zipEntries } from "../src/zip.ts";
 import { builtinAssetArguments } from "../src/build.ts";
 

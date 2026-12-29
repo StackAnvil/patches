@@ -259,7 +259,14 @@ async function buildPlugin(
   const files = (await readdir(source))
     .filter((name) => name.endsWith(".java"))
     .map((name) => join(source, name));
-  await execute("javac", ["-cp", jar, "-d", classes, ...files]);
+  const library = join(
+    root,
+    "libs/bedrock-replay/src/main/java/net/pistonmaster/stackanvil/replay",
+  );
+  const core = (await readdir(library))
+    .filter((name) => name.endsWith(".java"))
+    .map((name) => join(library, name));
+  await execute("javac", ["-cp", jar, "-d", classes, ...core, ...files]);
   await writeFile(
     join(classes, "viaproxy.yml"),
     "name: StackAnvilRecorder\nauthor: StackAnvil\nversion: 1\nmain: net.pistonmaster.stackanvil.replay.RecordingPlugin\n",
@@ -335,10 +342,19 @@ async function buildFabricRecorder(jar: string, build: string): Promise<string> 
     `${jar}${delimiter}${mixin}`,
     "-d",
     classes,
-    join(root, "src/replay/java/net/pistonmaster/stackanvil/replay/PrivateFiles.java"),
-    join(root, "src/replay/java/net/pistonmaster/stackanvil/replay/PacketJournal.java"),
+    join(
+      root,
+      "libs/bedrock-replay/src/main/java/net/pistonmaster/stackanvil/replay/PrivateFiles.java",
+    ),
+    join(
+      root,
+      "libs/bedrock-replay/src/main/java/net/pistonmaster/stackanvil/replay/PacketJournal.java",
+    ),
     join(root, "src/replay/java/net/pistonmaster/stackanvil/replay/CameraPresetAudit.java"),
-    join(root, "src/replay/java/net/pistonmaster/stackanvil/replay/RecordingConnections.java"),
+    join(
+      root,
+      "libs/bedrock-replay/src/main/java/net/pistonmaster/stackanvil/replay/RecordingConnections.java",
+    ),
     join(root, "src/replay/java/net/pistonmaster/stackanvil/replay/RecordingReadiness.java"),
     join(root, "src/replay/java/net/pistonmaster/stackanvil/replay/NetworkDelay.java"),
     ...files,

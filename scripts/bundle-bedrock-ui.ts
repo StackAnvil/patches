@@ -6,7 +6,7 @@ import {
   assetZip,
   readBedrockArchive,
   ResourcePackManifestSchema,
-} from "./bundle-bedrock-assets.ts";
+} from "../libs/bedrock-assets/bun/index.ts";
 import { parseJson, errorCode } from "../src/guards.ts";
 import { rasterizeMsdfPage } from "./msdf-font.ts";
 import { print } from "../src/output.ts";

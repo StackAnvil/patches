@@ -7,7 +7,7 @@ import {
   assetZip,
   readBedrockArchive,
   ResourcePackManifestSchema,
-} from "./bundle-bedrock-assets.ts";
+} from "../libs/bedrock-assets/bun/index.ts";
 import { applyBedrockUi } from "./bundle-bedrock-ui.ts";
 import {
   oreUiFonts,
@@ -17,7 +17,7 @@ import {
 } from "../src/bedrock-oreui.ts";
 import { parseJson, required, errorCode } from "../src/guards.ts";
 import { print } from "../src/output.ts";
-import { xzArchive } from "../src/xz.ts";
+import { xzArchive } from "../libs/bedrock-assets/bun/xz.ts";
 
 /**
  * Theme images that the data-driven form port draws. The shipped JavaScript names them; the bundle keeps the original

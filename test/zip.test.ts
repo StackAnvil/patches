@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { assetZip } from "../scripts/bundle-bedrock-assets.ts";
+import { assetZip } from "../libs/bedrock-assets/bun/index.ts";
 import { nestedJarLimit, zipEntries } from "../src/zip.ts";
 
 test("uses directory sizes for descriptor entries and rejects malformed directory bounds", () => {
