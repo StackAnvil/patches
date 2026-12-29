@@ -30,6 +30,16 @@ Vanilla Bedrock pattern and material ids equal the Java registry keys,
 so the Java component refers to the registry entries by index. A trim
 whose id has no Java entry keeps only the retained native data.
 
+In 1.26.70.3 the TrimData handler at 0x1479f9870 takes the pattern
+and material vectors at +0x30 and +0x48. Both protocol 2259 schemas
+and a 1.26.71.1 server capture confirm the order. The capture has
+18 patterns and 11 materials, including sentry and gold.
+
+Check list and string lengths before narrowing. A wrapped count could
+silently clear a working registry, and a partial material could throw
+during a refresh. Publish only a complete update. Two empty lists are
+still a valid replacement.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java b/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
 index fe064a1fbfb2fd63711079f7b71a1e0da0d82a76..cc08d2ea1cb07fbd9b07520320db4822790fec19 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/BedrockProtocol.java
@@ -44,10 +54,10 @@ index fe064a1fbfb2fd63711079f7b71a1e0da0d82a76..cc08d2ea1cb07fbd9b07520320db4822
          // Fallback for unhandled packets (Temporary)
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/TrimDataPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/TrimDataPackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a80cb20c8bc5b6508520303229c6870da7d85ea
+index 0000000000000000000000000000000000000000..6724e0ac0d03a6cf727043d6643d2abc4fff5342
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/TrimDataPackets.java
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,87 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -75,6 +85,7 @@ index 0000000000000000000000000000000000000000..5a80cb20c8bc5b6508520303229c6870
 +import net.raphimc.viabedrock.protocol.storage.TrimDataStorage;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +
++import java.nio.charset.StandardCharsets;
 +import java.util.ArrayList;
 +import java.util.List;
 +
@@ -83,26 +94,51 @@ index 0000000000000000000000000000000000000000..5a80cb20c8bc5b6508520303229c6870
 +    public static void register(final BedrockProtocol protocol) {
 +        protocol.registerClientbound(ClientboundBedrockPackets.TRIM_DATA, null, wrapper -> {
 +            wrapper.cancel();
-+            wrapper.user().put(read(Unpooled.wrappedBuffer(wrapper.read(Types.REMAINING_BYTES))));
++            final ByteBuf buffer = Unpooled.wrappedBuffer(wrapper.read(Types.REMAINING_BYTES));
++            final TrimDataStorage registry;
++            try {
++                registry = read(buffer);
++            } catch (IllegalArgumentException | IndexOutOfBoundsException ignored) {
++                // A partial update must not replace the level's last complete registry.
++                return;
++            } finally {
++                buffer.release();
++            }
++            wrapper.user().put(registry);
 +        });
 +    }
 +
-+    /** Protocol 2225 sends the pattern list before the material list; every field is a hashed or plain string. */
++    /** Protocol 2259 sends the pattern list before the material list; every field is a hashed or plain string. */
 +    static TrimDataStorage read(final ByteBuf buffer) {
-+        final int patternCount = BedrockTypes.UNSIGNED_VAR_INT.read(buffer);
++        final int patternCount = readLength(buffer, 2);
 +        final List<TrimDataStorage.Pattern> patterns = new ArrayList<>();
 +        for (int i = 0; i < patternCount; i++) {
-+            final String itemName = BedrockTypes.STRING.read(buffer);
-+            patterns.add(new TrimDataStorage.Pattern(itemName, BedrockTypes.STRING.read(buffer)));
++            final String itemName = readString(buffer);
++            patterns.add(new TrimDataStorage.Pattern(itemName, readString(buffer)));
 +        }
-+        final int materialCount = BedrockTypes.UNSIGNED_VAR_INT.read(buffer);
++        final int materialCount = readLength(buffer, 3);
 +        final List<TrimDataStorage.Material> materials = new ArrayList<>();
 +        for (int i = 0; i < materialCount; i++) {
-+            final String materialId = BedrockTypes.STRING.read(buffer);
-+            final String color = BedrockTypes.STRING.read(buffer);
-+            materials.add(new TrimDataStorage.Material(materialId, color, BedrockTypes.STRING.read(buffer)));
++            final String materialId = readString(buffer);
++            final String color = readString(buffer);
++            materials.add(new TrimDataStorage.Material(materialId, color, readString(buffer)));
 +        }
 +        return new TrimDataStorage(patterns, materials);
++    }
++
++    private static String readString(final ByteBuf buffer) {
++        final int length = readLength(buffer, 1);
++        return buffer.readCharSequence(length, StandardCharsets.UTF_8).toString();
++    }
++
++    private static int readLength(final ByteBuf buffer, final int minimumBytes) {
++        // Each string needs at least its length prefix. Check the unsigned value before narrowing it.
++        final int start = buffer.readerIndex();
++        final long length = BedrockTypes.UNSIGNED_VAR_LONG.readPrimitive(buffer);
++        if (buffer.readerIndex() - start > 5 || length > buffer.readableBytes() / minimumBytes) {
++            throw new IllegalArgumentException("Invalid trim registry length");
++        }
++        return (int) length;
 +    }
 +
 +    private TrimDataPackets() {
@@ -226,10 +262,10 @@ index 0000000000000000000000000000000000000000..d24e7832bbf159302ca93cb54e3fa6ec
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/TrimDataPacketsTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/TrimDataPacketsTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5c86bb4fb425f4d9357fa461b3b2422540382a76
+index 0000000000000000000000000000000000000000..7d83d47c68a55cf1a6b01a3c97a6835f32d19d8c
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/TrimDataPacketsTest.java
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,101 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -249,15 +285,23 @@ index 0000000000000000000000000000000000000000..5c86bb4fb425f4d9357fa461b3b24225
 + */
 +package net.raphimc.viabedrock.protocol.packet;
 +
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 +import io.netty.buffer.ByteBuf;
 +import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.storage.TrimDataStorage;
 +import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
 +
 +import java.nio.charset.StandardCharsets;
 +import java.util.List;
 +
-+import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.*;
 +
 +class TrimDataPacketsTest {
 +
@@ -278,8 +322,42 @@ index 0000000000000000000000000000000000000000..5c86bb4fb425f4d9357fa461b3b24225
 +        final TrimDataStorage data = TrimDataPackets.read(buffer);
 +        assertEquals(List.of(new TrimDataStorage.Pattern("minecraft:coast_armor_trim_smithing_template", "coast")), data.patterns());
 +        assertEquals(2, data.materials().size());
++        assertEquals("§i", data.material("iron").orElseThrow().color());
 +        assertEquals("minecraft:iron_ingot", data.material("iron").orElseThrow().itemName());
 +        assertEquals(0, buffer.readableBytes());
++    }
++
++    @Test
++    void malformedUpdatesPreserveTheRegistryButAnEmptyUpdateClearsIt() throws Exception {
++        final var protocol = mock(BedrockProtocol.class);
++        final var handler = ArgumentCaptor.forClass(PacketHandler.class);
++        TrimDataPackets.register(protocol);
++        verify(protocol).registerClientbound(eq(ClientboundBedrockPackets.TRIM_DATA), isNull(), handler.capture());
++        final var user = mock(UserConnection.class);
++        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class));
++        final var bytes = Unpooled.buffer();
++        try {
++            // The unsigned pattern count does not fit in an int. Narrowing it would read two empty lists.
++            bytes.writeInt(0x80808080).writeByte(16).writeByte(0);
++            handler.getValue().handle(new PacketWrapperImpl(ClientboundBedrockPackets.TRIM_DATA, bytes, user));
++            // The first pattern string length must not wrap to zero either.
++            bytes.writeByte(1).writeInt(0x80808080).writeByte(16).writeShort(0);
++            handler.getValue().handle(new PacketWrapperImpl(ClientboundBedrockPackets.TRIM_DATA, bytes, user));
++            bytes.writeByte(0).writeByte(1);
++            string(bytes, "gold");
++            string(bytes, "§p");
++            handler.getValue().handle(new PacketWrapperImpl(ClientboundBedrockPackets.TRIM_DATA, bytes, user));
++            verify(user, never()).put(any(TrimDataStorage.class));
++
++            bytes.writeShort(0);
++            handler.getValue().handle(new PacketWrapperImpl(ClientboundBedrockPackets.TRIM_DATA, bytes, user));
++            final var registry = ArgumentCaptor.forClass(TrimDataStorage.class);
++            verify(user).put(registry.capture());
++            assertTrue(registry.getValue().patterns().isEmpty());
++            assertTrue(registry.getValue().materials().isEmpty());
++        } finally {
++            bytes.release();
++        }
 +    }
 +
 +    private static void string(final ByteBuf buffer, final String value) {
