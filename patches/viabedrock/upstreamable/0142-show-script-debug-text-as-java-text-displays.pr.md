@@ -25,6 +25,7 @@ Line geometry follows the native 1.26.60.5 builders, established with REA and li
 - **Lines** are one pixel wide, depth tested and opaque.
 
 ## Validation
+- On Bedrock 1.26.70.3 and Java 26.4.1, two eight-stage fixtures checked line visibility, color, endpoint changes, dimension changes and repeated IDs. The Java client previously kept removed lines in three stages. Both clients now agree on the visible lines in all 16 stages. The clients used different fields of view.
 
 - `PrimitiveShapeGeometryTest` compares every shape type with the output of its native builder, run under emulation with the same inputs.
 - `PrimitiveShapeTrackerTest` parses four entries that BDS sent to the native client: a removal, a text, a box and an arrow. It also parses a captured 3 by 1 cylinder. It checks the parsed box bound and arrow head fields, the line message round trip, the anchor offset, the colors, the see-through flag and the yaw direction.

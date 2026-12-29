@@ -7,12 +7,31 @@ Translate PrimitiveShapesPacket (328) from the Bedrock script debug
 utilities. Use Java text displays for labels and send line lists to clients
 that register the shape channel. Apply updates and removals by network ID.
 
+Protocol 2259 PrimitiveShapeDataPayload makes location optional.
+Compare nullable locations when updating a label. On Bedrock 1.26.70.3
+the client applies each record by network ID at 0x147b36c90. Missing
+types remove existing entries, while the factory at 0x146c67850 rejects
+types above 9. Skip unknown types after reading their payload so they
+cannot turn into removals.
+
+Bound the count by the minimum encoded record size before allocating.
+Reject malformed batches before changing the tracker. A local replay
+previously disconnected at a truncated removal. It now continues
+through incomplete lists, extra bytes and invalid payloads.
+
+Line and text update routines 0x14e7ecf30 and 0x14e7f36a0 retain
+properties omitted by the next record. Keep the existing expiry
+deadline unless a new lifetime is supplied. Queue the latest visible
+line per ID and withdraw pending additions on removal or loss of
+visibility. The custom channel sends removals before additions, so
+sending both for a final removal used to restore a stale line.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShape.java b/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShape.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fb45c6e8d1ad08d490dbcb9dacdcfba335bec38e
+index 0000000000000000000000000000000000000000..f42e989bf0480eb2f833f0d80530a1fc5239dd2d
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/api/model/PrimitiveShape.java
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,196 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -55,9 +74,19 @@ index 0000000000000000000000000000000000000000..fb45c6e8d1ad08d490dbcb9dacdcfba3
 +
 +    public static List<PrimitiveShape> readList(final ByteBuf buffer) {
 +        final int count = BedrockTypes.UNSIGNED_VAR_INT.read(buffer);
++        // Each entry needs an ID, nine presence flags and a payload tag, even for removals.
++        if (count < 0 || count > buffer.readableBytes() / 11) {
++            throw new IllegalArgumentException("Invalid primitive shape count: " + count);
++        }
 +        final List<PrimitiveShape> shapes = new ArrayList<>(count);
 +        for (int i = 0; i < count; i++) {
-+            shapes.add(read(buffer));
++            final PrimitiveShape shape = read(buffer);
++            if (shape != null) {
++                shapes.add(shape);
++            }
++        }
++        if (buffer.isReadable()) {
++            throw new IllegalArgumentException("Trailing primitive shape data");
 +        }
 +        return shapes;
 +    }
@@ -74,7 +103,11 @@ index 0000000000000000000000000000000000000000..fb45c6e8d1ad08d490dbcb9dacdcfba3
 +        final Integer dimension = optional(buffer, BedrockTypes.VAR_INT);
 +        final Long attachedEntity = optional(buffer, BedrockTypes.VAR_LONG);
 +        final Data data = readExtraData(buffer);
-+        return new PrimitiveShape(networkId, type == null ? null : ScriptModuleMinecraft_ScriptPrimitiveShapeType.getByValue(type),
++        final var shapeType = type == null ? null : ScriptModuleMinecraft_ScriptPrimitiveShapeType.getByValue(type);
++        if (type != null && shapeType == null) {
++            return null;
++        }
++        return new PrimitiveShape(networkId, shapeType,
 +                location, scale, rotation, timeLeft, maxRenderDistance, color, dimension, attachedEntity, data);
 +    }
 +
@@ -128,6 +161,23 @@ index 0000000000000000000000000000000000000000..fb45c6e8d1ad08d490dbcb9dacdcfba3
 +
 +    private static <T> T optional(final ByteBuf buffer, final Type<T> type) {
 +        return buffer.readBoolean() ? type.read(buffer) : null;
++    }
++
++    /** Omitted properties leave a live shape unchanged. A missing lifetime must not restart its timer. */
++    public PrimitiveShape merge(final PrimitiveShape previous) {
++        if (previous == null || this.removal() || this.type != previous.type || this.networkId != previous.networkId) {
++            return this;
++        }
++        return new PrimitiveShape(this.networkId, this.type,
++                this.location != null ? this.location : previous.location,
++                this.scale != null ? this.scale : previous.scale,
++                this.rotation != null ? this.rotation : previous.rotation,
++                this.timeLeft,
++                this.maxRenderDistance != null ? this.maxRenderDistance : previous.maxRenderDistance,
++                this.color != null ? this.color : previous.color,
++                this.dimension != null ? this.dimension : previous.dimension,
++                this.attachedEntity != null ? this.attachedEntity : previous.attachedEntity,
++                this.data != null ? this.data : previous.data);
 +    }
 +
 +    public boolean removal() {
@@ -669,10 +719,10 @@ index 66625dc4a03a5c36b9690a2d07d1db355fdd9908..13ea2e2a7f393d65c25b42807c995da5
      PLAYER_LOCATION(MinecraftPacketIds.PlayerLocation.getValue()),
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/PrimitiveShapePackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/PrimitiveShapePackets.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..359e2088508f8ce32db9d433c7553943e2643901
+index 0000000000000000000000000000000000000000..e65e6b10d50bec70369164b38ab72fdbb557ef1d
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/PrimitiveShapePackets.java
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,50 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -699,6 +749,8 @@ index 0000000000000000000000000000000000000000..359e2088508f8ce32db9d433c7553943
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.storage.PrimitiveShapeTracker;
 +
++import java.util.List;
++
 +public final class PrimitiveShapePackets {
 +
 +    private PrimitiveShapePackets() {
@@ -708,11 +760,15 @@ index 0000000000000000000000000000000000000000..359e2088508f8ce32db9d433c7553943
 +        protocol.registerClientbound(ClientboundBedrockPackets.PRIMITIVE_SHAPES, null, wrapper -> {
 +            wrapper.cancel();
 +            final var input = Unpooled.wrappedBuffer(wrapper.read(Types.REMAINING_BYTES));
++            final List<PrimitiveShape> shapes;
 +            try {
-+                wrapper.user().get(PrimitiveShapeTracker.class).apply(PrimitiveShape.readList(input));
++                shapes = PrimitiveShape.readList(input);
++            } catch (final IllegalArgumentException | IndexOutOfBoundsException malformed) {
++                return;
 +            } finally {
 +                input.release();
 +            }
++            wrapper.user().get(PrimitiveShapeTracker.class).apply(shapes);
 +        });
 +    }
 +
@@ -744,10 +800,10 @@ index d9b1754c3bd7413744576ece7daa1bb0c0d2eaa9..e0a702b3a9da5c9843a4688b0d1566f7
      public Entity getEntityByRid(final long runtimeId) {
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTracker.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..d36842ead2bfb03708906f2ba5fe25c4e5fac784
+index 0000000000000000000000000000000000000000..e5cff9695073cb18b765f580a7aa95b4f574c025
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTracker.java
-@@ -0,0 +1,381 @@
+@@ -0,0 +1,395 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -796,7 +852,9 @@ index 0000000000000000000000000000000000000000..d36842ead2bfb03708906f2ba5fe25c4
 +import net.raphimc.viabedrock.protocol.model.Position3f;
 +
 +import java.util.ArrayList;
++import java.util.LinkedHashMap;
 +import java.util.List;
++import java.util.Map;
 +import java.util.Objects;
 +import java.util.UUID;
 +import java.util.concurrent.TimeUnit;
@@ -820,7 +878,7 @@ index 0000000000000000000000000000000000000000..d36842ead2bfb03708906f2ba5fe25c4
 +    private final Long2ObjectMap<ShownText> texts = new Long2ObjectOpenHashMap<>();
 +    private final Long2ObjectMap<LineShape> lineShapes = new Long2ObjectOpenHashMap<>();
 +    private final LongArrayList removedLines = new LongArrayList();
-+    private final List<PrimitiveShapesMessage.Shape> shownLines = new ArrayList<>();
++    private final Map<Long, PrimitiveShapesMessage.Shape> shownLines = new LinkedHashMap<>();
 +    private boolean clearLines;
 +
 +    public PrimitiveShapeTracker(final UserConnection user) {
@@ -828,7 +886,10 @@ index 0000000000000000000000000000000000000000..d36842ead2bfb03708906f2ba5fe25c4
 +    }
 +
 +    public void apply(final List<PrimitiveShape> shapes) {
-+        for (PrimitiveShape shape : shapes) {
++        for (PrimitiveShape update : shapes) {
++            final ShownText text = this.texts.get(update.networkId());
++            final LineShape line = this.lineShapes.get(update.networkId());
++            final PrimitiveShape shape = update.merge(text != null ? text.shape : line != null ? line.shape : null);
 +            this.applyLines(shape);
 +            if (shape.removal() || shape.type() != ScriptModuleMinecraft_ScriptPrimitiveShapeType.Text || shape.text() == null) {
 +                final ShownText removed = this.texts.remove(shape.networkId());
@@ -839,10 +900,12 @@ index 0000000000000000000000000000000000000000..d36842ead2bfb03708906f2ba5fe25c4
 +            }
 +
 +            final ShownText shown = this.texts.computeIfAbsent(shape.networkId(), id -> new ShownText());
-+            final boolean moved = shown.shape == null || !shown.shape.location().equals(shape.location())
++            final boolean moved = shown.shape == null || !Objects.equals(shown.shape.location(), shape.location())
 +                    || !Objects.equals(shown.shape.attachedEntity(), shape.attachedEntity());
++            if (shown.shape == null || shape.timeLeft() != null) {
++                shown.expiresAt = expiry(shape);
++            }
 +            shown.shape = shape;
-+            shown.expiresAt = expiry(shape);
 +            if (shown.javaId != -1 && moved) {
 +                this.despawn(shown);
 +            }
@@ -856,20 +919,21 @@ index 0000000000000000000000000000000000000000..d36842ead2bfb03708906f2ba5fe25c4
 +        if (!lines) {
 +            final LineShape removed = this.lineShapes.remove(shape.networkId());
 +            if (removed != null && removed.sent) {
-+                this.removedLines.add(shape.networkId());
++                this.withdrawLine(shape.networkId());
 +            }
 +            return;
 +        }
 +        final LineShape lineShape = this.lineShapes.computeIfAbsent(shape.networkId(), id -> new LineShape());
++        if (lineShape.shape == null || lineShape.shape.type() != shape.type() || shape.timeLeft() != null) {
++            lineShape.expiresAt = expiry(shape);
++        }
 +        lineShape.shape = shape;
 +        lineShape.lines = PrimitiveShapeGeometry.lines(shape);
-+        lineShape.expiresAt = expiry(shape);
-+        lineShape.sent = false;
-+        this.refreshLines(shape.networkId(), lineShape);
++        this.refreshLines(shape.networkId(), lineShape, true);
 +    }
 +
 +    /** Sends the shape when it becomes visible and withdraws it when it stops being visible. */
-+    private void refreshLines(final long id, final LineShape lineShape) {
++    private void refreshLines(final long id, final LineShape lineShape, final boolean changed) {
 +        final ChannelStorage channels = this.user().get(ChannelStorage.class);
 +        final EntityTracker entityTracker = this.user().get(EntityTracker.class);
 +        final ChunkTracker chunkTracker = this.user().get(ChunkTracker.class);
@@ -882,13 +946,13 @@ index 0000000000000000000000000000000000000000..d36842ead2bfb03708906f2ba5fe25c4
 +            visible = attached != null;
 +        }
 +        final int attachedJavaId = attached == null ? -1 : attached.javaId();
-+        if (visible && (!lineShape.sent || lineShape.attachedJavaId != attachedJavaId)) {
++        if (visible && (changed || !lineShape.sent || lineShape.attachedJavaId != attachedJavaId)) {
 +            lineShape.sent = true;
 +            lineShape.attachedJavaId = attachedJavaId;
-+            this.shownLines.add(lineMessage(id, shape, attachedJavaId, lineShape.lines));
++            this.shownLines.put(id, lineMessage(id, shape, attachedJavaId, lineShape.lines));
 +        } else if (!visible && lineShape.sent) {
 +            lineShape.sent = false;
-+            this.removedLines.add(id);
++            this.withdrawLine(id);
 +        }
 +    }
 +
@@ -900,6 +964,12 @@ index 0000000000000000000000000000000000000000..d36842ead2bfb03708906f2ba5fe25c4
 +        return new PrimitiveShapesMessage.Shape(id, attachedJavaId, location.x(), location.y(), location.z(), color, maxRenderDistance, lines);
 +    }
 +
++    private void withdrawLine(final long id) {
++        // The channel applies removals before additions. Do not send an earlier addition after its removal.
++        this.shownLines.remove(id);
++        this.removedLines.add(id);
++    }
++
 +    private void sendLines() {
 +        if (!this.clearLines && this.removedLines.isEmpty() && this.shownLines.isEmpty()) {
 +            return;
@@ -908,7 +978,7 @@ index 0000000000000000000000000000000000000000..d36842ead2bfb03708906f2ba5fe25c4
 +        if (channels != null && channels.hasChannel(PrimitiveShapesMessage.CHANNEL)) {
 +            final PacketWrapper message = PacketWrapper.create(ClientboundPackets26_4.CUSTOM_PAYLOAD, this.user());
 +            message.write(Types.STRING, PrimitiveShapesMessage.CHANNEL);
-+            message.write(PrimitiveShapesMessage.TYPE, new PrimitiveShapesMessage(this.clearLines, this.removedLines.toLongArray(), this.shownLines));
++            message.write(PrimitiveShapesMessage.TYPE, new PrimitiveShapesMessage(this.clearLines, this.removedLines.toLongArray(), List.copyOf(this.shownLines.values())));
 +            message.send(BedrockProtocol.class);
 +        }
 +        this.clearLines = false;
@@ -943,7 +1013,7 @@ index 0000000000000000000000000000000000000000..d36842ead2bfb03708906f2ba5fe25c4
 +                    this.removedLines.add(entry.getLongKey());
 +                }
 +            } else {
-+                this.refreshLines(entry.getLongKey(), entry.getValue());
++                this.refreshLines(entry.getLongKey(), entry.getValue(), false);
 +            }
 +        }
 +        this.sendLines();
@@ -1276,10 +1346,10 @@ index 0000000000000000000000000000000000000000..69516c79911801abd5c51a6ef338ea5d
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTrackerTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..272d00f7dd52dde0bd03c1b5bbefbb74c8f79ced
+index 0000000000000000000000000000000000000000..657fa4e252f8456631a075895078fcc0bd85aca1
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/PrimitiveShapeTrackerTest.java
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,222 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1342,6 +1412,48 @@ index 0000000000000000000000000000000000000000..272d00f7dd52dde0bd03c1b5bbefbb74
 +    @BeforeAll
 +    static void initializeStructuredDataKeys() throws Exception {
 +        Class.forName("com.viaversion.viaversion.api.minecraft.data.StructuredDataKey");
++    }
++
++    @Test
++    void skipsUnknownShapeTypesWithoutRemovingTheExistingShape() {
++        final ByteBuf buffer = Unpooled.buffer();
++        try {
++            buffer.writeByte(2);
++            buffer.writeByte(7).writeBoolean(true).writeByte(255).writeZero(9);
++            buffer.writeByte(8).writeZero(10);
++            final var shapes = PrimitiveShape.readList(buffer);
++            assertEquals(1, shapes.size());
++            assertEquals(8L, shapes.getFirst().networkId());
++            assertTrue(shapes.getFirst().removal());
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void rejectsIncompleteOrTrailingShapeDataBeforeApplyingRemovals() {
++        final ByteBuf buffer = Unpooled.buffer();
++        try {
++            buffer.writeByte(2).writeByte(7).writeZero(10);
++            assertThrows(IllegalArgumentException.class, () -> PrimitiveShape.readList(buffer));
++            buffer.clear().writeByte(1).writeByte(7).writeZero(10).writeByte(1);
++            assertThrows(IllegalArgumentException.class, () -> PrimitiveShape.readList(buffer));
++        } finally {
++            buffer.release();
++        }
++    }
++
++    @Test
++    void movingOneLineKeepsItsEndpointAndColorWithoutRenewingItsLifetime() {
++        final var type = ScriptModuleMinecraft_ScriptPrimitiveShapeType.Line;
++        final var line = new PrimitiveShape(7L, type, new Position3f(1, 2, 3), 1F, null, 2F, 16F,
++                0xFF123456, 1, null, new PrimitiveShape.Line(new Position3f(4, 2, 3)));
++        final var update = new PrimitiveShape(7L, type, new Position3f(3, 2, 3), null, null, null, null, null, null, null, null);
++        final var moved = update.merge(line);
++        assertArrayEquals(new float[]{0, 0, 0, 1, 0, 0}, PrimitiveShapeGeometry.lines(moved));
++        assertEquals(0xFF123456, moved.color());
++        assertFalse(moved.visibleIn(0));
++        assertNull(moved.timeLeft());
 +    }
 +
 +    @Test
