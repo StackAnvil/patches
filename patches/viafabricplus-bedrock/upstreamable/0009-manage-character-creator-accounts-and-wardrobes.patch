@@ -12,6 +12,17 @@ Creator.
 Use the active account for purchases and emote selection so a stale callback
 cannot change another profile.
 
+In Bedrock 1.26.70.3 the EmoteList handler at 0x1479d6320 walks the
+piece IDs without consulting the actor ID. It calls 0x14746ce10 to
+prepare missing assets. Emote independently resolves a remote player
+at 0x1479d69c0. Player slot +0x670 (0x147a53f80) can request an
+uncached emote through the same loader without checking a prior list.
+
+Use both the direct provider and proxy list to warm the built-in
+cache. Keep remote downloads on demand so an advertisement alone
+cannot initiate marketplace requests. A stale or empty advertisement
+can no longer suppress playback for a returning profile.
+
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
 index 0d52ee882d559adf59bc4752e14c5076c6a7a2d4..650b991c43fe064b6016edf230e3c90b7112b825 100644
 --- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
@@ -218,10 +229,10 @@ index 36402b334c2e92c575e4ce7d5ab52f54e8be2338..0190cf70e9d0c5f00b8d869d66ff2004
      static String format(final String template, final String player) {
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2c92716962274bdc2d56f1abdcb079823f658e03
+index 0000000000000000000000000000000000000000..4de2ccb198d7ac6c8429ab490429caf7c806acf5
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmotePlayback.java
-@@ -0,0 +1,583 @@
+@@ -0,0 +1,585 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -292,7 +303,6 @@ index 0000000000000000000000000000000000000000..2c92716962274bdc2d56f1abdcb07982
 +    private static final Map<UUID, Playing> PLAYING = new HashMap<>();
 +    private static final Map<UUID, BedrockCharacterProfiles.WardrobeItem> ITEMS = new HashMap<>();
 +    private static final Map<UUID, CompletableFuture<BedrockEmotes.Emote>> ASSETS = new LinkedHashMap<>();
-+    private static final Map<UUID, List<UUID>> AVAILABLE = new HashMap<>();
 +    private static final Map<UUID, String> NATIVE_NAMES = new HashMap<>();
 +    private static final Map<UUID, Long> REQUESTS = new HashMap<>();
 +    private static final Map<UUID, BedrockEmoteMessages.Repeat> ANNOUNCEMENTS = new HashMap<>();
@@ -334,7 +344,7 @@ index 0000000000000000000000000000000000000000..2c92716962274bdc2d56f1abdcb07982
 +                    switch (payload.message()) {
 +                        case NativeEmotePayload.Play play -> queue(new Pending(listener.getConnection(), null,
 +                                play.player(), play.emote(), System.nanoTime(), play.ticks(), play.flags()));
-+                        case NativeEmotePayload.Available available -> AVAILABLE.put(available.player(), available.emotes());
++                        case NativeEmotePayload.Available available -> preload(available.emotes());
 +                    }
 +                }));
 +        });
@@ -374,7 +384,6 @@ index 0000000000000000000000000000000000000000..2c92716962274bdc2d56f1abdcb07982
 +        BedrockSoundPlayback.stop();
 +        BedrockParticlePlayback.stop();
 +        PLAYING.clear();
-+        AVAILABLE.clear();
 +        NATIVE_NAMES.clear();
 +        REQUESTS.clear();
 +        ANNOUNCEMENTS.clear();
@@ -660,8 +669,6 @@ index 0000000000000000000000000000000000000000..2c92716962274bdc2d56f1abdcb07982
 +
 +    private static void receive(final Pending pending) {
 +        if (pending.owner() != networkConnection || pending.user() != null && pending.user() != connection) return;
-+        final var advertised = AVAILABLE.get(pending.player());
-+        if (advertised != null && !advertised.contains(pending.emote())) return;
 +        final var local = Minecraft.getInstance().player;
 +        if (local != null && local.getUUID().equals(pending.player())) return;
 +        final long request = generation;
@@ -734,11 +741,17 @@ index 0000000000000000000000000000000000000000..2c92716962274bdc2d56f1abdcb07982
 +        minecraft.gui.chatListener().handleSystemMessage(component, false);
 +    }
 +
-+    public static void available(
-+            final UserConnection user, final UUID player, final UUID[] emotes) {
++    public static void available(final UserConnection user, final UUID[] emotes) {
 +        synchronizeConnection();
 +        if (user != connection || networkConnection == null) return;
-+        AVAILABLE.put(player, List.of(emotes));
++        preload(List.of(emotes));
++    }
++
++    private static void preload(final List<UUID> emotes) {
++        // EmoteList is a preload hint. Only an actual play request should trigger a remote download.
++        for (final UUID id : emotes) {
++            if (BedrockEmotes.isBuiltin(id.toString())) ASSETS.computeIfAbsent(id, BedrockEmotes::loadBuiltin);
++        }
 +    }
 +
 +    public static void start(
@@ -1185,7 +1198,7 @@ index 0000000000000000000000000000000000000000..e1631695dd2a369ee087cf786fc8d5d2
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/ViaFabricPlusEmoteProvider.java b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/ViaFabricPlusEmoteProvider.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..5f039bae30fed86e12e95a55dc46e84eee90ea03
+index 0000000000000000000000000000000000000000..afe868c57c6dbcd2908076b68ae6ba3400870e6c
 --- /dev/null
 +++ b/src/main/java/com/viaversion/viafabricplus/bedrock/appearance/ViaFabricPlusEmoteProvider.java
 @@ -0,0 +1,56 @@
@@ -1242,7 +1255,7 @@ index 0000000000000000000000000000000000000000..5f039bae30fed86e12e95a55dc46e84e
 +    @Override
 +    public void setAvailable(final UserConnection user, final UUID player, final UUID[] emotes) {
 +        final UUID[] copy = emotes.clone();
-+        Minecraft.getInstance().execute(() -> BedrockEmotePlayback.available(user, player, copy));
++        Minecraft.getInstance().execute(() -> BedrockEmotePlayback.available(user, copy));
 +    }
 +}
 diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinAvatarAnimationRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/injection/mixin/features/render/MixinAvatarAnimationRenderer.java
@@ -8023,10 +8036,10 @@ index 0000000000000000000000000000000000000000..630267394a3dec80895516839cefcf1d
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteChannelLifecycleTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteChannelLifecycleTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..0f8e4e758aa1031980324d47da33c0d518b2559a
+index 0000000000000000000000000000000000000000..f2cdcda66fb1b26b6e26c4cc011b8d5ace964fa8
 --- /dev/null
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/appearance/BedrockEmoteChannelLifecycleTest.java
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,141 @@
 +/*
 + * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
 + * Copyright (C) 2021-2026 the original authors
@@ -8051,14 +8064,18 @@ index 0000000000000000000000000000000000000000..0f8e4e758aa1031980324d47da33c0d5
 +package com.viaversion.viafabricplus.bedrock.appearance;
 +
 +import com.google.gson.JsonParser;
++import com.viaversion.viafabricplus.ViaFabricPlus;
++import com.viaversion.viaversion.api.connection.UserConnection;
 +import java.util.List;
 +import java.util.Map;
 +import java.util.UUID;
++import java.util.concurrent.CompletableFuture;
 +import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 +import net.minecraft.SharedConstants;
 +import net.minecraft.client.Minecraft;
 +import net.minecraft.client.multiplayer.ClientPacketListener;
 +import net.minecraft.client.player.LocalPlayer;
++import net.minecraft.network.Connection;
 +import net.minecraft.server.Bootstrap;
 +import net.minecraft.world.phys.Vec3;
 +import org.junit.jupiter.api.BeforeAll;
@@ -8113,6 +8130,45 @@ index 0000000000000000000000000000000000000000..0f8e4e758aa1031980324d47da33c0d5
 +            for (final UUID player : List.of(local, remote)) {
 +                BedrockEmotePlayback.sample(player, Vec3.ZERO, Map.of(), false, _ -> {}, _ -> {});
 +                BedrockEmotePlayback.sample(player, new Vec3(1, 0, 0), Map.of(), false, _ -> {}, _ -> {});
++            }
++        }
++    }
++
++    @Test
++    void emoteHintsWarmLocalAssetsWithoutBlockingLaterUnlistedPlayback() throws Exception {
++        final var client = mock(Minecraft.class);
++        final var listener = mock(ClientPacketListener.class);
++        when(client.getConnection()).thenReturn(listener);
++        when(listener.getConnection()).thenReturn(mock(Connection.class));
++        doAnswer(call -> {
++            call.<Runnable>getArgument(0).run();
++            return null;
++        }).when(client).execute(any(Runnable.class));
++        final UUID remote = UUID.randomUUID(), hinted = UUID.randomUUID(), played = UUID.randomUUID();
++        final var animation = BedrockBoneAnimation.parse(JsonParser.parseString("""
++                {"loop":true,"animation_length":10,"bones":{"root":{"position":[0,1,0]}}}
++                """).getAsJsonObject());
++        final var emote = new BedrockEmotes.Emote(played, animation, BedrockEmoteMessages.read(Map.of()));
++        try (final var minecraft = mockStatic(Minecraft.class);
++             final var via = mockStatic(ViaFabricPlus.class, RETURNS_DEEP_STUBS);
++             final var assets = mockStatic(BedrockEmotes.class);
++             final var particles = mockStatic(BedrockParticlePlayback.class);
++             final var sounds = mockStatic(BedrockSoundPlayback.class)) {
++            minecraft.when(Minecraft::getInstance).thenReturn(client);
++            final UserConnection user = ViaFabricPlus.api().userConnection();
++            assets.when(() -> BedrockEmotes.isBuiltin(hinted.toString())).thenReturn(true);
++            assets.when(() -> BedrockEmotes.isBuiltin(played.toString())).thenReturn(true);
++            assets.when(() -> BedrockEmotes.loadBuiltin(hinted)).thenReturn(CompletableFuture.completedFuture(emote));
++            assets.when(() -> BedrockEmotes.loadBuiltin(played)).thenReturn(CompletableFuture.completedFuture(emote));
++            try {
++                BedrockEmotePlayback.available(user, new UUID[]{hinted, hinted, UUID.randomUUID()});
++                assertFalse(BedrockEmotePlayback.playing(remote));
++                BedrockEmotePlayback.receive(user, remote, played, 20, 2);
++                assertTrue(BedrockEmotePlayback.playing(remote));
++                assets.verify(() -> BedrockEmotes.loadBuiltin(hinted), times(1));
++            } finally {
++                when(client.getConnection()).thenReturn(null);
++                BedrockEmotePlayback.available(user, new UUID[0]);
 +            }
 +        }
 +    }
