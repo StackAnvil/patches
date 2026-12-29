@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:15:06 +0100
+Subject: [PATCH] feat(render): bind agent animation cues to actor playback
+
+Bedrock 1.26.70.3 at 0x143770680 binds agent.anim_state, swinganimationtick and swinganimationduration. The resource controller enters the arm swing at state 2 and the shrug at state 3, then returns to movement at state 1.
+
+Apply cues only to the same live actor instance, age them independently of rendering and clear them on session changes. Keep these variables out of other custom actor graphs.
+
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+index ca6cfa2e00c84fc3b79902d25cc8c6e751fdebaf..f74d0b6a8d6125f3d6193589c8c7d58e4b97955c 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/ViaFabricPlusBedrock.java
+@@ -65,6 +65,7 @@ import com.viaversion.viafabricplus.bedrock.render.NativeFishingEventPayload;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockFishingFeedback;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockProjectileOwners;
+ import com.viaversion.viafabricplus.bedrock.render.NativeAnimationPayload;
++import com.viaversion.viafabricplus.bedrock.render.NativeAgentAnimationPayload;
+ import com.viaversion.viafabricplus.bedrock.render.NativeKineticHitPayload;
+ import com.viaversion.viafabricplus.bedrock.render.BedrockActorState;
+ import com.viaversion.viafabricplus.bedrock.render.CustomEntityRenderStore;
+@@ -274,6 +275,11 @@ public final class ViaFabricPlusBedrock implements ViaFabricPlusEntrypoint {
+         ClientPlayConnectionEvents.INIT.register((listener, client) ->
+             ClientPlayNetworking.registerReceiver(NativeKineticHitPayload.TYPE,
+                 (payload, context) -> BedrockActorState.accept(listener.getConnection(), payload.message())));
++        OptionalPayload.register(NativeAgentAnimationPayload.TYPE, NativeAgentAnimationPayload.CODEC,
++                NativeAgentAnimationPayload.class, FeelFeature.NATIVE_ANIMATIONS::enabled);
++        FeelFeature.NATIVE_ANIMATIONS.onInit((listener, client) ->
++            ClientPlayNetworking.registerReceiver(NativeAgentAnimationPayload.TYPE,
++                (payload, context) -> BedrockActorState.accept(listener.getConnection(), payload.message())));
+         OptionalPayload.register(NativeAnimationPayload.TYPE, NativeAnimationPayload.CODEC,
+                 NativeAnimationPayload.class, FeelFeature.NATIVE_ANIMATIONS::enabled);
+         FeelFeature.NATIVE_ANIMATIONS.onInit((listener, client) ->
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java
+index aaa36e702be8cdaba0a278f1b197697ce2af3ec2..2d6b4d95f7386d73251c62c1098a40f54086fb43 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorState.java
+@@ -28,6 +28,7 @@ import com.viaversion.viafabricplus.bedrock.appearance.BedrockItemMetadata;
+ import net.minecraft.client.Minecraft;
+ import net.minecraft.core.component.DataComponents;
+ import net.minecraft.world.entity.player.Player;
++import net.raphimc.viabedrock.api.model.NativeAgentAnimation;
+ import net.raphimc.viabedrock.api.model.NativeKineticHit;
+ import net.minecraft.network.Connection;
+ import net.raphimc.viabedrock.api.model.NativeActorMessage;
+@@ -41,6 +42,7 @@ import net.raphimc.viabedrock.api.model.NativeAnimationControllers;
+ import net.raphimc.viabedrock.api.model.NativeAnimationMessage;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ 
++import java.util.HashMap;
+ import java.util.Map;
+ import java.util.UUID;
+ import java.util.WeakHashMap;
+@@ -50,6 +52,7 @@ import java.util.function.Consumer;
+ public final class BedrockActorState {
+     private static final NativeActorStates ACTORS = new NativeActorStates();
+     private static final Map<Player, KineticHit> KINETIC_HITS = new WeakHashMap<>();
++    private static final Map<UUID, AgentCue> AGENT_CUES = new HashMap<>();
+     private static volatile long generation;
+     private static boolean uniqueIdsAvailable;
+ 
+@@ -95,6 +98,40 @@ public final class BedrockActorState {
+ 
+     public static NativeActorBoundsMessage bounds(final UUID uuid) { return ACTORS.bounds(uuid); }
+ 
++    public static void accept(final Connection connection, final NativeAgentAnimation message) {
++        accept(connection, ignored -> applyAgentCue(message));
++    }
++
++    static void applyAgentCue(final NativeAgentAnimation message) {
++        final var actor = ACTORS.getByRuntimeId(message.runtimeId());
++        if (actor == null || !actor.lifetime().equals(message.lifetime()) || !"minecraft:agent".equals(actor.identifier())) return;
++        if (message.duration() == 0) AGENT_CUES.remove(actor.lifetime());
++        else AGENT_CUES.put(actor.lifetime(), new AgentCue(message));
++    }
++
++    static Map<String, Float> agentVariables(final NativeActorMessage.Snapshot actor) {
++        if (actor == null || !"minecraft:agent".equals(actor.identifier())) return Map.of();
++        final AgentCue cue = AGENT_CUES.get(actor.lifetime());
++        return Map.of("agent.anim_state", cue == null ? 1F : cue.message.shrug() ? 3F : 2F,
++                "agent.swinganimationtick", cue == null ? 0F : (float) cue.remaining,
++                "agent.swinganimationduration", cue == null ? 6F : (float) cue.message.swingTicks());
++    }
++
++    private static final class AgentCue {
++        private final NativeAgentAnimation message;
++        private int remaining;
++
++        private AgentCue(final NativeAgentAnimation message) {
++            this.message = message;
++            this.remaining = message.duration();
++        }
++
++        private boolean expired() {
++            final var actor = ACTORS.getByRuntimeId(this.message.runtimeId());
++            return actor == null || !actor.lifetime().equals(this.message.lifetime()) || --this.remaining <= 0;
++        }
++    }
++
+     public static void accept(final Connection connection, final NativeKineticHit message) {
+         accept(connection, localPlayer -> {
+             final var actor = ACTORS.getByRuntimeId(message.runtimeId());
+@@ -193,6 +230,7 @@ public final class BedrockActorState {
+ 
+     public static void tick() {
+         ACTORS.tick();
++        AGENT_CUES.values().removeIf(AgentCue::expired);
+     }
+ 
+     public static float shieldBlockingBob(final UUID uuid, final float frameAlpha) {
+@@ -209,6 +247,7 @@ public final class BedrockActorState {
+         generation++;
+         ACTORS.clear();
+         KINETIC_HITS.clear();
++        AGENT_CUES.clear();
+         uniqueIdsAvailable = false;
+     }
+ }
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java
+index 8c2758104fd3b1019b107737907ce4653c84ba68..04f665b87823932c3e994497f0b5c2e25ff26ccd 100644
+--- a/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/BedrockEntityRenderer.java
+@@ -427,7 +427,7 @@ public final class BedrockEntityRenderer extends EntityRenderer<Interaction, Ent
+         actor.scale = state.scale;
+         actor.playback.commands(BedrockActorState.animations(state.actor.getUUID()));
+         actor.playback.prepareCommands();
+-        return new Sample(actor.playback, state.ageInTicks / 20F, new BedrockActorAnimation.Frame(queries, Map.of()),
++        return new Sample(actor.playback, state.ageInTicks / 20F, new BedrockActorAnimation.Frame(queries, BedrockActorState.agentVariables(state.nativeState)),
+                 !Minecraft.getInstance().isPaused(), state.offscreen);
+     }
+ 
+diff --git a/src/main/java/com/viaversion/viafabricplus/bedrock/render/NativeAgentAnimationPayload.java b/src/main/java/com/viaversion/viafabricplus/bedrock/render/NativeAgentAnimationPayload.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bba75776ec821dcefcd8b0db55d274fd71b53261
+--- /dev/null
++++ b/src/main/java/com/viaversion/viafabricplus/bedrock/render/NativeAgentAnimationPayload.java
+@@ -0,0 +1,40 @@
++/*
++ * This file is part of ViaFabricPlus Bedrock - https://github.com/ViaVersionAddons/viafabricplus-bedrock
++ * Copyright (C) 2021-2026 the original authors
++ *                         - Florian Reuth <git@florianreuth.de>
++ *                         - RK_01/RaphiMC
++ * Copyright (C) 2023-2026 ViaVersion and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++package com.viaversion.viafabricplus.bedrock.render;
++
++import net.minecraft.network.RegistryFriendlyByteBuf;
++import net.minecraft.network.codec.StreamCodec;
++import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
++import net.minecraft.resources.Identifier;
++import net.raphimc.viabedrock.api.model.NativeAgentAnimation;
++
++public record NativeAgentAnimationPayload(NativeAgentAnimation message) implements CustomPacketPayload {
++    public static final Type<NativeAgentAnimationPayload> TYPE = new Type<>(Identifier.parse(NativeAgentAnimation.CHANNEL));
++    public static final StreamCodec<RegistryFriendlyByteBuf, NativeAgentAnimationPayload> CODEC = CustomPacketPayload.codec(
++            (payload, buffer) -> NativeAgentAnimation.TYPE.write(buffer, payload.message),
++            buffer -> new NativeAgentAnimationPayload(NativeAgentAnimation.TYPE.read(buffer)));
++
++    @Override
++    public Type<NativeAgentAnimationPayload> type() {
++        return TYPE;
++    }
++}
+diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorStateTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorStateTest.java
+index f231bd5f2a78a7299e0a5ec7279bf2bdf94b13d4..781f77023369b399a06a033604ab4338b21ab4fc 100644
+--- a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorStateTest.java
++++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockActorStateTest.java
+@@ -31,6 +31,7 @@ import net.minecraft.world.phys.Vec3;
+ import com.viaversion.viaversion.api.minecraft.entities.EntityTypes26_4;
+ import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
+ import net.raphimc.viabedrock.api.model.NativeActorMessage;
++import net.raphimc.viabedrock.api.model.NativeAgentAnimation;
+ import net.raphimc.viabedrock.api.model.entity.Entity;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+@@ -53,6 +54,36 @@ import static org.mockito.Mockito.verify;
+ import static org.mockito.Mockito.when;
+ 
+ final class BedrockActorStateTest {
++    @Test
++    void agentAnimationExpiresOffscreenAndCannotFollowAReusedRuntimeId() {
++        final UUID local = UUID.randomUUID();
++        final var agent = new NativeActorMessage.Snapshot(UUID.randomUUID(), UUID.randomUUID(), false, 17,
++                "minecraft:agent", "", 1F, Set.of(), 0, 0, null, Map.of());
++        try {
++            BedrockActorState.apply(agent, local);
++            BedrockActorState.applyAgentCue(new NativeAgentAnimation(17, agent.lifetime(), false, 3));
++            BedrockActorState.tick();
++            assertEquals(2F, BedrockActorState.agentVariables(agent).get("agent.anim_state"));
++            assertEquals(2F, BedrockActorState.agentVariables(agent).get("agent.swinganimationtick"));
++            assertEquals(3F, BedrockActorState.agentVariables(agent).get("agent.swinganimationduration"));
++            BedrockActorState.tick();
++            BedrockActorState.tick();
++            assertEquals(1F, BedrockActorState.agentVariables(agent).get("agent.anim_state"));
++            final var shrug = new NativeAgentAnimation(17, agent.lifetime(), true, 6);
++            BedrockActorState.applyAgentCue(shrug);
++            for (int tick = 0; tick < 29; tick++) BedrockActorState.tick();
++            assertEquals(3F, BedrockActorState.agentVariables(agent).get("agent.anim_state"));
++            BedrockActorState.apply(new NativeActorMessage.Remove(agent.uuid(), agent.lifetime(), false), local);
++            final var next = new NativeActorMessage.Snapshot(agent.uuid(), UUID.randomUUID(), false, 17,
++                    "minecraft:agent", "", 1F, Set.of(), 0, 0, null, Map.of());
++            BedrockActorState.apply(next, local);
++            BedrockActorState.applyAgentCue(shrug);
++            assertEquals(1F, BedrockActorState.agentVariables(next).get("agent.anim_state"));
++        } finally {
++            BedrockActorState.clear();
++        }
++    }
++
+     @Test
+     void localImmobilityStopsMotionUntilTheServerClearsItWithoutChangingContact() {
+         SharedConstants.tryDetectVersion();

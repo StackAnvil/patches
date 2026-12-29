@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:14:00 +0100
+Subject: [PATCH] feat(actors): forward Bedrock agent animation cues
+
+Protocol 2259 AgentAnimationPacket carries an unsigned byte followed by the runtime ID. Bedrock 1.26.70.3 checks the agent component before applying a cue at 0x1479f9440. Resolve the current custom agent and send its lifetime so delayed messages cannot affect a replacement actor.
+
+At 0x14401ea10 the shrug lasts 30 ticks and the swing duration is truncated from six divided by the movement scale. Preserve movement updates on custom agents even though the Java interaction entity cannot apply their attributes.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/NativeAgentAnimation.java b/src/main/java/net/raphimc/viabedrock/api/model/NativeAgentAnimation.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f4206e0fd12c9cbd36a534dc613cd973e743a8e
+--- /dev/null
++++ b/src/main/java/net/raphimc/viabedrock/api/model/NativeAgentAnimation.java
+@@ -0,0 +1,70 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.api.model;
++
++import com.viaversion.viaversion.api.type.Type;
++import com.viaversion.viaversion.api.type.Types;
++import io.netty.buffer.ByteBuf;
++import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
++
++import java.util.Objects;
++import java.util.UUID;
++
++/** One agent cue, scoped to the current actor even when a server reuses its runtime ID. */
++public record NativeAgentAnimation(long runtimeId, UUID lifetime, boolean shrug, int swingTicks) {
++
++    public static final String CHANNEL = "viabedrock:agent_animation_v1";
++    public static final Type<NativeAgentAnimation> TYPE = new Type<>(NativeAgentAnimation.class) {
++        @Override
++        public NativeAgentAnimation read(final ByteBuf buffer) {
++            if (buffer.readableBytes() > 35 || Types.VAR_INT.readPrimitive(buffer) != 1
++                    || Types.VAR_INT.readPrimitive(buffer) != ProtocolConstants.BEDROCK_PROTOCOL_VERSION || buffer.readableBytes() != 29) {
++                throw new IllegalArgumentException("Invalid agent animation");
++            }
++            final long id = buffer.readLong();
++            final UUID lifetime = Types.UUID.read(buffer);
++            final int cue = buffer.readUnsignedByte();
++            if (cue > 1) {
++                throw new IllegalArgumentException("Unknown agent animation");
++            }
++            return new NativeAgentAnimation(id, lifetime, cue == 1, buffer.readInt());
++        }
++
++        @Override
++        public void write(final ByteBuf buffer, final NativeAgentAnimation cue) {
++            Types.VAR_INT.writePrimitive(buffer, 1);
++            Types.VAR_INT.writePrimitive(buffer, ProtocolConstants.BEDROCK_PROTOCOL_VERSION);
++            buffer.writeLong(cue.runtimeId);
++            Types.UUID.write(buffer, cue.lifetime);
++            buffer.writeBoolean(cue.shrug);
++            buffer.writeInt(cue.swingTicks);
++        }
++    };
++
++    public NativeAgentAnimation {
++        Objects.requireNonNull(lifetime);
++        if (swingTicks < 0) {
++            throw new IllegalArgumentException("Negative agent swing duration");
++        }
++    }
++
++    public int duration() {
++        return this.shrug ? 30 : this.swingTicks;
++    }
++
++}
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java b/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
+index a849ff0ca17a7f4de6b3f8e64b4ccd76ab993af5..0d3cc962fbf615149d0416a6fa7013aa029537a9 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/entity/CustomEntity.java
+@@ -47,6 +47,7 @@ import net.raphimc.viabedrock.protocol.data.ProtocolConstants;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorDataIds;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ import net.raphimc.viabedrock.protocol.data.generated.java.EntityDataFields;
++import net.raphimc.viabedrock.protocol.model.EntityAttribute;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+ import net.raphimc.viabedrock.protocol.rewriter.resourcepack.CustomEntityResourceRewriter;
+ import net.raphimc.viabedrock.protocol.rewriter.resourcepack.ItemModelResourceRewriter;
+@@ -68,6 +69,7 @@ public class CustomEntity extends Entity {
+     private final MoLangEngine.CompiledExpressions expressions = new MoLangEngine.CompiledExpressions();
+     private final List<EvaluatedModel> models = new ArrayList<>();
+     private final List<ItemDisplayEntity> partEntities = new ArrayList<>();
++    private int agentSwingTicks = 6;
+     private boolean spawned;
+     private float renderedScale = 1F;
+ 
+@@ -85,6 +87,22 @@ public class CustomEntity extends Entity {
+         this.entityScope.readOnly(true);
+     }
+ 
++    public void updateAgentMovement(final EntityAttribute[] attributes) {
++        if (!"minecraft:agent".equals(this.type())) {
++            return;
++        }
++        for (final EntityAttribute attribute : attributes) {
++            if ("minecraft:movement".equals(attribute.name())) {
++                final float scale = attribute.defaultValue() == 0F ? 1F : attribute.currentValue() / attribute.defaultValue();
++                this.agentSwingTicks = scale > 0F && Float.isFinite(scale) ? (int) (6F / scale) : 0;
++            }
++        }
++    }
++
++    public int agentSwingTicks() {
++        return this.agentSwingTicks;
++    }
++
+     @Override
+     public void tick() {
+         super.tick();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+index 469f02f59fd6a4a52205d45b529673270e3f36fc..784c526bd9211a9332bb8ed2acd11b304e43136a 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
+@@ -43,6 +43,7 @@ import net.raphimc.viabedrock.api.model.ActorMotionCommand;
+ import net.raphimc.viabedrock.api.model.ItemUsePrediction;
+ import net.pistonmaster.stackanvil.movement.MovementCorrectionTiming;
+ import net.raphimc.viabedrock.api.model.NativeActorMessage;
++import net.raphimc.viabedrock.api.model.NativeAgentAnimation;
+ import net.raphimc.viabedrock.api.model.NativeAnimationMessage;
+ import net.raphimc.viabedrock.api.model.NativeKineticHit;
+ import net.raphimc.viabedrock.api.model.NativeSquidInk;
+@@ -171,6 +172,31 @@ public final class EntityPackets {
+     }
+ 
+     public static void register(final BedrockProtocol protocol) {
++        protocol.registerClientbound(ClientboundBedrockPackets.AGENT_ANIMATION, ClientboundPackets26_4.CUSTOM_PAYLOAD, wrapper -> {
++            final int animation;
++            final long runtimeId;
++            try {
++                animation = wrapper.read(Types.UNSIGNED_BYTE);
++                runtimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++                if (wrapper.read(Types.REMAINING_BYTES).length != 0 || animation > 1) {
++                    wrapper.cancel();
++                    return;
++                }
++            } catch (final InformativeException malformed) {
++                wrapper.cancel();
++                return;
++            }
++            final ChannelStorage channels = wrapper.user().get(ChannelStorage.class);
++            final EntityTracker tracker = wrapper.user().get(EntityTracker.class);
++            if (!channels.hasChannel(NativeAgentAnimation.CHANNEL) || !NativeActorMessage.hasStateChannel(channels::hasChannel)
++                    || !tracker.nativeActorsJoined() || !(tracker.getEntityByRid(runtimeId) instanceof CustomEntity agent)
++                    || !"minecraft:agent".equals(agent.type())) {
++                wrapper.cancel();
++                return;
++            }
++            wrapper.write(Types.STRING, NativeAgentAnimation.CHANNEL);
++            wrapper.write(NativeAgentAnimation.TYPE, new NativeAgentAnimation(runtimeId, agent.nativeLifetime(), animation == 1, agent.agentSwingTicks()));
++        });
+         protocol.registerClientbound(ClientboundBedrockPackets.ANIMATE_ENTITY, null, wrapper -> {
+             wrapper.cancel();
+             final AnimateEntity animation;
+@@ -289,6 +315,8 @@ public final class EntityPackets {
+ 
+                 if (entity instanceof LivingEntity livingEntity) {
+                     livingEntity.updateAttributes(attributes);
++                } else if (entity instanceof CustomEntity customEntity) {
++                    customEntity.updateAgentMovement(attributes);
+                 }
+                 entity.updateEntityData(entityData, entityProperties);
+             });
+@@ -967,6 +995,9 @@ public final class EntityPackets {
+                     PacketFactory.sendJavaLocalDeath(wrapper.user(), wasAlive);
+                 }
+             } else {
++                if (entity instanceof CustomEntity customEntity) {
++                    customEntity.updateAgentMovement(attributes);
++                }
+                 wrapper.cancel();
+             }
+         });
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/AgentAnimationTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/AgentAnimationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a0f1936c2176510f27308ab0a766073b86b30552
+--- /dev/null
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/AgentAnimationTest.java
+@@ -0,0 +1,108 @@
++/*
++ * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
++ * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++package net.raphimc.viabedrock.protocol.packet;
++
++import com.viaversion.viaversion.api.connection.ProtocolInfo;
++import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.protocol.packet.State;
++import com.viaversion.viaversion.api.type.Types;
++import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
++import com.viaversion.viaversion.protocols.v26_3to26_4.packet.ClientboundPackets26_4;
++import io.netty.buffer.Unpooled;
++import net.raphimc.viabedrock.api.model.NativeActorMessage;
++import net.raphimc.viabedrock.api.model.NativeAgentAnimation;
++import net.raphimc.viabedrock.api.model.entity.CustomEntity;
++import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.model.EntityAttribute;
++import net.raphimc.viabedrock.protocol.storage.ChannelStorage;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
++import org.junit.jupiter.api.Test;
++
++import java.util.List;
++import java.util.UUID;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
++import static org.mockito.Mockito.doCallRealMethod;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
++
++class AgentAnimationTest {
++
++    @Test
++    void onlyCompleteCuesReachTheCurrentAgentController() throws Exception {
++        final var user = mock(UserConnection.class);
++        when(user.getProtocolInfo()).thenReturn(mock(ProtocolInfo.class, RETURNS_DEEP_STUBS));
++        final var tracker = mock(EntityTracker.class);
++        final var channels = new ChannelStorage();
++        final var agent = mock(CustomEntity.class);
++        final UUID lifetime = UUID.randomUUID();
++        when(tracker.nativeActorsJoined()).thenReturn(true);
++        when(agent.type()).thenReturn("minecraft:agent");
++        when(agent.agentSwingTicks()).thenCallRealMethod();
++        final EntityAttribute[] movement = {new EntityAttribute("minecraft:movement", 0.6F, 0, 1, 0.25F, 0, 1, new EntityAttribute.Modifier[0])};
++        doCallRealMethod().when(agent).updateAgentMovement(movement);
++        agent.updateAgentMovement(movement);
++        when(agent.nativeLifetime()).thenReturn(lifetime);
++        when(tracker.getEntityByRid(7L)).thenReturn(agent);
++        when(user.get(EntityTracker.class)).thenReturn(tracker);
++        when(user.get(ChannelStorage.class)).thenReturn(channels);
++        final var protocol = new BedrockProtocol() {
++            PacketWrapperImpl cue(final int... bytes) throws Exception {
++                final var input = Unpooled.buffer();
++                for (int value : bytes) {
++                    input.writeByte(value);
++                }
++                try {
++                    final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.AGENT_ANIMATION, input, user);
++                    final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
++                    mapping.applyType(packet);
++                    mapping.handler().handle(packet);
++                    assertEquals(0, input.readableBytes());
++                    return packet;
++                } finally {
++                    input.release();
++                }
++            }
++        };
++        EntityPackets.register(protocol);
++        channels.addChannels(List.of(NativeAgentAnimation.CHANNEL));
++        assertTrue(protocol.cue(1, 7).isCancelled());
++        channels.addChannels(List.of(NativeActorMessage.DATA_CHANNEL));
++        assertTrue(protocol.cue(0, 8).isCancelled());
++        assertTrue(protocol.cue(0, 7, 0).isCancelled());
++        assertTrue(protocol.cue(1).isCancelled());
++        assertTrue(protocol.cue(2, 7).isCancelled());
++        final var packet = protocol.cue(0, 7);
++        assertEquals(ClientboundPackets26_4.CUSTOM_PAYLOAD, packet.getPacketType());
++        assertEquals(NativeAgentAnimation.CHANNEL, packet.get(Types.STRING, 0));
++        final var payload = Unpooled.buffer();
++        try {
++            NativeAgentAnimation.TYPE.write(payload, packet.get(NativeAgentAnimation.TYPE, 0));
++            assertEquals(new NativeAgentAnimation(7, lifetime, false, 2), NativeAgentAnimation.TYPE.read(payload));
++        } finally {
++            payload.release();
++        }
++        assertEquals(30, protocol.cue(1, 7).get(NativeAgentAnimation.TYPE, 0).duration());
++        when(agent.type()).thenReturn("sample:robot");
++        assertTrue(protocol.cue(1, 7).isCancelled());
++    }
++
++}
