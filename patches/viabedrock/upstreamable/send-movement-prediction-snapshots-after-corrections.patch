@@ -1,0 +1,319 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AlexProgrammerDE <40795980+AlexProgrammerDE@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 06:46:21 +0100
+Subject: [PATCH] feat(movement): send movement prediction snapshots after
+ corrections
+
+Bedrock 1.26.70.3 arms a 200-tick countdown only when idle (REA 0x14c35a740, 0x14c98f370). Native protocol 2259 recordings place the report after input 20n + 2. Coalesce corrections and use a spare action bit in completed frames to include physical rewinds caused by ticked commands.
+
+Encode the live compressed actor flags, dimensions, nine movement attributes in the offset order at 0x143c21750, signed actor identity and flight ability. Cover normal and damaged players against captured payloads, stale frames and history resets.
+
+diff --git a/src/main/java/net/raphimc/viabedrock/api/model/PlayerPrediction.java b/src/main/java/net/raphimc/viabedrock/api/model/PlayerPrediction.java
+index 78bdd54702efcbd8b413fccba7d25a13a399515f..102265a838b87eda079470640797b8e42fb0ab80 100644
+--- a/src/main/java/net/raphimc/viabedrock/api/model/PlayerPrediction.java
++++ b/src/main/java/net/raphimc/viabedrock/api/model/PlayerPrediction.java
+@@ -30,7 +30,7 @@ import java.util.Objects;
+  * {@code serverCrawling} is the CRAWLING actor flag that the client had received from the server when it evaluated the frame.
+  * {@code stopGliding} reports that the frame ended a glide locally, before its travel, as native StopGlidingIntentSystem does.
+  */
+-public record PlayerPrediction(long frameId, Position3f position, Position3f motion, PlayerPosture posture, boolean horizontalCollision, boolean verticalCollision, boolean groundJump, boolean inWater, float itemUseScale, boolean serverCrawling, boolean stopGliding) {
++public record PlayerPrediction(long frameId, Position3f position, Position3f motion, PlayerPosture posture, boolean horizontalCollision, boolean verticalCollision, boolean groundJump, boolean inWater, float itemUseScale, boolean serverCrawling, boolean stopGliding, boolean replayed) {
+ 
+     public static final String CHANNEL = "viabedrock:player_prediction_v9";
+     public static final Type<PlayerPrediction> TYPE = new Type<>(PlayerPrediction.class) {
+@@ -44,7 +44,9 @@ public record PlayerPrediction(long frameId, Position3f position, Position3f mot
+             final Position3f position = readVector(buffer);
+             final Position3f motion = readVector(buffer);
+             final int flags = buffer.readUnsignedByte();
+-            return new PlayerPrediction(frameId, position, motion, new PlayerPosture((flags & 1) != 0, (flags & 16) != 0, (flags & 32) != 0), (flags & 2) != 0, (flags & 4) != 0, (flags & 8) != 0, (flags & 64) != 0, buffer.readFloat(), (flags & 128) != 0, (buffer.readUnsignedByte() & 1) != 0);
++            final float itemUseScale = buffer.readFloat();
++            final int actions = buffer.readUnsignedByte();
++            return new PlayerPrediction(frameId, position, motion, new PlayerPosture((flags & 1) != 0, (flags & 16) != 0, (flags & 32) != 0), (flags & 2) != 0, (flags & 4) != 0, (flags & 8) != 0, (flags & 64) != 0, itemUseScale, (flags & 128) != 0, (actions & 1) != 0, (actions & 2) != 0);
+         }
+ 
+         @Override
+@@ -57,10 +59,16 @@ public record PlayerPrediction(long frameId, Position3f position, Position3f mot
+             buffer.writeByte((value.posture().swimming() ? 1 : 0) | (value.horizontalCollision() ? 2 : 0) | (value.verticalCollision() ? 4 : 0) | (value.groundJump() ? 8 : 0)
+                     | (value.posture().crawling() ? 16 : 0) | (value.posture().sneaking() ? 32 : 0) | (value.inWater() ? 64 : 0) | (value.serverCrawling() ? 128 : 0));
+             buffer.writeFloat(value.itemUseScale());
+-            buffer.writeByte(value.stopGliding() ? 1 : 0);
++            buffer.writeByte((value.stopGliding() ? 1 : 0) | (value.replayed() ? 2 : 0));
+         }
+     };
+ 
++    public PlayerPrediction(final long frameId, final Position3f position, final Position3f motion, final PlayerPosture posture,
++                            final boolean horizontalCollision, final boolean verticalCollision, final boolean groundJump,
++                            final boolean inWater, final float itemUseScale, final boolean serverCrawling, final boolean stopGliding) {
++        this(frameId, position, motion, posture, horizontalCollision, verticalCollision, groundJump, inWater, itemUseScale, serverCrawling, stopGliding, false);
++    }
++
+     public PlayerPrediction {
+         Objects.requireNonNull(posture, "posture");
+         if (frameId < 0) {
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+index 6376bcaa982348d2ead7099720d3d7aad017425c..299b466a04912d3835af1ebacd5b953f260c6edd 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
+@@ -82,6 +82,7 @@ import net.raphimc.viabedrock.protocol.rewriter.item.AdventureModeBlocks;
+ import net.raphimc.viabedrock.protocol.storage.*;
+ import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ 
++import java.math.BigInteger;
+ import java.util.EnumSet;
+ import java.util.Set;
+ import java.util.UUID;
+@@ -456,6 +457,7 @@ public final class ClientPlayerPackets {
+                         wrapper.cancel();
+                         return;
+                     }
++                    predictions.requestMovementSync();
+                     clientPlayer.setPosition(position);
+                     clientPlayer.setOnGround(onGround);
+                     clientPlayer.writePlayerPositionPacketToClient(wrapper, Relative.ROTATION, true, correctedVelocity);
+@@ -487,6 +489,7 @@ public final class ClientPlayerPackets {
+                         vehiclePredictions.discardPending();
+                         break;
+                     }
++                    predictions.requestMovementSync();
+                     vehicle.setPosition(position);
+                     vehicle.setRotation(new Position3f(vehicleRotation.x(), vehicleRotation.y(), vehicleRotation.y()));
+                     vehicle.setOnGround(onGround);
+@@ -1051,6 +1054,11 @@ public final class ClientPlayerPackets {
+             final Position2f interactRotation = camera.renderedRotation(wrapper.user(), clientPlayer.rotation());
+             wrapper.write(BedrockTypes.FLOAT_LE, CameraRotation.cameraStep(interactRotation.x())); // interact pitch
+             wrapper.write(BedrockTypes.FLOAT_LE, CameraRotation.interactYaw(interactRotation.y())); // interact yaw
++            if (predictionStorage.movementSyncDue(clientPlayer.age())) {
++                final var sync = PacketWrapper.create(ServerboundBedrockPackets.MOVEMENT_PREDICTION_SYNC, wrapper.user());
++                writeMovementSync(sync, clientPlayer, completedPrediction ? prediction.posture() : inputPosture);
++                sync.sendToServer(BedrockProtocol.class);
++            }
+             predictionStorage.remember(clientPlayer.age(), predictions.clockFrame());
+             wrapper.write(BedrockTypes.UNSIGNED_VAR_LONG, (long) clientPlayer.age()); // tick
+             wrapper.write(BedrockTypes.POSITION_3F, velocity); // delta
+@@ -1178,6 +1186,55 @@ public final class ClientPlayerPackets {
+         }
+     }
+ 
++    static void writeMovementSync(final PacketWrapper packet, final ClientPlayerEntity player, final PlayerPosture posture) {
++        BigInteger flags = BigInteger.ZERO;
++        for (final ActorFlags flag : player.entityFlags()) {
++            flags = flags.setBit(flag.getValue());
++        }
++        if (posture.swimming()) {
++            flags = flags.setBit(ActorFlags.SWIMMING.getValue());
++        }
++        if (posture.crawling()) {
++            flags = flags.setBit(ActorFlags.CRAWLING.getValue());
++        }
++        if (posture.sneaking()) {
++            flags = flags.setBit(ActorFlags.SNEAKING.getValue());
++        }
++        if (player.isSprinting()) {
++            flags = flags.setBit(ActorFlags.SPRINTING.getValue());
++        }
++        if (player.isGliding()) {
++            flags = flags.setBit(ActorFlags.GLIDING.getValue());
++        }
++        // ActorDataFlagComponent is one compressed bitset, including flags above bit 63.
++        while (flags.bitLength() > 7) {
++            packet.write(Types.BYTE, (byte) (flags.intValue() | 0x80));
++            flags = flags.shiftRight(7);
++        }
++        packet.write(Types.BYTE, flags.byteValue());
++        final var dimensions = player.boundingBoxDimensions();
++        packet.write(BedrockTypes.FLOAT_LE, player.scale());
++        packet.write(BedrockTypes.FLOAT_LE, dimensions.width().orElse(0.6F));
++        packet.write(BedrockTypes.FLOAT_LE, dimensions.height().orElse(1.8F));
++        writeMovementAttribute(packet, player, "minecraft:movement", 0.1F);
++        writeMovementAttribute(packet, player, "minecraft:underwater_movement", 0.02F);
++        writeMovementAttribute(packet, player, "minecraft:lava_movement", 0.02F);
++        writeMovementAttribute(packet, player, "minecraft:horse.jump_strength", 0F);
++        writeMovementAttribute(packet, player, "minecraft:health", 20F);
++        writeMovementAttribute(packet, player, "minecraft:player.hunger", 20F);
++        writeMovementAttribute(packet, player, "minecraft:friction_modifier", 1F);
++        writeMovementAttribute(packet, player, "minecraft:bounciness", 0F);
++        writeMovementAttribute(packet, player, "minecraft:air_drag_modifier", 1F);
++        packet.write(BedrockTypes.VAR_LONG, player.uniqueId());
++        packet.write(Types.BOOLEAN, player.abilities().getBooleanValue(AbilitiesIndex.Flying));
++    }
++
++    private static void writeMovementAttribute(final PacketWrapper packet, final ClientPlayerEntity player,
++                                               final String name, final float fallback) {
++        final var attribute = player.attributes().get(name);
++        packet.write(BedrockTypes.FLOAT_LE, attribute != null ? attribute.computeClampedValue() : fallback);
++    }
++
+     static CompletedPredictions completedPredictions(final PlayerPredictionStorage players, final VehiclePredictionStorage vehicles,
+                                                     final Entity vehicle, final Position3f playerPosition) {
+         final PlayerPrediction frame = players.take();
+diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerPredictionStorage.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerPredictionStorage.java
+index 6b2a2758cc7900053cfa239d59be47c1c7d7d4ec..60789bb58fa884889a7979d7c8b86a07926611d6 100644
+--- a/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerPredictionStorage.java
++++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/PlayerPredictionStorage.java
+@@ -33,6 +33,7 @@ public final class PlayerPredictionStorage implements StorableObject {
+     private static final int DEFAULT_HISTORY_SIZE = 512;
+     private long[] inputTicks = new long[DEFAULT_HISTORY_SIZE];
+     private long[] clientFrames = new long[DEFAULT_HISTORY_SIZE];
++    private int movementSyncTicks;
+     private int historyIndex;
+     private int historyCount;
+     private PlayerPrediction pending;
+@@ -57,6 +58,9 @@ public final class PlayerPredictionStorage implements StorableObject {
+         }
+         this.lastFrame = prediction.frameId();
+         this.pending = prediction;
++        if (prediction.replayed()) {
++            this.requestMovementSync();
++        }
+     }
+ 
+     /** Discard unconsumed physics after an authoritative position change without reusing its frame identity. */
+@@ -81,6 +85,7 @@ public final class PlayerPredictionStorage implements StorableObject {
+ 
+     /** Direct Java teleports discard the add-on's replay snapshots, but frame IDs keep advancing. */
+     public void clearHistory() {
++        this.movementSyncTicks = 0;
+         this.historyIndex = 0;
+         this.historyCount = 0;
+         this.inputTick = 0;
+@@ -88,6 +93,21 @@ public final class PlayerPredictionStorage implements StorableObject {
+         this.discardPending();
+     }
+ 
++    public void requestMovementSync() {
++        if (this.movementSyncTicks == 0) {
++            this.movementSyncTicks = 200;
++        }
++    }
++
++    /** The native countdown runs once per second. The snapshot precedes the next input after tick 20n + 2. */
++    public boolean movementSyncDue(final int tick) {
++        if (this.movementSyncTicks == 0 || tick % 20 != 3) {
++            return false;
++        }
++        this.movementSyncTicks -= 20;
++        return this.movementSyncTicks == 0;
++    }
++
+     /** Record an emitted input tick and invalidate its clock binding when no matching frame exists. */
+     public void remember(final long inputTick, final PlayerPrediction prediction) {
+         // Native capture starts a new history on a clock discontinuity. Unsigned wrap is contiguous.
+diff --git a/src/test/java/net/raphimc/viabedrock/api/model/PlayerPredictionTest.java b/src/test/java/net/raphimc/viabedrock/api/model/PlayerPredictionTest.java
+index 709ea7a808f5c9eb149ed326f84ed37629554da7..fa50ebad002148847fa14f59cc45a4ea91a71b16 100644
+--- a/src/test/java/net/raphimc/viabedrock/api/model/PlayerPredictionTest.java
++++ b/src/test/java/net/raphimc/viabedrock/api/model/PlayerPredictionTest.java
+@@ -37,7 +37,7 @@ class PlayerPredictionTest {
+         final var buffer = Unpooled.buffer();
+         try {
+             final var frame = new PlayerPrediction(42, new Position3f(-6.5F, 101.86157F, 1.5F),
+-                    new Position3f(0.125F, -0.022315647F, -0.25F), new PlayerPosture(true, true, true), true, false, true, true, 0.35F * 0.35F, false, true);
++                    new Position3f(0.125F, -0.022315647F, -0.25F), new PlayerPosture(true, true, true), true, false, true, true, 0.35F * 0.35F, false, true, true);
+             PlayerPrediction.TYPE.write(buffer, frame);
+             assertEquals(frame, PlayerPrediction.TYPE.read(buffer));
+             assertFalse(buffer.isReadable());
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerCorrectionPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerCorrectionPacketTest.java
+index 541f4c1bdb8e336c49ff123fa510fe1eec8d73d7..9b21ddf7374b72208adfaad58eb313e2dc9ad237 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerCorrectionPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerCorrectionPacketTest.java
+@@ -36,8 +36,10 @@ import net.raphimc.viabedrock.api.model.PlayerPosture;
+ import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
+ import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
++import net.raphimc.viabedrock.protocol.data.enums.bedrock.ActorFlags;
+ import net.raphimc.viabedrock.protocol.data.enums.bedrock.generated.RewindType;
+ import net.raphimc.viabedrock.protocol.data.enums.java.Relative;
++import net.raphimc.viabedrock.protocol.model.EntityAttribute;
+ import net.raphimc.viabedrock.protocol.model.PlayerAbilities;
+ import net.raphimc.viabedrock.protocol.model.Position2f;
+ import net.raphimc.viabedrock.protocol.model.Position3f;
+@@ -53,10 +55,16 @@ import org.junit.jupiter.params.provider.ValueSource;
+ 
+ import java.lang.reflect.Proxy;
+ import java.util.ArrayList;
++import java.util.HexFormat;
++import java.util.Map;
++import java.util.Optional;
++import java.util.Set;
+ import java.util.List;
+ import java.util.UUID;
+ 
+ import static org.junit.jupiter.api.Assertions.*;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.when;
+ 
+ class PlayerCorrectionPacketTest {
+ 
+@@ -317,6 +325,73 @@ class PlayerCorrectionPacketTest {
+         }
+     }
+ 
++    @Test
++    void correctionsShareOneCountdownAndDoNotSendContinuousReports() {
++        final var predictions = new PlayerPredictionStorage();
++        final List<Integer> reports = new ArrayList<>();
++        for (int tick = 1; tick <= 900; tick++) {
++            if (tick == 115 || tick == 161 || tick == 317) {
++                predictions.requestMovementSync();
++            }
++            if (predictions.movementSyncDue(tick)) {
++                reports.add(tick);
++            }
++        }
++        assertEquals(List.of(303, 503), reports);
++    }
++
++    @Test
++    void replayRequestsOneSnapshotAndDiscardedFramesCannotRearmIt() {
++        final var predictions = new PlayerPredictionStorage();
++        final var replay = new PlayerPrediction(42, Position3f.ZERO, Position3f.ZERO, PlayerPosture.STANDING,
++                false, false, false, false, 1F, false, false, true);
++        predictions.record(replay);
++        final List<Integer> reports = new ArrayList<>();
++        for (int tick = 380; tick <= 900; tick++) {
++            if (tick == 600) {
++                predictions.record(replay);
++            }
++            if (predictions.movementSyncDue(tick)) {
++                reports.add(tick);
++            }
++        }
++        assertEquals(List.of(563), reports);
++        predictions.requestMovementSync();
++        predictions.clearHistory();
++        for (int tick = 901; tick <= 1103; tick++) {
++            assertFalse(predictions.movementSyncDue(tick));
++        }
++    }
++
++    @ParameterizedTest
++    @ValueSource(booleans = {false, true})
++    void movementSyncEncodesCapturedFlagsAttributesAndSignedUniqueId(final boolean damaged) throws Exception {
++        final var player = mock(ClientPlayerEntity.class);
++        when(player.entityFlags()).thenReturn(Set.of(ActorFlags.CANCLIMB, ActorFlags.BREATHING, ActorFlags.HAS_COLLISION,
++                ActorFlags.HAS_GRAVITY, ActorFlags.HIDDEN_WHEN_INVISIBLE, ActorFlags.PUSH_TOWARDS_CLOSEST_SPACE));
++        when(player.uniqueId()).thenReturn(-4294967295L);
++        when(player.scale()).thenReturn(1F);
++        when(player.boundingBoxDimensions()).thenReturn(new ClientPlayerEntity.BoundingBoxDimensions(Optional.of(0.6F), Optional.of(1.8F)));
++        when(player.abilities()).thenReturn(new PlayerAbilities(1, (byte) 0, (byte) 0));
++        when(player.attributes()).thenReturn(Map.of(
++                "minecraft:movement", new EntityAttribute("minecraft:movement", damaged ? 0.14F : 0.1F, 0F, 1F),
++                "minecraft:health", new EntityAttribute("minecraft:health", damaged ? 15F : 20F, 0F, 20F),
++                "minecraft:player.hunger", new EntityAttribute("minecraft:player.hunger", damaged ? 6F : 20F, 0F, 20F)));
++        final var packet = new PacketWrapperImpl(-1, null, mock(UserConnection.class));
++        ClientPlayerPackets.writeMovementSync(packet, player, PlayerPosture.STANDING);
++        final var output = Unpooled.buffer();
++        try {
++            packet.writeToBuffer(output);
++            final byte[] bytes = new byte[output.readableBytes()];
++            output.readBytes(bytes);
++            final String attributes = damaged ? "295c0f3e0ad7a33c0ad7a33c00000000000070410000c040" : "cdcccc3d0ad7a33c0ad7a33c000000000000a0410000a041";
++            assertArrayEquals(HexFormat.of().parseHex("8080a0808081c08180808080a08080100000803f9a99193f6666e63f"
++                    + attributes + "0000803f000000000000803ffdffffff1f00"), bytes);
++        } finally {
++            output.release();
++        }
++    }
++
+     private static final class TestProtocol extends BedrockProtocol {
+ 
+         private TestProtocol() {
