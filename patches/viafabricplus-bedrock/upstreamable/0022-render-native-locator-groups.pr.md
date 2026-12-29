@@ -58,7 +58,9 @@ Accepted packs can move, resize, hide, or restyle the locator inside the hotbar 
 
 The Bedrock 1.26.60.5 draw routine at `0x145745690` reads all four bounds from the HUD control. The native image loader at `0x1400ed150-0x1400ee041` applies the `nineslice_size` and `base_size` fields of `textures/ui/locator_bg.json`. The patch body records the retained REA evidence. The add-on uses the shared layout solver and the dimensions of nine default hotbar slots.
 
-The locator tests cover pack position, size, visibility, authored alpha and background slice changes, the built-in 12x5 `[5, 1, 5, 1]` metadata, uniform and invalid slice forms, spectator state, and the default fallback. The authored control alpha scales the background and marker colors. No native pixel comparison was run. Full HUD replacements and live hotbar dimensions remain open.
+The locator tests cover pack position, size, visibility, authored alpha and background slice changes, the built-in 12x5 `[5, 1, 5, 1]` metadata, uniform and invalid slice forms, spectator state, and the default fallback. The authored control alpha scales the background and marker colors.
+
+A local protocol 2259 fixture sent the same scripted waypoint groups to Bedrock 1.26.70.3 and the add-on. At GUI scale two, the default survival bar and centered markers matched across visibility changes, removal and immediate replacement. A group with a missing texture drew the same checkerboard on both clients. One angled marker differed by one pixel. These captures cover fixed waypoints, not a second live player or a full HUD replacement.
 
 ## Source-backed UI images
 
