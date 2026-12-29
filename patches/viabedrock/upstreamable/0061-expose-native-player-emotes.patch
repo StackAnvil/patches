@@ -46,6 +46,11 @@ failed instead. ViaVersion reports decoding errors as InformativeException.
 Limit recovery to the reads so that invalid IDs and truncated lists are
 discarded before reaching the player or asset provider.
 
+Bedrock 1.26.70.3 handles EmoteList at 0x1479d6320 by walking
+the pieces without resolving the sender. Let direct integrations
+preload even before AddPlayer. Keep the player lookup in the default
+provider because the v1 proxy payload requires a real profile UUID.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/api/model/EmoteAction.java b/src/main/java/net/raphimc/viabedrock/api/model/EmoteAction.java
 new file mode 100644
 index 0000000000000000000000000000000000000000..125337d5bf0e0375bc7942b5ef3b101869019442
@@ -361,7 +366,7 @@ index 8b52738419dd32b0974510550409cc68856f1e87..27fe403366ed7138ea9190d0fd80b451
              if (channels.contains(LocatorBarSnapshot.CHANNEL) && wrapper.user().has(PlayerWaypointTracker.class)) {
                  wrapper.user().get(PlayerWaypointTracker.class).sendSnapshot();
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
-index ece11a750b68694c944925af39c8f4d7467c5696..17d6ad5f5422f373cd7b9422a71bc4489e20907e 100644
+index ece11a750b68694c944925af39c8f4d7467c5696..00a774e98b1757a031bb45f4bfd0a9e86a8ee05b 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
 @@ -25,6 +25,7 @@ import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
@@ -386,7 +391,7 @@ index ece11a750b68694c944925af39c8f4d7467c5696..17d6ad5f5422f373cd7b9422a71bc448
  import net.raphimc.viabedrock.protocol.rewriter.GameTypeRewriter;
  import net.raphimc.viabedrock.protocol.rewriter.ItemRewriter;
  import net.raphimc.viabedrock.protocol.storage.EntityTracker;
-@@ -218,6 +221,45 @@ public final class OtherPlayerPackets {
+@@ -218,6 +221,41 @@ public final class OtherPlayerPackets {
                  }
              }
          });
@@ -423,11 +428,7 @@ index ece11a750b68694c944925af39c8f4d7467c5696..17d6ad5f5422f373cd7b9422a71bc448
 +                // Do not publish a partial list.
 +                return;
 +            }
-+            final Entity entity = wrapper.user().get(EntityTracker.class).getEntityByRid(runtimeId);
-+            if (!(entity instanceof PlayerEntity)) {
-+                return;
-+            }
-+            Via.getManager().getProviders().get(EmoteProvider.class).setAvailable(wrapper.user(), entity.javaUuid(), emotes);
++            Via.getManager().getProviders().get(EmoteProvider.class).preload(wrapper.user(), runtimeId, emotes);
 +        });
          protocol.registerClientbound(ClientboundBedrockPackets.UPDATE_ABILITIES, ClientboundPackets26_4.PLAYER_ABILITIES, wrapper -> {
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
@@ -448,10 +449,10 @@ index 5934cc82598824d5a83441555b974d0628cb88ad..fad6d212cc0c1a586f83f9d18dee7fbf
          protocol.cancelClientbound(ClientboundBedrockPackets.EDU_URI_RESOURCE); // Not relevant (Education Edition)
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/provider/EmoteProvider.java b/src/main/java/net/raphimc/viabedrock/protocol/provider/EmoteProvider.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fb6c45d70d9d838c1eacd994f870e779fa901680
+index 0000000000000000000000000000000000000000..90fe506853fb75cc9cbf07f3b9079fbbcad11ea6
 --- /dev/null
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/provider/EmoteProvider.java
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,177 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -483,6 +484,7 @@ index 0000000000000000000000000000000000000000..fb6c45d70d9d838c1eacd994f870e779
 +import java.nio.charset.StandardCharsets;
 +import com.viaversion.viaversion.api.protocol.packet.State;
 +import net.raphimc.viabedrock.api.model.EmoteAction;
++import net.raphimc.viabedrock.api.model.entity.PlayerEntity;
 +import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.model.EmoteData;
 +import net.raphimc.viabedrock.protocol.storage.AuthData;
@@ -608,6 +610,14 @@ index 0000000000000000000000000000000000000000..fb6c45d70d9d838c1eacd994f870e779
 +        final int forwardedFlags = session != null && session.isEmoteChatMuted() ? flags | 2 : flags;
 +        packet.write(Types.UNSIGNED_BYTE, (short) forwardedFlags);
 +        packet.send(BedrockProtocol.class);
++    }
++
++    /** Direct clients can preload before spawn. The v1 payload needs a player UUID. */
++    public void preload(final UserConnection user, final long runtimeId, final UUID[] emotes) {
++        final var entity = user.get(EntityTracker.class).getEntityByRid(runtimeId);
++        if (entity instanceof PlayerEntity) {
++            this.setAvailable(user, entity.javaUuid(), emotes);
++        }
 +    }
 +
 +    public void setAvailable(final UserConnection user, final UUID player, final UUID[] emotes) {
@@ -1148,10 +1158,10 @@ index 0000000000000000000000000000000000000000..8bf910d77230f662fdf6e66b951637fd
 +}
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/types/model/EmoteTypeTest.java b/src/test/java/net/raphimc/viabedrock/protocol/types/model/EmoteTypeTest.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..2394402ab71c1fca9780bbb861caf5c2b13c253f
+index 0000000000000000000000000000000000000000..06c1324f6ce0b3d3ca5d149bb99f3e5644c6b662
 --- /dev/null
 +++ b/src/test/java/net/raphimc/viabedrock/protocol/types/model/EmoteTypeTest.java
-@@ -0,0 +1,101 @@
+@@ -0,0 +1,119 @@
 +/*
 + * This file is part of ViaBedrock - https://github.com/RaphiMC/ViaBedrock
 + * Copyright (C) 2023-2026 RK_01/RaphiMC and contributors
@@ -1173,8 +1183,12 @@ index 0000000000000000000000000000000000000000..2394402ab71c1fca9780bbb861caf5c2
 +
 +import static org.junit.jupiter.api.Assertions.*;
 +import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.doReturn;
 +import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 +
++import com.viaversion.viaversion.api.Via;
 +import com.viaversion.viaversion.api.connection.UserConnection;
 +import com.viaversion.viaversion.api.protocol.packet.State;
 +import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
@@ -1184,6 +1198,8 @@ index 0000000000000000000000000000000000000000..2394402ab71c1fca9780bbb861caf5c2
 +import net.raphimc.viabedrock.protocol.ClientboundBedrockPackets;
 +import net.raphimc.viabedrock.protocol.model.EmoteData;
 +import net.raphimc.viabedrock.protocol.packet.OtherPlayerPackets;
++import net.raphimc.viabedrock.protocol.provider.EmoteProvider;
++import net.raphimc.viabedrock.protocol.storage.EntityTracker;
 +import net.raphimc.viabedrock.protocol.types.BedrockTypes;
 +import org.junit.jupiter.api.Test;
 +
@@ -1247,6 +1263,18 @@ index 0000000000000000000000000000000000000000..2394402ab71c1fca9780bbb861caf5c2
 +            final var list = new PacketWrapperImpl(ClientboundBedrockPackets.EMOTE_LIST, input, user);
 +            protocol.translate(list);
 +            assertTrue(list.isCancelled());
++
++            try (var via = mockStatic(Via.class, RETURNS_DEEP_STUBS)) {
++                final var provider = mock(EmoteProvider.class);
++                final var providers = Via.getManager().getProviders();
++                doReturn(provider).when(providers).get(EmoteProvider.class);
++                doReturn(mock(EntityTracker.class)).when(user).get(EntityTracker.class);
++                final UUID piece = UUID.randomUUID();
++                input.clear().writeByte(7).writeByte(1);
++                BedrockTypes.UUID.write(input, piece);
++                protocol.translate(new PacketWrapperImpl(ClientboundBedrockPackets.EMOTE_LIST, input, user));
++                verify(provider).preload(user, 7L, new UUID[]{piece});
++            }
 +        } finally {
 +            input.release();
 +        }
