@@ -2091,14 +2091,15 @@ index 0000000000000000000000000000000000000000..37aa72ca1b6c0bf152ce775b3e56de65
 +    }
 +}
 diff --git a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java
-index 03dafa9b571b321119765b9e555cef2c944ef4f4..afccb794720bc065e9cf25f1fbdeef2bc596ebb9 100644
+index 03dafa9b571b321119765b9e555cef2c944ef4f4..7332f2e520a7e14a9e23df2d225b67f7865de00d 100644
 --- a/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java
 +++ b/src/test/java/com/viaversion/viafabricplus/bedrock/render/BedrockAcceptedResourcesTest.java
-@@ -41,12 +41,18 @@ import org.junit.jupiter.api.Test;
+@@ -41,12 +41,20 @@ import org.junit.jupiter.api.Test;
  import java.io.ByteArrayInputStream;
  import java.io.IOException;
  import java.io.InputStream;
 +import java.io.UncheckedIOException;
++import java.lang.management.ManagementFactory;
  import java.lang.reflect.Proxy;
 +import java.time.Duration;
  import java.util.List;
@@ -2106,6 +2107,7 @@ index 03dafa9b571b321119765b9e555cef2c944ef4f4..afccb794720bc065e9cf25f1fbdeef2b
  import java.util.UUID;
 +import java.util.concurrent.CompletableFuture;
 +import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.FutureTask;
 +import java.util.concurrent.TimeUnit;
  import java.util.concurrent.atomic.AtomicInteger;
  import java.util.concurrent.atomic.AtomicReference;
@@ -2113,7 +2115,7 @@ index 03dafa9b571b321119765b9e555cef2c944ef4f4..afccb794720bc065e9cf25f1fbdeef2b
  
  import static org.junit.jupiter.api.Assertions.*;
  
-@@ -57,6 +63,82 @@ class BedrockAcceptedResourcesTest {
+@@ -57,6 +65,96 @@ class BedrockAcceptedResourcesTest {
          BedrockAcceptedResources.clear();
      }
  
@@ -2146,7 +2148,7 @@ index 03dafa9b571b321119765b9e555cef2c944ef4f4..afccb794720bc065e9cf25f1fbdeef2b
 +        final var owner = payloadResource(PackSource.SERVER, payloads((byte) 5), new AtomicInteger());
 +        final var reads = new AtomicInteger();
 +        final var started = new CountDownLatch(1);
-+        final var again = new CountDownLatch(1);
++        final var entered = new CountDownLatch(1);
 +        final var resume = new CountDownLatch(1);
 +        final var slow = (PackResources) Proxy.newProxyInstance(PackResources.class.getClassLoader(), new Class<?>[]{PackResources.class},
 +                (proxy, method, args) -> {
@@ -2154,18 +2156,32 @@ index 03dafa9b571b321119765b9e555cef2c944ef4f4..afccb794720bc065e9cf25f1fbdeef2b
 +                        if (reads.incrementAndGet() == 1) {
 +                            started.countDown();
 +                            resume.await();
-+                        } else {
-+                            again.countDown();
 +                        }
 +                    }
 +                    return method.invoke(owner.source(), args);
 +                });
 +        final var manager = resources(List.of(new Resource(slow, () -> new ByteArrayInputStream(new byte[0]))));
-+        final var first = CompletableFuture.supplyAsync(() -> layersOf(manager));
++        final var first = new FutureTask<>(() -> layersOf(manager));
++        final var reader = Thread.ofPlatform().daemon().start(first);
 +        try {
 +            assertTrue(started.await(10, TimeUnit.SECONDS));
-+            final var second = CompletableFuture.supplyAsync(() -> layersOf(manager));
-+            assertFalse(again.await(1, TimeUnit.SECONDS), "The second consumer read the packs again");
++            final var second = new FutureTask<>(() -> {
++                entered.countDown();
++                return layersOf(manager);
++            });
++            final var waiter = Thread.ofPlatform().daemon().start(second);
++            assertTrue(entered.await(10, TimeUnit.SECONDS), "Second consumer did not start");
++            // A delayed worker must not pass by reading the snapshot after publication.
++            final var threads = ManagementFactory.getThreadMXBean();
++            final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
++            while (true) {
++                assertEquals(1, reads.get(), "Second consumer read the packs again");
++                final var info = threads.getThreadInfo(waiter.threadId());
++                assertNotNull(info, "Second consumer finished before publication");
++                if (info.getThreadState() == Thread.State.BLOCKED && info.getLockOwnerId() == reader.threadId()) break;
++                assertTrue(System.nanoTime() < deadline, "Second consumer did not contend with the decoder");
++                Thread.sleep(5);
++            }
 +            resume.countDown();
 +            assertSame(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
 +            assertEquals(1, reads.get());
@@ -2196,7 +2212,7 @@ index 03dafa9b571b321119765b9e555cef2c944ef4f4..afccb794720bc065e9cf25f1fbdeef2b
      @Test
      void sharesTheHighestAcceptedArchiveBetweenActorAndEffectConsumers() throws Exception {
          final var lowerOpens = new AtomicInteger();
-@@ -82,7 +164,8 @@ class BedrockAcceptedResourcesTest {
+@@ -82,7 +180,8 @@ class BedrockAcceptedResourcesTest {
          final var manager = resources(List.of(resource(PackSource.SERVER, archive((byte) 1), opens)));
          final var first = BedrockAcceptedResources.layers(manager);
          BedrockAcceptedResources.clear();
