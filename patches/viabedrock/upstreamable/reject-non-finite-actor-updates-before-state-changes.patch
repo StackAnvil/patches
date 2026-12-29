@@ -17,6 +17,17 @@ Do not turn unrecognized values into head rotations or let a partial
 tick, unexpected details or extra bytes change player state. Keep
 accepting teleports with absent optional details.
 
+Protocol 2259 AddPlayer, AddActor and AddItemActor supply position
+and motion before the end of the frame. Check those vectors and
+actor rotations before allocating a Java entity or publishing its
+equipment. A truncated or extended spawn must not evict an existing
+actor. Read attributes incrementally so an incomplete list does
+not reserve a full array. Keep independent body yaw validation.
+
+BDS 1.26.71.1 GameTest controls sent both empty and equipped player
+spawns, including a player linked to a minecart on arrival. Bedrock
+1.26.70.3 rendered the held weapon from the first visible frame.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
 index 4b68ea6b9771d1ca0cbb5aba3ddd0f3f91c964fc..2fcd02355bb85603806ea402df80605a6434e773 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/ClientPlayerPackets.java
@@ -33,10 +44,97 @@ index 4b68ea6b9771d1ca0cbb5aba3ddd0f3f91c964fc..2fcd02355bb85603806ea402df80605a
                  return;
              }
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-index 1f2d01a253aeb503e83e2f2e6e9cd0383fdb4055..faa1f2f9793be07796d1fe599fb260b454e3f0f8 100644
+index 1f2d01a253aeb503e83e2f2e6e9cd0383fdb4055..8f8bc6e3c7d41a61be03894a6677c7ea490670bb 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/EntityPackets.java
-@@ -370,7 +370,7 @@ public final class EntityPackets {
+@@ -209,29 +209,57 @@ public final class EntityPackets {
+             final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
+             final GameSessionStorage gameSession = wrapper.user().get(GameSessionStorage.class);
+ 
+-            final long entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG); // entity unique id
+-            final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
+-            if (entityTracker.conflictsWithClientPlayer(entityUniqueId, entityRuntimeId)) {
++            final long entityUniqueId;
++            final long entityRuntimeId;
++            final String type;
++            final Position3f position;
++            final Position3f motion;
++            final Position3f rotation;
++            final float bodyYaw;
++            final EntityAttribute[] attributes;
++            final EntityData[] entityData;
++            final EntityProperties entityProperties;
++            final EntityLink[] links;
++            final PassengerOfBlocks seat;
++            try {
++                entityUniqueId = wrapper.read(BedrockTypes.VAR_LONG);
++                entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++                if (entityTracker.conflictsWithClientPlayer(entityUniqueId, entityRuntimeId)) {
++                    wrapper.cancel();
++                    return;
++                }
++                type = Key.namespaced(wrapper.read(BedrockTypes.STRING));
++                position = wrapper.read(BedrockTypes.POSITION_3F);
++                motion = wrapper.read(BedrockTypes.POSITION_3F);
++                rotation = wrapper.read(BedrockTypes.POSITION_3F);
++                bodyYaw = wrapper.read(BedrockTypes.FLOAT_LE);
++                final int count = wrapper.read(BedrockTypes.UNSIGNED_VAR_INT);
++                if (count < 0) {
++                    wrapper.cancel();
++                    return;
++                }
++                // Grow only as complete attributes arrive, never from an unchecked wire count.
++                final List<EntityAttribute> decoded = new ArrayList<>();
++                for (int i = 0; i < count; i++) {
++                    final String name = wrapper.read(BedrockTypes.STRING);
++                    final float minValue = wrapper.read(BedrockTypes.FLOAT_LE);
++                    final float currentValue = wrapper.read(BedrockTypes.FLOAT_LE);
++                    final float maxValue = wrapper.read(BedrockTypes.FLOAT_LE);
++                    decoded.add(new EntityAttribute(name, currentValue, minValue, maxValue));
++                }
++                attributes = decoded.toArray(EntityAttribute[]::new);
++                entityData = wrapper.read(BedrockTypes.ENTITY_DATA_ARRAY);
++                entityProperties = wrapper.read(BedrockTypes.ENTITY_PROPERTIES);
++                links = wrapper.read(BedrockTypes.ENTITY_LINK_ARRAY);
++                seat = PassengerOfBlockPackets.readSeat(wrapper);
++                if (!position.isFinite() || !motion.isFinite() || !rotation.isFinite() || wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    wrapper.cancel();
++                    return;
++                }
++            } catch (final InformativeException malformed) {
+                 wrapper.cancel();
+                 return;
+             }
+-            final String type = Key.namespaced(wrapper.read(BedrockTypes.STRING)); // type
+-            final Position3f position = wrapper.read(BedrockTypes.POSITION_3F); // position
+-            final Position3f motion = wrapper.read(BedrockTypes.POSITION_3F); // motion
+-            final Position3f rotation = wrapper.read(BedrockTypes.POSITION_3F); // rotation
+-            final float bodyYaw = wrapper.read(BedrockTypes.FLOAT_LE);
+-            final EntityAttribute[] attributes = new EntityAttribute[wrapper.read(BedrockTypes.UNSIGNED_VAR_INT)]; // attribute count
+-            for (int i = 0; i < attributes.length; i++) {
+-                final String name = wrapper.read(BedrockTypes.STRING); // name
+-                final float minValue = wrapper.read(BedrockTypes.FLOAT_LE); // min
+-                final float currentValue = wrapper.read(BedrockTypes.FLOAT_LE); // current
+-                final float maxValue = wrapper.read(BedrockTypes.FLOAT_LE); // max
+-                attributes[i] = new EntityAttribute(name, currentValue, minValue, maxValue);
+-            }
+-            final EntityData[] entityData = wrapper.read(BedrockTypes.ENTITY_DATA_ARRAY); // entity data
+-            final EntityProperties entityProperties = wrapper.read(BedrockTypes.ENTITY_PROPERTIES); // entity properties
+-            final EntityLink[] links = wrapper.read(BedrockTypes.ENTITY_LINK_ARRAY); // entity links
+-            final PassengerOfBlocks seat = PassengerOfBlockPackets.readSeat(wrapper); // passenger of blocks
+ 
+             final Entity entity;
+             final EntityTypes26_4 javaEntityType = BedrockProtocol.MAPPINGS.getBedrockToJavaEntities().get(type);
+@@ -319,7 +347,7 @@ public final class EntityPackets {
+                 motion = wrapper.read(BedrockTypes.POSITION_3F);
+                 entityData = wrapper.read(BedrockTypes.ENTITY_DATA_ARRAY);
+                 wrapper.read(Types.BOOLEAN); // from fishing
+-                if (wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                if (!position.isFinite() || !motion.isFinite() || wrapper.read(Types.REMAINING_BYTES).length != 0) {
+                     wrapper.cancel();
+                     return;
+                 }
+@@ -370,7 +398,7 @@ public final class EntityPackets {
              final boolean forceMoveLocalEntity = (flags & 4) != 0;
  
              final Entity entity = entityTracker.getEntityByRid(entityRuntimeId);
@@ -45,7 +143,7 @@ index 1f2d01a253aeb503e83e2f2e6e9cd0383fdb4055..faa1f2f9793be07796d1fe599fb260b4
                  wrapper.cancel();
                  return;
              }
-@@ -451,7 +451,7 @@ public final class EntityPackets {
+@@ -451,7 +479,7 @@ public final class EntityPackets {
              final long interpolationTicks = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
  
              final Entity entity = entityTracker.getEntityByRid(entityRuntimeId);
@@ -54,7 +152,7 @@ index 1f2d01a253aeb503e83e2f2e6e9cd0383fdb4055..faa1f2f9793be07796d1fe599fb260b4
                  wrapper.cancel();
                  return;
              }
-@@ -522,6 +522,10 @@ public final class EntityPackets {
+@@ -522,6 +550,10 @@ public final class EntityPackets {
              final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
              final Position3f motion = wrapper.read(BedrockTypes.POSITION_3F); // motion
              final long tick = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
@@ -66,10 +164,79 @@ index 1f2d01a253aeb503e83e2f2e6e9cd0383fdb4055..faa1f2f9793be07796d1fe599fb260b4
          });
          // The Bedrock client only looks up the actor and marks this packet as handled. It ignores the motion and ground state.
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
-index 3a93f469b63c0f3e2e5707f59b7c3668ee7d2b0b..ff327debb085760107b8066a233e74cd27bb5dd3 100644
+index 3a93f469b63c0f3e2e5707f59b7c3668ee7d2b0b..915b78c459c6fe7e4ab6de126113aaf830eb7a01 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/packet/OtherPlayerPackets.java
-@@ -178,20 +178,40 @@ public final class OtherPlayerPackets {
+@@ -92,26 +92,51 @@ public final class OtherPlayerPackets {
+             final ItemRewriter itemRewriter = wrapper.user().get(ItemRewriter.class);
+             final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
+ 
+-            final UUID uuid = wrapper.read(BedrockTypes.UUID); // uuid
+-            final String username = wrapper.read(BedrockTypes.STRING); // username
+-            final long entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG); // entity runtime id
+-            final String platformOnlineId = wrapper.read(BedrockTypes.STRING); // platform online id
+-            final Position3f position = wrapper.read(BedrockTypes.POSITION_3F); // position
+-            final Position3f motion = wrapper.read(BedrockTypes.POSITION_3F); // motion
+-            final Position3f rotation = wrapper.read(BedrockTypes.POSITION_3F); // rotation
+-            final BedrockItem item = wrapper.read(itemRewriter.newItemType()); // held item
+-            final GameType gameType = GameType.getByValue(wrapper.read(BedrockTypes.VAR_INT), GameType.Undefined); // game type
+-            final EntityData[] entityData = wrapper.read(BedrockTypes.ENTITY_DATA_ARRAY); // entity data
+-            final EntityProperties entityProperties = wrapper.read(BedrockTypes.ENTITY_PROPERTIES); // entity properties
+-            final PlayerAbilities abilities = wrapper.read(BedrockTypes.PLAYER_ABILITIES); // abilities
+-            if (entityTracker.conflictsWithClientPlayer(abilities.entityUniqueId(), entityRuntimeId, uuid)) {
++            final UUID uuid;
++            final String username;
++            final long entityRuntimeId;
++            final String platformOnlineId;
++            final Position3f position;
++            final Position3f motion;
++            final Position3f rotation;
++            final BedrockItem item;
++            final GameType gameType;
++            final EntityData[] entityData;
++            final EntityProperties entityProperties;
++            final PlayerAbilities abilities;
++            final EntityLink[] links;
++            final PassengerOfBlocks seat;
++            final String deviceId;
++            final int buildPlatform;
++            try {
++                uuid = wrapper.read(BedrockTypes.UUID);
++                username = wrapper.read(BedrockTypes.STRING);
++                entityRuntimeId = wrapper.read(BedrockTypes.UNSIGNED_VAR_LONG);
++                platformOnlineId = wrapper.read(BedrockTypes.STRING);
++                position = wrapper.read(BedrockTypes.POSITION_3F);
++                motion = wrapper.read(BedrockTypes.POSITION_3F);
++                rotation = wrapper.read(BedrockTypes.POSITION_3F);
++                item = wrapper.read(itemRewriter.newItemType());
++                gameType = GameType.getByValue(wrapper.read(BedrockTypes.VAR_INT), GameType.Undefined);
++                entityData = wrapper.read(BedrockTypes.ENTITY_DATA_ARRAY);
++                entityProperties = wrapper.read(BedrockTypes.ENTITY_PROPERTIES);
++                abilities = wrapper.read(BedrockTypes.PLAYER_ABILITIES);
++                if (entityTracker.conflictsWithClientPlayer(abilities.entityUniqueId(), entityRuntimeId, uuid)) {
++                    wrapper.cancel();
++                    return;
++                }
++                links = wrapper.read(BedrockTypes.ENTITY_LINK_ARRAY);
++                seat = PassengerOfBlockPackets.readSeat(wrapper);
++                deviceId = wrapper.read(BedrockTypes.STRING);
++                buildPlatform = wrapper.read(BedrockTypes.INT_LE);
++                if (!position.isFinite() || !motion.isFinite() || !rotation.isFinite() || wrapper.read(Types.REMAINING_BYTES).length != 0) {
++                    wrapper.cancel();
++                    return;
++                }
++            } catch (final InformativeException malformed) {
+                 wrapper.cancel();
+                 return;
+             }
+-            final EntityLink[] links = wrapper.read(BedrockTypes.ENTITY_LINK_ARRAY); // entity links
+-            final PassengerOfBlocks seat = PassengerOfBlockPackets.readSeat(wrapper); // passenger of blocks
+-            final String deviceId = wrapper.read(BedrockTypes.STRING); // device id
+-            final int buildPlatform = wrapper.read(BedrockTypes.INT_LE); // build platform
+ 
+             final PlayerEntity entity = entityTracker.addEntity(new PlayerEntity(wrapper.user(), entityRuntimeId, entityTracker.getNextJavaEntityId(), uuid, abilities));
+             // AddPlayer supplies feet rather than MovePlayer's eye origin.
+@@ -178,20 +203,40 @@ public final class OtherPlayerPackets {
          protocol.registerClientbound(ClientboundBedrockPackets.MOVE_PLAYER, ClientboundPackets26_4.ENTITY_POSITION_SYNC, wrapper -> {
              final EntityTracker entityTracker = wrapper.user().get(EntityTracker.class);
  
@@ -121,6 +288,39 @@ index 3a93f469b63c0f3e2e5707f59b7c3668ee7d2b0b..ff327debb085760107b8066a233e74cd
                  wrapper.cancel();
                  return;
              }
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/AddItemEntityTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/AddItemEntityTest.java
+index 267d7c28a6e96b7abd18c794630706caff9dc97e..b060a3a2fb0398600270ec682117a833edc63f73 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/AddItemEntityTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/AddItemEntityTest.java
+@@ -55,12 +55,13 @@ final class AddItemEntityTest {
+             }
+         });
+         final var protocol = new BedrockProtocol() {
+-            void spawn(final byte... tail) throws Exception {
++            void spawn(final float height, final float velocity, final byte... tail) throws Exception {
+                 final var input = Unpooled.buffer();
+                 try {
+                     input.writeByte(20).writeByte(11);
+                     input.writeShortLE(264);
+-                    input.writeZero(24).writeByte(0).writeBytes(tail);
++                    input.writeZero(4).writeFloatLE(height).writeZero(8).writeFloatLE(velocity).writeZero(4);
++                    input.writeByte(0).writeBytes(tail);
+                     final var packet = new PacketWrapperImpl(ClientboundBedrockPackets.ADD_ITEM_ENTITY, input, user);
+                     final var mapping = this.clientboundMappings.mappedPacket(State.PLAY, packet.getId());
+                     mapping.applyType(packet);
+@@ -72,8 +73,10 @@ final class AddItemEntityTest {
+             }
+         };
+         EntityPackets.register(protocol);
+-        protocol.spawn((byte) 1, (byte) 0);
+-        protocol.spawn();
++        protocol.spawn(0, 0, (byte) 1, (byte) 0);
++        protocol.spawn(0, 0);
++        protocol.spawn(Float.NaN, 0, (byte) 0);
++        protocol.spawn(0, Float.POSITIVE_INFINITY, (byte) 0);
+         verify(tracker, never()).getNextJavaEntityId();
+         verify(items, never()).javaItem(any(BedrockItem.class));
+     }
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerCorrectionPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerCorrectionPacketTest.java
 index 9b21ddf7374b72208adfaad58eb313e2dc9ad237..2b5d3066532c4b0bffe7450c4ef939f31c500110 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerCorrectionPacketTest.java
@@ -157,6 +357,125 @@ index 9b21ddf7374b72208adfaad58eb313e2dc9ad237..2b5d3066532c4b0bffe7450c4ef939f3
      @ParameterizedTest
      @ValueSource(ints = {0, 1})
      void ignoresCorrectionsWithoutRetainedInputsBeforeReadingActorState(final int rewindType) throws Exception {
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerSpawnPositionPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerSpawnPositionPacketTest.java
+index d8823435348964fac5690db30e631826e804f990..78b93927867d26c5013b6c8f76add9750622f979 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerSpawnPositionPacketTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/packet/PlayerSpawnPositionPacketTest.java
+@@ -55,32 +55,74 @@ import static org.mockito.Mockito.*;
+ 
+ class PlayerSpawnPositionPacketTest {
+ 
++    @Test
++    void malformedPlayerAndActorSpawnsLeaveRuntimeIdsAvailable() throws Exception {
++        final var user = mock(UserConnection.class, RETURNS_DEEP_STUBS);
++        Class.forName("com.viaversion.viaversion.api.minecraft.data.StructuredDataKey");
++        final var tracker = new EntityTracker(user);
++        doReturn(tracker).when(user).get(EntityTracker.class);
++        doReturn(mock(GameSessionStorage.class)).when(user).get(GameSessionStorage.class);
++        doReturn(emptyItems()).when(user).get(ItemRewriter.class);
++        final var protocol = new TestProtocol();
++        final List<PacketWrapper> sent = new ArrayList<>();
++        final var input = Unpooled.buffer();
++        try {
++            for (final var type : List.of(ClientboundBedrockPackets.ADD_PLAYER, ClientboundBedrockPackets.ADD_ENTITY)) {
++                final boolean player = type == ClientboundBedrockPackets.ADD_PLAYER;
++                for (int attempt = 0; attempt < 5; attempt++) {
++                    input.clear();
++                    if (player) {
++                        BedrockTypes.UUID.write(input, new UUID(0, 21));
++                        BedrockTypes.STRING.write(input, "Peer");
++                    } else {
++                        BedrockTypes.VAR_LONG.write(input, 21L);
++                    }
++                    BedrockTypes.UNSIGNED_VAR_LONG.write(input, 101L);
++                    BedrockTypes.STRING.write(input, player ? "" : "minecraft:cow");
++                    for (int vector = 0; vector < 3; vector++) {
++                        BedrockTypes.POSITION_3F.write(input, vector == attempt ? new Position3f(0, Float.NaN, 0) : Position3f.ZERO);
++                    }
++                    if (player) {
++                        input.writeZero(8);
++                        BedrockTypes.VAR_INT.write(input, GameType.Survival.getValue());
++                        input.writeZero(3); // metadata and property counts
++                        BedrockTypes.PLAYER_ABILITIES.write(input, new PlayerAbilities(21, (byte) 0, (byte) 0));
++                    } else {
++                        input.writeFloatLE(0).writeZero(4); // body yaw, attributes, metadata and properties
++                    }
++                    input.writeZero(2); // links and block seat
++                    if (player) {
++                        input.writeByte(0).writeIntLE(8); // device and platform
++                    }
++                    if (attempt == 3) {
++                        input.writeByte(0);
++                    } else if (attempt == 4) {
++                        input.writerIndex(input.writerIndex() - 1);
++                    }
++                    final var spawn = packet(type, input, user, sent);
++                    protocol.translate(spawn);
++                    assertTrue(spawn.isCancelled());
++                    assertNull(tracker.getEntityByRid(101));
++                    assertTrue(sent.isEmpty());
++                }
++            }
++        } finally {
++            input.release();
++        }
++    }
++
+     @Test
+     void remoteSpawnKeepsVisibleFeetAndAnIndependentActorMovementCache() throws Exception {
+         Class.forName("com.viaversion.viaversion.api.minecraft.data.StructuredDataKey");
+         final var user = mock(UserConnection.class);
+         final var tracker = new EntityTracker(user);
+         final var session = mock(GameSessionStorage.class);
+-        final var items = mock(ItemRewriter.class);
+         when(user.get(EntityTracker.class)).thenReturn(tracker);
+         when(user.get(EntityPropertyTracker.class)).thenReturn(mock(EntityPropertyTracker.class));
+         when(user.get(GameSessionStorage.class)).thenReturn(session);
+         when(user.get(PlayerListStorage.class)).thenReturn(new PlayerListStorage());
+-        when(user.get(ItemRewriter.class)).thenReturn(items);
++        doReturn(emptyItems()).when(user).get(ItemRewriter.class);
+         when(session.getLevelGameType()).thenReturn(GameType.Survival);
+-        when(items.newItemType()).thenReturn(new Type<>(BedrockItem.class) {
+-            @Override
+-            public BedrockItem read(final ByteBuf buffer) {
+-                assertEquals(0L, buffer.readLong()); // This fixture only supplies an empty held-item descriptor.
+-                return BedrockItem.empty();
+-            }
+-
+-            @Override
+-            public void write(final ByteBuf buffer, final BedrockItem value) {
+-                assertTrue(value.isEmpty());
+-                buffer.writeZero(8);
+-            }
+-        });
+         final var entityId = EntityTypes26_4.class.getDeclaredField("id");
+         entityId.setAccessible(true);
+         final int oldEntityId = entityId.getInt(EntityTypes26_4.PLAYER);
+@@ -215,6 +257,24 @@ class PlayerSpawnPositionPacketTest {
+         }
+     }
+ 
++    private static ItemRewriter emptyItems() {
++        final var items = mock(ItemRewriter.class);
++        when(items.newItemType()).thenReturn(new Type<>(BedrockItem.class) {
++            @Override
++            public BedrockItem read(final ByteBuf buffer) {
++                assertEquals(0L, buffer.readLong()); // This fixture only supplies an empty held-item descriptor.
++                return BedrockItem.empty();
++            }
++
++            @Override
++            public void write(final ByteBuf buffer, final BedrockItem value) {
++                assertTrue(value.isEmpty());
++                buffer.writeZero(8);
++            }
++        });
++        return items;
++    }
++
+     private static PacketWrapper packet(final PacketType type, final ByteBuf input, final UserConnection user, final List<PacketWrapper> sent) {
+         return new PacketWrapperImpl(type, input, user) {
+             @Override
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/packet/RemotePlayerMovementPacketTest.java b/src/test/java/net/raphimc/viabedrock/protocol/packet/RemotePlayerMovementPacketTest.java
 index 7010f7ee06daf7dd8fce704f68140dcb2586e2d0..681600efe1180cf3e001d0671e0c6884cfdd4ca9 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/packet/RemotePlayerMovementPacketTest.java
