@@ -20,11 +20,51 @@ Requests now start once the session has its client player. The spawn
 handshake is unchanged: SetLocalPlayerAsInitialized still waits for
 PlayStatus PlayerSpawn, as on the native client.
 
+Bedrock 1.26.70.3 builds the request origin from the local position
+with vertical origin zero (0x143edc750), then checks absolute deltas
+against 127 before adding offsets (0x147146b90). An early publisher
+update can put the player and the published view hundreds of chunks
+apart. Narrowing those offsets to bytes would request other chunks.
+
+Use the player chunk as the wire origin. Leave distant columns in
+the queued set until the origin moves into range, and never mark an
+unsent section pending. Test the transition from offsets of magnitude
+128 to 127, including a player just west of zero.
+
 diff --git a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-index b24eccd545271133066db8b9b3ef419531d1ba4b..0b5dfb535a196e0492b11dcda0e818285b0d6a12 100644
+index b24eccd545271133066db8b9b3ef419531d1ba4b..a5fa69bb247930456c6ab67fe8748b60fee70362 100644
 --- a/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
 +++ b/src/main/java/net/raphimc/viabedrock/protocol/storage/ChunkTracker.java
-@@ -1303,6 +1303,14 @@ public class ChunkTracker extends StoredObject {
+@@ -122,6 +122,7 @@ public class ChunkTracker extends StoredObject {
+ 
+     private final PriorityQueue<SubChunkPosition> subChunkRequests = new PriorityQueue<>(this::compareSubChunkRequests);
+     private final Set<SubChunkPosition> queuedSubChunkRequests = new HashSet<>();
++    private BlockPosition requestBase;
+     private final Set<SubChunkPosition> pendingSubChunks = new HashSet<>();
+     private final BlockPredictionQueue blockPredictions = new BlockPredictionQueue();
+ 
+@@ -505,7 +506,7 @@ public class ChunkTracker extends StoredObject {
+     }
+ 
+     public void requestSubChunk(final int chunkX, final int subChunkY, final int chunkZ) {
+-        if (!this.isInLoadDistance(chunkX, chunkZ)) {
++        if (subChunkY < -127 || subChunkY > 127 || !this.isInLoadDistance(chunkX, chunkZ)) {
+             return;
+         }
+         final SubChunkPosition position = new SubChunkPosition(chunkX, subChunkY, chunkZ);
+@@ -1293,16 +1294,24 @@ public class ChunkTracker extends StoredObject {
+ 
+     /** Approximate diagnostics without exposing the tracker's collection implementation. */
+     public Statistics statistics() {
+-        return new Statistics(this.subChunkRequests.size(), this.pendingSubChunks.size(), this.chunks.size());
++        return new Statistics(this.queuedSubChunkRequests.size(), this.pendingSubChunks.size(), this.chunks.size());
+     }
+ 
+     public boolean isEmpty() {
+         boolean empty = true;
+         empty &= this.chunks.isEmpty();
+-        empty &= this.subChunkRequests.isEmpty() && this.pendingSubChunks.isEmpty();
++        empty &= this.queuedSubChunkRequests.isEmpty() && this.pendingSubChunks.isEmpty();
          return empty;
      }
  
@@ -39,15 +79,43 @@ index b24eccd545271133066db8b9b3ef419531d1ba4b..0b5dfb535a196e0492b11dcda0e81828
      /**
       * Runs one time-limited slice of chunk work.
       *
-@@ -1315,7 +1323,7 @@ public class ChunkTracker extends StoredObject {
+@@ -1315,12 +1324,21 @@ public class ChunkTracker extends StoredObject {
          }
          // Keep request preparation and Java chunk sends within the same per-tick time budget.
          final long deadline = System.nanoTime() + 30_000_000L;
 -        if (this.user().get(EntityTracker.class) != null && this.user().get(EntityTracker.class).getClientPlayer().isInitiallySpawned()) {
-+        if (canRequestSubChunks(this.user().get(EntityTracker.class))) {
-             this.subChunkRequests.removeIf(s -> !this.isInLoadDistance(s.chunkX, s.chunkZ));
+-            this.subChunkRequests.removeIf(s -> !this.isInLoadDistance(s.chunkX, s.chunkZ));
++        final EntityTracker entities = this.user().get(EntityTracker.class);
++        if (canRequestSubChunks(entities)) {
++            final Position3f player = entities.getClientPlayer().position();
++            final BlockPosition basePosition = new BlockPosition((int) Math.floor(player.x()) >> 4, 0, (int) Math.floor(player.z()) >> 4);
              this.queuedSubChunkRequests.removeIf(s -> !this.isInLoadDistance(s.chunkX, s.chunkZ));
++            if (!basePosition.equals(this.requestBase)) {
++                // A teleport destination can arrive before the player moves. Keep distant requests
++                // in the set and reconsider them when the packet origin changes.
++                this.requestBase = basePosition;
++                this.subChunkRequests.clear();
++                this.subChunkRequests.addAll(this.queuedSubChunkRequests);
++            }
++            this.subChunkRequests.removeIf(s -> !this.queuedSubChunkRequests.contains(s) || !s.fits(basePosition));
              final long requestDeadline = Math.min(deadline, System.nanoTime() + SUB_CHUNK_REQUEST_BUDGET_NANOS);
+             if (!this.subChunkRequests.isEmpty()) {
+-                final BlockPosition basePosition = new BlockPosition(this.centerX, 0, this.centerZ);
+                 while (!this.subChunkRequests.isEmpty() && System.nanoTime() < requestDeadline) {
+                     final List<SubChunkPosition> requests = new ArrayList<>(Math.min(MAX_SUB_CHUNK_REQUEST_OFFSETS_PER_PACKET, this.subChunkRequests.size()));
+                     do {
+@@ -1759,6 +1777,11 @@ public class ChunkTracker extends StoredObject {
+     }
+ 
+     private record SubChunkPosition(int chunkX, int subChunkY, int chunkZ) {
++
++        private boolean fits(final BlockPosition base) {
++            return Math.abs((long) this.chunkX - base.x()) <= 127 && Math.abs((long) this.chunkZ - base.z()) <= 127;
++        }
++
+     }
+ 
+     private record LightPacketData(BitSet skyLightMask, BitSet blockLightMask, BitSet emptySkyLightMask, BitSet emptyBlockLightMask, List<byte[]> skyLightArrays, List<byte[]> blockLightArrays) {
 diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
 index 80e13614c395e9f31350868ae28a47cc3de0a4a6..16379f730c250577f38086d99ad7be67e966fa20 100644
 --- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunkTrackerTest.java
@@ -79,3 +147,101 @@ index 80e13614c395e9f31350868ae28a47cc3de0a4a6..16379f730c250577f38086d99ad7be67
      @Test
      void nativeBarrierRoofsTransmitLightWithoutChangingTheirSharedOpaqueCarrier() {
          final ChunkTracker tracker = nativeLightTracker();
+diff --git a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunksAheadOfCenterTest.java b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunksAheadOfCenterTest.java
+index d1da3babcc3ca1c77bd01e6634a35090a0fec26d..93fa3a238da541f0b23438899eb09508ea6abc4a 100644
+--- a/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunksAheadOfCenterTest.java
++++ b/src/test/java/net/raphimc/viabedrock/protocol/storage/ChunksAheadOfCenterTest.java
+@@ -20,16 +20,23 @@ package net.raphimc.viabedrock.protocol.storage;
+ import com.google.common.collect.HashBiMap;
+ import com.viaversion.nbt.tag.CompoundTag;
+ import com.viaversion.viaversion.api.connection.UserConnection;
++import com.viaversion.viaversion.api.minecraft.BlockPosition;
++import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+ import net.raphimc.viabedrock.ViaBedrock;
+ import net.raphimc.viabedrock.api.model.BlockState;
++import net.raphimc.viabedrock.api.model.entity.ClientPlayerEntity;
+ import net.raphimc.viabedrock.platform.ViaBedrockPlatform;
+ import net.raphimc.viabedrock.protocol.BedrockProtocol;
++import net.raphimc.viabedrock.protocol.ServerboundBedrockPackets;
+ import net.raphimc.viabedrock.protocol.data.enums.Dimension;
+ import net.raphimc.viabedrock.protocol.data.generated.java.RegistryKeys;
++import net.raphimc.viabedrock.protocol.model.Position3f;
++import net.raphimc.viabedrock.protocol.types.BedrockTypes;
+ import org.junit.jupiter.api.Test;
+ 
+ import java.util.List;
+ import java.util.Map;
++import java.util.function.Consumer;
+ import java.util.logging.Logger;
+ 
+ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+@@ -39,12 +46,54 @@ import static org.junit.jupiter.api.Assertions.assertSame;
+ import static org.junit.jupiter.api.Assertions.assertTrue;
+ import static org.mockito.Mockito.mock;
+ import static org.mockito.Mockito.mockStatic;
++import static org.mockito.Mockito.verify;
+ import static org.mockito.Mockito.when;
+ 
+ class ChunksAheadOfCenterTest {
+ 
+     @Test
+     void shrinkingAndMovingThePublisherKeepsChunksInsideBothViews() throws Exception {
++        withTracker(tracker -> {
++            final var destination = tracker.createChunk(-10, 4, 0);
++            assertNotNull(destination);
++
++            tracker.setPublisher(-9, 3, 3);
++
++            assertSame(destination, tracker.getChunk(-10, 4));
++        });
++    }
++
++    @Test
++    void earlyTeleportChunksWaitUntilTheirOffsetsFitThePlayersRequest() throws Exception {
++        withTracker(tracker -> {
++            final var player = mock(ClientPlayerEntity.class);
++            final var entities = mock(EntityTracker.class);
++            when(tracker.user().get(EntityTracker.class)).thenReturn(entities);
++            when(entities.getClientPlayer()).thenReturn(player);
++            when(player.position()).thenReturn(Position3f.ZERO);
++            tracker.setPublisher(-128, 128, 3);
++            tracker.createChunk(-128, 128, 1);
++            tracker.requestSubChunk(-128, 0, 128);
++            assertEquals(1, tracker.statistics().queuedRequests());
++
++            final var packet = mock(PacketWrapper.class);
++            try (var packets = mockStatic(PacketWrapper.class)) {
++                packets.when(() -> PacketWrapper.create(ServerboundBedrockPackets.SUB_CHUNK_REQUEST, tracker.user())).thenReturn(packet);
++                tracker.tick();
++                assertEquals(0, tracker.statistics().pendingRequests());
++                assertEquals(1, tracker.statistics().queuedRequests());
++
++                when(player.position()).thenReturn(new Position3f(-0.5F, 70, 16));
++                tracker.tick();
++                verify(packet).write(BedrockTypes.SUB_CHUNK_OFFSET, new BlockPosition(-127, 0, 127));
++                verify(packet).sendToServer(BedrockProtocol.class);
++                assertEquals(1, tracker.statistics().pendingRequests());
++                assertEquals(0, tracker.statistics().queuedRequests());
++            }
++        });
++    }
++
++    private static void withTracker(final Consumer<ChunkTracker> test) throws Exception {
+         final var mappings = BedrockProtocol.MAPPINGS.getClass().getDeclaredField("javaBlockStates");
+         mappings.setAccessible(true);
+         final Object previous = mappings.get(BedrockProtocol.MAPPINGS);
+@@ -70,13 +119,7 @@ class ChunksAheadOfCenterTest {
+             registries.put(RegistryKeys.DIMENSION_TYPE, dimensions);
+             registries.put(RegistryKeys.WORLDGEN_BIOME, new CompoundTag());
+             when(session.getJavaRegistries()).thenReturn(registries);
+-            final var tracker = new ChunkTracker(user, Dimension.OVERWORLD);
+-            final var destination = tracker.createChunk(-10, 4, 0);
+-            assertNotNull(destination);
+-
+-            tracker.setPublisher(-9, 3, 3);
+-
+-            assertSame(destination, tracker.getChunk(-10, 4));
++            test.accept(new ChunkTracker(user, Dimension.OVERWORLD));
+         } finally {
+             mappings.set(BedrockProtocol.MAPPINGS, previous);
+         }
