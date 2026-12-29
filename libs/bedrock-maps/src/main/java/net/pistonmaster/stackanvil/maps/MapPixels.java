@@ -328,6 +328,7 @@ public final class MapPixels {
             case "yellow_terracotta" -> 0x2485BA;
             case "green_terracotta" -> 0x2A524C;
             case "decorated_pot", "red_terracotta" -> 0x2E3C8E;
+            case "azalea_leaves", "azalea_leaves_flowered" -> 0x007C00;
             case "birch_leaves" -> 0x2E5A45;
             case "mangrove_roots", "mangrove_shelf", "muddy_mangrove_roots", "podzol", "poplar_wood",
                     "spruce_double_slab", "spruce_fence", "spruce_fence_gate", "spruce_hanging_sign", "spruce_log",
