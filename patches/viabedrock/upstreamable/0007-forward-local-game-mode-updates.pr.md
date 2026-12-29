@@ -1,8 +1,3 @@
-<!-- full-pr-body -->
-Keep the local player's game mode when Bedrock refreshes the player list. Previously, a refresh could show a Creative player as Survival in Java.
+Reject incomplete game mode packets and unexpected trailing bytes before applying any changes. A truncated update could otherwise switch a spectator out of their inherited mode.
 
-Track which remote players inherit the world default. When that default changes, update only the remote profiles whose effective mode changed. Apply player list changes in order. Check cached modes against the final roster so an intermediate refresh of the old actor cannot erase the replacement actor's spawn mode.
-
-Bedrock 1.26.70.3 checks the player list and looks up the live player before applying `UpdatePlayerGameType`. Apply the same check to local and remote players. Ignore updates if the player is missing from the list, unloaded, or has a different UUID from the listed player.
-
-Verified with a standalone ViaBedrock build and 21 StackAnvil packet and storage tests. The tests cover missing and mismatched players, mode inheritance, local game mode events, repeated profile refreshes, and actor replacement in one or two list packets. The packet ordering checks use fixtures and inspection of the official client. No new gameplay replay was run.
+The local packet fixture checks all three mode packets and verifies that the next valid default change still reaches the player.
