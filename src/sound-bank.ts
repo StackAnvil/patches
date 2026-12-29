@@ -5,7 +5,7 @@ import createOpusScript, {
 } from "opusscript/build/opusscript_native_wasm.js";
 
 /**
- * Decoded 16-bit PCM in the shape the add-on's `BedrockSoundBank.Audio` record uses. `pcm` is
+ * Decoded 16-bit PCM in the shape the Java `BedrockAudio` record uses. `pcm` is
  * interleaved by channel. A zero `loopEnd` means the sound does not loop.
  */
 export interface SoundPcm {
@@ -37,7 +37,7 @@ const fadpcmFrameSamples = 256;
 
 /**
  * Decodes a single-stream FSB5 bank with PCM16 or FADPCM samples. This is a direct port of the
- * add-on's `BedrockSoundBank` reader, which derives from vgmstream under the ISC license. It keeps
+ * library's `BedrockSoundBank` reader, which derives from vgmstream under the ISC license. It keeps
  * the same header checks so that a bank the add-on rejects also fails the bundle.
  */
 export function decodeSoundBank(bytes: Uint8Array): SoundPcm {

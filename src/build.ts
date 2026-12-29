@@ -280,6 +280,9 @@ export async function prepareBuildInputs(
             ? [
                 "--include-build",
                 join(repository, "libs", "oreui"),
+                "--include-build",
+                join(repository, "libs", "bedrock-audio"),
+                ":bedrock-audio:check",
                 ":oreui:oreui-core:check",
                 ":oreui:oreui-minecraft:check",
               ]

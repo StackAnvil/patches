@@ -6,7 +6,7 @@ import { bundleBedrockAssets } from "../scripts/bundle-bedrock-assets.ts";
 import { archiveEntries } from "../src/bedrock-assets.ts";
 import { decodeOpusSound, decodeSoundBank, encodeOpusSound, resample } from "../src/sound-bank.ts";
 
-/** Builds a single-stream FSB5 bank like the add-on's BedrockSoundBankTest at 48 kHz. */
+/** Builds a single-stream FSB5 bank like the Java library's BedrockSoundBankTest at 48 kHz. */
 function soundBank(codec: number, channels: number, samples: number, metadata: Buffer, encoded: Buffer) {
   const bank = Buffer.alloc(68 + metadata.length + encoded.length);
   bank.writeUInt32LE(0x35_42_53_46, 0);
@@ -42,7 +42,7 @@ function sines(rate: number, samples: number) {
 }
 
 describe("FSB5 decoding", () => {
-  // These cases and their expected samples match the add-on's BedrockSoundBankTest.
+  // These cases and their expected samples match the Java library's BedrockSoundBankTest.
   test("preserves PCM16 samples and inclusive loop metadata", () => {
     const pcm = Buffer.alloc(12);
     for (let index = 0; index < 6; index++) pcm.writeInt16LE(index * 1000 - 2000, index * 2);
@@ -100,8 +100,12 @@ describe("Opus sound container", () => {
     expect(encodeOpusSound(source)).toEqual(bytes);
   });
 
-  test("decodes close to the source waveform", () => {
-    const audio = decodeOpusSound(encodeOpusSound(source));
+  test.each(["current bundle", "Java decoder fixture"])("decodes the %s close to the source waveform", async (input) => {
+    const bytes = input === "current bundle"
+      ? encodeOpusSound(source)
+      : await readFile(join(import.meta.dir, "../libs/bedrock-audio/src/test/resources/opus/sine-44k-stereo.saop"));
+    const audio = decodeOpusSound(bytes);
+    expect(audio).toMatchObject({ sampleRate: 48_000, channels: 2, samples: 4800, loopStart: 480, loopEnd: 4320 });
     const expected = sines(48_000, 4800);
     let signal = 0;
     let noise = 0;
